@@ -15,6 +15,8 @@
 //! the list-count schedule wants for the entries of every Shard of the Collection, as each
 //! Shard tells them, or new vectors drifted on a Node. The new version replaces the old on
 //! every Replica, and the old version's file goes from each Node once the Catalog names the new.
+//! It asks the Shards again only once something it sees changed, or after a back-off
+//! ([`Coordinator::ask`]), and a training that fails backs off as the Engine's does.
 //!
 //! A Node's thread `thoth-trainer-codebooks` does both, off the lock Catalog changes hold: at
 //! its start, after each change the Node applies, and every `vector.trainer_interval`. Each
@@ -40,6 +42,21 @@ const CODEBOOKS: &str = "codebooks";
 
 /// What a look at one Collection's definition did not finish, and why.
 type Look<T> = Result<T, String>;
+
+/// What the trainer last asked the Shards of a Collection's definition ([`Coordinator::ask`]).
+struct Asked {
+    /// The Collection's version then, and what this Node's Replica of its lowest Shard held.
+    seen: (u64, Held),
+    /// What each Shard reached answered.
+    held: Vec<(usize, Held)>,
+    /// Asks in a row before this one that found the same, up to 6.
+    same: u32,
+    /// When the Shards are asked again, though nothing in `seen` changed.
+    next: Instant,
+}
+
+/// The trainer's last asks, by Collection and definition.
+type Asks = HashMap<(Uuid, u64), Asked>;
 
 /// The name a Codebook's file is offered under.
 fn offered_name(collection: Uuid, definition: u64, version: u64) -> String {
@@ -106,13 +123,14 @@ impl Coordinator {
                 .enable_all()
                 .build()
                 .expect("a runtime for the Codebook thread");
+            let mut asks = Asks::new();
             loop {
                 {
                     let Some(this) = this.upgrade() else { return };
                     if this.stopping().is_some() {
                         return;
                     }
-                    this.look_at_codebooks(&rt);
+                    this.look_at_codebooks(&rt, &mut asks);
                 }
                 if woken.recv_timeout(every) == Err(RecvTimeoutError::Disconnected) {
                     return;
@@ -134,9 +152,10 @@ impl Coordinator {
     /// installs the Codebook version the Catalog names on the Replicas below it, then, when this
     /// Node trains the Collection's Codebooks, proposes the next version once one is due; then
     /// offers each named version it holds, and removes the files of versions no longer needed.
-    fn look_at_codebooks(&self, rt: &tokio::runtime::Runtime) {
+    fn look_at_codebooks(&self, rt: &tokio::runtime::Runtime, asks: &mut Asks) {
         let catalog = self.catalog.snapshot();
         let active = catalog.collections.iter();
+        let mut trained = BTreeSet::new();
         for c in active.filter(|c| c.state == CollectionState::Active) {
             let Some(host) = lock(&self.hosts).get(&c.id).cloned() else {
                 continue;
@@ -148,8 +167,11 @@ impl Coordinator {
                     Some(named) => self.install_codebook(rt, &catalog, (c, &host), &d, named),
                     None => Ok(()),
                 };
+                if trains {
+                    trained.insert((c.id, d.definition_id()));
+                }
                 let looked = installed.and_then(|()| match trains {
-                    true => self.propose_codebook(rt, &catalog, (c, &host), &d, named),
+                    true => self.propose_codebook(rt, &catalog, (c, &host), &d, (named, asks)),
                     false => Ok(()),
                 });
                 if let Err(cause) = looked {
@@ -157,6 +179,7 @@ impl Coordinator {
                 }
             }
         }
+        asks.retain(|key, _| trained.contains(key));
         self.offer_codebooks(&catalog);
     }
 
@@ -251,14 +274,14 @@ impl Coordinator {
     /// written, offered, and named in the Catalog with its hash, before any Replica installs it.
     /// A file written before a cut is named as it is, and so is a Codebook this Node's Replica of
     /// the lowest Shard holds above the version named: a Collection of before, which the Engine
-    /// trained.
+    /// trained. The Shards are asked what they hold as [`Self::ask`] backs off, `asks` its record.
     fn propose_codebook(
         &self,
         rt: &tokio::runtime::Runtime,
         catalog: &Catalog,
         (c, host): (&Collection, &CollectionHost),
         d: &IndexDefinition,
-        named: Option<&CodebookVersion>,
+        (named, asks): (Option<&CodebookVersion>, &mut Asks),
     ) -> Look<()> {
         let v = &self.engine_config.vector;
         if v.trainer_interval.is_zero() {
@@ -279,7 +302,9 @@ impl Coordinator {
                 (before.version(), bytes, false)
             }
             None => {
-                let held = self.held(rt, catalog, c, d.field_id);
+                let Some(held) = self.ask(rt, catalog, (c, d), index.held(), asks) else {
+                    return Ok(());
+                };
                 let floor = held.iter().map(|(_, h)| h.floor).max().unwrap_or(0);
                 let version = floor.max(at) + 1;
                 let (dir, file) = self.codebook_file(c.id, definition, version);
@@ -380,23 +405,59 @@ impl Coordinator {
         };
         match index.train_version(version, entries, (most, gather), seed) {
             Ok((file, _)) => Ok(Some(file)),
-            // Tried again at the next look, as the Engine's trainer does.
+            // Tried again at a later look, once a failure's wait ends, as the Engine's trainer
+            // does: `train_version` counts the failures in the Engine's group.
             Err(
                 VectorError::BackedOff
                 | VectorError::Stopped
+                | VectorError::Waiting(_)
                 | VectorError::NotEnoughVectors { .. },
             ) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }
 
+    /// What each Shard of `c` reached holds of `d` ([`Self::held`]), asked again only once the
+    /// Collection changed in the Catalog, `own`, what this Node's Replica of the lowest Shard
+    /// holds, changed (hash routing gives it its share of new vectors), or the back-off ended:
+    /// `vector.trainer_interval` after an ask that found something else than the one before, and
+    /// doubled for each that found the same, up to 64 times it. `None` while none of these is
+    /// so: nothing is asked.
+    ///
+    /// shortcut: an idle Collection still costs a call per Shard and definition every 64
+    /// intervals, and a Codebook lost or drifting on another Node while the trainer's own Shard
+    /// is idle is seen up to 64 intervals late; have the Nodes push their changes if either
+    /// shows.
+    fn ask(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        catalog: &Catalog,
+        (c, d): (&Collection, &IndexDefinition),
+        own: Held,
+        asks: &mut Asks,
+    ) -> Option<Vec<(usize, Held)>> {
+        let (key, seen) = ((c.id, d.definition_id()), (c.version, own));
+        let asked = asks.get(&key).filter(|a| a.seen == seen);
+        if asked.is_some_and(|a| Instant::now() < a.next) {
+            return None;
+        }
+        let held = self.held(rt, catalog, c, d.field_id);
+        let same = asked
+            .filter(|a| a.held == held)
+            .map_or(0, |a| (a.same + 1).min(6));
+        let next = Instant::now() + self.engine_config.vector.trainer_interval * (1 << same);
+        let asked = Asked {
+            seen,
+            held: held.clone(),
+            same,
+            next,
+        };
+        asks.insert(key, asked);
+        Some(held)
+    }
+
     /// What each Shard of `c` reached holds of the vector definition of field `field`, with its
     /// position in `c`'s Shards.
-    ///
-    /// shortcut: the trainer asks every Shard at each look, a call per Shard, definition and
-    /// `vector.trainer_interval` (and after each change applied), for the schedule's entries and
-    /// a loss or drift; have the Nodes push a change instead if idle Collections show in the
-    /// traffic.
     fn held(
         &self,
         rt: &tokio::runtime::Runtime,

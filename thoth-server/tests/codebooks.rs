@@ -10,7 +10,7 @@ use axum::Router;
 use common::*;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::config::VectorConfig;
@@ -904,4 +904,102 @@ fn a_codebook_lost_on_a_node_that_does_not_train_it_is_retrained_for_every_node(
     for node in nodes {
         stop(node);
     }
+}
+
+/// The name of the shard op `request` asks for, if it is one.
+fn shard_op(request: &[u8]) -> Option<String> {
+    use ciborium::Value;
+    let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
+        return None;
+    };
+    match call.first()? {
+        (Value::Text(call), Value::Map(op)) if call == "ShardOp" => {
+            op.first()?.0.as_text().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+/// The shard ops `op` that `nodes` are sent from now on, counted together as they arrive.
+fn count(network: &InMemoryNetwork, nodes: &[&Node], op: &'static str) -> Arc<AtomicUsize> {
+    let counted = Arc::new(AtomicUsize::new(0));
+    for node in nodes {
+        let count = Arc::clone(&counted);
+        network.wrap(&node.coordinator.node_id().to_string(), move |inner| {
+            Arc::new(move |request: Vec<u8>| {
+                if shard_op(&request).as_deref() == Some(op) {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                inner(request)
+            })
+        });
+    }
+    counted
+}
+
+/// `nodes` but the one that trains `c`'s Codebooks.
+fn others<'a>(nodes: &'a [Node], c: &Collection) -> Vec<&'a Node> {
+    let trainer = same(nodes).trainer(c).unwrap();
+    let other = nodes.iter().filter(|n| n.coordinator.node_id() != trainer);
+    other.collect()
+}
+
+/// thoth-ng-8x4o: once every Replica holds the version named and has built its lists, an idle
+/// spread Collection's trainer asks its Shards what they hold less and less often, from one ask
+/// a look (200 ms) to one every 64: over 6.4 s, at most about six asks where one a look would be
+/// 32, each a call to each of the two other Nodes.
+#[test]
+fn an_idle_collection_s_trainer_asks_its_shards_what_they_hold_less_and_less_often() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(48)));
+    let c = create(&nodes, 3);
+    let mut rng = Rng::new(37);
+    let vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
+    write(&nodes[0], &spread(&c, "first", &[20; 3], vector));
+    let (_, c, first) = named(&nodes);
+    everywhere(&nodes, &c, &first);
+    built(&nodes, &c, &first);
+    let asked = count(&network, &others(&nodes, &c), "VectorHeld");
+    std::thread::sleep(Duration::from_millis(6_400));
+    let asked = asked.load(Ordering::Relaxed);
+    assert!(asked <= 2 * 8, "{asked} asks of the other Nodes");
+    assert_eq!(named(&nodes).2, first);
+}
+
+/// thoth-ng-8x4o: a training that fails backs off as the Engine's trainer's does, though the
+/// Shards keep changing, so the trainer asks them what they hold at each look: documents
+/// without a vector, which the Shards count but give no sample of, are written all along, and
+/// the trainer samples the other Nodes' Shards at most at its first try and after waits of 1,
+/// 2 and 4 s, where it would sample them at each look.
+#[test]
+fn a_failing_training_backs_off_before_sampling_the_shards_again() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(48)));
+    let c = create(&nodes, 3);
+    let sampled = count(&network, &others(&nodes, &c), "SampleVectors");
+    let path = format!("{COLLECTIONS}/vectors/documents");
+    let started = Instant::now();
+    for batch in 0.. {
+        let documents: Vec<Value> = (0..6)
+            .map(|i| json!({ "pk": format!("no-vector-{batch}-{i}"), "fields": {} }))
+            .collect();
+        let body = json!({ "documents": documents }).to_string();
+        let (status, answer) = runtime().block_on(call(&nodes[0].api, "POST", &path, &body));
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        if started.elapsed() > Duration::from_secs(6) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let sampled = sampled.load(Ordering::Relaxed);
+    assert!(
+        (2..=2 * 4).contains(&sampled),
+        "{sampled} samples of the other Nodes"
+    );
+    let c = same(&nodes).collection(1, "vectors").unwrap().clone();
+    assert!(c.codebooks.is_empty(), "{c:?}");
 }

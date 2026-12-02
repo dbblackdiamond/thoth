@@ -952,7 +952,9 @@ impl VectorIndex {
     /// it reads and writes no Shard. Holds one index-build worker's share from before `gather`
     /// runs to the end, as the Engine's trainer holds one through its sampling, so the samples
     /// gathered are in the pool's budget too (`BackedOff` without room, `gather` not run); stops
-    /// once this Shard closes.
+    /// once this Shard closes. A training that fails once it holds its share backs off as the
+    /// Engine's trainer's does, in the same group: `Waiting` until its wait ends, `gather` not
+    /// run.
     pub fn train_version(
         &self,
         version: u64,
@@ -961,24 +963,30 @@ impl VectorIndex {
         seed: u64,
     ) -> Result<(Vec<u8>, [u8; 32]), VectorError> {
         let d = &*self.0;
+        d.group.waiting()?;
         let shared = d.files.shared.upgrade().ok_or(VectorError::Stopped)?;
         let (pool, cores) = (&shared.engine.index_build, shared.engine.indexing.clone());
         let nlist = scheduled_lists(entries, &d.config.vector) as usize;
         let _reservation = d.reserve(pool, nlist, rows)?;
         // No Shard is held through the gathering and k-means (thoth-ng-4lg).
         drop(shared);
-        let mut sample = Sample::new(d.def.dims as usize);
-        for s in gather()? {
-            if s.train.dims != sample.train.dims {
-                return Err(VectorError::Refused("a sample of other dims".into()));
+        let train = || {
+            let mut sample = Sample::new(d.def.dims as usize);
+            for s in gather()? {
+                if s.train.dims != sample.train.dims {
+                    return Err(VectorError::Refused("a sample of other dims".into()));
+                }
+                sample.train.append(s.train);
+                sample.holdout.append(s.holdout);
             }
-            sample.train.append(s.train);
-            sample.holdout.append(s.holdout);
-        }
-        let mut rng = kmeans::Rng::new(seed);
-        d.train_version(&cores, version, nlist, sample, &mut rng, &|| {
-            d.store.is_closed()
-        })
+            let mut rng = kmeans::Rng::new(seed);
+            d.train_version(&cores, version, nlist, sample, &mut rng, &|| {
+                d.store.is_closed()
+            })
+        };
+        let trained = train();
+        d.group.tried(&trained, &d.config.vector);
+        trained
     }
 
     /// Installs Codebook `version`, named from outside with its file's BLAKE3 `hash`, from

@@ -333,11 +333,7 @@ impl Group {
         let Some(reason) = reason else {
             return Ok(Maintained::Idle);
         };
-        if let (_, Some(at)) = *lock(&self.failures) {
-            if let Some(wait) = at.checked_duration_since(Instant::now()) {
-                return Err(VectorError::Waiting(wait));
-            }
-        }
+        self.waiting()?;
         let nlist = scheduled_lists(total, v) as usize;
         let rows = sample_size(v.training_sample_vectors);
         let engine = &members[0].1.engine;
@@ -350,8 +346,27 @@ impl Group {
             (&weights, held),
         );
         drop(reservation);
+        self.tried(&trained, v);
+        trained
+    }
+
+    /// `Waiting` until the wait a failed training set ends ([`Self::tried`]).
+    pub fn waiting(&self) -> Result<(), VectorError> {
+        match *lock(&self.failures) {
+            (_, Some(at)) => match at.checked_duration_since(Instant::now()) {
+                Some(wait) => Err(VectorError::Waiting(wait)),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    /// Counts how a training that held its share ended: a failure makes the next wait
+    /// `vector.trainer_interval` (at least 1 s), doubled for each failure in a row up to 64
+    /// times it; a success ends the waits; a stop changes nothing.
+    pub fn tried<T>(&self, trained: &Result<T, VectorError>, v: &VectorConfig) {
         let mut failures = lock(&self.failures);
-        *failures = match &trained {
+        *failures = match trained {
             Ok(_) => (0, None),
             Err(VectorError::Stopped) => *failures,
             Err(_) => {
@@ -360,7 +375,6 @@ impl Group {
                 (n, Some(Instant::now() + base * (1 << (n - 1).min(6))))
             }
         };
-        trained
     }
 
     /// Samples `members` by `weights`, trains version `max floor + 1` and installs it in every

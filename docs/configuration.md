@@ -354,7 +354,11 @@ The IVF/PQ index (ADR-0012), its Codebooks (ADR-0015) and how searches probe it 
   installs one shared version when none is installed, one was lost, the list-count schedule
   wants more lists, or new vectors drifted. `0s` leaves training to the caller
   (`VectorIndex::maintain`, or `train` and `install`): for embedders and tests; in the Server
-  no Codebook would ever be trained.
+  no Codebook would ever be trained. In the Server, the Node that trains a Collection's
+  Codebooks looks this often, and asks each Shard what it holds again after this interval
+  when the last ask found something new, twice as long for each ask in a row that found the
+  same, up to 64 times it: an idle Collection costs one call per Shard and vector definition
+  every 64 intervals (clustering design section 7.3).
 - `drift_retrain_ratio` must be above 1. The error is measured to the vector's list centroid or
   to its decoded code. Lower retrains sooner, at the cost of more training.
 - `drift_min_vectors` must be > 0. No ratio is reported below it, and the estimate halves its
