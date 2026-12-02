@@ -38,11 +38,19 @@ struct Copied {
 }
 
 fn entries(export: &ShardExport, d: Directory) -> Entries {
-    let scan = export.scan(d).map(|e| {
-        let (k, v) = e.unwrap();
-        (k.as_ref().to_vec(), v.as_ref().to_vec())
-    });
-    scan.collect()
+    let scan = |after: Option<&[u8]>| -> Entries {
+        let scan = export.scan(d, after).map(|e| {
+            let (k, v) = e.unwrap();
+            (k.as_ref().to_vec(), v.as_ref().to_vec())
+        });
+        scan.collect()
+    };
+    let all = scan(None);
+    // A scan begun past a key reads what follows it.
+    if let Some((first, _)) = all.first() {
+        assert_eq!(scan(Some(first)), all[1..], "{d:?}");
+    }
+    all
 }
 
 /// The frames from the export's Manifest's last Pack + 1 through its committed Seq.
@@ -86,7 +94,7 @@ fn import(
     let mut import = engine.import_shard(fs, dst, m.clone(), export.through())?;
     copy_files(src_root, m, dst);
     for d in Directory::ALL {
-        import.load_directory(d, export.scan(d))?;
+        import.load_directory(d, export.scan(d, None))?;
     }
     import.finish(frames(src, export).into_iter().map(Ok))
 }
@@ -744,7 +752,7 @@ fn measure_the_directory_copy() {
         .unwrap();
     for d in Directory::ALL {
         let (n, bytes) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let counted = export.scan(d).inspect(|e| {
+        let counted = export.scan(d, None).inspect(|e| {
             let (k, v) = e.as_ref().unwrap();
             n.fetch_add(1, Ordering::Relaxed);
             bytes.fetch_add(k.as_ref().len() + v.as_ref().len(), Ordering::Relaxed);

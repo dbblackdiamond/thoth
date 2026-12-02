@@ -7,7 +7,9 @@ use super::{active, LogError, Shard, ShardIdentity};
 use crate::fs::{Fs, FsError};
 use crate::manifest::{Manifest, ManifestDelta, ManifestStore, ReplicaRole};
 use fjall::{Keyspace, PersistMode, Readable};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thoth_format::{FileHeader, LogRecord};
@@ -23,7 +25,7 @@ const APPLIED: &[u8] = b"m";
 const LOG_CHUNK: usize = 1 << 20;
 
 /// A Shard's directory keyspaces, which a Move copies rather than rebuilds (design section 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Directory {
     /// The Operation directory, keyspace `ops`.
     Operation,
@@ -95,13 +97,17 @@ impl ShardExport {
         self.through
     }
 
-    /// The `directory` keyspace's entries through the snapshot, in key order, read as they
-    /// are consumed.
+    /// The `directory` keyspace's entries through the snapshot past the key `after` (none:
+    /// from its first), in key order, read as they are consumed: a scan cut off goes on from
+    /// the last key it read.
     pub fn scan(
         &self,
         directory: Directory,
+        after: Option<&[u8]>,
     ) -> impl Iterator<Item = Result<(impl AsRef<[u8]>, impl AsRef<[u8]>), LogError>> + '_ {
-        (self.snapshot.iter(self.keyspaces.of(directory)))
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        (self.snapshot)
+            .range::<&[u8], _>(self.keyspaces.of(directory), (from, Bound::Unbounded))
             .map(|g| g.into_inner().map_err(LogError::from))
     }
 
