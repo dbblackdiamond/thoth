@@ -22,15 +22,25 @@ pub type Answer = Pin<Box<dyn Future<Output = Result<Vec<u8>, CallError>> + Send
 pub trait Transport: Send + Sync {
     /// Sends `request` to the Node at `to`; resolves to its answer, or to why there is none.
     fn call(&self, to: &str, request: Vec<u8>) -> Answer;
+    /// Sends `request` over a connection made for this call alone, so that a connection made
+    /// before the Node's host stopped is never taken for the Node running: waits up to `wait`
+    /// for the connection, [`CallError::Unreachable`] past it, then up to `wait` again for the
+    /// answer, [`CallError::Unanswered`] past it.
+    fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> Answer;
 }
 
 /// Why a call has no answer.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CallError {
-    /// The Node was not reached, or its answer did not come back: a request that was lost on
-    /// the way back was served.
+    /// No connection to the Node was made: nothing listens at its address, or the address is not
+    /// reached or not resolved. The request was not served.
     #[error("Node `{0}` cannot be reached")]
     Unreachable(String),
+    /// A connection to the Node was made, so a process listens at its address, and no answer
+    /// came back: late, lost on the way back, or a status in its place, as the 503 of a Node
+    /// that does not serve yet. The request may have been served.
+    #[error("Node `{0}` was reached and did not answer")]
+    Unanswered(String),
     /// The Node refused the call: the two Nodes do not hold the same cluster key.
     #[error("Node `{0}` refused the call: the two Nodes do not hold the same cluster key")]
     Refused(String),
@@ -72,6 +82,8 @@ struct State {
     nodes: HashMap<String, (Option<blake3::Hash>, Handler)>,
     /// Pairs of Nodes that do not reach each other, either way.
     cut: HashSet<(String, String)>,
+    /// Tests only: how long a call over a new connection waits for its answer.
+    wait: Option<Duration>,
 }
 
 impl InMemoryNetwork {
@@ -81,6 +93,7 @@ impl InMemoryNetwork {
             faults,
             nodes: HashMap::new(),
             cut: HashSet::new(),
+            wait: None,
         })))
     }
 
@@ -118,6 +131,14 @@ impl InMemoryNetwork {
     /// Every partition ends.
     pub fn heal(&self) {
         self.state().cut.clear();
+    }
+
+    /// Tests only: a call over a new connection ([`Transport::call_fresh`]) waits `wait` for its
+    /// answer in place of the wait its caller gives, so a test of a late answer need not wait
+    /// out a recovery's 10 seconds; with `None`, the caller's again.
+    #[doc(hidden)]
+    pub fn set_wait(&self, wait: Option<Duration>) {
+        self.state().wait = wait;
     }
 
     /// The messages sent from now on befall `faults`.
@@ -168,15 +189,19 @@ impl Network for Keyed {
     }
 }
 
-/// A Node's transport on an [`InMemoryNetwork`].
+/// A Node's transport on an [`InMemoryNetwork`]. A Node is reached, as over a connection made,
+/// once its handler has the request: a request lost on the way, to a Node stopped or cut off,
+/// is unreachable; a late answer, or one lost on the way back, is unanswered. It keeps no
+/// connection, so every call is over a new one.
 struct InMemory {
     network: Arc<InMemoryNetwork>,
     from: String,
     key: Option<blake3::Hash>,
 }
 
-impl Transport for InMemory {
-    fn call(&self, to: &str, request: Vec<u8>) -> Answer {
+impl InMemory {
+    /// `request` to `to`, its answer waited for up to `wait` once the Node has it.
+    fn call_within(&self, to: &str, request: Vec<u8>, wait: Option<Duration>) -> Answer {
         let (network, from, to) = (Arc::clone(&self.network), self.from.clone(), to.to_owned());
         let key = self.key;
         Box::pin(async move {
@@ -187,12 +212,31 @@ impl Transport for InMemory {
             if held != key {
                 return Err(CallError::Refused(to));
             }
-            tokio::time::sleep(delay).await;
-            let answer = node(request).await;
-            let delay = network.send(&to, &from).ok_or_else(unreachable)?;
-            tokio::time::sleep(delay).await;
-            Ok(answer)
+            let unanswered = || CallError::Unanswered(to.clone());
+            let answer = async {
+                tokio::time::sleep(delay).await;
+                let answer = node(request).await;
+                let delay = network.send(&to, &from).ok_or_else(unanswered)?;
+                tokio::time::sleep(delay).await;
+                Ok(answer)
+            };
+            match wait.map(|wait| network.state().wait.unwrap_or(wait)) {
+                Some(wait) => {
+                    (tokio::time::timeout(wait, answer).await).unwrap_or_else(|_| Err(unanswered()))
+                }
+                None => answer.await,
+            }
         })
+    }
+}
+
+impl Transport for InMemory {
+    fn call(&self, to: &str, request: Vec<u8>) -> Answer {
+        self.call_within(to, request, None)
+    }
+
+    fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> Answer {
+        self.call_within(to, request, Some(wait))
     }
 }
 
@@ -291,6 +335,51 @@ mod tests {
             network.heal();
             assert_eq!(b.call("a", vec![3]).await, Ok(vec![3]));
             assert_eq!(a.call("c", vec![4]).await, unreachable("c"));
+        });
+    }
+
+    #[test]
+    fn a_call_tells_a_node_not_reached_from_one_reached_that_does_not_answer_in_time() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = InMemoryNetwork::new(1, Faults::default());
+            let (_, _) = (echo(&network, "b"), echo(&network, "slow"));
+            network.wrap("slow", |echo| {
+                Arc::new(move |request| {
+                    let echo = Arc::clone(&echo);
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_secs(11)).await;
+                        echo(request).await
+                    })
+                })
+            });
+            let a = network.transport("a");
+            let wait = Duration::from_secs(10);
+            assert_eq!(a.call_fresh("b", vec![1], wait).await, Ok(vec![1]));
+            // Reached, its answer past the wait: unanswered, once the wait is out.
+            let start = tokio::time::Instant::now();
+            let late = a.call_fresh("slow", vec![2], wait).await;
+            assert_eq!(late, Err(CallError::Unanswered("slow".into())));
+            assert_eq!(start.elapsed(), wait);
+            assert_eq!(a.call("slow", vec![3]).await, Ok(vec![3]));
+            // A test's own wait, in place of the caller's.
+            network.set_wait(Some(Duration::from_secs(1)));
+            let start = tokio::time::Instant::now();
+            assert!(a.call_fresh("slow", vec![4], wait).await.is_err());
+            assert_eq!(start.elapsed(), Duration::from_secs(1));
+            // Stopped, or cut off: not reached.
+            network.stop("b");
+            network.partition("a", "slow");
+            let unreachable = |node: &str| Err(CallError::Unreachable(node.to_owned()));
+            assert_eq!(a.call_fresh("b", vec![5], wait).await, unreachable("b"));
+            assert_eq!(
+                a.call_fresh("slow", vec![6], wait).await,
+                unreachable("slow")
+            );
         });
     }
 
