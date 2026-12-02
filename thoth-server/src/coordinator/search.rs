@@ -7,7 +7,7 @@
 //! the request. The empty search (no clause, no filter) draws a random set from each Shard
 //! instead, from a seed the token keeps. Through the transport (`shard_service`), each round is
 //! one call to each Node naming the Shards it answers for, and the rounds after the clauses go by
-//! DocKey; a search with a Shard on another Node takes no rescore yet.
+//! DocKey.
 use super::route::{locate, Route};
 use super::{ApiError, Coordinator, Held, SEARCHES_IN_FLIGHT};
 use crate::catalog::{Catalog, Collection};
@@ -15,10 +15,11 @@ use crate::codec::{rows, values, Codec, Document, VectorIn};
 use crate::filter::FilterIn;
 use crate::host::ShardHost;
 use crate::shard_ops::{self, Clauses};
-use crate::shard_service::FetchedPart;
+use crate::shard_service::{FetchedPart, ShardClient};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::sync::Arc;
 use thoth_engine::config::TextIndexConfig;
 use thoth_engine::hybrid::rrf;
@@ -298,18 +299,6 @@ fn rank(lists: &[ClauseLists], top_k: usize, rrf_k: u32) -> (Vec<(DocKey, f64)>,
 /// Each Shard's outcome of the clauses round, with the view that ranked it while one is kept.
 type Searched = Vec<Result<(Option<SearchView>, ClauseLists), ApiError>>;
 
-/// The keys of each Shard of `c` that has some, by its position, as the parts of a round by
-/// DocKey through the transport: their positions, and the parts by Shard.
-fn parts(
-    c: &Collection,
-    keys: Vec<Vec<DocKey>>,
-) -> (Vec<usize>, Vec<(ShardIdentity, Vec<DocKey>)>) {
-    (keys.into_iter().enumerate())
-        .filter(|(_, keys)| !keys.is_empty())
-        .map(|(at, keys)| (at, (c.identity(at), keys)))
-        .unzip()
-}
-
 /// The documents of a fetch's Revisions, with the fields and vectors the request returns.
 fn documents_of(
     codec: &Codec,
@@ -425,12 +414,6 @@ impl Coordinator {
         (codec, request, clauses, token): (&Arc<Codec>, &SearchRequest, &Clauses, Token),
     ) -> Result<SearchResults, ApiError> {
         let route = self.search_route(catalog, c)?;
-        if route.iter().any(|(node, _)| node.is_some()) && clauses.rescore.is_some() {
-            return Err(ApiError::ClusterUnavailable(format!(
-                "Collection `{}` has Shards on other Nodes, and a search with a `rescore` does not go between Nodes yet (thoth-ng-yyyx.36)",
-                c.name
-            )));
-        }
         // The Shards this Node answers for, a Shard found failed among them stopping it, and
         // their hosts, in order: every Shard's, by its position, when it answers for all.
         let ours: &[usize] = match route.first() {
@@ -504,49 +487,29 @@ impl Coordinator {
         let at_of: HashMap<u32, usize> = (c.shards.iter().enumerate())
             .map(|(at, s)| (s.shard_id, at))
             .collect();
-        // The rescore: each Shard scores its part of the fused window through the view that
-        // ranked it, or by key. MaxSim is absolute, so the Shards' scores merge as they are.
+        // The rescore: each Shard scores its part of the fused window, a round by key
+        // (`by_key`), here through the view that ranked it. MaxSim is absolute, so the Shards'
+        // scores merge as they are, whichever Node scored them.
         if clauses.rescore.is_some() {
             let mut keys: Vec<Vec<DocKey>> = vec![Vec::new(); views.len()];
             for (key, _) in &ranking {
                 keys[at_of[&key.origin_shard_id]].push(*key);
             }
+            let here = clauses.clone();
             let scored;
-            (views, scored) = match self.remote() {
-                Some(remote) => {
-                    let (ats, parts) = parts(c, keys);
-                    let scored = remote.rescore(clauses.clone(), parts).await?;
-                    (views, ats.into_iter().zip(scored).collect())
-                }
-                None => {
-                    // As one search too: one turn for every Shard's part.
-                    let (engine, shards, clauses) =
-                        (self.engine.clone(), shards.clone(), clauses.clone());
-                    let rescore = move || {
-                        let parts = (keys.into_iter().enumerate())
-                            .filter(|(_, keys)| !keys.is_empty())
-                            .map(|(at, keys)| (at, views[at].as_ref(), keys))
-                            .collect();
-                        let scored = engine.search_each(parts, |(at, view, keys)| {
-                            let (shard, clauses, keys) =
-                                (&shards[*at], clauses.clone(), keys.clone());
-                            let scored = match view {
-                                Some(view) => shard_ops::rescore(shard, view, clauses, keys),
-                                None => shard_ops::rescore_by_key(shard, clauses, keys),
-                            };
-                            (*at, scored)
-                        });
-                        (views, scored)
-                    };
-                    tokio::task::spawn_blocking(rescore)
-                        .await
-                        .map_err(internal)?
-                }
-            };
-            ranking.clear();
-            for (at, scored) in scored {
-                ranking.extend(scored.map_err(|e| self.failed(c, at, e))?);
-            }
+            (views, scored) = self
+                .by_key(
+                    (c, &route, &shards),
+                    keys,
+                    views,
+                    |client, parts, terms| client.rescore(clauses.clone(), parts, terms),
+                    move |shard, view, keys| match view {
+                        Some(view) => shard_ops::rescore(shard, view, here.clone(), keys),
+                        None => shard_ops::rescore_by_key(shard, here.clone(), keys),
+                    },
+                )
+                .await?;
+            ranking = scored.into_iter().flat_map(|(_, hits)| hits).collect();
             ranking.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             score_kind = "maxsim";
         }
@@ -674,16 +637,14 @@ impl Coordinator {
     /// The vector clause's rerank, once for a search of several Shards: their approximate
     /// candidates merged by code distance (comparable, the Collection's Shards sharing one
     /// Codebook, ADR-0015), the best `window` × `vector.rerank_factor` reranked, each into the
-    /// vector list of the Shard that found it: one call to each Node holding some, by key, all
-    /// at once; this Node's `shards` (those `route` gives it, in order) through the view that
-    /// found them or by key, in one turn. Reranked per Shard, a search read and scored that many
-    /// per Shard (thoth-ng-s2ev.2).
+    /// vector list of the Shard that found it, a round by key (`by_key`). Reranked per Shard, a
+    /// search read and scored that many per Shard (thoth-ng-s2ev.2).
     async fn rerank_once(
         &self,
         (c, route, shards): (&Collection, &Route, &[Arc<ShardHost>]),
         clauses: &Clauses,
         window: usize,
-        mut views: Vec<Option<SearchView>>,
+        views: Vec<Option<SearchView>>,
         lists: &mut [ClauseLists],
     ) -> Result<Vec<Option<SearchView>>, ApiError> {
         let mut best: Vec<(DocKey, f32)> = (lists.iter_mut())
@@ -701,7 +662,46 @@ impl Coordinator {
         for (key, _) in best {
             keys[at_of[&key.origin_shard_id]].push(key);
         }
-        let (mut sent, mut here) = (Vec::new(), Vec::new());
+        let here = clauses.clone();
+        let (views, reranked) = self
+            .by_key(
+                (c, route, shards),
+                keys,
+                views,
+                |client, parts, terms| client.rerank(clauses.clone(), parts, terms),
+                move |shard, view, keys| match view {
+                    Some(view) => shard_ops::rerank(shard, view, here.clone(), keys),
+                    None => shard_ops::rerank_by_key(shard, here.clone(), keys),
+                },
+            )
+            .await?;
+        for (at, hits) in reranked {
+            lists[at].vector.get_or_insert_default().extend(hits);
+        }
+        Ok(views)
+    }
+
+    /// A round by DocKey over `keys`, each Shard's by its position: one call, `send`, to each
+    /// Node holding some, carrying each of its Shards' Primary term, all at once; this Node's
+    /// part (`shards`, those `route` gives it, in order) by `here`, through the view that found
+    /// it or by key, as one search in one turn, started first. Each Shard's answer, by its
+    /// position; a Shard found failed here stops it. A Node not reached fails the round.
+    async fn by_key<'a, T, F>(
+        &'a self,
+        (c, route, shards): (&Collection, &'a Route, &[Arc<ShardHost>]),
+        mut keys: Vec<Vec<DocKey>>,
+        mut views: Vec<Option<SearchView>>,
+        send: impl Fn(&'a ShardClient, Vec<(ShardIdentity, Vec<DocKey>)>, Vec<u64>) -> F,
+        here: impl Fn(&ShardHost, Option<&SearchView>, Vec<DocKey>) -> Result<T, ApiError>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<(Vec<Option<SearchView>>, Vec<(usize, T)>), ApiError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<Vec<Result<T, ApiError>>, ApiError>>,
+    {
+        let (mut sent, mut local) = (Vec::new(), Vec::new());
         for (node, ats) in route {
             match node.as_ref().or(self.remote()) {
                 Some(client) => {
@@ -715,57 +715,50 @@ impl Coordinator {
                         .map(|at| (c.identity(*at), std::mem::take(&mut keys[*at])))
                         .collect();
                     let terms = ats.iter().map(|at| c.shards[*at].primary_term).collect();
-                    let rerank = client.rerank(clauses.clone(), parts, terms);
+                    let answer = send(client, parts, terms);
                     let ours = node.is_none();
-                    sent.push(async move { (ours, ats, rerank.await) });
+                    sent.push(async move { (ours, ats, answer.await) });
                 }
                 None => {
                     for (shard, at) in shards.iter().zip(ats) {
                         let keys = std::mem::take(&mut keys[*at]);
                         if !keys.is_empty() {
-                            here.push((*at, Arc::clone(shard), keys));
+                            local.push((*at, Arc::clone(shard), keys));
                         }
                     }
                 }
             }
         }
-        // This Node's part, started first: as one search, one turn for every Shard's part.
-        let task = (!here.is_empty()).then(|| {
-            let (engine, clauses) = (self.engine.clone(), clauses.clone());
-            let views = std::mem::take(&mut views);
+        let task = (!local.is_empty()).then(|| {
+            let (engine, views) = (self.engine.clone(), std::mem::take(&mut views));
             tokio::task::spawn_blocking(move || {
-                let parts = (here.into_iter())
+                let parts = (local.into_iter())
                     .map(|(at, shard, keys)| (at, shard, views[at].as_ref(), keys))
                     .collect();
-                let reranked = engine.search_each(parts, |(at, shard, view, keys)| {
-                    let (clauses, keys) = (clauses.clone(), keys.clone());
-                    let reranked = match view {
-                        Some(view) => shard_ops::rerank(shard, view, clauses, keys),
-                        None => shard_ops::rerank_by_key(shard, clauses, keys),
-                    };
-                    (*at, reranked)
+                let answers = engine.search_each(parts, |(at, shard, view, keys)| {
+                    (*at, here(shard, *view, keys.clone()))
                 });
-                (views, reranked)
+                (views, answers)
             })
         });
-        for (ours, ats, reranked) in join_all(sent).await {
-            for (at, hits) in ats.into_iter().zip(reranked?) {
-                let hits = hits.map_err(|e| match ours {
+        let mut answers = Vec::new();
+        for (ours, ats, answer) in join_all(sent).await {
+            for (at, answer) in ats.into_iter().zip(answer?) {
+                let answer = answer.map_err(|e| match ours {
                     true => self.failed(c, at, e),
                     false => e,
                 })?;
-                lists[at].vector.get_or_insert_default().extend(hits);
+                answers.push((at, answer));
             }
         }
         if let Some(task) = task {
-            let reranked;
-            (views, reranked) = task.await.map_err(|e| ApiError::Internal(e.to_string()))?;
-            for (at, hits) in reranked {
-                let hits = hits.map_err(|e| self.failed(c, at, e))?;
-                lists[at].vector.get_or_insert_default().extend(hits);
+            let answered;
+            (views, answered) = task.await.map_err(|e| ApiError::Internal(e.to_string()))?;
+            for (at, answer) in answered {
+                answers.push((at, answer.map_err(|e| self.failed(c, at, e))?));
             }
         }
-        Ok(views)
+        Ok((views, answers))
     }
 }
 
