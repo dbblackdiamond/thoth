@@ -610,6 +610,56 @@ fn an_import_refuses_a_shard_directory_a_gap_in_its_frames_and_a_missing_directo
     );
 }
 
+/// A Replica retired from an Engine (`Engine::retire_shard_keyspaces`) opens there again only
+/// once an import has copied it anew, over what a removal cut short left, after a restart too;
+/// one dropped (`Engine::remove_shard_keyspaces`) is claimed by no import, and stays dropped
+/// once retired.
+#[test]
+fn a_retired_replica_opens_again_only_once_imported_anew_and_a_dropped_one_never_does() {
+    let h = harness();
+    let src = h.open(unsynced_fs());
+    for i in 0..20 {
+        append(&src, &format!("op-{i}"), vec![put(&format!("k{i}"), b"v")]).unwrap();
+    }
+    settle(&src);
+    let export = src.export(MOVE).unwrap();
+    let c = copied(&src, &export);
+    let directories = h.root.with_file_name("directories");
+    let mut engine = Engine::open(&directories, h.config.clone()).unwrap();
+    let (fs, dst) = (unsynced_fs(), h.root.with_file_name("replica"));
+    import_copied(&c, &h.root, &engine, fs.clone(), &dst).unwrap();
+    let open = |engine: &Engine| engine.open_shard(fs.clone(), &dst, IDENTITY, h.clock.clone());
+    drop(open(&engine).unwrap());
+
+    // Retired, its files left as a removal cut between its keyspaces and its files leaves them:
+    // it does not open on them, nor after a restart; an import clears them and copies it anew.
+    engine.retire_shard_keyspaces(IDENTITY).unwrap();
+    assert!(dst.join("docs").exists());
+    assert!(matches!(open(&engine).err(), Some(LogError::Dropped(_))));
+    drop(engine);
+    engine = Engine::open(&directories, h.config.clone()).unwrap();
+    assert!(engine.retired(IDENTITY).unwrap());
+    assert!(matches!(open(&engine).err(), Some(LogError::Dropped(_))));
+    import_copied(&c, &h.root, &engine, fs.clone(), &dst).unwrap();
+    assert!(!engine.retired(IDENTITY).unwrap());
+    let replica = open(&engine).unwrap();
+    assert_eq!(
+        replica.get(b"k7").unwrap().unwrap().payload,
+        cbor_payload(b"v")
+    );
+    drop(replica);
+
+    // Retired, then dropped, then retired again: dropped for good, no import claims it.
+    engine.retire_shard_keyspaces(IDENTITY).unwrap();
+    engine.remove_shard_keyspaces(IDENTITY).unwrap();
+    engine.retire_shard_keyspaces(IDENTITY).unwrap();
+    assert!(!engine.retired(IDENTITY).unwrap());
+    let elsewhere = h.root.with_file_name("elsewhere");
+    let begun = engine.import_shard(fs.clone(), &elsewhere, c.manifest.clone(), c.through);
+    assert!(matches!(begun.err(), Some(LogError::Dropped(_))));
+    assert!(matches!(open(&engine).err(), Some(LogError::Dropped(_))));
+}
+
 /// Every key's Current revision: payload and put_seq.
 fn gets(shard: &Shard, keys: u64) -> Vec<Option<(Vec<u8>, u64)>> {
     let get = |k| shard.get(format!("pk-{k:03}").as_bytes()).unwrap();
@@ -620,7 +670,8 @@ fn gets(shard: &Shard, keys: u64) -> Vec<Option<(Vec<u8>, u64)>> {
 
 /// Criterion 5: a power cut at each step of an import, under each seed, leaves a directory
 /// that a later open either refuses as an unfinished import, which an import begun again
-/// clears and completes, or opens as the whole Shard.
+/// clears and completes, or opens as the whole Shard; so does one at each step of an import
+/// over what a Replica retired there left, its removal cut before its files.
 #[test]
 fn a_crash_at_each_step_of_an_import_leaves_no_shard_or_the_whole_shard() {
     let h = harness_with(search_config(64));
@@ -655,9 +706,12 @@ fn a_crash_at_each_step_of_an_import_leaves_no_shard_or_the_whole_shard() {
     ] {
         assert!(names.contains(p), "{p} in {names:?}");
     }
-    let cases: Vec<(String, u64, Option<u64>)> = points
+    let cases: Vec<(String, u64, Option<u64>, bool)> = points
         .iter()
-        .flat_map(|(p, nth)| [None, Some(1)].map(|seed| (p.clone(), *nth, seed)))
+        .flat_map(|(p, nth)| {
+            [(None, false), (Some(1), false), (None, true)]
+                .map(|(seed, retired)| (p.clone(), *nth, seed, retired))
+        })
         .collect();
     let (whole, refused) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let next = AtomicUsize::new(0);
@@ -665,9 +719,10 @@ fn a_crash_at_each_step_of_an_import_leaves_no_shard_or_the_whole_shard() {
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| {
-                while let Some((point, nth, seed)) = cases.get(next.fetch_add(1, Ordering::Relaxed))
+                while let Some((point, nth, seed, retired)) =
+                    cases.get(next.fetch_add(1, Ordering::Relaxed))
                 {
-                    let counter = match crash_case(&h, &c, &want, point, *nth, *seed) {
+                    let counter = match crash_case(&h, &c, &want, (point, *nth), *seed, *retired) {
                         true => &whole,
                         false => &refused,
                     };
@@ -679,17 +734,18 @@ fn a_crash_at_each_step_of_an_import_leaves_no_shard_or_the_whole_shard() {
     assert!(whole.into_inner() > 0 && refused.into_inner() > 0);
 }
 
-/// Imports `c` with a power cut at the `nth` `point`, then opens the directory on a new Engine
-/// over the same Database. Returns whether it opened whole without a second import.
+/// Imports `c` with a power cut at the `nth` `point`, `retired` over a copy of it retired from
+/// the Engine and left whole, then opens the directory on a new Engine over the same Database.
+/// Returns whether it opened whole without a second import.
 fn crash_case(
     h: &Harness,
     c: &Copied,
     want: &[Option<(Vec<u8>, u64)>],
-    point: &str,
-    nth: u64,
+    (point, nth): (&str, u64),
     seed: Option<u64>,
+    retired: bool,
 ) -> bool {
-    let what = format!("{point} #{nth}, entry seed {seed:?}");
+    let what = format!("{point} #{nth}, entry seed {seed:?}, retired {retired}");
     let dir = tempfile::tempdir().unwrap();
     let (dst, directories) = (dir.path().join("shard"), dir.path().join("directories"));
     let fault = Arc::new(match seed {
@@ -698,6 +754,12 @@ fn crash_case(
     });
     fault.arm_crash_point_at(point, nth);
     let engine = Engine::open(&directories, h.config.clone()).unwrap();
+    if retired {
+        import_copied(c, &h.root, &engine, unsynced_fs(), &dst).unwrap();
+        let opened = engine.open_shard(unsynced_fs(), &dst, IDENTITY, h.clock.clone());
+        drop(opened.unwrap());
+        engine.retire_shard_keyspaces(IDENTITY).unwrap();
+    }
     let r = import_copied(c, &h.root, &engine, fault.clone(), &dst);
     assert!(r.is_err() && fault.crashed(), "{what}: {r:?}");
     drop(engine);
@@ -708,6 +770,11 @@ fn crash_case(
     let (shard, whole) = match open() {
         Ok(shard) => (shard, true),
         Err(LogError::Importing(_)) => {
+            import_copied(c, &h.root, &engine, fs.clone(), &dst).unwrap();
+            (open().unwrap(), false)
+        }
+        // Cut before the import lifted the retired mark.
+        Err(LogError::Dropped(_)) if retired => {
             import_copied(c, &h.root, &engine, fs.clone(), &dst).unwrap();
             (open().unwrap(), false)
         }

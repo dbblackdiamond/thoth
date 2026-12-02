@@ -678,11 +678,6 @@ fn simulate(seed: u64, moves: bool) -> usize {
     };
     network.set_faults(lossy);
     let (mut model, mut written, mut restarts) = (Model::default(), 0, 0);
-    // By Shard, the Nodes it was ever placed on: no Move goes back to one (clustering design
-    // section 15).
-    let catalog = same(&nodes);
-    let c = catalog.collection(1, "articles").unwrap().clone();
-    let mut visited: Vec<BTreeSet<Uuid>> = c.shards.iter().map(|s| s.placement.clone()).collect();
     let mut started = 0;
     let rt = runtime();
     for step in 0..STEPS {
@@ -726,8 +721,9 @@ fn simulate(seed: u64, moves: bool) -> usize {
                 network.partition(&ids[a], &ids[b]);
             }
             90..=95 => network.heal(),
-            // A Move of a random Shard to a Node it never was on, or the Move listed cancelled,
-            // through a random Node.
+            // A Move of a random Shard to a random Node, back to one it left or one a Move of it
+            // cancelled or abandoned left too, or the Move listed cancelled, through a random
+            // Node.
             100.. => {
                 let (at, n) = (rng.below(3) as usize, rng.below(3) as usize);
                 let to = Uuid::parse_str(&ids[rng.below(3) as usize]).unwrap();
@@ -741,15 +737,13 @@ fn simulate(seed: u64, moves: bool) -> usize {
                         let _ = rt.block_on(coordinator.abort_move(m.id));
                     }
                     Some(_) => {}
-                    None if !visited[at].contains(&to) => {
-                        visited[at].insert(to);
+                    None => {
                         let shard = c.shards[at].shard_id;
                         let _ = rt.block_on(coordinator.start_move(c.id, shard, to));
                         let catalog = coordinator.catalog();
                         let s = &catalog.collection(1, "articles").unwrap().shards[at];
                         started += s.moving.as_ref().is_some_and(|m| m.destination == to) as usize;
                     }
-                    None => {}
                 }
             }
             // A Node stops, the first time cleanly and the second by a power cut, and starts
