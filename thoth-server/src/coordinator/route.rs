@@ -299,6 +299,10 @@ impl Coordinator {
                 bytes: ciborium::Value::Bytes(bytes),
             });
         }
+        if let ShardRequest::MoveProgress { move_id, .. } = request {
+            let progress = self.move_progress(move_id);
+            return Ok(ShardResponse::MoveProgress { progress });
+        }
         let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());
         let _slot = (!named.is_empty())
             .then(|| self.search_slot())

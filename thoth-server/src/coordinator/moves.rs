@@ -125,7 +125,9 @@ impl Coordinator {
     /// before and refuses every later Batch, the engine's own included, and the visibility
     /// worker resolves no Delete job (CL7), while gets and searches read on. It takes the
     /// retention pin the Move's id names. Without one, the Replica the Catalog names the Primary
-    /// Replica takes writes again. Every pin no Move from here names is released.
+    /// Replica takes writes again, under the Catalog's Primary term, which an abort raised past
+    /// the one a hand-over took. A Primary term is never lowered: a source handed over keeps the
+    /// one it took. Every pin no Move from here names is released.
     fn hold_move(&self, catalog: &Catalog, s: &ShardRange, shard: &Shard) -> Result<(), String> {
         let here = self.node_id();
         let moving = s.moving.as_ref().filter(|m| m.source == here);
@@ -133,13 +135,18 @@ impl Coordinator {
             Some(_) => Some(ReplicaRole::SecondaryReplica),
             None => holds_primary(catalog, s, here).then_some(ReplicaRole::PrimaryReplica),
         };
-        if let Some(role) = role.filter(|role| *role != shard.replica().role) {
-            let replica = ReplicaState {
-                role,
-                primary_term: s.primary_term,
-            };
+        let held = shard.replica();
+        let replica = role.map(|role| ReplicaState {
+            role,
+            primary_term: s.primary_term.max(held.primary_term),
+        });
+        if let Some(replica) = replica.filter(|r| *r != held) {
             let set = block_on(shard.set_replica(replica));
-            set.map_err(|e| format!("making it a {role:?}: {e}"))?;
+            set.map_err(|e| format!("making it a {:?}: {e}", replica.role))?;
+            if moving.is_some() {
+                let cut = self.fs.crash_point("move.frozen");
+                cut.map_err(|e| format!("after freezing it: {e}"))?;
+            }
         }
         let holder = moving.map(Move::holder);
         let pins = shard.retention_pins();
@@ -197,19 +204,36 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
     use thoth_engine::fs::{FaultFs, Fs, RealFs};
-    use thoth_engine::log::{importing, metric_names, Appended, Engine};
+    use thoth_engine::log::{importing, metric_names, Appended, Engine, Revision};
     use thoth_engine::search::{FieldBoost, TextQuery};
     use thoth_engine::telemetry::Telemetry;
-    use thoth_format::{DocKey, RecordBody};
+    use thoth_format::{DocKey, LogRecord, RecordBody};
     use tower::ServiceExt;
 
     const MANAGEMENT: &str = "management-key";
     const DOCUMENT: &str = "document-key";
 
+    /// A Move whose destination makes no progress for this long is abandoned: in these tests,
+    /// never, but where one says otherwise.
+    const NEVER: Duration = Duration::from_secs(600);
+
     /// A Node over `dir` on `network`, holding the tests' cluster key, whose active logs seal
     /// within a moment.
     fn open(dir: &Path, network: &Arc<InMemoryNetwork>) -> Arc<Coordinator> {
-        Coordinator::open_on(Arc::new(RealFs), &config(dir), Arc::clone(network)).unwrap()
+        open_as(Arc::new(RealFs), dir, network, NEVER)
+    }
+
+    /// [`open`], its files through `fs`; while it leads, a Move whose destination makes no
+    /// progress for `stall` is abandoned.
+    fn open_as(
+        fs: Arc<dyn Fs>,
+        dir: &Path,
+        network: &Arc<InMemoryNetwork>,
+        stall: Duration,
+    ) -> Arc<Coordinator> {
+        let mut config = config(dir);
+        config.server.move_stall_timeout = stall;
+        Coordinator::open_on(fs, &config, Arc::clone(network)).unwrap()
     }
 
     /// [`open`], its files through `fs` and its calls to the other Nodes through `tap`.
@@ -625,10 +649,10 @@ mod tests {
     /// A Batch of Shard 0 acknowledged: its Op id, its mutations and the Ack.
     type Acked = (Vec<u8>, Vec<RecordBody>, Appended);
 
-    /// A Move's two Nodes. A leads and holds both Shards of `notes`; B, its files through `fs`
-    /// and its calls to A through `tap`, has joined. Shard 0 holds `pks`, three Batches written
-    /// on A, one deleting, each acknowledged; A has sealed and indexed them, and holds a fourth
-    /// in its log.
+    /// A Move's two Nodes. A leads and holds both Shards of `notes`, abandoning a Move that makes
+    /// no progress for `stall`; B, its calls to A through `tap`, has joined; each Node's files go
+    /// through its `fs`. Shard 0 holds `pks`, three Batches written on A, one deleting, each
+    /// acknowledged; A has sealed and indexed them, and holds a fourth in its log.
     struct Moving {
         rt: tokio::runtime::Runtime,
         a: Arc<Coordinator>,
@@ -641,14 +665,15 @@ mod tests {
     fn moving(
         dirs: &[tempfile::TempDir],
         network: &Arc<InMemoryNetwork>,
-        fs: Arc<dyn Fs>,
+        [fs_a, fs]: [Arc<dyn Fs>; 2],
         tap: &Arc<Tap>,
+        stall: Duration,
     ) -> Moving {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let a = open(dirs[0].path(), network);
+        let a = open_as(fs_a, dirs[0].path(), network, stall);
         let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
         let decl = serde_json::from_value(decl).unwrap();
         rt.block_on(a.create_collection("default", decl)).unwrap();
@@ -741,7 +766,13 @@ mod tests {
         tap.hand_over_held.store(true, Ordering::SeqCst);
         let Moving {
             rt, a, b, c, pks, ..
-        } = moving(&dirs, &network, Arc::new(RealFs), &tap);
+        } = moving(
+            &dirs,
+            &network,
+            [Arc::new(RealFs), Arc::new(RealFs)],
+            &tap,
+            NEVER,
+        );
         let notes = "/v1/tenants/default/collections/notes";
         let staying = (0..).map(|i| format!("doc-{i}"));
         let staying = staying.filter(|pk| c.shard_of(pk.as_bytes()) == 1);
@@ -820,7 +851,13 @@ mod tests {
         *tap.corrupt.lock().unwrap() = Some(".pack".into());
         tap.corrupt_part.store(true, Ordering::SeqCst);
         tap.hand_over_held.store(true, Ordering::SeqCst);
-        let moving = moving(&dirs, &network, Arc::new(RealFs), &tap);
+        let moving = moving(
+            &dirs,
+            &network,
+            [Arc::new(RealFs), Arc::new(RealFs)],
+            &tap,
+            NEVER,
+        );
         let Moving { rt, a, b, c, .. } = &moving;
         let (ida, idb, identity) = (a.node_id(), b.node_id(), c.identity(0));
         let source = a.service.shard(identity).unwrap();
@@ -966,7 +1003,13 @@ mod tests {
         let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
         let tap = Arc::new(Tap::default());
         tap.hand_over_held.store(true, Ordering::SeqCst);
-        let moving = moving(&dirs, &network, fault.clone(), &tap);
+        let moving = moving(
+            &dirs,
+            &network,
+            [Arc::new(RealFs), fault.clone()],
+            &tap,
+            NEVER,
+        );
         let Moving { rt, a, b, c, .. } = moving;
         let identity = c.identity(0);
         fault.arm_crash_point_at(point, fault.crash_point_hits(point) + nth);
@@ -1033,7 +1076,13 @@ mod tests {
         // A's answer to the hand-over reaches B 3 s late: meanwhile A serves the Shard no more,
         // and no Catalog names B.
         tap.hand_over_late.store(3_000, Ordering::SeqCst);
-        let moving = moving(&dirs, &network, Arc::new(RealFs), &tap);
+        let moving = moving(
+            &dirs,
+            &network,
+            [Arc::new(RealFs), Arc::new(RealFs)],
+            &tap,
+            NEVER,
+        );
         let Moving {
             rt,
             a,
@@ -1297,5 +1346,475 @@ mod tests {
             assert!(!db.keyspace_exists(&identity.keyspace_name(directory)));
             assert!(db.keyspace_exists(&c.identity(1).keyspace_name(directory)));
         }
+    }
+
+    /// Where Shard 0 of `c` stands on A, its source: each of `pks`' Revision and its log's end.
+    fn held_by_a(a: &Coordinator, c: &Collection, pks: &[String]) -> (Vec<Option<Revision>>, u64) {
+        let source = a.service.shard(c.identity(0)).unwrap();
+        let get = |pk: &String| shard_ops::get(&source, pk.as_bytes()).unwrap();
+        (pks.iter().map(get).collect(), source.shard.committed_seq())
+    }
+
+    /// Checks that the Shard `identity`'s Replica `shard`, the Primary Replica under
+    /// `primary_term`, holds every Revision of `before` and every Op id of `acked` with its Ack,
+    /// and as its only Primary term marker past `through` that of `primary_term`.
+    fn holds_the_shard(
+        rt: &tokio::runtime::Runtime,
+        shard: &ShardHost,
+        primary_term: u64,
+        (pks, before, through): (&[String], &[Option<Revision>], u64),
+        acked: &[Acked],
+        what: &str,
+    ) {
+        let primary = ReplicaState {
+            role: ReplicaRole::PrimaryReplica,
+            primary_term,
+        };
+        assert_eq!(shard.shard.replica(), primary, "{what}");
+        assert!(shard.shard.retention_pins().is_empty(), "{what}");
+        let records = shard.shard.ship_log(through + 1, u64::MAX).unwrap();
+        let markers: Vec<_> = (records.iter().map(|r| &r.body))
+            .filter(|b| matches!(b, RecordBody::PrimaryTermMarker { .. }))
+            .collect();
+        let marker = RecordBody::PrimaryTermMarker { primary_term };
+        assert_eq!(markers, [&marker], "{what}");
+        for (pk, was) in pks.iter().zip(before) {
+            let got = shard_ops::get(shard, pk.as_bytes()).unwrap();
+            assert_eq!(&got, was, "{what}: {pk}");
+        }
+        let wait = Duration::from_secs(5);
+        for (op_id, mutations, appended) in acked {
+            let again =
+                shard_ops::append(shard, primary_term, op_id.clone(), mutations.clone(), wait);
+            let again = rt.block_on(again).unwrap();
+            assert!(
+                again.deduped && again.ack == appended.ack,
+                "{what}: {op_id:?}"
+            );
+        }
+    }
+
+    /// Checks that the Move of Shard 0 of `c` from A to B ended handed over, on both Nodes: B
+    /// alone placed, the Primary Replica under the next Primary term, its Replica holding the
+    /// Shard as A held it ([`holds_the_shard`]); nothing of the Shard left on A, nor of the copy
+    /// on B.
+    fn ended_on_b(
+        rt: &tokio::runtime::Runtime,
+        [a, b]: [&Arc<Coordinator>; 2],
+        (c, pks, acked): (&Collection, &[String], &[Acked]),
+        (before, through): (&[Option<Revision>], u64),
+        what: &str,
+    ) {
+        let (identity, term, idb) = (c.identity(0), c.shards[0].primary_term, b.node_id());
+        let only_b = BTreeSet::from([idb]);
+        eventually(what, || {
+            [a, b].iter().all(|n| {
+                let catalog = n.catalog();
+                let s = &catalog.collections[0].shards[0];
+                s.moving.is_none() && s.placement == only_b
+            })
+        });
+        let catalog = a.catalog();
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(
+            (s.primary_replica, s.primary_term, &s.in_sync),
+            (Some(idb), term + 1, &only_b),
+            "{what}"
+        );
+        let a_root = a.shard_root(c.id, s.shard_id);
+        eventually(what, || {
+            a.service.shard(identity).is_err() && !a_root.exists()
+        });
+        let replica = b.service.shard(identity).unwrap();
+        let held = (pks, before, through);
+        holds_the_shard(rt, &replica, term + 1, held, acked, what);
+        let b_root = b.shard_root(c.id, s.shard_id);
+        assert!(!importing(&RealFs, &b_root).unwrap(), "{what}");
+        assert!(lock(&a.exports).is_empty(), "{what}");
+        assert!(a.not_open().is_empty() && b.not_open().is_empty(), "{what}");
+    }
+
+    /// A Move of Shard 0 from A, its source and the Leader, to B, the Node `cut` (0 for A, 1 for
+    /// B) cut at the `nth` `point` from the Move's start; then that Node restarts on what the cut
+    /// left. Whatever the step, the Move ends handed over ([`ended_on_b`]): its start made again
+    /// when the cut left it uncommitted, as a client does, and every other step resumed from the
+    /// Catalog's record of it.
+    fn move_cut_then_restart(cut: usize, point: &str, nth: u64) {
+        let what = format!("{} cut at {point} #{nth}", ["A", "B"][cut]);
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let tap = Arc::new(Tap::default());
+        let fs = |at: usize| -> Arc<dyn Fs> {
+            match at == cut {
+                true => fault.clone(),
+                false => Arc::new(RealFs),
+            }
+        };
+        let Moving {
+            rt,
+            mut a,
+            mut b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs, &network, [fs(0), fs(1)], &tap, NEVER);
+        let shard_id = c.shards[0].shard_id;
+        let (before, through) = held_by_a(&a, &c, &pks);
+        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + nth);
+        // Not answered when the cut leaves the start uncommitted.
+        let _ = rt.block_on(a.start_move(c.id, shard_id, b.node_id()));
+        eventually(&what, || fault.crashed());
+        match cut {
+            0 => {
+                stop(a);
+                a = open_as(fault.recover(), dirs[0].path(), &network, NEVER);
+            }
+            _ => {
+                stop(b);
+                b = open_tapped(fault.recover(), dirs[1].path(), &network, &tap);
+            }
+        }
+        let catalog = a.catalog();
+        let s = &catalog.collections[0].shards[0];
+        if s.moving.is_none() && s.primary_replica == Some(a.node_id()) {
+            rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+                .unwrap();
+        }
+        let checked = (&c, &pks[..], &acked[..]);
+        ended_on_b(&rt, [&a, &b], checked, (&before, through), &what);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_move_cut_at_each_step_on_its_source_finishes_once_the_source_restarts() {
+        // The start's Raft log write (A leads, the only voter: uncommitted); the freeze, before
+        // and once published; the pin; the copy's record (uncommitted); the hand-over's fence,
+        // before and once published, unanswered; the hand-over's record (uncommitted); the
+        // retire, the Replica's keyspaces removed and not its files, which A's start finishes.
+        for (point, nth) in [
+            ("catalog.synced", 1),
+            ("replica.fenced", 1),
+            ("move.frozen", 1),
+            ("catalog.synced", 2),
+            ("replica.fenced", 2),
+            ("hand_over.fenced", 1),
+            ("catalog.synced", 3),
+            ("retire.keyspaces_removed", 1),
+        ] {
+            move_cut_then_restart(0, point, nth);
+        }
+    }
+
+    #[test]
+    fn a_move_cut_at_each_step_on_its_destination_finishes_once_the_destination_restarts() {
+        // The start's Raft log write; the copy's last step; the copy recorded, its Replica not
+        // open; the promotion, its marker written and the role not published, then published,
+        // unrecorded; the hand-over recorded, the source not retired; the source retired.
+        for (point, nth) in [
+            ("catalog.synced", 1),
+            ("import.unmarked", 1),
+            ("move.committed", 1),
+            ("replica.fenced", 1),
+            ("hand_over.promoted", 1),
+            ("move.committed", 2),
+            ("move.committed", 3),
+        ] {
+            move_cut_then_restart(1, point, nth);
+        }
+    }
+
+    #[test]
+    fn a_move_whose_source_leads_and_is_cut_at_its_hand_over_finishes_under_another_leader() {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [fault.clone(), Arc::new(RealFs)];
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs[..2], &network, fs, &tap, NEVER);
+        // A third Node joins: three voters, so a Leader is elected without A.
+        let third = open(dirs[2].path(), &network);
+        rt.block_on(third.join(a.node_id().to_string())).unwrap();
+        eventually("three voters", || {
+            a.catalog().nodes.values().filter(|n| n.voter).count() == 3
+        });
+        let (ida, shard_id) = (a.node_id(), c.shards[0].shard_id);
+        let (before, through) = held_by_a(&a, &c, &pks);
+        let point = "hand_over.fenced";
+        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+        rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+            .unwrap();
+        eventually("A is cut at its hand-over", || fault.crashed());
+        stop(a);
+        // B or the third Node leads; the Move waits for its source.
+        eventually("another Node leads", || {
+            [&b, &third].iter().all(|n| {
+                let leader = n.catalog.leader();
+                leader.is_some_and(|l| l != ida)
+            })
+        });
+        let catalog = b.catalog();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s
+            .moving
+            .as_ref()
+            .is_some_and(|m| m.step == MoveStep::CatchUp));
+        let a = open_as(fault.recover(), dirs[0].path(), &network, NEVER);
+        let checked = (&c, &pks[..], &acked[..]);
+        let what = "A cut at its hand-over while it led";
+        ended_on_b(&rt, [&a, &b], checked, (&before, through), what);
+        stop(third);
+        stop(b);
+        stop(a);
+    }
+
+    /// The Move of Shard 0 of `c` that `node`'s Catalog lists.
+    fn listed(node: &Coordinator) -> Option<Move> {
+        node.catalog().collections[0].shards[0].moving.clone()
+    }
+
+    /// Checks that a Move of Shard 0 of `c` from A to B left nothing behind once abandoned, on
+    /// both Nodes: A alone placed, the Primary Replica under `primary_term`, taking writes, its
+    /// pin released and its copy let go; B holding nothing of the Shard.
+    fn abandoned(
+        rt: &tokio::runtime::Runtime,
+        [a, b]: [&Arc<Coordinator>; 2],
+        c: &Collection,
+        (move_id, primary_term): (u64, u64),
+        what: &str,
+    ) {
+        let (identity, ida) = (c.identity(0), a.node_id());
+        let only_a = BTreeSet::from([ida]);
+        eventually(what, || {
+            [a, b].iter().all(|n| {
+                let catalog = n.catalog();
+                let s = &catalog.collections[0].shards[0];
+                s.moving.is_none() && s.placement == only_a
+            })
+        });
+        let catalog = a.catalog();
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(
+            (s.primary_replica, s.primary_term, &s.in_sync),
+            (Some(ida), primary_term, &only_a),
+            "{what}"
+        );
+        let source = a.service.shard(identity).unwrap();
+        let primary = ReplicaState {
+            role: ReplicaRole::PrimaryReplica,
+            primary_term,
+        };
+        assert_eq!(source.shard.replica(), primary, "{what}");
+        assert!(source.shard.retention_pins().is_empty(), "{what}");
+        let b_root = b.shard_root(c.id, s.shard_id);
+        assert!(!lock(&a.exports).contains_key(&move_id), "{what}");
+        eventually(what, || {
+            b.service.shard(identity).is_err() && !b_root.exists() && lock(&b.bootstraps).is_empty()
+        });
+        // Through either Node, a write to the Shard is taken again.
+        let notes = "/v1/tenants/default/collections/notes";
+        let mut pk = (0..).map(|i| format!("after-{move_id}-{i}"));
+        let pk = pk.find(|pk| c.shard_of(pk.as_bytes()) == 0).unwrap();
+        for node in [a, b] {
+            let (path, body) = (
+                format!("{notes}/documents/{pk}"),
+                json!({ "fields": { "title": pk } }),
+            );
+            let api = routers(node).0;
+            let (status, body) = rt.block_on(call(&api, Some(DOCUMENT), ("PUT", &path), body));
+            assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        }
+        assert!(a.not_open().is_empty() && b.not_open().is_empty(), "{what}");
+    }
+
+    #[test]
+    fn a_move_cancelled_before_its_hand_over_leaves_its_source_the_primary_replica_and_nothing_of_it_on_either_node(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        // Each chunk B reads reaches it late: it is cancelled while it copies.
+        tap.slow.store(300, Ordering::SeqCst);
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs[..2], &network, fs, &tap, NEVER);
+        let (identity, shard_id) = (c.identity(0), c.shards[0].shard_id);
+        let term = c.shards[0].primary_term;
+        let cancel = |node: &Arc<Coordinator>, key, move_id: u64| {
+            let path = format!("/cluster/moves/{move_id}");
+            rt.block_on(call(&routers(node).1, key, ("DELETE", &path), Value::Null))
+        };
+
+        // At its bootstrap, B part way through the copy: the call takes a management key; the
+        // Move leaves the Catalog with B, and A is the Primary Replica under the same Primary
+        // term, its log as it was, B's copy removed.
+        let through = held_by_a(&a, &c, &pks).1;
+        rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+            .unwrap();
+        let first = listed(&a).unwrap();
+        let b_root = b.shard_root(c.id, shard_id);
+        eventually("B copies", || !tap.reads.lock().unwrap().is_empty());
+        assert!(importing(&RealFs, &b_root).unwrap());
+        assert_eq!(cancel(&b, None, first.id).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            cancel(&b, Some(DOCUMENT), first.id).0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, listing) = cancel(&b, Some(MANAGEMENT), first.id);
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert_eq!(
+            listing["collections"][0]["shards"][0]["moving"],
+            Value::Null
+        );
+        abandoned(
+            &rt,
+            [&a, &b],
+            &c,
+            (first.id, term),
+            "cancelled at its bootstrap",
+        );
+        let (status, body) = cancel(&a, Some(MANAGEMENT), first.id);
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let source = a.service.shard(identity).unwrap();
+        let records = source.shard.ship_log(through + 1, u64::MAX).unwrap();
+        let marked = |r: &LogRecord| matches!(r.body, RecordBody::PrimaryTermMarker { .. });
+        assert!(!records.iter().any(marked));
+        drop(source);
+
+        // At its catch-up, to a third Node, once A handed over, its answer late: A is the
+        // Primary Replica again under a Primary term two above the Shard's, past the one it
+        // took, and the destination, which the Catalog no longer lists when the answer comes,
+        // is never made the Primary Replica. (B, which removed the Shard's identity, is not
+        // moved to again: docs/clustering-design.md section 15.)
+        tap.slow.store(0, Ordering::SeqCst);
+        tap.hand_over_late.store(3_000, Ordering::SeqCst);
+        let third = open_tapped(Arc::new(RealFs), dirs[2].path(), &network, &tap);
+        rt.block_on(third.join(a.node_id().to_string())).unwrap();
+        let (before, through) = held_by_a(&a, &c, &pks);
+        rt.block_on(a.start_move(c.id, shard_id, third.node_id()))
+            .unwrap();
+        let second = listed(&a).unwrap();
+        assert!(second.id > first.id);
+        let fence = ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: term + 1,
+        };
+        eventually("A hands the Shard over", || {
+            (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
+        });
+        let (status, listing) = cancel(&a, Some(MANAGEMENT), second.id);
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        let waited = Instant::now();
+        while waited.elapsed() < Duration::from_secs(5) {
+            if let Ok(replica) = third.service.shard(identity) {
+                assert_eq!(replica.shard.replica().role, ReplicaRole::SecondaryReplica);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let what = "cancelled at its catch-up, handed over";
+        abandoned(&rt, [&a, &third], &c, (second.id, term + 2), what);
+        let source = a.service.shard(identity).unwrap();
+        // Its Primary term marker is the first record past its log of before.
+        let records = source.shard.ship_log(through + 1, u64::MAX).unwrap();
+        let marker = RecordBody::PrimaryTermMarker {
+            primary_term: term + 2,
+        };
+        assert_eq!(records[1].body, marker, "{what}");
+        let wait = Duration::from_secs(5);
+        for (op_id, mutations, appended) in &acked {
+            let again =
+                shard_ops::append(&source, term + 2, op_id.clone(), mutations.clone(), wait);
+            let again = rt.block_on(again).unwrap();
+            assert!(
+                again.deduped && again.ack == appended.ack,
+                "{what}: {op_id:?}"
+            );
+        }
+        for (pk, was) in pks.iter().zip(&before) {
+            let got = shard_ops::get(&source, pk.as_bytes()).unwrap();
+            assert_eq!(&got, was, "{what}: {pk}");
+        }
+        drop(source);
+        stop(third);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_move_whose_destination_is_lost_after_its_promotion_is_abandoned_once_it_stalls_and_the_destination_removes_its_copy_at_its_return(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let tap = Arc::new(Tap::default());
+        // A, the Leader, abandons a Move that makes no progress for 3 s.
+        let stall = Duration::from_secs(3);
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), fault.clone()];
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs, &network, fs, &tap, stall);
+        let (identity, shard_id, term) = (
+            c.identity(0),
+            c.shards[0].shard_id,
+            c.shards[0].primary_term,
+        );
+        let (before, through) = held_by_a(&a, &c, &pks);
+        // B is cut once its Replica is the Primary Replica under the next Primary term, before
+        // the Catalog records it, and stays down: A was handed over and fenced under that term.
+        let point = "hand_over.promoted";
+        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+        rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+            .unwrap();
+        let m = listed(&a).unwrap();
+        eventually("B is cut", || fault.crashed());
+        stop(b);
+        let fence = ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: term + 1,
+        };
+        assert_eq!(a.service.shard(identity).unwrap().shard.replica(), fence);
+
+        // Abandoned by A, the Primary Replica again under a Primary term two above, which its
+        // marker opens past its log of before; it holds the Shard as it did.
+        let only_a = BTreeSet::from([a.node_id()]);
+        eventually("the Move is abandoned", || {
+            let catalog = a.catalog();
+            let s = &catalog.collections[0].shards[0];
+            s.moving.is_none() && s.placement == only_a
+        });
+        let source = a.service.shard(identity).unwrap();
+        let held = (&pks[..], &before[..], through);
+        let what = "abandoned once stalled";
+        // Its reconcile makes it the Primary Replica, then releases the pin.
+        eventually(what, || source.shard.retention_pins().is_empty());
+        holds_the_shard(&rt, &source, term + 2, held, &acked, what);
+        drop(source);
+        assert!(!lock(&a.exports).contains_key(&m.id), "{what}");
+
+        // B returns: its reconcile removes the Replica it had promoted, which no Catalog named,
+        // and nothing of the Move is left on either Node.
+        let b = open_tapped(fault.recover(), dirs[1].path(), &network, &tap);
+        abandoned(&rt, [&a, &b], &c, (m.id, term + 2), what);
+        stop(b);
+        stop(a);
     }
 }
