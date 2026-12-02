@@ -194,7 +194,7 @@ The immutable per-Replica composition of canonical files, Index generations, a V
 _Avoid_: Metadata file, superblock
 
 **Pin**:
-A reader's, job's or replica's hold on a Manifest and the files it references; nothing pinned is garbage-collected. A reader's pin lives in memory; a retention pin is durable, kept in the Manifest under its holder's name until the Shard releases it, as a Move's bootstrap needs.
+A reader's, job's or replica's hold on a Manifest and the files it references; nothing pinned is garbage-collected. A reader's pin lives in memory; a retention pin is durable, kept in the Manifest under its holder's name until the Shard releases it, as a Move's bootstrap needs, and holds compaction back past its Seq, which follows what the Move's destination holds once the source ships its log.
 _Avoid_: Lock, lease
 
 **Seal**:
@@ -278,11 +278,11 @@ The state of a Replica that copies its Shard's Canonical log and is not in the I
 _Avoid_: Learner, lagging, out of sync
 
 **Move**:
-Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves. The Catalog lists it on its Shard, under the id the change that starts it assigns and with its step, so a restarted Node takes it up where it stands; its source's retention pin is held under that id for as long as the Catalog lists it.
+Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves, its writes included but for the Hand-over. The Catalog lists it on its Shard, under the id the change that starts it assigns and with its step, so a restarted Node takes it up where it stands; its source's retention pin is held under that id for as long as the Catalog lists it.
 _Avoid_: Relocation, migration, rebalance (that is a policy that triggers Moves)
 
 **Hand-over**:
-The step of a Move at which its source stops serving the Shard's writes and gets, for good, and one Catalog change makes the destination the Primary Replica under the next Primary term. A write or a get that meets it waits briefly at the Coordinator that routed it, or is refused with `Retry-After`.
+The step of a Move at which its source stops serving the Shard's writes and gets, for good, ships the destination the tail of its log, and one Catalog change makes the destination the Primary Replica under the next Primary term. It is the only step of a Move at which the Shard's writes wait: one that meets it waits briefly at the Coordinator that routed it, or is refused with `Retry-After`.
 _Avoid_: Handoff, cutover, switchover, failover (that replaces a lost Primary Replica)
 
 **Abort** (of a Move):

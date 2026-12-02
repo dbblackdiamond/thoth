@@ -283,9 +283,9 @@ changed it.
   Collection after an alter is realigned (`realign`) and gets a new
   `CollectionHost` with the new codec over the same Shards. Each hosted Shard is then held as
   the Catalog's Moves ask (`Coordinator::hold_moves`, `coordinator/moves.rs`): one a listed
-  Move takes from this Node is made a Secondary Replica, which freezes its log (CL7), and holds
-  the retention pin `move-{id}`; one the Catalog names the Primary Replica with no such Move
-  takes writes; every other pin is released (INVARIANTS MV4). A Move's destination opens
+  Move takes from this Node holds the retention pin `move-{id}` and goes on taking writes; one
+  the Catalog names the Primary Replica takes writes, but for a Move's source fenced for its
+  hand-over; every other pin is released (INVARIANTS MV4). A Move's destination opens
   nothing while the Move is at its bootstrap (`ShardRange::hosted_on`): `bootstraps` claims the
   Move and a `thoth-move` thread copies the Shard (`coordinator/bootstrap.rs`), asking the
   source for an export (`ShardRequest::ExportShard`, answered by the source's Coordinator, which
@@ -293,10 +293,15 @@ changed it.
   the frames streamed from the source (`ShardRequest::ExportPart`) and each file checked, two
   at a time (`Engine::import_shard`, `file_copy::fetch`), then committing
   `Change::MoveBootstrapped`; its reconcile then opens the Replica beside those the Collection
-  has here (INVARIANTS MV5). The same thread then hands the Shard over
-  (`coordinator/hand_over.rs`): once the Replica serves every active definition, the source
-  takes the next Primary term as a Secondary Replica (`ShardRequest::HandOver`), the destination
-  takes it as the Primary Replica and commits `Change::MoveHandedOver`, then
+  has here (INVARIANTS MV5). The same thread then follows the source's log
+  (`coordinator/catch_up.rs`): it asks for the frames past what its Replica holds
+  (`ShardRequest::ShipLog`) and appends them as they are (`Shard::append_shipped`), and the
+  source moves the Move's pin to follow what it holds (`Shard::follow_retention_pin`;
+  INVARIANTS MV8). Then it hands the Shard over (`coordinator/hand_over.rs`): once the Replica
+  holds the log to within a part of the source's end and serves every active definition, the
+  source takes the next Primary term as a Secondary Replica (`ShardRequest::HandOver`), the
+  destination ships the tail through the Seq it names, takes the next Primary term as the
+  Primary Replica and commits `Change::MoveHandedOver`, then
   `Change::MoveRetired`; each reconcile first removes this Node's Replica of every Shard whose
   Placement does not name it (`Coordinator::retire`: close, `Engine::remove_shard_keyspaces`,
   delete its directory; INVARIANTS MV6). A `Dropping` Collection's Shards
