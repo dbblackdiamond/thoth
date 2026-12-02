@@ -43,12 +43,7 @@ struct Node {
 }
 
 /// A Node over `dir` on `network`, its files through `fs`, with `deadline` as its request
-/// deadline.
-fn node(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>, deadline: Duration) -> Node {
-    tuned(fs, dir, network, deadline, |_| {})
-}
-
-/// [`node`], its configuration changed by `tune`.
+/// deadline, its configuration changed by `tune`.
 fn tuned(
     fs: Arc<dyn Fs>,
     dir: &Path,
@@ -604,6 +599,8 @@ fn a_delete_job_submitted_while_a_node_is_unreachable_is_refused_and_runs_when_s
 /// The simulation's seeds. A run is drawn from its seed but does not replay exactly: the Nodes'
 /// threads (Raft's, each Shard's writer and workers) interleave as the machine schedules them.
 const SEEDS: [u64; 3] = [11, 12, 13];
+/// The seeds of the simulation with Moves.
+const MOVE_SEEDS: [u64; 2] = [21, 22];
 const STEPS: u64 = 150;
 const KEYS: u64 = 16;
 
@@ -637,11 +634,18 @@ fn read(status: StatusCode, body: &Value) -> Result<Option<u64>, ()> {
     }
 }
 
+/// A Move stalled this long is abandoned, in the simulation with Moves.
+fn stalls(config: &mut Config) {
+    config.server.move_stall_timeout = Duration::from_secs(30);
+}
+
 /// Three Nodes, a Collection with a Shard on each; writes and gets of a few keys through random
-/// Nodes, among partitions, lost and delayed messages, Node restarts and power cuts, all drawn
-/// from `seed`. Every get must read what [`Model`] allows; at the end, with every Node up and
-/// reached, every key reads through every Node.
-fn simulate(seed: u64) {
+/// Nodes, among partitions, lost and delayed messages, Node restarts and power cuts, and with
+/// `moves`, Moves of a Shard to another Node, some cancelled, all drawn from `seed`. Every get
+/// must read what [`Model`] allows; at the end, with every Node up and reached, every Move
+/// ended, every key reads through every Node, and no Node holds a Replica the Catalog does not
+/// place there or a retention pin. Returns how many Moves it started.
+fn simulate(seed: u64, moves: bool) -> usize {
     let mut rng = Rng::new(seed);
     let network = InMemoryNetwork::new(seed, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -649,7 +653,9 @@ fn simulate(seed: u64) {
     let mut faults: Vec<Arc<FaultFs>> = (0..3)
         .map(|_| Arc::new(FaultFs::new(unsynced_fs())))
         .collect();
-    let up = |at: usize, fs: &Arc<FaultFs>| node(fs.clone(), dirs[at].path(), &network, deadline);
+    let up = |at: usize, fs: &Arc<FaultFs>| {
+        tuned(fs.clone(), dirs[at].path(), &network, deadline, stalls)
+    };
     let mut nodes: Vec<Node> = (0..3).map(|at| up(at, &faults[at])).collect();
     let address = nodes[0].coordinator.node_id().to_string();
     for node in &nodes[1..] {
@@ -672,10 +678,16 @@ fn simulate(seed: u64) {
     };
     network.set_faults(lossy);
     let (mut model, mut written, mut restarts) = (Model::default(), 0, 0);
+    // By Shard, the Nodes it was ever placed on: no Move goes back to one (clustering design
+    // section 15).
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "articles").unwrap().clone();
+    let mut visited: Vec<BTreeSet<Uuid>> = c.shards.iter().map(|s| s.placement.clone()).collect();
+    let mut started = 0;
     let rt = runtime();
     for step in 0..STEPS {
         let what = format!("seed {seed}, step {step}");
-        match rng.below(100) {
+        match rng.below(if moves { 110 } else { 100 }) {
             // A write through a random Node, and on no answer once more through another.
             0..=59 => {
                 let key = rng.below(KEYS);
@@ -714,6 +726,32 @@ fn simulate(seed: u64) {
                 network.partition(&ids[a], &ids[b]);
             }
             90..=95 => network.heal(),
+            // A Move of a random Shard to a Node it never was on, or the Move listed cancelled,
+            // through a random Node.
+            100.. => {
+                let (at, n) = (rng.below(3) as usize, rng.below(3) as usize);
+                let to = Uuid::parse_str(&ids[rng.below(3) as usize]).unwrap();
+                let coordinator = &nodes[n].coordinator;
+                let catalog = coordinator.catalog();
+                let Some(c) = catalog.collection(1, "articles") else {
+                    continue;
+                };
+                match &c.shards[at].moving {
+                    Some(m) if rng.below(3) == 0 => {
+                        let _ = rt.block_on(coordinator.abort_move(m.id));
+                    }
+                    Some(_) => {}
+                    None if !visited[at].contains(&to) => {
+                        visited[at].insert(to);
+                        let shard = c.shards[at].shard_id;
+                        let _ = rt.block_on(coordinator.start_move(c.id, shard, to));
+                        let catalog = coordinator.catalog();
+                        let s = &catalog.collection(1, "articles").unwrap().shards[at];
+                        started += s.moving.as_ref().is_some_and(|m| m.destination == to) as usize;
+                    }
+                    None => {}
+                }
+            }
             // A Node stops, the first time cleanly and the second by a power cut, and starts
             // again, every message delivered meanwhile: a Node that starts waits for the
             // cluster's Leader.
@@ -734,10 +772,23 @@ fn simulate(seed: u64) {
             _ => {}
         }
     }
-    // Every Node up and reached: each key reads what the model allows through every Node, once
-    // the Nodes have opened their Replicas again.
+    // Every Node up and reached: every Move ends, and each key reads what the model allows
+    // through every Node, once the Nodes have opened their Replicas again.
     network.heal();
     network.set_faults(Faults::default());
+    let start = Instant::now();
+    let catalog = loop {
+        let catalog = same(&nodes);
+        let c = catalog.collection(1, "articles").unwrap();
+        if c.shards.iter().all(|s| s.moving.is_none()) {
+            break catalog;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "seed {seed}: {c:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
     for key in 0..KEYS {
         for (n, node) in nodes.iter().enumerate() {
             let start = Instant::now();
@@ -746,10 +797,14 @@ fn simulate(seed: u64) {
                     rt.block_on(call(&node.api, "GET", &document(&format!("k{key}")), ""));
                 match read(status, &got) {
                     Ok(value) => break value,
-                    Err(()) => assert!(
-                        start.elapsed() < Duration::from_secs(120),
-                        "seed {seed}: {got}"
-                    ),
+                    Err(()) => {
+                        let not_open = nodes.iter().map(|n| n.coordinator.not_open());
+                        assert!(
+                            start.elapsed() < Duration::from_secs(120),
+                            "seed {seed}: {got}, not open: {:?}",
+                            not_open.collect::<Vec<_>>()
+                        )
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(50));
             };
@@ -759,19 +814,53 @@ fn simulate(seed: u64) {
             );
         }
     }
+    // Each Node hosts the Replicas the Catalog places on it, and holds no retention pin.
+    let c = catalog.collection(1, "articles").unwrap();
+    for node in &nodes {
+        let here = node.coordinator.node_id();
+        let placed: BTreeSet<u32> = (c.shards.iter())
+            .filter(|s| s.placement.contains(&here))
+            .map(|s| s.shard_id)
+            .collect();
+        let start = Instant::now();
+        loop {
+            let replicas = node.coordinator.replicas(c.id);
+            let hosted: BTreeSet<u32> = replicas.iter().map(|r| r.identity.shard_id).collect();
+            let pinned = replicas
+                .iter()
+                .any(|r| !r.shard.retention_pins().is_empty());
+            if hosted == placed && !pinned {
+                break;
+            }
+            let (elapsed, what) = (start.elapsed(), format!("seed {seed}: Node {here}"));
+            assert!(
+                elapsed < Duration::from_secs(60),
+                "{what}: {hosted:?} {placed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     // The run did write: most keys hold an acknowledged write.
     let held = model
         .0
         .values()
         .filter(|(acknowledged, _)| acknowledged.is_some());
     assert!(held.count() >= KEYS as usize / 2, "seed {seed}");
+    started
 }
 
 #[test]
 fn no_acknowledged_write_is_lost_under_partitions_lost_messages_restarts_and_power_cuts() {
     for seed in SEEDS {
-        simulate(seed);
+        simulate(seed, false);
     }
+}
+
+#[test]
+fn no_acknowledged_write_is_lost_across_moves_some_cancelled_under_partitions_lost_messages_restarts_and_power_cuts(
+) {
+    let started: usize = MOVE_SEEDS.iter().map(|seed| simulate(*seed, true)).sum();
+    assert!(started > 0);
 }
 
 fn search_path(collection: &str) -> String {
