@@ -148,6 +148,13 @@ impl Coordinator {
                 hash,
             });
         }
+        // A Move abandoned, or its Collection dropped, while the files were hashed may have had
+        // its copy let go before they were offered ([`Self::unstage_exports`]): withdrawn here.
+        if let Err(gone) = self.source_of(identity, move_id) {
+            offers.withdraw_under(&prefix);
+            lock(&self.exports).remove(&move_id);
+            return Err(gone);
+        }
         Ok(ShardExported {
             manifest,
             through,
