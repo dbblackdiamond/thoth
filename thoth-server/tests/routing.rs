@@ -848,14 +848,15 @@ fn coded_everywhere(nodes: &[Node], collection: &str) {
 /// The shard ops a Node is sent, by op.
 type Counts = Arc<Mutex<BTreeMap<String, usize>>>;
 
-/// The shard ops each of `nodes` is sent from now on, counted as they arrive.
+/// The shard ops each of `nodes` is sent from now on, counted as they arrive, but the Codebook
+/// trainer's `VectorHeld`, which it asks of every Shard at its own pace, whatever is searched.
 fn count_shard_ops(network: &InMemoryNetwork, nodes: &[Node]) -> Vec<Counts> {
     let count = |node: &Node| {
         let counts = Counts::default();
         let counted = Arc::clone(&counts);
         network.wrap(&node.coordinator.node_id().to_string(), move |inner| {
             Arc::new(move |request: Vec<u8>| {
-                if let Some(op) = shard_op(&request) {
+                if let Some(op) = shard_op(&request).filter(|op| op != "VectorHeld") {
                     *counted.lock().unwrap().entry(op).or_default() += 1;
                 }
                 inner(request)
