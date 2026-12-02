@@ -183,6 +183,7 @@ mod tests {
     use crate::config::Config;
     use crate::coordinator::bootstrap::FILES_AT_ONCE;
     use crate::coordinator::hand_over::cannot_lead;
+    use crate::file_copy::{self, CopyError, Offered};
     use crate::host::ShardHost;
     use crate::shard_ops::{self, Clauses};
     use crate::shard_service::{ShardClient, ShardExported, ShardRequest, ShardResponse};
@@ -2281,6 +2282,60 @@ mod tests {
         );
         let (written, _) = writer.stop();
         holds_written(&rt, &b, &written, what);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_collection_dropped_while_its_shard_moves_withdraws_every_file_its_source_offered_for_the_copy(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving { rt, a, b, c, .. } = moving(&dirs, &network, fs, &tap, NEVER);
+        // B's copy is held once A answered its export: the Move stays at its bootstrap.
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        eventually("A answers the export", || {
+            tap.exported.lock().unwrap().is_some()
+        });
+        tap.held.store(true, Ordering::SeqCst);
+        let exported = tap.exported.lock().unwrap().clone().unwrap();
+        let source = a.catalog().nodes[&a.node_id()]
+            .addr
+            .cluster
+            .clone()
+            .unwrap();
+        let transport = network.keyed(Some(blake3::hash(b"cluster-key")));
+        let transport = transport.transport("a-reader");
+        let copies = tempfile::tempdir().unwrap();
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        let fetch = |f: &Offered| {
+            let to = copies.path().join("copy");
+            let hash = (&f.hash, f.len);
+            let fetched = file_copy::fetch(&fs, &*transport, &source, &f.name, hash, &to);
+            rt.block_on(fetched)
+        };
+        fetch(&exported.files[0]).unwrap();
+
+        // Dropped: once it has left the Catalog, A offers none of the copy's files, and a fetch
+        // of one is refused as a name not offered.
+        let (api, notes) = (routers(&a).0, "/v1/tenants/default/collections/notes");
+        let dropped = call(&api, Some(MANAGEMENT), ("DELETE", notes), Value::Null);
+        assert_eq!(rt.block_on(dropped).0, StatusCode::ACCEPTED);
+        drop(api);
+        eventually("the Collection leaves the Catalog", || {
+            [&a, &b].iter().all(|n| n.catalog().collections.is_empty())
+        });
+        for f in &exported.files {
+            match fetch(f) {
+                Err(CopyError::Refused(why)) => {
+                    assert!(why.contains("no file is offered"), "{why}")
+                }
+                fetched => panic!("{}: {fetched:?}", f.name),
+            }
+        }
         stop(b);
         stop(a);
     }
