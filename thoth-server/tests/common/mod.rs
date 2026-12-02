@@ -12,6 +12,7 @@ use thoth_engine::telemetry::Telemetry;
 use thoth_server::config::Config;
 use thoth_server::coordinator::{Coordinator, SHARD_OPEN};
 use thoth_server::http;
+use thoth_server::transport::{Faults, InMemoryNetwork};
 use tower::ServiceExt;
 
 /// This test binary's global metrics recorder, installed on first use, so what any thread
@@ -115,11 +116,40 @@ pub fn articles(shards: u32) -> Value {
 
 pub const COLLECTIONS: &str = "/v1/tenants/default/collections";
 
-/// A Coordinator on the real filesystem and its API router.
+/// A Coordinator on the real filesystem and its API router. In a `*_spread` binary, which runs
+/// a search suite again, the first of three Nodes of one cluster in this process, the others
+/// over directories of their own: a Collection created through it is spread over the three, its
+/// searches go between Nodes, and the router keeps the other Nodes up while a clone of it lives.
 pub fn open(config: &Config) -> (Arc<Coordinator>, Router) {
-    let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), config).unwrap());
-    let router = http::router(Arc::clone(&coordinator));
-    (coordinator, router)
+    if !env!("CARGO_CRATE_NAME").ends_with("_spread") {
+        let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), config).unwrap());
+        let router = http::router(Arc::clone(&coordinator));
+        return (coordinator, router);
+    }
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<tempfile::TempDir> = (1..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let up = |dir: &Path| {
+        let mut config = config.clone();
+        config.server.data_dir = dir.to_owned();
+        config.server.cluster_key_file = dir.join("cluster.key");
+        std::fs::write(&config.server.cluster_key_file, "cluster-key-for-tests").unwrap();
+        Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(&network)).unwrap()
+    };
+    let at = std::iter::once(config.server.data_dir.as_path());
+    let nodes: Vec<_> = at.chain(dirs.iter().map(|d| d.path())).map(up).collect();
+    let leader = nodes[0].node_id().to_string();
+    for node in &nodes[1..] {
+        runtime().block_on(node.join(leader.clone())).unwrap();
+    }
+    let start = Instant::now();
+    while nodes.iter().any(|n| n.catalog() != nodes[0].catalog()) {
+        assert!(start.elapsed() < Duration::from_secs(120), "the Nodes join");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Dropped in order: the Nodes, then their directories.
+    let others = Arc::new((nodes[1..].to_vec(), dirs));
+    let router = http::router(Arc::clone(&nodes[0])).layer(axum::Extension(others));
+    (Arc::clone(&nodes[0]), router)
 }
 
 /// The path of the document `pk` (already percent-encoded) of `articles`.
