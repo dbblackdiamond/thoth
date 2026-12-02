@@ -44,7 +44,7 @@ pub use alter::CollectionAlter;
 use bootstrap::bootstrap;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
 use route::To;
-pub(crate) use route::{holds_in_sync, holds_primary};
+pub(crate) use route::{fenced, holds_in_sync, holds_primary};
 pub use search::{SearchRequest, SearchResults};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
@@ -225,6 +225,11 @@ pub enum ApiError {
     /// carries, refused there; the Node's Catalog version (clustering design section 6.1).
     #[error("this Node does not hold the Shard's Replica as the call takes it; its Catalog is at version {0}")]
     Misrouted(u64),
+    /// A write, a get or a Delete job's op refused on every route this Node's Catalog gave it
+    /// for the ingest wait, as while a Move hands its Shard over (clustering design section
+    /// 6.1). Answered where the call is coordinated, never sent between Nodes.
+    #[error("no Replica serves the Shard's writes and gets as this Node's Catalog routes them now, as during a Move's hand-over; retry shortly, a write with the same Op id")]
+    NoPrimaryReplica,
     #[error("no valid key: send `Authorization: Bearer <key>`")]
     Unauthenticated,
     #[error("this call needs a management key")]
@@ -1481,13 +1486,8 @@ impl Coordinator {
         let document = |r: Revision| codec.document(&r, vectors);
         let identity = collection.identity(at);
         let document = match (to, self.remote()) {
-            (To::Here(_), Some(remote)) => {
-                let revision = remote.get(identity, primary_term, key).await;
-                let document = revision.and_then(|r| r.map(document).transpose());
-                document.map_err(|e| self.failed(collection, at, e))
-            }
             // Reads files and decodes a payload: blocking.
-            (To::Here(shard), None) => {
+            (To::Here(shard), None) if !fenced(&shard, primary_term) => {
                 let codec = Arc::clone(&codec);
                 let read = tokio::task::spawn_blocking(move || {
                     let revision = shard_ops::get(&shard, &key)?;
@@ -1496,14 +1496,14 @@ impl Coordinator {
                 let read = read.await.map_err(|e| ApiError::Internal(e.to_string()))?;
                 read.map_err(|e| self.failed(collection, at, e))
             }
-            (To::Node(client), _) => {
+            (to, _) => {
                 let request = ShardRequest::Get {
                     shard: identity,
                     primary_term,
                     pk: key,
                 };
-                let revision = self.rerouted(client, request).await?.revision();
-                revision.and_then(|r| r.map(document).transpose())
+                let revision = self.served((collection, at), to, request).await?;
+                revision.revision()?.map(document).transpose()
             }
         };
         document?.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")))
