@@ -3,8 +3,9 @@
 //! Catalog change ([`Change::AbortMove`]) takes the destination out of the Shard's Placement and
 //! the Move off the Shard, its source the Primary Replica again, at the catch-up under a Primary
 //! term two above, past the one its hand-over may have taken. Then each Node's reconcile cleans
-//! up: the source takes writes again and releases the Move's pin (`moves.rs`), the destination
-//! removes what it copied (`Coordinator::retire`). A Move handed over only finishes.
+//! up: the source, which took the Shard's writes until any hand-over's fence, takes them again
+//! and releases the Move's pin (`moves.rs`), the destination removes what it copied
+//! (`Coordinator::retire`). A Move handed over only finishes.
 use super::{lock, ApiError, Coordinator};
 use crate::catalog::{Catalog, CatalogError, Change, CollectionState, Move, MoveStep};
 use crate::shard_service::ShardClient;
@@ -32,7 +33,7 @@ type Seen = BTreeMap<u64, (Option<u64>, Instant)>;
 
 impl Coordinator {
     /// Abandons Move `move_id` (`DELETE /cluster/moves/{id}`) and returns once its source holds
-    /// the abort: the Shard's writes taken again, the Move's pin released. 404 for a Move this
+    /// the abort: the Shard's writes taken, the Move's pin released. 404 for a Move this
     /// Node's Catalog does not list; [`ApiError::MoveRefused`] for one handed over, which only
     /// finishes; 503 when no Leader commits the change, or the source does not report it within
     /// nine tenths of the request deadline, the Move abandoned.

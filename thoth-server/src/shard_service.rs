@@ -580,6 +580,19 @@ impl ShardService {
         shard.cloned().ok_or(ApiError::ShardUnavailable)
     }
 
+    /// `e`, the refusal of an op that [`Self::primary`] passed, as the routing Node takes it: a
+    /// writer that refused the op as no longer the Primary Replica under its Primary term
+    /// (`shard_ops::append_error`), as a Move's source fenced since the check (clustering design
+    /// section 8), is a stale route, which names this Node's Catalog version.
+    fn stale(&self, e: ApiError) -> ApiError {
+        match (e, self.catalog.upgrade()) {
+            (ApiError::ShardUnavailable, Some(store)) => {
+                ApiError::Misrouted(store.snapshot().version)
+            }
+            (e, _) => e,
+        }
+    }
+
     /// The hosted Shard `identity`, when this Node's Catalog places its Primary Replica here at
     /// `primary_term`, its Collection active, and the Replica has not taken a later Primary term
     /// ([`fenced`]); refused otherwise, naming the Catalog's version (clustering design sections
@@ -657,8 +670,8 @@ impl ShardService {
                     })
                 });
                 let mutations = decoded.collect::<Result<_, _>>()?;
-                let appended =
-                    shard_ops::append(&shard, primary_term, op_id, mutations, wait).await?;
+                let appended = shard_ops::append(&shard, primary_term, op_id, mutations, wait);
+                let appended = appended.await.map_err(|e| self.stale(e))?;
                 A::Append { appended }
             }
             Q::Get {
@@ -764,7 +777,8 @@ impl ShardService {
             } => {
                 let shard = self.primary(shard, primary_term)?;
                 let config = &self.config;
-                shard_ops::submit_delete_job(&shard, config, job_id, &filter, wait).await?;
+                let submitted = shard_ops::submit_delete_job(&shard, config, job_id, &filter, wait);
+                submitted.await.map_err(|e| self.stale(e))?;
                 A::SubmitDeleteJob {}
             }
             Q::DeleteJobState {

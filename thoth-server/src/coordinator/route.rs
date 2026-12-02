@@ -132,7 +132,9 @@ impl Coordinator {
         let identity = c.identity(at);
         let (to, primary_term) = self.primary(catalog, c, at)?;
         if let (To::Here(shard), None) = (&to, self.remote()) {
-            if !fenced(shard, primary_term) {
+            // A Move's source may fence it under the call (its hand-over): through the shard
+            // service, a refusal then is a stale route, held as any other.
+            if !fenced(shard, primary_term) && c.shards[at].moving.is_none() {
                 let appended = shard_ops::append(shard, primary_term, op_id, mutations, wait);
                 return appended.await.map_err(|e| self.failed(c, at, e));
             }

@@ -9,14 +9,22 @@
 //! the source committed before its fence.
 //!
 //! [`ShardRequest::ShipLog`]: crate::shard_service::ShardRequest::ShipLog
-use super::bootstrap::PART_BYTES;
 use super::route::locate;
 use super::{ApiError, Coordinator};
 use crate::catalog::MoveStep;
-use crate::file_copy::CALL_WAIT;
+use crate::file_copy::{self, CALL_WAIT};
 use crate::shard_service::ShardClient;
 use thoth_engine::log::ShardIdentity;
 use thoth_format::LogRecord;
+
+/// The bytes of Puts past which the source ships no more Batches in a part of its log: a file
+/// copy's chunk. Small in tests, so that a destination behind by more than a few writes catches
+/// up in several parts.
+const PART_BYTES: u64 = if cfg!(test) {
+    4 << 10
+} else {
+    file_copy::CHUNK_BYTES as u64
+};
 
 /// The frames one after the other in `bytes`.
 fn records(mut bytes: &[u8]) -> Result<Vec<LogRecord>, String> {
@@ -62,7 +70,7 @@ impl Coordinator {
             cut.map_err(|e| failed(e.to_string()))?;
         }
         let end = host.shard.committed_seq();
-        let shipped = host.shard.ship_log(from, PART_BYTES as u64);
+        let shipped = host.shard.ship_log(from, PART_BYTES);
         let mut out = Vec::new();
         for r in shipped.map_err(|e| failed(e.to_string()))? {
             r.encode(&mut out).map_err(|e| failed(e.to_string()))?;
