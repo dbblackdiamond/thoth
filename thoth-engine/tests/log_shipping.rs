@@ -202,7 +202,7 @@ fn a_retention_pin_follows_its_replica_s_durable_seq_so_compaction_waits_only_fo
     let moved = moved.expect("a pin whose Seq rises moves");
     assert_eq!((moved.seq, moved.taken_at_ms), (through, taken.taken_at_ms));
     assert!(moved.manifest_id > taken.manifest_id, "{moved:?}");
-    assert_eq!(shard.retention_pins(), [moved.clone()]);
+    assert_eq!(shard.retention_pins(), std::slice::from_ref(&moved));
     // A Seq that would not rise publishes nothing.
     let manifest = shard.view_manifest_id();
     assert_eq!(
