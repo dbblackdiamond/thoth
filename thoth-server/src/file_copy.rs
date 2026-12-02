@@ -158,10 +158,24 @@ pub async fn fetch(
     (hash, len): (&[u8; 32], u64),
     to: &Path,
 ) -> Result<(), CopyError> {
+    fetch_within(fs, transport, from, name, (hash, len), (to, CALL_WAIT)).await
+}
+
+/// [`fetch`], each call waiting `wait` for its answer instead of [`CALL_WAIT`]: a copier with
+/// another Node to copy from gives up on one that takes calls and answers none after
+/// [`ATTEMPTS`] waits, not 8 of 30 s (`thoth-ng-oj9f`).
+pub async fn fetch_within(
+    fs: &Arc<dyn Fs>,
+    transport: &dyn Transport,
+    from: &str,
+    name: &str,
+    (hash, len): (&[u8; 32], u64),
+    (to, wait): (&Path, Duration),
+) -> Result<(), CopyError> {
     let mut tmp = to.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let copied = copy(fs, transport, from, name, (hash, len), &tmp, to).await;
+    let copied = copy(fs, transport, (from, wait), name, (hash, len), &tmp, to).await;
     if copied.is_err() {
         let _ = fs.remove(&tmp);
     }
@@ -171,7 +185,7 @@ pub async fn fetch(
 async fn copy(
     fs: &Arc<dyn Fs>,
     transport: &dyn Transport,
-    from: &str,
+    (from, wait): (&str, Duration),
     name: &str,
     (hash, total): (&[u8; 32], u64),
     tmp: &Path,
@@ -190,7 +204,10 @@ async fn copy(
     // Every chunk asked, a few at once, and taken in order; an empty file's one chunk too, so
     // that its source answers its length.
     let offsets = (0..total.max(1)).step_by(CHUNK_BYTES);
-    let ask = |offset| async move { (offset, read_chunk(transport, from, name, offset).await) };
+    let ask = |offset| async move {
+        let chunk = read_chunk(transport, (from, wait), name, offset).await;
+        (offset, chunk)
+    };
     let mut chunks = stream::iter(offsets).map(ask).buffered(CHUNKS_IN_FLIGHT);
     while let Some((offset, chunk)) = chunks.next().await {
         let chunk = chunk?;
@@ -224,10 +241,11 @@ async fn copy(
     .await
 }
 
-/// The chunk of `name` from `offset`, the call sent again while it has no answer.
+/// The chunk of `name` from `offset`, each call waiting `call_wait` for its answer and sent
+/// again while it has none.
 async fn read_chunk(
     transport: &dyn Transport,
-    from: &str,
+    (from, call_wait): (&str, Duration),
     name: &str,
     offset: u64,
 ) -> Result<Chunk, CopyError> {
@@ -237,7 +255,7 @@ async fn read_chunk(
     });
     let (mut attempt, mut wait) = (1, RETRY_WAIT);
     loop {
-        let call = tokio::time::timeout(CALL_WAIT, transport.call(from, request.clone())).await;
+        let call = tokio::time::timeout(call_wait, transport.call(from, request.clone())).await;
         let failed = match call {
             Ok(Ok(answer)) => {
                 return match ciborium::from_reader::<Result<Chunk, String>, _>(&answer[..]) {
@@ -250,7 +268,7 @@ async fn read_chunk(
             }
             Ok(Err(e @ CallError::Refused(_))) => return Err(CopyError::Refused(e.to_string())),
             Ok(Err(e)) => e.to_string(),
-            Err(_) => format!("no answer from `{from}` within {CALL_WAIT:?}"),
+            Err(_) => format!("no answer from `{from}` within {call_wait:?}"),
         };
         if attempt == ATTEMPTS {
             return Err(CopyError::Unreachable(failed));

@@ -203,13 +203,15 @@ Codebooks (`coordinator/codebooks.rs`, clustering design section 7.3): a Node's 
 start, after each change the Node applies and every `vector.trainer_interval`. For each vector
 definition of a Collection with a Replica here it installs the version the Catalog names
 (`Collection::codebooks`) on each Replica below it, from its copy in `data_dir/codebooks/`, or
-copied from the Node that trained it (`file_copy::fetch`); and on the Node that trains the
-Collection's Codebooks (`Catalog::trainer`: the one holding the Primary Replica of Shard 1), it
-asks each Shard what it holds (`ShardRequest::VectorHeld`: entries, floor, a lost Codebook, a
-drift; again once the Collection or its own Shard 1 changed, or after a back-off up to 64
-looks), and when the first version or a retrain is due, samples each (`SampleVectors`) and
-trains (`VectorIndex::train_version`, under one index-build worker's share taken before the
-samples are asked), writes and offers the file and commits `Change::Codebook`.
+copied from the Node that trained it, else another placed on the Collection, a source another
+follows given up on after about `server.request_deadline` (`file_copy::fetch_within`); and on
+the Node that trains the Collection's Codebooks (`Catalog::trainer`: the one holding the
+Primary Replica of Shard 1), it asks each Shard what it holds (`ShardRequest::VectorHeld`:
+entries, floor, a lost Codebook, a drift; again once the Collection or its own Shard 1
+changed, or after a back-off up to 64 looks), and when the first version or a retrain is due,
+samples each (`SampleVectors`) and trains (`VectorIndex::train_version`, under one index-build
+worker's share taken before the samples are asked), writes and offers the file and commits
+`Change::Codebook`.
 Each Node removes the files of versions below the one named once its Replicas hold them. The
 Engine's own `thoth-trainer` thread does not run on a Server, whose vector handles it opens
 with `vector.trainer_interval` 0 (`host.rs`): every Collection retrains through the Catalog.

@@ -233,7 +233,9 @@ impl Coordinator {
     /// Copies the file of Codebook version `named` of `c`, offered as `name`, to `path`: from the
     /// Node that trained it, else from each other Node placed on `c` in turn, as each Node that
     /// holds it offers it ([`Self::offer_codebooks`]). A Node out of the cluster is skipped; the
-    /// hash and length checked (MV3), any Node is a safe source.
+    /// hash and length checked (MV3), any Node is a safe source. A Node another follows is given
+    /// up on once its calls go unanswered for about `server.request_deadline`, so a trainer lost
+    /// and still named holds the next back seconds, not the 8 calls of 30 s a copy waits.
     fn copy_codebook(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -244,17 +246,19 @@ impl Coordinator {
     ) -> Look<()> {
         let placed = c.shards.iter().flat_map(|s| &s.placement);
         let mut tried = BTreeSet::from([self.node_id()]);
+        let sources: Vec<&str> = (std::iter::once(&named.node).chain(placed))
+            .filter(|node| tried.insert(**node))
+            .filter_map(|node| catalog.nodes.get(node)?.addr.cluster.as_deref())
+            .collect();
         let mut failed = Vec::new();
-        for node in std::iter::once(&named.node).chain(placed) {
-            if !tried.insert(*node) {
-                continue;
-            }
-            let node = catalog.nodes.get(node);
-            let Some(from) = node.and_then(|n| n.addr.cluster.as_deref()) else {
-                continue;
+        for (at, from) in sources.iter().enumerate() {
+            let wait = match at + 1 < sources.len() {
+                true => self.server.request_deadline / file_copy::ATTEMPTS,
+                false => file_copy::CALL_WAIT,
             };
             let file = (&named.hash, named.bytes);
-            let fetched = file_copy::fetch(&self.fs, &*self.transport, from, name, file, path);
+            let (fs, transport) = (&self.fs, &*self.transport);
+            let fetched = file_copy::fetch_within(fs, transport, from, name, file, (path, wait));
             match rt.block_on(fetched) {
                 Ok(()) => return Ok(()),
                 Err(e) => failed.push(format!("from {from}: {e}")),
