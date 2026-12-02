@@ -155,6 +155,15 @@ pub enum ShardRequest {
         manifest_id: u64,
         part: ExportPart,
     },
+    /// The Canonical log's frames from Seq `from`, a Batch's first, for the destination of Move
+    /// `move_id`, which holds the log through `from - 1` durably (clustering design section 8,
+    /// step 3). Answered by the Coordinator of the source, which refuses it, naming its Catalog
+    /// version, unless that Catalog lists the Move from there at its catch-up.
+    ShipLog {
+        shard: ShardIdentity,
+        move_id: u64,
+        from: u64,
+    },
 }
 
 /// A part of a Move's copy streamed from its source (`coordinator/bootstrap.rs`), up to about
@@ -246,6 +255,13 @@ pub enum ShardResponse {
     ExportPart {
         bytes: ciborium::Value,
         hash: [u8; 32],
+    },
+    /// Whole Batches one after the other, as `ExportPart`'s bytes and hash, and the source's
+    /// committed Seq when it read them.
+    ShipLog {
+        bytes: ciborium::Value,
+        hash: [u8; 32],
+        end: u64,
     },
 }
 
@@ -804,7 +820,8 @@ impl ShardService {
             Q::ExportShard { .. }
             | Q::HandOver { .. }
             | Q::ExportPart { .. }
-            | Q::MoveProgress { .. } => {
+            | Q::MoveProgress { .. }
+            | Q::ShipLog { .. } => {
                 return Err(ApiError::Internal(
                     "a Move's op is the Coordinator's".into(),
                 ))
@@ -929,6 +946,33 @@ impl ShardClient {
             } if *blake3::hash(&bytes).as_bytes() == hash => Ok(bytes),
             ShardResponse::ExportPart { .. } => Err(ApiError::Internal(
                 "a part of a Move's copy does not hash as its source sent it".into(),
+            )),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// The source's log from Seq `from` for the destination of Move `move_id`, which holds it
+    /// through `from - 1` ([`ShardRequest::ShipLog`]), its hash checked: whole Batches, and the
+    /// source's committed Seq when it read them.
+    pub async fn ship_log(
+        &self,
+        shard: ShardIdentity,
+        move_id: u64,
+        from: u64,
+    ) -> Result<(Vec<u8>, u64), ApiError> {
+        let request = ShardRequest::ShipLog {
+            shard,
+            move_id,
+            from,
+        };
+        match self.call(&request).await? {
+            ShardResponse::ShipLog {
+                bytes: ciborium::Value::Bytes(bytes),
+                hash,
+                end,
+            } if *blake3::hash(&bytes).as_bytes() == hash => Ok((bytes, end)),
+            ShardResponse::ShipLog { .. } => Err(ApiError::Internal(
+                "a part of a Move's log does not hash as its source sent it".into(),
             )),
             _ => Err(unexpected()),
         }
@@ -1257,6 +1301,11 @@ mod tests {
                 shard: shard(),
                 move_id: 12,
             },
+            ShardRequest::ShipLog {
+                shard: shard(),
+                move_id: 12,
+                from: 42,
+            },
         ];
         requests.iter().for_each(round_trip);
         // A mutation's frame decodes to the mutation framed.
@@ -1331,6 +1380,11 @@ mod tests {
             },
             ShardResponse::HandOver { through: 41 },
             ShardResponse::MoveProgress { progress: 3 },
+            ShardResponse::ShipLog {
+                bytes: ciborium::Value::Bytes(vec![1, 2, 3]),
+                hash: *blake3::hash(&[1, 2, 3]).as_bytes(),
+                end: 44,
+            },
         ];
         for response in responses {
             round_trip(&Ok::<_, ApiError>(response));

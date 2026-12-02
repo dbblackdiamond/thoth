@@ -254,7 +254,8 @@ impl Coordinator {
     }
 
     /// Answers a shard op another Node sent ([`ShardService::serve`]), a Move's export, its
-    /// parts or its hand-over here ([`Coordinator::export_shard`], [`Coordinator::export_part`],
+    /// parts, its log or its hand-over here ([`Coordinator::export_shard`],
+    /// [`Coordinator::export_part`], [`Coordinator::ship_log`],
     /// [`Coordinator::fence_for_hand_over`]). A search's round, an op naming its Shards
     /// ([`ShardRequest::named`]), holds a place in this Node's search cap until its answer is
     /// built, and is refused 429 at once without one. A Shard the op finds failed stops this
@@ -297,6 +298,23 @@ impl Coordinator {
             return Ok(ShardResponse::ExportPart {
                 hash: *blake3::hash(&bytes).as_bytes(),
                 bytes: ciborium::Value::Bytes(bytes),
+            });
+        }
+        if let ShardRequest::ShipLog {
+            shard,
+            move_id,
+            from,
+        } = request
+        {
+            let this = Arc::clone(self);
+            let shipped = tokio::task::spawn_blocking(move || this.ship_log(shard, move_id, from));
+            let (bytes, end) = shipped
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))??;
+            return Ok(ShardResponse::ShipLog {
+                hash: *blake3::hash(&bytes).as_bytes(),
+                bytes: ciborium::Value::Bytes(bytes),
+                end,
             });
         }
         if let ShardRequest::MoveProgress { move_id, .. } = request {

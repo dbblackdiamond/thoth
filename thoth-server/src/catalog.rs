@@ -371,15 +371,16 @@ impl Move {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MoveStep {
-    /// From its start: the source's log for the Shard is frozen, refusing writes, and it holds
-    /// a retention pin on its Manifest for the destination to copy.
+    /// From its start: the source holds a retention pin on its Manifest for the destination to
+    /// copy, and takes the Shard's writes.
     Bootstrap,
     /// From [`Change::MoveBootstrapped`]: the destination holds the Shard as the source's
-    /// pinned Manifest held it, and opens its Replica, catching up. The source's log stays
-    /// frozen and pinned.
+    /// pinned Manifest held it, and opens its Replica, catching up: the source ships it its log,
+    /// taking the Shard's writes, its pin following what the destination holds, until it hands
+    /// over.
     CatchUp,
     /// From [`Change::MoveHandedOver`]: the destination is the Primary Replica under the next
-    /// Primary term. The source keeps its Replica, frozen and pinned, until the retire.
+    /// Primary term. The source keeps its Replica, fenced and pinned, until the retire.
     HandedOver,
 }
 

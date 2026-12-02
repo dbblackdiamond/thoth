@@ -1,11 +1,11 @@
 //! Starting a Move (clustering design section 8). An operator names a Shard and a destination
 //! Node; one Catalog change adds the destination to the Shard's Placement, catching up, and
-//! lists the Move under the id that change assigns. The source's reconcile then freezes the
-//! Shard's log and takes a retention pin on its Manifest, held by the Move's id: from then on the
-//! Shard answers searches and gets and refuses writes, retryably, while the Collection's other
-//! Shards take theirs. The pin lives as long as the Catalog lists the Move: each reconcile
-//! releases every pin no Move listed from this Node names. The destination then copies the
-//! Shard (`bootstrap.rs`).
+//! lists the Move under the id that change assigns. The source's reconcile then takes a
+//! retention pin on its Manifest, held by the Move's id, and the Shard goes on answering
+//! writes, gets and searches. The pin lives as long as the Catalog lists the Move: each
+//! reconcile releases every pin no Move listed from this Node names. The destination then
+//! copies the Shard (`bootstrap.rs`), follows its log (`catch_up.rs`) and takes it over
+//! (`hand_over.rs`).
 use super::{holds_primary, lock, ApiError, Coordinator, NotOpen};
 use crate::catalog::{
     Catalog, CatalogError, Change, Collection, CollectionState, Move, ShardRange,
@@ -20,8 +20,7 @@ use uuid::Uuid;
 
 impl Coordinator {
     /// Starts a Move of Shard `shard` of the active Collection `collection` to Node
-    /// `destination`, and returns once its source holds it: the Shard's log frozen and its
-    /// retention pin taken. The same Move listed already is answered as the call that started
+    /// `destination`, and returns once its source holds it: its retention pin taken. The same Move listed already is answered as the call that started
     /// it, so the call can be repeated. 404 for a Collection, a Shard or a Node this Node's
     /// Catalog does not list; [`ApiError::MoveRefused`] for a draining destination, one holding
     /// a Replica of the Shard, and a Shard moving elsewhere already; 503 when no Leader commits
@@ -35,7 +34,7 @@ impl Coordinator {
     ) -> Result<(), ApiError> {
         let until = Instant::now() + self.server.request_deadline * 9 / 10;
         let this = Arc::clone(self);
-        // Commits the change and freezes a Shard: blocking.
+        // Commits the change and pins a Shard's Manifest: blocking.
         let started = tokio::task::spawn_blocking(move || {
             let m = {
                 let _change = lock(&this.changes);
@@ -120,33 +119,26 @@ impl Coordinator {
         }
     }
 
-    /// Holds `shard`, the Replica here of Shard `s`, as `s`'s Move asks. A Move from here
-    /// freezes its log, durably: as a Secondary Replica's, the writer commits what was queued
-    /// before and refuses every later Batch, the engine's own included, and the visibility
-    /// worker resolves no Delete job (CL7), while gets and searches read on. It takes the
-    /// retention pin the Move's id names. Without one, the Replica the Catalog names the Primary
-    /// Replica takes writes again, under the Catalog's Primary term, which an abort raised past
-    /// the one a hand-over took. A Primary term is never lowered: a source handed over keeps the
-    /// one it took. Every pin no Move from here names is released.
+    /// Holds `shard`, the Replica here of Shard `s`, as `s`'s Move asks. A Move from here takes
+    /// the retention pin its id names, and the Replica goes on taking the Shard's writes: once
+    /// the Catalog records the copy, the source ships its log (`catch_up.rs`). The Replica the
+    /// Catalog names the Primary Replica takes writes under the Catalog's Primary term, which an
+    /// abort raised past the one a hand-over took; but a Move's source that handed over keeps
+    /// its fence, a Primary term past the Catalog's, while the Catalog lists the Move: the
+    /// destination takes that Primary term. A Primary term is never lowered. Every pin no Move
+    /// from here names is released.
     fn hold_move(&self, catalog: &Catalog, s: &ShardRange, shard: &Shard) -> Result<(), String> {
         let here = self.node_id();
         let moving = s.moving.as_ref().filter(|m| m.source == here);
-        let role = match moving {
-            Some(_) => Some(ReplicaRole::SecondaryReplica),
-            None => holds_primary(catalog, s, here).then_some(ReplicaRole::PrimaryReplica),
-        };
         let held = shard.replica();
-        let replica = role.map(|role| ReplicaState {
-            role,
+        let fenced = moving.is_some() && held.primary_term > s.primary_term;
+        let replica = (holds_primary(catalog, s, here) && !fenced).then(|| ReplicaState {
+            role: ReplicaRole::PrimaryReplica,
             primary_term: s.primary_term.max(held.primary_term),
         });
         if let Some(replica) = replica.filter(|r| *r != held) {
             let set = block_on(shard.set_replica(replica));
             set.map_err(|e| format!("making it a {:?}: {e}", replica.role))?;
-            if moving.is_some() {
-                let cut = self.fs.crash_point("move.frozen");
-                cut.map_err(|e| format!("after freezing it: {e}"))?;
-            }
         }
         let holder = moving.map(Move::holder);
         let pins = shard.retention_pins();
@@ -157,6 +149,8 @@ impl Coordinator {
         if let Some(holder) = holder.filter(|h| pins.iter().all(|p| p.holder != *h)) {
             let taken = shard.take_retention_pin(&holder);
             taken.map_err(|e| format!("taking the retention pin of {holder}: {e}"))?;
+            let cut = self.fs.crash_point("move.pinned");
+            cut.map_err(|e| format!("after taking the retention pin of {holder}: {e}"))?;
         }
         Ok(())
     }
@@ -468,7 +462,8 @@ mod tests {
     }
 
     #[test]
-    fn a_move_freezes_its_shard_on_the_source_which_pins_its_manifest_while_the_catalog_lists_it() {
+    fn a_move_s_source_pins_its_manifest_while_the_catalog_lists_it_and_takes_the_shard_s_writes_throughout(
+    ) {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -530,7 +525,6 @@ mod tests {
         let before = a.catalog().version;
         let service = Arc::clone(&a.service);
         let source = || service.shard(c.identity(0)).unwrap();
-        let committed = source().shard.committed_seq();
 
         // Started through B, which neither leads nor holds the Shard: one Catalog change.
         let (status, listing) = start(&b, Some(MANAGEMENT), 1, idb);
@@ -560,8 +554,8 @@ mod tests {
         let message = body["error"]["message"].as_str().unwrap();
         assert!(message.contains("moving already"), "{message}");
 
-        // A, the source, froze the Shard's log before the call returned, and pinned its
-        // Manifest under the Move's id; B opened nothing.
+        // A, the source, pinned its Manifest under the Move's id before the call returned, and
+        // is the Shard's Primary Replica still; B opened nothing.
         let m = Move {
             id: version,
             source: ida,
@@ -570,27 +564,21 @@ mod tests {
         };
         let held = |shard: &Shard| (shard.replica().role, shard.retention_pins());
         let (role, pins) = held(&source().shard);
-        assert_eq!(role, ReplicaRole::SecondaryReplica);
+        assert_eq!(role, ReplicaRole::PrimaryReplica);
         let holders: Vec<&String> = pins.iter().map(|p| &p.holder).collect();
         assert_eq!(holders, [&m.holder()]);
-        assert_eq!(source().shard.committed_seq(), committed);
         assert!(b.service.shard(c.identity(0)).is_err());
-        // Writes to it are refused, retryably, through either Node, a Delete job's too; the
-        // other Shard takes its own; gets and searches answer.
+        // Writes to it and to the other Shard are taken through either Node; gets and searches
+        // answer.
         for node in [&a, &b] {
             let (status, body) = put(node, &moving);
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-            assert_eq!(body["error"]["code"], "shard_unavailable", "{body}");
+            assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(put(node, &staying).0, StatusCode::OK);
             let (api, path) = (routers(node).0, document(&moving));
             let get = call(&api, Some(DOCUMENT), ("GET", &path), Value::Null);
             assert_eq!(rt.block_on(get).0, StatusCode::OK);
         }
         let (api, _) = routers(&a);
-        let jobs = format!("{notes}/delete-jobs");
-        let job = json!({ "filter": { "all": true } });
-        let job = rt.block_on(call(&api, Some(DOCUMENT), ("POST", &jobs), job));
-        assert_eq!(job.0, StatusCode::SERVICE_UNAVAILABLE, "{}", job.1);
         let search = format!("{notes}/search");
         let query = json!({ "text": { "query": moving.as_str() }, "top_k": 10 });
         let found = || {
@@ -601,14 +589,21 @@ mod tests {
             hits.iter().any(|h| h["pk"] == moving.as_str())
         };
         eventually("a search finds the Shard's document", found);
-        // Its log stays where the freeze left it while the source seals and derives on: its
-        // workers append nothing.
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(source().shard.committed_seq(), committed);
+        // A Delete job is taken too, and the source's visibility worker resolves it on the
+        // moving Shard.
+        let jobs = format!("{notes}/delete-jobs");
+        let job = json!({ "filter": { "all": true } });
+        let job = rt.block_on(call(&api, Some(DOCUMENT), ("POST", &jobs), job));
+        assert_eq!(job.0, StatusCode::ACCEPTED, "{}", job.1);
+        let path = document(&moving);
+        eventually("the Delete job removes the moving Shard's document", || {
+            let got = call(&api, Some(DOCUMENT), ("GET", &path), Value::Null);
+            rt.block_on(got).0 == StatusCode::NOT_FOUND
+        });
 
-        // A Move given up while A was down leaves a frozen Shard and a pin behind; so does a pin
-        // of no Move. Restarted, A releases both and lets the other Shard take writes, and
-        // holds the Move listed as it was.
+        // A Replica demoted while A was down, as by a Move given up, and a pin of no Move are
+        // left behind on the other Shard. Restarted, A releases the pin and lets that Shard take
+        // writes again, and holds the Move listed as it was.
         let other = service.shard(c.identity(1)).unwrap();
         other.shard.take_retention_pin("move-1").unwrap();
         let frozen = ReplicaState {
@@ -626,7 +621,7 @@ mod tests {
         assert_eq!(held(&shard(0).shard), pinned);
         assert_eq!(held(&shard(1).shard), (ReplicaRole::PrimaryReplica, vec![]));
         assert_eq!(put(&a, &staying).0, StatusCode::OK);
-        assert_eq!(put(&a, &moving).0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(put(&a, &moving).0, StatusCode::OK);
         // It reports the age of each Shard's oldest pin, and the Seqs compaction waits for.
         let gauge = |name, at: usize| {
             let label = c.identity(at).label();
@@ -762,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn while_a_move_s_destination_copies_the_shard_its_source_answers_and_nothing_waits_on_the_copy(
+    fn while_a_move_s_destination_copies_the_shard_its_source_answers_and_takes_its_writes_and_nothing_waits_on_the_copy(
     ) {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -782,12 +777,16 @@ mod tests {
         let staying = (0..).map(|i| format!("doc-{i}"));
         let staying = staying.filter(|pk| c.shard_of(pk.as_bytes()) == 1);
         let staying: Vec<String> = staying.take(5).collect();
+        let mut fresh = {
+            let (mut pks, c) = ((0..).map(|i| format!("live-{i}")), c.clone());
+            move || pks.find(|pk| c.shard_of(pk.as_bytes()) == 0).unwrap()
+        };
         rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
             .unwrap();
         let b_root = b.shard_root(c.id, c.shards[0].shard_id);
         // Through either Node: a get and a search of the moving Shard answered by its source, a
-        // write to the other Shard acknowledged, one to the moving Shard refused at once. The
-        // destination's copy is held meanwhile, so none of them waits on it.
+        // write to either Shard acknowledged at once. The destination's copy is held meanwhile,
+        // so none of them waits on it.
         let answers = |node: &Arc<Coordinator>, i: usize| {
             let api = routers(node).0;
             let path = format!("{notes}/documents/{}", pks[i % 20]);
@@ -813,8 +812,8 @@ mod tests {
             answers(node, 0);
             assert_eq!(put(node, &staying[0]).0, StatusCode::OK);
             let started = Instant::now();
-            let (status, body) = put(node, &pks[0]);
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            let (status, body) = put(node, &fresh());
+            assert_eq!(status, StatusCode::OK, "{body}");
             assert!(started.elapsed() < Duration::from_secs(5));
         }
         assert!(b.service.shard(c.identity(0)).is_err());
@@ -834,6 +833,8 @@ mod tests {
             let copying = importing(&RealFs, &b_root).unwrap();
             answers([&a, &b][asked % 2], asked);
             assert_eq!(put(&b, &staying[asked % 5]).0, StatusCode::OK);
+            let (status, body) = put([&b, &a][asked % 2], &fresh());
+            assert_eq!(status, StatusCode::OK, "{body}");
             while_copying += copying as usize;
             asked += 1;
         }
@@ -922,7 +923,7 @@ mod tests {
         );
 
         // B opened its Replica: a Secondary Replica under A's Primary term, holding the Shard's
-        // whole log, frozen as its source's.
+        // whole log, as its source does.
         eventually("B opens its Replica", || b.service.shard(identity).is_ok());
         let replica = b.service.shard(identity).unwrap();
         let term = s.primary_term;
@@ -936,15 +937,16 @@ mod tests {
 
         // It copied every file of the Manifest the source pinned for it, each from its start;
         // the Pack whose chunk was changed twice, refused the first time. The three keyspaces
-        // and the frames past it were streamed, none of them a file on either Node.
+        // and the frames past it were streamed, none of them a file on either Node. The pin has
+        // followed what B holds since, at most.
         assert!(!tap.corrupt_part.load(Ordering::SeqCst));
         let exported = tap.exported.lock().unwrap().clone().unwrap();
         let pins = source.shard.retention_pins();
         assert_eq!(pins.len(), 1);
-        assert_eq!(
-            (&pins[0].holder, pins[0].manifest_id),
-            (&m.holder(), exported.manifest.manifest_id)
-        );
+        assert_eq!(pins[0].holder, m.holder());
+        assert!(pins[0].manifest_id >= exported.manifest.manifest_id);
+        let copied = exported.manifest.canonical_checkpoint();
+        assert!(copied <= pins[0].seq && pins[0].seq <= replica.shard.committed_seq());
         assert!(!exported.manifest.packs.is_empty());
         let want: BTreeSet<String> = exported.manifest.files().collect();
         let paths: BTreeSet<String> = exported.files.iter().map(|f| f.path.clone()).collect();
@@ -1503,16 +1505,15 @@ mod tests {
 
     #[test]
     fn a_move_cut_at_each_step_on_its_source_finishes_once_the_source_restarts() {
-        // The start's Raft log write (A leads, the only voter: uncommitted); the freeze, before
-        // and once published; the pin; the copy's record (uncommitted); the hand-over's fence,
-        // before and once published, unanswered; the hand-over's record (uncommitted); the
-        // retire, the Replica's keyspaces removed and not its files, which A's start finishes.
+        // The start's Raft log write (A leads, the only voter: uncommitted); the pin taken, the
+        // call unanswered; the copy's record (uncommitted); the hand-over's fence, before and
+        // once published, unanswered; the hand-over's record (uncommitted); the retire, the
+        // Replica's keyspaces removed and not its files, which A's start finishes.
         for (point, nth) in [
             ("catalog.synced", 1),
-            ("replica.fenced", 1),
-            ("move.frozen", 1),
+            ("move.pinned", 1),
             ("catalog.synced", 2),
-            ("replica.fenced", 2),
+            ("replica.fenced", 1),
             ("hand_over.fenced", 1),
             ("catalog.synced", 3),
             ("retire.keyspaces_removed", 1),
@@ -1524,12 +1525,15 @@ mod tests {
     #[test]
     fn a_move_cut_at_each_step_on_its_destination_finishes_once_the_destination_restarts() {
         // The start's Raft log write; the copy's last step; the copy recorded, its Replica not
-        // open; the promotion, its marker written and the role not published, then published,
-        // unrecorded; the hand-over recorded, the source not retired; the source retired.
+        // open; the first Batch its Replica commits, a part of the log shipped or the
+        // promotion's marker, synced and not recorded; the promotion, its marker written and
+        // the role not published, then published, unrecorded; the hand-over recorded, the source
+        // not retired; the source retired.
         for (point, nth) in [
             ("catalog.synced", 1),
             ("import.unmarked", 1),
             ("move.committed", 1),
+            ("commit.synced", 1),
             ("replica.fenced", 1),
             ("hand_over.promoted", 1),
             ("move.committed", 2),

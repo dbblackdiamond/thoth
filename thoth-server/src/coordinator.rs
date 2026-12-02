@@ -35,6 +35,7 @@ use uuid::Uuid;
 mod aborts;
 mod alter;
 mod bootstrap;
+mod catch_up;
 mod codebooks;
 mod delete_jobs;
 mod dropping;

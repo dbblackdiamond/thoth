@@ -27,6 +27,7 @@ use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
 use crate::shard_service::ShardClient;
 use std::sync::Arc;
+use std::time::Instant;
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use thoth_engine::schema::IndexState;
@@ -131,27 +132,33 @@ impl Coordinator {
         m: &Move,
     ) -> Result<bool, String> {
         let (s, identity) = (&c.shards[at], c.identity(at));
-        let Ok(replica) = self.service.shard(identity) else {
-            return Ok(false);
-        };
-        if let Some(why) = cannot_lead(c, &replica) {
-            tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, why, "a Move's destination cannot lead yet: its hand-over waits");
+        if self.service.shard(identity).is_err() {
             return Ok(false);
         }
-        // Not held across the call: a reconcile removing it here would wait on it.
-        drop(replica);
         let source = source_address(catalog, m)?;
         let client = ShardClient::new(Arc::clone(&self.transport), &source);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        // Whether or not it can lead yet, so that the source's pin follows it.
+        let close = self.catch_up(&rt, &client, identity, m.id, None)?;
+        let replica = self.service.shard(identity).map_err(|e| e.to_string())?;
+        if let Some(why) = cannot_lead(c, &replica) {
+            tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, why, "a Move's destination cannot lead yet: its hand-over waits");
+            return Ok(false);
+        }
+        // Not held across the call: a reconcile removing it here would wait on it.
+        drop(replica);
         let wait = self.server.request_deadline;
         let through = rt
             .block_on(async { tokio::time::timeout(wait, client.hand_over(identity, m.id)).await });
         let through =
             through.map_err(|_| format!("no hand-over from the source within {wait:?}"))?;
         let through = through.map_err(|e| format!("the source's hand-over: {e}"))?;
+        // From here the Shard's writes and gets wait: for the tail and one Catalog change.
+        let fenced = Instant::now();
+        self.catch_up(&rt, &client, identity, m.id, Some(through))?;
         let _change = lock(&self.changes);
         let catalog = self.catalog.snapshot();
         let here = listed_to(&catalog, (c.id, s.shard_id, m.id), self.node_id());
@@ -160,8 +167,6 @@ impl Coordinator {
         };
         let s = &c.shards[at];
         let replica = self.service.shard(identity).map_err(|e| e.to_string())?;
-        // Its log is frozen from the Move's start, so the copy holds it whole; one that ships
-        // its log (thoth-ng-yyyx.33) ships the rest first.
         let held = replica.shard.committed_seq();
         if held < through {
             return Err(format!(
@@ -184,7 +189,8 @@ impl Coordinator {
         };
         self.move_on(handed_over)
             .map_err(|e| format!("recording the hand-over: {e}"))?;
-        tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, primary_term = primary.primary_term, through, "a Move handed its Shard over to this Node");
+        let (tail, waited_ms) = (through.saturating_sub(close), fenced.elapsed().as_millis());
+        tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, primary_term = primary.primary_term, through, tail, waited_ms, "a Move handed its Shard over to this Node");
         Ok(true)
     }
 
