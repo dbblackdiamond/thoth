@@ -31,6 +31,7 @@ pub mod shard_service;
 pub mod stats;
 pub mod transport;
 
+use axum::serve::ListenerExt;
 use catalog::Cluster;
 use config::Config;
 use coordinator::{Coordinator, StartError, Stop};
@@ -146,6 +147,12 @@ impl Server {
                 let key = coordinator::read_cluster_key(&config.server)?;
                 let key = key.expect("the listener is bound only with a cluster key file");
                 let network = Http2::new(&key).map_err(StartError::Keys)?;
+                // An answer's last frame is not held back until the caller acknowledges the
+                // ones before (Nagle's algorithm): a file copy goes 1.75 times as fast on
+                // loopback (`thoth-ng-b3eg`), as the client's connections already do.
+                let listener = listener.tap_io(|tcp| {
+                    let _ = tcp.set_nodelay(true);
+                });
                 let served = axum::serve(listener, network.router()).into_future();
                 let cluster = Cluster {
                     network,
