@@ -35,7 +35,6 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::{importing, Directory, LogError, ShardExport, ShardIdentity};
-use thoth_engine::manifest::ReplicaRole;
 use thoth_format::LogRecord;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -49,7 +48,7 @@ const COPIES: u32 = 3;
 pub(super) const FILES_AT_ONCE: usize = 2;
 /// The bytes of a part of a copy past which the source sends no more entries or Batches: a
 /// file copy's chunk. Small in tests, so that theirs stream in many parts.
-const PART_BYTES: usize = if cfg!(test) {
+pub(super) const PART_BYTES: usize = if cfg!(test) {
     256
 } else {
     file_copy::CHUNK_BYTES
@@ -78,7 +77,7 @@ fn names(fs: &dyn Fs, dir: &Path) -> Result<Vec<String>, FsError> {
 impl Coordinator {
     /// Shard `identity` as the source of Move `move_id` holds it, and the holder of the Move's
     /// pin. Refused naming this Node's Catalog version unless it lists the Move from here at its
-    /// bootstrap, and 503 until this Node's reconcile holds the Shard frozen and pinned for it.
+    /// bootstrap, and 503 until this Node's reconcile holds the Move's pin.
     fn source_of(
         &self,
         identity: ShardIdentity,
@@ -92,8 +91,7 @@ impl Coordinator {
         });
         let holder = m.ok_or_else(misrouted)?.holder();
         let host = self.service.shard(identity)?;
-        let held = host.shard.replica().role == ReplicaRole::SecondaryReplica
-            && (host.shard.retention_pins().iter()).any(|p| p.holder == holder);
+        let held = (host.shard.retention_pins().iter()).any(|p| p.holder == holder);
         match held {
             true => Ok((host, holder)),
             false => Err(ApiError::ShardUnavailable),
