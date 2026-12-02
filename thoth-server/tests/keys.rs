@@ -144,10 +144,44 @@ fn a_call_still_running_at_the_request_deadline_is_answered_504() {
     let (_coordinator, router) = open(&config);
     // Creating a Collection opens and syncs its Shards: far longer than a millisecond.
     let decl = articles(2).to_string();
-    let (status, body) = rt.block_on(call(&router, "POST", COLLECTIONS, &decl));
+    let (status, _, body) = rt.block_on(send(&router, "POST", COLLECTIONS, &[], &decl));
     assert_eq!(
         (status, &body["error"]["code"]),
         (StatusCode::GATEWAY_TIMEOUT, &json!("deadline")),
         "{body}"
     );
+}
+
+/// What a test's create sent again on 504 relies on (`common::call`): on a loaded machine
+/// opening a Collection's Shards can outlast the deadline (thoth-ng-y5g3).
+#[test]
+fn a_create_answered_504_goes_on_and_sent_again_returns_the_collection_once_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.server.request_deadline = Duration::from_secs(2);
+    let rt = runtime();
+    let (fs, gate) = gated_fs();
+    let router = http::router(Arc::new(Coordinator::open(fs, &config).unwrap()));
+    // Its syncs wait at the gate past the deadline.
+    gate.close();
+    let decl = articles(2).to_string();
+    let (status, _, body) = rt.block_on(send(&router, "POST", COLLECTIONS, &[], &decl));
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+    gate.open();
+    // It goes on without being sent again.
+    let path = format!("{COLLECTIONS}/articles");
+    let start = std::time::Instant::now();
+    let held = loop {
+        let (status, held) = rt.block_on(call(&router, "GET", &path, ""));
+        if status == StatusCode::OK {
+            break held;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{held}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let (status, created) = rt.block_on(call(&router, "POST", COLLECTIONS, &decl));
+    assert_eq!((status, &created["id"]), (StatusCode::CREATED, &held["id"]));
+    let (_, listed) = rt.block_on(call(&router, "GET", COLLECTIONS, ""));
+    let listed = listed["collections"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
 }
