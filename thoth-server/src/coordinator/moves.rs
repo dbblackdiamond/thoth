@@ -93,8 +93,7 @@ impl Coordinator {
         m.ok_or_else(|| ApiError::Internal("the Move started is not listed".into()))
     }
 
-    /// Holds each Shard of `c` hosted here as the Catalog's Moves ask ([`Self::hold_move`]), and
-    /// removes the exports no Move from here at its bootstrap needs ([`Self::unstage_exports`]).
+    /// Holds each Shard of `c` hosted here as the Catalog's Moves ask ([`Self::hold_move`]).
     /// A Shard that cannot be held so stops serving, as one whose Schema cannot follow the
     /// Catalog, until the next start.
     pub(super) fn hold_moves(&self, c: &Collection) {
@@ -107,9 +106,7 @@ impl Coordinator {
             let Some(s) = c.shards.iter().find(|s| s.shard_id == shard_id) else {
                 continue;
             };
-            let held = (self.hold_move(&catalog, s, &shard.shard))
-                .and_then(|()| self.unstage_exports(c.id, s));
-            let Err(cause) = held else {
+            let Err(cause) = self.hold_move(&catalog, s, &shard.shard) else {
                 continue;
             };
             tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard_id, cause, "the Shard is not held as its Move asks");
@@ -275,6 +272,8 @@ mod tests {
         reads: Mutex<Vec<(String, u64)>>,
         /// The names of the files whose answer was changed.
         corrupted: Mutex<Vec<String>>,
+        /// The first answer to a part of a Move's copy while set has its last byte changed.
+        corrupt_part: AtomicBool,
         /// The export the destination was answered last.
         exported: Mutex<Option<ShardExported>>,
         /// A Move's hand-over is lost while set: the Move stays at its catch-up.
@@ -327,6 +326,7 @@ mod tests {
                 _ => (None, ""),
             };
             let (export, hand_over) = (op == "ExportShard", op == "HandOver");
+            let part = op == "ExportPart";
             let tap = Arc::clone(&self.1);
             let held = (read.is_some() || export) && tap.held.load(Ordering::SeqCst);
             if held || hand_over && tap.hand_over_held.load(Ordering::SeqCst) {
@@ -346,6 +346,9 @@ mod tests {
                     if let Ok(Ok(ShardResponse::ExportShard { export })) = exported {
                         *tap.exported.lock().unwrap() = Some(*export);
                     }
+                }
+                if part && tap.corrupt_part.swap(false, Ordering::SeqCst) {
+                    *answer.last_mut().unwrap() ^= 1;
                 }
                 let Some((name, offset)) = read else {
                     return Ok(answer);
@@ -811,9 +814,11 @@ mod tests {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
         let tap = Arc::new(Tap::default());
-        // The first chunk of a Pack read is changed on its way: that Pack is copied again. The
-        // hand-over is held: the Move stays at its catch-up.
+        // The first chunk of a Pack read is changed on its way: that Pack is copied again. So is
+        // the first part of the keyspaces streamed: that part is asked again. The hand-over is
+        // held: the Move stays at its catch-up.
         *tap.corrupt.lock().unwrap() = Some(".pack".into());
+        tap.corrupt_part.store(true, Ordering::SeqCst);
         tap.hand_over_held.store(true, Ordering::SeqCst);
         let moving = moving(&dirs, &network, Arc::new(RealFs), &tap);
         let Moving { rt, a, b, c, .. } = &moving;
@@ -878,9 +883,10 @@ mod tests {
         assert_eq!(replica.shard.committed_seq(), source.shard.committed_seq());
         assert!(b.not_open().is_empty());
 
-        // It copied every file of the Manifest the source pinned for it, and the three
-        // keyspaces and the frames past it, each from its start; the Pack whose chunk was
-        // changed twice, refused the first time.
+        // It copied every file of the Manifest the source pinned for it, each from its start;
+        // the Pack whose chunk was changed twice, refused the first time. The three keyspaces
+        // and the frames past it were streamed, none of them a file on either Node.
+        assert!(!tap.corrupt_part.load(Ordering::SeqCst));
         let exported = tap.exported.lock().unwrap().clone().unwrap();
         let pins = source.shard.retention_pins();
         assert_eq!(pins.len(), 1);
@@ -889,8 +895,7 @@ mod tests {
             (&m.holder(), exported.manifest.manifest_id)
         );
         assert!(!exported.manifest.packs.is_empty());
-        let dumps = ["ops", "pk", "vis", "frames"].map(|d| format!("import/{d}"));
-        let want: BTreeSet<String> = exported.manifest.files().chain(dumps).collect();
+        let want: BTreeSet<String> = exported.manifest.files().collect();
         let paths: BTreeSet<String> = exported.files.iter().map(|f| f.path.clone()).collect();
         assert_eq!(paths, want);
         let reads = tap.reads.lock().unwrap().clone();
@@ -902,14 +907,10 @@ mod tests {
         assert_eq!(corrupted.len(), 1);
         let from_start = reads.iter().filter(|r| **r == (corrupted[0].clone(), 0));
         assert_eq!(from_start.count(), 2, "{reads:?}");
-        // Nothing of the copy's own is left: on B the dumps, on A the export.
+        // Nothing of the copy's own is left: on B its marker, on A the copy it held.
         let b_root = b.shard_root(c.id, c.shards[0].shard_id);
         assert!(!importing(&RealFs, &b_root).unwrap());
-        assert!(!b_root.join("import").exists());
-        let a_root = a.shard_root(c.id, c.shards[0].shard_id);
-        eventually("A removes its export", || {
-            !a_root.join(format!("export-{started}")).exists()
-        });
+        eventually("A lets its copy go", || lock(&a.exports).is_empty());
 
         // Asked directly, it answers every get as the source does on its frozen log, and each
         // text search as the source does, once each has indexed its log.
@@ -997,7 +998,7 @@ mod tests {
             assert_eq!(get(&replica), get(&source), "{what}: {pk}");
         }
         let b_root = b.shard_root(c.id, c.shards[0].shard_id);
-        assert!(!b_root.join("import").exists(), "{what}");
+        assert!(!importing(&RealFs, &b_root).unwrap(), "{what}");
         assert!(b.not_open().is_empty(), "{what}");
         drop((source, replica));
         stop(b);
