@@ -328,9 +328,10 @@ impl Coordinator {
 
     /// Codebook `version` of `c`'s definition `d` as its file, trained by `index`, this Node's
     /// handle on the lowest Shard, from a sample of each Shard reached, in proportion to the
-    /// weight it `held`; `None` while those Shards hold fewer than
-    /// `vector.training_sample_vectors` vectors together. A Shard not reached is left out of
-    /// the sample, as the Engine's trainer leaves out a Shard that is closed.
+    /// weight it `held`, gathered under the index-build share the training holds; `None` while
+    /// those Shards hold fewer than `vector.training_sample_vectors` vectors together. A Shard
+    /// not reached is left out of the sample, as the Engine's trainer leaves out a Shard that is
+    /// closed.
     fn train_codebook(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -349,24 +350,35 @@ impl Coordinator {
             sample_size(v.training_sample_vectors),
             d.definition_id() ^ version.rotate_left(32),
         );
-        let mut samples = Vec::new();
-        for (at, h) in held.iter().filter(|(_, h)| h.weight > 0) {
-            let want = rows.map(|r| (r as u64 * h.weight).div_ceil(weight) as usize);
-            let request = ShardRequest::SampleVectors {
-                shard: c.identity(*at),
-                field_id: d.field_id,
-                want,
-                seed: seed ^ u64::from(c.shards[*at].shard_id),
-            };
-            match self.shard_call(rt, catalog, (c, *at), request) {
-                Ok(answer) => samples.push(answer.sample().map_err(|e| e.to_string())?),
-                Err(e) => {
-                    let shard = c.shards[*at].shard_id;
-                    tracing::info!(collection = %c.name, shard, error = %e, "a Shard not reached is left out of the Codebook's sample");
+        let want = |h: &Held| rows.map(|r| (r as u64 * h.weight).div_ceil(weight) as usize);
+        let sampled: Vec<&(usize, Held)> = held.iter().filter(|(_, h)| h.weight > 0).collect();
+        let most = sampled
+            .iter()
+            .map(|(_, h)| want(h).iter().sum::<usize>())
+            .sum();
+        let gather = || {
+            let mut samples = Vec::new();
+            for (at, h) in &sampled {
+                let request = ShardRequest::SampleVectors {
+                    shard: c.identity(*at),
+                    field_id: d.field_id,
+                    want: want(h),
+                    seed: seed ^ u64::from(c.shards[*at].shard_id),
+                };
+                match self.shard_call(rt, catalog, (c, *at), request) {
+                    Ok(answer) => {
+                        let sample = answer.sample();
+                        samples.push(sample.map_err(|e| VectorError::Refused(e.to_string()))?);
+                    }
+                    Err(e) => {
+                        let shard = c.shards[*at].shard_id;
+                        tracing::info!(collection = %c.name, shard, error = %e, "a Shard not reached is left out of the Codebook's sample");
+                    }
                 }
             }
-        }
-        match index.train_version(version, entries, samples, seed) {
+            Ok(samples)
+        };
+        match index.train_version(version, entries, (most, gather), seed) {
             Ok((file, _)) => Ok(Some(file)),
             // Tried again at the next look, as the Engine's trainer does.
             Err(
