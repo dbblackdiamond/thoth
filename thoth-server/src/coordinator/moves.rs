@@ -1761,8 +1761,6 @@ mod tests {
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
         let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
         let tap = Arc::new(Tap::default());
-        // A, the Leader, abandons a Move that makes no progress for 3 s.
-        let stall = Duration::from_secs(3);
         let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), fault.clone()];
         let Moving {
             rt,
@@ -1771,7 +1769,7 @@ mod tests {
             c,
             pks,
             acked,
-        } = moving(&dirs, &network, fs, &tap, stall);
+        } = moving(&dirs, &network, fs, &tap, NEVER);
         let (identity, shard_id, term) = (
             c.identity(0),
             c.shards[0].shard_id,
@@ -1792,6 +1790,15 @@ mod tests {
             primary_term: term + 1,
         };
         assert_eq!(a.service.shard(identity).unwrap().shard.replica(), fence);
+        // A, the Leader, restarts abandoning a Move that makes no progress for 2 s, a clock it
+        // starts afresh, as a new Leader does.
+        stop(a);
+        let a = open_as(
+            Arc::new(RealFs),
+            dirs[0].path(),
+            &network,
+            Duration::from_secs(2),
+        );
 
         // Abandoned by A, the Primary Replica again under a Primary term two above, which its
         // marker opens past its log of before; it holds the Shard as it did.
