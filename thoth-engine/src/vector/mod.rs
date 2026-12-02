@@ -923,11 +923,12 @@ impl VectorIndex {
     /// This Shard's share of a sample for a training elsewhere ([`Self::train_version`]): up
     /// to `want[0]` usable vectors to train on, drawn as [`Self::train`] draws them in an order
     /// seeded by `seed`, then up to `want[1]` more held out. Each part is at most what one
-    /// training draws: `vector.training_sample_vectors`, and an eighth of it held out.
+    /// training draws: `vector.training_sample_vectors`, and an eighth of it held out. The
+    /// trainer holds the samples it gathers under its share ([`Self::train_version`]).
     ///
-    /// shortcut: the sample's bytes (at most one training's draw, about 37 MiB at 1,024 dims)
-    /// are reserved neither here nor on the trainer while it gathers the Shards'; reserve them
-    /// from the index-build pool if trainings across Nodes show in memory under load.
+    /// shortcut: this Shard's share of the sample (at most one training's draw, about 37 MiB at
+    /// 1,024 dims) is not reserved here while it is drawn and sent; reserve it from the
+    /// index-build pool if samples served for trainings elsewhere show in memory under load.
     pub fn sample(
         &self,
         shard: &Shard,
@@ -944,34 +945,36 @@ impl VectorIndex {
         Ok(sample)
     }
 
-    /// Trains Codebook `version` from `samples`, the Collection's Shards' ([`Self::sample`]),
-    /// of the list count [`scheduled_lists`] gives `entries` (the Rowset entries of the
-    /// Collection's Shards), k-means seeded by `seed`, and returns its file and the file's
-    /// BLAKE3 hash for [`Self::install_version`]: it reads and writes no Shard. Holds one
-    /// index-build worker's share while it runs, and stops once this Shard closes.
+    /// Trains Codebook `version` from the samples `gather` returns, the Collection's Shards'
+    /// ([`Self::sample`]), `rows` rows at most together, of the list count [`scheduled_lists`]
+    /// gives `entries` (the Rowset entries of the Collection's Shards), k-means seeded by
+    /// `seed`, and returns its file and the file's BLAKE3 hash for [`Self::install_version`]:
+    /// it reads and writes no Shard. Holds one index-build worker's share from before `gather`
+    /// runs to the end, as the Engine's trainer holds one through its sampling, so the samples
+    /// gathered are in the pool's budget too (`BackedOff` without room, `gather` not run); stops
+    /// once this Shard closes.
     pub fn train_version(
         &self,
         version: u64,
         entries: u64,
-        samples: Vec<Sample>,
+        (rows, gather): (usize, impl FnOnce() -> Result<Vec<Sample>, VectorError>),
         seed: u64,
     ) -> Result<(Vec<u8>, [u8; 32]), VectorError> {
         let d = &*self.0;
+        let shared = d.files.shared.upgrade().ok_or(VectorError::Stopped)?;
+        let (pool, cores) = (&shared.engine.index_build, shared.engine.indexing.clone());
+        let nlist = scheduled_lists(entries, &d.config.vector) as usize;
+        let _reservation = d.reserve(pool, nlist, rows)?;
+        // No Shard is held through the gathering and k-means (thoth-ng-4lg).
+        drop(shared);
         let mut sample = Sample::new(d.def.dims as usize);
-        for s in samples {
+        for s in gather()? {
             if s.train.dims != sample.train.dims {
                 return Err(VectorError::Refused("a sample of other dims".into()));
             }
             sample.train.append(s.train);
             sample.holdout.append(s.holdout);
         }
-        let shared = d.files.shared.upgrade().ok_or(VectorError::Stopped)?;
-        let (pool, cores) = (&shared.engine.index_build, shared.engine.indexing.clone());
-        let nlist = scheduled_lists(entries, &d.config.vector) as usize;
-        let rows = sample.train.len() + sample.holdout.len();
-        let _reservation = d.reserve(pool, nlist, rows)?;
-        // No Shard is held through k-means (thoth-ng-4lg).
-        drop(shared);
         let mut rng = kmeans::Rng::new(seed);
         d.train_version(&cores, version, nlist, sample, &mut rng, &|| {
             d.store.is_closed()

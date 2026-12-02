@@ -740,7 +740,8 @@ fn a_version_trained_from_samples_installs_only_from_its_own_file() {
     // 64 to train on and 8 held out at most; the second Shard has 40 in all.
     let rows: Vec<_> = samples.iter().map(Sample::rows).collect();
     assert_eq!(rows, [[64, 8], [40, 0]]);
-    let (file, hash) = (w.rigs[0].index).train_version(1, 140, samples, 5).unwrap();
+    let gather = (112, || Ok(samples));
+    let (file, hash) = (w.rigs[0].index).train_version(1, 140, gather, 5).unwrap();
     assert_eq!(blake3::hash(&file).as_bytes(), &hash);
     assert_eq!(w.installed(), [None, None], "training installs nothing");
     let mut other = file.clone();
@@ -771,6 +772,39 @@ fn a_version_trained_from_samples_installs_only_from_its_own_file() {
     // 140 entries schedule 8 lists, so the Engine's trainer has nothing to do.
     assert_eq!(w.rigs[1].index.codebook().unwrap().unwrap().nlist(), 8);
     assert_eq!(w.rigs[0].index.maintain().unwrap(), Maintained::Idle);
+}
+
+/// thoth-ng-yyyx.55: a trainer on another Node holds its index-build share while it gathers
+/// the Shards' samples, as the Engine's trainer holds one through its sampling; without room
+/// in the pool it backs off before it gathers any.
+#[test]
+fn a_version_trained_from_samples_holds_its_share_while_it_gathers_them() {
+    let mut w = World::new(config(), 1);
+    w.ingest(0, &cloud(&mut Rng(15), 100, 0.0, 0.2));
+    let (index, shard) = (&w.rigs[0].index, &w.rigs[0].shard);
+    let (pool, whole) = (
+        shard.index_build_pool(),
+        Pool::IndexBuild.budget_bytes(&w.config),
+    );
+    let held = pool.try_reserve(whole).unwrap();
+    let mut gathered = false;
+    let gather = (72, || {
+        gathered = true;
+        Ok(vec![])
+    });
+    let refused = index.train_version(1, 100, gather, 5);
+    assert!(
+        matches!(refused, Err(VectorError::BackedOff)),
+        "{refused:?}"
+    );
+    assert!(!gathered);
+    drop(held);
+    let gather = (72, || {
+        assert!(pool.try_reserve(whole).is_none(), "no share held");
+        Ok(vec![index.sample(shard, [usize::MAX; 2], 3)?])
+    });
+    index.train_version(1, 100, gather, 5).unwrap();
+    assert!(pool.try_reserve(whole).is_some(), "the share is kept");
 }
 
 /// Closing the Engine (its Shards, then itself) while a training is in k-means stops it
