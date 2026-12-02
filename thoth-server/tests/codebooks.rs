@@ -10,8 +10,10 @@ use axum::Router;
 use common::*;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use thoth_engine::config::VectorConfig;
 use thoth_engine::fs::{FaultFs, Fs, RealFs};
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::Codebook;
@@ -30,10 +32,18 @@ struct Node {
     api: Router,
 }
 
+/// What a test sets of a Node's vector configuration, over [`node`]'s.
+type Tune<'a> = &'a dyn Fn(&mut VectorConfig);
+
+/// A Codebook trained from a sample of `n` vectors once the Shards hold as many.
+fn sample(n: u32) -> impl Fn(&mut VectorConfig) {
+    move |v| v.training_sample_vectors = n
+}
+
 /// A Node over `dir` on `network`, its files through `fs`: Packs sealed and Segments built
-/// within a tenth of a second, and a Codebook of [`LISTS`] lists trained from a sample of
-/// `sample` vectors once the Shards hold as many, looked at every fifth of a second.
-fn node(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>, sample: u32) -> Node {
+/// within a tenth of a second, and a Codebook of [`LISTS`] lists, looked at every fifth of a
+/// second; then `tune`d.
+fn node(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>, tune: Tune) -> Node {
     let mut config = config(dir);
     config.server.request_deadline = Duration::from_secs(5);
     config.server.cluster_key_file = dir.join("cluster.key");
@@ -41,9 +51,10 @@ fn node(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>, sample: u32
     config.engine.log.seal_age = Duration::from_millis(100);
     config.engine.log.maintenance_interval = Duration::from_millis(50);
     let v = &mut config.engine.vector;
-    (v.ivf_list_count, v.max_ivf_lists, v.training_sample_vectors) = (LISTS, LISTS, sample);
+    (v.ivf_list_count, v.max_ivf_lists) = (LISTS, LISTS);
     (v.nprobe, v.max_nprobe) = (LISTS, LISTS);
     v.trainer_interval = Duration::from_millis(200);
+    tune(v);
     config.validate().unwrap();
     let coordinator = Coordinator::open_on(fs, &config, Arc::clone(network)).unwrap();
     Node {
@@ -57,10 +68,10 @@ fn node(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>, sample: u32
 fn cluster(
     network: &Arc<InMemoryNetwork>,
     dirs: &[tempfile::TempDir],
-    (fs, sample): (impl Fn(usize) -> Arc<dyn Fs>, u32),
+    (fs, tune): (impl Fn(usize) -> Arc<dyn Fs>, Tune),
 ) -> Vec<Node> {
     let nodes: Vec<Node> = (dirs.iter().enumerate())
-        .map(|(at, d)| node(fs(at), d.path(), network, sample))
+        .map(|(at, d)| node(fs(at), d.path(), network, tune))
         .collect();
     let address = nodes[0].coordinator.node_id().to_string();
     for node in &nodes[1..] {
@@ -147,11 +158,16 @@ fn noise(rng: &mut Rng, range: f32) -> f32 {
 /// The Codebook version the Catalog of every Node names for `vectors`' one vector definition,
 /// with that Catalog's Collection, once there is one.
 fn named(nodes: &[Node]) -> (Arc<Catalog>, Collection, CodebookVersion) {
+    named_from(nodes, 1)
+}
+
+/// [`named`], once it is version `from` or above.
+fn named_from(nodes: &[Node], from: u64) -> (Arc<Catalog>, Collection, CodebookVersion) {
     let start = Instant::now();
     loop {
         let catalog = same(nodes);
         let c = catalog.collection(1, "vectors").unwrap().clone();
-        if let Some(named) = c.codebooks.values().next() {
+        if let Some(named) = c.codebooks.values().next().filter(|n| n.version >= from) {
             assert_eq!(c.codebooks.len(), 1, "{c:?}");
             let named = named.clone();
             return (catalog, c, named);
@@ -226,7 +242,7 @@ fn one_node_trains_a_collection_s_codebook_from_every_node_s_shards_and_every_re
     global_telemetry();
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs = dirs(3);
-    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), 64));
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(64)));
     // A Shard on each Node; each Shard's vectors lie about a point of their own, far from the
     // others', so a Codebook trained from one Shard alone has no list by the others. 28 a Shard:
     // two Shards hold fewer than the 64 a training waits for (a Batch's Pack counts a record or
@@ -295,7 +311,7 @@ fn a_node_down_while_the_codebook_is_trained_installs_its_version_when_it_return
     global_telemetry();
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs = dirs(3);
-    let mut nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), 64));
+    let mut nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(64)));
     let c = create(&nodes, 3);
     // A Node that does not train it, nor started the cluster, stops; two of three voters stay.
     let catalog = same(&nodes);
@@ -323,7 +339,7 @@ fn a_node_down_while_the_codebook_is_trained_installs_its_version_when_it_return
     // It returns, copies the file and installs the version on its Replica.
     nodes.insert(
         down,
-        node(Arc::new(RealFs), dirs[down].path(), &network, 64),
+        node(Arc::new(RealFs), dirs[down].path(), &network, &sample(64)),
     );
     everywhere(&nodes, &c, &named);
     let copied = std::fs::read(file_of(dirs[down].path(), &c, &named)).unwrap();
@@ -339,7 +355,7 @@ fn a_node_that_missed_the_codebook_copies_it_from_another_node_once_the_trainer_
     global_telemetry();
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs = dirs(3);
-    let mut nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), 64));
+    let mut nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(64)));
     let c = create(&nodes, 3);
     let ids: Vec<_> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
     let trainer = same(&nodes).trainer(&c).unwrap();
@@ -369,7 +385,12 @@ fn a_node_that_missed_the_codebook_copies_it_from_another_node_once_the_trainer_
     for other in ids.iter().filter(|id| **id != trainer) {
         network.partition(&trainer.to_string(), &other.to_string());
     }
-    nodes.push(node(Arc::new(RealFs), dirs[down].path(), &network, 64));
+    nodes.push(node(
+        Arc::new(RealFs),
+        dirs[down].path(),
+        &network,
+        &sample(64),
+    ));
     everywhere(&nodes, &c, &named);
     let copied = std::fs::read(file_of(dirs[down].path(), &c, &named)).unwrap();
     assert_eq!(*blake3::hash(&copied).as_bytes(), named.hash);
@@ -421,7 +442,7 @@ fn recall(n: usize, seed: u64) -> f64 {
     let dirs = dirs(n);
     // Trained from 500 of the 600 vectors, so from every Shard in either run: two Shards hold
     // about 400.
-    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), 500));
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(500)));
     create(&nodes, 3);
     // 600 vectors about 16 points, the queries about the vectors.
     let mut rng = Rng::new(seed);
@@ -487,7 +508,7 @@ fn train_cut_then_restart(trainer: bool, point: &str) {
     let faults: Vec<Arc<FaultFs>> = (0..2)
         .map(|_| Arc::new(FaultFs::new(unsynced_fs())))
         .collect();
-    let mut nodes = cluster(&network, &dirs, (|at| faults[at].clone(), 64));
+    let mut nodes = cluster(&network, &dirs, (|at| faults[at].clone(), &sample(64)));
     let c = create(&nodes, 2);
     let trains = same(&nodes).trainer(&c).unwrap();
     let cut = (nodes.iter())
@@ -511,7 +532,10 @@ fn train_cut_then_restart(trainer: bool, point: &str) {
         std::thread::sleep(Duration::from_millis(10));
     }
     stop(nodes.remove(cut));
-    nodes.insert(cut, node(fault.recover(), dirs[cut].path(), &network, 64));
+    nodes.insert(
+        cut,
+        node(fault.recover(), dirs[cut].path(), &network, &sample(64)),
+    );
     let (_, c, named) = named(&nodes);
     everywhere(&nodes, &c, &named);
     assert_eq!(named.node, trains, "{what}");
@@ -551,5 +575,333 @@ fn a_codebook_cut_at_each_step_on_either_node_ends_on_one_version_once_the_node_
     }
     for point in other {
         train_cut_then_restart(false, point);
+    }
+}
+
+/// A first Codebook of 4 lists from a sample of 48 vectors; the list-count schedule wants 8
+/// once the Collection's Shards hold 64 entries together.
+fn growing(v: &mut VectorConfig) {
+    (v.training_sample_vectors, v.ivf_list_count, v.nprobe) = (48, 4, 4);
+}
+
+/// Documents of Primary keys `{prefix}-0`, `{prefix}-1` and on, `counts[at]` of them for Shard
+/// `at` of `c`, each a vector `vector` gives for its Shard.
+fn spread(
+    c: &Collection,
+    prefix: &str,
+    counts: &[usize],
+    mut vector: impl FnMut(usize) -> Vec<f32>,
+) -> Vec<(String, Vec<f32>)> {
+    let mut held = vec![0; counts.len()];
+    (0..)
+        .map(|i| format!("{prefix}-{i}"))
+        .filter(|pk| {
+            let at = c.shard_of(pk.as_bytes());
+            held[at] += 1;
+            held[at] <= counts[at]
+        })
+        .take(counts.iter().sum())
+        .map(|pk| {
+            let v = vector(c.shard_of(pk.as_bytes()));
+            (pk, v)
+        })
+        .collect()
+}
+
+/// Waits until every Segment of every Replica `nodes` hold has lists built against `named`.
+fn built(nodes: &[Node], c: &Collection, named: &CodebookVersion) {
+    let start = Instant::now();
+    while !lists_built(nodes, c, named) {
+        assert!(start.elapsed() < Duration::from_secs(120), "never built");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Searches `vectors` through `api` for the ten nearest to the origin until `done`, each
+/// answered with ten; returns how many it made.
+fn search_until(api: &Router, done: &AtomicBool) -> usize {
+    let vector = json!({ "field": "embedding", "values": vec![0.0f32; DIMS] });
+    let body = json!({ "vector": vector, "top_k": 10 }).to_string();
+    let path = format!("{COLLECTIONS}/vectors/search");
+    let mut searched = 0;
+    while !done.load(Ordering::Relaxed) {
+        let (status, found) = runtime().block_on(call(api, "POST", &path, &body));
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["hits"].as_array().unwrap().len(), 10, "{found}");
+        searched += 1;
+    }
+    searched
+}
+
+/// thoth-ng-yyyx.39: the list-count schedule counts the entries of every Shard of the Collection
+/// on every Node, as each tells them: a Shard on each of three Nodes, 25 entries a Shard, 75
+/// together schedule 8 lists where one Node's or two Nodes' Shards schedule 4. The trainer
+/// alone retrains, once; every Replica moves to the new version while searches answer
+/// throughout; each Node keeps the new version's file, the trainer's, and the old one's no more.
+#[test]
+fn the_trainer_retrains_once_on_the_entries_of_every_node_and_every_replica_moves_while_searches_answer(
+) {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &growing));
+    let c = create(&nodes, 3);
+    let mut rng = Rng::new(17);
+    let mut vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
+    write(&nodes[0], &spread(&c, "first", &[18; 3], &mut vector));
+    let (catalog, c, first) = named(&nodes);
+    let trainer = catalog.trainer(&c).unwrap();
+    assert_eq!(
+        (first.version, everywhere(&nodes, &c, &first).nlist()),
+        (1, 4)
+    );
+
+    let done = Arc::new(AtomicBool::new(false));
+    let (api, stop_searching) = (nodes[0].api.clone(), Arc::clone(&done));
+    let searches = std::thread::spawn(move || search_until(&api, &stop_searching));
+    write(&nodes[0], &spread(&c, "more", &[7; 3], &mut vector));
+    let (_, c, second) = named_from(&nodes, 2);
+    assert_eq!((second.version, second.node), (2, trainer));
+    assert_eq!(everywhere(&nodes, &c, &second).nlist(), 8);
+    built(&nodes, &c, &second);
+    done.store(true, Ordering::Relaxed);
+    assert!(searches.join().unwrap() > 0);
+
+    // Once: the Catalog changes no more.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(same(&nodes).collection(1, "vectors").unwrap(), &c);
+    let t = (nodes.iter())
+        .position(|n| n.coordinator.node_id() == trainer)
+        .unwrap();
+    let trained = std::fs::read(file_of(dirs[t].path(), &c, &second)).unwrap();
+    let start = Instant::now();
+    for dir in &dirs {
+        assert_eq!(
+            std::fs::read(file_of(dir.path(), &c, &second)).unwrap(),
+            trained
+        );
+        while file_of(dir.path(), &c, &first).exists() {
+            assert!(start.elapsed() < Duration::from_secs(60), "v1 kept");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// thoth-ng-yyyx.39: with the trainer down no Node retrains, though the Shards up alone now
+/// schedule 8 lists, and each Replica up keeps the version named and builds against it; once
+/// the trainer returns it retrains, and every Replica moves to the new version.
+#[test]
+fn with_the_trainer_down_no_node_retrains_and_once_it_returns_every_replica_moves() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let mut nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &growing));
+    let c = create(&nodes, 3);
+    let mut rng = Rng::new(19);
+    let mut vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
+    write(&nodes[0], &spread(&c, "first", &[18; 3], &mut vector));
+    let (catalog, c, first) = named(&nodes);
+    everywhere(&nodes, &c, &first);
+    let trainer = catalog.trainer(&c).unwrap();
+    let t = (nodes.iter())
+        .position(|n| n.coordinator.node_id() == trainer)
+        .unwrap();
+    stop(nodes.remove(t));
+    // 36 more to each Shard up: 108 together without the trainer's.
+    let counts: Vec<usize> = (c.shards.iter())
+        .map(|s| {
+            if s.placement.contains(&trainer) {
+                0
+            } else {
+                36
+            }
+        })
+        .collect();
+    write(&nodes[0], &spread(&c, "more", &counts, &mut vector));
+    built(&nodes, &c, &first);
+    std::thread::sleep(Duration::from_secs(2));
+    let (_, now, named) = named(&nodes);
+    assert_eq!(named, first);
+    everywhere(&nodes, &now, &first);
+
+    nodes.insert(
+        t,
+        node(Arc::new(RealFs), dirs[t].path(), &network, &growing),
+    );
+    let (_, c, second) = named_from(&nodes, 2);
+    assert_eq!((second.version, second.node), (2, trainer));
+    assert_eq!(everywhere(&nodes, &c, &second).nlist(), 8);
+    for node in nodes {
+        stop(node);
+    }
+}
+
+/// Two Nodes holding a Shard each of a Collection on its first Codebook, the trainer cut at the
+/// next hit of the crash point `point` as it retrains for the Collection's growth. While it is
+/// cut, the Catalog names the first version and the other Node's Replica holds it; once it
+/// restarts, every Replica ends on the next version the Catalog names.
+fn retrain_cut_then_restart(point: &str) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(2);
+    let faults: Vec<Arc<FaultFs>> = (0..2)
+        .map(|_| Arc::new(FaultFs::new(unsynced_fs())))
+        .collect();
+    let mut nodes = cluster(&network, &dirs, (|at| faults[at].clone(), &growing));
+    let c = create(&nodes, 2);
+    let mut rng = Rng::new(23);
+    let mut vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
+    write(&nodes[0], &spread(&c, "first", &[25; 2], &mut vector));
+    let (catalog, c, first) = named(&nodes);
+    everywhere(&nodes, &c, &first);
+    let trainer = catalog.trainer(&c).unwrap();
+    let cut = (nodes.iter())
+        .position(|n| n.coordinator.node_id() == trainer)
+        .unwrap();
+    let fault = &faults[cut];
+    fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+    write(&nodes[0], &spread(&c, "more", &[10; 2], &mut vector));
+    let start = Instant::now();
+    while !fault.crashed() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{point}: not cut"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let other = &nodes[1 - cut..2 - cut];
+    std::thread::sleep(Duration::from_secs(1));
+    let named = other[0].coordinator.catalog();
+    let now = named.collection(1, "vectors").unwrap();
+    assert_eq!(
+        now.codebooks.values().collect::<Vec<_>>(),
+        [&first],
+        "{point}"
+    );
+    everywhere(other, now, &first);
+
+    stop(nodes.remove(cut));
+    nodes.insert(
+        cut,
+        node(fault.recover(), dirs[cut].path(), &network, &growing),
+    );
+    let (_, c, second) = named_from(&nodes, 2);
+    assert_eq!((second.version, second.node), (2, trainer), "{point}");
+    everywhere(&nodes, &c, &second);
+    for dir in &dirs {
+        let file = std::fs::read(file_of(dir.path(), &c, &second)).unwrap();
+        assert_eq!(*blake3::hash(&file).as_bytes(), second.hash, "{point}");
+    }
+    for node in nodes {
+        stop(node);
+    }
+}
+
+/// thoth-ng-yyyx.39: a cut of the trainer between a retrain and the Catalog change naming it, in
+/// the file's write or the change's Raft log write, leaves no Node on a version the Catalog
+/// does not name, and is finished once the trainer restarts.
+#[test]
+fn a_trainer_cut_between_a_retrain_and_the_catalog_change_leaves_no_node_on_an_unnamed_version() {
+    global_telemetry();
+    let points = [
+        "codebook_file.synced",
+        "codebook_file.renamed",
+        "codebook_file.dir_synced",
+        "catalog.synced",
+    ];
+    for point in points {
+        retrain_cut_then_restart(point);
+    }
+}
+
+/// thoth-ng-yyyx.39: new vectors that drift from the Collection's Codebook on the Nodes that do
+/// not train it retrain it: those Nodes tell, and the trainer trains the next version, the list
+/// count fixed and nothing lost. Drift is judged from 24 new vectors on, more than a Shard's
+/// first ones, so the trainer's own Node never judges it. (Its sample may miss the new vectors:
+/// the drift is measured as a Segment's lists are written, before the Segment is published, as
+/// on one Engine; at these few vectors, that is most of them.)
+#[test]
+fn new_vectors_that_drift_on_the_other_nodes_retrain_the_collection_s_codebook() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let drifting = |v: &mut VectorConfig| {
+        (v.training_sample_vectors, v.drift_min_vectors) = (48, 24);
+    };
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &drifting));
+    let c = create(&nodes, 3);
+    let mut rng = Rng::new(29);
+    let mut near =
+        |centre: f32| -> Vec<f32> { (0..DIMS).map(|_| centre + noise(&mut rng, 1.0)).collect() };
+    write(&nodes[0], &spread(&c, "first", &[20; 3], |_| near(0.0)));
+    let (catalog, c, first) = named(&nodes);
+    everywhere(&nodes, &c, &first);
+    let trainer = catalog.trainer(&c).unwrap();
+    let counts: Vec<usize> = (c.shards.iter())
+        .map(|s| {
+            if s.placement.contains(&trainer) {
+                0
+            } else {
+                40
+            }
+        })
+        .collect();
+    // Built against the first version, the first vectors drift nowhere.
+    built(&nodes, &c, &first);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(named(&nodes).2, first);
+    write(&nodes[0], &spread(&c, "far", &counts, |_| near(100.0)));
+    let (_, c, second) = named_from(&nodes, 2);
+    assert_eq!((second.version, second.node), (2, trainer));
+    everywhere(&nodes, &c, &second);
+}
+
+/// The directories named `indexes` under `dir`: a Replica's derived files, its Codebooks among
+/// them.
+fn indexes_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match (path.is_dir(), path.ends_with("indexes")) {
+            (true, true) => found.push(path),
+            (true, false) => found.extend(indexes_under(&path)),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// thoth-ng-yyyx.39: a Codebook lost on a Node that does not train it (its Replica's derived
+/// files gone) is told to the trainer, which trains the next version for every Node: the Node
+/// that lost it cannot install the version it lost again.
+#[test]
+fn a_codebook_lost_on_a_node_that_does_not_train_it_is_retrained_for_every_node() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let mut nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(48)));
+    let c = create(&nodes, 3);
+    let mut rng = Rng::new(31);
+    let vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
+    write(&nodes[0], &spread(&c, "first", &[20; 3], vector));
+    let (catalog, c, first) = named(&nodes);
+    everywhere(&nodes, &c, &first);
+    let trainer = catalog.trainer(&c).unwrap();
+    let lost = (1..3)
+        .find(|at| nodes[*at].coordinator.node_id() != trainer)
+        .unwrap();
+    stop(nodes.remove(lost));
+    let indexes = indexes_under(&dirs[lost].path().join("collections"));
+    assert!(!indexes.is_empty());
+    for dir in indexes {
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+    }
+    let returned = node(Arc::new(RealFs), dirs[lost].path(), &network, &sample(48));
+    nodes.insert(lost, returned);
+    let (_, c, second) = named_from(&nodes, 2);
+    assert_eq!((second.version, second.node), (2, trainer));
+    everywhere(&nodes, &c, &second);
+    for node in nodes {
+        stop(node);
     }
 }
