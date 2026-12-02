@@ -156,13 +156,15 @@ pub enum ShardRequest {
         part: ExportPart,
     },
     /// The Canonical log's frames from Seq `from`, a Batch's first, for the destination of Move
-    /// `move_id`, which holds the log through `from - 1` durably (clustering design section 8,
-    /// step 3). Answered by the Coordinator of the source, which refuses it, naming its Catalog
-    /// version, unless that Catalog lists the Move from there at its catch-up.
+    /// `move_id`, which holds the log through `held` durably, `from - 1` or a part before it
+    /// (clustering design section 8, step 3). Answered by the Coordinator of the source, which
+    /// refuses it, naming its Catalog version, unless that Catalog lists the Move from there at
+    /// its catch-up.
     ShipLog {
         shard: ShardIdentity,
         move_id: u64,
         from: u64,
+        held: u64,
     },
 }
 
@@ -966,18 +968,19 @@ impl ShardClient {
     }
 
     /// The source's log from Seq `from` for the destination of Move `move_id`, which holds it
-    /// through `from - 1` ([`ShardRequest::ShipLog`]), its hash checked: whole Batches, and the
-    /// source's committed Seq when it read them.
+    /// through `held` durably ([`ShardRequest::ShipLog`]), its hash checked: whole Batches, and
+    /// the source's committed Seq when it read them.
     pub async fn ship_log(
         &self,
         shard: ShardIdentity,
         move_id: u64,
-        from: u64,
+        (from, held): (u64, u64),
     ) -> Result<(Vec<u8>, u64), ApiError> {
         let request = ShardRequest::ShipLog {
             shard,
             move_id,
             from,
+            held,
         };
         match self.call(&request).await? {
             ShardResponse::ShipLog {
@@ -1319,6 +1322,7 @@ mod tests {
                 shard: shard(),
                 move_id: 12,
                 from: 42,
+                held: 37,
             },
         ];
         requests.iter().for_each(round_trip);
