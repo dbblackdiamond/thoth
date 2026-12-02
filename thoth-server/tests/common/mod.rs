@@ -167,7 +167,9 @@ pub async fn call(router: &Router, method: &str, path: &str, body: &str) -> (Sta
     call_with(router, method, path, &[], body).await
 }
 
-/// [`call`] with request headers.
+/// [`call`] with request headers. A Collection create answered 504 is sent again, as a client
+/// does, for at most 120 s: a create is idempotent by its declaration, and on a loaded machine
+/// opening its Shards outlasts the request deadline (thoth-ng-y5g3). [`send`] sends once.
 pub async fn call_with(
     router: &Router,
     method: &str,
@@ -175,8 +177,15 @@ pub async fn call_with(
     headers: &[(&str, &str)],
     body: &str,
 ) -> (StatusCode, Value) {
-    let (status, _, body) = send(router, method, path, headers, body).await;
-    (status, body)
+    let start = std::time::Instant::now();
+    loop {
+        let (status, _, answer) = send(router, method, path, headers, body).await;
+        let create = method == "POST" && path == COLLECTIONS;
+        let late = status == StatusCode::GATEWAY_TIMEOUT;
+        if !(create && late) || start.elapsed() > std::time::Duration::from_secs(120) {
+            return (status, answer);
+        }
+    }
 }
 
 /// [`call_with`] sending `key` as `Authorization: Bearer <key>`, or no key.

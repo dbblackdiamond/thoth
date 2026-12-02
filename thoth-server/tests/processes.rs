@@ -179,6 +179,21 @@ fn http(address: &str, method: &str, path: &str, key: Option<&str>, body: &str) 
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
+/// Sends the create `body` to the API at `address` until it answers 201, as a client does after
+/// a 503 or 504: on a loaded machine opening a Shard outlasts the 5 s request deadline
+/// (thoth-ng-y5g3).
+fn created(address: &str, body: &str) {
+    let collections = "/v1/tenants/default/collections";
+    let start = Instant::now();
+    loop {
+        let (status, answer) = http(address, "POST", collections, Some(MANAGEMENT_KEY), body);
+        if !matches!(status, 503 | 504) || start.elapsed() > Duration::from_secs(120) {
+            assert_eq!(status, 201, "{answer}");
+            return;
+        }
+    }
+}
+
 /// Waits until every one of `servers` lists the same Nodes, and returns the listing.
 fn same_listing(servers: &[&Server]) -> Value {
     let start = Instant::now();
@@ -210,9 +225,7 @@ fn two_servers_join_and_read_the_same_node_listing_from_both() {
     assert_eq!(listed, listens, "{listing}");
     // A create on B, which is not the Leader, goes to A, and places a Shard on each Node.
     let notes = json!({ "name": "notes", "shards": 2 }).to_string();
-    let collections = "/v1/tenants/default/collections";
-    let (status, created) = http(&b.api, "POST", collections, Some(MANAGEMENT_KEY), &notes);
-    assert_eq!(status, 201, "{created}");
+    created(&b.api, &notes);
     let (_, placement) = a.call("GET", "/cluster/placement", None, "");
     assert_eq!(
         b.call("GET", "/cluster/placement", None, ""),
@@ -418,10 +431,7 @@ fn a_joined_server_restarted_on_another_port_is_listed_at_its_new_address_and_se
     let changed = u64::from(b.cluster != before);
     assert_eq!(listing["version"], version + changed, "{listing}");
     // It serves: a create on B goes to A, and returns once B applied it, A reaching B.
-    let notes = json!({ "name": "notes" }).to_string();
-    let collections = "/v1/tenants/default/collections";
-    let (status, created) = http(&b.api, "POST", collections, Some(MANAGEMENT_KEY), &notes);
-    assert_eq!(status, 201, "{created}");
+    created(&b.api, &json!({ "name": "notes" }).to_string());
     a.stop();
     b.stop();
 }
