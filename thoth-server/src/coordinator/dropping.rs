@@ -192,7 +192,7 @@ impl Coordinator {
     }
 
     /// Drops `shard`, which closes it, once no call in flight holds it.
-    fn close_shard(&self, mut shard: Arc<ShardHost>) -> Result<(), String> {
+    pub(super) fn close_shard(&self, mut shard: Arc<ShardHost>) -> Result<(), String> {
         loop {
             match Arc::try_unwrap(shard) {
                 Ok(host) => {

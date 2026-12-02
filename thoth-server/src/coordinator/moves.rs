@@ -160,7 +160,7 @@ impl Coordinator {
 
 /// Polls `f` on this thread until it completes: a change of role needs no runtime, and the
 /// reconcile runs on a thread of its own or a blocking one.
-fn block_on<F: Future>(f: F) -> F::Output {
+pub(super) fn block_on<F: Future>(f: F) -> F::Output {
     struct Unpark(std::thread::Thread);
     impl Wake for Unpark {
         fn wake(self: Arc<Self>) {
@@ -183,9 +183,10 @@ mod tests {
     use super::*;
     use crate::catalog::{Cluster, MoveStep};
     use crate::config::Config;
+    use crate::coordinator::hand_over::cannot_lead;
     use crate::host::ShardHost;
     use crate::shard_ops::{self, Clauses};
-    use crate::shard_service::{ShardExported, ShardResponse};
+    use crate::shard_service::{ShardClient, ShardExported, ShardRequest, ShardResponse};
     use crate::transport::{
         Answer, CallError, Faults, Handler, InMemoryNetwork, Network, Transport,
     };
@@ -228,7 +229,11 @@ mod tests {
             key,
             offers: Arc::default(),
         };
-        Coordinator::open_in(fs, &config(dir), cluster, None).unwrap()
+        // It holds a write or a get 10 s while no Replica serves its Shard, where `open`'s
+        // Node holds it 1 s.
+        let mut config = config(dir);
+        config.server.ingest_wait = Duration::from_secs(10);
+        Coordinator::open_in(fs, &config, cluster, None).unwrap()
     }
 
     fn config(dir: &Path) -> Config {
@@ -272,6 +277,10 @@ mod tests {
         corrupted: Mutex<Vec<String>>,
         /// The export the destination was answered last.
         exported: Mutex<Option<ShardExported>>,
+        /// A Move's hand-over is lost while set: the Move stays at its catch-up.
+        hand_over_held: AtomicBool,
+        /// The answer to a Move's hand-over comes this many milliseconds late.
+        hand_over_late: AtomicU64,
     }
 
     /// A Node's side of the network, its calls to the others through a [`Tap`].
@@ -300,7 +309,7 @@ mod tests {
     impl Transport for TappedTransport {
         fn call(&self, to: &str, request: Vec<u8>) -> Answer {
             let message: Option<ciborium::Value> = ciborium::from_reader(&request[..]).ok();
-            let (read, export) = match message.as_ref().and_then(variant) {
+            let (read, op) = match message.as_ref().and_then(variant) {
                 Some(("FileRead", read)) => {
                     let field = |name| {
                         let mut fields = read.as_map().unwrap().iter();
@@ -312,19 +321,25 @@ mod tests {
                     };
                     let name = field("name").into_text().unwrap();
                     let offset = u64::try_from(field("offset").into_integer().unwrap());
-                    (Some((name, offset.unwrap())), false)
+                    (Some((name, offset.unwrap())), "")
                 }
-                Some(("ShardOp", op)) => (None, variant(op).unwrap().0 == "ExportShard"),
-                _ => (None, false),
+                Some(("ShardOp", op)) => (None, variant(op).unwrap().0),
+                _ => (None, ""),
             };
+            let (export, hand_over) = (op == "ExportShard", op == "HandOver");
             let tap = Arc::clone(&self.1);
-            if (read.is_some() || export) && tap.held.load(Ordering::SeqCst) {
+            let held = (read.is_some() || export) && tap.held.load(Ordering::SeqCst);
+            if held || hand_over && tap.hand_over_held.load(Ordering::SeqCst) {
                 let to = to.to_owned();
                 return Box::pin(async move { Err(CallError::Unreachable(to)) });
             }
             let answer = self.0.call(to, request);
             Box::pin(async move {
                 let mut answer = answer.await?;
+                if hand_over {
+                    let late = tap.hand_over_late.load(Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(late)).await;
+                }
                 if export {
                     let exported: Result<Result<ShardResponse, ApiError>, _> =
                         ciborium::from_reader(&answer[..]);
@@ -368,9 +383,24 @@ mod tests {
         (method, path): (&str, &str),
         body: Value,
     ) -> (StatusCode, Value) {
+        let (status, _, body) = call_as(router, key, None, (method, path), body).await;
+        (status, body)
+    }
+
+    /// [`call`] under the Op id `op_id`, if any; its status, `Retry-After` and JSON body.
+    async fn call_as(
+        router: &Router,
+        key: Option<&str>,
+        op_id: Option<&str>,
+        (method, path): (&str, &str),
+        body: Value,
+    ) -> (StatusCode, Option<String>, Value) {
         let mut request = Request::builder().method(method).uri(path);
         if let Some(key) = key {
             request = request.header("authorization", format!("Bearer {key}"));
+        }
+        if let Some(op_id) = op_id {
+            request = request.header("op-id", op_id);
         }
         let body = match body.is_null() {
             true => String::new(),
@@ -379,9 +409,11 @@ mod tests {
         let request = request.body(Body::from(body)).unwrap();
         let response = router.clone().oneshot(request).await.unwrap();
         let status = response.status();
+        let retry_after = response.headers().get("retry-after");
+        let retry_after = retry_after.map(|v| v.to_str().unwrap().to_owned());
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX);
         let body = serde_json::from_slice(&bytes.await.unwrap());
-        (status, body.unwrap_or(Value::Null))
+        (status, retry_after, body.unwrap_or(Value::Null))
     }
 
     /// Drops `node` once no other holder is left, so its data directory opens again.
@@ -703,6 +735,7 @@ mod tests {
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
         let tap = Arc::new(Tap::default());
         tap.held.store(true, Ordering::SeqCst);
+        tap.hand_over_held.store(true, Ordering::SeqCst);
         let Moving {
             rt, a, b, c, pks, ..
         } = moving(&dirs, &network, Arc::new(RealFs), &tap);
@@ -778,8 +811,10 @@ mod tests {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
         let tap = Arc::new(Tap::default());
-        // The first chunk of a Pack read is changed on its way: that Pack is copied again.
+        // The first chunk of a Pack read is changed on its way: that Pack is copied again. The
+        // hand-over is held: the Move stays at its catch-up.
         *tap.corrupt.lock().unwrap() = Some(".pack".into());
+        tap.hand_over_held.store(true, Ordering::SeqCst);
         let moving = moving(&dirs, &network, Arc::new(RealFs), &tap);
         let Moving { rt, a, b, c, .. } = &moving;
         let (ida, idb, identity) = (a.node_id(), b.node_id(), c.identity(0));
@@ -929,6 +964,7 @@ mod tests {
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
         let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
         let tap = Arc::new(Tap::default());
+        tap.hand_over_held.store(true, Ordering::SeqCst);
         let moving = moving(&dirs, &network, fault.clone(), &tap);
         let Moving { rt, a, b, c, .. } = moving;
         let identity = c.identity(0);
@@ -984,6 +1020,281 @@ mod tests {
             ("import.unmarked", 1),
         ] {
             bootstrap_cut_then_restart(point, nth);
+        }
+    }
+
+    #[test]
+    fn a_move_hands_its_shard_over_under_the_next_primary_term_and_its_source_s_replica_is_removed()
+    {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        // A's answer to the hand-over reaches B 3 s late: meanwhile A serves the Shard no more,
+        // and no Catalog names B.
+        tap.hand_over_late.store(3_000, Ordering::SeqCst);
+        let moving = moving(&dirs, &network, Arc::new(RealFs), &tap);
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving;
+        let (ida, idb, identity) = (a.node_id(), b.node_id(), c.identity(0));
+        let (shard_id, term) = (c.shards[0].shard_id, c.shards[0].primary_term);
+        let got = |shard: &ShardHost| -> Vec<_> {
+            let get = |pk: &String| shard_ops::get(shard, pk.as_bytes()).unwrap();
+            pks.iter().map(get).collect()
+        };
+        let source = a.service.shard(identity).unwrap();
+        let (before, through) = (got(&source), source.shard.committed_seq());
+        drop(source);
+        let stale = a.catalog();
+        let notes = "/v1/tenants/default/collections/notes";
+        let document = |pk: &str| format!("{notes}/documents/{pk}");
+        let late = |pk: &str| json!({ "fields": { "title": format!("late note {pk}") } });
+
+        // Searches through either Node, all along the Move, each finding the moving Shard's.
+        let searching = Arc::new(AtomicBool::new(true));
+        let searches = {
+            let (nodes, searching) = ([Arc::clone(&a), Arc::clone(&b)], Arc::clone(&searching));
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (path, query) = (
+                    format!("{notes}/search"),
+                    json!({ "text": { "query": "disk" }, "top_k": 100 }),
+                );
+                let mut searched = 0;
+                while searching.load(Ordering::SeqCst) {
+                    let api = routers(&nodes[searched % 2]).0;
+                    let search = call(&api, Some(DOCUMENT), ("POST", &path), query.clone());
+                    let (status, found) = rt.block_on(search);
+                    assert_eq!(status, StatusCode::OK, "{found}");
+                    let hits = found["hits"].as_array().unwrap().iter();
+                    let moving = hits.filter(|h| h["shard"] == shard_id).count();
+                    assert!(moving >= 14, "{found}");
+                    searched += 1;
+                }
+                searched
+            })
+        };
+
+        // Once B opened its Replica and it can lead, A hands over: it takes the next Primary
+        // term, as a Secondary Replica, before any Catalog does.
+        rt.block_on(a.start_move(c.id, shard_id, idb)).unwrap();
+        let fence = ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: term + 1,
+        };
+        eventually("A hands the Shard over", || {
+            (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
+        });
+        // B's Replica serves every definition active for the Collection; it could not lead
+        // without one.
+        let (replica, listed) = (b.service.shard(identity).unwrap(), c.clone());
+        assert_eq!(cannot_lead(&listed, &replica), None);
+        let building = Collection {
+            active: vec![thoth_engine::search::IndexDefinition::filter(9)],
+            ..listed
+        };
+        assert!(cannot_lead(&building, &replica).is_some());
+        drop(replica);
+        // Asked directly under the Primary term of before, A refuses a get, naming its Catalog.
+        let key = Some(blake3::hash(b"cluster-key"));
+        let direct = ShardClient::new(network.keyed(key).transport("test"), &ida.to_string());
+        let pk = pks[0].clone().into_bytes();
+        let refused = rt.block_on(direct.get(identity, term, pk.clone()));
+        assert!(
+            matches!(refused, Err(ApiError::Misrouted(_))),
+            "{refused:?}"
+        );
+        // Through A, which holds a write or a get for its ingest wait, 1 s, each answers 503 with
+        // `Retry-After`, the write appending nothing. Through B, which holds them for 10 s, each
+        // waits for the hand-over and succeeds.
+        let (api_a, api_b) = (routers(&a).0, routers(&b).0);
+        let timed = |f| async move {
+            let started = Instant::now();
+            (f.await, started.elapsed())
+        };
+        let paths: Vec<String> = pks[..4].iter().map(|pk| document(pk)).collect();
+        let (w1, g1, w2, g2) = rt.block_on(async {
+            tokio::join!(
+                call_as(
+                    &api_a,
+                    Some(DOCUMENT),
+                    Some("w1"),
+                    ("PUT", &paths[0]),
+                    late(&pks[0])
+                ),
+                call_as(
+                    &api_a,
+                    Some(DOCUMENT),
+                    None,
+                    ("GET", &paths[2]),
+                    Value::Null
+                ),
+                timed(call_as(
+                    &api_b,
+                    Some(DOCUMENT),
+                    Some("w2"),
+                    ("PUT", &paths[1]),
+                    late(&pks[1])
+                )),
+                timed(call_as(
+                    &api_b,
+                    Some(DOCUMENT),
+                    None,
+                    ("GET", &paths[3]),
+                    Value::Null
+                )),
+            )
+        });
+        for (status, retry_after, body) in [&w1, &g1] {
+            assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"]["code"], "shard_unavailable", "{body}");
+            assert_eq!(retry_after.as_deref(), Some("1"), "{body}");
+        }
+        for ((status, _, body), waited) in [&w2, &g2] {
+            assert_eq!(*status, StatusCode::OK, "{body}");
+            assert!(*waited > Duration::from_millis(500), "{waited:?}");
+        }
+        let title = format!("flash note {}", pks[3]);
+        assert_eq!(g2.0 .2["fields"]["title"], title.as_str(), "{}", g2.0 .2);
+
+        // The Catalog names B the Primary Replica under the next Primary term, alone in the
+        // In-sync set, then retires A: the Move ends, on both Nodes.
+        eventually("the Move ends on both Nodes", || {
+            [&a, &b]
+                .iter()
+                .all(|n| n.catalog().collections[0].shards[0].moving.is_none())
+        });
+        let catalog = a.catalog();
+        let s = &catalog.collections[0].shards[0];
+        let only_b = BTreeSet::from([idb]);
+        assert_eq!(
+            (&s.placement, &s.in_sync, s.primary_replica, s.primary_term),
+            (&only_b, &only_b, Some(idb), term + 1)
+        );
+        // A removes its Replica: it serves it no more and its files are gone; the other Shard
+        // stays.
+        let a_root = a.shard_root(c.id, shard_id);
+        eventually("A removes its Replica", || {
+            a.service.shard(identity).is_err() && !a_root.exists()
+        });
+        assert!(a.service.shard(c.identity(1)).is_ok());
+        assert!(a.not_open().is_empty());
+        // B's Replica is the Primary Replica under the next Primary term, and its first record
+        // past the source's log is its Primary term marker, alone in its Batch.
+        let replica = b.service.shard(identity).unwrap();
+        let primary = ReplicaState {
+            role: ReplicaRole::PrimaryReplica,
+            primary_term: term + 1,
+        };
+        assert_eq!(replica.shard.replica(), primary);
+        let records = replica.shard.ship_log(through + 1, u64::MAX).unwrap();
+        let bodies: Vec<_> = records[..3].iter().map(|r| &r.body).collect();
+        assert!(matches!(bodies[0], RecordBody::BatchStart(_)), "{bodies:?}");
+        let marker = RecordBody::PrimaryTermMarker {
+            primary_term: term + 1,
+        };
+        assert_eq!(bodies[1], &marker);
+        assert!(
+            matches!(bodies[2], RecordBody::BatchCommit(_)),
+            "{bodies:?}"
+        );
+        // It holds every document and delete the Shard held, but the two writes it took since.
+        let after = got(&replica);
+        for (i, pk) in pks.iter().enumerate().skip(2) {
+            assert_eq!(after[i], before[i], "{pk}");
+        }
+        assert!(after[20].is_none());
+        // Each Batch the source acknowledged is found by its Op id, with its Ack, through
+        // either Node.
+        let wait = Duration::from_secs(5);
+        for (op_id, mutations, appended) in &acked {
+            for node in [&a, &b] {
+                let catalog = node.catalog();
+                let at = (&catalog.collections[0], 0);
+                let again = node.append(&catalog, at, op_id.clone(), mutations.clone(), wait);
+                let again = rt.block_on(again).unwrap();
+                assert!(again.deduped && again.ack == appended.ack, "{op_id:?}");
+            }
+        }
+        // The write A refused, sent again with its Op id, is appended now; sent once more, it
+        // is the same write, as is the one B took.
+        let put = |api, op_id, pk: &str| {
+            let (path, body) = (document(pk), late(pk));
+            rt.block_on(call_as(
+                api,
+                Some(DOCUMENT),
+                Some(op_id),
+                ("PUT", &path),
+                body,
+            ))
+        };
+        let (status, _, first) = put(&api_a, "w1", &pks[0]);
+        assert_eq!(status, StatusCode::OK, "{first}");
+        for (api, op_id, pk, written) in [
+            (&api_b, "w1", &pks[0], &first),
+            (&api_a, "w2", &pks[1], &w2.0 .2),
+        ] {
+            assert_eq!(put(api, op_id, pk), (StatusCode::OK, None, written.clone()));
+        }
+        for pk in &pks[..2] {
+            let path = document(pk);
+            let get = call(&api_a, Some(DOCUMENT), ("GET", &path), Value::Null);
+            let (status, got) = rt.block_on(get);
+            assert_eq!(status, StatusCode::OK, "{got}");
+            assert_eq!(got["fields"], late(pk)["fields"], "{got}");
+        }
+        // A call routed by a Catalog of before the Move goes to A under the old Primary term: A
+        // refuses it, and it is routed again, to B.
+        let (old, wait) = (&stale.collections[0], Duration::from_secs(5));
+        let put = b
+            .codec(old)
+            .unwrap()
+            .put(&pks[4], serde_json::from_value(late(&pks[4])).unwrap());
+        let appended = b.append(
+            &stale,
+            (old, 0),
+            b"routed-again".to_vec(),
+            vec![RecordBody::Put(put.unwrap())],
+            wait,
+        );
+        assert!(!rt.block_on(appended).unwrap().deduped);
+        let get = |shard, primary_term| ShardRequest::Get {
+            shard,
+            primary_term,
+            pk: pks[4].clone().into_bytes(),
+        };
+        let routed = rt
+            .block_on(b.on_primary(&stale, old, 0, get))
+            .unwrap()
+            .revision()
+            .unwrap();
+        assert_eq!(routed, shard_ops::get(&replica, pks[4].as_bytes()).unwrap());
+        assert!(routed.is_some());
+        let refused = rt.block_on(direct.get(identity, term, pk));
+        assert!(
+            matches!(refused, Err(ApiError::Misrouted(_))),
+            "{refused:?}"
+        );
+
+        searching.store(false, Ordering::SeqCst);
+        assert!(searches.join().unwrap() > 0);
+        // A's keyspaces of the Shard are gone from its Engine's Database; the other Shard's stay.
+        drop((replica, api_a, api_b));
+        stop(a);
+        let db = fjall::Database::builder(dirs[0].path().join("directories"))
+            .open()
+            .unwrap();
+        for directory in ["ops", "pk", "vis"] {
+            assert!(!db.keyspace_exists(&identity.keyspace_name(directory)));
+            assert!(db.keyspace_exists(&c.identity(1).keyspace_name(directory)));
         }
     }
 }

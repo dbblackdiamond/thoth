@@ -1,0 +1,276 @@
+//! A Move's hand-over and retire (clustering design section 8, steps 4 and 5).
+//!
+//! Once its Replica is open and can lead, serving every definition active for the Collection
+//! with the Codebook versions the Catalog names ([`cannot_lead`]), the destination asks the
+//! source to hand over ([`ShardRequest::HandOver`]). The source makes its Replica a Secondary
+//! Replica under the next Primary term, durably: its writer commits the Batches queued before
+//! and none after (CL7), and from then on it serves no write or get routed under the Primary
+//! term before ([`fenced`]), whatever its Catalog says. It answers the last Seq it committed.
+//! The destination checks its log holds that Seq, becomes the Primary Replica under the next
+//! Primary term, its Primary term marker its first record, and commits one Catalog change that
+//! names it so and makes it the In-sync set ([`Change::MoveHandedOver`]), then another that takes
+//! the source out of the Placement ([`Change::MoveRetired`]). The source's reconcile then closes
+//! its Replica and removes its keyspaces and files, as a drop does ([`Coordinator::retire`]).
+//! Meanwhile a write or a get routed to the source is refused there and held by the Coordinator
+//! that routed it until its Catalog names the destination ([`Coordinator::served`]); searches
+//! go on, on the source until the hand-over's change, then on the destination.
+//!
+//! [`ShardRequest::HandOver`]: crate::shard_service::ShardRequest::HandOver
+//! [`fenced`]: super::fenced
+use super::bootstrap::source_address;
+use super::dropping::remove_tree;
+use super::moves::block_on;
+use super::route::locate;
+use super::{lock, ApiError, Coordinator};
+use crate::catalog::{Catalog, CatalogError, Change, Collection, CollectionState, Move, MoveStep};
+use crate::host::{CollectionHost, ShardHost};
+use crate::shard_ops;
+use crate::shard_service::ShardClient;
+use std::sync::Arc;
+use thoth_engine::log::ShardIdentity;
+use thoth_engine::manifest::{ReplicaRole, ReplicaState};
+use thoth_engine::schema::IndexState;
+use uuid::Uuid;
+
+/// The Collection `id` of `catalog`, active, the position of its Shard `shard`, and the step of
+/// its Move `move_id` to `node`, if it lists that Move.
+pub(super) fn listed_to(
+    catalog: &Catalog,
+    (id, shard, move_id): (Uuid, u32, u64),
+    node: Uuid,
+) -> Option<(&Collection, usize, MoveStep)> {
+    let c = (catalog.collections.iter()).find(|c| c.id == id)?;
+    let c = Some(c).filter(|c| c.state == CollectionState::Active)?;
+    let at = c.shards.iter().position(|s| s.shard_id == shard)?;
+    let m = c.shards[at].moving.as_ref()?;
+    (m.id == move_id && m.destination == node).then_some((c, at, m.step))
+}
+
+/// Why `replica`, a Replica of a Shard of `c`, cannot be its Primary Replica yet, if it cannot: a
+/// definition active for `c` is not `Active` on it, so a search it answers would be refused
+/// (clustering design section 7.2), or it holds a Codebook version below the one the Catalog
+/// names (section 7.3).
+pub(super) fn cannot_lead(c: &Collection, replica: &ShardHost) -> Option<String> {
+    let states = shard_ops::index_states(replica);
+    let active = |id: &u64| states.contains(&(*id, IndexState::Active));
+    if let Some(id) = c.active_ids().into_iter().find(|id| !active(id)) {
+        return Some(format!("definition {id} is not Active on it"));
+    }
+    c.vector_definitions().iter().find_map(|d| {
+        let named = c.codebooks.get(&d.definition_id())?.version;
+        let held = replica.vector(d.field_id).map_or(0, |v| v.held().floor);
+        let definition = d.definition_id();
+        (held < named)
+            .then(|| format!("it holds Codebook v{held} of definition {definition}, not v{named}"))
+    })
+}
+
+impl Coordinator {
+    /// What Move `m` of Shard `shard` of Collection `id` asks of this Node, its destination, one
+    /// step after the other as the Catalog lists it: the copy ([`Self::bootstrap_once`]), the
+    /// hand-over ([`Self::take_over`]), the retire of the source. Whether nothing is left to do:
+    /// the Catalog no longer lists the Move to this Node; false while its Replica cannot lead.
+    pub(super) fn move_once(&self, id: Uuid, shard: u32, m: &Move) -> Result<bool, String> {
+        loop {
+            let catalog = self.catalog.snapshot();
+            let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
+            let Some((c, at, step)) = listed else {
+                return Ok(true);
+            };
+            match step {
+                MoveStep::Bootstrap => self.bootstrap_once(id, shard, m)?,
+                MoveStep::CatchUp => {
+                    if !self.take_over(&catalog, (c, at), m)? {
+                        return Ok(false);
+                    }
+                }
+                MoveStep::HandedOver => {
+                    let _change = lock(&self.changes);
+                    let retired = Change::MoveRetired {
+                        id,
+                        shard,
+                        move_id: m.id,
+                    };
+                    self.move_on(retired)
+                        .map_err(|e| format!("retiring the source: {e}"))?;
+                }
+            }
+        }
+    }
+
+    /// Commits `change`, which takes a Move a step on, and reconciles what it changed here; a
+    /// refusal is a step the Move has taken already, or its end, which the next look at the
+    /// Catalog finds. Run under `changes`.
+    pub(super) fn move_on(&self, change: Change) -> Result<(), CatalogError> {
+        match self.catalog.commit(change) {
+            Ok(_) | Err(CatalogError::Refused(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.reconcile_placed();
+        Ok(())
+    }
+
+    /// The hand-over of Move `m` of Shard `at` of `c` to this Node, at its catch-up in `catalog`:
+    /// once the Replica here can lead ([`cannot_lead`]), the source hands over and names the last
+    /// Seq it committed, which the Replica here must hold; the Replica becomes the Primary
+    /// Replica under the next Primary term, its Primary term marker its first record (CL7),
+    /// before any Catalog names it so, and [`Change::MoveHandedOver`] does. Whether it was handed
+    /// over; false while the Replica cannot lead.
+    fn take_over(
+        &self,
+        catalog: &Catalog,
+        (c, at): (&Collection, usize),
+        m: &Move,
+    ) -> Result<bool, String> {
+        let (s, identity) = (&c.shards[at], c.identity(at));
+        let Ok(replica) = self.service.shard(identity) else {
+            return Ok(false);
+        };
+        if let Some(why) = cannot_lead(c, &replica) {
+            tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, why, "a Move's destination cannot lead yet: its hand-over waits");
+            return Ok(false);
+        }
+        let source = source_address(catalog, m)?;
+        let client = ShardClient::new(Arc::clone(&self.transport), &source);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let wait = self.server.request_deadline;
+        let through = rt
+            .block_on(async { tokio::time::timeout(wait, client.hand_over(identity, m.id)).await });
+        let through =
+            through.map_err(|_| format!("no hand-over from the source within {wait:?}"))?;
+        let through = through.map_err(|e| format!("the source's hand-over: {e}"))?;
+        // Its log is frozen from the Move's start, so the copy holds it whole; one that ships
+        // its log (thoth-ng-yyyx.33) ships the rest first.
+        let held = replica.shard.committed_seq();
+        if held < through {
+            return Err(format!(
+                "the Replica here ends at Seq {held}, before the source's last, {through}"
+            ));
+        }
+        let _change = lock(&self.changes);
+        let primary = ReplicaState {
+            role: ReplicaRole::PrimaryReplica,
+            primary_term: s.primary_term + 1,
+        };
+        let promoted = block_on(replica.shard.set_replica(primary));
+        promoted.map_err(|e| format!("making the Replica here the Primary Replica: {e}"))?;
+        drop(replica);
+        let handed_over = Change::MoveHandedOver {
+            id: c.id,
+            shard: s.shard_id,
+            move_id: m.id,
+        };
+        self.move_on(handed_over)
+            .map_err(|e| format!("recording the hand-over: {e}"))?;
+        tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, primary_term = primary.primary_term, through, "a Move handed its Shard over to this Node");
+        Ok(true)
+    }
+
+    /// The source's side of Move `move_id`'s hand-over of Shard `identity`
+    /// ([`ShardRequest::HandOver`]): its Replica becomes a Secondary Replica under the next
+    /// Primary term, durably, so it serves no write or get routed under the one before, from any
+    /// Catalog ([`fenced`]); the last Seq its writer committed. Refused naming this Node's Catalog
+    /// version unless it lists the Move from here at its catch-up. The same call again answers
+    /// alike. Blocking.
+    ///
+    /// [`ShardRequest::HandOver`]: crate::shard_service::ShardRequest::HandOver
+    /// [`fenced`]: super::fenced
+    pub(super) fn fence_for_hand_over(
+        &self,
+        identity: ShardIdentity,
+        move_id: u64,
+    ) -> Result<u64, ApiError> {
+        // A change of role is serialized with the reconcile's; taken before the Shard is, so a
+        // reconcile retiring it never waits on this call.
+        let _change = lock(&self.changes);
+        let catalog = self.catalog.snapshot();
+        let misrouted = || ApiError::Misrouted(catalog.version);
+        let (c, at) = locate(&catalog, identity).ok_or_else(misrouted)?;
+        let s = &c.shards[at];
+        let here = self.node_id();
+        let listed = (s.moving.as_ref())
+            .filter(|m| m.id == move_id && m.source == here && m.step == MoveStep::CatchUp);
+        listed.ok_or_else(misrouted)?;
+        let host = self.service.shard(identity)?;
+        let fence = ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: s.primary_term + 1,
+        };
+        let through = block_on(host.shard.set_replica(fence)).map_err(|e| {
+            let what = format!("Shard {} of {}", s.shard_id, c.id);
+            ApiError::Internal(format!("handing {what} over for Move {move_id}: {e}"))
+        })?;
+        tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id, through, "a Move's source handed its Shard over: it serves it no more");
+        Ok(through)
+    }
+
+    /// Removes this Node's Replica of each Shard of `c` whose Placement does not name it: a
+    /// Move's source once the Catalog retires it, or what a cut left of one. A step that fails is
+    /// taken up again at the next reconcile of `c`, or at the next start. A Node alone in its
+    /// Catalog holds every Shard.
+    pub(super) fn retire(&self, c: &Collection) {
+        let here = self.node_id();
+        let gone: Vec<u32> = (c.shards.iter())
+            .filter(|s| !s.placement.contains(&here))
+            .map(|s| s.shard_id)
+            .collect();
+        if self.catalog.snapshot().nodes.len() < 2 || gone.is_empty() {
+            return;
+        }
+        if let Err(cause) = self.remove_replicas(c, &gone) {
+            tracing::error!(collection = %c.name, collection_id = %c.id, cause, "a Replica no longer placed here is not removed yet: the next reconcile of its Collection, or the next start, resumes it");
+        }
+    }
+
+    /// Removes this Node's Replicas of `c`'s Shards `gone`, as a drop does (`dropping.rs`): takes
+    /// each out of its host, closes it once no call in flight holds it, removes its keyspaces,
+    /// then its files; and the Collection's files here once none of its Shards is placed here.
+    fn remove_replicas(&self, c: &Collection, gone: &[u32]) -> Result<(), String> {
+        let mut hosts = lock(&self.hosts);
+        let host = hosts.get(&c.id).cloned();
+        let (leaving, staying): (Vec<_>, Vec<_>) = (host.iter().flat_map(|h| h.shards.clone()))
+            .partition(|s| gone.contains(&s.identity.shard_id));
+        if let Some(host) = host.filter(|_| !leaving.is_empty()) {
+            let kept = CollectionHost {
+                fields: Arc::clone(&host.fields),
+                codec: Arc::clone(&host.codec),
+                shards: staying,
+            };
+            match kept.shards.is_empty() {
+                true => drop(hosts.remove(&c.id)),
+                false => drop(hosts.insert(c.id, Arc::new(kept))),
+            }
+        }
+        drop(hosts);
+        for shard in leaving {
+            self.close_shard(shard)?;
+        }
+        let collections = self.server.data_dir.join("collections");
+        let collection = collections.join(c.id.to_string());
+        let fs = &*self.fs;
+        for shard_id in gone {
+            let root = self.shard_root(c.id, *shard_id);
+            if !root.exists() {
+                continue;
+            }
+            let identity = ShardIdentity {
+                tenant_id: c.tenant_id,
+                collection_id: c.id.as_u128(),
+                shard_id: *shard_id,
+            };
+            let removed = self.engine.remove_shard_keyspaces(identity);
+            removed.map_err(|e| format!("Shard {shard_id}: removing its keyspaces: {e}"))?;
+            let removed = remove_tree(fs, &root).and_then(|()| fs.sync_dir(&collection));
+            removed.map_err(|e| format!("Shard {shard_id}: deleting its files: {e}"))?;
+            tracing::info!(collection = %c.name, collection_id = %c.id, shard = shard_id, "the Replica of a Shard no longer placed here is removed");
+        }
+        if gone.len() < c.shards.len() || !collection.exists() {
+            return Ok(());
+        }
+        let removed = remove_tree(fs, &collection).and_then(|()| fs.sync_dir(&collections));
+        removed.map_err(|e| format!("deleting the Collection's files: {e}"))
+    }
+}
