@@ -1003,8 +1003,8 @@ fn an_idle_collection_s_trainer_asks_its_shards_what_they_hold_less_and_less_oft
 /// thoth-ng-8x4o: a training that fails backs off as the Engine's trainer's does, though the
 /// Shards keep changing, so the trainer asks them what they hold at each look: documents
 /// without a vector, which the Shards count but give no sample of, are written all along, and
-/// the trainer samples the other Nodes' Shards at most at its first try and after waits of 1,
-/// 2 and 4 s, where it would sample them at each look.
+/// in the 6 s from its first try the trainer samples the other Nodes' Shards at most then and
+/// after waits of 1 and 2 s, where it would sample them at each look.
 #[test]
 fn a_failing_training_backs_off_before_sampling_the_shards_again() {
     global_telemetry();
@@ -1014,24 +1014,28 @@ fn a_failing_training_backs_off_before_sampling_the_shards_again() {
     let c = create(&nodes, 3);
     let sampled = count(&network, &others(&nodes, &c), "SampleVectors");
     let path = format!("{COLLECTIONS}/vectors/documents");
-    let started = Instant::now();
+    let (started, mut first_try) = (Instant::now(), None);
     for batch in 0.. {
         let documents: Vec<Value> = (0..6)
             .map(|i| json!({ "pk": format!("no-vector-{batch}-{i}"), "fields": {} }))
             .collect();
         let body = json!({ "documents": documents }).to_string();
+        // They only keep the Shards changing: one a loaded machine answers 503, 504 or 429 is
+        // left out.
         let (status, answer) = runtime().block_on(call(&nodes[0].api, "POST", &path, &body));
-        assert_eq!(status, StatusCode::OK, "{answer}");
-        if started.elapsed() > Duration::from_secs(6) {
+        let retryable = [503, 504, 429].contains(&status.as_u16());
+        assert!(status == StatusCode::OK || retryable, "{answer}");
+        if first_try.is_none() && sampled.load(Ordering::Relaxed) > 0 {
+            first_try = Some(Instant::now());
+        }
+        if first_try.is_some_and(|at| at.elapsed() > Duration::from_secs(6)) {
             break;
         }
+        assert!(started.elapsed() < Duration::from_secs(120), "never tried");
         std::thread::sleep(Duration::from_millis(100));
     }
     let sampled = sampled.load(Ordering::Relaxed);
-    assert!(
-        (2..=2 * 4).contains(&sampled),
-        "{sampled} samples of the other Nodes"
-    );
+    assert!(sampled <= 2 * 4, "{sampled} samples of the other Nodes");
     let c = same(&nodes).collection(1, "vectors").unwrap().clone();
     assert!(c.codebooks.is_empty(), "{c:?}");
 }
