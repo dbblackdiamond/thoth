@@ -19,7 +19,8 @@ NPROBES=${NPROBES:-32,64,128,256,512}
 LOCK=/tmp/thoth-bench.lock
 
 size() { case $1 in 10M) echo 9966682 ;; *M) echo $(( ${1%M} * 1000000 )) ;; *) echo "$1" ;; esac; }
-N10=$(size "${SIZE:-10M}"); N4=$(size "${SIZE:-4M}"); N1=$(size "${SIZE:-1M}")  # SIZE shrinks every ingest
+# SIZE sets every ingest (the dry run); BIG only the full-size ones (B and H), e.g. BIG=40M.
+N10=$(size "${SIZE:-${BIG:-10M}}"); N4=$(size "${SIZE:-4M}"); N1=$(size "${SIZE:-1M}")
 if [ "${SHORT:-0}" = 1 ]; then
   WARM=5 DUR=15 SETTLE=20 PERF=10 H_DELAY=10 H_DUR=30 SEARCH_S=5; export PAUSE=2
 else
