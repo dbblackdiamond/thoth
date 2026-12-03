@@ -51,51 +51,46 @@ What exists (bead thoth-ng-loc3):
 What is missing, built in this stage: a nested corpus over that embedding, the 40M API set,
 its truth files, and a copy of it in Spaces.
 
-### 1.1 Extend `nre10-corpus.py` (a code change, on `main`)
+### 1.1 The corpus script (done)
 
 `thoth-bench/scripts/nre10-corpus.py` builds a nested corpus: every relevant passage first,
-then a uniform sample, so that the first N passages are the corpus of size N. It was written
-for the 10M embedding of the ColBERTv2 selection and needs three changes before it can build
-40M from the all-passage embedding:
+then a uniform sample, so that the first N passages are the corpus of size N. It handles the
+all-passage embedding:
 
-1. **Uniform sampling over an all-passage embedding.** It keys a non-judged passage by
-   `unit(pid) * s`, where `s` is the 40M selection's rate of non-judged passages (about 0.29).
-   That is right when the embedding holds only the selection's passages. When every shard says
-   `"passages": "all"`, non-judged passages are not drawn from the selection, so their key must
-   be `unit(pid)` (that is, `s = 1`). Otherwise non-judged passages are about 3.5 times
-   over-represented. Record the `s` used in `corpus.json`.
-2. **Write only up to the largest requested size.** After `parse_sizes`, write
-   `n = sizes[-1]` passages, not every passage below the key limit (138M here, 283 GB of
-   `corpus.f16`). The default `--sizes`, which ends in `max`, keeps today's behaviour.
-3. **Fit in plexsrv's 31 GB.** As written, the script holds every pid as a Python string, a
-   set of them, and every text of the corpus at once. At 138M pids and 40M texts that is
-   likely well over 31 GB. Key each shard with numpy and keep only what the 40M prefix needs,
-   and write the texts without holding all of them in memory.
+- **Every passage at the same rate.** When every shard says `"passages": "all"`, it keys every
+  non-relevant passage by `unit(pid)` (`"s": 1.0` in `corpus.json`, `"every_passage": true`).
+  The 10M encoding keeps its `s`, about 0.29: its output is byte-identical to before.
+- **It writes the largest size asked for,** not every passage (138M, 283 GB of `corpus.f16`).
+- **It fits plexsrv.** It holds about 45 bytes per passage (about 6 GB for all 138M), keys the
+  70 shards in parallel (about a minute), and writes every output sequentially, through
+  `OUT_DIR/tmp`, which it deletes at the end. `OUT_DIR` needs about 190 GB free while it runs.
 
-Test it with `thoth-bench/scripts/nre10-selftest.py` (extend it to cover an all-passage
-embedding and a capped size), and run it on a small `--collection` slice before the real
-run. Commit and push to `main`.
+On plexsrv, clone the repo (plexsrv reaches GitHub; the repo is public) and run the script's
+self-test before the real run:
 
-**Check:** the self-test passes; on a slice, the corpus's non-relevant passages are a uniform
-sample of all non-relevant passages (judged and not judged at the same rate).
+```bash
+git clone https://github.com/dbblackdiamond/thoth.git ~/source/thoth-40m
+python3 -I ~/source/thoth-40m/thoth-bench/scripts/nre10-selftest.py ~/nre10-selftest --corpus-only
+rm -rf ~/nre10-selftest
+```
+
+**Check:** it ends `SELFTEST OK (corpus only)`.
 
 ### 1.2 Build the corpus (plexsrv)
 
-On plexsrv, in a fresh clone (plexsrv reaches GitHub; the repo is public):
-
 ```bash
-git clone https://github.com/dbblackdiamond/thoth.git ~/source/thoth-40m && cd ~/source/thoth-40m
 D=~/datasets/msmarco-v2
 cd ~ && python3 -I ~/source/thoth-40m/thoth-bench/scripts/nre10-corpus.py \
   "$D" "$D/mxbai-embed-large-v1-all" "$D/nre-all-nested-corpus" \
   --sizes 1000000,4000000,10000000,40000000 > ~/nre-all-corpus.log 2>&1
 ```
 
-Run it under `nohup` or in tmux: it reads all 70 text files (gzip) and writes about 82 GB of
-`corpus.f16` and 12 GB of `corpus.tsv` to the share.
+Run it under `nohup` or in tmux. It reads the whole embedding (283 GB) and all 70 text files
+over NFS, and writes about 82 GB of `corpus.f16` and 12 GB of `corpus.tsv` to the share:
+expect a few hours, most of it reading at the share's ~105 MB/s.
 
-**Check:** `corpus.json` exists (written last) with `"n": 40000000`, `counts.relevant` 68,020,
-and `"s": 1.0` (change 1 of 1.1).
+**Check:** `corpus.json` exists (written last) with `"n": 40000000`, `"s": 1.0`,
+`"every_passage": true` and `counts.relevant` 68,020; `nre-all-nested-corpus/tmp` is gone.
 
 ### 1.3 Convert to the API set (plexsrv)
 
