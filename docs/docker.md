@@ -31,7 +31,9 @@ The image is built by the multi-stage `Dockerfile` at the repo root:
 - **Stopping:** the Server is PID 1 and handles SIGTERM itself. It stops taking requests, lets
   the requests in flight finish, and exits 0. `docker stop` sends SIGTERM and waits 10 s by
   default; give it more with `-t` (or `stop_grace_period` in compose) for large Batches.
-- **Logs:** one JSON line per request, on stdout and stderr (`docker logs`).
+- **Logs:** one JSON line per request, on stdout and stderr (`docker logs`), at INFO and
+  above; `-e THOTH_LOG=debug` (or `environment:` in compose) logs more
+  (`docs/configuration.md`, "The log level").
 - **CPUs:** the engine counts the CPUs it is allowed to use, so it respects `--cpus`. It sizes
   its thread pools and its search limit from that count. With `--cpus 4`, the Server refused 8
   closed-loop search clients with 429 where the full 12-core host did not.

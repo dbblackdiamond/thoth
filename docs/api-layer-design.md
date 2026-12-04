@@ -206,7 +206,7 @@ Settings under `server:`:
 
 A duration is written with its unit, as `30s` or `1m 30s`. Sizes are in bytes.
 
-Logs are structured JSON lines on stdout. The Server gives each request an id, a UUIDv7, and every line logged while the request is served carries it as `span.request_id`. Each request logs one line when it is served, with its method, path and status. No distributed tracing in v1.
+Logs are structured JSON lines on stdout. The Server gives each request an id, a UUIDv7, and every line logged while the request is served carries it as `span.request_id`. Each request logs one line when it is served, with its method, path and status. The Server logs at INFO and above unless the environment variable `THOTH_LOG` names other levels (`docs/configuration.md`, "The log level"). No distributed tracing in v1.
 
 ## 5. The contract
 
@@ -804,7 +804,7 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | Request memory budget, search cap or pending-job cap not obtained; in a cluster, the search cap of a Node holding some of a search's Shards, which refuses its round | 429 + `Retry-After` | `overloaded` |
 | `SearchError::IndexNotReady` (a definition some Shard is still building) | 503 + `Retry-After` | `index_not_ready` |
 | In a cluster, a write's, a get's or a Delete job's Shard refused by every Node the Catalog routed it to for the ingest wait, as during a Move's hand-over (`docs/clustering-design.md` sections 6.1 and 8) | 503 + `Retry-After` | `shard_unavailable` |
-| A Shard that is not open, `AppendError::Failed`, `LogError::WriterStopped`, `SearchError::Closed`; in a cluster, a write's, a get's, a Delete job's or a search's Shard on a Node not reached, or a search's refused by the Nodes the Catalog routed it to for the ingest wait (`docs/clustering-design.md` sections 6.1 and 6.2); a write or a Delete job on a Shard whose Move is under way, which its source refuses (`AppendError::NotPrimaryReplica`) | 503 | `shard_unavailable` |
+| A Shard that is not open, `AppendError::Failed`, `LogError::WriterStopped`, `SearchError::Closed`; in a cluster, a write's, a get's, a Delete job's or a search's Shard on a Node not reached, or a search's refused by the Nodes the Catalog routed it to for the ingest wait (`docs/clustering-design.md` sections 6.1 and 6.2); a search's round, a get or a Delete job's state, list or pending count that another Node takes and does not answer by nine tenths of the request deadline, logged with the Node, the op and the wait (a write's call is left to the deadline's 504); a write or a Delete job on a Shard whose Move is under way, which its source refuses (`AppendError::NotPrimaryReplica`) | 503 | `shard_unavailable` |
 | Admin port, a join refused: the Node holds a Collection or belongs to another cluster, the cluster keys differ, the Node was removed from the cluster, or another Node is listed at its cluster address (section 6.10) | 409 | `join_refused` |
 | Admin port, a vote not taken: the Node named leads, or the successor votes, is down, is far behind or is unknown, no Node may take the seat, or the call is made on a Node removed from the cluster (section 6.10) | 409 | `seat_refused` |
 | Admin port, a Node not removed: it leads, is not draining, a Placement names it, the call is made on it or on a Node removed from the cluster, or no Node may take its seat (section 6.10) | 409 | `remove_refused` |
