@@ -426,7 +426,11 @@ paths:
         skip a document. A token sent with other parameters is refused. A search reads what
         each Shard's Segments index (`freshness`). A definition some Shard is still building
         is refused as not ready (503 `index_not_ready`, with `Retry-After`); too many searches
-        in flight are refused with 429 `overloaded` and `Retry-After`.
+        in flight are refused with 429 `overloaded` and `Retry-After`. In a cluster a Shard on
+        a Node not reached fails the search, 503 `shard_unavailable`, unless it asks
+        `allow_partial`: it then answers from the Shards that answered, `partial` and its
+        `coverage` said, and a page asked while other Shards answer than its token's page was
+        ranked from is refused, 409 `coverage_changed`.
       requestBody:
         required: true
         content:
@@ -443,6 +447,7 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
         '429': { $ref: '#/components/responses/Error' }
         '500': { $ref: '#/components/responses/Error' }
@@ -538,6 +543,7 @@ components:
             - collection_limit    # 409
             - field_dropped       # 409: a dropped field's name declared again
             - vector_fixed        # 409: a vector definition added, changed or removed
+            - coverage_changed    # 409: a partial search's page, other Shards answering than its token's
             - not_indexed         # 400: a search names a field without the definition
             - too_large           # 413
             - backpressure        # 429
@@ -864,6 +870,14 @@ components:
             window:
               type: integer
               description: At least `top_k`, at most `text_index.max_top_k`.
+        allow_partial:
+          type: boolean
+          default: false
+          description: >
+            In a cluster, answer from the Shards that answer rather than 503 when a Shard's
+            Node is not reached, or has not answered the clauses round by half the request
+            deadline: the answer says `partial` and its `coverage`. Each Shard scores with its
+            own statistics, so the hits are those the Shards that answered rank alone.
     Filter:
       type: object
       description: >
@@ -891,11 +905,29 @@ components:
         incomplete:
           type: boolean
           description: A Shard's vector clause may have missed hits.
+        partial:
+          type: boolean
+          description: >
+            With `allow_partial` only: true when a Shard did not answer, so its documents
+            were not searched.
+        coverage:
+          type: object
+          description: >
+            With `allow_partial` only: the Shards that answered, of the Collection's. Not
+            the documents they hold, which are not known for a Shard that did not answer.
+          required: [shards_answered, shards_total]
+          additionalProperties: false
+          properties:
+            shards_answered:
+              type: integer
+            shards_total:
+              type: integer
         freshness:
           type: array
           description: >
-            What each Shard's part covered: Seqs through `indexed_seq` of the `committed_seq`
-            committed; kills through `visibility_seq` are excluded.
+            What each Shard's part covered, for each Shard that answered: Seqs through
+            `indexed_seq` of the `committed_seq` committed; kills through `visibility_seq` are
+            excluded.
           items:
             type: object
             required: [shard, indexed_seq, committed_seq, visibility_seq]
