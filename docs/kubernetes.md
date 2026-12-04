@@ -290,10 +290,10 @@ When a pod's volume is gone for good (its disk, or its claim deleted):
   refused, 409 `join_refused` (the lost Node still holds the address), and it stays unready.
 - **If the voters left are a majority** (one lost of three), the cluster has a Leader. The lost
   Node is removed (`POST /cluster/nodes/{id}/drain`, then `DELETE /cluster/nodes/{id}`) once no
-  Placement names it, but in this stage nothing takes a Shard off a lost Node: dropping its
-  Collection waits for that Node's report and stays `dropping`, and the call that makes a lost
-  Shard again, empty, on another Node is to come (`thoth-ng-yyyx.79`). Once the Node is removed,
-  the new pod joins by itself, as a new Node.
+  Placement names it: reset each of its Shards, empty, onto another Node
+  (`docs/clustering-design.md` section 13.4), or drop its Collection, whose drop the Leader
+  reports for the lost Node once the new pod at its name answers as another Node
+  (`thoth-ng-yyyx.84`). Once the Node is removed, the new pod joins by itself, as a new Node.
 - **If they are not** (two of three lost), recover the cluster first, as
   `docs/clustering-design.md` section 13.1 says step by step, with what each refusal means. A
   Node to be named lost must be stopped, or unreachable at its address, before the call: its pod
