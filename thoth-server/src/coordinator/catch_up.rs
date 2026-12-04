@@ -16,6 +16,7 @@ use super::{ApiError, Coordinator};
 use crate::catalog::MoveStep;
 use crate::file_copy::{self, CALL_WAIT};
 use crate::shard_service::ShardClient;
+use std::time::Instant;
 use thoth_engine::log::ShardIdentity;
 use thoth_format::LogRecord;
 
@@ -111,15 +112,16 @@ impl Coordinator {
             let asked = tokio::time::timeout(CALL_WAIT, asked).await;
             let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
             let (bytes, end) = asked.map_err(|e| format!("the source's log: {e}"))?;
-            Ok::<_, String>((records(&bytes)?, end))
+            Ok::<_, String>((records(&bytes)?, end, bytes.len()))
         };
         let mut part = rt.block_on(ask(held + 1, held));
         let (mut closest, mut gainless) = (u64::MAX, 0);
+        let (started, first, mut parts, mut shipped) = (Instant::now(), held, 0, 0);
         loop {
             if self.stopping().is_some() {
                 return Err("the Node stops".into());
             }
-            let (records, end) = part?;
+            let (records, end, bytes) = part?;
             let Some(last) = records.last().map(|r| r.seq) else {
                 return match through {
                     Some(t) => Err(format!("the source's log ends at Seq {held}, before {t}")),
@@ -145,12 +147,26 @@ impl Coordinator {
             };
             let appended;
             (appended, part) = match ends {
-                true => (rt.block_on(append), Ok((Vec::new(), end))),
+                true => (rt.block_on(append), Ok((Vec::new(), end, 0))),
                 false => rt.block_on(async { tokio::join!(append, ask(last + 1, held)) }),
             };
             held = appended?;
             self.progressed(move_id);
+            (parts, shipped) = (parts + 1, shipped + bytes);
             if ends {
+                // Once per backlog, not at each look of a hand-over that waits.
+                if through.is_none() && parts > 1 {
+                    let (seqs, seconds) = (held - first, started.elapsed().as_secs_f64());
+                    tracing::info!(
+                        shard = identity.shard_id,
+                        move_id,
+                        parts,
+                        seqs,
+                        bytes = shipped,
+                        seconds,
+                        "a Move's destination caught up on its source's log"
+                    );
+                }
                 return Ok(held);
             }
         }
