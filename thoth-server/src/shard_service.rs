@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{AppendError, Appended, Directory, Engine, Revision, ShardIdentity};
 use thoth_engine::manifest::{DeleteJobStatus, Manifest};
@@ -882,6 +882,25 @@ fn each<T>(asked: usize, outcomes: Vec<T>) -> Result<Vec<T>, ApiError> {
 
 type Parts = Vec<(ShardIdentity, Vec<DocKey>)>;
 
+/// A shard op's call to another Node, logged at DEBUG when it ends, however it ends.
+struct Ended<'a> {
+    node: &'a str,
+    asked: Instant,
+    outcome: &'static str,
+}
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        let (node, took, outcome) = (self.node, self.asked.elapsed(), self.outcome);
+        tracing::debug!(
+            node,
+            ?took,
+            outcome,
+            "a shard op sent to another Node ended"
+        );
+    }
+}
+
 impl ShardClient {
     pub fn new(transport: Arc<dyn Transport>, node: &str) -> Self {
         Self {
@@ -895,12 +914,19 @@ impl ShardClient {
         &self.node
     }
 
-    /// `request`, answered by the Node.
+    /// `request`, answered by the Node. Logged at DEBUG once it ends, with how long it took:
+    /// answered, failed, or dropped by its caller first, as at a deadline.
     pub async fn call(&self, request: &ShardRequest) -> Result<ShardResponse, ApiError> {
+        let mut ended = Ended {
+            node: &self.node,
+            asked: Instant::now(),
+            outcome: "dropped before its answer",
+        };
         let answer = self
             .transport
             .call(&self.node, encode(&Call::ShardOp(request)));
         let answer = answer.await;
+        ended.outcome = if answer.is_ok() { "answered" } else { "failed" };
         // A Node that cannot be reached is an unavailable Shard (clustering design 6.1).
         let answer = answer.map_err(|_| ApiError::ShardUnavailable)?;
         decode::<Result<ShardResponse, ApiError>>(&answer, "a shard answer")?
