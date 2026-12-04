@@ -919,6 +919,14 @@ under `-I`.
 | `summarize.py` | `python3 -I summarize.py RESULTS_DIR` | Per Shard count: threads, RSS, fds and CPU per phase, and the `api` report. Standard library only. |
 | `results-2026-11-22/` | | Data of the 2026-11-22 sweep (1 to 32 Shards): `bench-N.log`, `report-N.json`, `samples-N.tsv`, `threads-{empty,data}-N.txt`, `data-bytes-N.txt`, `mzk2-11-sweep.log`. |
 
+### spread-bar/ (thoth-ng-yyyx.25: one Node against N Nodes on one host)
+
+| Script | Usage | Purpose |
+|---|---|---|
+| `run.sh` | `run.sh RELEASE_DIR SET_DIR RESULTS_DIR DOCS` (`RESULTS_DIR` new or empty) | Runs where the load generator runs. The same N-Shard Collection on one Node (`ONE_CORES`, default `0-11`), then on N Nodes (one per set of `SPREAD_CORES`, default `0-2 3-5 6-8 9-11`), one Shard each: ingest and recall@10 through Node 1 (the `api` workload, no search loops), CPU settled (`SETTLE_CORES`, `SETTLE_MAX`), then per kind (`MODES`, `bm25 vector hybrid`) a warmup and one `search-load` run per rate (`RATES`, `20 50 100` a second, `DURATION` each), the searches sent to every Node in turn, every Server's utime + stime read before and after. Then `summarize.py`. The bench and `search-load` are pinned to `LOAD_CORES` when set. With `SRV_SSH` (and `SRV_HOST`, `SRV_DIR`, `SRV_BIN`, `SRV_SCRIPT` as the Servers' host sees them) the Servers run on another host, driven over ssh. `IN_FLIGHT` (default 64) is every Node's `max_searches_in_flight`: the Server's default (4 on a 3-core Node) refuses with 429 at 100 searches a second spread, each round taking a place (thoth-ng-yyyx.53). Other env: `WARMUP`, `PORT`, `MEM_SCALE`, `INGEST_CLIENTS`. |
+| `srv.sh` | `srv.sh WORK start BIN API_HOST PORT MEM_X IN_FLIGHT CORES... \| cpu \| placement \| key \| stop` | The Servers' side: one Node per core set, pinned with `taskset` when present, sized to it (`cpu.cores`), with `MEM_X` times the engine's default read caches; Node 1 starts the cluster and the others join it. `cpu` prints each Node's CPU seconds. `stop` sends SIGTERM to the Nodes it started (SIGKILL after 60 s) and removes their data. |
+| `summarize.py` | `python3 -I summarize.py RESULTS_DIR`, and `--self-check` | Markdown summary on stdout, `summary.json` in `RESULTS_DIR`: recall one against spread, p50 and p99 per kind and rate, CPU per search summed over the Servers (idle subtracted), X, and the ceiling over N hosts projected as N / (1 + X) times one Node's CPU-bound ceiling. Standard library only. |
+
 ### soak-tools/ (analysis of soak result dirs, read-only)
 
 All are standard library only. Run each as `python3 -I <script> ...` from outside the run dirs.
