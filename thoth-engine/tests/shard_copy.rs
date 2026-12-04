@@ -660,6 +660,35 @@ fn a_retired_replica_opens_again_only_once_imported_anew_and_a_dropped_one_never
     assert!(matches!(open(&engine).err(), Some(LogError::Dropped(_))));
 }
 
+/// A Replica retired from an Engine opens there empty once its files are removed and its mark
+/// lifted (`Engine::unretire_shard`), as a Shard reset onto that Node does; the mark is not
+/// lifted while the identity is open, and a drop's stays.
+#[test]
+fn a_retired_replica_whose_mark_is_lifted_opens_empty_and_a_dropped_one_stays_dropped() {
+    let h = harness();
+    let directories = h.root.with_file_name("directories");
+    let engine = Engine::open(&directories, h.config.clone()).unwrap();
+    let (fs, root) = (unsynced_fs(), h.root.with_file_name("replica"));
+    let open = |engine: &Engine| engine.open_shard(fs.clone(), &root, IDENTITY, h.clock.clone());
+    let shard = open(&engine).unwrap();
+    append(&shard, "op-1", vec![put("k1", b"v")]).unwrap();
+    let held = engine.unretire_shard(IDENTITY);
+    assert!(matches!(held, Err(LogError::AlreadyOpen(_))), "{held:?}");
+    drop(shard);
+    engine.retire_shard_keyspaces(IDENTITY).unwrap();
+    assert!(matches!(open(&engine).err(), Some(LogError::Dropped(_))));
+    std::fs::remove_dir_all(&root).unwrap();
+    engine.unretire_shard(IDENTITY).unwrap();
+    assert!(!engine.retired(IDENTITY).unwrap());
+    let shard = open(&engine).unwrap();
+    assert_eq!(shard.get(b"k1").unwrap(), None);
+    assert_eq!(shard.committed_seq(), 0);
+    drop(shard);
+    engine.remove_shard_keyspaces(IDENTITY).unwrap();
+    engine.unretire_shard(IDENTITY).unwrap();
+    assert!(matches!(open(&engine).err(), Some(LogError::Dropped(_))));
+}
+
 /// Every key's Current revision: payload and put_seq.
 fn gets(shard: &Shard, keys: u64) -> Vec<Option<(Vec<u8>, u64)>> {
     let get = |k| shard.get(format!("pk-{k:03}").as_bytes()).unwrap();

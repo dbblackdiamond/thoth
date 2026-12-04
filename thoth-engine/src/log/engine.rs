@@ -242,6 +242,22 @@ impl Engine {
         self.inner.retired(identity)
     }
 
+    /// Lifts the mark of an identity retired here ([`Self::retire_shard_keyspaces`]), so that
+    /// a Shard opens empty in its place: what a removal cut short left of its keyspaces is
+    /// removed, then the mark, durably. Its files are the caller's, removed first. A mark for
+    /// good stays. Refused with [`LogError::AlreadyOpen`] while the identity is open.
+    pub fn unretire_shard(&self, identity: ShardIdentity) -> Result<(), LogError> {
+        let open = self.inner.lock_open();
+        if open.contains_key(&identity) {
+            return Err(LogError::AlreadyOpen(identity));
+        }
+        if self.inner.retired(identity)? {
+            self.inner.delete_keyspaces(identity)?;
+            self.inner.unretire(identity)?;
+        }
+        Ok(())
+    }
+
     /// Bytes of every memtable in the Database, active and frozen, open Shards' or not.
     #[doc(hidden)]
     pub fn write_buffer_bytes(&self) -> u64 {
