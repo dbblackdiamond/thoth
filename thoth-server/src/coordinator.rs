@@ -41,11 +41,13 @@ mod delete_jobs;
 mod dropping;
 mod hand_over;
 mod moves;
+mod reset;
 mod route;
 mod search;
 pub use aborts::Promotion;
 pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
+pub use reset::Reset;
 use route::To;
 pub(crate) use route::{fenced, holds_in_sync, holds_primary};
 pub use search::{SearchRequest, SearchResults};
@@ -256,6 +258,10 @@ pub enum ApiError {
     /// The recovery call refused; nothing changed.
     #[error("{0}")]
     RecoveryRefused(String),
+    /// A Shard not reset: a Node holding it may run, a Move of it is listed, or the Node named
+    /// is draining or down; nothing changed.
+    #[error("{0}")]
+    ResetRefused(String),
     #[error(
         "the request deadline passed; a write's outcome is unknown: retry it with the same Op id"
     )]
@@ -1090,14 +1096,16 @@ impl Coordinator {
             let identity = c.identity(at);
             let opened = match &fields {
                 Err(cause) => Err(cause.clone()),
-                Ok((_, ids)) => ShardHost::open(
-                    &self.engine,
-                    &self.engine_config,
-                    Arc::clone(&self.fs),
-                    &self.shard_root(c.id, range.shard_id),
-                    identity,
-                    (ids, c.definitions(ids), &c.active),
-                ),
+                Ok((_, ids)) => self.make_way(c, range, identity).and_then(|()| {
+                    ShardHost::open(
+                        &self.engine,
+                        &self.engine_config,
+                        Arc::clone(&self.fs),
+                        &self.shard_root(c.id, range.shard_id),
+                        identity,
+                        (ids, c.definitions(ids), &c.active),
+                    )
+                }),
             };
             match opened {
                 Ok(host) => shards.push(Arc::new(host)),

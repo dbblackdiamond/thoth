@@ -177,6 +177,7 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         ApiError::MoveRefused(_) => (StatusCode::CONFLICT, "move_refused"),
         ApiError::ClusterUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "cluster_unavailable"),
         ApiError::RecoveryRefused(_) => (StatusCode::CONFLICT, "recovery_refused"),
+        ApiError::ResetRefused(_) => (StatusCode::CONFLICT, "reset_refused"),
         ApiError::Deadline => (StatusCode::GATEWAY_TIMEOUT, "deadline"),
         ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }

@@ -48,6 +48,10 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/cluster/moves", post(start_move))
         .route("/cluster/moves/{id}", delete(abort_move))
         .route("/cluster/moves/{id}/promote", post(promote_move))
+        .route(
+            "/cluster/collections/{id}/shards/{shard_id}/reset",
+            post(reset_shard),
+        )
         .with_state(started)
 }
 
@@ -449,6 +453,48 @@ async fn promote_move(
             answer["held"] = json!(promotion.held);
             answer["appended_at"] = json!(promotion.appended_at_ms.map(at));
             answer["promoted"] = json!(promotion.promoted);
+            Json(answer).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The body of `POST /cluster/collections/{id}/shards/{shard_id}/reset`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetIn {
+    /// The Node the Shard is placed on, empty.
+    node: Uuid,
+    /// Makes the reset; without it, the answer only says what it would make.
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// `POST /cluster/collections/{id}/shards/{shard_id}/reset`, with a management key: Shard
+/// `shard_id` of Collection `id`, whose Replicas are lost with their Nodes, is placed on `node`
+/// alone, which opens it empty; every document it held is lost. Without `confirm`, nothing
+/// changes: the same checks, the same refusal. Answers the Placement, `lost`, the Nodes its
+/// Placement named, `node`, and `reset`, once `node` holds it.
+async fn reset_shard(
+    State(started): State<Started>,
+    ApiPath((id, shard)): ApiPath<(Uuid, u32)>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let reset = async {
+        management(coordinator, &headers)?;
+        let ResetIn { node, confirm } = crate::http::parse(body)?;
+        coordinator.reset_shard(id, shard, node, confirm).await
+    };
+    match reset.await {
+        Ok(reset) => {
+            let mut answer = placement_of(coordinator);
+            answer["lost"] = json!(reset.lost);
+            answer["node"] = json!(reset.node);
+            answer["reset"] = json!(reset.made);
             Json(answer).into_response()
         }
         Err(e) => e.into_response(),
