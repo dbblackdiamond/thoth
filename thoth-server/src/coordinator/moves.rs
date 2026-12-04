@@ -2839,15 +2839,22 @@ mod tests {
             }
         }
         fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
-        // Its answer is whatever the cut leaves.
+        // Its answer is whatever the cut leaves; made again while refused before it, as when the
+        // Leader is slow to answer on a loaded machine.
         let promoting = {
-            let node = Arc::clone(third.as_ref().unwrap_or(&b));
+            let (node, fault) = (Arc::clone(third.as_ref().unwrap_or(&b)), Arc::clone(&fault));
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
-                promote(&rt, &node, Some(MANAGEMENT), m.id)
+                loop {
+                    let answer = promote(&rt, &node, Some(MANAGEMENT), m.id);
+                    if answer.0.is_success() || fault.crashed() {
+                        return answer;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             })
         };
         eventually(&what, || fault.crashed());
