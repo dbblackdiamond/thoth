@@ -104,7 +104,7 @@ impl Coordinator {
     /// Whether `node` reports it has reconciled Catalog `version`, asked again until `until`;
     /// this Node, once its own reconcile ran, which reports no version while a Shard is not
     /// open. Blocking.
-    fn holds(&self, node: Uuid, version: u64, until: Instant) -> bool {
+    pub(super) fn holds(&self, node: Uuid, version: u64, until: Instant) -> bool {
         let held_here = node != self.node_id() || self.catalog.reconciled() >= version;
         held_here && (self.catalog.unreconciled([node], version, until)).is_empty()
     }
@@ -137,27 +137,12 @@ impl Coordinator {
         }
         let source = m.source;
         // Out of the cluster, lost by a recovery, which found no connection to it.
-        if let Some(node) = catalog.nodes.get(&source) {
+        if catalog.nodes.contains_key(&source) {
             let down = self.down().await;
             let down =
                 down.ok_or_else(|| ApiError::ClusterUnavailable("no Leader answers".into()))?;
-            if !down.contains(&source) {
-                return Err(refused(format!("its source, Node {source}, is up")));
-            }
-            // As the recovery call tells a lost Node: only one no connection reaches.
-            let reached = match &node.addr.cluster {
-                Some(to) => {
-                    let client = ShardClient::new(Arc::clone(&self.transport), to);
-                    client.reach(identity, move_id, raft::ASK_WAIT).await
-                }
-                None => Err(CallError::Unreachable(source.to_string())),
-            };
-            if !matches!(reached, Err(CallError::Unreachable(_))) {
-                let sign = reached.err().map_or("it answers".into(), |e| e.to_string());
-                return Err(refused(format!(
-                    "its source, Node {source}, runs ({sign}): stop it, or cut it off for good, \
-                     and call again"
-                )));
+            if let Some(why) = self.runs(&catalog, &down, source, identity).await {
+                return Err(refused(format!("its source, Node {source}, {why}")));
             }
         }
         let held = self.held_by(&catalog, identity, &m).await;
@@ -197,6 +182,40 @@ impl Coordinator {
         promoted
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?
+    }
+
+    /// How Node `node` of `catalog`, which holds a Replica of Shard `identity`, may still run,
+    /// if it may: the Leader does not count it down (`down`), or a connection to its cluster
+    /// address is made within [`raft::ASK_WAIT`], over one made for the ask alone, whether it
+    /// answers, answers any status or not, as the recovery call tells a lost Node
+    /// (`catalog/recover.rs`). None for a Node out of the cluster, and for one no connection
+    /// reaches: lost.
+    pub(super) async fn runs(
+        &self,
+        catalog: &Catalog,
+        down: &BTreeSet<Uuid>,
+        node: Uuid,
+        identity: ShardIdentity,
+    ) -> Option<String> {
+        let record = catalog.nodes.get(&node)?;
+        if !down.contains(&node) {
+            return Some("is up".into());
+        }
+        let reached = match &record.addr.cluster {
+            // Any op that changes nothing: what tells is whether a connection is made.
+            Some(to) => {
+                let client = ShardClient::new(Arc::clone(&self.transport), to);
+                client.reach(identity, 0, raft::ASK_WAIT).await
+            }
+            None => Err(CallError::Unreachable(node.to_string())),
+        };
+        if matches!(reached, Err(CallError::Unreachable(_))) {
+            return None;
+        }
+        let sign = reached.err().map_or("it answers".into(), |e| e.to_string());
+        Some(format!(
+            "runs ({sign}): stop it, or cut it off for good, and call again"
+        ))
     }
 
     /// The Seq the Replica of `identity` holds on the destination of `m`, and when it last
