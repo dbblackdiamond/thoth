@@ -1,0 +1,21 @@
+# The cluster overlay's config: the base's (../base/thoth-server.yaml, which says why each value)
+# and the cluster listener. Every pod reads this one file; the container's command writes each
+# pod's own cluster address into it at start (statefulset.yaml).
+engine:
+  memory:
+    engine_budget_bytes: 2304Mi       # 2.25 GiB
+    ann_resident_bytes: 1Gi
+    block_cache_bytes: 64Mi
+server:
+  data_dir: /var/lib/thoth/data
+  api_bind: 0.0.0.0:8080
+  admin_bind: 0.0.0.0:8081
+  max_shards_per_collection: 32
+  management_key_file: /etc/thoth/keys/management.keys
+  document_key_file: /etc/thoth/keys/document.keys
+  # The thoth-keys Secret's cluster.key: the Nodes' calls to each other carry it.
+  cluster_key_file: /etc/thoth/keys/cluster.key
+  cluster_bind: 0.0.0.0:8082
+  # Where the other Nodes reach this pod: its stable name under thoth-headless. `{fqdn}` is
+  # replaced at start by `hostname -f`, as thoth-1.thoth-headless.thoth.svc.cluster.local.
+  cluster_address: "{fqdn}:8082"

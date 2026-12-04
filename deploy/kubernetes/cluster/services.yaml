@@ -1,0 +1,15 @@
+# The governing Service names each pod (thoth-1.thoth-headless.thoth.svc.cluster.local), the
+# address the other Nodes reach it at. Its name resolves from the pod's start, not from its
+# readiness: a pod is ready only once joined, and the Leader reaches it at that name to send it
+# the Catalog. A pod that is gone stops resolving, and a stopped Server's port refuses, which a
+# recovery takes as lost (docs/clustering-design.md section 13.1). Keep no proxy in front of 8082.
+apiVersion: v1
+kind: Service
+metadata:
+  name: thoth-headless
+spec:
+  publishNotReadyAddresses: true
+  ports:
+    - name: cluster
+      port: 8082
+      targetPort: cluster

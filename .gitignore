@@ -31,6 +31,7 @@ __pycache__/
 /data/
 # deploy/kubernetes key files: secrets, never committed
 /deploy/kubernetes/base/keys/
+/deploy/kubernetes/cluster/keys/
 
 # A stray bd export at the root (bd in a worktree)
 /issues.jsonl
