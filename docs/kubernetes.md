@@ -127,6 +127,38 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
   Collections and Shards. A NetworkPolicy that admits port 8081 only from your monitoring
   namespace is a good addition; it is not included, since it depends on the cluster.
 
+## Scale a cluster down
+
+The base runs one Server; the manifests of a cluster of several Nodes are to come
+(`thoth-ng-yyyx.24`). Once the StatefulSet runs several Nodes joined in one cluster, scaling it
+down stops the pods of the highest ordinals first and keeps their volume claims. Each pod is a
+Node holding Shards, and a Shard has one copy: never scale down before the Node it stops holds
+nothing. For each Node, the highest ordinal first, one at a time (calls on the admin port with the
+management key; `docs/clustering-design.md` section 13.2 has the steps in full):
+
+1. **Find its id**: `GET /cluster/nodes`, the Node at the pod's cluster address.
+2. **Mark it draining**: `POST /cluster/nodes/{id}/drain`. Nothing new is placed on it.
+3. **Move each of its Shards** to another Node, `POST /cluster/moves`, and wait until
+   `GET /cluster/placement` names it in no Placement. The Shards take writes and searches
+   throughout but for each Move's hand-over.
+4. **Remove it from the cluster**, through another pod: `DELETE /cluster/nodes/{id}`. A 409
+   `remove_refused` names the Shards still on it, or says it leads: stop it, and remove it once
+   another Node leads.
+5. **Scale down**: `kubectl -n thoth scale statefulset/thoth --replicas=<N> --context <cluster>`.
+6. **Delete its volume claim**, `data-thoth-<N>`. A removed Node is refused if it joins again on
+   its data, so the next pod of that ordinal must start on an empty volume, as a new Node.
+
+What goes wrong otherwise:
+
+- **Scaled down first**, the Node is down, not gone: its Shards answer 503 and every Collection
+  with a Shard there is unsearchable until the pod returns with its volume. A Move cannot empty
+  it, as it copies from the Node it empties. Scale it up again, then follow the steps.
+- **Two voters stopped at once**, of three, leave no majority: no Catalog change, Moves and
+  removals included, until one returns.
+- **The volume claim deleted** before the Node was emptied: its Shards' documents are gone for good.
+- **The volume claim kept** after the removal: the next pod of that ordinal starts as the removed
+  Node, which every Node refuses; it serves its old Catalog to itself.
+
 ## Remove it
 
 ```bash
