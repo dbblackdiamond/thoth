@@ -14,7 +14,7 @@ use crate::coordinator::{fenced, holds_in_sync, holds_primary, ApiError};
 use crate::file_copy::Offered;
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops::{self, append_error, Clauses, ShardJob};
-use crate::transport::{Handler, Transport};
+use crate::transport::{CallError, Handler, Transport};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -253,6 +253,10 @@ pub enum ShardResponse {
     },
     MoveProgress {
         progress: u64,
+        /// The Seq the Replica there holds: none while it is not open, or from a release before
+        /// it.
+        #[serde(default)]
+        held: Option<u64>,
     },
     /// A CBOR byte string, as a `Vec<u8>` would go as an array of integers, and its BLAKE3
     /// hash, which the destination checks.
@@ -997,15 +1001,40 @@ impl ShardClient {
         }
     }
 
-    /// How far the destination of Move `move_id` has gone ([`ShardRequest::MoveProgress`]).
-    pub async fn move_progress(&self, shard: ShardIdentity, move_id: u64) -> Result<u64, ApiError> {
+    /// How far the destination of Move `move_id` has gone ([`ShardRequest::MoveProgress`]), and
+    /// the Seq its Replica of `shard` holds, if open.
+    pub async fn move_progress(
+        &self,
+        shard: ShardIdentity,
+        move_id: u64,
+    ) -> Result<(u64, Option<u64>), ApiError> {
         match self
             .call(&ShardRequest::MoveProgress { shard, move_id })
             .await?
         {
-            ShardResponse::MoveProgress { progress } => Ok(progress),
+            ShardResponse::MoveProgress { progress, held } => Ok((progress, held)),
             _ => Err(unexpected()),
         }
+    }
+
+    /// Sends a harmless op over a connection made for it alone ([`Transport::call_fresh`]),
+    /// waiting `wait` for the connection, then as long for the answer: `Ok` if the Node answers,
+    /// and [`CallError::Unreachable`] only when no connection to it is made, so that a
+    /// connection made before its host stopped is never taken for it running.
+    pub async fn reach(
+        &self,
+        shard: ShardIdentity,
+        move_id: u64,
+        wait: Duration,
+    ) -> Result<(), CallError> {
+        let ask = encode(&Call::ShardOp(&ShardRequest::MoveProgress {
+            shard,
+            move_id,
+        }));
+        self.transport
+            .call_fresh(&self.node, ask, wait)
+            .await
+            .map(drop)
     }
 
     pub async fn search(
@@ -1399,7 +1428,10 @@ mod tests {
                 drifted: false,
             },
             ShardResponse::HandOver { through: 41 },
-            ShardResponse::MoveProgress { progress: 3 },
+            ShardResponse::MoveProgress {
+                progress: 3,
+                held: Some(40),
+            },
             ShardResponse::ShipLog {
                 bytes: ciborium::Value::Bytes(vec![1, 2, 3]),
                 hash: *blake3::hash(&[1, 2, 3]).as_bytes(),

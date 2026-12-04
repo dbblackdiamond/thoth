@@ -325,9 +325,10 @@ impl Coordinator {
                 end,
             });
         }
-        if let ShardRequest::MoveProgress { move_id, .. } = request {
+        if let ShardRequest::MoveProgress { shard, move_id } = request {
             let progress = self.move_progress(move_id);
-            return Ok(ShardResponse::MoveProgress { progress });
+            let held = self.seq_held(shard);
+            return Ok(ShardResponse::MoveProgress { progress, held });
         }
         let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());
         let _slot = (!named.is_empty())

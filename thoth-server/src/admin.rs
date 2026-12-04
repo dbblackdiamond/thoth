@@ -45,6 +45,7 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/cluster/voter-count", put(voter_count))
         .route("/cluster/moves", post(start_move))
         .route("/cluster/moves/{id}", delete(abort_move))
+        .route("/cluster/moves/{id}/promote", post(promote_move))
         .with_state(started)
 }
 
@@ -123,13 +124,17 @@ async fn placement(State(started): State<Started>) -> Response {
 
 /// The Placement listing, as `coordinator` reads it.
 fn placed(coordinator: &Coordinator) -> Response {
+    Json(placement_of(coordinator)).into_response()
+}
+
+fn placement_of(coordinator: &Coordinator) -> Value {
     let catalog = coordinator.catalog();
     let collection = |c: &crate::catalog::Collection| {
         let (id, name, state, shards) = (c.id, &c.name, c.state, &c.shards);
         json!({ "id": id, "name": name, "state": state, "shards": shards })
     };
     let collections: Vec<Value> = catalog.collections.iter().map(collection).collect();
-    Json(json!({ "version": catalog.version, "collections": collections })).into_response()
+    json!({ "version": catalog.version, "collections": collections })
 }
 
 /// [`listing`], as `coordinator` reads it.
@@ -398,6 +403,32 @@ async fn abort_move(
     };
     match aborted.await {
         Ok(()) => placed(coordinator),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /cluster/moves/{id}/promote`, with a management key: the copy of Move `id`, at its
+/// catch-up, whose source is lost, becomes the Shard's Primary Replica, and the source leaves
+/// its Placement; what the source acknowledged past the copy is lost. Answers the Placement and
+/// `held`, the Seq the destination held, the last one kept, once the destination holds it.
+async fn promote_move(
+    State(started): State<Started>,
+    ApiPath(id): ApiPath<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let promoted = async {
+        management(coordinator, &headers)?;
+        coordinator.promote_move(id).await
+    };
+    match promoted.await {
+        Ok(held) => {
+            let mut answer = placement_of(coordinator);
+            answer["held"] = json!(held);
+            Json(answer).into_response()
+        }
         Err(e) => e.into_response(),
     }
 }
