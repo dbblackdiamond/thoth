@@ -534,7 +534,8 @@ The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
 | `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
 | `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more is refused at once with 429 `overloaded`. `0` is 4 x the Engine's searching cores. |
-| `move_stall_timeout` | `10m` | A Move whose destination copies no file and takes no step for this long is cancelled by the Leader (`docs/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
+| `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source and takes no step for this long is cancelled by the Leader (`docs/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
+| `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
 
 Constraints:
 
@@ -566,6 +567,13 @@ When to change them:
 - **`request_deadline`**: raise it for large batch writes or deep searches on a slow host.
 - **`ingest_wait`**: the default absorbs a brief pause without the client seeing it. `0s` makes
   every throttled write fail fast. The 429 carries a `Retry-After`.
+- **`move_bytes_per_second`**: a Move's copy takes about the Shard's files over this, and its
+  catch-up the log written meanwhile over this less the Shard's write rate. At 10M documents
+  (29 GB of files) the default copies in about 7 minutes, where unpaced the copy took 1.6
+  minutes and doubled the source's search p99 (`docs/clustering-design.md` section 8). Lower it
+  if the source's searches slow during a Move; raise it, or set `0`, when a Move must end fast,
+  as when emptying a Node. The export's hash, which reads every file of the Shard once before
+  the copy, is not paced.
 - **`request_bytes`**: a request holds its share until it is answered, so while its Batches
   commit its bytes count here and in `memory.ingest_bytes`. Lower it on a small host; raise it
   for many concurrent large batch writes.
