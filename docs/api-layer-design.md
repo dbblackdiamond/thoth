@@ -202,7 +202,8 @@ Settings under `server:`:
 | `ingest_wait` | `1s` | How long a write may wait on the engine's backpressure before a 429. `0s` refuses it the moment it is held. |
 | `request_deadline` | `30s` | A call still running past it is answered 504. Greater than zero, and greater than `ingest_wait`. |
 | `max_pending_delete_jobs` | 8 | Delete jobs pending per Collection (section 6.6). |
-| `max_searches_in_flight` | 0 | Searches in flight: those the Server coordinates and, in a cluster, the search rounds other Nodes send it (`docs/clustering-design.md` section 6.2). 0 means 4 times the Engine's searching cores. |
+| `max_searches_in_flight` | 0 | Searches in flight: those the Server coordinates and, in a cluster, the search rounds other Nodes send it (`docs/clustering-design.md` section 6.2). 0 means `searches_per_search_turn` times the Engine's searching cores times the Nodes in the cluster (1 on a single Server). |
+| `searches_per_search_turn` | 4 | The places in the default search cap per Engine searching core and per Node. At least 1. |
 
 A duration is written with its unit, as `30s` or `1m 30s`. Sizes are in bytes.
 
@@ -844,7 +845,7 @@ A `shard_unavailable` answer for a failed Shard is the last thing a failing Serv
   - This is engine change 7. It covers a put, a delete by Primary key and each Shard's part of a batch. A Delete job's command has its own entry point, bounded on the two budgets but not the throttle (section 6.6).
   - The configuration refuses an ingest wait at or over the request deadline: a held write would then be answered 504 before it could be answered 429.
 - **Request deadline.** `server.request_deadline`, 30 s by default, bounds every call on the API port. A call still running then is answered 504 `deadline` and dropped. What it had started may still finish: a Batch with its writer commits, and a catalog change being written commits (section 10). A search dropped this way gives its place in the search cap back at once, while its blocking reads run to their end on their threads.
-- **Search.** A search waits for one of the Engine's searching cores (`cpu.max_searching_cores`). Without a cap in front, a burst parks one blocking thread per waiting search per Shard. The Server caps the searches in flight at `server.max_searches_in_flight`, by default 4 times the Engine's searching cores. A search past the cap is refused at once with 429 `overloaded` and `Retry-After: 1`; it does not queue. A request that is refused for its content is refused before it counts. In a cluster each search round another Node sends takes a place in the receiving Node's cap too, refused at once when none is free, and the search it belongs to is answered the same 429 (`docs/clustering-design.md` section 6.2).
+- **Search.** A search waits for one of the Engine's searching cores (`cpu.max_searching_cores`). Without a cap in front, a burst parks one blocking thread per waiting search per Shard. The Server caps the searches in flight at `server.max_searches_in_flight`, by default `server.searches_per_search_turn` (4) times the Engine's searching cores times the Nodes in the cluster, as the Node's Catalog lists them: 4 times the searching cores on a single Server. A search past the cap is refused at once with 429 `overloaded` and `Retry-After: 1`; it does not queue. A request that is refused for its content is refused before it counts. In a cluster each search round another Node sends takes a place in the receiving Node's cap too, refused at once when none is free, and the search it belongs to is answered the same 429 (`docs/clustering-design.md` section 6.2). That is why the default scales with the Nodes: a spread search holds a place on every Node it reaches, each call about 1/N of its work, and the cluster serves about N times one Node's searches, so at the same CPU a Node of N holds about N times the places of a single Server; a cap sized for one Node would refuse 429 at about 1/N of its CPU (`thoth-ng-yyyx.73`). The cap is read from the Catalog as each place is taken, so it follows Nodes joining and leaving; places held past a lowered cap are kept, and only new ones refused.
 - **Request memory.** No engine pool counts a request being read and encoded. The Server has its own budget, `server.request_bytes`, 256 MiB by default, for the bodies of document writes: a put and a batch. A request takes its body's declared length before the body is read, or its route's limit when it declares none. A request the budget cannot hold is refused at once with 429 `overloaded` and `Retry-After: 1`. A batch is decoded one document at a time, so a request holds its body and its encoded Puts and no JSON tree. The budget sits beside `memory.engine_budget_bytes`, not inside it (INVARIANTS C2 is about the engine's pools).
   - The request holds its share until the call has answered, not until its Batches are handed to the engine: the engine does not say when that is. While its Batches commit, its bytes are therefore counted twice, here and in `memory.ingest_bytes`. That is a known shortcut. An operator sizing memory adds the two.
   - The budget must hold the largest request, so the configuration refuses a `request_bytes` under `max_document_bytes` or `max_batch_bytes`.
@@ -862,7 +863,7 @@ Defaults. Each is a setting under `server:` (section 4.2) unless the table says 
 | Request memory budget | 256 MiB | `request_bytes` |
 | Ingest wait before a 429 | 1 s | `ingest_wait` |
 | Request deadline | 30 s | `request_deadline` |
-| Searches in flight | 4 times the Engine's searching cores | `max_searches_in_flight` |
+| Searches in flight | 4 (`searches_per_search_turn`) times the Engine's searching cores times the Nodes in the cluster | `max_searches_in_flight` |
 | Delete jobs pending per Collection | 8 | `max_pending_delete_jobs` |
 | `top_k` | 10,000 | the engine's `text_index.max_top_k` |
 | Collections per Tenant | 1 | `max_collections_per_tenant` |
@@ -902,6 +903,7 @@ The Server adds its own through the same `metrics` facade, so they land in the s
 | `thoth_api_request_seconds{route}` | histogram | How long a request took to serve. |
 | `thoth_api_request_bytes` | gauge | The request memory budget in use, in bytes (section 12). |
 | `thoth_api_searches_in_flight` | gauge | Places held in the search cap: the searches the Server coordinates and, in a cluster, the search rounds other Nodes send it. |
+| `thoth_api_max_searches_in_flight` | gauge | The search cap in force: `max_searches_in_flight`, or its default for the Nodes the Catalog lists. Set at the start, at each Catalog change the Node applies and at each place taken. |
 | `thoth_api_documents_ingested_total` | counter | Documents acknowledged by the document routes, as `GET /stats` counts them (section 6.9). |
 | `thoth_catalog_version` | gauge | The version of the catalog the Server serves. |
 | `thoth_collections_dropping` | gauge | Collections in the state `dropping`. |

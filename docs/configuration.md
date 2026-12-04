@@ -533,7 +533,8 @@ The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
 | `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
 | `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
-| `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more is refused at once with 429 `overloaded`. `0` is 4 x the Engine's searching cores. |
+| `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more is refused at once with 429 `overloaded`. `0` is `searches_per_search_turn` x the Engine's searching cores x the Nodes in the cluster, as this Node's Catalog lists them (1 on a single Server); it follows the cluster as Nodes join and leave. Reported as `thoth_api_max_searches_in_flight`. |
+| `searches_per_search_turn` | `4` | Places in the default search cap per Engine search turn (`cpu.max_searching_cores`) and per Node. Read only when `max_searches_in_flight` is `0`. |
 | `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source and takes no step for this long is cancelled by the Leader (`docs/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
 | `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
 
@@ -543,6 +544,7 @@ Constraints:
   must be readable at start.
 - `tenant.name` must be 1 to 63 lowercase letters, digits, `-` or `_`.
 - `max_shards_per_collection` must be > 0.
+- `searches_per_search_turn` must be > 0.
 - `max_batch_documents` must be at most 10000, the engine's limit of a Batch.
 - `request_deadline` must be > 0, and `ingest_wait` must be shorter than it (otherwise a held
   write would be answered 504 before it could get its 429).
@@ -559,11 +561,24 @@ When to change them:
 - **`max_shards_per_collection`**: 32 is the largest count measured, not a recommendation. On
   one machine more Shards cost search throughput and buy no ingest (`docs/api-layer-design.md`,
   section 12.1).
-- **`max_searches_in_flight`**: the default is 4 x `cpu.max_searching_cores`, as derived in
-  section 9 (12 on 12 cores, 16 on 16): one search holds one turn however many Shards its
-  Collection has, so the cap counts searches, not Shard searches. Past the cap a search does not queue, so clients see
-  429 rather than growing latency. Raise it if a bursty client gets 429s while the CPU has room;
-  lower it to keep tail latency down. `docs/docker.md` shows 64 as an example.
+- **`max_searches_in_flight`**: on a single Server the default is 4 x
+  `cpu.max_searching_cores`, as derived in section 9 (12 on 12 cores, 16 on 16): one search
+  holds one turn however many Shards its Collection has, so the cap counts searches, not Shard
+  searches. In a cluster of N Nodes the default is N times that (thoth-ng-yyyx.73): a search
+  spread over the Nodes holds a place on every Node it reaches, each call about 1/N of its
+  work, and the cluster serves about N times one Node's searches, so at the same CPU a Node
+  holds about N times the places of a single Server, and a cap sized for one Node would refuse
+  429 at about 1/N of its CPU, whatever the cores per Node. Each Node reads its Catalog's Node
+  count as it takes each place: when a Node leaves, the places already held are kept and only
+  new ones are refused until the count is under the new cap. Past the cap a search does not
+  queue, so clients see 429 rather than growing latency. Raise it if a bursty client gets 429s
+  while the CPU has room; lower it to keep tail latency down. A value set here is the cap
+  whatever the Nodes. `docs/docker.md` shows 64 as an example.
+- **`searches_per_search_turn`**: the 4 of the default above, the places a Node gives each of
+  its search turns; it scales the default cap on a single Server and on every Node of a
+  cluster alike. It exists because the right number may depend on the cores per Node: a
+  measurement may show that more than 4 places per turn keep the CPU busy without 429s. Change
+  it rather than set `max_searches_in_flight`, which then stops following the Nodes.
 - **`request_deadline`**: raise it for large batch writes or deep searches on a slow host.
 - **`ingest_wait`**: the default absorbs a brief pause without the client seeing it. `0s` makes
   every throttled write fail fast. The 429 carries a `Retry-After`.
@@ -610,10 +625,11 @@ retained memory (the default leaves 128 MiB of headroom for it) and thread stack
 
 **The CPU shares and the Server's search cap.** `cpu.cores` feeds `max_indexing_cores` (50%),
 `max_searching_cores` (30%) and `rerank_readers` (70%) when those are 0, and
-`server.max_searches_in_flight` (when 0) is 4 x the searching cores. So with every one at 0,
-setting `cpu.cores: 8` gives 4 indexing cores, 2 searching cores, 5 rerank readers and a Server
-cap of 8 searches. Setting `max_searching_cores` directly also moves the Server cap; setting
-`rerank_readers` does not.
+`server.max_searches_in_flight` (when 0) is `server.searches_per_search_turn` (4) x the
+searching cores x the Nodes in the cluster. So with every one at 0, setting `cpu.cores: 8` gives
+4 indexing cores, 2 searching cores, 5 rerank readers and a Server cap of 8 searches, 24 on
+each Node of a cluster of 3. Setting `max_searching_cores` directly also moves the Server cap;
+setting `rerank_readers` does not.
 
 **Time ordering.** `log.maintenance_interval` <= `log.seal_age` < `search.freshness_resume` <
 `search.freshness_target`. Raising `seal_age` past 10 s needs `freshness_resume` (and maybe
