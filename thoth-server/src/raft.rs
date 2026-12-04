@@ -852,8 +852,9 @@ pub enum JoinAnswer {
 }
 
 /// How long a [`Join`] waits for its answer: adding a Node is one Catalog change. A recovery's
-/// ask for a promise waits as long for its connection, then as long again for its answer.
-const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// ask for a promise waits as long for its connection, then as long again for its answer, and so
+/// does a promotion's ask of a Move's source (`coordinator::aborts`).
+pub(crate) const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Sends `join` to the Node at the cluster address `to`.
 pub async fn ask(transport: &dyn Transport, to: &str, join: &Join) -> JoinAnswer {

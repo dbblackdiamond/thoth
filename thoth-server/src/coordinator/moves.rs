@@ -777,7 +777,14 @@ mod tests {
 
     /// The text search of `word` on `shard`, as one Shard's clauses.
     fn searched(engine: &Engine, shard: &Arc<ShardHost>, word: &str) -> Option<Vec<(DocKey, f64)>> {
-        let clauses = Clauses {
+        let clauses = text_clauses(word);
+        let mut lists = shard_ops::search_shards(engine, &[Arc::clone(shard)], &clauses, true);
+        lists.pop().unwrap().unwrap().1.text
+    }
+
+    /// The clauses of a text search of `word` in the title.
+    fn text_clauses(word: &str) -> Clauses {
+        Clauses {
             text: Some(TextQuery {
                 text: word.into(),
                 fields: vec![FieldBoost {
@@ -790,9 +797,7 @@ mod tests {
             rescore: None,
             top_k: 100,
             active: None,
-        };
-        let mut lists = shard_ops::search_shards(engine, &[Arc::clone(shard)], &clauses, true);
-        lists.pop().unwrap().unwrap().1.text
+        }
     }
 
     #[test]
@@ -2510,5 +2515,386 @@ mod tests {
         assert!(!b.catalog().nodes.contains_key(&ida));
         kept(&b, &c, &m, stall, "its source lost for good");
         stop(b);
+    }
+
+    /// `POST /cluster/moves/{move_id}/promote` through `node`'s admin listener, sending `key`.
+    fn promote(
+        rt: &tokio::runtime::Runtime,
+        node: &Arc<Coordinator>,
+        key: Option<&str>,
+        move_id: u64,
+    ) -> (StatusCode, Value) {
+        let path = format!("/cluster/moves/{move_id}/promote");
+        rt.block_on(call(&routers(node).1, key, ("POST", &path), Value::Null))
+    }
+
+    /// [`moving`], and a third Node joined: three voters, so that a Leader is elected without A.
+    fn moving_with_a_third(
+        dirs: &[tempfile::TempDir],
+        network: &Arc<InMemoryNetwork>,
+        fs: [Arc<dyn Fs>; 2],
+        tap: &Arc<Tap>,
+    ) -> (Moving, Arc<Coordinator>) {
+        let moving = moving(&dirs[..2], network, fs, tap, NEVER);
+        let third = open_as(Arc::new(RealFs), dirs[2].path(), network, NEVER);
+        let a = &moving.a;
+        moving
+            .rt
+            .block_on(third.join(a.node_id().to_string()))
+            .unwrap();
+        eventually("three voters", || {
+            a.catalog().nodes.values().filter(|n| n.voter).count() == 3
+        });
+        (moving, third)
+    }
+
+    /// Stops A, and with it every connection to its address, and waits until another of `nodes`
+    /// leads, which counts A down; A's address.
+    fn cut_off(
+        a: Arc<Coordinator>,
+        network: &InMemoryNetwork,
+        nodes: [&Arc<Coordinator>; 2],
+    ) -> String {
+        let ida = a.node_id();
+        let address = a.catalog().nodes[&ida].addr.cluster.clone().unwrap();
+        stop(a);
+        network.stop(&address);
+        eventually("another Node leads", || {
+            (nodes.iter()).all(|n| n.catalog.leader().is_some_and(|l| l != ida))
+        });
+        address
+    }
+
+    /// Checks that each of `nodes` lists Shard 0 of `c` promoted to B under `primary_term`: B
+    /// alone placed, the Primary Replica and the In-sync set, no Move; and waits until B's
+    /// Replica is the Primary Replica under it.
+    fn promoted_to_b(
+        nodes: &[&Arc<Coordinator>],
+        b: &Coordinator,
+        (c, primary_term): (&Collection, u64),
+        what: &str,
+    ) -> Arc<ShardHost> {
+        let only_b = BTreeSet::from([b.node_id()]);
+        eventually(what, || {
+            nodes.iter().all(|n| {
+                let catalog = n.catalog();
+                let s = &catalog.collections[0].shards[0];
+                (s.moving.is_none() && s.placement == only_b)
+                    && (s.primary_replica, s.primary_term, &s.in_sync)
+                        == (Some(b.node_id()), primary_term, &only_b)
+            })
+        });
+        let primary = ReplicaState {
+            role: ReplicaRole::PrimaryReplica,
+            primary_term,
+        };
+        let identity = c.identity(0);
+        eventually(what, || {
+            (b.service.shard(identity)).is_ok_and(|s| s.shard.replica() == primary)
+        });
+        b.service.shard(identity).unwrap()
+    }
+
+    #[test]
+    fn a_move_s_copy_whose_source_is_cut_off_is_promoted_serving_every_write_through_the_seq_answered_and_the_source_removes_its_replica_at_its_return(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let (moving, third) = moving_with_a_third(&dirs, &network, fs, &tap);
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving;
+        let (identity, shard_id, term) = (
+            c.identity(0),
+            c.shards[0].shard_id,
+            c.shards[0].primary_term,
+        );
+        let (before, through) = held_by_a(&a, &c, &pks);
+        // A client writes through the third Node all along: to A, then to B once promoted.
+        let writer = Writer::start(&third, (&c, 0), ("live", 0));
+        let m = at_catch_up(&rt, [&a, &b], &c, &tap);
+        writer.wrote_at("catch_up");
+        let written = writer.acked.lock().unwrap().clone();
+        let at_catch_up = written.iter().filter(|w| w.phase == "catch_up");
+        let last = at_catch_up.map(|w| w.answer["seq"].as_u64().unwrap()).max();
+        eventually("B holds writes made at its catch-up", || {
+            let replica = b.service.shard(identity).unwrap();
+            replica.shard.committed_seq() >= last.unwrap()
+        });
+        cut_off(a, &network, [&b, &third]);
+
+        // Promoted through the third Node: B is the Primary Replica under the Primary term two
+        // above, its marker the first record past the Seq answered, holding the Shard as A had
+        // shipped it.
+        let mut answer = Value::Null;
+        eventually("the copy is promoted", || {
+            let (status, body) = promote(&rt, &third, Some(MANAGEMENT), m.id);
+            let leaderless = status == StatusCode::SERVICE_UNAVAILABLE;
+            assert!(status == StatusCode::OK || leaderless, "{status} {body}");
+            answer = body;
+            status == StatusCode::OK
+        });
+        let what = "promoted";
+        let shard = &answer["collections"][0]["shards"][0];
+        assert_eq!(shard["moving"], Value::Null, "{answer}");
+        assert_eq!(shard["primary_term"], term + 2, "{answer}");
+        let held = answer["held"].as_u64().unwrap();
+        assert!(held >= through, "{answer}");
+        let replica = promoted_to_b(&[&b, &third], &b, (&c, term + 2), what);
+        let records = replica.shard.ship_log(held + 1, u64::MAX).unwrap();
+        let marker = RecordBody::PrimaryTermMarker {
+            primary_term: term + 2,
+        };
+        assert_eq!(records[1].body, marker, "{what}");
+        holds_the_shard(
+            &rt,
+            &replica,
+            term + 2,
+            (&pks, &before, through),
+            &acked,
+            what,
+        );
+        drop(replica);
+
+        // Writes, gets and searches through the third Node are served by B: every write
+        // acknowledged through the Seq answered is kept, and every one after the promotion.
+        writer.wrote_at("after");
+        let (written, _) = writer.stop();
+        let seq = |w: &Live| w.answer["seq"].as_u64().unwrap();
+        let (kept, lost): (Vec<_>, Vec<_>) =
+            (written.into_iter()).partition(|w| w.phase == "after" || seq(w) <= held);
+        assert!(lost.iter().all(|w| w.phase != "after"), "{lost:?}");
+        assert!(kept.iter().any(|w| w.phase == "catch_up"), "{kept:?}");
+        holds_written(&rt, &third, &kept, what);
+        // A's other Shard is lost with it: a search's round of this one, as a Node routes it.
+        let key = Some(blake3::hash(b"cluster-key"));
+        let direct = network.keyed(key).transport("test");
+        let direct = ShardClient::new(direct, &b.node_id().to_string());
+        let round = direct.search(vec![identity], vec![term + 2], text_clauses("disk"), true);
+        let mut lists = rt.block_on(round).unwrap();
+        let text = lists.pop().unwrap().unwrap().text.unwrap();
+        assert!(text.len() >= 14, "{text:?}");
+        let notes = "/v1/tenants/default/collections/notes";
+
+        // A returns on its data directory: it holds the promotion once open, never opens its
+        // Replica, and removes it; a write through it is served by B.
+        let a = open_as(Arc::new(RealFs), dirs[0].path(), &network, NEVER);
+        assert!(a.service.shard(identity).is_err());
+        let a_root = a.shard_root(c.id, shard_id);
+        eventually("A removes its Replica", || !a_root.exists());
+        let replica = promoted_to_b(&[&a], &b, (&c, term + 2), "A returned");
+        let mut pk = (0..).map(|i| format!("returned-{i}"));
+        let pk = pk.find(|pk| c.shard_of(pk.as_bytes()) == 0).unwrap();
+        let (path, body) = (
+            format!("{notes}/documents/{pk}"),
+            json!({ "fields": { "title": pk } }),
+        );
+        let api = routers(&a).0;
+        let put = call(&api, Some(DOCUMENT), ("PUT", &path), body);
+        let (status, answer) = rt.block_on(put);
+        drop(api);
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(shard_ops::get(&replica, pk.as_bytes()).unwrap().is_some());
+        assert!(a.not_open().is_empty() && b.not_open().is_empty());
+        drop(replica);
+        stop(third);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_promotion_is_refused_changing_nothing_unless_the_move_is_at_its_catch_up_and_no_connection_reaches_its_source(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let (moving, third) = moving_with_a_third(&dirs, &network, fs, &tap);
+        let Moving { rt, a, b, c, .. } = moving;
+        let (identity, term) = (c.identity(0), c.shards[0].primary_term);
+        let refused = |(status, body): (StatusCode, Value), why: &str| {
+            assert_eq!(status, StatusCode::CONFLICT, "{why}: {body}");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains(why), "{message}");
+        };
+
+        // At its bootstrap, B's copy held: refused, as are a call without a management key and
+        // one naming no Move.
+        tap.held.store(true, Ordering::SeqCst);
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        let m = listed(&a).unwrap();
+        let status = |key| promote(&rt, &third, key, m.id).0;
+        assert_eq!(status(None), StatusCode::UNAUTHORIZED);
+        assert_eq!(status(Some(DOCUMENT)), StatusCode::FORBIDDEN);
+        let unknown = promote(&rt, &third, Some(MANAGEMENT), m.id + 1_000);
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
+        refused(
+            promote(&rt, &third, Some(MANAGEMENT), m.id),
+            "not at its catch-up",
+        );
+        assert_eq!(listed(&third).map(|m| m.step), Some(MoveStep::Bootstrap));
+
+        // At its catch-up, A up: refused.
+        tap.held.store(false, Ordering::SeqCst);
+        tap.hand_over_held.store(true, Ordering::SeqCst);
+        eventually("B catches up", || {
+            phase(&a, &c, 0) == "catch_up" && b.service.shard(identity).is_ok()
+        });
+        refused(promote(&rt, &third, Some(MANAGEMENT), m.id), "is up");
+
+        // A down, as the Leader counts it, and a process at its address that answers, then one
+        // that takes the connection and does not answer: refused, A runs.
+        let address = cut_off(a, &network, [&b, &third]);
+        let unchanged = third.catalog().collections[0].shards[0].clone();
+        let key = Some(blake3::hash(b"cluster-key"));
+        let echo: Handler = Arc::new(|request| Box::pin(async move { request }));
+        network.keyed(key).serve(&address, echo);
+        let answered = promote(&rt, &third, Some(MANAGEMENT), m.id);
+        refused(answered, "runs (it answers)");
+        let silent: Handler = Arc::new(|_| Box::pin(std::future::pending()));
+        network.keyed(key).serve(&address, silent);
+        network.set_wait(Some(Duration::from_secs(1)));
+        let silent = promote(&rt, &third, Some(MANAGEMENT), m.id);
+        refused(silent, "was reached and did not answer");
+        network.set_wait(None);
+        for node in [&b, &third] {
+            let catalog = node.catalog();
+            assert_eq!(catalog.collections[0].shards[0], unchanged);
+        }
+        let secondary = ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: term,
+        };
+        assert_eq!(
+            b.service.shard(identity).unwrap().shard.replica(),
+            secondary
+        );
+
+        // No connection reaches A: promoted.
+        network.stop(&address);
+        let (status, answer) = promote(&rt, &third, Some(MANAGEMENT), m.id);
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        drop(promoted_to_b(&[&b, &third], &b, (&c, term + 2), "promoted"));
+        stop(third);
+        stop(b);
+    }
+
+    /// A Move of Shard 0 from A to B at its catch-up, A cut off, its copy promoted with B cut at
+    /// the `point` the promotion next reaches; B then restarts on what the cut left. A third Node
+    /// joined first, the call made through it, or, `recovered`, none did and B was recovered the
+    /// only voter, A named lost, the call made on B, alone in its Catalog. The Shard is promoted,
+    /// or not and then by the call made again: B the Primary Replica under the Primary term two
+    /// above, its only marker past A's log, never the Primary Replica under A's Primary term,
+    /// holding every get and Op id of before ([`holds_the_shard`]).
+    fn promotion_cut_then_restart(point: &str, recovered: bool) {
+        let what = format!("B cut at {point}, recovered: {recovered}");
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), fault.clone()];
+        let (moving, third) = match recovered {
+            true => (moving(&dirs[..2], &network, fs, &tap, NEVER), None),
+            false => {
+                let (moving, third) = moving_with_a_third(&dirs, &network, fs, &tap);
+                (moving, Some(third))
+            }
+        };
+        let Moving {
+            rt,
+            a,
+            mut b,
+            c,
+            pks,
+            acked,
+        } = moving;
+        let (identity, term, ida) = (c.identity(0), c.shards[0].primary_term, a.node_id());
+        let (before, through) = held_by_a(&a, &c, &pks);
+        let m = at_catch_up(&rt, [&a, &b], &c, &tap);
+        match &third {
+            Some(third) => drop(cut_off(a, &network, [&b, third])),
+            None => {
+                let address = a.catalog().nodes[&ida].addr.cluster.clone().unwrap();
+                stop(a);
+                network.stop(&address);
+                let lost = BTreeSet::from([ida]);
+                eventually("B is recovered", || {
+                    rt.block_on(b.recover(lost.clone(), true)).is_ok()
+                });
+                eventually("B leads", || b.catalog.leader() == Some(b.node_id()));
+            }
+        }
+        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+        // Its answer is whatever the cut leaves.
+        let promoting = {
+            let node = Arc::clone(third.as_ref().unwrap_or(&b));
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                promote(&rt, &node, Some(MANAGEMENT), m.id)
+            })
+        };
+        eventually(&what, || fault.crashed());
+        // A call on B holds it until answered.
+        let mut promoting = Some(promoting);
+        if recovered {
+            let _ = promoting.take().unwrap().join().unwrap();
+        }
+        stop(b);
+        b = open_tapped(fault.recover(), dirs[1].path(), &network, &tap);
+        // Promoted or not: never the Primary Replica under A's Primary term.
+        let held = b.service.shard(identity).unwrap().shard.replica();
+        let states = [
+            (ReplicaRole::SecondaryReplica, term),
+            (ReplicaRole::PrimaryReplica, term + 2),
+        ];
+        let states = states.map(|(role, primary_term)| ReplicaState { role, primary_term });
+        assert!(states.contains(&held), "{what}: {held:?}");
+        if let Some(promoting) = promoting {
+            let _ = promoting.join().unwrap();
+        }
+        let node = third.as_ref().unwrap_or(&b);
+        eventually(&what, || {
+            listed(node).is_none() || promote(&rt, node, Some(MANAGEMENT), m.id).0.is_success()
+        });
+        let nodes: Vec<_> = [&b].into_iter().chain(&third).collect();
+        let replica = promoted_to_b(&nodes, &b, (&c, term + 2), &what);
+        holds_the_shard(
+            &rt,
+            &replica,
+            term + 2,
+            (&pks, &before, through),
+            &acked,
+            &what,
+        );
+        assert!(b.not_open().is_empty(), "{what}");
+        drop(replica);
+        if let Some(third) = third {
+            stop(third);
+        }
+        stop(b);
+    }
+
+    #[test]
+    fn a_promotion_cut_at_its_catalog_change_or_at_the_destination_s_marker_is_made_or_not_and_names_one_primary_replica_a_primary_term(
+    ) {
+        // B's Raft log write of the change, cut before it is in place, as the Leader or a
+        // follower of three voters; B's marker written and its role not published.
+        for (point, recovered) in [
+            ("catalog.synced", false),
+            ("replica.fenced", false),
+        ] {
+            promotion_cut_then_restart(point, recovered);
+        }
     }
 }
