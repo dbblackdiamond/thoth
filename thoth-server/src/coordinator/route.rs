@@ -556,6 +556,33 @@ mod tests {
         assert_eq!((again.ack, again.deduped), (appended.ack, true));
     }
 
+    /// thoth-ng-yyyx.80: a Shard on a Node the Catalog holds no address for, as one a recovery
+    /// took out, or with no in-sync Replica, is a 503 for a search, and left out of a partial one.
+    #[test]
+    fn a_partial_search_routes_around_a_shard_on_a_lost_node_or_with_no_replica_to_read() {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path(), &network);
+        let decl = json!({ "name": "notes", "shards": 3, "fields": { "title": {} } });
+        let create = node.create_collection("default", serde_json::from_value(decl).unwrap());
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(create)
+            .unwrap();
+        let catalog = node.catalog();
+        let mut c = (catalog.collection(node.server.tenant.id, "notes"))
+            .unwrap()
+            .clone();
+        c.shards[1].in_sync = BTreeSet::from([Uuid::now_v7()]);
+        c.shards[2].in_sync.clear();
+        let refused = node.search_route(&catalog, &c, false).err();
+        assert_eq!(refused, Some(ApiError::ShardUnavailable));
+        let (route, missing) = node.search_route(&catalog, &c, true).unwrap();
+        assert_eq!(missing, BTreeSet::from([1, 2]));
+        let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
+        assert_eq!(route, [(true, &vec![0])]);
+    }
+
     /// A Codebook of four lists, trained once the Shards hold 48 vectors; a filtered vector
     /// search probes them too; the rerank keeps `top_k` candidates, so the Collection's cut,
     /// not each Shard's or Node's, decides which are reranked.

@@ -4,8 +4,9 @@
 //! holding the Shard's Primary Replica, under the Primary term its Catalog gives; a Node that
 //! does not hold the Replica at that Primary term refuses, and a Node not reached answers 503 for
 //! its Shards. A search sends each other Node holding its Shards one call per round, the vector
-//! clause's rerank and the rescore each one of them, and fails whole, 503, on a Node not reached,
-//! and 429 on one whose search cap is full.
+//! clause's rerank and the rescore each one of them, and fails whole, 503, on a Node not reached
+//! (unless it asks for partial results, answered from the other Shards and labelled), and 429 on
+//! one whose search cap is full.
 mod common;
 
 use axum::http::StatusCode;
@@ -1501,6 +1502,206 @@ fn a_call_another_node_takes_and_never_answers_is_a_503_before_the_request_deadl
     *armed.lock().unwrap() = None;
     let found: Value = serde_json::from_str(&rescored).unwrap();
     assert_eq!(pks(&searched(other, "notes", &found)).len(), 10);
+}
+
+/// `request` with `allow_partial`.
+fn partial(request: &Value) -> Value {
+    let mut request = request.clone();
+    request["allow_partial"] = json!(true);
+    request
+}
+
+/// The Shard ids of `found`'s `member`, each of its items naming one under `shard`.
+fn shards_in(found: &Value, member: &str) -> BTreeSet<u64> {
+    let items = found[member].as_array().unwrap();
+    items.iter().map(|h| h["shard"].as_u64().unwrap()).collect()
+}
+
+/// thoth-ng-yyyx.80: a text, vector, hybrid or rescored search with `allow_partial`, of a
+/// Collection one of whose Nodes is not reached, answers 200 from the Shards that answered,
+/// `partial` and its coverage said, ranked as those Shards alone rank, each scoring with its own
+/// statistics; without it, 503 as before; at full coverage, as without it but labelled whole. A
+/// page asked at another coverage than its token's is refused, 409 `coverage_changed`.
+#[test]
+fn a_search_allowing_partial_results_answers_from_the_shards_that_answer_and_says_so() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), coded);
+    created(&nodes[0], &tokened_articles(4).to_string());
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "articles").unwrap();
+    let ids: Vec<Uuid> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
+    // Node 1's Shards, which Node 0 will not reach.
+    let cut: BTreeSet<u64> = (c.shards.iter())
+        .filter(|s| s.primary_replica == Some(ids[1]))
+        .map(|s| u64::from(s.shard_id))
+        .collect();
+    let (a, b) = (ids[0].to_string(), ids[1].to_string());
+    assert!(!cut.is_empty() && cut.len() < 4, "{cut:?}");
+    let body = tokened(0..40).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[2].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 40);
+    coded_everywhere(&nodes, "articles");
+
+    // Each `top_k` holds every document, so its ranking holds every Shard's.
+    let near =
+        json!({ "field": "embedding", "values": [0.5, -1.0, 0.25, 2.0, 0.0, 1.5, -0.125, 7.0] });
+    let text = json!({ "text": { "query": "search" }, "top_k": 40 });
+    let vector = json!({ "vector": near, "top_k": 40 });
+    let hybrid = json!({ "text": { "query": "search" }, "vector": near, "top_k": 40 });
+    let rescored = json!({ "text": { "query": "search" }, "rescore": rescore(40), "top_k": 40 });
+    let requests = [&text, &vector, &hybrid, &rescored];
+    // At full coverage: the same answer, labelled whole only when asked.
+    let whole: Vec<Value> = (requests.iter())
+        .map(|request| {
+            let found = searched(&nodes[0], "articles", request);
+            assert_eq!(found.get("partial"), None, "{found}");
+            assert_eq!(found.get("coverage"), None, "{found}");
+            let labelled = searched(&nodes[0], "articles", &partial(request));
+            assert_eq!(labelled["partial"], false, "{labelled}");
+            let all = json!({ "shards_answered": 4, "shards_total": 4 });
+            assert_eq!(labelled["coverage"], all, "{labelled}");
+            assert_eq!(labelled["hits"], found["hits"], "{request}");
+            assert_eq!(found["hits"].as_array().unwrap().len(), 40, "{request}");
+            found
+        })
+        .collect();
+
+    // Node 0 no longer reaches Node 1: 503 without the flag, the other Shards' answer with it.
+    network.partition(&a, &b);
+    for (request, whole) in requests.iter().zip(&whole) {
+        let (status, failed) = search(&nodes[0], "articles", request);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+        assert_eq!(failed["error"]["code"], "shard_unavailable", "{failed}");
+        let found = searched(&nodes[0], "articles", &partial(request));
+        assert_eq!(found["partial"], true, "{found}");
+        let answered = 4 - cut.len();
+        let coverage = json!({ "shards_answered": answered, "shards_total": 4 });
+        assert_eq!(found["coverage"], coverage, "{found}");
+        assert_eq!(found["score_kind"], whole["score_kind"], "{found}");
+        let fresh = shards_in(&found, "freshness");
+        assert!(
+            fresh.is_disjoint(&cut) && fresh.len() == answered,
+            "{found}"
+        );
+        assert!(shards_in(&found, "hits").is_disjoint(&cut), "{found}");
+        // BM25, distances and MaxSim are each Shard's own, so the hits are the whole ranking's
+        // without Node 1's; a fusion scores by rank, which moves once those leave: for one
+        // vector list, the same order, and for two, the same documents.
+        let kept: Vec<&Value> = (whole["hits"].as_array().unwrap().iter())
+            .filter(|h| !cut.contains(&h["shard"].as_u64().unwrap()))
+            .collect();
+        let kept_pks: Vec<String> = (kept.iter())
+            .map(|h| h["pk"].as_str().unwrap().to_owned())
+            .collect();
+        match *request {
+            r if r == &vector => assert_eq!(pks(&found), kept_pks),
+            r if r == &hybrid => assert_eq!(
+                pks(&found).into_iter().collect::<BTreeSet<_>>(),
+                kept_pks.into_iter().collect::<BTreeSet<_>>()
+            ),
+            _ => {
+                let hits: Vec<&Value> = found["hits"].as_array().unwrap().iter().collect();
+                assert_eq!(hits, kept, "{request}");
+            }
+        }
+    }
+
+    // Pages: each at its token's coverage, or refused.
+    let paged = partial(&json!({ "text": { "query": "search" }, "top_k": 40, "page_size": 15 }));
+    let next = |page: &Value| {
+        let mut request = paged.clone();
+        request["pagination_token"] = page["pagination_token"].clone();
+        request
+    };
+    let refused = |node: &Node, request: &Value| {
+        let (status, refused) = search(node, "articles", request);
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error"]["code"], "coverage_changed", "{refused}");
+    };
+    // Ranked without Node 1's Shards: the pages walk that ranking through Node 0, and are refused
+    // through Node 2, which reaches them, and through Node 0 once it does.
+    let mut pages = vec![searched(&nodes[0], "articles", &paged)];
+    while pages.last().unwrap().get("pagination_token").is_some() {
+        let page = searched(&nodes[0], "articles", &next(pages.last().unwrap()));
+        assert_eq!(page["partial"], true, "{page}");
+        pages.push(page);
+    }
+    let joined: Vec<String> = pages.iter().flat_map(pks).collect();
+    let unpaged = searched(&nodes[0], "articles", &partial(&text));
+    assert_eq!(joined, pks(&unpaged));
+    refused(&nodes[2], &next(&pages[0]));
+    network.heal();
+    refused(&nodes[0], &next(&pages[0]));
+    // Ranked whole: refused once Node 0 no longer reaches Node 1.
+    let first = searched(&nodes[0], "articles", &paged);
+    assert_eq!(first["partial"], false, "{first}");
+    assert_eq!(
+        searched(&nodes[2], "articles", &next(&first))["partial"],
+        false
+    );
+    network.partition(&a, &b);
+    refused(&nodes[0], &next(&first));
+    network.heal();
+}
+
+/// thoth-ng-yyyx.80: with `allow_partial`, a Node that takes a search's clauses round and does
+/// not answer it by half the request deadline is left out, and the search answers from the
+/// other Shards before nine tenths of it; without, 503 at nine tenths (thoth-ng-yyyx.72).
+#[test]
+fn a_partial_search_leaves_out_a_node_that_does_not_answer_by_half_the_request_deadline() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(4);
+    let nodes = tuned_cluster(&network, &dirs, deadline, searchable);
+    created(&nodes[0], &tokened_articles(2).to_string());
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "articles").unwrap();
+    let held = |n: usize| {
+        let on = Some(nodes[n].coordinator.node_id());
+        let at = c
+            .shards
+            .iter()
+            .position(|s| s.primary_replica == on)
+            .unwrap();
+        u64::from(c.shards[at].shard_id)
+    };
+    let (kept, silent) = (held(0), held(1));
+    let body = tokened(0..20).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[0].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 20);
+
+    // Node 1 takes every `Search` and never answers it.
+    network.wrap(&nodes[1].coordinator.node_id().to_string(), |inner| {
+        Arc::new(
+            move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                match shard_op(&request).as_deref() == Some("Search") {
+                    true => Box::pin(std::future::pending()),
+                    false => inner(request),
+                }
+            },
+        ) as Handler
+    });
+    let text = json!({ "text": { "query": "search" }, "rescore": rescore(20), "top_k": 20 });
+    let start = Instant::now();
+    let found = searched(&nodes[0], "articles", &partial(&text));
+    let took = start.elapsed();
+    assert!(took >= deadline / 2 && took < deadline * 9 / 10, "{took:?}");
+    assert_eq!(found["partial"], true, "{found}");
+    let coverage = json!({ "shards_answered": 1, "shards_total": 2 });
+    assert_eq!(found["coverage"], coverage, "{found}");
+    assert_eq!(shards_in(&found, "hits"), BTreeSet::from([kept]), "{found}");
+    assert!(!shards_in(&found, "freshness").contains(&silent), "{found}");
+    let start = Instant::now();
+    let (status, failed) = search(&nodes[0], "articles", &text);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    assert!(
+        start.elapsed() >= deadline * 9 / 10,
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
