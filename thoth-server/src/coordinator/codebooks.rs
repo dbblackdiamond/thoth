@@ -266,8 +266,9 @@ impl Coordinator {
                 false => file_copy::CALL_WAIT,
             };
             let file = (&named.hash, named.bytes);
-            let (fs, transport) = (&self.fs, &*self.transport);
-            let fetched = file_copy::fetch_within(fs, transport, from, name, file, (path, wait));
+            let (fs, transport, unpaced) = (&self.fs, &*self.transport, &Default::default());
+            let to = (path, wait, unpaced);
+            let fetched = file_copy::fetch_within(fs, transport, from, name, file, to);
             match rt.block_on(fetched) {
                 Ok(()) => return Ok(()),
                 Err(e) => failed.push(format!("from {from}: {e}")),

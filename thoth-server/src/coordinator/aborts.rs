@@ -226,13 +226,14 @@ impl Coordinator {
     }
 
     /// How far Move `move_id` has gone on this Node, its destination: 0 while no thread of it
-    /// runs here ([`ShardRequest::MoveProgress`]).
+    /// runs here ([`ShardRequest::MoveProgress`]). Each byte its pace lets it read counts, so a
+    /// paced copy of a large file goes on counting.
     ///
     /// [`ShardRequest::MoveProgress`]: crate::shard_service::ShardRequest::MoveProgress
     pub(super) fn move_progress(&self, move_id: u64) -> u64 {
         lock(&self.bootstraps)
             .get(&move_id)
-            .map_or(0, |c| c.progress)
+            .map_or(0, |c| c.progress + c.pace.taken())
     }
 
     /// Starts the thread on which this Node, while it leads, abandons each Move whose

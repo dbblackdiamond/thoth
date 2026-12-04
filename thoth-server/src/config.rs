@@ -25,6 +25,7 @@
 //!   max_pending_delete_jobs: 8
 //!   max_searches_in_flight: 0     # 4 times the Engine's searching cores
 //!   move_stall_timeout: 10m
+//!   move_bytes_per_second: 64Mi  # 0: unpaced
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -98,6 +99,11 @@ pub struct ServerConfig {
     /// by a Catalog change the Leader proposes (clustering design section 8).
     #[serde(with = "humantime_serde")]
     pub move_stall_timeout: Duration,
+    /// The bytes a Move reads from its source each second, its copy and its catch-up alike, so
+    /// that the source's searches and writes keep near their usual latency; 0 reads as fast as
+    /// both Nodes go (clustering design section 8).
+    #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
+    pub move_bytes_per_second: u64,
     /// Tests only, never read from the file: every Shard is searched as one on another Node
     /// would be, its rerank, rescore and fetch by DocKey, each on a new view of the Shard,
     /// rather than through the view of the clauses round (clustering design section 6.2).
@@ -143,6 +149,7 @@ impl Default for ServerConfig {
             max_pending_delete_jobs: 8,
             max_searches_in_flight: 0,
             move_stall_timeout: Duration::from_secs(600),
+            move_bytes_per_second: 64 << 20,
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
         }
@@ -282,6 +289,7 @@ mod tests {
         assert_eq!(c.server.ingest_wait, Duration::from_secs(1));
         assert_eq!(c.server.request_bytes, 256 << 20);
         assert_eq!(c.server.move_stall_timeout, Duration::from_secs(600));
+        assert_eq!(c.server.move_bytes_per_second, 64 << 20);
         assert_eq!(c.engine, EngineConfig::default());
     }
 
@@ -296,6 +304,11 @@ mod tests {
         assert_eq!(c.engine.text_index.lexicon_page_bytes, 16 << 10);
         assert_eq!(c.server.request_bytes, 256 << 20);
         assert_eq!(c.server.max_batch_bytes, 16 << 20);
+        for (pace, bytes) in [("0", 0), ("100Mi", 100 << 20), ("1048576", 1 << 20)] {
+            let yaml = format!("server:\n  data_dir: d\n  move_bytes_per_second: {pace}\n{KEYS}");
+            let c = Config::from_yaml(&yaml).unwrap();
+            assert_eq!(c.server.move_bytes_per_second, bytes, "{pace}");
+        }
         let err = Config::from_yaml(&format!(
             "engine:\n  memory:\n    engine_budget_bytes: 2GB\nserver:\n  data_dir: d\n{KEYS}"
         ))

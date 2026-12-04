@@ -34,6 +34,54 @@ pub const CHUNK_READS: usize = 4;
 /// that the next chunks are read and on their way while one is written (`thoth-ng-b3eg`).
 pub const CHUNKS_IN_FLIGHT: usize = CHUNK_READS;
 
+/// The pace of what a Move reads from its source, a byte rate (`server.move_bytes_per_second`,
+/// `thoth-ng-93ez`): each read waits its turn, so that over any span the reads that start take
+/// at most the rate's bytes, besides one read's; a span left idle saves none. Unpaced at 0. It
+/// counts every byte taken, paced or not: a Move's progress.
+#[derive(Debug, Default)]
+pub struct Pace {
+    bytes_per_second: u64,
+    /// When the next read may start, if one was taken; the bytes taken so far.
+    next: Mutex<(Option<tokio::time::Instant>, u64)>,
+}
+
+impl Pace {
+    pub fn new(bytes_per_second: u64) -> Self {
+        Self {
+            bytes_per_second,
+            next: Mutex::default(),
+        }
+    }
+
+    /// Waits for the turn of a read of `bytes`: until the reads taken before have had their time
+    /// at the rate.
+    pub async fn take(&self, bytes: u64) {
+        let start = {
+            let mut next = self.next.lock().unwrap_or_else(|p| p.into_inner());
+            next.1 += bytes;
+            if self.bytes_per_second == 0 {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            let start = next.0.map_or(now, |n| n.max(now));
+            let took = Duration::from_secs_f64(bytes as f64 / self.bytes_per_second as f64);
+            next.0 = Some(start + took);
+            start
+        };
+        tokio::time::sleep_until(start).await;
+    }
+
+    /// Whether it paces at all.
+    pub fn paces(&self) -> bool {
+        self.bytes_per_second > 0
+    }
+
+    /// The bytes taken so far.
+    pub fn taken(&self) -> u64 {
+        self.next.lock().unwrap_or_else(|p| p.into_inner()).1
+    }
+}
+
 /// A file another Node offers, as a copy of it is asked for ([`fetch`]): its name there, the
 /// place it goes relative to the copier's directory, and its length and BLAKE3 hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,24 +206,35 @@ pub async fn fetch(
     (hash, len): (&[u8; 32], u64),
     to: &Path,
 ) -> Result<(), CopyError> {
-    fetch_within(fs, transport, from, name, (hash, len), (to, CALL_WAIT)).await
+    let unpaced = &Pace::default();
+    fetch_within(
+        fs,
+        transport,
+        from,
+        name,
+        (hash, len),
+        (to, CALL_WAIT, unpaced),
+    )
+    .await
 }
 
 /// [`fetch`], each call waiting `wait` for its answer instead of [`CALL_WAIT`]: a copier with
 /// another Node to copy from gives up on one that takes calls and answers none after
-/// [`ATTEMPTS`] waits, not 8 of 30 s (`thoth-ng-oj9f`).
+/// [`ATTEMPTS`] waits, not 8 of 30 s (`thoth-ng-oj9f`); and each chunk asked in its turn of
+/// `pace`, as a Move's copy asks them.
 pub async fn fetch_within(
     fs: &Arc<dyn Fs>,
     transport: &dyn Transport,
     from: &str,
     name: &str,
     (hash, len): (&[u8; 32], u64),
-    (to, wait): (&Path, Duration),
+    (to, wait, pace): (&Path, Duration, &Pace),
 ) -> Result<(), CopyError> {
     let mut tmp = to.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let copied = copy(fs, transport, (from, wait), name, (hash, len), &tmp, to).await;
+    let read = (from, wait, pace);
+    let copied = copy(fs, transport, read, name, (hash, len), &tmp, to).await;
     if copied.is_err() {
         let _ = fs.remove(&tmp);
     }
@@ -185,7 +244,7 @@ pub async fn fetch_within(
 async fn copy(
     fs: &Arc<dyn Fs>,
     transport: &dyn Transport,
-    (from, wait): (&str, Duration),
+    (from, wait, pace): (&str, Duration, &Pace),
     name: &str,
     (hash, total): (&[u8; 32], u64),
     tmp: &Path,
@@ -204,7 +263,8 @@ async fn copy(
     // Every chunk asked, a few at once, and taken in order; an empty file's one chunk too, so
     // that its source answers its length.
     let offsets = (0..total.max(1)).step_by(CHUNK_BYTES);
-    let ask = |offset| async move {
+    let ask = |offset: u64| async move {
+        pace.take((total - offset).min(CHUNK_BYTES as u64)).await;
         let chunk = read_chunk(transport, (from, wait), name, offset).await;
         (offset, chunk)
     };
@@ -561,6 +621,79 @@ mod tests {
         paused(fetch(&fs, &*b, "a", "f", (&hash(&file), len), &to)).unwrap();
         assert!(std::fs::read(&to).unwrap() == file);
         assert_eq!(calls[1].load(Ordering::SeqCst), CHUNKS_IN_FLIGHT);
+    }
+
+    /// Whether `took` is `seconds`, to the millisecond the timer rounds to.
+    fn about(took: Duration, seconds: f64) -> bool {
+        (took.as_secs_f64() - seconds).abs() < 0.005
+    }
+
+    #[test]
+    fn a_pace_starts_each_read_once_those_taken_before_had_their_time_at_its_rate() {
+        paused(async {
+            let (pace, start) = (Pace::new(1 << 20), tokio::time::Instant::now());
+            // Three reads of 1 MiB at once, at 1 MiB a second: a second apart.
+            let read = || async { (pace.take(1 << 20).await, start.elapsed()).1 };
+            let started = futures_util::future::join3(read(), read(), read()).await;
+            let started = [started.0, started.1, started.2];
+            assert!(
+                about(started[0], 0.0) && about(started[1], 1.0),
+                "{started:?}"
+            );
+            assert!(about(started[2], 2.0), "{started:?}");
+            // Ten seconds idle save none: the next two go half a second apart.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            pace.take(512 << 10).await;
+            assert!(about(start.elapsed(), 12.0), "{:?}", start.elapsed());
+            pace.take(1).await;
+            assert!(about(start.elapsed(), 12.5), "{:?}", start.elapsed());
+            assert_eq!(pace.taken(), (3 << 20) + (512 << 10) + 1);
+            // Unpaced, a read never waits, and is counted.
+            let unpaced = Pace::new(0);
+            for _ in 0..3 {
+                unpaced.take(1 << 40).await;
+            }
+            assert!(about(start.elapsed(), 12.5) && unpaced.taken() == 3 << 40);
+        });
+    }
+
+    #[test]
+    fn a_paced_copy_asks_its_source_for_no_more_than_the_pace_s_bytes_besides_one_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, to) = (dir.path().join("source"), dir.path().join("copy"));
+        let file = bytes(5 * CHUNK_BYTES + 1);
+        std::fs::write(&source, &file).unwrap();
+        let network = InMemoryNetwork::new(1, Faults::default());
+        let offers = Arc::new(Offers::default());
+        offers.offer("f", &source);
+        // When each chunk was read on the source, from the copy's start.
+        let start = Arc::new(Mutex::new(None::<tokio::time::Instant>));
+        let read_at = Arc::<Mutex<Vec<(u64, Duration)>>>::default();
+        let (at, log) = (Arc::clone(&start), Arc::clone(&read_at));
+        serve(&network, &offers, move |offset| {
+            let since = at.lock().unwrap().unwrap().elapsed();
+            log.lock().unwrap().push((offset, since));
+        });
+        let (fs, b): (Arc<dyn Fs>, _) = (Arc::new(RealFs), network.transport("b"));
+        // A chunk a second: the copy takes 5 s, its sixth chunk, of one byte, read at once.
+        let pace = Pace::new(CHUNK_BYTES as u64);
+        let took = paused(async {
+            *start.lock().unwrap() = Some(tokio::time::Instant::now());
+            let file = (&hash(&file), file.len() as u64);
+            fetch_within(&fs, &*b, "a", "f", file, (&to, CALL_WAIT, &pace))
+                .await
+                .unwrap();
+            start.lock().unwrap().unwrap().elapsed()
+        });
+        assert!(std::fs::read(&to).unwrap() == file);
+        assert!(about(took, 5.0), "{took:?}");
+        let read_at = read_at.lock().unwrap().clone();
+        assert_eq!(read_at.len(), 6, "{read_at:?}");
+        for (offset, since) in read_at {
+            let chunk = offset / CHUNK_BYTES as u64;
+            assert!(about(since, chunk as f64), "{offset} at {since:?}");
+        }
+        assert_eq!(pace.taken(), file.len() as u64);
     }
 
     #[test]

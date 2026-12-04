@@ -10,6 +10,12 @@
 //! came, as when the source is written faster than the destination appends; then it ships the
 //! tail the source committed before its fence, which ends.
 //!
+//! The parts go at the Move's pace, as its copy does (`bootstrap.rs`, `thoth-ng-93ez`), but for
+//! the tail, which the Shard's writes wait for: each part takes its bytes once here. A paced part
+//! that leaves the destination no closer than it came means that the source is written faster
+//! than the pace lets it read, so the rest goes unpaced, as an unpaced catch-up from there, and
+//! the pace never keeps a destination from catching up on writes an unpaced one keeps up with.
+//!
 //! [`ShardRequest::ShipLog`]: crate::shard_service::ShardRequest::ShipLog
 use super::route::locate;
 use super::{ApiError, Coordinator};
@@ -33,6 +39,42 @@ const PART_BYTES: u64 = if cfg!(test) {
 /// than it came, after which it hands over though more than a part behind: the source's writes
 /// outrun its appends, and only the fence stops them.
 const GAINLESS_PARTS: u32 = 8;
+
+/// How close a catch-up has come to its source's end, part after part.
+#[derive(Debug, PartialEq)]
+struct Closing {
+    /// Whether the next part goes at the Move's pace.
+    paced: bool,
+    /// The fewest Seqs a part left the destination behind that end, and the parts in a row
+    /// since that left it no closer.
+    closest: u64,
+    gainless: u32,
+}
+
+impl Closing {
+    fn new(paced: bool) -> Self {
+        Self {
+            paced,
+            closest: u64::MAX,
+            gainless: 0,
+        }
+    }
+
+    /// Counts a part that left the destination `behind` the source's end: whether the catch-up
+    /// ends, within a part of that end or [`GAINLESS_PARTS`] parts in a row no closer. A paced
+    /// part no closer means the source's writes outrun the pace: the rest goes unpaced, counted
+    /// afresh, as an unpaced catch-up from there would.
+    fn part(&mut self, behind: u64) -> bool {
+        if self.paced && behind >= self.closest {
+            *self = Self::new(false);
+        }
+        (self.closest, self.gainless) = match behind < self.closest {
+            true => (behind, 0),
+            false => (self.closest, self.gainless + 1),
+        };
+        behind == 0 || self.gainless == GAINLESS_PARTS
+    }
+}
 
 /// The frames one after the other in `bytes`.
 fn records(mut bytes: &[u8]) -> Result<Vec<LogRecord>, String> {
@@ -106,16 +148,22 @@ impl Coordinator {
         if through.is_some_and(|t| held >= t) {
             return Ok(held);
         }
-        // The part from Seq `from`, the Replica here holding the log through `held` durably.
-        let ask = |from: u64, held: u64| async move {
+        let pace = &*self.pace(move_id);
+        // The part from Seq `from`, the Replica here holding the log through `held` durably,
+        // its bytes taken from the pace if `paced`.
+        let ask = |from: u64, held: u64, paced: bool| async move {
             let asked = client.ship_log(identity, move_id, (from, held));
             let asked = tokio::time::timeout(CALL_WAIT, asked).await;
             let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
             let (bytes, end) = asked.map_err(|e| format!("the source's log: {e}"))?;
+            if paced {
+                pace.take(bytes.len() as u64).await;
+            }
             Ok::<_, String>((records(&bytes)?, end, bytes.len()))
         };
-        let mut part = rt.block_on(ask(held + 1, held));
-        let (mut closest, mut gainless) = (u64::MAX, 0);
+        // Never the tail, which the Shard's writes wait for.
+        let mut closing = Closing::new(through.is_none() && pace.paces());
+        let mut part = rt.block_on(ask(held + 1, held, closing.paced));
         let (started, first, mut parts, mut shipped) = (Instant::now(), held, 0, 0);
         loop {
             if self.stopping().is_some() {
@@ -130,14 +178,7 @@ impl Coordinator {
             };
             let ends = match through {
                 Some(t) => last >= t,
-                None => {
-                    let behind = end.saturating_sub(last);
-                    (closest, gainless) = match behind < closest {
-                        true => (behind, 0),
-                        false => (closest, gainless + 1),
-                    };
-                    behind == 0 || gainless == GAINLESS_PARTS
-                }
+                None => closing.part(end.saturating_sub(last)),
             };
             let shard = replica()?;
             // Let go once appended, though the next part may still be on its way.
@@ -148,7 +189,10 @@ impl Coordinator {
             let appended;
             (appended, part) = match ends {
                 true => (rt.block_on(append), Ok((Vec::new(), end, 0))),
-                false => rt.block_on(async { tokio::join!(append, ask(last + 1, held)) }),
+                false => {
+                    let next = ask(last + 1, held, closing.paced);
+                    rt.block_on(async { tokio::join!(append, next) })
+                }
             };
             held = appended?;
             self.progressed(move_id);
@@ -171,5 +215,58 @@ impl Coordinator {
                 return Ok(held);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Counts a part `behind` the source's end for each of `behind`: whether each ends the
+    /// catch-up, and whether the part after it goes paced.
+    fn parts(closing: &mut Closing, behind: &[u64]) -> Vec<(bool, bool)> {
+        (behind.iter())
+            .map(|&b| (closing.part(b), closing.paced))
+            .collect()
+    }
+
+    #[test]
+    fn a_paced_catch_up_stays_paced_while_each_part_gains_and_once_outrun_goes_on_as_an_unpaced_one(
+    ) {
+        // Each part closer: paced until within a part of the source's end.
+        let mut closing = Closing::new(true);
+        let ended = parts(&mut closing, &[90, 60, 30, 0]);
+        assert_eq!(
+            ended,
+            [(false, true), (false, true), (false, true), (true, true)]
+        );
+        // A paced part no closer: the source's writes outrun the pace. The rest goes unpaced,
+        // and ends as a catch-up unpaced from that part would: within a part of the end, ...
+        let (mut outrun, mut unpaced) = (Closing::new(true), Closing::new(false));
+        assert_eq!(
+            parts(&mut outrun, &[90, 95]),
+            [(false, true), (false, false)]
+        );
+        parts(&mut unpaced, &[95]);
+        assert_eq!(outrun, unpaced);
+        let tail = [97, 96, 80, 85, 40, 0];
+        let ended = parts(&mut outrun, &tail);
+        assert_eq!(ended, parts(&mut unpaced, &tail));
+        assert_eq!(ended.last(), Some(&(true, false)));
+        // ... or once GAINLESS_PARTS parts in a row bring it no closer: counted from the part
+        // that left it unpaced, so the pace never hands over a Move further behind.
+        let mut outrun = Closing::new(true);
+        parts(&mut outrun, &[90, 95]);
+        let behind: Vec<u64> = (1..=u64::from(GAINLESS_PARTS)).map(|i| 95 + i).collect();
+        let ended = parts(&mut outrun, &behind);
+        let last = ended.len() - 1;
+        assert!(
+            ended[..last].iter().all(|e| *e == (false, false)),
+            "{ended:?}"
+        );
+        assert_eq!(ended[last], (true, false));
+        // Unpaced, it never turns paced.
+        let mut unpaced = Closing::new(false);
+        assert!(parts(&mut unpaced, &[90, 60, 95, 30]).iter().all(|e| !e.1));
     }
 }
