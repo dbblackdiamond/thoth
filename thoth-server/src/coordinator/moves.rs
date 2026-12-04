@@ -125,14 +125,20 @@ impl Coordinator {
     /// Catalog names the Primary Replica takes writes under the Catalog's Primary term, which an
     /// abort raised past the one a hand-over took; but a Move's source that handed over keeps
     /// its fence, a Primary term past the Catalog's, while the Catalog lists the Move: the
-    /// destination takes that Primary term. A Primary term is never lowered. Every pin no Move
-    /// from here names is released.
+    /// destination takes that Primary term. A Move's copy at its catch-up is never made the
+    /// Primary Replica here, though its Node be alone in its Catalog, as after a recovery naming
+    /// its source lost: it would act under its source's Primary term; a promotion names it under
+    /// one of its own (`aborts.rs`). A Primary term is never lowered. Every pin no Move from here
+    /// names is released.
     fn hold_move(&self, catalog: &Catalog, s: &ShardRange, shard: &Shard) -> Result<(), String> {
         let here = self.node_id();
         let moving = s.moving.as_ref().filter(|m| m.source == here);
+        let copy = (s.moving.as_ref()).is_some_and(|m| m.destination == here)
+            && s.primary_replica != Some(here);
         let held = shard.replica();
         let fenced = moving.is_some() && held.primary_term > s.primary_term;
-        let replica = (holds_primary(catalog, s, here) && !fenced).then(|| ReplicaState {
+        let leads = holds_primary(catalog, s, here) && !fenced && !copy;
+        let replica = leads.then(|| ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: s.primary_term.max(held.primary_term),
         });
@@ -2889,10 +2895,12 @@ mod tests {
     fn a_promotion_cut_at_its_catalog_change_or_at_the_destination_s_marker_is_made_or_not_and_names_one_primary_replica_a_primary_term(
     ) {
         // B's Raft log write of the change, cut before it is in place, as the Leader or a
-        // follower of three voters; B's marker written and its role not published.
+        // follower of three voters, and as the only voter, which leaves it uncommitted; B's
+        // marker written and its role not published.
         for (point, recovered) in [
             ("catalog.synced", false),
             ("replica.fenced", false),
+            ("catalog.synced", true),
         ] {
             promotion_cut_then_restart(point, recovered);
         }
