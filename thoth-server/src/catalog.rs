@@ -213,6 +213,14 @@ pub enum Change {
     /// again, at its catch-up under a Primary term two above, past the one its hand-over may
     /// have taken. Refused for a Move not listed, or handed over, which only finishes.
     AbortMove { id: Uuid, shard: u32, move_id: u64 },
+    /// Move `move_id` of Shard `shard` of the active Collection `id`, at its catch-up, its source
+    /// lost, has its destination's copy promoted, by an operator (clustering design section
+    /// 13.3): the destination is the Primary Replica and the In-sync set alone under a Primary
+    /// term two above, past the one its source may have taken at a fence and its destination at
+    /// a promotion; the source leaves the Placement, whose Node removes its Replica if it
+    /// returns, and the Move ends. Lossy: what the source wrote past the destination's log is
+    /// gone. Refused for a Move not listed, or not at its catch-up.
+    PromoteMove { id: Uuid, shard: u32, move_id: u64 },
 }
 
 /// openraft logs a change by it.
@@ -251,6 +259,9 @@ impl Display for Change {
             }
             Change::AbortMove { id, shard, move_id } => {
                 write!(f, "Move {move_id} of {id} Shard {shard} aborted")
+            }
+            Change::PromoteMove { id, shard, move_id } => {
+                write!(f, "Move {move_id} of {id} Shard {shard} promoted")
             }
         }
     }
@@ -733,6 +744,20 @@ impl Catalog {
                 }
                 s.placement.remove(&m.destination);
                 s.in_sync.remove(&m.destination);
+                s.moving = None;
+                *c = version;
+            }
+            Change::PromoteMove { id, shard, move_id } => {
+                let (c, s, m) = self.listed_move(id, shard, move_id)?;
+                if m.step != MoveStep::CatchUp {
+                    return Err(format!("Move {move_id} is not at its catch-up"));
+                }
+                // Past the term the source may have taken at a fence and the destination at a
+                // promotion, as an abort's.
+                s.primary_term += 2;
+                s.primary_replica = Some(m.destination);
+                s.in_sync = BTreeSet::from([m.destination]);
+                s.placement.remove(&m.source);
                 s.moving = None;
                 *c = version;
             }
@@ -2497,6 +2522,75 @@ mod tests {
         let unchanged = catalog.clone();
         let refused = catalog.apply(aborted(move_id)).unwrap_err();
         assert!(refused.contains("handed over"), "{refused}");
+        assert_eq!(catalog, unchanged);
+    }
+
+    #[test]
+    fn a_move_s_copy_is_promoted_by_one_change_at_its_catch_up_only_its_source_out_of_the_placement(
+    ) {
+        let ids: Vec<Uuid> = (1..=2).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Catalog::default()
+        };
+        catalog.apply(creating(collection("a"))).unwrap();
+        let a = catalog.collections[0].id;
+        let placed = catalog.collections[0].shards[0].clone();
+        let source = placed.primary_replica.unwrap();
+        let destination = *ids.iter().find(|id| **id != source).unwrap();
+        let (id, shard) = (a, 1);
+        let promoted = |move_id| Change::PromoteMove { id, shard, move_id };
+        let bootstrapped = |move_id| Change::MoveBootstrapped { id, shard, move_id };
+        let handed_over = |move_id| Change::MoveHandedOver { id, shard, move_id };
+        let start = Change::StartMove {
+            id: a,
+            shard: 1,
+            destination,
+        };
+        // At its bootstrap, or not listed: refused, nothing changed.
+        let move_id = catalog.apply(start.clone()).unwrap();
+        let unchanged = catalog.clone();
+        for (move_id, why) in [(move_id, "not at its catch-up"), (move_id + 1, "no Move")] {
+            let refused = catalog.apply(promoted(move_id)).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(catalog, unchanged);
+        }
+        // At its catch-up: the destination alone, the Primary Replica under the Primary term two
+        // above, the Move ended.
+        catalog.apply(bootstrapped(move_id)).unwrap();
+        let at = catalog.apply(promoted(move_id)).unwrap();
+        let c = &catalog.collections[0];
+        assert_eq!(c.version, at, "its Nodes reconcile it");
+        let only = BTreeSet::from([destination]);
+        let expected = ShardRange {
+            placement: only.clone(),
+            primary_replica: Some(destination),
+            primary_term: placed.primary_term + 2,
+            in_sync: only,
+            moving: None,
+            ..placed
+        };
+        assert_eq!(c.shards[0], expected);
+        let refused = catalog.apply(promoted(move_id)).unwrap_err();
+        assert!(refused.contains("no Move"), "{refused}");
+        // Handed over: refused, it only finishes.
+        let start = Change::StartMove {
+            id: a,
+            shard: 1,
+            destination: source,
+        };
+        let move_id = catalog.apply(start).unwrap();
+        catalog.apply(bootstrapped(move_id)).unwrap();
+        catalog.apply(handed_over(move_id)).unwrap();
+        let unchanged = catalog.clone();
+        let refused = catalog.apply(promoted(move_id)).unwrap_err();
+        assert!(refused.contains("not at its catch-up"), "{refused}");
         assert_eq!(catalog, unchanged);
     }
 
