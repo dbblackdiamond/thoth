@@ -371,6 +371,7 @@ impl Coordinator {
                 progress,
                 held,
                 appended_at_ms,
+                node: Some(self.node_id()),
             });
         }
         let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());

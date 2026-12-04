@@ -5,8 +5,8 @@
 //! Placement, Primary Replica and In-sync set alone under the next Primary term, and that Node's
 //! reconcile opens it empty ([`Coordinator::make_way`]). It is lossy, so it is refused while a
 //! copy may live: unless every Node its Placement names is out of the cluster, or counted down
-//! by the Leader and reached by no connection, as the promotion of a Move's copy tells a lost
-//! source (`aborts.rs`). A lost Node that returns on its data directory, placed nowhere, removes
+//! by the Leader and reached by no connection, or another Node answering at its address, as the
+//! promotion of a Move's copy tells a lost source (`aborts.rs`). A lost Node that returns on its data directory, placed nowhere, removes
 //! its Replica ([`Coordinator::retire`]). Unconfirmed, the call makes the same checks and stops
 //! before the change, answering what it would make.
 use super::dropping::remove_tree;
@@ -39,7 +39,7 @@ impl Coordinator {
     /// a Shard with a Move listed, a draining Node, one the Leader counts down, and a Shard
     /// placed on a Node of the cluster that the Leader does not count down, or a connection to
     /// whose cluster address is made within [`crate::raft::ASK_WAIT`], over one made for the
-    /// ask, whether it answers or not: its copy may live. 503, nothing changed, when no Leader
+    /// ask, whether it answers or not, but for another Node answering there: its copy may live. 503, nothing changed, when no Leader
     /// answers; when no Leader commits the change; and when `node` does not hold it within nine
     /// tenths of the request deadline, the Shard reset.
     pub async fn reset_shard(

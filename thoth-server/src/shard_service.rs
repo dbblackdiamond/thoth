@@ -262,6 +262,11 @@ pub enum ShardResponse {
         /// from a release before it.
         #[serde(default)]
         appended_at_ms: Option<u64>,
+        /// The Node answering: none from a release before it. Another than the Node asked
+        /// answers at its address when that Node is lost and another took its name, as a pod
+        /// recreated on an empty volume.
+        #[serde(default)]
+        node: Option<Uuid>,
     },
     /// A CBOR byte string, as a `Vec<u8>` would go as an array of integers, and its BLAKE3
     /// hash, which the destination checks.
@@ -1052,29 +1057,33 @@ impl ShardClient {
                 progress,
                 held,
                 appended_at_ms,
+                ..
             } => Ok((progress, held, appended_at_ms)),
             _ => Err(unexpected()),
         }
     }
 
     /// Sends a harmless op over a connection made for it alone ([`Transport::call_fresh`]),
-    /// waiting `wait` for the connection, then as long for the answer: `Ok` if the Node answers,
-    /// and [`CallError::Unreachable`] only when no connection to it is made, so that a
-    /// connection made before its host stopped is never taken for it running.
+    /// waiting `wait` for the connection, then as long for the answer: `Ok` if a Node answers,
+    /// with its id when it says it, and [`CallError::Unreachable`] only when no connection to it
+    /// is made, so that a connection made before its host stopped is never taken for it running.
     pub async fn reach(
         &self,
         shard: ShardIdentity,
         move_id: u64,
         wait: Duration,
-    ) -> Result<(), CallError> {
+    ) -> Result<Option<Uuid>, CallError> {
         let ask = encode(&Call::ShardOp(&ShardRequest::MoveProgress {
             shard,
             move_id,
         }));
-        self.transport
-            .call_fresh(&self.node, ask, wait)
-            .await
-            .map(drop)
+        let answer = self.transport.call_fresh(&self.node, ask, wait).await?;
+        Ok(
+            match decode::<Result<_, ApiError>>(&answer, "a shard answer") {
+                Ok(Ok(ShardResponse::MoveProgress { node, .. })) => node,
+                _ => None,
+            },
+        )
     }
 
     pub async fn search(
@@ -1472,6 +1481,7 @@ mod tests {
                 progress: 3,
                 held: Some(40),
                 appended_at_ms: Some(1_700_000_000_000),
+                node: Some(Uuid::from_u128(7)),
             },
             ShardResponse::ShipLog {
                 bytes: ciborium::Value::Bytes(vec![1, 2, 3]),
