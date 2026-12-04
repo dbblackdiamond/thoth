@@ -25,7 +25,8 @@ impl std::io::Write for Lines {
 fn every_line_of_a_request_is_json_and_carries_its_request_id() {
     let lines = Lines::default();
     let writer = lines.clone();
-    thoth_server::json_logs(move || writer.clone()).init();
+    let filter = thoth_server::log_filter(None).unwrap();
+    thoth_server::json_logs(move || writer.clone(), filter).init();
     let dir = tempfile::tempdir().unwrap();
     let coordinator = Arc::new(Coordinator::open(unsynced_fs(), &config(dir.path())).unwrap());
     let router = http::router(coordinator);

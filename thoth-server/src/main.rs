@@ -22,7 +22,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    thoth_server::json_logs(std::io::stdout).init();
+    let log = std::env::var("THOTH_LOG").ok();
+    let filter = match thoth_server::log_filter(log.as_deref()) {
+        Ok(filter) => filter,
+        Err(e) => {
+            eprintln!("thoth-server: THOTH_LOG={}: {e}", log.unwrap_or_default());
+            return ExitCode::from(2);
+        }
+    };
+    thoth_server::json_logs(std::io::stdout, filter).init();
     // Every `thoth_*` series lands in this registry, the engine's and the Server's.
     let telemetry = Telemetry::new();
     telemetry
