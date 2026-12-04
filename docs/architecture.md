@@ -179,7 +179,7 @@ Routing: `Collection::shard_of` hashes `BLAKE3(collection_id ‖ pk)`, reads the
 big-endian and finds the Shard whose `ShardRange` holds it (`catalog.rs`, `shard_ranges`: `n`
 equal contiguous ranges). A write's or a get's Shard then goes to the Node holding its Primary
 Replica in the Catalog snapshot the request read (`coordinator/route.rs`, `Coordinator::primary`;
-every Shard when the Node is alone in its Catalog): a `shard_ops` call when that is this Node,
+a Node alone in its Catalog too, `holds_primary`): a `shard_ops` call when that is this Node,
 a `ShardClient` message to its cluster address otherwise, carrying the Shard's Primary term. A
 Node holding none of the Collection's Shards encodes with a codec of the Catalog's declaration
 (`Coordinator::codec`). The receiving Node's `ShardService` refuses a call for a Shard whose
@@ -268,8 +268,8 @@ changed it.
   file write did. A failed write stops the Raft group, so every later change fails until
   restart.
 - **Reconcile** (`Coordinator::reconcile`, idempotent; clustering design section 5.3): at
-  start for every Collection with a Shard the Catalog places on this Node (every Collection
-  when the Node is alone in its Catalog), and after every change (`reconcile_placed`, under
+  start for every Collection with a Shard the Catalog places on this Node (a Node alone in its
+  Catalog too: a single Server's places every Shard on it), and after every change (`reconcile_placed`, under
   `changes`) for each active Collection changed since the Node's reconciled version: within the
   request for a change the Node makes, and on the `thoth-reconcile` thread (`follow`) for each
   batch of entries the Catalog's state machine applies, which it signals
