@@ -26,7 +26,7 @@ use std::time::Instant;
 use thoth_engine::config::TextIndexConfig;
 use thoth_engine::hybrid::rrf;
 use thoth_engine::log::{SearchView, ShardIdentity};
-use thoth_engine::search::{ClauseLists, FieldBoost, Rescore, TextQuery};
+use thoth_engine::search::{ClauseLists, FieldBoost, Freshness, Rescore, SearchTimings, TextQuery};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::DocKey;
 use uuid::Uuid;
@@ -50,6 +50,11 @@ pub struct SearchRequest {
     /// Left out of the fingerprint when absent, so a token issued before it existed holds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rescore: Option<RescoreIn>,
+    /// Answers from the Shards that answer, labelled partial, where a Shard that does not would
+    /// fail the search 503 (clustering design section 6.2). Left out of the fingerprint when
+    /// false, so a token issued before it existed holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_partial: bool,
 }
 
 /// The MaxSim rescore of the fused window: the best `window` candidates of the clauses,
@@ -105,7 +110,22 @@ pub struct SearchResults {
     /// `bm25`, `rrf`, `unscored` or `maxsim`.
     pub score_kind: &'static str,
     pub incomplete: bool,
+    /// Each Shard's that answered.
     pub freshness: Vec<ShardFreshness>,
+    /// With `allow_partial`: whether a Shard did not answer, so its documents are not searched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    /// With `allow_partial`: the Shards that answered, of the Collection's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
+}
+
+/// The Shards a search answered from, of its Collection's. Not the documents they hold: no
+/// Node knows the count of a Shard that did not answer.
+#[derive(Debug, Serialize)]
+pub struct Coverage {
+    pub shards_answered: usize,
+    pub shards_total: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,31 +144,80 @@ pub struct ShardFreshness {
     pub visibility_seq: u64,
 }
 
-/// Where a page starts, for the request of `fingerprint`; `seed` is the empty search's.
+/// Where a page starts, for the request of `fingerprint`; `seed` is the empty search's;
+/// `coverage` the Shards its ranking left out ([`coverage`]), written only when some were.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Token {
     fingerprint: u64,
     position: u32,
     seed: u64,
+    coverage: u64,
 }
 
 impl Token {
     fn encode(&self) -> String {
-        format!(
+        let token = format!(
             "{:016x}{:08x}{:016x}",
             self.fingerprint, self.position, self.seed
-        )
+        );
+        match self.coverage {
+            0 => token,
+            coverage => format!("{token}{coverage:016x}"),
+        }
     }
 
     fn decode(text: &str) -> Option<Self> {
-        if text.len() != 40 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !matches!(text.len(), 40 | 56) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         Some(Self {
             fingerprint: u64::from_str_radix(&text[..16], 16).ok()?,
             position: u32::from_str_radix(&text[16..24], 16).ok()?,
-            seed: u64::from_str_radix(&text[24..], 16).ok()?,
+            seed: u64::from_str_radix(&text[24..40], 16).ok()?,
+            coverage: match text.len() {
+                40 => 0,
+                _ => u64::from_str_radix(&text[40..], 16).ok()?,
+            },
         })
+    }
+}
+
+/// The Shards a partial search left out, by position, as its token records them: 0 for none.
+fn coverage(missing: &BTreeSet<usize>) -> u64 {
+    if missing.is_empty() {
+        return 0;
+    }
+    let mut hasher = blake3::Hasher::new();
+    for at in missing {
+        hasher.update(&(*at as u64).to_le_bytes());
+    }
+    u64::from_le_bytes(
+        hasher.finalize().as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    )
+}
+
+/// Whether `e` says a Shard did not answer, which a search with `allow_partial` leaves out.
+fn unavailable(e: &ApiError) -> bool {
+    matches!(e, ApiError::ShardUnavailable | ApiError::ShardFailed(_))
+}
+
+/// The clause lists of a Shard a partial search left out: none.
+fn unanswered() -> ClauseLists {
+    ClauseLists {
+        text: None,
+        vector: None,
+        vector_candidates: Vec::new(),
+        unscored: None,
+        freshness: Freshness {
+            manifest_id: 0,
+            indexed_seq: 0,
+            committed_seq: 0,
+            visibility_seq: 0,
+        },
+        incomplete: false,
+        timings: SearchTimings::default(),
     }
 }
 
@@ -371,13 +440,21 @@ impl Coordinator {
     /// [`Coordinator::route_again`] gives, so it waits out a Node one Catalog change behind, as
     /// a Move's hand-over leaves one; held so for the ingest wait, it answers 503 (clustering
     /// design section 6.1). Every round's call to another Node is answered by nine tenths of the
-    /// request deadline, or the search answers 503 ([`answered_by`]).
+    /// request deadline, or the search answers 503 ([`answered_by`]). With `allow_partial`, a
+    /// Shard the clauses round does not reach, or whose Node has not answered it by half the
+    /// request deadline, is left out instead, and the answer says so.
     pub async fn search(
         &self,
         (tenant, collection): (&str, &str),
         request: SearchRequest,
     ) -> Result<SearchResults, ApiError> {
-        let until = Instant::now() + self.server.request_deadline * 9 / 10;
+        let (start, deadline) = (Instant::now(), self.server.request_deadline);
+        let until = start + deadline * 9 / 10;
+        // So that the rounds after the clauses have time once a Node is left out.
+        let clauses_until = match request.allow_partial {
+            true => start + deadline / 2,
+            false => until,
+        };
         let catalog = self.catalog.snapshot();
         let c = self.active(&catalog, tenant, collection)?;
         let codec = self.codec(c)?;
@@ -402,6 +479,7 @@ impl Coordinator {
                 fingerprint,
                 position: 0,
                 seed: Uuid::now_v7().as_u128() as u64,
+                coverage: 0,
             },
             Some(text) => Token::decode(text)
                 .filter(|t| t.fingerprint == fingerprint && t.position as usize <= request.top_k)
@@ -423,7 +501,7 @@ impl Coordinator {
         if empty && clauses.rescore.is_some() {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
         }
-        let search = (&codec, &request, &clauses, token, until);
+        let search = (&codec, &request, &clauses, token, (clauses_until, until));
         let (mut found, mut held) = (self.rounds(&catalog, c, search).await, None);
         while let Err(ApiError::Misrouted(version)) = found {
             let catalog = (self.route_again(&mut held, version).await).map_err(|e| match e {
@@ -441,20 +519,23 @@ impl Coordinator {
     /// The rounds of a search of `c`, its Shards as `catalog` places them: in each round, one
     /// call to each Node involved, naming every Shard it answers for, all at once; this Node's
     /// Shards are a function call, each through one view pinned from the clauses to the fetch
-    /// (clustering design section 6.2). A Node not reached fails the search, whole.
+    /// (clustering design section 6.2). A Node not reached fails the search, whole; with
+    /// `allow_partial`, a Shard not routed or not answered in the clauses round is left out of
+    /// every round, and one lost after it still fails the search, its candidates ranked.
     async fn rounds(
         &self,
         catalog: &Catalog,
         c: &Collection,
-        (codec, request, clauses, token, until): (
+        (codec, request, clauses, token, (clauses_until, until)): (
             &Arc<Codec>,
             &SearchRequest,
             &Clauses,
             Token,
-            Instant,
+            (Instant, Instant),
         ),
     ) -> Result<SearchResults, ApiError> {
-        let route = self.search_route(catalog, c)?;
+        let partial = request.allow_partial;
+        let (route, mut missing) = self.search_route(catalog, c, partial)?;
         // The Shards this Node answers for, a Shard found failed among them stopping it, and
         // their hosts, in order: every Shard's, by its position, when it answers for all.
         let ours: &[usize] = match route.first() {
@@ -492,26 +573,42 @@ impl Coordinator {
                 true => {
                     let shards = ats.iter().map(|at| (c.identity(*at), seed(*at))).collect();
                     let asked = client.search_random(shards, terms(ats), clauses.top_k);
-                    answered_by(until, (client, "SearchRandom"), asked).await
+                    answered_by(clauses_until, (client, "SearchRandom"), asked).await
                 }
                 false => {
                     let shards = ats.iter().map(|at| c.identity(*at)).collect();
                     let asked = client.search(shards, terms(ats), clauses.clone(), rerank);
-                    answered_by(until, (client, "Search"), asked).await
+                    answered_by(clauses_until, (client, "Search"), asked).await
                 }
             };
             Ok::<Searched, _>((lists?.into_iter()).map(|l| l.map(|l| (None, l))).collect())
         });
-        let mut searched = Vec::with_capacity(c.shards.len());
+        // Each Shard's by its position, a Shard left out adding nothing.
+        let n = c.shards.len();
+        let mut views: Vec<Option<SearchView>> = (0..n).map(|_| None).collect();
+        let mut lists = vec![unanswered(); n];
         for ((_, ats), found) in route.iter().zip(join_all(rounds).await) {
-            searched.extend(ats.iter().copied().zip(found?));
+            let found = match found {
+                Err(e) if partial && unavailable(&e) => {
+                    missing.extend(ats);
+                    continue;
+                }
+                found => found?,
+            };
+            for (at, searched) in ats.iter().copied().zip(found) {
+                match searched.map_err(|e| failed(at, e)) {
+                    Err(e) if partial && unavailable(&e) => _ = missing.insert(at),
+                    searched => (views[at], lists[at]) = searched?,
+                }
+            }
         }
-        searched.sort_by_key(|(at, _)| *at);
-        let (mut views, mut lists) = (Vec::new(), Vec::new());
-        for (at, searched) in searched {
-            let (view, l) = searched.map_err(|e| failed(at, e))?;
-            views.push(view);
-            lists.push(l);
+        if missing.len() == n {
+            return Err(ApiError::ShardUnavailable);
+        }
+        // A page ranked without other Shards than its token's would shift the ranking.
+        let coverage = coverage(&missing);
+        if request.pagination_token.is_some() && coverage != token.coverage {
+            return Err(ApiError::CoverageChanged);
         }
         // 2 and 3. Merged per clause, fused once: the window, which is `top_k` without a
         // rescore.
@@ -640,6 +737,7 @@ impl Coordinator {
             .collect();
         let next = Token {
             position: end as u32,
+            coverage,
             ..token
         };
         Ok(SearchResults {
@@ -647,14 +745,20 @@ impl Coordinator {
             pagination_token: (end < ranking.len()).then(|| next.encode()),
             score_kind,
             incomplete: lists.iter().any(|l| l.incomplete),
-            freshness: (c.shards.iter().zip(&lists))
-                .map(|(s, l)| ShardFreshness {
+            freshness: (c.shards.iter().zip(&lists).enumerate())
+                .filter(|(at, _)| !missing.contains(at))
+                .map(|(_, (s, l))| ShardFreshness {
                     shard: s.shard_id,
                     indexed_seq: l.freshness.indexed_seq,
                     committed_seq: l.freshness.committed_seq,
                     visibility_seq: l.freshness.visibility_seq,
                 })
                 .collect(),
+            partial: partial.then_some(!missing.is_empty()),
+            coverage: partial.then(|| Coverage {
+                shards_answered: n - missing.len(),
+                shards_total: n,
+            }),
         })
     }
 

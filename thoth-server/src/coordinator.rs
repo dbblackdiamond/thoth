@@ -238,6 +238,11 @@ pub enum ApiError {
     /// 6.1). Answered where the call is coordinated, never sent between Nodes.
     #[error("no Replica serves the Shard's writes and gets as this Node's Catalog routes them now, as during a Move's hand-over; retry shortly, a write with the same Op id")]
     NoPrimaryReplica,
+    /// A page of a search with `allow_partial` whose Shards answering differ from those its
+    /// pagination token's page was ranked over (clustering design section 6.2). Answered where
+    /// the search is coordinated, never sent between Nodes.
+    #[error("the Shards answering this search differ from those its pagination token's page was ranked over; search again from the first page")]
+    CoverageChanged,
     #[error("no valid key: send `Authorization: Bearer <key>`")]
     Unauthenticated,
     #[error("this call needs a management key")]

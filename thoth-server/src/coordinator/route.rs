@@ -110,27 +110,37 @@ impl Coordinator {
     /// of the Shards it answers for, in order: per Shard one Node holding an in-sync Replica, this
     /// Node first, otherwise the lowest Node id of its In-sync set (clustering design sections
     /// 6.2 and 9.4). `None` is this Node, first when it answers for any. 503 for a Shard with no
-    /// in-sync Replica, or one on a Node the Catalog has no cluster address for.
+    /// in-sync Replica, or one on a Node the Catalog has no cluster address for, as a lost one;
+    /// with `partial`, such a Shard is left out instead, and returned by its position.
     pub(super) fn search_route(
         &self,
         catalog: &Catalog,
         c: &Collection,
-    ) -> Result<Route, ApiError> {
+        partial: bool,
+    ) -> Result<(Route, BTreeSet<usize>), ApiError> {
         let here = self.node_id();
-        let mut nodes: BTreeMap<Option<Uuid>, Vec<usize>> = BTreeMap::new();
+        let (mut nodes, mut missing) = (BTreeMap::<_, Vec<usize>>::new(), BTreeSet::new());
         for (at, s) in c.shards.iter().enumerate() {
-            let node = match holds_in_sync(s, here) {
-                true => None,
-                false => Some(*s.in_sync.first().ok_or(ApiError::ShardUnavailable)?),
+            let node = match (holds_in_sync(s, here), s.in_sync.first()) {
+                (true, _) => None,
+                (false, Some(node)) => Some(*node),
+                (false, None) if partial => {
+                    missing.insert(at);
+                    continue;
+                }
+                (false, None) => return Err(ApiError::ShardUnavailable),
             };
             nodes.entry(node).or_default().push(at);
         }
-        (nodes.into_iter())
-            .map(|(node, ats)| {
-                let client = node.map(|n| self.client(catalog, Some(n))).transpose()?;
-                Ok((client, ats))
-            })
-            .collect()
+        let mut route = Vec::with_capacity(nodes.len());
+        for (node, ats) in nodes {
+            match node.map(|n| self.client(catalog, Some(n))).transpose() {
+                Ok(client) => route.push((client, ats)),
+                Err(_) if partial => missing.extend(ats),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((route, missing))
     }
 
     /// The codec of `c`'s declared fields: its host's, or, on a Node holding none of its Shards,
