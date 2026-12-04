@@ -10,6 +10,10 @@
 //! copies the files there, [`FILES_AT_ONCE`] at a time, each with its hash checked
 //! ([`file_copy::fetch`]), a file that does not match copied again, and writes the Canonical
 //! log's frames past `M`'s last Pack through its committed Seq `L`, streamed too, as its log.
+//! What it reads from the source, the keyspaces' parts, the files' chunks and the frames, goes at
+//! the Move's pace ([`Pace`], `server.move_bytes_per_second`), which its catch-up shares, so that
+//! the source's searches keep near their usual latency (`thoth-ng-93ez`); the export's hash is
+//! not paced.
 //! Nothing of the keyspaces or the frames is written on the source, nor anywhere but in place on
 //! the destination. Then one Catalog change ([`Change::MoveBootstrapped`]) moves the Move on to
 //! its catch-up, and the destination's reconcile opens the Replica, a Secondary Replica no
@@ -25,7 +29,7 @@ use super::hand_over::listed_to;
 use super::route::locate;
 use super::{lock, ApiError, Coordinator, MoveClaim};
 use crate::catalog::{Catalog, Change, CollectionState, Move, MoveStep};
-use crate::file_copy::{self, CopyError, Offered, ATTEMPTS, CALL_WAIT, RETRY_WAIT};
+use crate::file_copy::{self, CopyError, Offered, Pace, ATTEMPTS, CALL_WAIT, RETRY_WAIT};
 use crate::host::ShardHost;
 use crate::shard_service::{ExportPart, ShardClient, ShardExported};
 use futures_util::{stream, StreamExt, TryStreamExt};
@@ -258,6 +262,7 @@ impl Coordinator {
                         shard: s.shard_id,
                         progress: 0,
                         appended_at_ms: None,
+                        pace: Arc::new(Pace::new(self.server.move_bytes_per_second)),
                     };
                     running.insert(m.id, claim);
                     claimed.push((c.id, s.shard_id, m.clone()));
@@ -297,6 +302,14 @@ impl Coordinator {
     /// since the Unix epoch: none until then, since its start included.
     pub(super) fn appended_at(&self, move_id: u64) -> Option<u64> {
         lock(&self.bootstraps).get(&move_id)?.appended_at_ms
+    }
+
+    /// The pace of what Move `move_id`, whose thread runs here, reads from its source.
+    pub(super) fn pace(&self, move_id: u64) -> Arc<Pace> {
+        let claims = lock(&self.bootstraps);
+        claims
+            .get(&move_id)
+            .map_or_else(Arc::default, |c| Arc::clone(&c.pace))
     }
 
     /// Whether the Catalog lists Move `m` of Shard `shard` of the active Collection `id` at its
@@ -379,12 +392,14 @@ impl Coordinator {
         if let Some(f) = files.iter().find(|f| !under(&f.path)) {
             return Err(format!("the export names `{}`", f.path));
         }
+        let pace = self.pace(m.id);
         let parts = Parts {
             rt: &rt,
             client,
             shard: identity,
             copy: (m.id, manifest.manifest_id),
             source: PathBuf::from(&source),
+            pace: Arc::clone(&pace),
         };
         let frames = (manifest.canonical_checkpoint() + 1, through);
         let fs = Arc::clone(&self.fs);
@@ -400,7 +415,7 @@ impl Coordinator {
         }
         let loaded = started.elapsed();
         let id = Uuid::from_u128(identity.collection_id);
-        let (fs, transport, source) = (&fs, &*transport, &source);
+        let (fs, transport, source, pace) = (&fs, &*transport, &source, &*pace);
         let copies = stream::iter(&files).map(|f| async move {
             if !self.bootstrapping(id, identity.shard_id, m) || self.stopping().is_some() {
                 return Err("the Move is no longer at its bootstrap here".to_string());
@@ -410,8 +425,8 @@ impl Coordinator {
                 fs.create_dir_all(dir).map_err(|e| e.to_string())?;
             }
             for copy in 1.. {
-                let fetch = file_copy::fetch(fs, transport, source, &f.name, (&f.hash, f.len), &to);
-                match fetch.await {
+                let (file, to) = ((&f.hash, f.len), (&*to, CALL_WAIT, pace));
+                match file_copy::fetch_within(fs, transport, source, &f.name, file, to).await {
                     Ok(()) => {
                         self.progressed(m.id);
                         break;
@@ -457,6 +472,8 @@ struct Parts<'a> {
     copy: (u64, u64),
     /// The source's cluster address, which a failure names.
     source: PathBuf,
+    /// The Move's pace, which each part takes once it is here.
+    pace: Arc<Pace>,
 }
 
 impl Parts<'_> {
@@ -467,15 +484,20 @@ impl Parts<'_> {
 
     /// `part`, asked on the runtime's worker, which goes on while the caller loads what it has;
     /// asked again while unanswered, refused, or not hashing as sent, as a file's chunk is
-    /// ([`file_copy::fetch`]). [`Self::get`] waits for it.
+    /// ([`file_copy::fetch`]); its bytes taken from the pace once here, as their size is known
+    /// only then. [`Self::get`] waits for it.
     fn ask(&self, part: ExportPart) -> JoinHandle<Result<Vec<u8>, String>> {
         let (client, shard, copy) = (self.client.clone(), self.shard, self.copy);
+        let pace = Arc::clone(&self.pace);
         self.rt.spawn(async move {
             let (mut attempt, mut wait) = (1, RETRY_WAIT);
             loop {
                 let call = client.export_part(shard, copy, part.clone());
                 let failed = match tokio::time::timeout(CALL_WAIT, call).await {
-                    Ok(Ok(bytes)) => return Ok(bytes),
+                    Ok(Ok(bytes)) => {
+                        pace.take(bytes.len() as u64).await;
+                        return Ok(bytes);
+                    }
                     Ok(Err(e)) => e.to_string(),
                     Err(_) => format!("no answer within {CALL_WAIT:?}"),
                 };
