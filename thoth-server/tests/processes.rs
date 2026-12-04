@@ -8,12 +8,15 @@ mod common;
 
 use common::{runtime, MANAGEMENT_KEY};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, RealFs};
 use thoth_server::catalog::NodeAddr;
@@ -50,12 +53,13 @@ fn spawn(dir: tempfile::TempDir, cluster_key: &str) -> Spawned {
     ] {
         std::fs::write(dir.path().join(name), key).unwrap();
     }
-    // Few cores: the processes of a test share the machine.
+    // Few cores: the processes of a test share the machine, but for a Move measured at scale.
+    let engine = match at_scale() {
+        true => "",
+        false => "engine:\n  cpu:\n    cores: 2\n",
+    };
     let config = format!(
-        "engine:
-  cpu:
-    cores: 2
-server:
+        "{engine}server:
   data_dir: {d}
   api_bind: 127.0.0.1:0
   admin_bind: 127.0.0.1:0
@@ -153,6 +157,17 @@ impl Server {
         assert!(status.success(), "{status}");
         self.dir.take().unwrap()
     }
+
+    /// The fields of each line it logged with `message`.
+    fn logged(&self, message: &str) -> Vec<Value> {
+        let lines = self.log.lock().unwrap();
+        (lines
+            .iter()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok()))
+        .filter(|l| l["fields"]["message"] == message)
+        .map(|l| l["fields"].clone())
+        .collect()
+    }
 }
 
 impl Drop for Server {
@@ -167,11 +182,22 @@ impl Drop for Server {
 
 /// One HTTP/1.1 request to `address`, with `key` or none: the status and the JSON body, or null.
 fn http(address: &str, method: &str, path: &str, key: Option<&str>, body: &str) -> (u16, Value) {
+    http_as(address, (method, path), (key, None), body)
+}
+
+/// [`http`] under the Op id `op_id`, if any.
+fn http_as(
+    address: &str,
+    (method, path): (&str, &str),
+    (key, op_id): (Option<&str>, Option<&str>),
+    body: &str,
+) -> (u16, Value) {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let key = key.map_or(String::new(), |k| format!("authorization: Bearer {k}\r\n"));
+    let op_id = op_id.map_or(String::new(), |o| format!("op-id: {o}\r\n"));
     let length = body.len();
-    write!(stream, "{method} {path} HTTP/1.1\r\nhost: {address}\r\n{key}content-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}").unwrap();
+    write!(stream, "{method} {path} HTTP/1.1\r\nhost: {address}\r\n{key}{op_id}content-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}").unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
@@ -432,6 +458,352 @@ fn a_joined_server_restarted_on_another_port_is_listed_at_its_new_address_and_se
     assert_eq!(listing["version"], version + changed, "{listing}");
     // It serves: a create on B goes to A, and returns once B applied it, A reaching B.
     created(&b.api, &json!({ "name": "notes" }).to_string());
+    a.stop();
+    b.stop();
+}
+
+/// The documents [`a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_acknowledged_write`]
+/// fills its Shard with, 5,000 unless set. Set, the test measures the Move at that scale, and its
+/// Servers have the machine to themselves: run it in a release build.
+const MOVE_DOCS: &str = "THOTH_MOVE_DOCS";
+/// The documents of each of its clients' writes during the Move, 10 unless set: raised, the
+/// writes may outrun the destination's catch-up.
+const MOVE_BATCH: &str = "THOTH_MOVE_BATCH";
+
+fn at_scale() -> bool {
+    std::env::var_os(MOVE_DOCS).is_some()
+}
+
+fn from_env(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |v| v.parse().expect(name))
+}
+
+const DOCUMENTS: &str = "/v1/tenants/default/collections/notes/documents";
+const SEARCH: &str = "/v1/tenants/default/collections/notes/search";
+
+/// `words` words drawn from 50,000 by `seed`: 150 make about 1,000 bytes.
+fn text(seed: u64, words: usize) -> String {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut word = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        format!("w{}", x % 50_000)
+    };
+    (0..words).map(|_| word()).collect::<Vec<_>>().join(" ")
+}
+
+/// A batch of the documents `pks`, each with the text its Primary key draws, so that a check
+/// makes it again rather than keep it.
+fn batch(pks: impl Iterator<Item = String>) -> Value {
+    let doc = |pk: String| {
+        let fnv = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        let seed = pk.bytes().fold(0xcbf2_9ce4_8422_2325, fnv);
+        json!({ "pk": pk, "fields": { "body": text(seed, 150) } })
+    };
+    json!({ "documents": pks.map(doc).collect::<Vec<_>>() })
+}
+
+/// The batch a [`writer`] sends under `op_id`: `docs` documents, `{op_id}-{j}`.
+fn batch_of(op_id: &str, docs: u64) -> Value {
+    batch((0..docs).map(|j| format!("{op_id}-{j}")))
+}
+
+/// Sends the batch `body` through the API at `api` under `op_id` until it is acknowledged, again
+/// 20 ms after each 429, 503 or 504, as a client does: its answer, and the statuses it was
+/// refused. `None` once `running` is cleared, its outcome unknown.
+fn written(api: &str, op_id: &str, body: &str, running: &AtomicBool) -> Option<(Value, Vec<u16>)> {
+    let mut refused = Vec::new();
+    loop {
+        let key = (Some(MANAGEMENT_KEY), Some(op_id));
+        let (status, answer) = http_as(api, ("POST", DOCUMENTS), key, body);
+        if status == 200 {
+            return Some((answer, refused));
+        }
+        assert!(matches!(status, 429 | 503 | 504), "{status}: {answer}");
+        refused.push(status);
+        if !running.load(Ordering::SeqCst) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Fills the Collection `notes` through the API at `api` with `docs` documents, `fill-{i}`, in
+/// batches of 1,000 from 4 clients at once: the highest Seq a batch was acknowledged at.
+fn fill(api: &str, docs: u64) -> u64 {
+    const BATCH: u64 = 1_000;
+    let (next, last, running) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(true));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| loop {
+                let from = next.fetch_add(BATCH, Ordering::SeqCst);
+                if from >= docs {
+                    return;
+                }
+                let body = batch((from..docs.min(from + BATCH)).map(|i| format!("fill-{i}")));
+                let body = body.to_string();
+                let (answer, _) = written(api, &format!("fill-{from}"), &body, &running).unwrap();
+                let seq = answer["shards"][0]["last_seq"].as_u64().unwrap();
+                last.fetch_max(seq, Ordering::SeqCst);
+            });
+        }
+    });
+    last.into_inner()
+}
+
+/// A batch a [`writer`] had acknowledged: its Op id and answer, when it was first sent and when
+/// acknowledged, and the statuses it was refused meanwhile.
+struct Acked {
+    op_id: String,
+    answer: Value,
+    sent: Instant,
+    acked: Instant,
+    refused: Vec<u16>,
+}
+
+/// A client writing batches of `docs` new documents through the API at `api` until `running` is
+/// cleared, one after the other, each under an Op id of its own and sent again with it after a
+/// refusal ([`written`]): the batches acknowledged.
+fn writer(
+    api: String,
+    (name, docs): (&str, u64),
+    running: Arc<AtomicBool>,
+) -> JoinHandle<Vec<Acked>> {
+    let name = name.to_owned();
+    std::thread::spawn(move || {
+        let mut acked = Vec::new();
+        for i in 0.. {
+            let op_id = format!("{name}-{i}");
+            let body = batch_of(&op_id, docs).to_string();
+            let sent = Instant::now();
+            let Some((answer, refused)) = written(&api, &op_id, &body, &running) else {
+                break;
+            };
+            let at = Instant::now();
+            acked.push(Acked {
+                op_id,
+                answer,
+                sent,
+                acked: at,
+                refused,
+            });
+            if !running.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        acked
+    })
+}
+
+/// A client searching the Collection `notes` through the API at `api` until `running` is
+/// cleared, one search after the other: when each started, how long it took, and its status.
+fn searcher(api: String, running: Arc<AtomicBool>) -> JoinHandle<Vec<(Instant, Duration, u16)>> {
+    std::thread::spawn(move || {
+        let mut searched = Vec::new();
+        for i in 0.. {
+            if !running.load(Ordering::SeqCst) {
+                break;
+            }
+            let text = json!({ "query": text(i, 2), "fields": [{ "field": "body" }] });
+            let query = json!({ "text": text, "top_k": 10 }).to_string();
+            let at = Instant::now();
+            let (status, _) = http(&api, "POST", SEARCH, Some(MANAGEMENT_KEY), &query);
+            searched.push((at, at.elapsed(), status));
+        }
+        searched
+    })
+}
+
+/// The `p` quantile of `durations`, in ms; 0 of none.
+fn quantile(durations: &mut [Duration], p: f64) -> f64 {
+    durations.sort();
+    let at = ((durations.len() as f64 * p).ceil() as usize).saturating_sub(1);
+    durations.get(at).map_or(0.0, |d| d.as_secs_f64() * 1e3)
+}
+
+/// Checks that the API at `api` answers the document `doc` as it was written.
+fn got(api: &str, doc: &Value) {
+    let path = format!("{DOCUMENTS}/{}", doc["pk"].as_str().unwrap());
+    let (status, got) = http(api, "GET", &path, Some(MANAGEMENT_KEY), "");
+    assert_eq!((status, &got["fields"]), (200, &doc["fields"]), "{path}");
+}
+
+/// A Move between two Server processes (clustering design section 8), an operator spreading a
+/// Shard onto a Node that joins (section 13.2), under a client writing through each and another
+/// searching through the source all along. The destination holds every write acknowledged, and
+/// answers each sent again as at first. Printed: the Move's steps as the source lists them and
+/// as the destination logs them, the time a write waited from its first send to its
+/// acknowledgement, and the source's searches before the Move and during each step.
+#[test]
+fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_acknowledged_write() {
+    let (docs, per_write) = (from_env(MOVE_DOCS, 5_000), from_env(MOVE_BATCH, 10));
+    // A Move's steps take time in proportion to the Shard.
+    let patience = WAIT * (1 + u32::try_from(docs / 100_000).unwrap());
+    let [a, b] = start([CLUSTER_KEY, CLUSTER_KEY]);
+    // A, alone, holds the Collection's one Shard, filled.
+    let notes = json!({ "name": "notes", "shards": 1, "fields": { "body": { "text": {} } } });
+    created(&a.api, &notes.to_string());
+    let filling = Instant::now();
+    let last = fill(&a.api, docs);
+    eprintln!(
+        "{docs} documents filled in {:.1} s",
+        filling.elapsed().as_secs_f64()
+    );
+    // B joins, holding nothing.
+    let join = json!({ "address": a.cluster }).to_string();
+    let (status, joined) = b.call("POST", "/cluster/join", Some(MANAGEMENT_KEY), &join);
+    assert_eq!(status, 200, "{joined}");
+    let nodes = same_listing(&[&a, &b])["nodes"].clone();
+    let idb = (nodes.as_array().unwrap().iter())
+        .find(|n| n["cluster"] == b.cluster)
+        .map(|n| n["id"].clone())
+        .unwrap();
+    // The source has indexed what it holds, so that its searches before the Move are its usual.
+    let query = json!({ "text": { "query": "w1", "fields": [{ "field": "body" }] }, "top_k": 1 })
+        .to_string();
+    loop {
+        let (_, answer) = http(&a.api, "POST", SEARCH, Some(MANAGEMENT_KEY), &query);
+        if answer["freshness"][0]["indexed_seq"].as_u64() >= Some(last - 1) {
+            break;
+        }
+        let indexing = filling.elapsed() < patience;
+        assert!(indexing, "the source does not index Seq {last}: {answer}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let running = Arc::new(AtomicBool::new(true));
+    let writers = [(&a, "via-a"), (&b, "via-b")]
+        .map(|(n, name)| writer(n.api.clone(), (name, per_write), Arc::clone(&running)));
+    let searches = searcher(a.api.clone(), Arc::clone(&running));
+    std::thread::sleep(Duration::from_secs(if at_scale() { 30 } else { 1 }));
+    // The Move, started through B, which passes it to A, the Leader.
+    let (_, placement) = a.call("GET", "/cluster/placement", None, "");
+    let c = &placement["collections"][0];
+    let shard = (&c["id"], &c["shards"][0]["shard_id"]);
+    let start = json!({ "collection": shard.0, "shard": shard.1, "destination": idb }).to_string();
+    let moved = Instant::now();
+    loop {
+        let (status, answer) = b.call("POST", "/cluster/moves", Some(MANAGEMENT_KEY), &start);
+        if status == 200 {
+            break;
+        }
+        assert!(
+            status == 503 && moved.elapsed() < patience,
+            "{status}: {answer}"
+        );
+    }
+    // The Move's step as `node` lists it; `retired` once B alone holds the Shard.
+    let step = |node: &Server| {
+        let (_, placement) = node.call("GET", "/cluster/placement", None, "");
+        let s = &placement["collections"][0]["shards"][0];
+        match s["moving"]["step"].as_str() {
+            Some(step) => step.to_owned(),
+            None if s["placement"] == json!([idb]) => "retired".to_owned(),
+            None => "none".to_owned(),
+        }
+    };
+    let mut seen = BTreeMap::new();
+    while !(seen.contains_key("retired") && step(&b) == "retired") {
+        seen.entry(step(&a)).or_insert_with(Instant::now);
+        assert!(
+            moved.elapsed() < patience,
+            "the Move does not end: {seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    running.store(false, Ordering::SeqCst);
+    let written: Vec<Acked> = writers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    let mut searched = searches.join().unwrap();
+
+    // What the source lists, then what the destination logs: its copy, its catch-up, its
+    // hand-over.
+    let at = |step: &str| seen.get(step).copied();
+    let retired = at("retired").unwrap();
+    let handed = at("handed_over").unwrap_or(retired);
+    let caught = at("catch_up").unwrap_or(handed);
+    let ms = |to: Instant| to.saturating_duration_since(moved).as_millis();
+    eprintln!(
+        "the Move as the source lists it: catch_up by {} ms, handed_over by {} ms, retired by {} ms",
+        ms(caught),
+        ms(handed),
+        ms(retired)
+    );
+    let copy = &b.logged("a Move's copy of a Shard is made here")[0];
+    eprintln!("bootstrap, on the destination: {copy}");
+    for part in b.logged("a Move's destination caught up on its source's log") {
+        let rate = part["bytes"].as_f64().unwrap() / part["seconds"].as_f64().unwrap();
+        eprintln!("catch-up: {part}, {:.1} MB/s", rate / 1e6);
+    }
+    let hand_over = &b.logged("a Move handed its Shard over to this Node")[0];
+    eprintln!("hand-over, on the destination: {hand_over}");
+    // The time each write waited, sent before the Move ended and acknowledged after it began.
+    let during: Vec<&Acked> = (written.iter())
+        .filter(|w| w.sent < retired && w.acked > moved)
+        .collect();
+    let mut waits: Vec<Duration> = during.iter().map(|w| w.acked - w.sent).collect();
+    let longest = during.iter().max_by_key(|w| w.acked - w.sent).unwrap();
+    let mut refused = BTreeMap::<u16, usize>::new();
+    for status in written.iter().flat_map(|w| &w.refused) {
+        *refused.entry(*status).or_default() += 1;
+    }
+    eprintln!(
+        "writes of {per_write} documents during the Move: {}, waited p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms (sent at {} ms); refused, by status: {refused:?}",
+        waits.len(),
+        quantile(&mut waits, 0.5),
+        quantile(&mut waits, 0.99),
+        quantile(&mut waits, 1.0),
+        ms(longest.sent)
+    );
+    let steps = [
+        ("before the Move", None, Some(moved)),
+        ("bootstrap", Some(moved), Some(caught)),
+        ("catch_up", Some(caught), Some(handed)),
+        ("after the hand-over", Some(handed), None),
+    ];
+    for (step, from, to) in steps {
+        let mut took: Vec<Duration> = (searched.iter())
+            .filter(|s| from.is_none_or(|f| s.0 >= f) && to.is_none_or(|t| s.0 < t))
+            .map(|s| s.1)
+            .collect();
+        eprintln!(
+            "searches through the source, {step}: {}, p50 {:.1} ms, p99 {:.1} ms",
+            took.len(),
+            quantile(&mut took, 0.5),
+            quantile(&mut took, 0.99)
+        );
+    }
+
+    // Searches answered throughout, and writes were acknowledged while the Shard moved.
+    searched.retain(|s| s.2 != 200);
+    assert!(searched.is_empty(), "{searched:?}");
+    assert!(
+        during.iter().any(|w| w.acked < handed),
+        "no write while the Shard moved"
+    );
+    // B holds every write acknowledged, before, during and after the Move, and answers each sent
+    // again with its Op id as at first; and the documents filled, a hundred of them.
+    for w in &written {
+        let key = (Some(MANAGEMENT_KEY), Some(w.op_id.as_str()));
+        let body = batch_of(&w.op_id, per_write);
+        let again = http_as(&b.api, ("POST", DOCUMENTS), key, &body.to_string());
+        assert_eq!(again, (200, w.answer.clone()), "{}", w.op_id);
+        let docs = body["documents"].as_array().unwrap();
+        got(&b.api, &docs[0]);
+        got(&b.api, docs.last().unwrap());
+    }
+    let every = usize::try_from(docs / 100).unwrap().max(1);
+    for i in (0..docs).step_by(every) {
+        got(
+            &b.api,
+            &batch(std::iter::once(format!("fill-{i}")))["documents"][0],
+        );
+    }
     a.stop();
     b.stop();
 }
