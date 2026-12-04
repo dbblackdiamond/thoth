@@ -526,6 +526,9 @@ The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
 | `max_batch_documents` | `10000` | Most documents in a batch request. |
 | `management_key_file` | none: **required** | The management keys, one per line, read at start. A management key may create, alter and drop Collections and is accepted on every call. |
 | `document_key_file` | none: **required** | The document-and-search keys, one per line, read at start. May be empty. Accepted on every call except creating, altering and dropping a Collection. |
+| `cluster_key_file` | none | The cluster key, the file's one line, the same file on every Node, read at start; every call between Nodes carries it. Without it the Server is a cluster of one that no Node reaches: it binds no cluster listener, joins no cluster and lets no Node join its own (`docs/clustering-design.md` section 4). |
+| `cluster_bind` | `127.0.0.1:8082` | Address of the cluster listener, bound only with a cluster key. |
+| `cluster_address` | the address `cluster_bind` binds | Where the other Nodes reach this one, `host:port`, as the cluster records it; a host name is resolved when a connection is made. Required when `cluster_bind` binds every interface. A Node started with another one is recorded at it through the Leader (section 13 there, Joining). In Kubernetes, each pod's stable name (`docs/kubernetes.md`). |
 | `request_deadline` | `30s` | A call still running past it is answered 504; a write's outcome is then unknown. |
 | `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
@@ -544,6 +547,8 @@ Constraints:
   write would be answered 504 before it could get its 429).
 - `move_stall_timeout` must be > 0.
 - `request_bytes` must be at least the larger of `max_document_bytes` and `max_batch_bytes`.
+- `cluster_address` is required when `cluster_bind` binds every interface (`0.0.0.0`), and must
+  be `host:port` with a port above 0. A cluster key file that is set must hold a key.
 
 When to change them:
 
