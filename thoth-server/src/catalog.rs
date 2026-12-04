@@ -1560,6 +1560,19 @@ impl CatalogStore {
         metrics.current_leader.map(Uuid::from_u128)
     }
 
+    /// Tests only: whether this Node's membership is a joint one, its voters changing: until
+    /// it ends, the voters of before must elect a Leader too.
+    #[cfg(test)]
+    pub(crate) fn joint(&self) -> bool {
+        let metrics = self.raft().metrics().borrow_watched().clone();
+        let configs = metrics
+            .membership_config
+            .membership()
+            .get_joint_config()
+            .len();
+        configs > 1
+    }
+
     /// The Nodes this Node has had no answer from ([`raft::DOWN_AFTER`]) if it leads; `None`
     /// otherwise: liveness is in the Leader's memory only (clustering design section 5.1).
     pub fn down_here(&self) -> Option<BTreeSet<Uuid>> {
