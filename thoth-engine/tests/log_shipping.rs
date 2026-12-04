@@ -181,6 +181,102 @@ fn a_compacted_log_ships_only_past_a_retention_pins_seq_which_compaction_keeps_w
     );
 }
 
+/// What `ship_log(from, max_bytes)` ships by its contract, out of `all`, the committed log as a
+/// replay from Seq 1 reads it, every Pack from its start: `None` where it refuses.
+fn shipped_by_scan(
+    all: &[LogRecord],
+    end: u64,
+    from: u64,
+    max_bytes: u64,
+) -> Option<Vec<LogRecord>> {
+    let (mut out, mut bytes) = (Vec::<LogRecord>::new(), 0);
+    for r in all.iter().filter(|r| r.seq >= from) {
+        let starts = matches!(r.body, RecordBody::BatchStart(_));
+        if r.seq != from + out.len() as u64 || (out.is_empty() && !starts) {
+            return None;
+        }
+        if let RecordBody::Put(p) = &r.body {
+            bytes += p.record_bytes() as u64;
+        }
+        out.push(r.clone());
+        if matches!(r.body, RecordBody::BatchCommit(_)) && bytes >= max_bytes {
+            return Some(out);
+        }
+    }
+    (from + out.len() as u64 > end).then_some(out)
+}
+
+/// A part of the log is read from the block of its Pack that holds its first Seq, as the Pack's
+/// `.dir` places it, not from the Pack's start (thoth-ng-yyyx.81), and ships what a scan of the
+/// whole log says it must: from every Seq, at several sizes, over a compacted Pack whose first
+/// Seqs are gone and whose later ones are whole, two sealed Packs of many blocks, and the active
+/// log.
+#[test]
+fn a_part_of_the_log_is_read_from_the_block_holding_its_first_seq_and_ships_as_a_scan_says() {
+    let mut config = derived_config(2);
+    config.log.seal_size_bytes = 1 << 20;
+    let h = harness_with(config);
+    let fs = Arc::new(ReadCountingFs::default());
+    let shard = h.open(fs.clone());
+    // Batches of three keys written once each.
+    let once = |batches: std::ops::Range<usize>| {
+        for i in batches {
+            let puts = (0..3).map(|j| doc(100 + 3 * i + j, 0)).collect();
+            append(&shard, &format!("once-{i}"), puts).unwrap();
+        }
+    };
+    // Keys rewritten and deleted, then keys written once, compacted together; then two sealed
+    // Packs and the active log.
+    ingest(&h, &shard, 0);
+    once(0..40);
+    seal_now(&h, &shard);
+    flush_for_compaction(&shard, &h.config);
+    let ids: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    shard.compact_packs(&ids).unwrap();
+    for range in [40..80, 80..120] {
+        once(range);
+        seal_now(&h, &shard);
+    }
+    once(120..130);
+    let packs = shard.packs();
+    assert_eq!(packs.len(), 3, "{packs:?}");
+
+    let mut all = Vec::new();
+    shard.replay(1, |r| all.push(r.clone())).unwrap();
+    let end = shard.committed_seq();
+    let (mut shipped, mut refused) = (Vec::new(), 0);
+    for from in 0..=end + 1 {
+        for max_bytes in [1, 1000, u64::MAX] {
+            let got = shard.ship_log(from, max_bytes);
+            match (&got, shipped_by_scan(&all, end, from, max_bytes)) {
+                (Ok(got), Some(want)) => {
+                    assert_eq!(*got, want, "from Seq {from}, {max_bytes} bytes");
+                    shipped.push(from);
+                }
+                (Err(LogError::NotShippable { seq, .. }), None) if *seq == from => refused += 1,
+                (_, want) => panic!("from Seq {from}, {max_bytes} bytes: {got:?}, {want:?}"),
+            }
+        }
+    }
+    // Refused where compaction left gaps; shipped from inside each Pack, not only its first Seq.
+    assert!(refused > 0 && shipped.contains(&(end + 1)));
+    for p in &packs {
+        let inside = |s: &&u64| (p.first_seq + 1..=p.last_seq).contains(*s);
+        assert!(shipped.iter().any(|s| inside(&s)), "{p:?}");
+    }
+
+    // A part from a Batch in the last quarter of a Pack reads less than half of it.
+    for p in &packs {
+        let late = p.last_seq - (p.last_seq - p.first_seq) / 4..=p.last_seq;
+        let from = *shipped.iter().find(|s| late.contains(s)).unwrap();
+        let path = h.segments().join(format!("doc-{:06}.pack", p.pack_id));
+        let before = fs.bytes_read(&path);
+        shard.ship_log(from, 1).unwrap();
+        let read = fs.bytes_read(&path) - before;
+        assert!(read < p.bytes / 2, "{read} bytes from Seq {from}: {p:?}");
+    }
+}
+
 #[test]
 fn a_retention_pin_follows_its_replica_s_durable_seq_so_compaction_waits_only_for_the_rest() {
     let h = harness_with(derived_config(2));
