@@ -168,7 +168,9 @@ EOF
   for mode in $MODES; do
     log "$name: $mode, warmup $WARMUP at $FIRST_RATE/s"
     pin "$REL/search-load" --url "$urls" --key-file "$OUT/management.keys" --set "$SET" \
-      --mode "$mode" --users "$FIRST_RATE" --duration "$WARMUP" --json "$D/warmup-$mode.json" > /dev/null
+      --mode "$mode" --users "$FIRST_RATE" --duration "$WARMUP" --json "$D/warmup-$mode.json" \
+      > "$D/warmup-$mode.txt" 2>&1 \
+      || log "$name: $mode warmup failed, going on (yyyx.67): $(tail -1 "$D/warmup-$mode.txt")"
     for rate in $RATES; do
       log "$name: $mode at $rate/s for $DURATION"
       echo "$mode-$rate-start $(srv cpu)" >> "$D/cpu.txt"
