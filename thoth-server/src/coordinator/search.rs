@@ -8,7 +8,7 @@
 //! instead, from a seed the token keeps. Through the transport (`shard_service`), each round is
 //! one call to each Node naming the Shards it answers for, and the rounds after the clauses go by
 //! DocKey.
-use super::route::{locate, Route};
+use super::route::{answered_by, locate, Route};
 use super::{ApiError, Coordinator, Held, SEARCHES_IN_FLIGHT};
 use crate::catalog::{Catalog, Collection};
 use crate::codec::{rows, values, Codec, Document, VectorIn};
@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 use thoth_engine::config::TextIndexConfig;
 use thoth_engine::hybrid::rrf;
 use thoth_engine::log::{SearchView, ShardIdentity};
@@ -337,12 +338,14 @@ impl Coordinator {
     /// it; refused on a stale route, the search runs again, whole, routed from the Catalog
     /// [`Coordinator::route_again`] gives, so it waits out a Node one Catalog change behind, as
     /// a Move's hand-over leaves one; held so for the ingest wait, it answers 503 (clustering
-    /// design section 6.1).
+    /// design section 6.1). Every round's call to another Node is answered by nine tenths of the
+    /// request deadline, or the search answers 503 ([`answered_by`]).
     pub async fn search(
         &self,
         (tenant, collection): (&str, &str),
         request: SearchRequest,
     ) -> Result<SearchResults, ApiError> {
+        let until = Instant::now() + self.server.request_deadline * 9 / 10;
         let catalog = self.catalog.snapshot();
         let c = self.active(&catalog, tenant, collection)?;
         let codec = self.codec(c)?;
@@ -388,7 +391,7 @@ impl Coordinator {
         if empty && clauses.rescore.is_some() {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
         }
-        let search = (&codec, &request, &clauses, token);
+        let search = (&codec, &request, &clauses, token, until);
         let (mut found, mut held) = (self.rounds(&catalog, c, search).await, None);
         while let Err(ApiError::Misrouted(version)) = found {
             let catalog = (self.route_again(&mut held, version).await).map_err(|e| match e {
@@ -411,7 +414,13 @@ impl Coordinator {
         &self,
         catalog: &Catalog,
         c: &Collection,
-        (codec, request, clauses, token): (&Arc<Codec>, &SearchRequest, &Clauses, Token),
+        (codec, request, clauses, token, until): (
+            &Arc<Codec>,
+            &SearchRequest,
+            &Clauses,
+            Token,
+            Instant,
+        ),
     ) -> Result<SearchResults, ApiError> {
         let route = self.search_route(catalog, c)?;
         // The Shards this Node answers for, a Shard found failed among them stopping it, and
@@ -450,15 +459,13 @@ impl Coordinator {
             let lists = match empty {
                 true => {
                     let shards = ats.iter().map(|at| (c.identity(*at), seed(*at))).collect();
-                    client
-                        .search_random(shards, terms(ats), clauses.top_k)
-                        .await
+                    let asked = client.search_random(shards, terms(ats), clauses.top_k);
+                    answered_by(until, (client, "SearchRandom"), asked).await
                 }
                 false => {
                     let shards = ats.iter().map(|at| c.identity(*at)).collect();
-                    client
-                        .search(shards, terms(ats), clauses.clone(), rerank)
-                        .await
+                    let asked = client.search(shards, terms(ats), clauses.clone(), rerank);
+                    answered_by(until, (client, "Search"), asked).await
                 }
             };
             Ok::<Searched, _>((lists?.into_iter()).map(|l| l.map(|l| (None, l))).collect())
@@ -479,7 +486,14 @@ impl Coordinator {
         let window = request.rescore.as_ref().map_or(request.top_k, |r| r.window);
         if !rerank && clauses.vector.is_some() {
             views = self
-                .rerank_once((c, &route, &shards), clauses, window, views, &mut lists)
+                .rerank_once(
+                    (c, &route, &shards),
+                    clauses,
+                    window,
+                    views,
+                    &mut lists,
+                    until,
+                )
                 .await?;
         }
         let rrf_k = self.engine_config.search.rrf_k;
@@ -502,7 +516,10 @@ impl Coordinator {
                     (c, &route, &shards),
                     keys,
                     views,
-                    |client, parts, terms| client.rescore(clauses.clone(), parts, terms),
+                    |client, parts, terms| {
+                        let asked = client.rescore(clauses.clone(), parts, terms);
+                        answered_by(until, (client, "Rescore"), asked)
+                    },
                     move |shard, view, keys| match view {
                         Some(view) => shard_ops::rescore(shard, view, here.clone(), keys),
                         None => shard_ops::rescore_by_key(shard, here.clone(), keys),
@@ -545,6 +562,7 @@ impl Coordinator {
                         .map(|at| (c.identity(*at), std::mem::take(&mut keys[*at])))
                         .collect();
                     let fetch = client.fetch(parts, terms(&ats));
+                    let fetch = answered_by(until, (client, "Fetch"), fetch);
                     sent.push(async move { (ats, fetch.await) });
                 }
                 None => {
@@ -646,6 +664,7 @@ impl Coordinator {
         window: usize,
         views: Vec<Option<SearchView>>,
         lists: &mut [ClauseLists],
+        until: Instant,
     ) -> Result<Vec<Option<SearchView>>, ApiError> {
         let mut best: Vec<(DocKey, f32)> = (lists.iter_mut())
             .flat_map(|l| std::mem::take(&mut l.vector_candidates))
@@ -668,7 +687,10 @@ impl Coordinator {
                 (c, route, shards),
                 keys,
                 views,
-                |client, parts, terms| client.rerank(clauses.clone(), parts, terms),
+                |client, parts, terms| {
+                    let asked = client.rerank(clauses.clone(), parts, terms);
+                    answered_by(until, (client, "Rerank"), asked)
+                },
                 move |shard, view, keys| match view {
                     Some(view) => shard_ops::rerank(shard, view, here.clone(), keys),
                     None => shard_ops::rerank_by_key(shard, here.clone(), keys),

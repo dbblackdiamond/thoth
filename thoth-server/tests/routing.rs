@@ -1437,6 +1437,72 @@ fn a_hit_that_died_before_the_rerank_the_rescore_or_the_fetch_is_dropped() {
     }
 }
 
+/// thoth-ng-yyyx.72: a Node that takes a call of a search's round, or of a get, and never
+/// answers it is a 503 `shard_unavailable` at nine tenths of the request deadline, not the
+/// deadline's 504 with nothing said.
+#[test]
+fn a_call_another_node_takes_and_never_answers_is_a_503_before_the_request_deadline() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(4);
+    let nodes = tuned_cluster(&network, &dirs, deadline, searchable);
+    let mut notes = tokened_articles(1);
+    notes["name"] = json!("notes");
+    created(&nodes[0], &notes.to_string());
+    let catalog = same(&nodes);
+    let shard = &catalog.collection(1, "notes").unwrap().shards[0];
+    let holder = (nodes.iter())
+        .position(|n| shard.primary_replica == Some(n.coordinator.node_id()))
+        .unwrap();
+    let (here, other) = (&nodes[holder], &nodes[1 - holder]);
+    let path = format!("{COLLECTIONS}/notes/documents");
+    let body = tokened(0..10).to_string();
+    let (status, written) = runtime().block_on(call(&here.api, "POST", &path, &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "notes", 10);
+
+    // The holder takes every call of the op armed, and never answers it.
+    let armed = Arc::new(Mutex::new(None::<&'static str>));
+    let silent = Arc::clone(&armed);
+    network.wrap(&here.coordinator.node_id().to_string(), move |inner| {
+        Arc::new(
+            move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                match shard_op(&request).as_deref() == *silent.lock().unwrap() {
+                    true => Box::pin(std::future::pending()),
+                    false => inner(request),
+                }
+            },
+        ) as Handler
+    });
+    let text = json!({ "text": { "query": "search" }, "top_k": 10 }).to_string();
+    let rescored =
+        json!({ "text": { "query": "search" }, "rescore": rescore(10), "top_k": 10 }).to_string();
+    let (search, get) = (search_path("notes"), format!("{path}/doc-0"));
+    for (op, method, path, body) in [
+        ("Search", "POST", &search, &text),
+        ("Rescore", "POST", &search, &rescored),
+        ("Fetch", "POST", &search, &text),
+        ("Get", "GET", &get, &String::new()),
+    ] {
+        *armed.lock().unwrap() = Some(op);
+        let start = Instant::now();
+        let (status, answer) = runtime().block_on(call(&other.api, method, path, body));
+        let took = start.elapsed();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{op}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "shard_unavailable",
+            "{op}: {answer}"
+        );
+        assert!(
+            took >= deadline * 9 / 10 && took < deadline,
+            "{op}: {took:?}"
+        );
+    }
+    *armed.lock().unwrap() = None;
+    let found: Value = serde_json::from_str(&rescored).unwrap();
+    assert_eq!(pks(&searched(other, "notes", &found)).len(), 10);
+}
+
 #[test]
 fn shards_all_on_the_coordinating_node_take_no_message_and_elsewhere_one_call_per_round() {
     let network = InMemoryNetwork::new(0, Faults::default());

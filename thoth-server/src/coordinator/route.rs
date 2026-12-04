@@ -55,6 +55,26 @@ pub(super) fn locate(catalog: &Catalog, identity: ShardIdentity) -> Option<(&Col
     Some((c, at))
 }
 
+/// `call`, the shard op `op` that only reads, sent to the Node `client` reaches, answered by
+/// `until`, set before the request deadline: past it 503, logged with the Node, the op and how
+/// long it waited, so that a Node that takes the call and never answers is named, not left to
+/// an unexplained 504 (thoth-ng-yyyx.72).
+pub(super) async fn answered_by<T>(
+    until: Instant,
+    (client, op): (&ShardClient, &str),
+    call: impl std::future::Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    let asked = Instant::now();
+    match tokio::time::timeout_at(until.into(), call).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            let (node, waited) = (client.node(), asked.elapsed());
+            tracing::warn!(node, op, ?waited, "another Node took a call and did not answer it before nine tenths of the request deadline: answered 503");
+            Err(ApiError::ShardUnavailable)
+        }
+    }
+}
+
 impl Coordinator {
     /// Where an op that Shard `at` of `c`'s Primary Replica serves goes, as `catalog` places it,
     /// with the Primary term it carries. 503 for a Shard with no Primary Replica, for one placed
@@ -209,15 +229,28 @@ impl Coordinator {
         answer.map_err(|e| self.failed(c, at, e))
     }
 
-    /// `request` sent to `client`. A Node that does not answer within the request deadline
-    /// leaves a write's outcome unknown, as the deadline does.
+    /// `request` sent to `client`. A Node that does not answer a read (a get, a Delete job's
+    /// state, list or pending count) is a 503 by nine tenths of the request deadline
+    /// ([`answered_by`]); one that does not answer a write within the request deadline leaves
+    /// its outcome unknown, as the deadline does.
     async fn sent(
         &self,
         client: &ShardClient,
         request: &ShardRequest,
     ) -> Result<ShardResponse, ApiError> {
-        let answer = tokio::time::timeout(self.server.request_deadline, client.call(request));
-        answer.await.unwrap_or(Err(ApiError::Deadline))
+        let read = match request {
+            ShardRequest::Get { .. } => "Get",
+            ShardRequest::DeleteJobState { .. } => "DeleteJobState",
+            ShardRequest::DeleteJobs { .. } => "DeleteJobs",
+            ShardRequest::PendingDeleteJobs { .. } => "PendingDeleteJobs",
+            _ => {
+                let answer =
+                    tokio::time::timeout(self.server.request_deadline, client.call(request));
+                return answer.await.unwrap_or(Err(ApiError::Deadline));
+            }
+        };
+        let until = Instant::now() + self.server.request_deadline * 9 / 10;
+        answered_by(until, (client, read), client.call(request)).await
     }
 
     /// The Catalog to route a call again from, refused on a stale route by a Node whose Catalog
