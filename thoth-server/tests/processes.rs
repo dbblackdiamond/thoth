@@ -45,6 +45,11 @@ type Spawned = (Child, Arc<Mutex<Vec<String>>>, tempfile::TempDir);
 
 /// Starts a Server over `dir` holding `cluster_key`, without waiting for it to listen.
 fn spawn(dir: tempfile::TempDir, cluster_key: &str) -> Spawned {
+    spawn_tuned(dir, cluster_key, "")
+}
+
+/// [`spawn`], `tuned`'s lines (each indented two spaces) added to the engine's configuration.
+fn spawn_tuned(dir: tempfile::TempDir, cluster_key: &str, tuned: &str) -> Spawned {
     let d = dir.path().display();
     for (name, key) in [
         ("management.keys", MANAGEMENT_KEY),
@@ -54,9 +59,13 @@ fn spawn(dir: tempfile::TempDir, cluster_key: &str) -> Spawned {
         std::fs::write(dir.path().join(name), key).unwrap();
     }
     // Few cores: the processes of a test share the machine, but for a Move measured at scale.
-    let engine = match at_scale() {
+    let cores = match at_scale() {
         true => "",
-        false => "engine:\n  cpu:\n    cores: 2\n",
+        false => "  cpu:\n    cores: 2\n",
+    };
+    let engine = match format!("{cores}{tuned}") {
+        lines if lines.is_empty() => lines,
+        lines => format!("engine:\n{lines}"),
     };
     let config = format!(
         "{engine}server:
@@ -806,4 +815,73 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
     }
     a.stop();
     b.stop();
+}
+
+/// A Codebook of four lists, trained once the Shards hold 48 vectors, from Packs sealed within
+/// a moment.
+const CODED: &str = "  log:
+    seal_age: 100ms
+    maintenance_interval: 50ms
+  vector:
+    ivf_list_count: 4
+    max_ivf_lists: 4
+    nprobe: 4
+    max_nprobe: 4
+    training_sample_vectors: 48
+";
+
+/// thoth-ng-yyyx.67: a Node copied the Codebook from the Node training it, a follower it had
+/// not called yet, opening the connection it keeps to it from its Codebook thread; every search
+/// through it then waited on that connection, and was answered 504 at the request deadline.
+#[test]
+fn a_search_through_a_node_that_copied_the_codebook_from_another_follower_is_answered() {
+    // Started in turn, so that their ids, which begin with the time, order them: the first
+    // holds the lowest Shard, so trains the Collection's Codebooks; the last leads.
+    let tuned = || spawn_tuned(tempfile::tempdir().unwrap(), CLUSTER_KEY, CODED);
+    let [trainer, copier, leader] = [(); 3].map(|()| ready(tuned()));
+    let join = json!({ "address": leader.cluster }).to_string();
+    for node in [&trainer, &copier] {
+        let (status, joined) = node.call("POST", "/cluster/join", Some(MANAGEMENT_KEY), &join);
+        assert_eq!(status, 200, "{joined}");
+    }
+    let listing = same_listing(&[&trainer, &copier, &leader]);
+    let vector = json!({ "vector": { "dims": 4, "metric": "l2" } });
+    let notes = json!({ "name": "notes", "shards": 3, "fields": { "embedding": vector } });
+    created(&leader.api, &notes.to_string());
+    let (_, placement) = leader.call("GET", "/cluster/placement", None, "");
+    let shards = placement["collections"][0]["shards"].as_array().unwrap();
+    let lowest = shards
+        .iter()
+        .min_by_key(|s| s["shard_id"].as_u64())
+        .unwrap();
+    let nodes = listing["nodes"].as_array().unwrap();
+    let trains = nodes
+        .iter()
+        .find(|n| n["cluster"] == trainer.cluster)
+        .unwrap();
+    assert_eq!(lowest["primary_replica"], trains["id"], "{placement}");
+    let documents: Vec<Value> = (0..96)
+        .map(|i| json!({ "pk": format!("doc-{i}"), "vectors": { "embedding": [i % 7, i % 5, i % 3, i] } }))
+        .collect();
+    let notes = "/v1/tenants/default/collections/notes";
+    let batch = json!({ "documents": documents }).to_string();
+    let put = format!("{notes}/documents");
+    let (status, answer) = http(&leader.api, "POST", &put, Some(MANAGEMENT_KEY), &batch);
+    assert_eq!(status, 200, "{answer}");
+    // The copier's first call to the trainer copies the Codebook it trained.
+    let start = Instant::now();
+    while !(copier.log.lock().unwrap().iter())
+        .any(|l| l.contains("installed the Codebook version the Catalog names"))
+    {
+        assert!(start.elapsed() < WAIT, "the copier installs no Codebook");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Its search calls the trainer, over the connection that copy opened.
+    let search = json!({ "vector": { "field": "embedding", "values": [1, 2, 3, 4] }, "top_k": 10 });
+    let (path, search) = (format!("{notes}/search"), search.to_string());
+    let (status, found) = http(&copier.api, "POST", &path, Some(MANAGEMENT_KEY), &search);
+    assert_eq!(status, 200, "{found}");
+    for server in [trainer, copier, leader] {
+        server.stop();
+    }
 }
