@@ -38,7 +38,8 @@ Parsing rules:
   (`1.5Gi`; not `0.1Ki`). Decimal units (`16G`, `16GB`, `500M`) are an error: they would read as
   powers of 1000, about 7% short of what was meant at G. Units are case-sensitive (`16gi` is an
   error). The tables below give the defaults in bytes.
-- **No environment variable overrides a value.**
+- **No environment variable overrides a value.** The one the Server reads, `THOTH_LOG`, sets
+  the log level (below).
 - The whole config is validated at start. The first failing check stops the Server with exit
   code 2 and a line such as
   `thoth-server: <path>: invalid config value for log.seal_age: must be below search.freshness_resume: ...`.
@@ -77,6 +78,31 @@ The Docker image ships `docker/thoth-server.yaml`: `engine: {}`, both listeners 
 (a container's loopback is unreachable from the host), and paths inside the container. To change
 it, see `docs/docker.md`, "Your own config". Write only the fields you change, so a later retune
 of the defaults still reaches you.
+
+### The log level: `THOTH_LOG`
+
+The Server logs JSON lines on stdout at INFO and above. The environment variable `THOTH_LOG`,
+the one the Server reads and not a config value, names other levels: comma-separated directives,
+each a level (`error`, `warn`, `info`, `debug`, `trace` or `off`) for every target, or
+`target=level` for the targets under one Rust module path. The most specific directive wins.
+thoth-bench's `THOTH_LOG` takes the same directives.
+
+```bash
+THOTH_LOG=debug thoth-server /etc/thoth/thoth-server.yaml
+THOTH_LOG=info,thoth_server::shard_service=debug thoth-server ...  # each call to another Node
+```
+
+A directive that does not parse stops the start with exit code 2 and a line such as
+`thoth-server: THOTH_LOG=thoth_server=loud: error parsing level filter: ...`.
+
+What DEBUG adds for the calls between Nodes: a line for each shard op one Node sends another
+when it ends (`a shard op sent to another Node ended`: the Node's cluster address, how long it
+took, and whether it was answered, failed, or dropped by its caller first, as at the request
+deadline), in the request's span, and a line for each call that fails in the transport, with
+why (`a call to another Node failed`). A search round's call, a get's or a Delete job read's
+that another Node takes and does not answer by nine tenths of the request deadline is logged at
+WARN, with the op and the wait (`docs/clustering-design.md` sections 6.1 and 6.2). DEBUG is
+verbose: name the targets you need.
 
 ## 2. Reading the tables
 

@@ -84,7 +84,8 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 
 - **Binary.** `thoth-server <config.yaml>` (`thoth-server/src/main.rs`). It parses the YAML
   (`config.rs`: an `engine:` section, the engine's `EngineConfig`, and a `server:` section,
-  `ServerConfig`), installs JSON line logs (`json_logs`) and the global metrics recorder
+  `ServerConfig`), installs JSON line logs (`json_logs`, at the levels `THOTH_LOG` names, INFO
+  by default) and the global metrics recorder
   (`Telemetry`), and runs `Server` on a tokio multi-thread runtime.
 - **Start** (`Server::bind`, `Server::serve`): bind the listeners, the cluster listener only
   when `server.cluster_key_file` is set, so a bad address fails first, and log the addresses
