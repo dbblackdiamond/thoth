@@ -15,7 +15,8 @@
 //! Leader counts the source down, or the Catalog lists it no more, and no connection to its
 //! cluster address is made, as the recovery call tells a lost Node (`catalog/recover.rs`). The
 //! destination's reconcile then makes its Replica the Primary Replica, its marker first
-//! (`moves.rs`), and the source's removes its Replica if it returns.
+//! (`moves.rs`), and the source's removes its Replica if it returns. Unconfirmed, the call makes
+//! the same checks and stops before the change, answering what the promotion would keep.
 use super::{lock, ApiError, Coordinator};
 use crate::catalog::{Catalog, CatalogError, Change, Collection, CollectionState, Move, MoveStep};
 use crate::raft;
@@ -49,6 +50,19 @@ fn commit_error(e: CatalogError) -> ApiError {
         CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
         e => ApiError::Internal(format!("ending a Move: {e}")),
     }
+}
+
+/// What the promotion of a Move's copy keeps ([`Coordinator::promote_move`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Promotion {
+    /// The Seq the destination holds: every write the source acknowledged through it is kept,
+    /// every one past it lost.
+    pub held: u64,
+    /// When the destination last appended a part of the source's log, or ended its copy, on its
+    /// clock, in ms since the Unix epoch: none if it has not since its start.
+    pub appended_at_ms: Option<u64>,
+    /// Whether the copy is promoted, rather than the promotion only reported.
+    pub promoted: bool,
 }
 
 /// Per Move the Leader watches, the last progress its destination answered, and when that
@@ -98,15 +112,22 @@ impl Coordinator {
     /// Promotes the copy of Move `move_id`, at its catch-up, whose source is lost
     /// (`POST /cluster/moves/{id}/promote`, clustering design section 13.3), and returns the Seq
     /// its destination held, every write the source acknowledged through it kept and every one
-    /// past it lost, once the destination holds the promotion. 404 for a Move this Node's
-    /// Catalog does not list; [`ApiError::MoveRefused`], nothing changed, for one not at its
-    /// catch-up, and for one whose source the Catalog lists and the Leader does not count down,
-    /// or a connection to whose cluster address is made within [`raft::ASK_WAIT`], over one
-    /// made for the ask, whether it answers or not: a source that runs may still acknowledge
-    /// writes. 503, nothing changed, when no Leader answers or the destination does not answer
-    /// the Seq its Replica holds; when no Leader commits the change; and when the destination
-    /// does not hold it within nine tenths of the request deadline, the copy promoted.
-    pub async fn promote_move(self: &Arc<Self>, move_id: u64) -> Result<u64, ApiError> {
+    /// past it lost, and when the destination last appended a part of the log, once the
+    /// destination holds the promotion. Unless `confirm`, it makes every check below and asks
+    /// the destination alike, then stops before the change: the same refusal, or what the
+    /// promotion would keep, nothing changed. 404 for a Move this Node's Catalog does not list;
+    /// [`ApiError::MoveRefused`], nothing changed, for one not at its catch-up, and for one whose
+    /// source the Catalog lists and the Leader does not count down, or a connection to whose
+    /// cluster address is made within [`raft::ASK_WAIT`], over one made for the ask, whether it
+    /// answers or not: a source that runs may still acknowledge writes. 503, nothing changed,
+    /// when no Leader answers or the destination does not answer the Seq its Replica holds; when
+    /// no Leader commits the change; and when the destination does not hold it within nine
+    /// tenths of the request deadline, the copy promoted.
+    pub async fn promote_move(
+        self: &Arc<Self>,
+        move_id: u64,
+        confirm: bool,
+    ) -> Result<Promotion, ApiError> {
         let catalog = self.catalog.snapshot();
         let (c, at, m) = listed(&catalog, move_id).ok_or_else(|| unlisted(move_id))?;
         let (id, shard, identity) = (c.id, c.shards[at].shard_id, c.identity(at));
@@ -140,12 +161,20 @@ impl Coordinator {
             }
         }
         let held = self.held_by(&catalog, identity, &m).await;
-        let held = held.ok_or_else(|| {
+        let (held, appended_at_ms) = held.ok_or_else(|| {
             ApiError::ClusterUnavailable(format!(
                 "the destination, Node {}, does not answer the Seq its Replica holds",
                 m.destination
             ))
         })?;
+        let promotion = Promotion {
+            held,
+            appended_at_ms,
+            promoted: confirm,
+        };
+        if !confirm {
+            return Ok(promotion);
+        }
         let this = Arc::clone(self);
         let promoted = tokio::task::spawn_blocking(move || {
             let until = Instant::now() + this.server.request_deadline * 9 / 10;
@@ -158,7 +187,7 @@ impl Coordinator {
             };
             tracing::warn!(collection_id = %id, shard, move_id, %source, destination = %m.destination, held, "a Move's copy is promoted: what its source acknowledged past the Seq it held is lost");
             match this.holds(m.destination, version, until) {
-                true => Ok(held),
+                true => Ok(promotion),
                 false => Err(ApiError::ClusterUnavailable(format!(
                     "Move {move_id}'s copy is promoted, and its destination, Node {}, does not hold the promotion yet; it takes the Shard's writes once it does",
                     m.destination
@@ -170,17 +199,24 @@ impl Coordinator {
             .map_err(|e| ApiError::Internal(e.to_string()))?
     }
 
-    /// The Seq the Replica of `identity` holds on the destination of `m`, asked of it within
-    /// the request deadline; none while it is not open there, or the destination is not reached.
-    async fn held_by(&self, catalog: &Catalog, identity: ShardIdentity, m: &Move) -> Option<u64> {
+    /// The Seq the Replica of `identity` holds on the destination of `m`, and when it last
+    /// appended a part of the log, asked of it within the request deadline; none while that
+    /// Replica is not open, or the destination is not reached.
+    async fn held_by(
+        &self,
+        catalog: &Catalog,
+        identity: ShardIdentity,
+        m: &Move,
+    ) -> Option<(u64, Option<u64>)> {
         if m.destination == self.node_id() {
-            return self.seq_held(identity);
+            return Some((self.seq_held(identity)?, self.appended_at(m.id)));
         }
         let to = catalog.nodes.get(&m.destination)?.addr.cluster.clone()?;
         let client = ShardClient::new(Arc::clone(&self.transport), &to);
         let asked = client.move_progress(identity, m.id);
         let asked = tokio::time::timeout(self.server.request_deadline, asked).await;
-        asked.ok()?.ok()?.1
+        let (_, held, appended_at_ms) = asked.ok()?.ok()?;
+        Some((held?, appended_at_ms))
     }
 
     /// The Seq this Node's Replica of `identity` holds, if it is open.
@@ -298,6 +334,6 @@ impl Coordinator {
         let client = ShardClient::new(Arc::clone(&self.transport), &to);
         let asked = client.move_progress(identity, m.id);
         let asked = rt.block_on(async { tokio::time::timeout(wait, asked).await });
-        asked.ok()?.ok().map(|(progress, _)| progress)
+        asked.ok()?.ok().map(|(progress, ..)| progress)
     }
 }

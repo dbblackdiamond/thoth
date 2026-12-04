@@ -152,6 +152,7 @@ impl Coordinator {
             };
             held = appended?;
             self.progressed(move_id);
+            self.appended(move_id);
             (parts, shipped) = (parts + 1, shipped + bytes);
             if ends {
                 // Once per backlog, not at each look of a hand-over that waits.

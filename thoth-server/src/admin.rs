@@ -13,10 +13,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use humantime_serde::re::humantime::format_rfc3339_seconds;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 use thoth_engine::telemetry::Telemetry;
 use uuid::Uuid;
 
@@ -407,26 +409,46 @@ async fn abort_move(
     }
 }
 
+/// The body of `POST /cluster/moves/{id}/promote`; none is `{}`.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PromoteIn {
+    /// Makes the promotion; without it, the answer only says what it would keep.
+    #[serde(default)]
+    confirm: bool,
+}
+
 /// `POST /cluster/moves/{id}/promote`, with a management key: the copy of Move `id`, at its
 /// catch-up, whose source is lost, becomes the Shard's Primary Replica, and the source leaves
-/// its Placement; what the source acknowledged past the copy is lost. Answers the Placement and
-/// `held`, the Seq the destination held, the last one kept, once the destination holds it.
+/// its Placement; what the source acknowledged past the copy is lost. Without `confirm`, nothing
+/// changes: the same checks, the same refusal. Answers the Placement, `held`, the Seq the
+/// destination held, the last one kept, `appended_at`, when it last appended a part of the log,
+/// on its clock, and `promoted`, once the destination holds it.
 async fn promote_move(
     State(started): State<Started>,
     ApiPath(id): ApiPath<u64>,
     headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let Some(coordinator) = started.get() else {
         return starting();
     };
     let promoted = async {
         management(coordinator, &headers)?;
-        coordinator.promote_move(id).await
+        let PromoteIn { confirm } = match body.as_ref().is_ok_and(|b| b.is_empty()) {
+            true => PromoteIn::default(),
+            false => crate::http::parse(body)?,
+        };
+        coordinator.promote_move(id, confirm).await
     };
     match promoted.await {
-        Ok(held) => {
+        Ok(promotion) => {
+            let at =
+                |ms| format_rfc3339_seconds(UNIX_EPOCH + Duration::from_millis(ms)).to_string();
             let mut answer = placement_of(coordinator);
-            answer["held"] = json!(held);
+            answer["held"] = json!(promotion.held);
+            answer["appended_at"] = json!(promotion.appended_at_ms.map(at));
+            answer["promoted"] = json!(promotion.promoted);
             Json(answer).into_response()
         }
         Err(e) => e.into_response(),

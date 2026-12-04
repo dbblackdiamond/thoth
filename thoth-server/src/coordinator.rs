@@ -43,6 +43,7 @@ mod hand_over;
 mod moves;
 mod route;
 mod search;
+pub use aborts::Promotion;
 pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
 use route::To;
@@ -281,6 +282,9 @@ struct MoveClaim {
     shard: u32,
     /// Raised at each file the copy finishes and each step the Move takes here.
     progress: u64,
+    /// This Node's clock, in ms since the Unix epoch, when it last appended a part of the
+    /// source's log, or ended the copy: none until then, since its start included.
+    appended_at_ms: Option<u64>,
 }
 
 pub struct Coordinator {
