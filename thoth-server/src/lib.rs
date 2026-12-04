@@ -41,20 +41,32 @@ use std::sync::{Arc, OnceLock};
 use thoth_engine::fs::Fs;
 use thoth_engine::telemetry::Telemetry;
 use tokio::net::TcpListener;
+use tracing_subscriber::filter::{ParseError, Targets};
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
 use transport::http2::Http2;
 
-/// Structured JSON lines. A line logged while a request is served carries the request's id, in
-/// `span.request_id`.
-pub fn json_logs<W>(writer: W) -> impl tracing::Subscriber + Send + Sync
+/// Structured JSON lines, those `filter` lets through. A line logged while a request is served
+/// carries the request's id, in `span.request_id`.
+pub fn json_logs<W>(writer: W, filter: Targets) -> impl tracing::Subscriber + Send + Sync
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
 {
-    tracing_subscriber::fmt()
+    let lines = tracing_subscriber::fmt::layer()
         .json()
         .with_span_list(false)
-        .with_writer(writer)
-        .finish()
+        .with_writer(writer);
+    tracing_subscriber::registry().with(lines).with(filter)
+}
+
+/// The lines the Server logs, as the binary reads them from `THOTH_LOG`: its `level` and
+/// `target=level` directives, as `info,thoth_server::coordinator=debug`; every target at INFO
+/// when it is not set.
+pub fn log_filter(directives: Option<&str>) -> Result<Targets, ParseError> {
+    match directives {
+        Some(directives) => directives.parse(),
+        None => Ok(Targets::new().with_default(tracing::Level::INFO)),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -221,5 +233,23 @@ impl Server {
             Some(Stop::ShardFailed) => Err(ServerError::ShardFailed),
             _ => served,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing::Level;
+
+    #[test]
+    fn the_server_logs_at_info_unless_thoth_log_names_other_levels() {
+        let info = log_filter(None).unwrap();
+        assert!(info.would_enable("thoth_server::coordinator", &Level::INFO));
+        assert!(!info.would_enable("thoth_server::coordinator", &Level::DEBUG));
+        let debug = log_filter(Some("warn,thoth_server::shard_service=debug")).unwrap();
+        assert!(debug.would_enable("thoth_server::shard_service", &Level::DEBUG));
+        assert!(!debug.would_enable("thoth_server::coordinator", &Level::INFO));
+        assert!(debug.would_enable("openraft", &Level::WARN));
+        assert!(log_filter(Some("thoth_server=loud")).is_err());
     }
 }
