@@ -221,6 +221,12 @@ pub enum Change {
     /// returns, and the Move ends. Lossy: what the source wrote past the destination's log is
     /// gone. Refused for a Move not listed, or not at its catch-up.
     PromoteMove { id: Uuid, shard: u32, move_id: u64 },
+    /// Shard `shard` of the active Collection `id`, its Replicas lost with their Nodes, is reset
+    /// onto Node `node` by an operator (clustering design section 13): that Node alone is its
+    /// Placement, Primary Replica and In-sync set, under the next Primary term, and opens it
+    /// empty. Lossy: every document the Shard held is gone. Refused for a Node not in the
+    /// cluster, draining or placed already, and for a Shard with a Move listed.
+    ResetShard { id: Uuid, shard: u32, node: Uuid },
 }
 
 /// openraft logs a change by it.
@@ -262,6 +268,9 @@ impl Display for Change {
             }
             Change::PromoteMove { id, shard, move_id } => {
                 write!(f, "Move {move_id} of {id} Shard {shard} promoted")
+            }
+            Change::ResetShard { id, shard, node } => {
+                write!(f, "{id} Shard {shard} reset onto {node}")
             }
         }
     }
@@ -760,6 +769,31 @@ impl Catalog {
                 s.placement.remove(&m.source);
                 s.moving = None;
                 *c = version;
+            }
+            Change::ResetShard { id, shard, node } => {
+                let state = self.nodes.get(&node).map(|n| n.state);
+                let c = self.find(id, CollectionState::Active)?;
+                let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
+                    .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+                let named = format!("Shard {shard} of Collection {id}");
+                match (state, &s.moving) {
+                    (None, _) => return Err(format!("no Node {node} in the cluster")),
+                    (Some(NodeState::Draining), _) => {
+                        return Err(format!("Node {node} is draining"))
+                    }
+                    (_, Some(m)) => return Err(format!("{named} lists Move {}", m.id)),
+                    _ if s.placement.contains(&node) => {
+                        return Err(format!("Node {node} holds a Replica of {named}"))
+                    }
+                    _ => {}
+                }
+                // With no Move listed, no Replica took a Primary term past the Catalog's (a
+                // fence, a hand-over's promotion), so the next is above any a lost one held.
+                s.primary_term += 1;
+                s.placement = BTreeSet::from([node]);
+                s.primary_replica = Some(node);
+                s.in_sync = BTreeSet::from([node]);
+                c.version = version;
             }
         }
         self.version = version;
@@ -2590,6 +2624,77 @@ mod tests {
         let refused = catalog.apply(promoted(move_id)).unwrap_err();
         assert!(refused.contains("not at its catch-up"), "{refused}");
         assert_eq!(catalog, unchanged);
+    }
+
+    #[test]
+    fn a_shard_is_reset_by_one_change_onto_a_node_of_the_cluster_alone_under_the_next_primary_term()
+    {
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Catalog::default()
+        };
+        catalog.apply(creating(collection("a"))).unwrap();
+        let a = catalog.collections[0].id;
+        let placed = catalog.collections[0].shards[0].clone();
+        let held = placed.primary_replica.unwrap();
+        let [onto, other] = [0, 1].map(|i| *ids.iter().filter(|id| **id != held).nth(i).unwrap());
+        let reset = |shard, node| Change::ResetShard { id: a, shard, node };
+        catalog
+            .apply(Change::Drain {
+                node: other,
+                draining: true,
+            })
+            .unwrap();
+        // Refused, nothing changed: a Node not in the cluster, draining or holding the Shard, a
+        // Shard not of the Collection, and one with a Move listed.
+        let unchanged = catalog.clone();
+        for (change, why) in [
+            (reset(1, Uuid::from_u128(9)), "no Node"),
+            (reset(1, other), "draining"),
+            (reset(1, held), "holds a Replica"),
+            (reset(9, onto), "no Shard 9"),
+        ] {
+            let refused = catalog.apply(change).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(catalog, unchanged);
+        }
+        let start = Change::StartMove {
+            id: a,
+            shard: 1,
+            destination: onto,
+        };
+        let move_id = catalog.apply(start).unwrap();
+        let moving = catalog.clone();
+        let refused = catalog.apply(reset(1, onto)).unwrap_err();
+        assert!(refused.contains("lists Move"), "{refused}");
+        assert_eq!(catalog, moving);
+        catalog
+            .apply(Change::AbortMove {
+                id: a,
+                shard: 1,
+                move_id,
+            })
+            .unwrap();
+        // Reset: the Node alone, the Primary Replica under the next Primary term.
+        let at = catalog.apply(reset(1, onto)).unwrap();
+        let c = &catalog.collections[0];
+        assert_eq!(c.version, at, "its Nodes reconcile it");
+        let only = BTreeSet::from([onto]);
+        let expected = ShardRange {
+            placement: only.clone(),
+            primary_replica: Some(onto),
+            primary_term: placed.primary_term + 1,
+            in_sync: only,
+            ..placed
+        };
+        assert_eq!(c.shards[0], expected);
     }
 
     #[test]
