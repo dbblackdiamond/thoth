@@ -119,12 +119,13 @@ impl Coordinator {
         made.await.map_err(|e| ApiError::Internal(e.to_string()))?
     }
 
-    /// Makes way for the Replica of Shard `s` of `c` this Node opens next: a Shard this Node
-    /// held and retired ([`Coordinator::retire`]) that the Catalog places here again, its Primary
-    /// Replica with no Move listed, was reset onto it ([`Change::ResetShard`]), and what a Move's
-    /// import would claim is not a Shard: its files are removed, then the identity's keyspaces
-    /// and mark, so that it opens empty. Any other Replica is left as it is; one retired opens
-    /// only once a Move's import claims it. A cut leaves it retired, or its files gone too.
+    /// Clears the way for the Replica of Shard `s` of `c` this Node is about to open. A Shard the
+    /// Catalog places here as its Primary Replica, no Move listed, whose identity this Node
+    /// retired ([`Coordinator::retire`]) was reset onto it ([`Change::ResetShard`]): what the
+    /// retire left is not a Shard, so its files are removed, then its keyspaces and retired
+    /// mark, and it opens empty. Any other is left as it is: a retired one opens only once a
+    /// Move's import claims it. A cut leaves the identity retired, or its files gone too, and
+    /// the Node's next start goes on.
     pub(super) fn make_way(
         &self,
         c: &Collection,
