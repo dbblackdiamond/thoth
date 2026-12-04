@@ -261,6 +261,7 @@ impl Coordinator {
 
     /// Starts the thread on which this Node, while it leads, abandons each Move whose
     /// destination makes no progress for `server.move_stall_timeout` ([`Self::look_for_stalls`]),
+    /// and reports the drop of each lost Node (`Self::report_lost_drops`, `dropping.rs`),
     /// looking every quarter of it, at most every 5 s. A Node that becomes the Leader starts each
     /// Move's clock afresh, so a change of Leader delays an abort and never hastens one.
     pub(super) fn watch_stalls(self: &Arc<Self>) {
@@ -279,7 +280,10 @@ impl Coordinator {
                         return;
                     }
                     match this.catalog.leader() == Some(this.node_id()) {
-                        true => this.look_for_stalls(&rt, every, &mut seen),
+                        true => {
+                            this.look_for_stalls(&rt, every, &mut seen);
+                            this.report_lost_drops(&rt);
+                        }
                         false => seen.clear(),
                     }
                 }

@@ -5,15 +5,23 @@
 //! change ([`Change::Dropped`]); the Collection leaves the Catalog with the last Node's report.
 //! The task is driven by the catalog state and every step is idempotent, so a drop cut at any
 //! step is finished by the reconcile at the Node's next start.
+//!
+//! A Node lost for good but still in the cluster never reports. The Leader reports for it once
+//! the same check as a reset's tells it is lost ([`Coordinator::report_lost_drops`]), so the
+//! drop ends and the Node can be removed. Should that Node return on its data directory, its
+//! reconcile removes what it holds of a Collection its Catalog no longer places on it
+//! ([`Coordinator::remove_dropped`]).
 use super::{lock, ApiError, CollectionInfo, Coordinator};
 use crate::catalog::{CatalogError, Change, Collection, CollectionState, ShardRange};
 use crate::host::ShardHost;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
+use uuid::Uuid;
 
 impl Coordinator {
     /// Drops a Collection: returns once the state `dropping` is committed, and leaves the work
@@ -154,32 +162,39 @@ impl Coordinator {
 
     /// Closes this Node's Shards of `c`, removes their keyspaces and deletes its files here.
     fn drop_steps(&self, c: &Collection) -> Result<(), String> {
+        let placed = c.shards.iter().filter(|s| self.placed_here(s));
+        self.remove_here((c.tenant_id, c.id), placed.map(|s| s.shard_id).collect())
+    }
+
+    /// Closes this Node's Shards of Collection `id` of Tenant `tenant_id`, removes the keyspaces
+    /// of its Shards `shards` and deletes its files here.
+    fn remove_here(
+        &self,
+        (tenant_id, id): (u64, Uuid),
+        shards: BTreeSet<u32>,
+    ) -> Result<(), String> {
         // A Move's bootstrap here holds its Shard's keyspaces until its next file, where it
         // finds the Collection dropping.
-        while lock(&self.bootstraps)
-            .values()
-            .any(|r| r.collection == c.id)
-        {
+        while lock(&self.bootstraps).values().any(|r| r.collection == id) {
             if self.stopping().is_some() {
                 return Err("the Server stops before a Move's bootstrap here ended".into());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let host = lock(&self.hosts).remove(&c.id);
+        let host = lock(&self.hosts).remove(&id);
         for shard in host.map(|h| h.shards.clone()).into_iter().flatten() {
             self.close_shard(shard)?;
         }
         // Each Shard is closed, or was never opened by this process: a Shard of a `dropping`
         // Collection is not opened, so its drop mark is never met here.
-        for range in c.shards.iter().filter(|s| self.placed_here(s)) {
+        for shard_id in shards {
             let identity = ShardIdentity {
-                tenant_id: c.tenant_id,
-                collection_id: c.id.as_u128(),
-                shard_id: range.shard_id,
+                tenant_id,
+                collection_id: id.as_u128(),
+                shard_id,
             };
             let removed = self.engine.remove_shard_keyspaces(identity);
-            removed
-                .map_err(|e| format!("Shard {}: removing its keyspaces: {e}", range.shard_id))?;
+            removed.map_err(|e| format!("Shard {shard_id}: removing its keyspaces: {e}"))?;
             let crash = self.fs.crash_point("drop.keyspaces_removed");
             crash.map_err(|e| e.to_string())?;
         }
@@ -190,8 +205,103 @@ impl Coordinator {
             false => Ok(()),
         };
         let deleted =
-            remove_tree(&*self.fs, &collections.join(c.id.to_string())).and_then(|()| synced());
+            remove_tree(&*self.fs, &collections.join(id.to_string())).and_then(|()| synced());
         deleted.map_err(|e| format!("deleting its files: {e}"))
+    }
+
+    /// One look, on the Leader: reports the drop of each `dropping` Collection for each Node
+    /// still in the cluster placed on it that is lost, as a reset tells one
+    /// ([`Coordinator::runs`]): counted down, and no connection reaches it or another Node
+    /// answers at its address. Such a Node never reports, and would hold the Collection
+    /// `dropping`, and itself in the cluster, for good. A Node that answers as itself, any
+    /// status, or takes the connection runs, and its drop is waited for.
+    pub(super) fn report_lost_drops(&self, rt: &tokio::runtime::Runtime) {
+        let Some(down) = self.catalog.down_here() else {
+            return;
+        };
+        let catalog = self.catalog.snapshot();
+        let dropping: Vec<&Collection> = (catalog.collections.iter())
+            .filter(|c| c.state == CollectionState::Dropping)
+            .collect();
+        // Each Node counted down, and one Shard it holds, for the ask.
+        let mut placed = BTreeMap::new();
+        for c in &dropping {
+            for (at, s) in c.shards.iter().enumerate() {
+                for node in s.placement.iter().filter(|n| down.contains(n)) {
+                    placed.entry(*node).or_insert_with(|| c.identity(at));
+                }
+            }
+        }
+        for (node, identity) in placed {
+            if rt
+                .block_on(self.runs(&catalog, &down, node, identity))
+                .is_some()
+            {
+                continue;
+            }
+            let held = |c: &&&Collection| c.shards.iter().any(|s| s.placement.contains(&node));
+            for c in dropping.iter().filter(held) {
+                let _change = lock(&self.changes);
+                match self.catalog.commit(Change::Dropped { id: c.id, node }) {
+                    Ok(_) => {
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, %node, "a lost Node's drop is reported for it: it removes its Replicas if it returns")
+                    }
+                    Err(e) => {
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, %node, error = ?e, "a lost Node's drop is not reported yet")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes, as a drop does, what this Node holds, files or hosts, of each Collection its
+    /// Catalog lists no more, or lists `dropping` placing none of its Shards here, but one whose
+    /// drop or Move's bootstrap runs here: what a drop the Leader reported for this Node while
+    /// it was lost left ([`Coordinator::report_lost_drops`]). Only while its Catalog holds every
+    /// entry its Raft log does ([`CatalogStore::holds_its_log`]): a Node started with no Leader
+    /// holds an older Catalog, which may lack a Collection it holds. Under `changes`; a step
+    /// that fails is taken up at the next reconcile.
+    ///
+    /// [`CatalogStore::holds_its_log`]: crate::catalog::CatalogStore::holds_its_log
+    pub(super) fn remove_dropped(&self) {
+        let collections = self.server.data_dir.join("collections");
+        let listed = self.fs.list(&collections).unwrap_or_default();
+        let mut held: BTreeSet<Uuid> = listed.iter().filter_map(|n| n.parse().ok()).collect();
+        held.extend(lock(&self.hosts).keys());
+        if held.is_empty() || !self.catalog.holds_its_log() {
+            return;
+        }
+        // Read after what it holds: each was listed in this Catalog's past.
+        let catalog = self.catalog.snapshot();
+        let claimed = lock(&self.drops).clone();
+        let running = |id: &Uuid| lock(&self.bootstraps).values().any(|r| r.collection == *id);
+        let placed = |c: &Collection| {
+            c.state == CollectionState::Active || c.shards.iter().any(|s| self.placed_here(s))
+        };
+        for id in held {
+            let c = catalog.collections.iter().find(|c| c.id == id);
+            if c.is_some_and(placed) || claimed.contains(&id) || running(&id) {
+                continue;
+            }
+            let hosted = lock(&self.hosts).get(&id).cloned();
+            let hosted = hosted.iter().flat_map(|h| &h.shards);
+            let mut shards: BTreeSet<u32> = hosted.map(|s| s.identity.shard_id).collect();
+            let files = (self.fs.list(&collections.join(id.to_string()))).unwrap_or_default();
+            let on_disk = files
+                .iter()
+                .filter_map(|n| n.strip_prefix("shard-")?.parse().ok());
+            shards.extend(on_disk.collect::<Vec<u32>>());
+            // A Collection no longer listed is of the one Tenant a Node serves.
+            let tenant_id = c.map_or(self.server.tenant.id, |c| c.tenant_id);
+            match self.remove_here((tenant_id, id), shards) {
+                Ok(()) => {
+                    tracing::info!(collection_id = %id, "the Replicas here of a Collection dropped while this Node was lost are removed")
+                }
+                Err(cause) => {
+                    tracing::error!(collection_id = %id, cause, "the Replicas here of a Collection dropped while this Node was lost are not removed yet: the next reconcile resumes it")
+                }
+            }
+        }
     }
 
     /// Drops `shard`, which closes it, once no call in flight holds it.

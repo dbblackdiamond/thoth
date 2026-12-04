@@ -681,7 +681,8 @@ impl Coordinator {
     /// changed since the version this Node last reconciled to, then reports that Catalog's
     /// version; then reports the definitions its Replicas hold Active ([`Coordinator::report`]),
     /// and reconciles again what that changed. A `dropping` Collection is left to its drop task
-    /// ([`Coordinator::drops`]). A Move's copy held here for no Move listed is let go
+    /// ([`Coordinator::drops`]), and what this Node holds of one dropped while it was lost is
+    /// removed ([`Coordinator::remove_dropped`]). A Move's copy held here for no Move listed is let go
     /// ([`Coordinator::unstage_exports`]). Idempotent; run under `changes` after each change this
     /// Node makes and each one it applies. Whether a definition here is still building.
     fn reconcile_placed(&self) -> bool {
@@ -699,6 +700,7 @@ impl Coordinator {
                 }
                 self.reconciled(catalog.version);
             }
+            self.remove_dropped();
             let building = self.report(&catalog);
             if self.catalog.snapshot().version == catalog.version {
                 return building;

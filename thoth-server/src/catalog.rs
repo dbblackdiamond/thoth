@@ -153,7 +153,8 @@ pub enum Change {
     /// A `dropping` Collection whose drop finished leaves the Catalog. Logged by a Server of
     /// before, which dropped every Replica itself; a Node now reports [`Change::Dropped`].
     Remove(Uuid),
-    /// The Node `node` removed its Replicas of the `dropping` Collection `id`: it leaves the
+    /// The Node `node` removed its Replicas of the `dropping` Collection `id`, or is lost and the
+    /// Leader reports it for that Node, which removes them if it returns: it leaves the
     /// Placement, In-sync set and Primary Replica of each of its Shards, and the Collection
     /// leaves the Catalog once no Placement of it names a Node of the cluster.
     Dropped { id: Uuid, node: Uuid },
@@ -1558,6 +1559,14 @@ impl CatalogStore {
     pub fn leader(&self) -> Option<Uuid> {
         let metrics = self.raft().metrics().borrow_watched().clone();
         metrics.current_leader.map(Uuid::from_u128)
+    }
+
+    /// Whether this Node's Catalog holds every entry its Raft log does, so every Collection it
+    /// ever applied: not while it applies what it appended, nor after a start that met no
+    /// Leader, which holds its last snapshot's Catalog.
+    pub fn holds_its_log(&self) -> bool {
+        let metrics = self.raft().metrics().borrow_watched().clone();
+        metrics.last_applied.map(|l| l.index()) >= metrics.last_log_index
     }
 
     /// Tests only: whether this Node's membership is a joint one, its voters changing: until
