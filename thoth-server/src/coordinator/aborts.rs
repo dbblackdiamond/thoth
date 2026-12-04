@@ -13,7 +13,8 @@
 //! Primary Replica, under a Primary term two above too, and takes the source out of the
 //! Placement (section 13.3). It is lossy, so it is refused while the source may run: unless the
 //! Leader counts the source down, or the Catalog lists it no more, and no connection to its
-//! cluster address is made, as the recovery call tells a lost Node (`catalog/recover.rs`). The
+//! cluster address is made, or another Node answers there, as the recovery call tells a lost
+//! Node (`catalog/recover.rs`). The
 //! destination's reconcile then makes its Replica the Primary Replica, its marker first
 //! (`moves.rs`), and the source's removes its Replica if it returns. Unconfirmed, the call makes
 //! the same checks and stops before the change, answering what the promotion would keep.
@@ -188,8 +189,9 @@ impl Coordinator {
     /// if it may: the Leader does not count it down (`down`), or a connection to its cluster
     /// address is made within [`raft::ASK_WAIT`], over one made for the ask alone, whether it
     /// answers, answers any status or not, as the recovery call tells a lost Node
-    /// (`catalog/recover.rs`). None for a Node out of the cluster, and for one no connection
-    /// reaches: lost.
+    /// (`catalog/recover.rs`). None for a Node out of the cluster, for one no connection
+    /// reaches, and for one at whose address another Node answers, as a pod recreated on an
+    /// empty volume at its name: lost.
     pub(super) async fn runs(
         &self,
         catalog: &Catalog,
@@ -209,10 +211,12 @@ impl Coordinator {
             }
             None => Err(CallError::Unreachable(node.to_string())),
         };
-        if matches!(reached, Err(CallError::Unreachable(_))) {
-            return None;
-        }
-        let sign = reached.err().map_or("it answers".into(), |e| e.to_string());
+        let sign = match reached {
+            Err(CallError::Unreachable(_)) => return None,
+            Ok(Some(other)) if other != node => return None,
+            Ok(_) => "it answers".into(),
+            Err(e) => e.to_string(),
+        };
         Some(format!(
             "runs ({sign}): stop it, or cut it off for good, and call again"
         ))
