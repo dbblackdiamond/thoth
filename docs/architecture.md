@@ -341,7 +341,7 @@ changed it.
   and partitions messages from a seed and refuses a call between Nodes that do not hold the same
   cluster key (`InMemoryNetwork::keyed`); and `transport::http2::Http2`, the cluster listener and
   its client (HTTP/2 without TLS, one pooled connection per Node, `TCP_NODELAY` at both ends, the
-  cluster key on every call). A call has no answer as `CallError::Unreachable`, or
+  cluster key on every call, every call on the runtime the Server serves on). A call has no answer as `CallError::Unreachable`, or
   `CallError::Refused` for another key. The shard service goes over the cluster listener: a shard
   op travels as `ShardOp(request)`, a variant no other message there has, so the listener's
   handler (`shard_service::handler`, put around the Catalog's by the network side
