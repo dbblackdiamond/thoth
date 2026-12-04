@@ -257,6 +257,11 @@ pub enum ShardResponse {
         /// it.
         #[serde(default)]
         held: Option<u64>,
+        /// When the destination last appended a part of the Move's log, or ended its copy, on
+        /// its clock, in ms since the Unix epoch: none until then, since its start included, or
+        /// from a release before it.
+        #[serde(default)]
+        appended_at_ms: Option<u64>,
     },
     /// A CBOR byte string, as a `Vec<u8>` would go as an array of integers, and its BLAKE3
     /// hash, which the destination checks.
@@ -1001,18 +1006,22 @@ impl ShardClient {
         }
     }
 
-    /// How far the destination of Move `move_id` has gone ([`ShardRequest::MoveProgress`]), and
-    /// the Seq its Replica of `shard` holds, if open.
+    /// How far the destination of Move `move_id` has gone ([`ShardRequest::MoveProgress`]), the
+    /// Seq its Replica of `shard` holds, if open, and when it last appended a part of the log.
     pub async fn move_progress(
         &self,
         shard: ShardIdentity,
         move_id: u64,
-    ) -> Result<(u64, Option<u64>), ApiError> {
+    ) -> Result<(u64, Option<u64>, Option<u64>), ApiError> {
         match self
             .call(&ShardRequest::MoveProgress { shard, move_id })
             .await?
         {
-            ShardResponse::MoveProgress { progress, held } => Ok((progress, held)),
+            ShardResponse::MoveProgress {
+                progress,
+                held,
+                appended_at_ms,
+            } => Ok((progress, held, appended_at_ms)),
             _ => Err(unexpected()),
         }
     }
@@ -1431,6 +1440,7 @@ mod tests {
             ShardResponse::MoveProgress {
                 progress: 3,
                 held: Some(40),
+                appended_at_ms: Some(1_700_000_000_000),
             },
             ShardResponse::ShipLog {
                 bytes: ciborium::Value::Bytes(vec![1, 2, 3]),

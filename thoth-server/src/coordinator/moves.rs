@@ -2522,7 +2522,8 @@ mod tests {
         stop(b);
     }
 
-    /// `POST /cluster/moves/{move_id}/promote` through `node`'s admin listener, sending `key`.
+    /// `POST /cluster/moves/{move_id}/promote` through `node`'s admin listener, sending `key`,
+    /// confirmed.
     fn promote(
         rt: &tokio::runtime::Runtime,
         node: &Arc<Coordinator>,
@@ -2530,7 +2531,8 @@ mod tests {
         move_id: u64,
     ) -> (StatusCode, Value) {
         let path = format!("/cluster/moves/{move_id}/promote");
-        rt.block_on(call(&routers(node).1, key, ("POST", &path), Value::Null))
+        let body = json!({ "confirm": true });
+        rt.block_on(call(&routers(node).1, key, ("POST", &path), body))
     }
 
     /// [`moving`], and a third Node joined: three voters, so that a Leader is elected without A.

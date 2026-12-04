@@ -33,6 +33,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use thoth_engine::clock::{Clock, SystemClock};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::{importing, Directory, LogError, ShardExport, ShardIdentity};
 use thoth_format::LogRecord;
@@ -256,6 +257,7 @@ impl Coordinator {
                         collection: c.id,
                         shard: s.shard_id,
                         progress: 0,
+                        appended_at_ms: None,
                     };
                     running.insert(m.id, claim);
                     claimed.push((c.id, s.shard_id, m.clone()));
@@ -283,6 +285,20 @@ impl Coordinator {
         }
     }
 
+    /// Records that this Node appended a part of Move `move_id`'s log, or ended its copy, now
+    /// ([`MoveClaim`]'s `appended_at_ms`).
+    pub(super) fn appended(&self, move_id: u64) {
+        if let Some(claim) = lock(&self.bootstraps).get_mut(&move_id) {
+            claim.appended_at_ms = Some(SystemClock.now_ms());
+        }
+    }
+
+    /// When this Node last appended a part of Move `move_id`'s log, or ended its copy, in ms
+    /// since the Unix epoch: none until then, since its start included.
+    pub(super) fn appended_at(&self, move_id: u64) -> Option<u64> {
+        lock(&self.bootstraps).get(&move_id)?.appended_at_ms
+    }
+
     /// Whether the Catalog lists Move `m` of Shard `shard` of the active Collection `id` at its
     /// bootstrap, to this Node.
     fn bootstrapping(&self, id: Uuid, shard: u32, m: &Move) -> bool {
@@ -307,6 +323,7 @@ impl Coordinator {
         let retired = self.engine.retired(identity).map_err(|e| e.to_string())?;
         if held.is_empty() || retired || importing(fs, &root).map_err(|e| e.to_string())? {
             self.copy_shard(&catalog, identity, &root, m)?;
+            self.appended(m.id);
         }
         let _change = lock(&self.changes);
         let change = Change::MoveBootstrapped {
