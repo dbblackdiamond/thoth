@@ -505,7 +505,7 @@ The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
 | `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
 | `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more is refused at once with 429 `overloaded`. `0` is 4 x the Engine's searching cores. |
-| `move_stall_timeout` | `10m` | A Move whose destination copies no file and takes no step for this long is cancelled by the Leader (`docs/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.2 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
+| `move_stall_timeout` | `10m` | A Move whose destination copies no file and takes no step for this long is cancelled by the Leader (`docs/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
 
 Constraints:
 
