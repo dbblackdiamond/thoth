@@ -890,6 +890,11 @@ impl ShardClient {
         }
     }
 
+    /// The cluster address of the Node the calls go to.
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
     /// `request`, answered by the Node.
     pub async fn call(&self, request: &ShardRequest) -> Result<ShardResponse, ApiError> {
         let answer = self
