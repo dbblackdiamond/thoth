@@ -302,6 +302,8 @@ pub(crate) struct PackBlocks {
     /// An unblocked Pack's reads stop here: the next `.dir` entry after a [`Self::seek`].
     until: u64,
     blocks: u32,
+    /// Read from the first block: no [`Self::seek`], so the footer's counts can be checked.
+    whole: bool,
 }
 
 impl PackBlocks {
@@ -321,6 +323,7 @@ impl PackBlocks {
             end,
             until: end,
             blocks: 0,
+            whole: true,
         })
     }
 
@@ -328,7 +331,8 @@ impl PackBlocks {
     /// count matches the footer's (an unblocked Pack's reads are not its blocks).
     pub fn next_header(&mut self) -> Result<Option<BlockHeader>, LogError> {
         if self.pos >= self.end {
-            if self.layout != Layout::Frames && self.blocks != self.footer.block_count {
+            if self.whole && self.layout != Layout::Frames && self.blocks != self.footer.block_count
+            {
                 return Err(inconsistent(
                     &self.path,
                     "block count disagrees with the footer",
@@ -366,10 +370,12 @@ impl PackBlocks {
     }
 
     /// Moves to the block at `offset`, as a `.dir` entry names it; `until` is the next entry's
-    /// offset (or `u64::MAX`), where an unblocked Pack's block read stops.
+    /// offset (or `u64::MAX`), where an unblocked Pack's block read stops. The blocks before it
+    /// go uncounted, so the footer's counts are no longer checked.
     pub fn seek(&mut self, offset: u64, until: u64) {
         self.pos = offset;
         self.until = until;
+        self.whole = false;
     }
 
     /// Offset of the current block's first frame: past its header in a blocked Pack.
@@ -474,13 +480,15 @@ const READ_AHEAD_BYTES: u64 = 8 << 20;
 
 /// Visits every record of a Pack in order, verifying each block and the footer's counts, and
 /// reads ahead of the blocks it verifies, until `visit` returns false; the rest of that block
-/// is read, not visited.
+/// is read, not visited. From `offset`, a block's ([`seq_offset`]), it visits the records from
+/// that block on, the footer's counts unchecked.
 pub(crate) fn read_pack_while(
     fs: &dyn Fs,
     path: &Path,
+    offset: Option<u64>,
     mut visit: impl FnMut(&LogRecord) -> bool,
 ) -> Result<(), LogError> {
-    read_pack_holding(fs, path, |_| Some(()), |r, _| visit(&r))
+    read_pack_from(fs, path, offset, |_| Some(()), |r, _| visit(&r))
 }
 
 /// [`read_pack_while`], handing `visit` each record by value. Before an oversized block (F11)
@@ -489,10 +497,42 @@ pub(crate) fn read_pack_while(
 pub(crate) fn read_pack_holding<H>(
     fs: &dyn Fs,
     path: &Path,
+    hold: impl FnMut(u64) -> Option<H>,
+    visit: impl FnMut(LogRecord, Option<H>) -> bool,
+) -> Result<(), LogError> {
+    read_pack_from(fs, path, None, hold, visit)
+}
+
+/// The offset of the block of Pack `pack_id` a read starts at to find every record from `seq`
+/// on: the last block its `.dir` lists whose first Put is at or before `seq`, for the blocks
+/// before it hold only Seqs below that Put's. `None` when no block listed is, so the read
+/// starts at the Pack's start.
+pub(crate) fn seq_offset(
+    fs: &dyn Fs,
+    segments: &Path,
+    pack_id: u64,
+    seq: u64,
+) -> Result<Option<u64>, LogError> {
+    let path = dir_path(segments, pack_id);
+    let dir = read_dir(&*fs.open(&path)?, &path)?;
+    Ok(dir.locate(seq).map(|e| e.offset))
+}
+
+fn read_pack_from<H>(
+    fs: &dyn Fs,
+    path: &Path,
+    offset: Option<u64>,
     mut hold: impl FnMut(u64) -> Option<H>,
     mut visit: impl FnMut(LogRecord, Option<H>) -> bool,
 ) -> Result<(), LogError> {
     let mut blocks = PackBlocks::open(fs, path)?;
+    if let Some(offset) = offset {
+        // Past the blocks, a read would end at once, the records from there unvisited.
+        if offset >= blocks.end {
+            return Err(inconsistent(path, "a .dir entry points past the blocks"));
+        }
+        blocks.seek(offset, u64::MAX);
+    }
     let mut more = true;
     let mut records = 0u64;
     let mut advised = blocks.pos;
@@ -549,7 +589,7 @@ pub(crate) fn read_pack_holding<H>(
             return Ok(());
         }
     }
-    if records != blocks.footer.record_count {
+    if blocks.whole && records != blocks.footer.record_count {
         return Err(inconsistent(path, "record count disagrees with the footer"));
     }
     Ok(())

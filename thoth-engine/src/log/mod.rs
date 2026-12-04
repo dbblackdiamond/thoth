@@ -481,9 +481,10 @@ impl Shared {
     }
 
     /// Visits every committed record with `from_seq <= seq <= through`, in Seq order: the
-    /// Packs, except those `skip_pack` names, then the committed prefix of the active log. Each
-    /// log is read from its sparse frame index's entry at or before `from_seq` and stops past
-    /// `through`, so a step over a few records of a large log reads about those.
+    /// Packs, except those `skip_pack` names, then the committed prefix of the active log. A
+    /// Pack begun before `from_seq` is read from its `.dir`'s block at or before it, each log
+    /// from its sparse frame index's entry at or before it, and each stops past `through`, so a
+    /// step over a few records of a large Pack or log reads about those.
     pub(crate) fn replay(
         &self,
         from_seq: u64,
@@ -538,11 +539,13 @@ impl Shared {
             if !more.get() {
                 return Ok(());
             }
-            pack::read_pack_while(
-                &*self.fs,
-                &pack::pack_path(&self.paths.segments, p.pack_id),
-                &mut filtered,
-            )?;
+            let segments = &self.paths.segments;
+            let offset = match p.first_seq < from_seq {
+                true => pack::seq_offset(&*self.fs, segments, p.pack_id, from_seq)?,
+                false => None,
+            };
+            let path = pack::pack_path(segments, p.pack_id);
+            pack::read_pack_while(&*self.fs, &path, offset, &mut filtered)?;
         }
         // Between a seal's publish and its view swap, a newer pin may already list the Pack
         // while the old log still holds its records: read each Seq from one place.
@@ -1515,10 +1518,9 @@ impl Shard {
     /// through the first Batch at whose end the Puts' record bytes reach `max_bytes`. Empty
     /// past the committed Seq. [`LogError::NotShippable`] if `from_seq` starts no Batch or a
     /// Seq from it on is gone, dropped by compaction: a retention pin keeps every Seq past its
-    /// own (CL9), so a Replica copied from the pinned manifest always finds them.
-    ///
-    /// shortcut: each call reads the Pack holding `from_seq` from its start; seek through its
-    /// `.dir` once a Move's catch-up shows that re-read in its cost.
+    /// own (CL9), so a Replica copied from the pinned manifest always finds them. It reads the
+    /// Pack holding `from_seq` from the block its `.dir` places it in, so a catch-up's parts
+    /// read each Pack about once, not from its start each time (thoth-ng-yyyx.81).
     pub fn ship_log(&self, from_seq: u64, max_bytes: u64) -> Result<Vec<LogRecord>, LogError> {
         let end = self.committed_seq();
         let (mut records, mut bytes, mut full) = (Vec::<LogRecord>::new(), 0, false);
