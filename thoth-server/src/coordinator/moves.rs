@@ -198,12 +198,13 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::Router;
+    use humantime_serde::re::humantime::parse_rfc3339;
     use serde_json::{json, Value};
     use std::collections::BTreeSet;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
     use thoth_engine::fs::{FaultFs, Fs, RealFs};
     use thoth_engine::log::{importing, metric_names, Appended, Engine, Revision};
     use thoth_engine::search::{FieldBoost, TextQuery};
@@ -2535,6 +2536,17 @@ mod tests {
         rt.block_on(call(&routers(node).1, key, ("POST", &path), body))
     }
 
+    /// [`promote`] with no body: what the promotion would keep, or its refusal.
+    fn ask_promote(
+        rt: &tokio::runtime::Runtime,
+        node: &Arc<Coordinator>,
+        key: Option<&str>,
+        move_id: u64,
+    ) -> (StatusCode, Value) {
+        let path = format!("/cluster/moves/{move_id}/promote");
+        rt.block_on(call(&routers(node).1, key, ("POST", &path), Value::Null))
+    }
+
     /// [`moving`], and a third Node joined: three voters, so that a Leader is elected without A.
     fn moving_with_a_third(
         dirs: &[tempfile::TempDir],
@@ -2628,6 +2640,14 @@ mod tests {
         let writer = Writer::start(&third, (&c, 0), ("live", 0));
         let m = at_catch_up(&rt, [&a, &b], &c, &tap);
         writer.wrote_at("catch_up");
+        // Writes sent a second past the end of B's copy, so that the time B last appended a part
+        // of A's log tells from that end.
+        std::thread::sleep(Duration::from_secs(1));
+        let past_copy = SystemTime::now();
+        let sent_after = writer.acked.lock().unwrap().len() + 1;
+        eventually("writes past it", || {
+            writer.acked.lock().unwrap().len() > sent_after
+        });
         let written = writer.acked.lock().unwrap().clone();
         let at_catch_up = written.iter().filter(|w| w.phase == "catch_up");
         let last = at_catch_up.map(|w| w.answer["seq"].as_u64().unwrap()).max();
@@ -2636,6 +2656,7 @@ mod tests {
             replica.shard.committed_seq() >= last.unwrap()
         });
         cut_off(a, &network, [&b, &third]);
+        let cut = SystemTime::now();
 
         // Promoted through the third Node: B is the Primary Replica under the Primary term two
         // above, its marker the first record past the Seq answered, holding the Shard as A had
@@ -2654,6 +2675,10 @@ mod tests {
         assert_eq!(shard["primary_term"], term + 2, "{answer}");
         let held = answer["held"].as_u64().unwrap();
         assert!(held >= through, "{answer}");
+        // To the second, truncated.
+        let appended_at = parse_rfc3339(answer["appended_at"].as_str().unwrap()).unwrap();
+        let past_copy = past_copy - Duration::from_secs(1);
+        assert!(past_copy < appended_at && appended_at <= cut, "{answer}");
         let replica = promoted_to_b(&[&b, &third], &b, (&c, term + 2), what);
         let records = replica.shard.ship_log(held + 1, u64::MAX).unwrap();
         let marker = RecordBody::PrimaryTermMarker {
@@ -2731,6 +2756,14 @@ mod tests {
             let message = body["error"]["message"].as_str().unwrap();
             assert!(message.contains(why), "{message}");
         };
+        // Asked first, then made: the same answer, nothing changed.
+        let both = |key, move_id| {
+            let asked = ask_promote(&rt, &third, key, move_id);
+            let made = promote(&rt, &third, key, move_id);
+            assert_eq!(asked, made, "the promotion answers as it is asked");
+            made
+        };
+        let started = SystemTime::now();
 
         // At its bootstrap, B's copy held: refused, as are a call without a management key and
         // one naming no Move.
@@ -2738,15 +2771,12 @@ mod tests {
         rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
             .unwrap();
         let m = listed(&a).unwrap();
-        let status = |key| promote(&rt, &third, key, m.id).0;
+        let status = |key| both(key, m.id).0;
         assert_eq!(status(None), StatusCode::UNAUTHORIZED);
         assert_eq!(status(Some(DOCUMENT)), StatusCode::FORBIDDEN);
-        let unknown = promote(&rt, &third, Some(MANAGEMENT), m.id + 1_000);
+        let unknown = both(Some(MANAGEMENT), m.id + 1_000);
         assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
-        refused(
-            promote(&rt, &third, Some(MANAGEMENT), m.id),
-            "not at its catch-up",
-        );
+        refused(both(Some(MANAGEMENT), m.id), "not at its catch-up");
         assert_eq!(listed(&third).map(|m| m.step), Some(MoveStep::Bootstrap));
 
         // At its catch-up, A up: refused.
@@ -2755,21 +2785,22 @@ mod tests {
         eventually("B catches up", || {
             phase(&a, &c, 0) == "catch_up" && b.service.shard(identity).is_ok()
         });
-        refused(promote(&rt, &third, Some(MANAGEMENT), m.id), "is up");
+        refused(both(Some(MANAGEMENT), m.id), "is up");
 
         // A down, as the Leader counts it, and a process at its address that answers, then one
         // that takes the connection and does not answer: refused, A runs.
         let address = cut_off(a, &network, [&b, &third]);
+        let cut = SystemTime::now();
         let unchanged = third.catalog().collections[0].shards[0].clone();
         let key = Some(blake3::hash(b"cluster-key"));
         let echo: Handler = Arc::new(|request| Box::pin(async move { request }));
         network.keyed(key).serve(&address, echo);
-        let answered = promote(&rt, &third, Some(MANAGEMENT), m.id);
+        let answered = both(Some(MANAGEMENT), m.id);
         refused(answered, "runs (it answers)");
         let silent: Handler = Arc::new(|_| Box::pin(std::future::pending()));
         network.keyed(key).serve(&address, silent);
         network.set_wait(Some(Duration::from_secs(1)));
-        let silent = promote(&rt, &third, Some(MANAGEMENT), m.id);
+        let silent = both(Some(MANAGEMENT), m.id);
         refused(silent, "was reached and did not answer");
         network.set_wait(None);
         for node in [&b, &third] {
@@ -2785,10 +2816,35 @@ mod tests {
             secondary
         );
 
-        // No connection reaches A: promoted.
+        // No connection reaches A: asked, the call answers the Seq B holds and when B last
+        // appended a part of A's log, before A was cut off, and changes nothing.
         network.stop(&address);
+        let versions = || [&b, &third].map(|n| n.catalog().version);
+        let before = versions();
+        let (status, asked) = ask_promote(&rt, &third, Some(MANAGEMENT), m.id);
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        assert_eq!(asked["promoted"], false, "{asked}");
+        let held = b.service.shard(identity).unwrap().shard.committed_seq();
+        assert_eq!(asked["held"], held, "{asked}");
+        let appended_at = asked["appended_at"].as_str().unwrap();
+        let appended_at = parse_rfc3339(appended_at).unwrap();
+        // To the second, truncated.
+        let started = started - Duration::from_secs(1);
+        assert!(started <= appended_at && appended_at <= cut, "{asked}");
+        assert_eq!(versions(), before);
+        for node in [&b, &third] {
+            assert_eq!(node.catalog().collections[0].shards[0], unchanged);
+        }
+        assert_eq!(
+            b.service.shard(identity).unwrap().shard.replica(),
+            secondary
+        );
+        // Confirmed, promoted, answering the same.
         let (status, answer) = promote(&rt, &third, Some(MANAGEMENT), m.id);
         assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["promoted"], true, "{answer}");
+        let kept = |a: &Value| (a["held"].clone(), a["appended_at"].clone());
+        assert_eq!(kept(&answer), kept(&asked), "{answer}");
         drop(promoted_to_b(&[&b, &third], &b, (&c, term + 2), "promoted"));
         stop(third);
         stop(b);
