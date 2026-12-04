@@ -14,6 +14,7 @@ use crate::stats::ApiStats;
 use crate::transport::{Faults, InMemoryNetwork};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -56,6 +57,8 @@ pub use search::{SearchRequest, SearchResults};
 pub const SHARD_OPEN: &str = "thoth_api_shard_open";
 /// Searches in flight (gauge).
 pub const SEARCHES_IN_FLIGHT: &str = "thoth_api_searches_in_flight";
+/// The search cap in force (gauge): [`Coordinator::search_cap`].
+pub const MAX_SEARCHES_IN_FLIGHT: &str = "thoth_api_max_searches_in_flight";
 /// Tests only: the names of the Coordinator and of the Node holding its Shards on the
 /// in-memory network of `server.shard_ops_through_transport`.
 #[doc(hidden)]
@@ -334,9 +337,12 @@ pub struct Coordinator {
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
     stop: watch::Sender<Option<Stop>>,
-    /// The searches in flight: without a cap a burst parks a blocking thread per waiting
-    /// search and Shard.
-    searches: tokio::sync::Semaphore,
+    /// The places held in the search cap, [`Coordinator::search_cap`]: without a cap a burst
+    /// parks a blocking thread per waiting search and Shard.
+    searches: AtomicUsize,
+    /// `searches_per_search_turn` x the Engine's search turns: the default search cap's
+    /// places for each Node of the cluster.
+    searches_per_node: usize,
     /// The uptime, and the documents acknowledged and the searches answered since the start.
     stats: Arc<ApiStats>,
 }
@@ -517,10 +523,8 @@ impl Coordinator {
         // Its cluster address, or its id when it has none, as its Catalog records it.
         let own = address.unwrap_or_else(|| catalog.id().to_string());
         let transport = kept.network.transport(&own);
-        let searches = match config.server.max_searches_in_flight {
-            0 => 4 * config.engine.cpu.searching_cores(),
-            n => n,
-        };
+        let turns = config.engine.cpu.searching_cores();
+        let searches_per_node = (config.server.searches_per_search_turn * turns) as usize;
         let hosts = Arc::<Mutex<_>>::default();
         let service = Arc::new(ShardService {
             hosts: Arc::clone(&hosts),
@@ -541,7 +545,8 @@ impl Coordinator {
             (client, network)
         });
         let coordinator = Self {
-            searches: tokio::sync::Semaphore::new(searches as usize),
+            searches: AtomicUsize::new(0),
+            searches_per_node,
             server: config.server.clone(),
             engine_config: config.engine.clone(),
             fs,
@@ -573,6 +578,7 @@ impl Coordinator {
             Self::finish_drop(|| Some(&coordinator), &dropping);
         }
         coordinator.reconciled(catalog.version);
+        coordinator.search_cap();
         // A Node alone leads its Catalog: it reports what its Replicas hold Active now. In a
         // cluster the reconcile thread does, once it runs ([`Coordinator::follow`]).
         if catalog.nodes.len() < 2 {
@@ -630,6 +636,7 @@ impl Coordinator {
                             Err(std::sync::TryLockError::WouldBlock) => None,
                         };
                         if change.is_some() {
+                            this.search_cap();
                             building = this.reconcile_placed();
                             if woken.is_ok() {
                                 this.wake_codebooks();
