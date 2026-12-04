@@ -2771,6 +2771,8 @@ mod tests {
         rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
             .unwrap();
         let m = listed(&a).unwrap();
+        // Through the third Node, once its Catalog lists the Move as A's does.
+        eventually("the third Node lists the Move", || listed(&third).is_some());
         let status = |key| both(key, m.id).0;
         assert_eq!(status(None), StatusCode::UNAUTHORIZED);
         assert_eq!(status(Some(DOCUMENT)), StatusCode::FORBIDDEN);
@@ -2783,7 +2785,8 @@ mod tests {
         tap.held.store(false, Ordering::SeqCst);
         tap.hand_over_held.store(true, Ordering::SeqCst);
         eventually("B catches up", || {
-            phase(&a, &c, 0) == "catch_up" && b.service.shard(identity).is_ok()
+            let caught_up = [&a, &third].iter().all(|n| phase(n, &c, 0) == "catch_up");
+            caught_up && b.service.shard(identity).is_ok()
         });
         refused(both(Some(MANAGEMENT), m.id), "is up");
 
