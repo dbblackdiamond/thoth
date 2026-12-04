@@ -41,6 +41,11 @@ SETTLE_CORES=${SETTLE_CORES:-0.1}            # idle: the Servers together use le
 SETTLE_MAX=${SETTLE_MAX:-1200}               # seconds to wait for it, then go on (noted)
 INGEST_CLIENTS=${INGEST_CLIENTS:-8}
 SRV_SSH=${SRV_SSH:-}                         # ssh destination of the Servers' host; empty: this host
+if [ -n "$SRV_SSH" ]; then
+  for v in SRV_HOST SRV_DIR SRV_BIN SRV_SCRIPT; do
+    [ -n "${!v:-}" ] || { echo "SRV_SSH needs $v, as the Servers' host sees it" >&2; exit 2; }
+  done
+fi
 SRV_HOST=${SRV_HOST:-127.0.0.1}              # the Servers' host as this one reaches its APIs
 SRV_DIR=${SRV_DIR:-$OUT/work}                # on the Servers' host: configs, logs, data (removed at stop)
 SRV_BIN=${SRV_BIN:-$REL/thoth-server}
