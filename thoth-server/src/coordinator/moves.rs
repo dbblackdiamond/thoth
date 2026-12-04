@@ -3326,6 +3326,138 @@ mod tests {
         stop(b);
     }
 
+    /// Three Nodes, each a voter: A, which leads and looks for a lost Node's drop every half
+    /// second, B and a third; and `notes` created over them, one Shard on each.
+    fn three_holding_notes(
+        dirs: &[tempfile::TempDir],
+        network: &Arc<InMemoryNetwork>,
+    ) -> (tokio::runtime::Runtime, [Arc<Coordinator>; 3], Collection) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // It looks every quarter of its Move stall timeout; no Move is made.
+        let a = open_as(
+            Arc::new(RealFs),
+            dirs[0].path(),
+            network,
+            Duration::from_secs(2),
+        );
+        let (b, third) = (open(dirs[1].path(), network), open(dirs[2].path(), network));
+        for node in [&b, &third] {
+            rt.block_on(node.join(a.node_id().to_string())).unwrap();
+        }
+        eventually("three voters", || {
+            let voters = a.catalog().nodes.values().filter(|n| n.voter).count();
+            voters == 3 && [&b, &third].iter().all(|n| !n.catalog.joint())
+        });
+        let decl = json!({ "name": "notes", "shards": 3, "fields": { "title": { "text": {} } } });
+        let decl = serde_json::from_value(decl).unwrap();
+        rt.block_on(a.create_collection("default", decl)).unwrap();
+        let c = a.catalog().collection(1, "notes").unwrap().clone();
+        let one_each = (c.shards.iter()).map(|s| s.placement.iter().next().copied());
+        let one_each: BTreeSet<_> = one_each.flatten().collect();
+        assert_eq!(one_each, [&a, &b, &third].map(|n| n.node_id()).into());
+        (rt, [a, b, third], c)
+    }
+
+    /// The Nodes the Placements of `node`'s first Collection name, if it lists one.
+    fn placed(node: &Coordinator) -> Option<BTreeSet<Uuid>> {
+        let catalog = node.catalog();
+        let c = catalog.collections.first()?;
+        Some(c.shards.iter().flat_map(|s| s.placement.clone()).collect())
+    }
+
+    #[test]
+    fn a_collection_dropped_while_a_node_holding_one_of_its_shards_is_lost_still_in_the_cluster_leaves_the_catalog_and_the_node_is_removed(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (rt, [a, b, third], _) = three_holding_notes(&dirs, &network);
+        let idb = b.node_id();
+        // B is lost for good, no recovery made: no connection reaches it, and A counts it down.
+        let address = a.catalog().nodes[&idb].addr.cluster.clone().unwrap();
+        stop(b);
+        network.stop(&address);
+        eventually("A counts B down", || {
+            a.catalog.down().is_some_and(|d| d.contains(&idb))
+        });
+
+        // Dropped: A and the third Node report their drop, and A reports B's for it.
+        rt.block_on(a.drop_collection("default", "notes")).unwrap();
+        eventually("the Collection leaves the Catalog", || {
+            [&a, &third]
+                .iter()
+                .all(|n| n.catalog().collections.is_empty())
+        });
+        // B, still in the cluster, which no Placement names: drained and removed.
+        assert!(third.catalog().nodes.contains_key(&idb));
+        rt.block_on(third.drain(idb, true)).unwrap();
+        rt.block_on(third.remove(idb)).unwrap();
+        eventually("B is removed", || {
+            [&a, &third].iter().all(|n| {
+                let catalog = n.catalog();
+                !catalog.nodes.contains_key(&idb) && catalog.removed.contains(&idb)
+            })
+        });
+        assert!(a.not_open().is_empty() && third.not_open().is_empty());
+        stop(third);
+        stop(a);
+    }
+
+    #[test]
+    fn a_drop_waits_for_a_node_that_runs_and_one_lost_still_in_the_cluster_removes_its_replica_at_its_return(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (rt, [a, b, third], c) = three_holding_notes(&dirs, &network);
+        let idb = b.node_id();
+        let only_b = Some(BTreeSet::from([idb]));
+        let files = dirs[1].path().join("collections").join(c.id.to_string());
+        assert!(files.exists());
+        // B stops, and a process at its address answers as B: A counts it down, and B runs.
+        let address = a.catalog().nodes[&idb].addr.cluster.clone().unwrap();
+        stop(b);
+        let key = Some(blake3::hash(b"cluster-key"));
+        network.keyed(key).serve(&address, answering_as(idb));
+        eventually("A counts B down", || {
+            a.catalog.down().is_some_and(|d| d.contains(&idb))
+        });
+
+        // Dropped: A and the third Node report their drop; B's is waited for, look after look.
+        rt.block_on(a.drop_collection("default", "notes")).unwrap();
+        eventually("A and the third Node report their drop", || {
+            [&a, &third].iter().all(|n| placed(n) == only_b)
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        for node in [&a, &third] {
+            assert_eq!(placed(node), only_b, "B runs: its drop is waited for");
+            let state = node.catalog().collections[0].state;
+            assert_eq!(state, CollectionState::Dropping);
+        }
+
+        // Another Node answers at B's address, as a pod recreated at its name on an empty
+        // volume: B is lost, and A reports its drop for it.
+        let other = answering_as(Uuid::now_v7());
+        network.keyed(key).serve(&address, other);
+        eventually("the Collection leaves the Catalog", || {
+            [&a, &third]
+                .iter()
+                .all(|n| n.catalog().collections.is_empty())
+        });
+
+        // B returns on its data directory, still in the cluster: it opens nothing of the
+        // Collection, and removes its Replica.
+        assert!(files.exists());
+        let b = open(dirs[1].path(), &network);
+        eventually("B removes its Replica", || !files.exists());
+        assert!(b.replicas(c.id).is_empty());
+        assert!([&a, &b, &third].iter().all(|n| n.not_open().is_empty()));
+        stop(b);
+        stop(third);
+        stop(a);
+    }
+
     /// Shard 0 of `c`, on A alone, reset onto B once A is cut off, with B cut at the `point` the
     /// reset next reaches; B then restarts on what the cut left. A third Node joined first, the
     /// call made through it, or, `recovered`, none did and B was recovered the only voter, A
