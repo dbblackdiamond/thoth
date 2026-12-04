@@ -286,7 +286,7 @@ The step of a Move at which its source stops serving the Shard's writes and gets
 _Avoid_: Handoff, cutover, switchover, failover (that replaces a lost Primary Replica)
 
 **Abort** (of a Move):
-One Catalog change that abandons a Move before its hand-over, made by an operator's cancel or by the Leader once the destination makes no progress for the stall timeout: the destination leaves the Placement and removes what it copied, and the source is the Primary Replica again, under a Primary term above any the hand-over may have taken. A Move handed over is not aborted: it only finishes.
+One Catalog change that abandons a Move before its hand-over, made by an operator's cancel or by the Leader once the destination makes no progress for the stall timeout, never at the catch-up while the source is down, the destination's copy maybe the Shard's only one: the destination leaves the Placement and removes what it copied, and the source is the Primary Replica again, under a Primary term above any the hand-over may have taken. A Move handed over is not aborted: it only finishes.
 _Avoid_: Rollback (nothing is undone on the source), cancel (that is the operator's call that makes one)
 
 **Trainer**:
