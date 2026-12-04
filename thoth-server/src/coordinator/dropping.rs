@@ -6,7 +6,7 @@
 //! The task is driven by the catalog state and every step is idempotent, so a drop cut at any
 //! step is finished by the reconcile at the Node's next start.
 use super::{lock, ApiError, CollectionInfo, Coordinator};
-use crate::catalog::{Catalog, CatalogError, Change, Collection, CollectionState, ShardRange};
+use crate::catalog::{CatalogError, Change, Collection, CollectionState, ShardRange};
 use crate::host::ShardHost;
 use std::ops::Deref;
 use std::path::Path;
@@ -73,10 +73,12 @@ impl Coordinator {
         Ok(dropping)
     }
 
-    /// Whether `catalog` places Shard `s` on this Node, as a Move's destination too, which a drop
-    /// must report as well. A Node alone in its Catalog holds every Shard.
-    fn placed_here(&self, catalog: &Catalog, s: &ShardRange) -> bool {
-        catalog.nodes.len() < 2 || s.placement.contains(&self.node_id())
+    /// Whether its Catalog places Shard `s` on this Node, as a Move's destination too, which a
+    /// drop must report as well; this Node alone in its Catalog too ([`holds_primary`]).
+    ///
+    /// [`holds_primary`]: super::holds_primary
+    fn placed_here(&self, s: &ShardRange) -> bool {
+        s.placement.contains(&self.node_id())
     }
 
     /// Claims the drop task of each `dropping` Collection placed on this Node whose task has not
@@ -87,8 +89,7 @@ impl Coordinator {
         let catalog = self.catalog.snapshot();
         let mut started = lock(&self.drops);
         let placed = |c: &&Collection| {
-            c.state == CollectionState::Dropping
-                && (c.shards.iter()).any(|s| self.placed_here(&catalog, s))
+            c.state == CollectionState::Dropping && (c.shards.iter()).any(|s| self.placed_here(s))
         };
         (catalog.collections.iter().filter(placed))
             .filter(|c| started.insert(c.id))
@@ -170,8 +171,7 @@ impl Coordinator {
         }
         // Each Shard is closed, or was never opened by this process: a Shard of a `dropping`
         // Collection is not opened, so its drop mark is never met here.
-        let catalog = self.catalog.snapshot();
-        for range in c.shards.iter().filter(|s| self.placed_here(&catalog, s)) {
+        for range in c.shards.iter().filter(|s| self.placed_here(s)) {
             let identity = ShardIdentity {
                 tenant_id: c.tenant_id,
                 collection_id: c.id.as_u128(),

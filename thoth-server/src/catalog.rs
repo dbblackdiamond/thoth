@@ -767,12 +767,9 @@ impl Catalog {
     }
 
     /// The Node that trains `c`'s Codebooks: the one holding the Primary Replica of its
-    /// lowest-numbered Shard, a Node alone in its Catalog holding every Shard (clustering design
-    /// section 7.3). None while that Shard has no Primary Replica.
+    /// lowest-numbered Shard, a Node alone in its Catalog too (clustering design section 7.3).
+    /// None while that Shard has no Primary Replica.
     pub fn trainer(&self, c: &Collection) -> Option<Uuid> {
-        if self.nodes.len() < 2 {
-            return self.nodes.keys().next().copied();
-        }
         c.shards.iter().min_by_key(|s| s.shard_id)?.primary_replica
     }
 
@@ -2117,12 +2114,13 @@ mod tests {
         }
         assert_eq!(other, catalog);
 
-        // A Node alone in its Catalog trains every Collection's, whatever its Placement names.
+        // A Node left alone in its Catalog, as by a recovery naming the others lost, trains only
+        // as its Placement names: Shard 1 went with the first Node, and no Node trains.
         let alone = Catalog {
             nodes: BTreeMap::from([(nodes[2], node)]),
             ..catalog
         };
-        assert_eq!(alone.trainer(&alone.collections[0]), Some(nodes[2]));
+        assert_eq!(alone.trainer(&alone.collections[0]), Some(nodes[0]));
     }
 
     #[test]

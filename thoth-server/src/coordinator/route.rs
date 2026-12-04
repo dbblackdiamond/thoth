@@ -13,10 +13,12 @@ use crate::transport::{Handler, Network, Transport};
 use std::sync::{OnceLock, Weak};
 use thoth_engine::log::{Appended, ShardIdentity};
 
-/// Whether Node `node` holds the Primary Replica of Shard `s` as `catalog` places it. A Node
-/// alone in its Catalog holds every Shard, whatever its Placement names.
-pub(crate) fn holds_primary(catalog: &Catalog, s: &ShardRange, node: Uuid) -> bool {
-    catalog.nodes.len() < 2 || s.primary_replica == Some(node)
+/// Whether Node `node` holds the Primary Replica of Shard `s` as its Catalog places it. A Node
+/// alone in its Catalog too: a single Server's places every Shard on it, and a Shard placed on
+/// a Node a recovery took out went with that Node, never held by another (clustering design
+/// section 13).
+pub(crate) fn holds_primary(s: &ShardRange, node: Uuid) -> bool {
+    s.primary_replica == Some(node)
 }
 
 /// Whether the Replica `shard` took a Primary term past `primary_term`, the one a call carries:
@@ -27,10 +29,10 @@ pub(crate) fn fenced(shard: &ShardHost, primary_term: u64) -> bool {
     shard.shard.replica().primary_term > primary_term
 }
 
-/// Whether Node `node` holds an in-sync Replica of Shard `s` as `catalog` places it, which a
-/// search may read. A Node alone in its Catalog holds every Shard, whatever its Placement names.
-pub(crate) fn holds_in_sync(catalog: &Catalog, s: &ShardRange, node: Uuid) -> bool {
-    catalog.nodes.len() < 2 || s.in_sync.contains(&node)
+/// Whether Node `node` holds an in-sync Replica of Shard `s` as its Catalog places it, which a
+/// search may read; a Node alone in its Catalog too ([`holds_primary`]).
+pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
+    s.in_sync.contains(&node)
 }
 
 /// The Nodes a search goes to, each with the positions of the Shards it answers for: `None` is
@@ -64,7 +66,7 @@ impl Coordinator {
         at: usize,
     ) -> Result<(To, u64), ApiError> {
         let s = &c.shards[at];
-        let to = match holds_primary(catalog, s, self.node_id()) {
+        let to = match holds_primary(s, self.node_id()) {
             true => To::Here(self.service.shard(c.identity(at))?),
             false => To::Node(self.client(catalog, s.primary_replica)?),
         };
@@ -97,7 +99,7 @@ impl Coordinator {
         let here = self.node_id();
         let mut nodes: BTreeMap<Option<Uuid>, Vec<usize>> = BTreeMap::new();
         for (at, s) in c.shards.iter().enumerate() {
-            let node = match holds_in_sync(catalog, s, here) {
+            let node = match holds_in_sync(s, here) {
                 true => None,
                 false => Some(*s.in_sync.first().ok_or(ApiError::ShardUnavailable)?),
             };

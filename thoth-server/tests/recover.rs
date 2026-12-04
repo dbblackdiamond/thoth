@@ -338,6 +338,114 @@ fn a_drop_held_back_only_by_a_node_lost_for_good_finishes_with_the_recovery_and_
     assert_eq!(catalog.collections[0].state, CollectionState::Active);
 }
 
+#[test]
+fn the_shards_of_nodes_lost_for_good_are_unavailable_on_the_survivor_never_empty() {
+    let network = network();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let [a, b, c] = [0, 1, 2].map(|i| node(dirs[i].path(), &network));
+    let rt = runtime();
+    // B and C join A, and the three vote; a Collection of three Shards has one on each, and a
+    // document on each.
+    let ids: Vec<String> = rt.block_on(async {
+        let mut ids = Vec::new();
+        for n in [&a, &b, &c] {
+            ids.push(id(n).await);
+        }
+        for n in [&b, &c] {
+            let join = json!({ "address": ids[0] }).to_string();
+            let joined = call_as(
+                &n.admin,
+                Some(MANAGEMENT_KEY),
+                "POST",
+                "/cluster/join",
+                &[],
+                &join,
+            );
+            assert_eq!(joined.await.0, StatusCode::OK);
+        }
+        ids
+    });
+    let all = [&a, &b, &c].map(|n| move || n.coordinator.catalog());
+    same(&all.each_ref().map(|f| f as &dyn Fn() -> Arc<Catalog>), 3);
+    let created = rt.block_on(call(&a.api, "POST", COLLECTIONS, &articles(3).to_string()));
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+    let catalog = b.coordinator.catalog();
+    let spread = catalog.collection(1, "articles").unwrap();
+    let key = |at: usize| {
+        let on = |i: &u64| spread.shard_of(format!("doc-{i}").as_bytes()) == at;
+        format!("doc-{}", (0..).find(on).unwrap())
+    };
+    rt.block_on(async {
+        for at in 0..3 {
+            let (path, body) = (document(&key(at)), article(1).to_string());
+            assert_eq!(call(&a.api, "PUT", &path, &body).await.0, StatusCode::OK);
+        }
+    });
+    let b_id = b.coordinator.node_id();
+    let kept = (spread.shards.iter())
+        .position(|s| s.placement == BTreeSet::from([b_id]))
+        .unwrap();
+
+    // A and C are lost for good with their Shards' documents: B, left alone, recovers.
+    stop(a);
+    stop(c);
+    lose(&network, &[&ids[0], &ids[2]]);
+    rt.block_on(async {
+        let lost = [&*ids[0], &*ids[2]];
+        let (status, body) = recover(&b, Some(MANAGEMENT_KEY), &lost, true).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    });
+    // Their Shards are unavailable through B, never empty: no write lands there, no get or
+    // search answers as if they held nothing, and B holds no Replica of them; its own Shard
+    // serves. So again once B restarts, its start reconciling every Collection.
+    let unavailable = |b: &Node| {
+        rt.block_on(async {
+            for at in (0..3).filter(|at| *at != kept) {
+                let path = document(&key(at));
+                for (method, body) in [("GET", String::new()), ("PUT", article(2).to_string())] {
+                    let (status, answer) = call(&b.api, method, &path, &body).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "{method}: {answer}"
+                    );
+                    assert_eq!(answer["error"]["code"], "shard_unavailable", "{answer}");
+                }
+                let shard = format!("shard-{}", spread.shards[at].shard_id);
+                let collection = dirs[1]
+                    .path()
+                    .join("collections")
+                    .join(spread.id.to_string());
+                assert!(!collection.join(shard).exists(), "Shard {at} opened on B");
+            }
+            let (status, got) = call(&b.api, "GET", &document(&key(kept)), "").await;
+            assert_eq!(status, StatusCode::OK, "{got}");
+            let search = format!("{COLLECTIONS}/articles/search");
+            let (status, found) = call(&b.api, "POST", &search, r#"{"top_k": 3}"#).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{found}");
+            assert_eq!(found["error"]["code"], "shard_unavailable", "{found}");
+        })
+    };
+    unavailable(&b);
+    stop(b);
+    let b = node(dirs[1].path(), &network);
+    unavailable(&b);
+
+    // The way out: dropping the Collection, which frees its name.
+    let path = format!("{COLLECTIONS}/articles");
+    let dropping = rt.block_on(call(&b.api, "DELETE", &path, ""));
+    assert_eq!(dropping.0, StatusCode::ACCEPTED, "{}", dropping.1);
+    let start = Instant::now();
+    while b.coordinator.catalog().collection(1, "articles").is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the drop finishes"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rt.block_on(create(&b, "articles")), StatusCode::CREATED);
+}
+
 /// A Node's Catalog alone, on `network`, holding the tests' cluster key.
 fn store(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>) -> CatalogStore {
     let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));

@@ -9,7 +9,7 @@
 //! it, refuses it, naming its Catalog version (section 6.1); a search's clauses, rerank, rescore
 //! and fetch carry each Shard's, and are refused by a Node that does not hold an in-sync Replica
 //! of it there.
-use crate::catalog::{Catalog, CatalogStore, CollectionState, ShardRange};
+use crate::catalog::{CatalogStore, CollectionState, ShardRange};
 use crate::coordinator::{fenced, holds_in_sync, holds_primary, ApiError};
 use crate::file_copy::Offered;
 use crate::host::{CollectionHost, ShardHost};
@@ -627,7 +627,7 @@ impl ShardService {
         &self,
         identity: ShardIdentity,
         primary_term: u64,
-        holds: fn(&Catalog, &ShardRange, Uuid) -> bool,
+        holds: fn(&ShardRange, Uuid) -> bool,
     ) -> Result<Arc<ShardHost>, ApiError> {
         let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
         let (catalog, here) = (store.snapshot(), store.id());
@@ -636,7 +636,7 @@ impl ShardService {
             c.id.as_u128() == identity.collection_id && c.state == CollectionState::Active
         });
         let s = active.and_then(|c| c.shards.iter().find(|s| s.shard_id == identity.shard_id));
-        match s.is_some_and(|s| s.primary_term == primary_term && holds(&catalog, s, here)) {
+        match s.is_some_and(|s| s.primary_term == primary_term && holds(s, here)) {
             true => self.shard(identity),
             false => Err(ApiError::Misrouted(catalog.version)),
         }

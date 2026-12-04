@@ -249,10 +249,11 @@ impl Coordinator {
     /// Move's source once the Catalog retires it, an aborted Move's destination, or what a cut
     /// left of either. A Shard whose Move's thread still runs here is left to that thread, which
     /// runs this once it stops writing there ([`move_here`]). A step that fails is taken up again
-    /// at the next reconcile of `c`, or at the next start. A Node alone in its Catalog holds every
-    /// Shard.
+    /// at the next reconcile of `c`, or at the next start. A Node alone in its Catalog too
+    /// ([`holds_primary`]).
     ///
     /// [`move_here`]: super::bootstrap::move_here
+    /// [`holds_primary`]: super::holds_primary
     pub(super) fn retire(&self, c: &Collection) {
         let here = self.node_id();
         let moving = lock(&self.bootstraps);
@@ -262,7 +263,7 @@ impl Coordinator {
             .filter(|s| !(moving.values()).any(|r| r.collection == c.id && r.shard == *s))
             .collect();
         drop(moving);
-        if self.catalog.snapshot().nodes.len() < 2 || gone.is_empty() {
+        if gone.is_empty() {
             return;
         }
         if let Err(cause) = self.remove_replicas(c, &gone) {
