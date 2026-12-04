@@ -219,7 +219,12 @@ fn a_data_directory_of_before_keeps_its_collections_and_is_converted_once() {
     for name in ["node-id", "raft-log", "raft-snapshot"] {
         let _ = std::fs::remove_file(dir.path().join(name));
     }
-    let mut json = serde_json::to_value(&*catalog).unwrap();
+    // Nor Nodes, nor Placements.
+    let mut before = (*catalog).clone();
+    for s in before.collections.iter_mut().flat_map(|c| &mut c.shards) {
+        (s.placement, s.primary_replica, s.in_sync) = Default::default();
+    }
+    let mut json = serde_json::to_value(&before).unwrap();
     json.as_object_mut().unwrap().remove("nodes");
     let json = serde_json::to_vec(&json).unwrap();
     let mut file = format!("{:08x}\n", crc32c::crc32c(&json)).into_bytes();
@@ -228,7 +233,12 @@ fn a_data_directory_of_before_keeps_its_collections_and_is_converted_once() {
 
     let (coordinator, router) = open(dir.path());
     assert_eq!(coordinator.not_open(), []);
-    assert_eq!(coordinator.catalog().collections, catalog.collections);
+    // Its Collections, placed on the Node the conversion records.
+    let mut placed = catalog.collections.clone();
+    for s in placed.iter_mut().flat_map(|c| &mut c.shards) {
+        s.place(coordinator.node_id());
+    }
+    assert_eq!(coordinator.catalog().collections, placed);
     assert!(!dir.path().join("catalog-000001").exists());
     rt.block_on(async {
         let articles = format!("{COLLECTIONS}/articles");
