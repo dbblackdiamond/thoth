@@ -1746,3 +1746,117 @@ fn two_nodes_saturating_each_other_answer_429_at_once_and_local_shards_take_one_
         assert_eq!(*counted.lock().unwrap(), BTreeMap::new());
     }
 }
+
+/// One Engine search turn, whose Packs seal within a moment: by default 4 places in the search
+/// cap for each Node of the cluster.
+fn one_turn(config: &mut Config) {
+    searchable(config);
+    config.engine.cpu.max_searching_cores = 1;
+}
+
+/// [`one_turn`], 6 places per search turn.
+fn six_per_turn(config: &mut Config) {
+    one_turn(config);
+    config.server.searches_per_search_turn = 6;
+}
+
+/// [`one_turn`], a search cap of 5 whatever the Nodes.
+fn five_searches(config: &mut Config) {
+    one_turn(config);
+    config.server.max_searches_in_flight = 5;
+}
+
+#[test]
+fn by_default_a_node_of_three_holds_three_times_the_searches_of_a_single_node_and_refuses_none_of_them(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), one_turn);
+    created(&nodes[0], &articles(3).to_string());
+    let catalog = same(&nodes);
+    // A Shard on each Node: a search through A sends B and C a round.
+    let c = catalog.collection(1, "articles").unwrap();
+    for node in &nodes {
+        let id = Some(node.coordinator.node_id());
+        assert!(c.shards.iter().any(|s| s.primary_replica == id), "{c:?}");
+    }
+    let body = batch(0..30).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[1].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 30);
+
+    let counted: Vec<_> = nodes.iter().map(|n| rounds(&network, n)).collect();
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let text = json!({ "text": { "query": "search" }, "top_k": 30 });
+    counted[1].held.send_replace(true);
+    runtime().block_on(async {
+        // 12 searches through A, 3 times a single Node's 4 places: each holds a place at A, and
+        // its round at B one at B, kept there. A search refused would answer at once.
+        let searches: Vec<_> = (0..12)
+            .map(|_| {
+                let (api, path, body) = (a.api.clone(), search_path("articles"), text.to_string());
+                tokio::spawn(async move { call(&api, "POST", &path, &body).await })
+            })
+            .collect();
+        let start = Instant::now();
+        while counted[1].holding.load(Ordering::SeqCst) < 12 {
+            let answered = searches.iter().position(|s| s.is_finished());
+            assert_eq!(answered, None, "a search answered while B holds its round");
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "B holds the rounds"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let refusals: Vec<_> = (counted.iter())
+            .map(|c| c.refused.load(Ordering::SeqCst))
+            .collect();
+        assert_eq!(refusals, [0, 0, 0]);
+        // Every place of A and of B held: one more search through either is refused at once.
+        refused(a, &text).await;
+        refused(b, &text).await;
+        counted[1].held.send_replace(false);
+        for search in searches {
+            let (status, found) = search.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(pks(&found).len(), 30);
+        }
+    });
+}
+
+#[test]
+fn the_default_search_cap_follows_the_nodes_as_they_join_and_leave_and_an_explicit_one_stays() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let up = |at: usize, tune: fn(&mut Config)| {
+        tuned(Arc::new(RealFs), dirs[at].path(), &network, deadline, tune)
+    };
+    let nodes = [up(0, one_turn), up(1, six_per_turn), up(2, five_searches)];
+    let caps = |nodes: &[Node]| -> Vec<usize> {
+        let nodes = nodes.iter();
+        nodes.map(|n| n.coordinator.search_cap()).collect()
+    };
+    // Each alone: 4 places per search turn, or 6, or its explicit cap.
+    assert_eq!(caps(&nodes), [4, 6, 5]);
+    let address = nodes[0].coordinator.node_id().to_string();
+    let join = |node: &Node| {
+        let joined = runtime().block_on(node.coordinator.join(address.clone()));
+        joined.unwrap();
+    };
+    join(&nodes[1]);
+    same(&nodes[..2]);
+    assert_eq!(caps(&nodes), [8, 12, 5]);
+    join(&nodes[2]);
+    same(&nodes);
+    assert_eq!(caps(&nodes), [12, 18, 5]);
+    // C leaves: drained, then removed.
+    let c = nodes[2].coordinator.node_id();
+    runtime().block_on(async {
+        nodes[0].coordinator.drain(c, true).await.unwrap();
+        nodes[0].coordinator.remove(c).await.unwrap();
+    });
+    let catalog = same(&nodes[..2]);
+    assert!(catalog.removed.contains(&c));
+    assert_eq!(caps(&nodes[..2]), [8, 12]);
+}
