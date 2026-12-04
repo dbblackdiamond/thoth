@@ -641,7 +641,8 @@ cargo build --release -p thoth-bench --bin search-load
   --set "$SET" --mode hybrid --users 8 --duration 60s --json load-hybrid-8.json
 ```
 
-Flags: `--url`, `--key-file` (a management key on its first line), `--set`, `--mode
+Flags: `--url` (several, comma-separated, such as a cluster's Nodes, are searched in turn, each
+checked by a first search; thoth-ng-yyyx.25), `--key-file` (a management key on its first line), `--set`, `--mode
 bm25|vector|hybrid`, `--users`, `--duration` (`60s`, `2m`), and optionally `--cycle` (`1s`,
 below), `--warmup` (`0s`, below), `--tenant` (`default`), `--collection` (`bench`), `--top-k` (10),
 `--nprobe` (absent: the Server's default width), `--seed` (42), and `--json <out.json>`.
