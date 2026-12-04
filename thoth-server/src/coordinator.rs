@@ -568,13 +568,6 @@ impl Coordinator {
         Ok(coordinator)
     }
 
-    /// Whether `catalog` places an open Replica of Shard `s` on this Node
-    /// ([`ShardRange::hosted_on`]). A Node alone in its Catalog holds every Shard, whatever its
-    /// Placement names.
-    fn here(&self, catalog: &Catalog, s: &ShardRange) -> bool {
-        catalog.nodes.len() < 2 || s.hosted_on(self.catalog.id())
-    }
-
     /// The directory of Shard `shard` of Collection `id` on this Node.
     fn shard_root(&self, id: Uuid, shard: u32) -> std::path::PathBuf {
         let collections = self.server.data_dir.join("collections");
@@ -1043,8 +1036,9 @@ impl Coordinator {
     }
 
     /// Realigns the Shards hosted here, then opens and hosts beside them each one the Catalog
-    /// places here that is not hosted yet: a Move's destination's once the Catalog records its
-    /// copy.
+    /// places here that is not hosted yet ([`ShardRange::hosted_on`]): a Move's destination's
+    /// once the Catalog records its copy. A Node alone in its Catalog opens no other
+    /// ([`holds_primary`]).
     fn open_placed(&self, c: &Collection) {
         let hosted = lock(&self.hosts).get(&c.id).cloned();
         if let Some(host) = hosted {
@@ -1056,7 +1050,7 @@ impl Coordinator {
             (hosted.iter().flat_map(|h| &h.shards)).any(|h| h.identity.shard_id == s.shard_id)
         };
         let placed: Vec<_> = (c.shards.iter().enumerate())
-            .filter(|(_, s)| self.here(&catalog, s) && !open(s))
+            .filter(|(_, s)| s.hosted_on(self.node_id()) && !open(s))
             .collect();
         if placed.is_empty() {
             return;

@@ -99,13 +99,12 @@ impl Coordinator {
         let Some(host) = lock(&self.hosts).get(&c.id).cloned() else {
             return;
         };
-        let catalog = self.catalog.snapshot();
         for shard in &host.shards {
             let shard_id = shard.identity.shard_id;
             let Some(s) = c.shards.iter().find(|s| s.shard_id == shard_id) else {
                 continue;
             };
-            let Err(cause) = self.hold_move(&catalog, s, &shard.shard) else {
+            let Err(cause) = self.hold_move(s, &shard.shard) else {
                 continue;
             };
             tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard_id, cause, "the Shard is not held as its Move asks");
@@ -130,14 +129,14 @@ impl Coordinator {
     /// its source lost: it would act under its source's Primary term; a promotion names it under
     /// one of its own (`aborts.rs`). A Primary term is never lowered. Every pin no Move from here
     /// names is released.
-    fn hold_move(&self, catalog: &Catalog, s: &ShardRange, shard: &Shard) -> Result<(), String> {
+    fn hold_move(&self, s: &ShardRange, shard: &Shard) -> Result<(), String> {
         let here = self.node_id();
         let moving = s.moving.as_ref().filter(|m| m.source == here);
         let copy = (s.moving.as_ref()).is_some_and(|m| m.destination == here)
             && s.primary_replica != Some(here);
         let held = shard.replica();
         let fenced = moving.is_some() && held.primary_term > s.primary_term;
-        let leads = holds_primary(catalog, s, here) && !fenced && !copy;
+        let leads = holds_primary(s, here) && !fenced && !copy;
         let replica = leads.then(|| ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: s.primary_term.max(held.primary_term),
