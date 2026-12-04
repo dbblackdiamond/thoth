@@ -2624,6 +2624,19 @@ mod tests {
         rt.block_on(call(&routers(node).1, key, ("POST", &path), Value::Null))
     }
 
+    /// A process at a Node's cluster address that answers every op as the Node `node`.
+    fn answering_as(node: Uuid) -> Handler {
+        let mut answer = Vec::new();
+        let progress = ShardResponse::MoveProgress {
+            progress: 0,
+            held: None,
+            appended_at_ms: None,
+            node: Some(node),
+        };
+        ciborium::into_writer(&Ok::<_, ApiError>(progress), &mut answer).unwrap();
+        Arc::new(move |_| Box::pin(std::future::ready(answer.clone())))
+    }
+
     /// [`moving`], and a third Node joined: three voters, so that a Leader is elected without A.
     fn moving_with_a_third(
         dirs: &[tempfile::TempDir],
@@ -2871,6 +2884,7 @@ mod tests {
 
         // A down, as the Leader counts it, and a process at its address that answers, then one
         // that takes the connection and does not answer: refused, A runs.
+        let a_id = a.node_id();
         let address = cut_off(a, &network, [&b, &third]);
         let cut = SystemTime::now();
         let unchanged = third.catalog().collections[0].shards[0].clone();
@@ -2897,6 +2911,16 @@ mod tests {
             b.service.shard(identity).unwrap().shard.replica(),
             secondary
         );
+
+        // A answering as itself: refused. Another Node answering at its address, as a pod
+        // recreated at its name on an empty volume: A is lost, and the call answers.
+        network.keyed(key).serve(&address, answering_as(a_id));
+        refused(both(Some(MANAGEMENT), m.id), "runs (it answers)");
+        network
+            .keyed(key)
+            .serve(&address, answering_as(Uuid::now_v7()));
+        let (status, asked) = ask_promote(&rt, &third, Some(MANAGEMENT), m.id);
+        assert_eq!(status, StatusCode::OK, "{asked}");
 
         // No connection reaches A: asked, the call answers the Seq B holds and when B last
         // appended a part of A's log, before A was cut off, and changes nothing.
@@ -3176,7 +3200,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_is_refused_changing_nothing_while_a_copy_of_the_shard_may_live_a_move_of_it_is_listed_or_its_node_is_draining(
+    fn a_reset_is_refused_changing_nothing_while_a_copy_may_live_and_a_lost_node_whose_shards_are_reset_is_removed(
     ) {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -3243,6 +3267,8 @@ mod tests {
         let echo: Handler = Arc::new(|request| Box::pin(async move { request }));
         network.keyed(key).serve(&address, echo);
         refused(both(Some(MANAGEMENT), at, idb), "runs (it answers)");
+        network.keyed(key).serve(&address, answering_as(ida));
+        refused(both(Some(MANAGEMENT), at, idb), "runs (it answers)");
         let silent: Handler = Arc::new(|_| Box::pin(std::future::pending()));
         network.keyed(key).serve(&address, silent);
         network.set_wait(Some(Duration::from_secs(1)));
@@ -3250,9 +3276,11 @@ mod tests {
         refused(silent, "was reached and did not answer");
         network.set_wait(None);
 
-        // No connection reaches A: asked, the call answers what it would make, and changes
-        // nothing.
-        network.stop(&address);
+        // Another Node answers at A's address, as a pod recreated at its name on an empty
+        // volume: A is lost. Asked, the call answers what it would make, and changes nothing.
+        network
+            .keyed(key)
+            .serve(&address, answering_as(Uuid::now_v7()));
         let versions = || [&b, &third].map(|n| n.catalog().version);
         let before = versions();
         let made = |a: &Value| (a["reset"].clone(), a["lost"].clone(), a["node"].clone());
@@ -3272,6 +3300,28 @@ mod tests {
         let replica = placed_alone(&[&b, &third], &b, (&c, term + 1), "reset");
         reset_empty(&replica, &pks, term + 1, "reset");
         drop(replica);
+
+        // No connection reaches A: its other Shard reset onto the third Node, no Placement names
+        // A, which the cluster's voters, a majority without it, then remove.
+        network.stop(&address);
+        let other = (c.id, c.shards[1].shard_id);
+        let (status, answer) = reset(
+            &rt,
+            &third,
+            Some(MANAGEMENT),
+            other,
+            (third.node_id(), true),
+        );
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        rt.block_on(third.drain(ida, true)).unwrap();
+        rt.block_on(third.remove(ida)).unwrap();
+        eventually("A is removed", || {
+            [&b, &third].iter().all(|n| {
+                let catalog = n.catalog();
+                !catalog.nodes.contains_key(&ida) && catalog.removed.contains(&ida)
+            })
+        });
+        assert!(b.not_open().is_empty() && third.not_open().is_empty());
         stop(third);
         stop(b);
     }
