@@ -259,8 +259,9 @@ applies. In addition:
 ### Mechanism (D)
 
 - **Admission.** A Server admits `server.max_searches_in_flight` searches. The default is 4 ×
-  `cpu.max_searching_cores`, and that defaults to 30% of the cores: 3 on 12, so 12 in flight
-  (`thoth-server/src/coordinator.rs`). It refuses the next search with 429 at once. The Engine
+  `cpu.max_searching_cores` (`server.searches_per_search_turn`), and that defaults to 30% of
+  the cores: 3 on 12, so 12 in flight; in a cluster, that times the Nodes
+  (`thoth-server/src/coordinator/search.rs`). It refuses the next search with 429 at once. The Engine
   runs `max_searching_cores` searches at a time, each sharing its work with
   `cpu.rerank_readers` threads (70% of the cores: 8 on 12).
 - **Text (bm25).** The postings are read with plain positioned reads straight from the Segment

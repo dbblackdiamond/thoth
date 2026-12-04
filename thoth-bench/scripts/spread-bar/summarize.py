@@ -130,7 +130,7 @@ def render(r):
         f"- read caches: each of the {n} Nodes {p['MEM_SCALE']}x the engine defaults, the one Node "
         f"{int(p['MEM_SCALE']) * n}x; engine search turns (30% of cores, at least 1): one Node "
         f"{turns(p['ONE_CORES'])}, each spread Node {turns(p['SPREAD_CORES'].split()[0])}; "
-        f"max_searches_in_flight {p['IN_FLIGHT']} (0: 4 x the turns) on every Node; "
+        f"max_searches_in_flight {p['IN_FLIGHT']} (0: 4 x the turns x the Nodes) on every Node; "
         f"load generator: {p['LOAD_CORES'] or 'not pinned'}"
         f"{', remote (' + p['SRV_SSH'] + ')' if p['SRV_SSH'] else ', this host'}",
         f"- ingest and recall through Node 1; searches sent to every Node in turn (search-load "

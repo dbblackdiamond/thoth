@@ -129,7 +129,7 @@ The Server reads `/etc/thoth/thoth-server.yaml` at start (the image's copy is
      management_key_file: /etc/thoth/keys/management.keys
      document_key_file: /etc/thoth/keys/document.keys
      request_deadline: 60s         # default 30s; a call still running then is answered 504
-     max_searches_in_flight: 64    # default 0: 4 x the engine's searching cores; one more is 429
+     max_searches_in_flight: 64    # default 0: 4 x the engine's searching cores x the Nodes; one more is 429
    ```
 
 3. Run with it: the usual command plus a third `-v`. In compose, uncomment the third volume
