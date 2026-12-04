@@ -1,3 +1,18 @@
+# thoth-join: the cluster port of the ready pods, which are all members, for join.sh to join a
+# new pod's Node through. Only for that: each Node is reached at its own name (services.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: thoth-join
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: thoth
+  ports:
+    - name: cluster
+      port: 8082
+      targetPort: cluster
+---
 # At most one pod evicted at a time (a node drain): of 3 voters, two down leave no majority, and
 # each pod down takes its Shards with it. Scaling down and a deleted pod are not evictions.
 apiVersion: policy/v1

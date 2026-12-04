@@ -1,20 +1,15 @@
-# Run by each pod's `join` container (statefulset.yaml; docs/kubernetes.md, "A cluster of several
-# Nodes"). Once this pod's Server has started, it makes the Node a member of the cluster:
-# - a Node already in a cluster of several Nodes does nothing: restarted on its volume, it
-#   rejoins by itself, whichever pods are up;
-# - any other pod on an empty volume joins pod 0's cluster (POST /cluster/join);
-# - pod 0 on an empty volume starts the cluster, unless pod 1 lists a cluster of several Nodes
-#   (pod 0's volume was lost): it then joins that one, as a new Node, which the cluster refuses
-#   while it lists the old one at pod 0's address (docs/kubernetes.md, "A Node lost for good").
+# Run by each pod's `join` container (statefulset.yaml; docs/kubernetes.md, "How a pod joins").
+# Once this pod's Server has started, it makes the Node a member of the cluster. A new Server's
+# Catalog is at version 0; a join, a create or any other change moves it on.
+# - A Node past version 0 does nothing: a member restarted on its volume rejoins by itself,
+#   whichever pods are up, and a Server of the base keeps its Collections as the first Node.
+# - Pod 0 starts a new cluster when no ready pod answers past version 0 (thoth-admin).
+# - Any other pod joins through thoth-join, the cluster port of the ready pods, all members: so
+#   never a pod that is itself waiting to join, as pod 0 back on an empty volume, which the
+#   cluster refuses while it lists the old Node at its address.
 # Each failure is logged once (`kubectl logs <pod> -c join`) and retried for 5 minutes; then it
 # exits 1, and the container restarts to try again.
 set -u
-pod=$(hostname)                         # thoth-2
-fqdn=$(hostname -f)                     # thoth-2.thoth-headless.thoth.svc.cluster.local
-first=${pod%-*}-0
-peer=$first
-[ "$pod" = "$first" ] && peer=${pod%-*}-1
-peer=$peer.${fqdn#*.}
 key=$(grep -m1 . /etc/thoth/keys/management.keys)
 deadline=$(($(date +%s) + 300))
 
@@ -27,21 +22,22 @@ retry() {
   [ "$(date +%s)" -lt "$deadline" ] || exit 1
   sleep 2
 }
-# The Nodes listed in the Node listing `$1`.
-count() { printf %s "$1" | grep -o '"id":' | wc -l; }
+# The Catalog version of the Node listing at `$1`, 0 if it does not answer.
+version() {
+  v=$(curl -sf --max-time 5 "$1/cluster/nodes" | grep -o '"version":[0-9]*' | cut -d: -f2)
+  echo "${v:-0}"
+}
 
-until listing=$(curl -sf --max-time 5 http://127.0.0.1:8081/cluster/nodes); do
+until curl -sf --max-time 5 -o /dev/null http://127.0.0.1:8081/cluster/nodes; do
   retry "waiting for this pod's Server to start"
 done
-[ "$(count "$listing")" -gt 1 ] && exit 0
-if [ "$pod" = "$first" ]; then
-  listing=$(curl -sf --max-time 5 "http://$peer:8081/cluster/nodes") || exit 0
-  [ "$(count "$listing")" -gt 1 ] || exit 0
-fi
+[ "$(version http://127.0.0.1:8081)" -gt 0 ] && exit 0
+pod=$(hostname)
+[ "$pod" = "${pod%-*}-0" ] && [ "$(version http://thoth-admin:8081)" -eq 0 ] && exit 0
 while :; do
   answer=$(curl -s --max-time 60 -w ' %{http_code}' -X POST \
     -H "authorization: Bearer $key" -H 'content-type: application/json' \
-    -d "{\"address\":\"$peer:8082\"}" http://127.0.0.1:8081/cluster/join)
+    -d '{"address":"thoth-join:8082"}' http://127.0.0.1:8081/cluster/join)
   case $answer in *" 200") exit 0 ;; esac
-  retry "joining $peer:8082: $answer"
+  retry "joining through thoth-join:8082: $answer"
 done
