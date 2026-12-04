@@ -239,6 +239,18 @@ mod tests {
         network: &Arc<InMemoryNetwork>,
         tap: &Arc<Tap>,
     ) -> Arc<Coordinator> {
+        open_tapped_as(fs, dir, network, tap, NEVER)
+    }
+
+    /// [`open_tapped`]; while it leads, a Move whose destination makes no progress for `stall`
+    /// is abandoned.
+    fn open_tapped_as(
+        fs: Arc<dyn Fs>,
+        dir: &Path,
+        network: &Arc<InMemoryNetwork>,
+        tap: &Arc<Tap>,
+        stall: Duration,
+    ) -> Arc<Coordinator> {
         let key = Some(blake3::hash(b"cluster-key"));
         let tapped = Tapped(network.keyed(key), Arc::clone(tap));
         let cluster = Cluster {
@@ -250,6 +262,7 @@ mod tests {
         // Node holds it 1 s.
         let mut config = config(dir);
         config.server.ingest_wait = Duration::from_secs(10);
+        config.server.move_stall_timeout = stall;
         Coordinator::open_in(fs, &config, cluster, None).unwrap()
     }
 
@@ -675,9 +688,9 @@ mod tests {
     /// A Batch of Shard 0 acknowledged: its Op id, its mutations and the Ack.
     type Acked = (Vec<u8>, Vec<RecordBody>, Appended);
 
-    /// A Move's two Nodes. A leads and holds both Shards of `notes`, abandoning a Move that makes
-    /// no progress for `stall`; B, its calls to A through `tap`, has joined; each Node's files go
-    /// through its `fs`. Shard 0 holds `pks`, three Batches written on A, one deleting, each
+    /// A Move's two Nodes. A leads and holds both Shards of `notes`; B, its calls to A through
+    /// `tap`, has joined, and abandons, while it leads, a Move that makes no progress for
+    /// `stall`; each Node's files go through its `fs`. Shard 0 holds `pks`, three Batches written on A, one deleting, each
     /// acknowledged; A has sealed and indexed them, and holds a fourth in its log.
     struct Moving {
         rt: tokio::runtime::Runtime,
@@ -699,11 +712,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let a = open_as(fs_a, dirs[0].path(), network, stall);
+        let a = open_as(fs_a, dirs[0].path(), network, NEVER);
         let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
         let decl = serde_json::from_value(decl).unwrap();
         rt.block_on(a.create_collection("default", decl)).unwrap();
-        let b = open_tapped(fs, dirs[1].path(), network, tap);
+        let b = open_tapped_as(fs, dirs[1].path(), network, tap, stall);
         rt.block_on(b.join(a.node_id().to_string())).unwrap();
         let c = a.catalog().collection(1, "notes").unwrap().clone();
         let on = |at: usize| -> Vec<String> {
@@ -2409,5 +2422,93 @@ mod tests {
         abandoned(&rt, [&a, &b], &c, (m.id, term + 2), what);
         stop(b);
         stop(a);
+    }
+
+    /// Starts a Move of Shard 0 of `c` from A to B, its hand-over held so that it stays at its
+    /// catch-up, and returns it once B holds its Replica.
+    fn at_catch_up(
+        rt: &tokio::runtime::Runtime,
+        [a, b]: [&Arc<Coordinator>; 2],
+        c: &Collection,
+        tap: &Tap,
+    ) -> Move {
+        tap.hand_over_held.store(true, Ordering::SeqCst);
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        let m = listed(a).unwrap();
+        eventually("B catches up", || {
+            phase(a, c, 0) == "catch_up" && b.service.shard(c.identity(0)).is_ok()
+        });
+        m
+    }
+
+    /// Checks, for four times `stall`, that B's Catalog lists Move `m` of Shard 0 of `c` at its
+    /// catch-up and that B holds its Replica.
+    fn kept(b: &Coordinator, c: &Collection, m: &Move, stall: Duration, what: &str) {
+        let since = Instant::now();
+        while since.elapsed() < stall * 4 {
+            let step = listed(b).filter(|l| l.id == m.id).map(|l| l.step);
+            assert_eq!(step, Some(MoveStep::CatchUp), "{what}");
+            assert!(b.service.shard(c.identity(0)).is_ok(), "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_move_at_its_catch_up_whose_source_is_down_past_the_stall_timeout_keeps_its_destination_s_copy(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let stall = Duration::from_secs(1);
+        let Moving { rt, a, b, c, .. } = moving(&dirs[..2], &network, fs, &tap, stall);
+        // A third Node joins, abandoning a stalled Move as B does: three voters, so a Leader is
+        // elected without A.
+        let third = open_as(Arc::new(RealFs), dirs[2].path(), &network, stall);
+        rt.block_on(third.join(a.node_id().to_string())).unwrap();
+        eventually("three voters", || {
+            a.catalog().nodes.values().filter(|n| n.voter).count() == 3
+        });
+        let m = at_catch_up(&rt, [&a, &b], &c, &tap);
+        // A, the source, goes down: B or the third Node leads and counts it down, and B keeps
+        // its copy.
+        let ida = a.node_id();
+        stop(a);
+        eventually("another Node leads", || {
+            [&b, &third].iter().all(|n| {
+                let leader = n.catalog.leader();
+                leader.is_some_and(|l| l != ida)
+            })
+        });
+        kept(&b, &c, &m, stall, "its source down");
+        stop(third);
+        stop(b);
+    }
+
+    #[test]
+    fn a_move_at_its_catch_up_whose_source_is_lost_for_good_keeps_its_destination_s_copy_once_the_destination_is_recovered(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let stall = Duration::from_secs(1);
+        let Moving { rt, a, b, c, .. } = moving(&dirs, &network, fs, &tap, stall);
+        let m = at_catch_up(&rt, [&a, &b], &c, &tap);
+        // A, the source and the only voter, is lost for good: B, recovered the only voter, leads
+        // a cluster A has left, and keeps its copy.
+        let ida = a.node_id();
+        let address = a.catalog().nodes[&ida].addr.cluster.clone().unwrap();
+        stop(a);
+        network.stop(&address);
+        let lost = BTreeSet::from([ida]);
+        eventually("B is recovered", || {
+            rt.block_on(b.recover(lost.clone(), true)).is_ok()
+        });
+        eventually("B leads", || b.catalog.leader() == Some(b.node_id()));
+        assert!(!b.catalog().nodes.contains_key(&ida));
+        kept(&b, &c, &m, stall, "its source lost for good");
+        stop(b);
     }
 }

@@ -1,5 +1,6 @@
 //! Abandoning a Move (clustering design section 8): by an operator's call, or by the Leader once
-//! the Move's destination has made no progress for `server.move_stall_timeout`. Either way one
+//! the Move's destination has made no progress for `server.move_stall_timeout`, which at the
+//! catch-up runs only while the source is up: the copy may be the Shard's only one. Either way one
 //! Catalog change ([`Change::AbortMove`]) takes the destination out of the Shard's Placement and
 //! the Move off the Shard, its source the Primary Replica again, at the catch-up under a Primary
 //! term two above, past the one its hand-over may have taken. Then each Node's reconcile cleans
@@ -114,8 +115,13 @@ impl Coordinator {
     /// One look, on the Leader: asks the destination of each Move listed before its hand-over
     /// how far it has gone, waiting at most `wait`, and abandons each whose answer has not
     /// changed, or which has not answered, for `server.move_stall_timeout` since this Node first
-    /// saw it ([`Seen`]).
+    /// saw it ([`Seen`]). The clock of a Move at its catch-up whose source is down, or out of
+    /// the cluster, starts afresh at each look: its destination holds the whole Shard but the
+    /// source's tail, which may be the Shard's only copy.
     fn look_for_stalls(&self, rt: &tokio::runtime::Runtime, wait: Duration, seen: &mut Seen) {
+        let Some(down) = self.catalog.down_here() else {
+            return;
+        };
         let catalog = self.catalog.snapshot();
         let mut watched = BTreeSet::new();
         let active = catalog.collections.iter();
@@ -133,6 +139,10 @@ impl Coordinator {
             let (last, since) = seen.entry(move_id).or_insert((progress, now));
             if progress.is_some() && progress != *last {
                 (*last, *since) = (progress, now);
+            }
+            let gone = down.contains(&m.source) || !catalog.nodes.contains_key(&m.source);
+            if m.step == MoveStep::CatchUp && gone {
+                *since = now;
             }
             let stalled = now.duration_since(*since);
             if stalled < self.server.move_stall_timeout {
