@@ -269,6 +269,9 @@ mod tests {
         let mut config = config(dir);
         config.server.ingest_wait = Duration::from_secs(10);
         config.server.move_stall_timeout = stall;
+        if let pace @ 1.. = tap.pace.load(Ordering::SeqCst) {
+            config.server.move_bytes_per_second = pace;
+        }
         Coordinator::open_in(fs, &config, cluster, None).unwrap()
     }
 
@@ -324,8 +327,13 @@ mod tests {
         /// Each part of a Move's log comes this many milliseconds late.
         ship_late: AtomicU64,
         /// How far each part of a Move's log left the destination behind the source's end when
-        /// it was read, in Seqs.
-        behind: Mutex<Vec<u64>>,
+        /// it was read, in Seqs, and whether a hand-over was asked before it.
+        behind: Mutex<Vec<(u64, bool)>>,
+        /// Whether a Move's hand-over was asked.
+        handing_over: AtomicBool,
+        /// The Node that opens tapped paces its Moves so, in bytes a second, if set
+        /// (`server.move_bytes_per_second`).
+        pace: AtomicU64,
     }
 
     /// A Node's side of the network, its calls to the others through a [`Tap`].
@@ -379,6 +387,9 @@ mod tests {
                 let to = to.to_owned();
                 return Box::pin(async move { Err(CallError::Unreachable(to)) });
             }
+            if hand_over {
+                tap.handing_over.store(true, Ordering::SeqCst);
+            }
             let (answer, asked) = (self.0.call(to, request), Instant::now());
             Box::pin(async move {
                 let mut answer = answer.await?;
@@ -409,7 +420,11 @@ mod tests {
                             (at, last) = (&at[len..], Some(r.seq));
                         }
                         if let Some(last) = last {
-                            tap.behind.lock().unwrap().push(end.saturating_sub(last));
+                            let after = tap.handing_over.load(Ordering::SeqCst);
+                            tap.behind
+                                .lock()
+                                .unwrap()
+                                .push((end.saturating_sub(last), after));
                         }
                     }
                 }
@@ -1894,11 +1909,73 @@ mod tests {
             (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
         });
         tap.ship_late.store(0, Ordering::SeqCst);
-        let behind = tap.behind.lock().unwrap().clone();
+        let behind: Vec<u64> = tap.behind.lock().unwrap().iter().map(|b| b.0).collect();
         assert!(behind.iter().max() > behind.first(), "{behind:?}");
         let checked = (&c, &pks[..], &acked[..]);
         let what = "a Move outrun by its source's writes";
         ended_on_b(&rt, [&a, &b], checked, (&before, through), what);
+        let written: Vec<Live> = writers.into_iter().flat_map(|w| w.stop().0).collect();
+        holds_written(&rt, &b, &written, what);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_paced_move_copies_at_its_pace_and_hands_over_under_writes_holding_every_one_acknowledged()
+    {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        // B reads 32 KiB a second from A, which takes the clients' writes slower than that.
+        const PACE: u64 = 32 << 10;
+        tap.pace.store(PACE, Ordering::SeqCst);
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs, &network, fs, &tap, NEVER);
+        let (before, through) = held_by_a(&a, &c, &pks);
+        let writers = [&a, &b].map(|node| {
+            let name = format!("via-{}", node.node_id());
+            Writer::start(node, (&c, 0), (&name, 0))
+        });
+        writers.iter().for_each(|w| w.wrote_at("before"));
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        // Each byte B reads counts as progress, so a paced copy is not taken for a stalled one.
+        let m = listed(&a).unwrap();
+        eventually("B counts the bytes it reads", || {
+            b.move_progress(m.id) > 1 << 10
+        });
+        let checked = (&c, &pks[..], &acked[..]);
+        let what = "a paced Move under writes";
+        ended_on_b(&rt, [&a, &b], checked, (&before, through), what);
+
+        // The files went at the pace: between the first chunk asked and the last, it let all
+        // but the last one's bytes go, the keyspaces' parts taking their turns besides.
+        let files = tap.exported.lock().unwrap().clone().unwrap().files;
+        let bytes: u64 = files.iter().map(|f| f.len).sum();
+        let largest = files.iter().map(|f| f.len).max().unwrap();
+        let spans = tap.spans.lock().unwrap().clone();
+        let first = spans.iter().map(|s| s.1).min().unwrap();
+        let last = spans.iter().map(|s| s.1).max().unwrap();
+        let paced = Duration::from_secs_f64((bytes - largest) as f64 / PACE as f64);
+        // Less the first call's wake-up, later than its turn.
+        let paced = paced.saturating_sub(Duration::from_millis(50));
+        assert!(
+            last - first >= paced,
+            "{:?} for {bytes} bytes",
+            last - first
+        );
+        // The catch-up came within a part of A's end before the hand-over, which shipped the
+        // rest. (Writes that outrun the pace: `catch_up::tests`.)
+        let behind = tap.behind.lock().unwrap().clone();
+        let caught = (behind.iter()).rev().find(|b| !b.1).map(|b| b.0);
+        assert_eq!(caught, Some(0), "{behind:?}");
         let written: Vec<Live> = writers.into_iter().flat_map(|w| w.stop().0).collect();
         holds_written(&rt, &b, &written, what);
         stop(b);

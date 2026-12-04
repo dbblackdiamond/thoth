@@ -67,6 +67,9 @@ fn spawn_tuned(dir: tempfile::TempDir, cluster_key: &str, tuned: &str) -> Spawne
         lines if lines.is_empty() => lines,
         lines => format!("engine:\n{lines}"),
     };
+    let pace = std::env::var(MOVE_PACE).map_or(String::new(), |pace| {
+        format!("  move_bytes_per_second: {pace}\n")
+    });
     let config = format!(
         "{engine}server:
   data_dir: {d}
@@ -77,7 +80,7 @@ fn spawn_tuned(dir: tempfile::TempDir, cluster_key: &str, tuned: &str) -> Spawne
   document_key_file: {d}/document.keys
   cluster_key_file: {d}/cluster.key
   request_deadline: 5s
-"
+{pace}"
     );
     std::fs::write(dir.path().join("config.yaml"), config).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_thoth-server"))
@@ -478,6 +481,9 @@ const MOVE_DOCS: &str = "THOTH_MOVE_DOCS";
 /// The documents of each of its clients' writes during the Move, 10 unless set: raised, the
 /// writes may outrun the destination's catch-up.
 const MOVE_BATCH: &str = "THOTH_MOVE_BATCH";
+/// Every Server's `server.move_bytes_per_second`, as the configuration writes it (`0`, `32Mi`),
+/// its default unless set.
+const MOVE_PACE: &str = "THOTH_MOVE_BYTES_PER_SECOND";
 
 fn at_scale() -> bool {
     std::env::var_os(MOVE_DOCS).is_some()
@@ -769,9 +775,17 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
         quantile(&mut waits, 1.0),
         ms(longest.sent)
     );
+    // The bootstrap's export, which reads every file of the Shard unpaced, apart from its copy:
+    // the copy's last attempt took its parts' seconds before the catch-up.
+    let copying: f64 = (["keyspaces_s", "files_s", "log_s"].iter())
+        .map(|part| copy[part].as_f64().unwrap())
+        .sum();
+    let exported = caught - Duration::from_secs_f64(copying).min(caught - moved);
     let steps = [
         ("before the Move", None, Some(moved)),
         ("bootstrap", Some(moved), Some(caught)),
+        ("bootstrap's export", Some(moved), Some(exported)),
+        ("bootstrap's copy", Some(exported), Some(caught)),
         ("catch_up", Some(caught), Some(handed)),
         ("after the hand-over", Some(handed), None),
     ];
