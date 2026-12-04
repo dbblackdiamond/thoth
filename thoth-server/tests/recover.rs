@@ -339,7 +339,8 @@ fn a_drop_held_back_only_by_a_node_lost_for_good_finishes_with_the_recovery_and_
 }
 
 #[test]
-fn the_shards_of_nodes_lost_for_good_are_unavailable_on_the_survivor_never_empty() {
+fn the_shards_of_nodes_lost_for_good_are_unavailable_on_the_survivor_never_empty_until_each_is_reset_onto_it(
+) {
     let network = network();
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let [a, b, c] = [0, 1, 2].map(|i| node(dirs[i].path(), &network));
@@ -431,7 +432,78 @@ fn the_shards_of_nodes_lost_for_good_are_unavailable_on_the_survivor_never_empty
     let b = node(dirs[1].path(), &network);
     unavailable(&b);
 
-    // The way out: dropping the Collection, which frees its name.
+    // The way out for one Shard: reset onto B, asked first, which changes nothing. B's own Shard
+    // is not reset, B holding it, up, nor is a lost one onto a lost Node, out of the cluster.
+    let b_id = b.coordinator.node_id();
+    let reset = |at: usize, onto: Uuid, confirm: bool| {
+        let s = &spread.shards[at];
+        let path = format!(
+            "/cluster/collections/{}/shards/{}/reset",
+            spread.id, s.shard_id
+        );
+        let body = json!({ "node": onto, "confirm": confirm }).to_string();
+        let reset = call_as(&b.admin, Some(MANAGEMENT_KEY), "POST", &path, &[], &body);
+        rt.block_on(reset)
+    };
+    let (status, answer) = reset(kept, b_id, true);
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "reset_refused", "{answer}");
+    let lost: Vec<usize> = (0..3).filter(|at| *at != kept).collect();
+    let a_id = ids[0].parse().unwrap();
+    assert_eq!(reset(lost[0], a_id, true).0, StatusCode::NOT_FOUND);
+    for &at in &lost {
+        let named = json!(spread.shards[at].placement);
+        let (status, asked) = reset(at, b_id, false);
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        assert_eq!((&asked["reset"], &asked["lost"]), (&json!(false), &named));
+        let held = b.coordinator.catalog();
+        let held = &held.collection(1, "articles").unwrap().shards[at];
+        assert_eq!(held, &spread.shards[at]);
+        let (status, made) = reset(at, b_id, true);
+        assert_eq!(status, StatusCode::OK, "{made}");
+        assert_eq!((&made["reset"], &made["lost"]), (&json!(true), &named));
+    }
+    // B holds every Shard: the lost ones empty, its own keeping its document. The Collection
+    // serves writes, gets and searches again, as after B restarts.
+    rt.block_on(async {
+        for at in 0..3 {
+            let (path, body) = (document(&key(at)), article(2).to_string());
+            let (status, got) = call(&b.api, "GET", &path, "").await;
+            let expected = match at == kept {
+                true => StatusCode::OK,
+                false => StatusCode::NOT_FOUND,
+            };
+            assert_eq!(status, expected, "{got}");
+            if at != kept {
+                assert_eq!(call(&b.api, "PUT", &path, &body).await.0, StatusCode::OK);
+            }
+        }
+    });
+    let served = |b: &Node| {
+        rt.block_on(async {
+            for at in 0..3 {
+                let (status, got) = call(&b.api, "GET", &document(&key(at)), "").await;
+                assert_eq!(status, StatusCode::OK, "{got}");
+            }
+            let search = format!("{COLLECTIONS}/articles/search");
+            let start = Instant::now();
+            loop {
+                let (status, found) = call(&b.api, "POST", &search, r#"{"top_k": 10}"#).await;
+                assert_eq!(status, StatusCode::OK, "{found}");
+                if found["hits"].as_array().unwrap().len() == 3 {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(60), "{found}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    served(&b);
+    stop(b);
+    let b = node(dirs[1].path(), &network);
+    served(&b);
+
+    // The way out for the Collection: dropping it, which frees its name.
     let path = format!("{COLLECTIONS}/articles");
     let dropping = rt.block_on(call(&b.api, "DELETE", &path, ""));
     assert_eq!(dropping.0, StatusCode::ACCEPTED, "{}", dropping.1);

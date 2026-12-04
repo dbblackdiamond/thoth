@@ -2638,8 +2638,10 @@ mod tests {
             .rt
             .block_on(third.join(a.node_id().to_string()))
             .unwrap();
+        // The Catalog counts them at the joint membership, which A alone ends.
         eventually("three voters", || {
-            a.catalog().nodes.values().filter(|n| n.voter).count() == 3
+            let voters = a.catalog().nodes.values().filter(|n| n.voter).count();
+            voters == 3 && [&moving.b, &third].iter().all(|n| !n.catalog.joint())
         });
         (moving, third)
     }
@@ -2661,10 +2663,10 @@ mod tests {
         address
     }
 
-    /// Checks that each of `nodes` lists Shard 0 of `c` promoted to B under `primary_term`: B
-    /// alone placed, the Primary Replica and the In-sync set, no Move; and waits until B's
-    /// Replica is the Primary Replica under it.
-    fn promoted_to_b(
+    /// Checks that each of `nodes` lists Shard 0 of `c` on B alone under `primary_term`, as a
+    /// promotion or a reset leaves it: B alone placed, the Primary Replica and the In-sync set,
+    /// no Move; and waits until B's Replica is the Primary Replica under it.
+    fn placed_alone(
         nodes: &[&Arc<Coordinator>],
         b: &Coordinator,
         (c, primary_term): (&Collection, u64),
@@ -2756,7 +2758,7 @@ mod tests {
         let appended_at = parse_rfc3339(answer["appended_at"].as_str().unwrap()).unwrap();
         let past_copy = past_copy - Duration::from_secs(1);
         assert!(past_copy < appended_at && appended_at <= cut, "{answer}");
-        let replica = promoted_to_b(&[&b, &third], &b, (&c, term + 2), what);
+        let replica = placed_alone(&[&b, &third], &b, (&c, term + 2), what);
         let records = replica.shard.ship_log(held + 1, u64::MAX).unwrap();
         let marker = RecordBody::PrimaryTermMarker {
             primary_term: term + 2,
@@ -2798,7 +2800,7 @@ mod tests {
         assert!(a.service.shard(identity).is_err());
         let a_root = a.shard_root(c.id, shard_id);
         eventually("A removes its Replica", || !a_root.exists());
-        let replica = promoted_to_b(&[&a], &b, (&c, term + 2), "A returned");
+        let replica = placed_alone(&[&a], &b, (&c, term + 2), "A returned");
         let mut pk = (0..).map(|i| format!("returned-{i}"));
         let pk = pk.find(|pk| c.shard_of(pk.as_bytes()) == 0).unwrap();
         let (path, body) = (
@@ -2925,7 +2927,7 @@ mod tests {
         assert_eq!(answer["promoted"], true, "{answer}");
         let kept = |a: &Value| (a["held"].clone(), a["appended_at"].clone());
         assert_eq!(kept(&answer), kept(&asked), "{answer}");
-        drop(promoted_to_b(&[&b, &third], &b, (&c, term + 2), "promoted"));
+        drop(placed_alone(&[&b, &third], &b, (&c, term + 2), "promoted"));
         stop(third);
         stop(b);
     }
@@ -3018,7 +3020,7 @@ mod tests {
             listed(node).is_none() || promote(&rt, node, Some(MANAGEMENT), m.id).0.is_success()
         });
         let nodes: Vec<_> = [&b].into_iter().chain(&third).collect();
-        let replica = promoted_to_b(&nodes, &b, (&c, term + 2), &what);
+        let replica = placed_alone(&nodes, &b, (&c, term + 2), &what);
         holds_the_shard(
             &rt,
             &replica,
@@ -3047,6 +3049,348 @@ mod tests {
             ("catalog.synced", true),
         ] {
             promotion_cut_then_restart(point, recovered);
+        }
+    }
+
+    /// `POST /cluster/collections/{collection}/shards/{shard}/reset` through `node`'s admin
+    /// listener, sending `key`, onto Node `onto`, confirmed or only asked.
+    fn reset(
+        rt: &tokio::runtime::Runtime,
+        node: &Arc<Coordinator>,
+        key: Option<&str>,
+        (collection, shard): (Uuid, u32),
+        (onto, confirm): (Uuid, bool),
+    ) -> (StatusCode, Value) {
+        let path = format!("/cluster/collections/{collection}/shards/{shard}/reset");
+        let body = json!({ "node": onto, "confirm": confirm });
+        rt.block_on(call(&routers(node).1, key, ("POST", &path), body))
+    }
+
+    /// Checks that `shard`, the Replica of a Shard reset onto its Node under `primary_term`, is
+    /// empty: none of `pks` found, its log that Primary term's marker alone.
+    fn reset_empty(shard: &ShardHost, pks: &[String], primary_term: u64, what: &str) {
+        for pk in pks {
+            let got = shard_ops::get(shard, pk.as_bytes()).unwrap();
+            assert_eq!(got, None, "{what}: {pk}");
+        }
+        let records = shard.shard.ship_log(1, u64::MAX).unwrap();
+        let framing =
+            |b: &RecordBody| matches!(b, RecordBody::BatchStart(_) | RecordBody::BatchCommit(_));
+        let bodies = records.into_iter().map(|r| r.body);
+        let written: Vec<_> = bodies.filter(|b| !framing(b)).collect();
+        let marker = RecordBody::PrimaryTermMarker { primary_term };
+        assert_eq!(written, [marker], "{what}");
+    }
+
+    #[test]
+    fn a_shard_lost_with_its_node_is_reset_empty_onto_a_node_that_held_it_before_and_the_lost_node_removes_its_replica_at_its_return(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving {
+            rt, a, b, c, pks, ..
+        } = moving(&dirs, &network, fs, &tap, NEVER);
+        let (identity, shard_id) = (c.identity(0), c.shards[0].shard_id);
+        let (ida, idb) = (a.node_id(), b.node_id());
+        // Shard 0 moves to B, and A retires its Replica.
+        rt.block_on(a.start_move(c.id, shard_id, idb)).unwrap();
+        let a_root = a.shard_root(c.id, shard_id);
+        eventually("the Move ends on B", || {
+            let s = a.catalog().collections[0].shards[0].clone();
+            s.moving.is_none() && s.placement == BTreeSet::from([idb]) && !a_root.exists()
+        });
+        assert!(a.engine.retired(identity).unwrap());
+        let term = a.catalog().collections[0].shards[0].primary_term;
+
+        // B is lost for good, A counting it down. Onto B, down, a reset is refused, asked or
+        // confirmed.
+        let b_address = a.catalog().nodes[&idb].addr.cluster.clone().unwrap();
+        stop(b);
+        network.stop(&b_address);
+        eventually("A counts B down", || {
+            a.catalog.down().is_some_and(|d| d.contains(&idb))
+        });
+        for confirm in [false, true] {
+            let other = (c.id, c.shards[1].shard_id);
+            let (status, body) = reset(&rt, &a, Some(MANAGEMENT), other, (idb, confirm));
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "reset_refused", "{body}");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("Node {idb} is down")),
+                "{message}"
+            );
+        }
+
+        // Asked: what the reset makes, nothing changed.
+        let at = (c.id, shard_id);
+        let made = |a: &Value| (a["reset"].clone(), a["lost"].clone(), a["node"].clone());
+        let version = a.catalog().version;
+        let (status, asked) = reset(&rt, &a, Some(MANAGEMENT), at, (ida, false));
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        assert_eq!(made(&asked), (json!(false), json!([idb]), json!(ida)));
+        assert_eq!(a.catalog().version, version);
+        assert!(a.service.shard(identity).is_err());
+        // Reset onto A, which held it before the Move: A opens it empty, the Primary Replica
+        // under the next Primary term, and serves its writes and gets again.
+        let (status, answer) = reset(&rt, &a, Some(MANAGEMENT), at, (ida, true));
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(made(&answer), (json!(true), json!([idb]), json!(ida)));
+        let replica = placed_alone(&[&a], &a, (&c, term + 1), "reset");
+        reset_empty(&replica, &pks, term + 1, "reset");
+        drop(replica);
+        let notes = "/v1/tenants/default/collections/notes";
+        let path = format!("{notes}/documents/{}", pks[0]);
+        let api = routers(&a).0;
+        let title = json!({ "fields": { "title": "again" } });
+        let (status, put) = rt.block_on(call(&api, Some(DOCUMENT), ("PUT", &path), title));
+        assert_eq!(status, StatusCode::OK, "{put}");
+        let get = call(&api, Some(DOCUMENT), ("GET", &path), Value::Null);
+        let (status, got) = rt.block_on(get);
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["fields"]["title"], "again", "{got}");
+        drop(api);
+
+        // B returns on its data directory: it holds the reset once open, never opens its
+        // Replica, and removes it; a write through it is served by A.
+        let b = open_tapped(Arc::new(RealFs), dirs[1].path(), &network, &tap);
+        assert!(b.service.shard(identity).is_err());
+        let b_root = b.shard_root(c.id, shard_id);
+        eventually("B removes its Replica", || !b_root.exists());
+        let path = format!("{notes}/documents/{}", pks[1]);
+        let api = routers(&b).0;
+        let title = json!({ "fields": { "title": "through B" } });
+        let (status, put) = rt.block_on(call(&api, Some(DOCUMENT), ("PUT", &path), title));
+        drop(api);
+        assert_eq!(status, StatusCode::OK, "{put}");
+        let replica = a.service.shard(identity).unwrap();
+        assert!(shard_ops::get(&replica, pks[1].as_bytes())
+            .unwrap()
+            .is_some());
+        drop(replica);
+        assert!(a.not_open().is_empty() && b.not_open().is_empty());
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_reset_is_refused_changing_nothing_while_a_copy_of_the_shard_may_live_a_move_of_it_is_listed_or_its_node_is_draining(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let (moving, third) = moving_with_a_third(&dirs, &network, fs, &tap);
+        let Moving {
+            rt, a, b, c, pks, ..
+        } = moving;
+        let (identity, term) = (c.identity(0), c.shards[0].primary_term);
+        let (ida, idb) = (a.node_id(), b.node_id());
+        let at = (c.id, c.shards[0].shard_id);
+        let refused = |(status, body): (StatusCode, Value), why: &str| {
+            assert_eq!(status, StatusCode::CONFLICT, "{why}: {body}");
+            assert_eq!(body["error"]["code"], "reset_refused", "{body}");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains(why), "{message}");
+        };
+        // Asked first, then made: the same answer, nothing changed.
+        let both = |key, at, onto| {
+            let asked = reset(&rt, &third, key, at, (onto, false));
+            let made = reset(&rt, &third, key, at, (onto, true));
+            assert_eq!(asked, made, "the reset answers as it is asked");
+            made
+        };
+        // No management key; a Collection, a Shard or a Node this Node's Catalog does not list.
+        assert_eq!(both(None, at, idb).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(both(Some(DOCUMENT), at, idb).0, StatusCode::FORBIDDEN);
+        let unknown = Uuid::now_v7();
+        for (at, onto) in [((unknown, at.1), idb), ((c.id, 99), idb), (at, unknown)] {
+            let (status, body) = both(Some(MANAGEMENT), at, onto);
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        }
+        // A, which holds it, up: refused.
+        let up = format!("Node {ida}, which holds it, is up");
+        refused(both(Some(MANAGEMENT), at, idb), &up);
+        // A Move of it listed: refused until it is cancelled.
+        tap.held.store(true, Ordering::SeqCst);
+        rt.block_on(a.start_move(at.0, at.1, idb)).unwrap();
+        let m = listed(&a).unwrap();
+        eventually("the third Node lists the Move", || listed(&third).is_some());
+        refused(
+            both(Some(MANAGEMENT), at, idb),
+            &format!("lists Move {}", m.id),
+        );
+        rt.block_on(a.abort_move(m.id)).unwrap();
+        tap.held.store(false, Ordering::SeqCst);
+        eventually("the third Node lists no Move", || listed(&third).is_none());
+        // Onto a draining Node: refused.
+        rt.block_on(third.drain(idb, true)).unwrap();
+        let draining = format!("Node {idb} is draining");
+        refused(both(Some(MANAGEMENT), at, idb), &draining);
+        rt.block_on(third.drain(idb, false)).unwrap();
+
+        // A down, as the Leader counts it, and a process at its address that answers, then one
+        // that takes the connection and does not answer: refused, A runs. A Leader just elected
+        // counts B down until B answers it.
+        let address = cut_off(a, &network, [&b, &third]);
+        eventually("the Leader counts B up", || {
+            third.catalog.down().is_some_and(|d| !d.contains(&idb))
+        });
+        let unchanged = third.catalog().collections[0].shards[0].clone();
+        let key = Some(blake3::hash(b"cluster-key"));
+        let echo: Handler = Arc::new(|request| Box::pin(async move { request }));
+        network.keyed(key).serve(&address, echo);
+        refused(both(Some(MANAGEMENT), at, idb), "runs (it answers)");
+        let silent: Handler = Arc::new(|_| Box::pin(std::future::pending()));
+        network.keyed(key).serve(&address, silent);
+        network.set_wait(Some(Duration::from_secs(1)));
+        let silent = both(Some(MANAGEMENT), at, idb);
+        refused(silent, "was reached and did not answer");
+        network.set_wait(None);
+
+        // No connection reaches A: asked, the call answers what it would make, and changes
+        // nothing.
+        network.stop(&address);
+        let versions = || [&b, &third].map(|n| n.catalog().version);
+        let before = versions();
+        let made = |a: &Value| (a["reset"].clone(), a["lost"].clone(), a["node"].clone());
+        let (status, asked) = reset(&rt, &third, Some(MANAGEMENT), at, (idb, false));
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        assert_eq!(made(&asked), (json!(false), json!([ida]), json!(idb)));
+        assert_eq!(versions(), before);
+        for node in [&b, &third] {
+            assert_eq!(node.catalog().collections[0].shards[0], unchanged);
+        }
+        assert!(b.service.shard(identity).is_err());
+        // Confirmed: reset onto B, which opens it empty, the Primary Replica under the next
+        // Primary term.
+        let (status, answer) = reset(&rt, &third, Some(MANAGEMENT), at, (idb, true));
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(made(&answer), (json!(true), json!([ida]), json!(idb)));
+        let replica = placed_alone(&[&b, &third], &b, (&c, term + 1), "reset");
+        reset_empty(&replica, &pks, term + 1, "reset");
+        drop(replica);
+        stop(third);
+        stop(b);
+    }
+
+    /// Shard 0 of `c`, on A alone, reset onto B once A is cut off, with B cut at the `point` the
+    /// reset next reaches; B then restarts on what the cut left. A third Node joined first, the
+    /// call made through it, or, `recovered`, none did and B was recovered the only voter, A
+    /// named lost, the call made on B, alone in its Catalog. The Shard is reset, or not and then
+    /// by the call made again: B the Primary Replica under the next Primary term, the Shard
+    /// empty but for that term's one marker; never an open Replica on B under A's Primary term.
+    fn reset_cut_then_restart(point: &str, recovered: bool) {
+        let what = format!("B cut at {point}, recovered: {recovered}");
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), fault.clone()];
+        let (moving, third) = match recovered {
+            true => (moving(&dirs[..2], &network, fs, &tap, NEVER), None),
+            false => {
+                let (moving, third) = moving_with_a_third(&dirs, &network, fs, &tap);
+                (moving, Some(third))
+            }
+        };
+        let Moving {
+            rt,
+            a,
+            mut b,
+            c,
+            pks,
+            ..
+        } = moving;
+        let (identity, term) = (c.identity(0), c.shards[0].primary_term);
+        let (ida, idb) = (a.node_id(), b.node_id());
+        let at = (c.id, c.shards[0].shard_id);
+        match &third {
+            Some(third) => drop(cut_off(a, &network, [&b, third])),
+            None => {
+                let address = a.catalog().nodes[&ida].addr.cluster.clone().unwrap();
+                stop(a);
+                network.stop(&address);
+                let lost = BTreeSet::from([ida]);
+                eventually("B is recovered", || {
+                    rt.block_on(b.recover(lost.clone(), true)).is_ok()
+                });
+                eventually("B leads", || b.catalog.leader() == Some(b.node_id()));
+            }
+        }
+        fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+        // Its answer is whatever the cut leaves; made again while refused before it, as when the
+        // Leader is slow to answer on a loaded machine.
+        let resetting = {
+            let (node, fault) = (Arc::clone(third.as_ref().unwrap_or(&b)), Arc::clone(&fault));
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                loop {
+                    let answer = reset(&rt, &node, Some(MANAGEMENT), at, (idb, true));
+                    if answer.0.is_success() || fault.crashed() {
+                        return answer;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
+        eventually(&what, || fault.crashed());
+        // A call on B holds it until answered.
+        let mut resetting = Some(resetting);
+        if recovered {
+            let _ = resetting.take().unwrap().join().unwrap();
+        }
+        stop(b);
+        b = open_tapped(fault.recover(), dirs[1].path(), &network, &tap);
+        // Reset or not: B's Replica, if open, the Primary Replica under the next Primary term, as
+        // its Catalog places it, never under A's.
+        let held = b.service.shard(identity).ok().map(|r| r.shard.replica());
+        let primary = ReplicaState {
+            role: ReplicaRole::PrimaryReplica,
+            primary_term: term + 1,
+        };
+        assert!(held.is_none() || held == Some(primary), "{what}: {held:?}");
+        let placed = b.catalog().collections[0].shards[0].primary_replica;
+        assert!(held.is_none() || placed == Some(idb), "{what}");
+        if let Some(resetting) = resetting {
+            let _ = resetting.join().unwrap();
+        }
+        let node = third.as_ref().unwrap_or(&b);
+        let only_b = BTreeSet::from([idb]);
+        eventually(&what, || {
+            node.catalog().collections[0].shards[0].placement == only_b
+                || reset(&rt, node, Some(MANAGEMENT), at, (idb, true))
+                    .0
+                    .is_success()
+        });
+        let nodes: Vec<_> = [&b].into_iter().chain(&third).collect();
+        let replica = placed_alone(&nodes, &b, (&c, term + 1), &what);
+        reset_empty(&replica, &pks, term + 1, &what);
+        assert!(b.not_open().is_empty(), "{what}");
+        drop(replica);
+        if let Some(third) = third {
+            stop(third);
+        }
+        stop(b);
+    }
+
+    #[test]
+    fn a_reset_cut_at_its_catalog_change_or_at_its_node_s_marker_is_made_or_not_and_names_one_primary_replica_a_primary_term(
+    ) {
+        // B's Raft log write of the change, cut before it is in place, as the Leader or a
+        // follower of three voters, and as the only voter, which leaves it uncommitted; B's
+        // marker written and its role not published.
+        for (point, recovered) in [
+            ("catalog.synced", false),
+            ("replica.fenced", false),
+            ("catalog.synced", true),
+        ] {
+            reset_cut_then_restart(point, recovered);
         }
     }
 }
