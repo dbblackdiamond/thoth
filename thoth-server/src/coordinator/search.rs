@@ -9,7 +9,7 @@
 //! one call to each Node naming the Shards it answers for, and the rounds after the clauses go by
 //! DocKey.
 use super::route::{answered_by, locate, Route};
-use super::{ApiError, Coordinator, Held, SEARCHES_IN_FLIGHT};
+use super::{ApiError, Coordinator, Held, MAX_SEARCHES_IN_FLIGHT, SEARCHES_IN_FLIGHT};
 use crate::catalog::{Catalog, Collection};
 use crate::codec::{rows, values, Codec, Document, VectorIn};
 use crate::filter::FilterIn;
@@ -20,6 +20,7 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use thoth_engine::config::TextIndexConfig;
@@ -28,7 +29,6 @@ use thoth_engine::log::{SearchView, ShardIdentity};
 use thoth_engine::search::{ClauseLists, FieldBoost, Rescore, TextQuery};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::DocKey;
-use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
 
 /// A search request.
@@ -323,14 +323,46 @@ fn documents_of(
     Ok(documents)
 }
 
+/// A place held in the search cap, given back when dropped.
+pub(super) struct Slot<'a>(&'a AtomicUsize);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Coordinator {
     /// A place in this Node's cap of searches in flight, `max_searches_in_flight`, counted in
     /// `thoth_api_searches_in_flight` while held: one per search it coordinates and one per
     /// search round another Node sends it (clustering design section 6.2). Refused at once when
     /// none is free, never waited for: two Nodes each waiting for the other's would deadlock.
-    pub(super) fn search_slot(&self) -> Result<(SemaphorePermit<'_>, Held), ApiError> {
-        let permit = (self.searches.try_acquire()).map_err(|_| ApiError::TooManySearches)?;
-        Ok((permit, Held::new(metrics::gauge!(SEARCHES_IN_FLIGHT), 1.0)))
+    /// The cap is read as each place is taken, so places held past a lowered cap are kept and
+    /// only new ones refused until enough are given back.
+    pub(super) fn search_slot(&self) -> Result<(Slot<'_>, Held), ApiError> {
+        let cap = self.search_cap();
+        let take = |held: usize| (held < cap).then_some(held + 1);
+        let taken = self
+            .searches
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, take);
+        taken.map_err(|_| ApiError::TooManySearches)?;
+        let held = Held::new(metrics::gauge!(SEARCHES_IN_FLIGHT), 1.0);
+        Ok((Slot(&self.searches), held))
+    }
+
+    /// The search cap in force, reported as `thoth_api_max_searches_in_flight`:
+    /// `max_searches_in_flight`, or by default `searches_per_search_turn` x the Engine's search
+    /// turns x the Nodes this Node's Catalog lists, so it follows the cluster as Nodes join and
+    /// leave. A spread search holds a place on every Node it reaches, each call about 1/N of
+    /// its work, so a Node of N holds about N times the places of a single Node at the same
+    /// CPU (clustering design section 6.2).
+    pub fn search_cap(&self) -> usize {
+        let cap = match self.server.max_searches_in_flight {
+            0 => self.searches_per_node * self.catalog.snapshot().nodes.len().max(1),
+            n => n as usize,
+        };
+        metrics::gauge!(MAX_SEARCHES_IN_FLIGHT).set(cap as f64);
+        cap
     }
 
     /// Searches a Collection: up to `top_k` hits, or the page of them the token names. Each

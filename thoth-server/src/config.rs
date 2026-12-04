@@ -23,7 +23,8 @@
 //!   ingest_wait: 1s
 //!   request_bytes: 268435456
 //!   max_pending_delete_jobs: 8
-//!   max_searches_in_flight: 0     # 4 times the Engine's searching cores
+//!   max_searches_in_flight: 0     # searches_per_search_turn x search turns x Nodes
+//!   searches_per_search_turn: 4
 //!   move_stall_timeout: 10m
 //!   move_bytes_per_second: 64Mi  # 0: unpaced
 //! ```
@@ -92,9 +93,13 @@ pub struct ServerConfig {
     pub request_bytes: usize,
     /// Delete jobs pending per Collection: a guard, past which a submit is answered 429.
     pub max_pending_delete_jobs: usize,
-    /// Searches in flight; one more is refused with 429. Zero is 4 times the Engine's
-    /// searching cores.
+    /// Searches in flight, with the search rounds other Nodes send; one more is refused with
+    /// 429. Zero is `searches_per_search_turn` times the Engine's search turns times the Nodes
+    /// in the cluster, as this Node's Catalog lists them (clustering design section 6.2).
     pub max_searches_in_flight: u32,
+    /// The places in the default search cap for each Engine search turn of each Node: read
+    /// only when `max_searches_in_flight` is zero. At least 1.
+    pub searches_per_search_turn: u32,
     /// A Move whose destination copies no file and records no step for this long is abandoned
     /// by a Catalog change the Leader proposes (clustering design section 8).
     #[serde(with = "humantime_serde")]
@@ -148,6 +153,7 @@ impl Default for ServerConfig {
             request_bytes: 256 << 20,
             max_pending_delete_jobs: 8,
             max_searches_in_flight: 0,
+            searches_per_search_turn: 4,
             move_stall_timeout: Duration::from_secs(600),
             move_bytes_per_second: 64 << 20,
             search_rounds_by_key: false,
@@ -225,6 +231,12 @@ impl Config {
                 "must be 1 to 63 lowercase letters, digits, `-` or `_`",
             ));
         }
+        if s.searches_per_search_turn == 0 {
+            return Err(invalid(
+                "server.searches_per_search_turn",
+                "must be greater than zero",
+            ));
+        }
         if s.max_shards_per_collection == 0 {
             return Err(invalid(
                 "server.max_shards_per_collection",
@@ -290,6 +302,8 @@ mod tests {
         assert_eq!(c.server.request_bytes, 256 << 20);
         assert_eq!(c.server.move_stall_timeout, Duration::from_secs(600));
         assert_eq!(c.server.move_bytes_per_second, 64 << 20);
+        assert_eq!(c.server.max_searches_in_flight, 0);
+        assert_eq!(c.server.searches_per_search_turn, 4);
         assert_eq!(c.engine, EngineConfig::default());
     }
 
@@ -340,6 +354,7 @@ mod tests {
             "engine:\n  search:\n    rrf_k: 0\nserver:\n  data_dir: d\n", // the engine's own check
             "server:\n  data_dir: d\n  tenant: { name: Acme }\n",
             "server:\n  data_dir: d\n  max_shards_per_collection: 0\n",
+            "server:\n  data_dir: d\n  searches_per_search_turn: 0\n",
             "server:\n  data_dir: d\n  request_deadline: 0s\n",
             "server:\n  data_dir: d\n  move_stall_timeout: 0s\n",
             "server:\n  data_dir: d\n  max_batch_documents: 10001\n",
