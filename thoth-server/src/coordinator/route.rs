@@ -243,16 +243,19 @@ impl Coordinator {
         }
     }
 
-    /// This Node's Catalog once it holds `version`, waited for up to the request deadline; 503
-    /// if it does not by then.
+    /// This Node's Catalog once it holds `version`, waited for up to nine tenths of the request
+    /// deadline, so that the call is answered before it: 503 if it does not by then, logged
+    /// with both versions.
     pub(super) async fn catalog_at(&self, version: u64) -> Result<Arc<Catalog>, ApiError> {
-        let until = Instant::now() + self.server.request_deadline;
+        let until = Instant::now() + self.server.request_deadline * 9 / 10;
         loop {
             let catalog = self.catalog.snapshot();
             if catalog.version >= version {
                 return Ok(catalog);
             }
             if Instant::now() >= until {
+                let held = catalog.version;
+                tracing::warn!(named = version, held, "another Node refused a call naming a Catalog version this Node did not reach in time: answered 503");
                 return Err(ApiError::ShardUnavailable);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
