@@ -2,9 +2,9 @@
 //! from the Op id, each Shard's op sent to its Primary Replica on whichever Node holds it
 //! (clustering design section 6.4). A Shard's job state is read from its manifest, then from its
 //! Operation directory; the Collection's state is combined from its Shards', a Shard reset since
-//! the submit counted done ([`combine`]).
+//! the submit counted done ([`combine`]) and skipped by a retry ([`lost_at_reset`]).
 use super::{client_op_id, lock, ApiError, Coordinator};
-use crate::catalog::{Collection, ShardRange};
+use crate::catalog::{Catalog, Collection, ShardRange};
 use crate::filter::FilterIn;
 use crate::shard_service::ShardRequest;
 use humantime_serde::re::humantime::format_rfc3339_seconds;
@@ -43,7 +43,7 @@ pub struct DeleteJob {
 
 /// The job id of the Op id: `BLAKE3(op_id)`, first 8 bytes, so a retry names the same job on
 /// every Shard and the engine deduplicates it.
-fn job_id_of(op_id: &[u8]) -> u64 {
+pub(super) fn job_id_of(op_id: &[u8]) -> u64 {
     let hash = blake3::hash(op_id);
     u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes"))
 }
@@ -56,22 +56,32 @@ fn parse_job_id(text: &str) -> Option<u64> {
     u64::from_str_radix(text, 16).ok()
 }
 
+/// Whether Shard `at` lost a job at its reset, given each Shard's state of the job, `None` for a
+/// Shard that does not know it, and the Catalog version that last reset each Shard, if any
+/// ([`ShardRange::reset`]): it was reset and does not know the job, which some Shard knows and no
+/// Shard reset after it knows. A submit made since its reset reaches it before any Shard reset
+/// earlier or never reset ([`submit_order`]), so the job predates its reset and was lost with its
+/// documents: it has nothing left to delete there, and a retry must not run it there, on the
+/// documents ingested again since.
+fn lost_at_reset(shards: &[Option<DeleteJobStatus>], resets: &[Option<u64>], at: usize) -> bool {
+    let later = |j: usize| resets[j] > resets[at] && shards[j].is_some();
+    shards[at].is_none()
+        && resets[at].is_some()
+        && shards.iter().any(Option::is_some)
+        && !(0..shards.len()).any(later)
+}
+
 /// The Collection's state of a job from each Shard's, `None` for a Shard that does not know
-/// it, given the Catalog version that last reset each Shard, if any ([`ShardRange::reset`]);
-/// `None` if no Shard knows it. Aborted if any Shard aborted, completed when all completed,
-/// otherwise pending: a Shard that does not know the job has not run it, but for a reset Shard
-/// that no Shard reset after it knows it either. A submit made since its reset reaches it before
-/// any Shard reset earlier or never reset ([`submit_order`]), so the job predates its reset and
-/// was lost with its documents: it has nothing left to delete there, and counts done, deleting
-/// none.
+/// it, given the Catalog version that last reset each Shard, if any; `None` if no Shard knows
+/// it. Aborted if any Shard aborted, completed when all completed, otherwise pending: a Shard
+/// that does not know the job has not run it, unless it lost it at its reset
+/// ([`lost_at_reset`]), which counts done, deleting none.
 fn combine(shards: &[Option<DeleteJobStatus>], resets: &[Option<u64>]) -> Option<DeleteJobStatus> {
     let known = || shards.iter().flatten();
     known().next()?;
-    let later = |at: usize, j: usize| resets[j] > resets[at] && shards[j].is_some();
-    let lost = |at: usize| resets[at].is_some() && !(0..shards.len()).any(|j| later(at, j));
     let done = |at: usize| match shards[at] {
         Some(s) => s.state == DeleteJobState::Completed,
-        None => lost(at),
+        None => lost_at_reset(shards, resets, at),
     };
     let state = if known().any(|s| s.state == DeleteJobState::Aborted) {
         DeleteJobState::Aborted
@@ -95,7 +105,7 @@ fn combine(shards: &[Option<DeleteJobStatus>], resets: &[Option<u64>]) -> Option
 
 /// The order a submit reaches `shards` in: the reset ones first, the latest reset first, then the
 /// others; a reset Shard that does not know a job a Shard after it knows lost it at its reset
-/// ([`combine`]).
+/// ([`lost_at_reset`]).
 fn submit_order(shards: &[ShardRange]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..shards.len()).collect();
     order.sort_by_key(|&at| Reverse(shards[at].reset));
@@ -125,7 +135,8 @@ fn view(job_id: u64, s: DeleteJobStatus, filter: Option<FilterIn>) -> DeleteJob 
 impl Coordinator {
     /// Starts a Delete job of `filter` on every Shard of the Collection, at its Primary Replica,
     /// and returns once each Shard's command is in its Committed prefix; each Shard's visibility
-    /// worker runs it. The reset Shards come first, the latest reset first ([`submit_order`]). A
+    /// worker runs it. The reset Shards come first, the latest reset first ([`submit_order`]),
+    /// but for one that lost the job at its reset, which a retry skips ([`lost_at_reset`]). A
     /// Shard not reached refuses the submit as an unavailable Shard does, leaving the job on the
     /// Shards before it.
     /// `{"all": true}` matches every document: an empty `and`, which the engine takes under any
@@ -168,12 +179,16 @@ impl Coordinator {
         if !pending.contains(&job_id) && pending.len() >= max {
             return Err(ApiError::PendingJobs(max));
         }
+        // Who knows the job, as its state reads it: finished and unconsumed commands too, which
+        // the pending ids leave out; a reset Shard that lost it is skipped.
+        let (known, resets) = (self.job_states(&catalog, c, job_id).await?, resets(c));
         // The ingest wait bounds the whole submit, not each Shard's. A Shard that refuses
         // leaves the job on the Shards before it; a retry with the same Op id converges.
         let deadline = Instant::now() + self.server.ingest_wait;
         // shortcut: one Shard after the other, a commit wait each, so up to 32 waits at the
         // default ceiling; submit them together if submits under load prove slow.
-        for at in submit_order(&c.shards) {
+        let order = submit_order(&c.shards).into_iter();
+        for at in order.filter(|&at| !lost_at_reset(&known, &resets, at)) {
             let wait = deadline.saturating_duration_since(Instant::now());
             let filter = filter.clone();
             let request = |shard, primary_term| ShardRequest::SubmitDeleteJob {
@@ -206,18 +221,29 @@ impl Coordinator {
         let c = self.active(&catalog, tenant, collection)?;
         let not_found = || ApiError::NotFound(format!("no Delete job `{job_id}`"));
         let id = parse_job_id(job_id).ok_or_else(not_found)?;
+        let shards = self.job_states(&catalog, c, id).await?;
+        let combined = combine(&shards, &resets(c)).ok_or_else(not_found)?;
+        Ok(view(id, combined, None))
+    }
+
+    /// Each of `c`'s Shards' state of job `job_id`, `None` for one that does not know it.
+    async fn job_states(
+        &self,
+        catalog: &Catalog,
+        c: &Collection,
+        job_id: u64,
+    ) -> Result<Vec<Option<DeleteJobStatus>>, ApiError> {
         let mut shards = Vec::new();
         for at in 0..c.shards.len() {
             let request = |shard, primary_term| ShardRequest::DeleteJobState {
                 shard,
                 primary_term,
-                job_id: id,
+                job_id,
             };
-            let answer = self.on_primary(&catalog, c, at, request).await?;
+            let answer = self.on_primary(catalog, c, at, request).await?;
             shards.push(answer.delete_job_state()?);
         }
-        let combined = combine(&shards, &resets(c)).ok_or_else(not_found)?;
-        Ok(view(id, combined, None))
+        Ok(shards)
     }
 
     /// The pending Delete jobs, each with its filter, then the most recently finished, the most
@@ -339,6 +365,16 @@ mod tests {
         // One the third knows and the second does not predates the second's reset.
         let before = combine(&[done(2, 10), None, done(1, 40)], &resets).unwrap();
         assert_eq!(before, status(Completed, 3, Some(40)));
+        // A retry skips the Shards that lost the job at their reset, the same rule: the second
+        // there, none for a job the second knows or no Shard knows.
+        let skipped = |known: &[Option<DeleteJobStatus>]| -> Vec<usize> {
+            (0..3)
+                .filter(|&at| lost_at_reset(known, &resets, at))
+                .collect()
+        };
+        assert_eq!(skipped(&[done(2, 10), None, done(1, 40)]), [1]);
+        assert!(skipped(&[None, done(1, 40), None]).is_empty());
+        assert!(skipped(&[None; 3]).is_empty());
         // A submit reaches them in that order: the second, the third, then the first.
         let mut shards = crate::catalog::shard_ranges(3);
         for (s, reset) in shards.iter_mut().zip(resets) {
