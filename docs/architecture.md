@@ -453,8 +453,9 @@ open once per Engine.
   `DeleteJobDone`, `PrimaryTermMarker`), and `BatchCommit`, each a CRC-framed record with a
   Seq. Only whole Batches inside the synced prefix count (the Committed prefix). A Secondary
   Replica refuses client Batches, and its workers append nothing (CL7).
-- **Shipping.** `Shard::ship_log` reads the committed log from a Seq as whole Batches, from
-  the block of its Pack that holds that Seq (the `.dir` locates it), and refuses where
+- **Shipping.** `Shard::ship_frames` reads the committed log from a Seq as whole Batches, from
+  the block of its Pack that holds that Seq (the `.dir` locates it), its frames as stored and
+  unparsed (`Shard::ship_log` decodes them), and refuses where
   compaction dropped records; a retention pin holds compaction below its Seq,
   so the log past it ships (CL9). A Secondary Replica's writer appends them with
   `Shard::append_shipped`, each record at the Seq it carries and each Op id at the commit time
