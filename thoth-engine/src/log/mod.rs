@@ -104,6 +104,27 @@ pub struct Appended {
     pub deduped: bool,
 }
 
+/// Where one [`Shard::append_shipped_timed`] spent its time, for a caller that sums it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShipTimes {
+    /// Checking that the records are whole Batches and encoding them again, hashes compared.
+    pub checks: Duration,
+    /// Queued for the writer, behind its maintenance between groups (a full log's seal).
+    pub queued: Duration,
+    /// Writing the frames to the active log, their Seqs and CRCs stamped.
+    pub write: Duration,
+    /// Its one sync.
+    pub sync: Duration,
+    /// Waiting for frozen PK memtables to flush (`Engine::wait_for_room`).
+    pub room: Duration,
+    /// Staging the Operation directory's entries.
+    pub ops: Duration,
+    /// Gathering and staging the PK directory's.
+    pub pk: Duration,
+    /// Committing the directories' one batch, and rotating memtables over budget.
+    pub commit: Duration,
+}
+
 /// Why a Shard cannot open, replay or keep writing.
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
@@ -1665,21 +1686,35 @@ impl Shard {
     /// lookups and their expiry answer as on the Primary Replica (CL10). Resolves once durable,
     /// with the committed Seq. [`AppendError::ShipRefused`] appends nothing.
     pub async fn append_shipped(&self, records: Vec<LogRecord>) -> Result<u64, AppendError> {
+        Ok(self.append_shipped_timed(records).await?.0)
+    }
+
+    /// [`Self::append_shipped`], with where it spent its time.
+    pub async fn append_shipped_timed(
+        &self,
+        records: Vec<LogRecord>,
+    ) -> Result<(u64, ShipTimes), AppendError> {
         let next_seq = self.committed_seq() + 1;
         // The only writer of a Secondary Replica's log (CL7); a Primary Replica writes its own.
         if self.shared.replica().role != ReplicaRole::SecondaryReplica {
             let reason = "this Replica is not a Secondary Replica".into();
             return Err(AppendError::ShipRefused { next_seq, reason });
         }
+        let started = Instant::now();
         let batches = prepare_shipped(records, next_seq)?;
         if batches.is_empty() {
-            return Ok(next_seq - 1);
+            return Ok((next_seq - 1, ShipTimes::default()));
         }
+        let sent = Instant::now();
         let (reply, rx) = tokio::sync::oneshot::channel();
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
         tx.send(writer::Message::Ship { batches, reply })
             .map_err(|_| writer_gone())?;
-        rx.await.unwrap_or_else(|_| Err(writer_gone()))
+        let (seq, mut t) = rx.await.unwrap_or_else(|_| Err(writer_gone()))?;
+        t.checks = sent - started;
+        let served = t.write + t.sync + t.room + t.ops + t.pk + t.commit;
+        t.queued = sent.elapsed().saturating_sub(served);
+        Ok((seq, t))
     }
 }
 

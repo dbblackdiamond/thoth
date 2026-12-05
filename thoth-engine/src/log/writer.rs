@@ -10,7 +10,7 @@ use super::compaction::PoolHold;
 use super::metrics::{Budget, LogMetrics};
 use super::pk::PkWrites;
 use super::sealer::{self, SealJob};
-use super::{Ack, AppendError, Committed, LogError, Prepared, Shared};
+use super::{Ack, AppendError, Committed, LogError, Prepared, Shared, ShipTimes};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
 use crate::manifest::{ManifestDelta, ReplicaRole, ReplicaState};
@@ -47,7 +47,7 @@ pub(crate) enum Message {
     /// the next Seq; replies with the committed Seq (CL10).
     Ship {
         batches: Vec<Prepared>,
-        reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
+        reply: tokio::sync::oneshot::Sender<Result<(u64, ShipTimes), AppendError>>,
     },
     /// A change of this Replica's role or Primary term, taken once every Batch queued before
     /// it is decided; replies with the last committed Seq (CL7).
@@ -316,10 +316,12 @@ impl Writer {
         let outcome = match &self.failure {
             Some(e) => Err(Arc::clone(e)),
             None if batches.is_empty() => Ok(Vec::new()),
-            None => self.write_group(&mut batches).map_err(|e| {
-                self.fail(e);
-                Arc::clone(self.failure.as_ref().unwrap())
-            }),
+            None => self
+                .write_group(&mut batches, &mut ShipTimes::default())
+                .map_err(|e| {
+                    self.fail(e);
+                    Arc::clone(self.failure.as_ref().unwrap())
+                }),
         };
         // Release the budgets (and report them) before any ack: a client woken by its ack must
         // find its bytes and backlog unit free, and the gauges at zero (thoth-ng-gud).
@@ -392,7 +394,10 @@ impl Writer {
 
     /// Appends shipped Batches as one group, unless the first is not the next Seq: nothing is
     /// appended then, and the writer goes on (CL10). `batches` is not empty.
-    fn append_shipped(&mut self, mut batches: Vec<Prepared>) -> Result<u64, AppendError> {
+    fn append_shipped(
+        &mut self,
+        mut batches: Vec<Prepared>,
+    ) -> Result<(u64, ShipTimes), AppendError> {
         if let Some(e) = &self.failure {
             return Err(AppendError::Failed(Arc::clone(e)));
         }
@@ -402,8 +407,9 @@ impl Writer {
             let next_seq = self.next_seq;
             return Err(AppendError::ShipRefused { next_seq, reason });
         }
-        match self.write_group(&mut batches) {
-            Ok(_) => Ok(self.next_seq - 1),
+        let mut times = ShipTimes::default();
+        match self.write_group(&mut batches, &mut times) {
+            Ok(_) => Ok((self.next_seq - 1, times)),
             Err(e) => {
                 self.fail(e);
                 Err(AppendError::Failed(Arc::clone(
@@ -413,8 +419,16 @@ impl Writer {
         }
     }
 
-    fn write_group(&mut self, group: &mut [Prepared]) -> Result<Vec<Ack>, LogError> {
+    /// Commits `group`, `times` taking where it spent them.
+    fn write_group(
+        &mut self,
+        group: &mut [Prepared],
+        times: &mut ShipTimes,
+    ) -> Result<Vec<Ack>, LogError> {
         let fs = &*self.shared.fs;
+        let mut at = Instant::now();
+        // The time since the last lap, which starts the next.
+        let mut lap = || std::mem::replace(&mut at, Instant::now()).elapsed();
         // One commit time per group, read at its start: each BatchCommit carries it, and those
         // frames are the bytes the sync makes durable, so it cannot be read after the sync. A
         // shipped Batch keeps the Seq and commit time it carries.
@@ -476,9 +490,10 @@ impl Writer {
             });
         }
         fs.crash_point("commit.appended")?;
-        let started = Instant::now();
+        times.write = lap();
         self.file.sync_data()?;
-        let took = started.elapsed();
+        let took = lap();
+        times.sync = took;
         self.metrics.sync_seconds.record(took.as_secs_f64());
         self.metrics.syncs.increment(1);
         self.metrics.sync_micros.increment(took.as_micros() as u64);
@@ -518,15 +533,20 @@ impl Writer {
             }
         }
         let (ops, pk, engine) = (&self.shared.ops, &self.shared.pk, &self.shared.engine);
+        times.pk = lap();
         engine.wait_for_room()?;
+        times.room = lap();
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, committed.seq);
+        times.ops = lap();
         let jobs = group.iter().flat_map(|p| &p.job_writes);
         pk.stage(&mut batch, &mut writes, jobs, committed.seq)?;
+        times.pk += lap();
         ops.commit(batch)?;
         engine.note_batch();
         pk.note_committed(committed.seq);
         self.report_pk(committed.seq);
+        times.commit = lap();
         fs.crash_point("commit.recorded")?;
         self.metrics.groups.increment(1);
         self.metrics.group_batches.record(group.len() as f64);
