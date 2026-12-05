@@ -1159,3 +1159,124 @@ fn an_alter_that_drops_a_vector_field_removes_its_codebook_files_from_every_node
         }
     }
 }
+
+/// Node `lost` of `nodes` is lost for good: stopped, and its address answers nothing. Returns the
+/// Nodes left, once Shard `at` of `c` is reset onto Node `onto` through the first of them, made
+/// again while refused, until the Leader counts the lost Node down (clustering design section
+/// 13.4).
+fn lose_then_reset(
+    network: &InMemoryNetwork,
+    mut nodes: Vec<Node>,
+    lost: usize,
+    (c, at, onto): (&Collection, usize, Uuid),
+) -> Vec<Node> {
+    let lost = nodes.remove(lost);
+    let id = lost.coordinator.node_id();
+    stop(lost);
+    network.stop(&id.to_string());
+    let shard = c.shards[at].shard_id;
+    let start = Instant::now();
+    loop {
+        let reset = nodes[0].coordinator.reset_shard(c.id, shard, onto, true);
+        let answer = runtime().block_on(reset);
+        let catalog = same(&nodes);
+        let placed = &catalog.collection(1, "vectors").unwrap().shards[at].placement;
+        if *placed == [onto].into() {
+            return nodes;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{answer:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// thoth-ng-yyyx.86: the Node that trained a Collection's Codebook, the only one placed on it, is
+/// lost for good, and its one Shard is reset onto a survivor, which no Node can give the version
+/// the Catalog names. The reset Shard serves vector writes and searches, exact over Segments
+/// without lists; it is the lowest Shard's Primary Replica, so its Node trains, and once it holds
+/// a sample's vectors trains the next version, which it installs.
+#[test]
+fn a_shard_reset_after_every_node_holding_its_codebook_was_lost_serves_and_trains_the_next_version()
+{
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(48)));
+    let c = create(&nodes, 1);
+    let mut rng = Rng::new(43);
+    let mut vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
+    write(&nodes[0], &spread(&c, "before", &[60], &mut vector));
+    let (catalog, c, first) = named(&nodes);
+    everywhere(&nodes, &c, &first);
+    let ids: Vec<Uuid> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
+    let lost = (ids.iter()).position(|id| c.shards[0].hosted_on(*id));
+    let lost = lost.unwrap();
+    assert_eq!(catalog.trainer(&c), Some(ids[lost]));
+    for (at, dir) in dirs.iter().enumerate() {
+        assert_eq!(file_of(dir.path(), &c, &first).exists(), at == lost);
+    }
+
+    let onto = ids[(lost + 1) % 3];
+    let nodes = lose_then_reset(&network, nodes, lost, (&c, 0, onto));
+    let after = spread(&c, "after", &[60], &mut vector);
+    let found = |(pk, v): &(String, Vec<f32>)| {
+        let start = Instant::now();
+        loop {
+            if let Some(found) = nearest(&nodes, v, LISTS).filter(|f| !f.is_empty()) {
+                assert_eq!(&found[0], pk);
+                return found.len();
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "{pk} not found");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    write(&nodes[0], &after[..1]);
+    assert_eq!(found(&after[0]), 1);
+    write(&nodes[0], &after[1..]);
+    let (_, c, second) = named_from(&nodes, first.version + 1);
+    assert_eq!((second.version, second.node), (first.version + 1, onto));
+    everywhere(&nodes, &c, &second);
+    built(&nodes, &c, &second);
+    assert_eq!(found(&after[59]), 10);
+    for node in nodes {
+        stop(node);
+    }
+}
+
+/// thoth-ng-yyyx.86: the Node that trained a Collection's Codebook is lost for good, and its
+/// Shard, the lowest, is reset onto a Node that holds none of the Collection, nor the file: that
+/// Node, training now, copies the version the Catalog names from the Node holding the other Shard
+/// and installs it, and nothing retrains.
+#[test]
+fn a_shard_reset_onto_a_node_without_its_codebook_installs_the_version_named_from_a_survivor() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(48)));
+    let c = create(&nodes, 2);
+    let mut rng = Rng::new(47);
+    let vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
+    write(&nodes[0], &spread(&c, "before", &[30, 30], vector));
+    let (catalog, c, first) = named(&nodes);
+    everywhere(&nodes, &c, &first);
+    let ids: Vec<Uuid> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
+    let trainer = catalog.trainer(&c).unwrap();
+    let lowest = (c.shards.iter()).position(|s| s.primary_replica == Some(trainer));
+    let lowest = lowest.unwrap();
+    let lost = ids.iter().position(|id| *id == trainer).unwrap();
+    let onto = (ids.iter()).position(|id| !c.shards.iter().any(|s| s.hosted_on(*id)));
+    let onto = onto.unwrap();
+    assert!(!file_of(dirs[onto].path(), &c, &first).exists());
+
+    let nodes = lose_then_reset(&network, nodes, lost, (&c, lowest, ids[onto]));
+    let (catalog, c, now) = named(&nodes);
+    assert_eq!(now, first);
+    assert_eq!(catalog.trainer(&c), Some(ids[onto]));
+    everywhere(&nodes, &c, &first);
+    let copied = std::fs::read(file_of(dirs[onto].path(), &c, &first)).unwrap();
+    assert_eq!(*blake3::hash(&copied).as_bytes(), first.hash);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(same(&nodes).collection(1, "vectors").unwrap(), &c);
+    for node in nodes {
+        stop(node);
+    }
+}
