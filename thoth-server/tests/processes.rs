@@ -631,6 +631,66 @@ fn searcher(api: String, running: Arc<AtomicBool>) -> JoinHandle<Vec<(Instant, D
     })
 }
 
+/// The user and system CPU seconds process `pid` has used: from `/proc` on Linux, in its 10 ms
+/// ticks; from `ps` elsewhere, best effort, its system time the total less the user's. `None` if
+/// neither answers.
+fn cpu_seconds(pid: u32) -> Option<(f64, f64)> {
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // `utime` and `stime` are fields 14 and 15, the 12th and 13th past the command's `)`.
+        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        let ticks = |i: usize| Some(fields.get(i)?.parse::<f64>().ok()? / 100.0);
+        return Some((ticks(11)?, ticks(12)?));
+    }
+    let out = Command::new("ps")
+        .args(["-o", "utime=,time=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    // `[hh:]mm:ss.cc`.
+    let seconds = |t: &str| {
+        (t.split(':')).try_fold(0.0, |s, part| Some(s * 60.0 + part.parse::<f64>().ok()?))
+    };
+    let out = String::from_utf8(out.stdout).ok()?;
+    let mut times = out.split_whitespace().map(seconds);
+    let (user, total) = (times.next()??, times.next()??);
+    Some((user, (total - user).max(0.0)))
+}
+
+/// When each sample was taken, and each process's user and system CPU seconds then.
+type CpuSamples = Vec<(Instant, Vec<(f64, f64)>)>;
+
+/// A thread sampling the CPU seconds of each of `pids` every 100 ms until `running` is cleared.
+fn cpu_sampler(pids: Vec<u32>, running: Arc<AtomicBool>) -> JoinHandle<CpuSamples> {
+    std::thread::spawn(move || {
+        let mut samples = Vec::new();
+        while running.load(Ordering::SeqCst) {
+            let at = Instant::now();
+            if let Some(cpu) = pids.iter().map(|p| cpu_seconds(*p)).collect() {
+                samples.push((at, cpu));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        samples
+    })
+}
+
+/// The CPU seconds, user and system, each process of `samples` used from `from` to `to`, each
+/// read at the last sample before it, or the first or the last sample for `None`; and the
+/// seconds between those samples.
+fn cpu_between(
+    samples: &CpuSamples,
+    from: Option<Instant>,
+    to: Option<Instant>,
+) -> (f64, Vec<(f64, f64)>) {
+    let at = |t: Option<Instant>, or| {
+        let before = t.and_then(|t| samples.iter().rev().find(|s| s.0 <= t));
+        before.unwrap_or(or)
+    };
+    let from = at(from, samples.first().unwrap());
+    let to = at(to, samples.last().unwrap());
+    let used = (from.1.iter().zip(&to.1)).map(|(f, t)| (t.0 - f.0, t.1 - f.1));
+    ((to.0 - from.0).as_secs_f64(), used.collect())
+}
+
 /// The `p` quantile of `durations`, in ms; 0 of none.
 fn quantile(durations: &mut [Duration], p: f64) -> f64 {
     durations.sort();
@@ -650,7 +710,8 @@ fn got(api: &str, doc: &Value) {
 /// searching through the source all along. The destination holds every write acknowledged, and
 /// answers each sent again as at first. Printed: the Move's steps as the source lists them and
 /// as the destination logs them, the time a write waited from its first send to its
-/// acknowledgement, and the source's searches before the Move and during each step.
+/// acknowledgement, and the source's searches before the Move and during each step, and each
+/// Server's CPU then, the source's per part of the catch-up too.
 #[test]
 fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_acknowledged_write() {
     let (docs, per_write) = (from_env(MOVE_DOCS, 5_000), from_env(MOVE_BATCH, 10));
@@ -692,6 +753,7 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
     let writers = [(&a, "via-a"), (&b, "via-b")]
         .map(|(n, name)| writer(n.api.clone(), (name, per_write), Arc::clone(&running)));
     let searches = searcher(a.api.clone(), Arc::clone(&running));
+    let cpu = cpu_sampler(vec![a.child.id(), b.child.id()], Arc::clone(&running));
     std::thread::sleep(Duration::from_secs(if at_scale() { 30 } else { 1 }));
     // The Move, started through B, which passes it to A, the Leader.
     let (_, placement) = a.call("GET", "/cluster/placement", None, "");
@@ -735,6 +797,7 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
         .flat_map(|w| w.join().unwrap())
         .collect();
     let mut searched = searches.join().unwrap();
+    let cpu = cpu.join().unwrap();
 
     // What the source lists, then what the destination logs: its copy, its catch-up, its
     // hand-over.
@@ -751,9 +814,11 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
     );
     let copy = &b.logged("a Move's copy of a Shard is made here")[0];
     eprintln!("bootstrap, on the destination: {copy}");
+    let mut parts = 0;
     for part in b.logged("a Move's destination caught up on its source's log") {
         let rate = part["bytes"].as_f64().unwrap() / part["seconds"].as_f64().unwrap();
         eprintln!("catch-up: {part}, {:.1} MB/s", rate / 1e6);
+        parts += part["parts"].as_u64().unwrap();
     }
     let hand_over = &b.logged("a Move handed its Shard over to this Node")[0];
     eprintln!("hand-over, on the destination: {hand_over}");
@@ -799,6 +864,25 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
             took.len(),
             quantile(&mut took, 0.5),
             quantile(&mut took, 0.99)
+        );
+        if cpu.is_empty() {
+            continue;
+        }
+        let (seconds, used) = cpu_between(&cpu, from, to);
+        let (source, destination) = (used[0], used[1]);
+        let per_part = match step == "catch_up" && parts > 0 {
+            true => format!(
+                ", the source's per part {:.1} ms of {parts} parts",
+                (source.0 + source.1) * 1e3 / parts as f64
+            ),
+            false => String::new(),
+        };
+        eprintln!(
+            "CPU, {step}, {seconds:.1} s: source user {:.2} s system {:.2} s, destination user {:.2} s system {:.2} s{per_part}",
+            source.0,
+            source.1,
+            destination.0,
+            destination.1
         );
     }
 
