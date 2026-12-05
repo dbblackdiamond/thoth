@@ -3326,6 +3326,132 @@ mod tests {
         stop(b);
     }
 
+    #[test]
+    fn a_delete_job_submitted_before_a_shard_s_reset_completes_counting_none_of_it_and_one_submitted_after_runs_on_it(
+    ) {
+        use thoth_engine::manifest::DeleteJobState;
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (rt, [a, b, third], c) = three_holding_notes(&dirs, &network);
+        let idb = b.node_id();
+        let lost = (c.shards.iter().position(|s| s.placement.contains(&idb))).unwrap();
+        // B restarts with no visibility worker: its Shard never runs a Delete job.
+        stop(b);
+        let mut quiet = config(dirs[1].path());
+        quiet.engine.visibility.interval = Duration::ZERO;
+        let b = Coordinator::open_on(Arc::new(RealFs), &quiet, Arc::clone(&network)).unwrap();
+        eventually("B opens its Shard", || {
+            b.service.shard(c.identity(lost)).is_ok()
+        });
+        let notes = "/v1/tenants/default/collections/notes";
+        let api = routers(&a).0;
+        let put = |at: usize, word: &str| {
+            let pks = (0..).map(|i| format!("{word}-{i}"));
+            let pks: Vec<_> = (pks.filter(|pk| c.shard_of(pk.as_bytes()) == at))
+                .take(3)
+                .collect();
+            for pk in &pks {
+                let path = format!("{notes}/documents/{pk}");
+                let title = json!({ "fields": { "title": word } });
+                let (status, put) = rt.block_on(call(&api, Some(DOCUMENT), ("PUT", &path), title));
+                assert_eq!(status, StatusCode::OK, "{put}");
+            }
+            pks
+        };
+        let submit = |op_id: &str| {
+            let jobs = format!("{notes}/delete-jobs");
+            let all = json!({ "filter": { "all": true } });
+            let asked = call_as(&api, Some(DOCUMENT), Some(op_id), ("POST", &jobs), all);
+            let (status, _, job) = rt.block_on(asked);
+            assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+            let id = job["job_id"].as_str().unwrap().to_owned();
+            (
+                u64::from_str_radix(&id, 16).unwrap(),
+                format!("{jobs}/{id}"),
+            )
+        };
+        let state = |node: &Coordinator, at: usize, id: u64| {
+            let shard = node.service.shard(c.identity(at)).unwrap();
+            shard_ops::delete_job_state(&shard, id).unwrap()
+        };
+        let read = |path: &str| {
+            let (status, job) = rt.block_on(call(&api, Some(DOCUMENT), ("GET", path), Value::Null));
+            assert_eq!(status, StatusCode::OK, "{job}");
+            job
+        };
+
+        // A job deleting every document, run on the two Shards B does not hold, pending on B's.
+        for at in 0..c.shards.len() {
+            put(at, "before");
+        }
+        let (before, path) = submit("before");
+        let holder = |at: usize| match c.shards[at].placement.contains(&a.node_id()) {
+            true => &a,
+            false => &third,
+        };
+        let others: Vec<_> = (0..c.shards.len()).filter(|&at| at != lost).collect();
+        eventually("the job runs on the two other Shards", || {
+            (others.iter()).all(|&at| {
+                let done = state(holder(at), at, before);
+                done.is_some_and(|s| s.state == DeleteJobState::Completed)
+            })
+        });
+        let pending = state(&b, lost, before).unwrap().state;
+        assert_eq!(pending, DeleteJobState::Pending);
+        let job = read(&path);
+        assert_eq!(
+            (&job["state"], &job["resolved"]),
+            (&json!("pending"), &json!(6))
+        );
+
+        // B is lost for good, and its Shard reset onto the third Node: the job is completed, its
+        // count the two other Shards' alone.
+        let b_address = a.catalog().nodes[&idb].addr.cluster.clone().unwrap();
+        stop(b);
+        network.stop(&b_address);
+        eventually("A counts B down", || {
+            a.catalog.down().is_some_and(|d| d.contains(&idb))
+        });
+        let at = (c.id, c.shards[lost].shard_id);
+        let (status, answer) = reset(&rt, &a, Some(MANAGEMENT), at, (third.node_id(), true));
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(state(&third, lost, before), None);
+        let job = read(&path);
+        assert_eq!(job["state"], "completed", "{job}");
+        assert_eq!(job["resolved"], 6, "{job}");
+        assert!(job["finished_at"].is_string(), "{job}");
+
+        // A job submitted after the reset runs on the reset Shard, deleting what was written
+        // there since.
+        let written = put(lost, "after");
+        let (after, path) = submit("after");
+        eventually("the job of after completes", || {
+            read(&path)["state"] == "completed"
+        });
+        assert_eq!(read(&path)["resolved"], 3);
+        let ran = state(&third, lost, after).unwrap();
+        assert_eq!(
+            (ran.state, ran.resolved),
+            (DeleteJobState::Completed, Some(3))
+        );
+        for pk in written {
+            let path = format!("{notes}/documents/{pk}");
+            let got = call(&api, Some(DOCUMENT), ("GET", &path), Value::Null);
+            assert_eq!(rt.block_on(got).0, StatusCode::NOT_FOUND, "{pk}");
+        }
+        let jobs = format!("{notes}/delete-jobs");
+        let listed = call(&api, Some(DOCUMENT), ("GET", &jobs), Value::Null);
+        let (status, listed) = rt.block_on(listed);
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let states: Vec<_> = (listed["jobs"].as_array().unwrap().iter())
+            .map(|j| j["state"].clone())
+            .collect();
+        assert_eq!(states, ["completed", "completed"], "{listed}");
+        drop(api);
+        stop(third);
+        stop(a);
+    }
+
     /// Three Nodes, each a voter: A, which leads and looks for a lost Node's drop every half
     /// second, B and a third; and `notes` created over them, one Shard on each.
     fn three_holding_notes(
