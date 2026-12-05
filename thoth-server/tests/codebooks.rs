@@ -1197,6 +1197,36 @@ fn lose_then_reset(
 #[test]
 fn a_shard_reset_after_every_node_holding_its_codebook_was_lost_serves_and_trains_the_next_version()
 {
+    reset_after_its_codebook_was_lost(|_, _| {});
+}
+
+/// thoth-ng-yyyx.94: as yyyx.86's, but once the Shard is reset the lost Node's address takes calls
+/// and answers none, as a Node lost over TCP can, still in the cluster and counted down by the
+/// Leader: a copy of the version from it would wait 8 calls of 30 s at each look. The trainer
+/// skips the Node the Leader counts down, and names the next version within seconds of its Shard
+/// holding a sample. The address goes silent after the reset, which a process that takes the
+/// connection refuses (PL7): over TCP, a connection a dropping address never makes refuses no
+/// reset and still holds each call of a copy its 30 s.
+#[test]
+fn a_reset_shard_s_trainer_trains_the_next_version_at_once_while_the_lost_node_that_held_it_answers_nothing(
+) {
+    let took = reset_after_its_codebook_was_lost(|network, lost| {
+        let nothing = |_: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+            Box::pin(std::future::pending())
+        };
+        let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+        network
+            .keyed(key)
+            .serve(&lost.to_string(), Arc::new(nothing));
+    });
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
+/// The Node that trained a Collection's Codebook, the only one placed on it, lost for good, its one
+/// Shard reset onto a survivor, then `silence` befalls its address (on `network`, the lost Node):
+/// the Shard serves vector writes and searches, then trains the next version; returns how long
+/// after it holds a sample's vectors the Catalog names that version.
+fn reset_after_its_codebook_was_lost(silence: impl Fn(&Arc<InMemoryNetwork>, Uuid)) -> Duration {
     global_telemetry();
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs = dirs(3);
@@ -1217,6 +1247,7 @@ fn a_shard_reset_after_every_node_holding_its_codebook_was_lost_serves_and_train
 
     let onto = ids[(lost + 1) % 3];
     let nodes = lose_then_reset(&network, nodes, lost, (&c, 0, onto));
+    silence(&network, ids[lost]);
     let after = spread(&c, "after", &[60], &mut vector);
     let found = |(pk, v): &(String, Vec<f32>)| {
         let start = Instant::now();
@@ -1232,7 +1263,9 @@ fn a_shard_reset_after_every_node_holding_its_codebook_was_lost_serves_and_train
     write(&nodes[0], &after[..1]);
     assert_eq!(found(&after[0]), 1);
     write(&nodes[0], &after[1..]);
+    let sampled = Instant::now();
     let (_, c, second) = named_from(&nodes, first.version + 1);
+    let took = sampled.elapsed();
     assert_eq!((second.version, second.node), (first.version + 1, onto));
     everywhere(&nodes, &c, &second);
     built(&nodes, &c, &second);
@@ -1240,6 +1273,7 @@ fn a_shard_reset_after_every_node_holding_its_codebook_was_lost_serves_and_train
     for node in nodes {
         stop(node);
     }
+    took
 }
 
 /// thoth-ng-yyyx.86: the Node that trained a Collection's Codebook is lost for good, and its
