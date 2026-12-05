@@ -711,7 +711,8 @@ fn got(api: &str, doc: &Value) {
 /// answers each sent again as at first. Printed: the Move's steps as the source lists them and
 /// as the destination logs them, the time a write waited from its first send to its
 /// acknowledgement, and the source's searches before the Move and during each step, and each
-/// Server's CPU then, the source's per part of the catch-up too.
+/// Server's CPU then, the source's per part of the catch-up too, and where the destination's
+/// catch-up spent its time, a part's on average.
 #[test]
 fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_acknowledged_write() {
     let (docs, per_write) = (from_env(MOVE_DOCS, 5_000), from_env(MOVE_BATCH, 10));
@@ -818,6 +819,13 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
     for part in b.logged("a Move's destination caught up on its source's log") {
         let rate = part["bytes"].as_f64().unwrap() / part["seconds"].as_f64().unwrap();
         eprintln!("catch-up: {part}, {:.1} MB/s", rate / 1e6);
+        // Where the destination's appends spent their time, a part's on average.
+        let n = part["parts"].as_f64().unwrap();
+        let per_part: Vec<_> = "asked decode checks queued write sync room ops pk commit waited"
+            .split(' ')
+            .map(|f| format!("{f} {:.1}", part[format!("{f}_ms")].as_f64().unwrap() / n))
+            .collect();
+        eprintln!("catch-up per part, ms: {}", per_part.join(", "));
         parts += part["parts"].as_u64().unwrap();
     }
     let hand_over = &b.logged("a Move handed its Shard over to this Node")[0];
