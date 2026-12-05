@@ -3332,7 +3332,7 @@ mod tests {
         use thoth_engine::manifest::DeleteJobState;
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        let (rt, [a, b, third], c) = three_holding_notes(&dirs, &network);
+        let (rt, [a, b, third], c) = three_holding_notes(&dirs, &network, 3);
         let idb = b.node_id();
         let lost = (c.shards.iter().position(|s| s.placement.contains(&idb))).unwrap();
         // B restarts with no visibility worker: its Shard never runs a Delete job.
@@ -3421,9 +3421,25 @@ mod tests {
         assert_eq!(job["resolved"], 6, "{job}");
         assert!(job["finished_at"].is_string(), "{job}");
 
+        // Documents written to the reset Shard since stay when the job is retried with its Op id,
+        // as after a 503 on its first submit: the reset Shard, which lost it, is not sent it.
+        let written = put(lost, "after");
+        let found = |pk: &str| {
+            let path = format!("{notes}/documents/{pk}");
+            rt.block_on(call(&api, Some(DOCUMENT), ("GET", &path), Value::Null))
+                .0
+        };
+        assert_eq!(submit("before").0, before);
+        assert_eq!(state(&third, lost, before), None);
+        let job = read(&path);
+        assert_eq!(job["state"], "completed", "{job}");
+        assert_eq!(job["resolved"], 6, "{job}");
+        for pk in &written {
+            assert_eq!(found(pk), StatusCode::OK, "{pk}");
+        }
+
         // A job submitted after the reset runs on the reset Shard, deleting what was written
         // there since.
-        let written = put(lost, "after");
         let (after, path) = submit("after");
         eventually("the job of after completes", || {
             read(&path)["state"] == "completed"
@@ -3434,10 +3450,8 @@ mod tests {
             (ran.state, ran.resolved),
             (DeleteJobState::Completed, Some(3))
         );
-        for pk in written {
-            let path = format!("{notes}/documents/{pk}");
-            let got = call(&api, Some(DOCUMENT), ("GET", &path), Value::Null);
-            assert_eq!(rt.block_on(got).0, StatusCode::NOT_FOUND, "{pk}");
+        for pk in &written {
+            assert_eq!(found(pk), StatusCode::NOT_FOUND, "{pk}");
         }
         let jobs = format!("{notes}/delete-jobs");
         let listed = call(&api, Some(DOCUMENT), ("GET", &jobs), Value::Null);
@@ -3452,11 +3466,135 @@ mod tests {
         stop(a);
     }
 
+    #[test]
+    fn a_delete_job_whose_submit_failed_at_a_reset_shard_after_a_shard_reset_later_took_it_stays_pending_and_its_retry_runs_it_there(
+    ) {
+        use thoth_engine::manifest::DeleteJobState;
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (rt, [a, b, third], c) = three_holding_notes(&dirs, &network, 6);
+        let idb = b.node_id();
+        let on_b: Vec<_> = (0..c.shards.len())
+            .filter(|&at| c.shards[at].placement.contains(&idb))
+            .collect();
+        let [earlier, later] = on_b[..] else {
+            panic!("{on_b:?}")
+        };
+
+        // B is lost for good, and its two Shards reset onto the third Node one after the other.
+        let address = |id: &Uuid| a.catalog().nodes[id].addr.cluster.clone().unwrap();
+        let (a_address, b_address) = (address(&a.node_id()), address(&idb));
+        let third_address = address(&third.node_id());
+        stop(b);
+        network.stop(&b_address);
+        eventually("A counts B down", || {
+            a.catalog.down().is_some_and(|d| d.contains(&idb))
+        });
+        for at in [earlier, later] {
+            let at = (c.id, c.shards[at].shard_id);
+            let (status, answer) = reset(&rt, &a, Some(MANAGEMENT), at, (third.node_id(), true));
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        let notes = "/v1/tenants/default/collections/notes";
+        let api = routers(&a).0;
+        let pks = (0..).map(|i| format!("doc-{i}"));
+        let pks: Vec<_> = (pks.filter(|pk| c.shard_of(pk.as_bytes()) == earlier))
+            .take(3)
+            .collect();
+        let found = |pk: &str| {
+            let path = format!("{notes}/documents/{pk}");
+            rt.block_on(call(&api, Some(DOCUMENT), ("GET", &path), Value::Null))
+                .0
+        };
+        for pk in &pks {
+            let path = format!("{notes}/documents/{pk}");
+            let title = json!({ "fields": { "title": "written" } });
+            let (status, put) = rt.block_on(call(&api, Some(DOCUMENT), ("PUT", &path), title));
+            assert_eq!(status, StatusCode::OK, "{put}");
+        }
+
+        // The submit reaches the Shard reset later, then fails at the one reset earlier: the
+        // third Node is cut off from A as that command reaches it, unrun, so A has no answer.
+        let identity = c.identity(earlier);
+        let (armed, cut) = (Arc::new(AtomicBool::new(true)), Arc::downgrade(&network));
+        let (fired, from, to) = (Arc::clone(&armed), a_address, third_address.clone());
+        network.wrap(&third_address, move |inner| {
+            let lost: Handler = Arc::new(|_| Box::pin(std::future::ready(Vec::new())));
+            Arc::new(move |request: Vec<u8>| {
+                let message: Option<ciborium::Value> = ciborium::from_reader(&request[..]).ok();
+                let op = message.as_ref().and_then(variant).and_then(|(name, op)| {
+                    (name == "ShardOp").then(|| op.deserialized::<ShardRequest>().ok())?
+                });
+                let ours = matches!(
+                    op,
+                    Some(ShardRequest::SubmitDeleteJob { shard, .. }) if shard == identity
+                );
+                if ours && fired.swap(false, Ordering::SeqCst) {
+                    cut.upgrade().unwrap().partition(&from, &to);
+                    return lost(request);
+                }
+                inner(request)
+            })
+        });
+        let jobs = format!("{notes}/delete-jobs");
+        let submit = || {
+            let all = json!({ "filter": { "all": true } });
+            rt.block_on(call_as(
+                &api,
+                Some(DOCUMENT),
+                Some("retried"),
+                ("POST", &jobs),
+                all,
+            ))
+        };
+        let (status, _, failed) = submit();
+        assert!(
+            !armed.load(Ordering::SeqCst),
+            "the earlier reset Shard is sent the job"
+        );
+        network.heal();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+        let id = super::super::delete_jobs::job_id_of(b"retried");
+        let state = |at: usize| {
+            let shard = third.service.shard(c.identity(at)).unwrap();
+            shard_ops::delete_job_state(&shard, id).unwrap()
+        };
+        assert!(state(later).is_some());
+        assert_eq!(state(earlier), None);
+        let path = format!("{jobs}/{id:016x}");
+        let read = || {
+            let (status, job) =
+                rt.block_on(call(&api, Some(DOCUMENT), ("GET", &path), Value::Null));
+            assert_eq!(status, StatusCode::OK, "{job}");
+            job
+        };
+        assert_eq!(read()["state"], "pending");
+
+        // The retry with the same Op id runs it on the Shard reset earlier, which a Shard reset
+        // after it knows: it deletes what was written there since.
+        let (status, _, job) = submit();
+        assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+        eventually("the job completes", || read()["state"] == "completed");
+        assert_eq!(read()["resolved"], 3);
+        let ran = state(earlier).unwrap();
+        assert_eq!(
+            (ran.state, ran.resolved),
+            (DeleteJobState::Completed, Some(3))
+        );
+        for pk in &pks {
+            assert_eq!(found(pk), StatusCode::NOT_FOUND, "{pk}");
+        }
+        drop(api);
+        stop(third);
+        stop(a);
+    }
+
     /// Three Nodes, each a voter: A, which leads and looks for a lost Node's drop every half
-    /// second, B and a third; and `notes` created over them, one Shard on each.
+    /// second, B and a third; and `notes` created over them, `shards` Shards, as many on each.
     fn three_holding_notes(
         dirs: &[tempfile::TempDir],
         network: &Arc<InMemoryNetwork>,
+        shards: usize,
     ) -> (tokio::runtime::Runtime, [Arc<Coordinator>; 3], Collection) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3477,13 +3615,15 @@ mod tests {
             let voters = a.catalog().nodes.values().filter(|n| n.voter).count();
             voters == 3 && [&b, &third].iter().all(|n| !n.catalog.joint())
         });
-        let decl = json!({ "name": "notes", "shards": 3, "fields": { "title": { "text": {} } } });
+        let decl =
+            json!({ "name": "notes", "shards": shards, "fields": { "title": { "text": {} } } });
         let decl = serde_json::from_value(decl).unwrap();
         rt.block_on(a.create_collection("default", decl)).unwrap();
         let c = a.catalog().collection(1, "notes").unwrap().clone();
-        let one_each = (c.shards.iter()).map(|s| s.placement.iter().next().copied());
-        let one_each: BTreeSet<_> = one_each.flatten().collect();
-        assert_eq!(one_each, [&a, &b, &third].map(|n| n.node_id()).into());
+        for node in [&a, &b, &third] {
+            let on = |s: &&ShardRange| s.placement.contains(&node.node_id());
+            assert_eq!(c.shards.iter().filter(on).count(), shards / 3);
+        }
         (rt, [a, b, third], c)
     }
 
@@ -3499,7 +3639,7 @@ mod tests {
     ) {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        let (rt, [a, b, third], _) = three_holding_notes(&dirs, &network);
+        let (rt, [a, b, third], _) = three_holding_notes(&dirs, &network, 3);
         let idb = b.node_id();
         // B is lost for good, no recovery made: no connection reaches it, and A counts it down.
         let address = a.catalog().nodes[&idb].addr.cluster.clone().unwrap();
@@ -3536,7 +3676,7 @@ mod tests {
     ) {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        let (rt, [a, b, third], c) = three_holding_notes(&dirs, &network);
+        let (rt, [a, b, third], c) = three_holding_notes(&dirs, &network, 3);
         let idb = b.node_id();
         let only_b = Some(BTreeSet::from([idb]));
         let files = dirs[1].path().join("collections").join(c.id.to_string());
