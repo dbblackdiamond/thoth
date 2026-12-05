@@ -24,8 +24,8 @@ use super::{ApiError, Coordinator};
 use crate::catalog::MoveStep;
 use crate::file_copy::{self, CALL_WAIT};
 use crate::shard_service::ShardClient;
-use std::time::Instant;
-use thoth_engine::log::ShardIdentity;
+use std::time::{Duration, Instant};
+use thoth_engine::log::{ShardIdentity, ShipTimes};
 use thoth_format::LogRecord;
 
 /// The bytes of Puts past which the source ships no more Batches in a part of its log: a file
@@ -133,7 +133,9 @@ impl Coordinator {
     /// or, with none, through the source's end when it last answered, or as close to it as
     /// [`GAINLESS_PARTS`] parts in a row bring it; then the Seq it holds. Raises the Move's
     /// progress at each part appended. The Replica is held only while a part is appended, never
-    /// across a call to the source alone: a reconcile removing it here would wait on it.
+    /// across a call to the source alone: a reconcile removing it here would wait on it. Logs,
+    /// once caught up, where its parts' time went: the asks, the decoding, each step of the
+    /// appends (`ShipTimes`), and the time an append done waited for the next part.
     pub(super) fn catch_up(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -151,24 +153,33 @@ impl Coordinator {
         // The part from Seq `from`, the Replica here holding the log through `held` durably,
         // its bytes taken from the pace if `paced`.
         let ask = |from: u64, held: u64, paced: bool| async move {
+            let asking = Instant::now();
             let asked = client.ship_log(identity, move_id, (from, held));
             let asked = tokio::time::timeout(CALL_WAIT, asked).await;
             let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
             let (bytes, end) = asked.map_err(|e| format!("the source's log: {e}"))?;
+            let asked = asking.elapsed();
             if paced {
                 pace.take(bytes.len() as u64).await;
             }
-            Ok::<_, String>((records(&bytes)?, end, bytes.len()))
+            let decoding = Instant::now();
+            let records = records(&bytes)?;
+            Ok::<_, String>((records, end, bytes.len(), (asked, decoding.elapsed())))
         };
         // Never the tail, which the Shard's writes wait for.
         let mut closing = Closing::new(through.is_none() && pace.paces());
         let mut part = rt.block_on(ask(held + 1, held, closing.paced));
         let (started, first, mut parts, mut shipped) = (Instant::now(), held, 0, 0);
+        // Each part's append, where it spent its time; the asks' round trips and the parts'
+        // decoding; the time an append done waited for the next part.
+        let (mut times, mut waited) = (Vec::new(), Duration::ZERO);
+        let (mut asked, mut decoded) = (Duration::ZERO, Duration::ZERO);
         loop {
             if self.stopping().is_some() {
                 return Err("the Node stops".into());
             }
-            let (records, end, bytes) = part?;
+            let (records, end, bytes, (asking, decoding)) = part?;
+            (asked, decoded) = (asked + asking, decoded + decoding);
             let Some(last) = records.last().map(|r| r.seq) else {
                 return match through {
                     Some(t) => Err(format!("the source's log ends at Seq {held}, before {t}")),
@@ -182,18 +193,26 @@ impl Coordinator {
             let shard = replica()?;
             // Let go once appended, though the next part may still be on its way.
             let append = async move {
-                let appended = shard.shard.append_shipped(records).await;
-                appended.map_err(|e| format!("appending the source's log: {e}"))
+                let appended = shard.shard.append_shipped_timed(records).await;
+                let appended = appended.map_err(|e| format!("appending the source's log: {e}"));
+                (appended, Instant::now())
             };
-            let appended;
-            (appended, part) = match ends {
-                true => (rt.block_on(append), Ok((Vec::new(), end, 0))),
+            let ((appended, done), next_at);
+            ((appended, done), (part, next_at)) = match ends {
+                true => {
+                    let (appended, done) = rt.block_on(append);
+                    let none = Ok((Vec::new(), end, 0, Default::default()));
+                    ((appended, done), (none, done))
+                }
                 false => {
                     let next = ask(last + 1, held, closing.paced);
+                    let next = async { (next.await, Instant::now()) };
                     rt.block_on(async { tokio::join!(append, next) })
                 }
             };
-            held = appended?;
+            let (seq, took) = appended?;
+            (held, waited) = (seq, waited + next_at.saturating_duration_since(done));
+            times.push(took);
             self.progressed(move_id);
             self.appended(move_id);
             (parts, shipped) = (parts + 1, shipped + bytes);
@@ -201,6 +220,10 @@ impl Coordinator {
                 // Once per backlog, the tail's too, not at each look of a hand-over that waits.
                 if parts > 1 {
                     let (seqs, seconds) = (held - first, started.elapsed().as_secs_f64());
+                    let ms = |of: fn(&ShipTimes) -> Duration| {
+                        times.iter().map(of).sum::<Duration>().as_secs_f64() * 1e3
+                    };
+                    // Summed over the parts, in milliseconds: where the appends spent them.
                     tracing::info!(
                         shard = identity.shard_id,
                         move_id,
@@ -209,6 +232,17 @@ impl Coordinator {
                         seqs,
                         bytes = shipped,
                         seconds,
+                        asked_ms = asked.as_secs_f64() * 1e3,
+                        decode_ms = decoded.as_secs_f64() * 1e3,
+                        checks_ms = ms(|t| t.checks),
+                        queued_ms = ms(|t| t.queued),
+                        write_ms = ms(|t| t.write),
+                        sync_ms = ms(|t| t.sync),
+                        room_ms = ms(|t| t.room),
+                        ops_ms = ms(|t| t.ops),
+                        pk_ms = ms(|t| t.pk),
+                        commit_ms = ms(|t| t.commit),
+                        waited_ms = waited.as_secs_f64() * 1e3,
                         "a Move's destination caught up on its source's log"
                     );
                 }
