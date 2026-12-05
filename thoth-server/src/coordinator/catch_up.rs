@@ -4,9 +4,9 @@
 //! source sends them as its log stores them, unparsed (`Shard::ship_frames`); the destination
 //! decodes each, its CRCs and content checked, before it appends them. The
 //! destination asks for the log past the Seq its Replica holds ([`ShardRequest::ShipLog`]), a
-//! part at a time, each asked while the one before is appended, and names the Seq it holds
-//! durably: the source moves the Move's retention pin to follow it (CL9), so compaction waits
-//! only for what is not shipped yet. The source takes the Shard's writes throughout. The
+//! part at a time, each asked before the one before is checked and appended, and names the Seq
+//! it holds durably: the source moves the Move's retention pin to follow it (CL9), so compaction
+//! waits only for what is not shipped yet. The source takes the Shard's writes throughout. The
 //! hand-over (`hand_over.rs`) starts once the destination holds the log to within a part of the
 //! source's end, or once [`GAINLESS_PARTS`] parts in a row leave it no closer to that end than it
 //! came, as when the source is written faster than the destination appends; then it ships the
@@ -129,9 +129,9 @@ impl Coordinator {
 
     /// The destination's side of Move `move_id`'s catch-up of Shard `identity`: appends the log
     /// of the source `client` reaches past the Seq the Replica here holds, part after part, each
-    /// asked while the one before is appended, until that Replica holds it through `through`;
-    /// or, with none, through the source's end when it last answered, or as close to it as
-    /// [`GAINLESS_PARTS`] parts in a row bring it; then the Seq it holds. Raises the Move's
+    /// asked before the one before is checked and appended, until that Replica holds it through
+    /// `through`; or, with none, through the source's end when it last answered, or as close to it
+    /// as [`GAINLESS_PARTS`] parts in a row bring it; then the Seq it holds. Raises the Move's
     /// progress at each part appended. The Replica is held only while a part is appended, never
     /// across a call to the source alone: a reconcile removing it here would wait on it. Logs,
     /// once caught up, where its parts' time went: the asks, the decoding, each step of the
@@ -207,7 +207,10 @@ impl Coordinator {
                 false => {
                     let next = ask(last + 1, held, closing.paced);
                     let next = async { (next.await, Instant::now()) };
-                    rt.block_on(async { tokio::join!(append, next) })
+                    // The ask goes out first, before this part's checks hold the thread.
+                    let (next, appended) =
+                        rt.block_on(async { tokio::join!(biased; next, append) });
+                    (appended, next)
                 }
             };
             let (seq, took) = appended?;
