@@ -854,6 +854,8 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
         ("catch_up", Some(caught), Some(handed)),
         ("after the hand-over", Some(handed), None),
     ];
+    // The source's CPU seconds a second before the Move.
+    let mut usual = 0.0;
     for (step, from, to) in steps {
         let mut took: Vec<Duration> = (searched.iter())
             .filter(|s| from.is_none_or(|f| s.0 >= f) && to.is_none_or(|t| s.0 < t))
@@ -870,10 +872,17 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
         }
         let (seconds, used) = cpu_between(&cpu, from, to);
         let (source, destination) = (used[0], used[1]);
+        let busy = source.0 + source.1;
+        if from.is_none() {
+            usual = busy / seconds;
+        }
+        // Its searches and the clients' writes keep the source busy all along: what the parts
+        // cost it is what it used above its rate before the Move.
         let per_part = match step == "catch_up" && parts > 0 {
             true => format!(
-                ", the source's per part {:.1} ms of {parts} parts",
-                (source.0 + source.1) * 1e3 / parts as f64
+                ", the source's per part {:.1} ms, {:.1} ms above its rate before the Move, of {parts} parts",
+                busy * 1e3 / parts as f64,
+                (busy - usual * seconds) * 1e3 / parts as f64
             ),
             false => String::new(),
         };

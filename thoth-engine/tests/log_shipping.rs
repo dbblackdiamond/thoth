@@ -210,7 +210,7 @@ fn shipped_by_scan(
 /// `.dir` places it, not from the Pack's start (thoth-ng-yyyx.81), and ships what a scan of the
 /// whole log says it must: from every Seq, at several sizes, over a compacted Pack whose first
 /// Seqs are gone and whose later ones are whole, two sealed Packs of many blocks, and the active
-/// log.
+/// log. Its frames, shipped as stored (thoth-ng-yyyx.88), are the bytes those records encode to.
 #[test]
 fn a_part_of_the_log_is_read_from_the_block_holding_its_first_seq_and_ships_as_a_scan_says() {
     let mut config = derived_config(2);
@@ -251,6 +251,11 @@ fn a_part_of_the_log_is_read_from_the_block_holding_its_first_seq_and_ships_as_a
             match (&got, shipped_by_scan(&all, end, from, max_bytes)) {
                 (Ok(got), Some(want)) => {
                     assert_eq!(*got, want, "from Seq {from}, {max_bytes} bytes");
+                    // The frames stored are those the records encode to: the same part's bytes.
+                    let mut encoded = Vec::new();
+                    want.iter().for_each(|r| r.encode(&mut encoded).unwrap());
+                    let frames = shard.ship_frames(from, max_bytes).unwrap();
+                    assert!(frames == encoded, "from Seq {from}, {max_bytes} bytes");
                     shipped.push(from);
                 }
                 (Err(LogError::NotShippable { seq, .. }), None) if *seq == from => refused += 1,
