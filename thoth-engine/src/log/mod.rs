@@ -1484,7 +1484,9 @@ impl Shard {
     /// manifest's last Packed Seq or `through`, whichever is lower, keeping the time it was
     /// first taken: the Replica it was taken for holds the log through `through` durably, so
     /// compaction need wait only for the log past it (CL9). The pin's `Some` once moved; `None`,
-    /// publishing nothing, when its Seq would not rise. A `Conflict` if `holder` holds none.
+    /// publishing nothing, unless a Pack past its Seq ends at or below `through`: compaction
+    /// takes whole Packs, so a rise inside one frees nothing, and a catch-up's every ask would
+    /// wait on a manifest's syncs (thoth-ng-yyyx.87). A `Conflict` if `holder` holds none.
     pub fn follow_retention_pin(
         &self,
         holder: &str,
@@ -1494,7 +1496,8 @@ impl Shard {
             let committed = self.pin();
             let m = committed.manifest();
             let held = m.retention_pins.iter().find(|p| p.holder == holder);
-            held.is_none_or(|p| p.seq < m.canonical_checkpoint().min(through))
+            let ended = (m.packs.iter().map(|p| p.last_seq)).filter(|&s| s <= through);
+            held.is_none_or(|p| ended.max().is_some_and(|s| p.seq < s))
         };
         if !risen {
             return Ok(None);
