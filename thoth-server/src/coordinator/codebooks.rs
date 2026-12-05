@@ -16,7 +16,10 @@
 //! as each Shard tells them, or new vectors drifted on a Node. The new version replaces the old on
 //! every Replica, and the old version's file goes from each Node once the Catalog names the new.
 //! It asks the Shards again only once something it sees changed, or after a back-off
-//! ([`Coordinator::ask`]), and a training that fails backs off as the Engine's does.
+//! ([`Coordinator::ask`]), and a training that fails backs off as the Engine's does. A version
+//! named that no Replica it reaches holds, and that it could not copy, is lost with the Nodes
+//! that held it, as when a Shard is reset onto it: it trains the next as soon as the Shards
+//! reached hold a sample (clustering design section 13.4).
 //!
 //! A Node's thread `thoth-trainer-codebooks` does both, off the lock Catalog changes hold: at
 //! its start, after each change the Node applies, and every `vector.trainer_interval`. Each
@@ -89,8 +92,10 @@ fn shards(held: &[(usize, Held)]) -> impl Iterator<Item = &(usize, Held)> {
 /// what each Replica reached `held`, its own Replica of the lowest Shard holding `installed`:
 /// as the Engine's trainer judges a pass (V9), the entries counted over every Shard of the
 /// Collection, a loss or a drift on any Replica. None while a Replica reached is below the
-/// version named: its Node installs that first, so a retrain is due once, and a drift measured
-/// against the old version is not.
+/// version named and another holds it: its Node installs that first, so a retrain is due once,
+/// and a drift measured against the old version is not. A version named that no Replica reached
+/// holds is lost, as with every Node that held it once a Shard is reset (clustering design
+/// section 13.4): none can install it.
 fn due(
     named: Option<&CodebookVersion>,
     installed: Option<&Codebook>,
@@ -100,8 +105,9 @@ fn due(
     let Some(named) = named else {
         return Some(Reason::First);
     };
-    if held.iter().any(|(_, h)| h.floor < named.version) {
-        return None;
+    let below = |(_, h): &(usize, Held)| h.floor < named.version;
+    if held.iter().any(below) {
+        return held.iter().all(below).then_some(Reason::Lost);
     }
     let entries = shards(held).map(|(_, h)| h.entries).sum();
     if held.iter().any(|(_, h)| h.lost) {
@@ -159,8 +165,9 @@ impl Coordinator {
 
     /// One look: for each vector definition of each active Collection with a Replica here,
     /// installs the Codebook version the Catalog names on the Replicas below it, then, when this
-    /// Node trains the Collection's Codebooks, proposes the next version once one is due; then
-    /// offers each named version it holds, and removes the files of versions no longer needed.
+    /// Node trains the Collection's Codebooks, proposes the next version once one is due, the
+    /// version named installed or no file of it here; then offers each named version it holds,
+    /// and removes the files of versions no longer needed.
     fn look_at_codebooks(&self, rt: &tokio::runtime::Runtime, asks: &mut Asks) {
         let catalog = self.catalog.snapshot();
         let active = catalog.collections.iter();
@@ -179,10 +186,16 @@ impl Coordinator {
                 if trains {
                     trained.insert((c.id, d.definition_id()));
                 }
-                let looked = installed.and_then(|()| match trains {
-                    true => self.propose_codebook(rt, &catalog, (c, &host), &d, (named, asks)),
-                    false => Ok(()),
-                });
+                // A version not copied, its file not here, may be held by no Node left: the
+                // trainer looks whether it is due again ([`due`]). One here that does not
+                // install is not.
+                let unheld = |n| self.codebook_here(c.id, d.definition_id(), n).is_none();
+                let lost = trains && installed.is_err() && named.is_some_and(unheld);
+                let looked = match (trains && installed.is_ok()) || lost {
+                    true => (self.propose_codebook(rt, &catalog, (c, &host), &d, (named, asks)))
+                        .and(installed),
+                    false => installed,
+                };
                 if let Err(cause) = looked {
                     tracing::warn!(collection = %c.name, collection_id = %c.id, definition = d.definition_id(), cause, "the Collection's Codebook is not in line here yet: the next look resumes");
                 }
@@ -200,6 +213,19 @@ impl Coordinator {
             dir.join(collection.to_string()),
             format!("{definition}-{version}.cbk"),
         )
+    }
+
+    /// The file of Codebook version `named` of `collection`'s `definition` this Node holds,
+    /// when it hashes as named.
+    fn codebook_here(
+        &self,
+        collection: Uuid,
+        definition: u64,
+        named: &CodebookVersion,
+    ) -> Option<Vec<u8>> {
+        let (dir, file) = self.codebook_file(collection, definition, named.version);
+        let bytes = read_whole(&*self.fs, &dir.join(file)).ok()?;
+        (*blake3::hash(&bytes).as_bytes() == named.hash).then_some(bytes)
     }
 
     /// Installs the Codebook version `named` on each Replica of `c` here whose version is below
@@ -223,9 +249,9 @@ impl Coordinator {
         if behind.is_empty() {
             return Ok(());
         }
-        let bytes = match read_whole(&*self.fs, &path) {
-            Ok(bytes) if *blake3::hash(&bytes).as_bytes() == named.hash => bytes,
-            _ => {
+        let bytes = match self.codebook_here(c.id, definition, named) {
+            Some(bytes) => bytes,
+            None => {
                 self.fs.create_dir_all(&dir).map_err(|e| e.to_string())?;
                 self.copy_codebook(rt, catalog, c, named, (&name, &path))?;
                 read_whole(&*self.fs, &path).map_err(|e| e.to_string())?
