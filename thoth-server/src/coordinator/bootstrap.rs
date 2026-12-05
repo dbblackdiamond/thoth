@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use thoth_engine::clock::{Clock, SystemClock};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::{importing, Directory, LogError, ShardExport, ShardIdentity};
-use thoth_format::LogRecord;
+use thoth_format::{peek_frame, LogRecord};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -209,13 +209,14 @@ impl Coordinator {
                 }
             }
             ExportPart::Frames { from, through } => {
-                let shipped = host.shard.ship_log(from, PART_BYTES as u64);
-                for r in shipped.map_err(|e| failed(e.to_string()))? {
-                    if r.seq > through {
-                        break;
-                    }
-                    r.encode(&mut out).map_err(|e| failed(e.to_string()))?;
+                let shipped = host.shard.ship_frames(from, PART_BYTES as u64);
+                out = shipped.map_err(|e| failed(e.to_string()))?;
+                // Cut at the first frame past `through`, which ends a Batch.
+                let mut at = 0;
+                while let Some(f) = peek_frame(&out[at..]).filter(|f| f.seq <= through) {
+                    at += f.bytes.len();
                 }
+                out.truncate(at);
             }
         }
         Ok(out)

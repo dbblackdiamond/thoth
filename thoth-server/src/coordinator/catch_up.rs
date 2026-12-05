@@ -1,6 +1,8 @@
 //! A Move's catch-up (clustering design section 8, step 3). Once the Catalog records the copy
 //! and the destination's Replica is open, the source ships its Canonical log from where the copy
 //! ends, and the destination appends the frames as they are, at the Seqs they carry (CL10). The
+//! source sends them as its log stores them, unparsed (`Shard::ship_frames`); the destination
+//! decodes each, its CRCs and content checked, before it appends them. The
 //! destination asks for the log past the Seq its Replica holds ([`ShardRequest::ShipLog`]), a
 //! part at a time, each asked while the one before is appended, and names the Seq it holds
 //! durably: the source moves the Move's retention pin to follow it (CL9), so compaction waits
@@ -90,7 +92,8 @@ fn records(mut bytes: &[u8]) -> Result<Vec<LogRecord>, String> {
 impl Coordinator {
     /// The source's side of Move `move_id`'s catch-up of Shard `identity`
     /// ([`ShardRequest::ShipLog`]): the frames of its log from Seq `from`, whole Batches up to
-    /// about a part's bytes, and its committed Seq before it read them. The destination holds the
+    /// about a part's bytes, as its log stores them (`Shard::ship_frames`), and its committed Seq
+    /// before it read them. The destination, which decodes and checks them, holds the
     /// log through `held` durably, so the Move's pin follows it there first, never past
     /// `from - 1`. Refused naming this Node's Catalog version unless it lists the Move from here
     /// at its catch-up, so a source an abort made the Primary Replica again ships nothing more.
@@ -120,12 +123,8 @@ impl Coordinator {
             cut.map_err(|e| failed(e.to_string()))?;
         }
         let end = host.shard.committed_seq();
-        let shipped = host.shard.ship_log(from, PART_BYTES);
-        let mut out = Vec::new();
-        for r in shipped.map_err(|e| failed(e.to_string()))? {
-            r.encode(&mut out).map_err(|e| failed(e.to_string()))?;
-        }
-        Ok((out, end))
+        let frames = host.shard.ship_frames(from, PART_BYTES);
+        Ok((frames.map_err(|e| failed(e.to_string()))?, end))
     }
 
     /// The destination's side of Move `move_id`'s catch-up of Shard `identity`: appends the log
