@@ -225,8 +225,9 @@ pub enum Change {
     /// Shard `shard` of the active Collection `id`, its Replicas lost with their Nodes, is reset
     /// onto Node `node` by an operator (clustering design section 13): that Node alone is its
     /// Placement, Primary Replica and In-sync set, under the next Primary term, and opens it
-    /// empty. Lossy: every document the Shard held is gone. Refused for a Node not in the
-    /// cluster, draining or placed already, and for a Shard with a Move listed.
+    /// empty; the Shard records the version as its reset ([`ShardRange::reset`]). Lossy: every
+    /// document the Shard held is gone. Refused for a Node not in the cluster, draining or placed
+    /// already, and for a Shard with a Move listed.
     ResetShard { id: Uuid, shard: u32, node: Uuid },
 }
 
@@ -365,6 +366,11 @@ pub struct ShardRange {
     /// The Move under way, if any.
     #[serde(default)]
     pub moving: Option<Move>,
+    /// The Catalog version of the change that last reset it ([`Change::ResetShard`]), if any.
+    /// A Delete job it does not know, and no Shard reset after it knows, was submitted before
+    /// that reset and lost with its documents (`coordinator::delete_jobs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<u64>,
 }
 
 /// A Move of a Shard from one Node to another, as the Catalog lists it (clustering design
@@ -794,6 +800,7 @@ impl Catalog {
                 s.placement = BTreeSet::from([node]);
                 s.primary_replica = Some(node);
                 s.in_sync = BTreeSet::from([node]);
+                s.reset = Some(version);
                 c.version = version;
             }
         }
@@ -960,6 +967,7 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
             primary_term: 0,
             in_sync: BTreeSet::new(),
             moving: None,
+            reset: None,
         })
         .collect()
 }
@@ -2714,6 +2722,7 @@ mod tests {
             primary_replica: Some(onto),
             primary_term: placed.primary_term + 1,
             in_sync: only,
+            reset: Some(at),
             ..placed
         };
         assert_eq!(c.shards[0], expected);
