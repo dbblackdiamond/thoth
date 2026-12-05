@@ -344,6 +344,33 @@ fn a_retention_pin_follows_its_replica_s_durable_seq_so_compaction_waits_only_fo
 }
 
 #[test]
+fn a_retention_pin_follows_its_replica_only_past_the_end_of_a_pack() {
+    let h = harness_with(derived_config(2));
+    let shard = h.open_real();
+    ingest(&h, &shard, 0);
+    let taken = shard.take_retention_pin("move-1").unwrap();
+    ingest(&h, &shard, 1);
+    seal_now(&h, &shard);
+    let next = (shard.packs().into_iter())
+        .find(|p| p.first_seq > taken.seq)
+        .unwrap();
+    assert!(next.last_seq > next.first_seq, "{next:?}");
+    // Held inside the first Pack past the pin, which compaction takes whole: nothing moves.
+    let manifest = shard.view_manifest_id();
+    let inside = shard
+        .follow_retention_pin("move-1", next.last_seq - 1)
+        .unwrap();
+    assert_eq!(inside, None);
+    assert_eq!(shard.view_manifest_id(), manifest);
+    assert_eq!(shard.retention_pins(), [taken]);
+    // Held past its end, the pin rises to the Seq held.
+    let moved = shard
+        .follow_retention_pin("move-1", next.last_seq + 1)
+        .unwrap();
+    assert_eq!(moved.map(|p| p.seq), Some(next.last_seq + 1));
+}
+
+#[test]
 fn a_secondary_replica_fed_the_log_holds_its_seqs_and_answers_gets_searches_and_op_ids_alike() {
     let (hp, hs) = (
         harness_with(search_config(2)),
