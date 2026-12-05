@@ -6,9 +6,9 @@
 //! offers it; and names the version and the file's hash in the Catalog, one change
 //! ([`Change::Codebook`]). Every Node holding a Replica of the Collection then copies the file
 //! ([`file_copy::fetch`], which checks its hash) from that Node, else from another placed on the
-//! Collection, installs the version on each Replica it holds below it, and offers the file in
-//! turn: a Node that needs the version later copies it from any Node that holds it, the trainer
-//! lost or gone.
+//! Collection, a Node the Leader counts down skipped, installs the version on each Replica it
+//! holds below it, and offers the file in turn: a Node that needs the version later copies it
+//! from any Node that holds it, the trainer lost or gone.
 //!
 //! The trainer retrains the same way, once every Replica it reaches holds the version named and
 //! one is due as the Engine's trainer judges it (V9): a Codebook lost on any Replica, fewer
@@ -267,10 +267,13 @@ impl Coordinator {
 
     /// Copies the file of Codebook version `named` of `c`, offered as `name`, to `path`: from the
     /// Node that trained it, else from each other Node placed on `c` in turn, as each Node that
-    /// holds it offers it ([`Self::offer_codebooks`]). A Node out of the cluster is skipped; the
+    /// holds it offers it ([`Self::offer_codebooks`]). A Node out of the cluster is skipped, and
+    /// so is one the Leader counts down, every Node tried when no Leader answers: a Node lost and
+    /// still in the cluster, whose address may take calls and answer none, holds back no look
+    /// (`thoth-ng-yyyx.94`), and once it answers the Leader again a later look copies from it. The
     /// hash and length checked (MV3), any Node is a safe source. A Node another follows is given
     /// up on once its calls go unanswered for about `server.request_deadline`, so a trainer lost
-    /// and still named holds the next back seconds, not the 8 calls of 30 s a copy waits.
+    /// and not counted down yet holds the next back seconds, not the 8 calls of 30 s a copy waits.
     fn copy_codebook(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -281,8 +284,9 @@ impl Coordinator {
     ) -> Look<()> {
         let placed = c.shards.iter().flat_map(|s| &s.placement);
         let mut tried = BTreeSet::from([self.node_id()]);
+        let down = self.catalog.down().unwrap_or_default();
         let sources: Vec<&str> = (std::iter::once(&named.node).chain(placed))
-            .filter(|node| tried.insert(**node))
+            .filter(|node| tried.insert(**node) && !down.contains(*node))
             .filter_map(|node| catalog.nodes.get(node)?.addr.cluster.as_deref())
             .collect();
         let mut failed = Vec::new();
@@ -302,7 +306,7 @@ impl Coordinator {
         }
         let version = named.version;
         Err(match failed.is_empty() {
-            true => format!("no Node in the cluster to copy Codebook v{version} from"),
+            true => format!("no Node in the cluster and up to copy Codebook v{version} from"),
             false => format!("copying Codebook v{version}: {}", failed.join("; ")),
         })
     }
