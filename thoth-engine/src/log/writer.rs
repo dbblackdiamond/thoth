@@ -44,7 +44,7 @@ pub(crate) enum Message {
         reply: SyncSender<Result<(), LogError>>,
     },
     /// Shipped Batches, appended at the Seqs they carry as one group, unless the first is not
-    /// the next Seq; replies with the committed Seq (CL10).
+    /// the next Seq; replies with the committed Seq and where the append spent its time (CL10).
     Ship {
         batches: Vec<Prepared>,
         reply: tokio::sync::oneshot::Sender<Result<(u64, ShipTimes), AppendError>>,
