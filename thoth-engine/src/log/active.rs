@@ -1,9 +1,9 @@
 //! The active log: creation, committed-prefix recovery and scanning.
 use super::frames::{FrameReader, ReadError};
-use super::{LogError, ShardIdentity};
+use super::{pack, LogError, ShardIdentity};
 use crate::fs::{Fs, FsFile};
 use std::path::{Path, PathBuf};
-use thoth_format::{FileHeader, FileKind, LogRecord, RecordBody};
+use thoth_format::{FileHeader, FileKind, LogRecord, PeekedFrame, RecordBody};
 
 pub(crate) const ACTIVE_LOG: &str = "active.log";
 /// A new active log is staged here, synced, then renamed over the old one.
@@ -418,6 +418,25 @@ pub(crate) fn scan_from(
             }
         }
     }
+}
+
+/// [`scan_from`] to `end`, handing `visit` each frame as written, both its CRCs checked but its
+/// body unparsed: the frames read as an unblocked Pack's are ([`pack::frames_read_len`]).
+pub(crate) fn scan_frames_from(
+    file: &dyn FsFile,
+    path: &Path,
+    mut at: u64,
+    end: u64,
+    mut visit: impl FnMut(PeekedFrame<'_>) -> bool,
+) -> Result<(), LogError> {
+    while at < end {
+        let raw = pack::read_frames(file, path, at, pack::frames_read_len(file, path, at, end)?)?;
+        if pack::visit_frames(&raw, path, at, &mut visit)?.is_none() {
+            return Ok(());
+        }
+        at += raw.len() as u64;
+    }
+    Ok(())
 }
 
 /// The batch checksum is the CRC32C of the mutation frames' body CRCs, little-endian, in order.
