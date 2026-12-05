@@ -23,7 +23,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, MAX_RECORD_BYTES};
-use thoth_format::{validate_payload, FileHeader, FormatError, LogRecord, RecordBody};
+use thoth_format::{
+    validate_payload, FileHeader, FormatError, LogRecord, PeekedFrame, RecordBody, RecordKind,
+};
 use tokio::sync::OwnedSemaphorePermit;
 
 mod active;
@@ -507,6 +509,83 @@ impl Shared {
         skip_pack: impl Fn(&PackInfo) -> bool,
         mut visit: impl FnMut(&LogRecord) -> bool,
     ) -> Result<(), LogError> {
+        let mut more = true;
+        self.replay_reads(from_seq, through, skip_pack, |read| {
+            let mut filtered = |r: &LogRecord| {
+                if (from_seq..=through).contains(&r.seq) {
+                    more = visit(r);
+                }
+                more
+            };
+            match read {
+                Read::Pack(path, offset) => {
+                    pack::read_pack_while(&*self.fs, &path, offset, &mut filtered)?
+                }
+                Read::Log {
+                    file,
+                    path,
+                    start,
+                    end,
+                    sealed,
+                } => active::scan_from(file, path, start, end, self.read_chunk, through, |r| {
+                    r.seq <= sealed || filtered(r)
+                })?,
+            }
+            Ok(more)
+        })
+    }
+
+    /// The committed frames from `from_seq` on, in Seq order, as stored and unparsed, until
+    /// `visit` returns false: read where [`Self::replay_while`] reads the records, each checked
+    /// by its block's CRC or by its own.
+    pub(crate) fn replay_frames_while(
+        &self,
+        from_seq: u64,
+        mut visit: impl FnMut(PeekedFrame<'_>) -> bool,
+    ) -> Result<(), LogError> {
+        let mut more = true;
+        self.replay_reads(
+            from_seq,
+            u64::MAX,
+            |_| false,
+            |read| {
+                let mut filtered = |f: PeekedFrame<'_>| {
+                    if f.seq >= from_seq {
+                        more = visit(f);
+                    }
+                    more
+                };
+                match read {
+                    Read::Pack(path, offset) => {
+                        pack::read_pack_frames(&*self.fs, &path, offset, &mut filtered)?
+                    }
+                    Read::Log {
+                        file,
+                        path,
+                        start,
+                        end,
+                        sealed,
+                    } => active::scan_frames_from(file, path, start, end, |f| {
+                        f.seq <= sealed || filtered(f)
+                    })?,
+                }
+                Ok(more)
+            },
+        )
+    }
+
+    /// Hands `read`, in Seq order, each place holding committed records with `from_seq <= seq
+    /// <= through`, until it returns false: the Packs, except those `skip_pack` names, then the
+    /// committed prefix of the sealing and active logs. A Pack begun before `from_seq` is read
+    /// from its `.dir`'s block at or before it, each log from its sparse frame index's entry at
+    /// or before it.
+    fn replay_reads(
+        &self,
+        from_seq: u64,
+        through: u64,
+        skip_pack: impl Fn(&PackInfo) -> bool,
+        mut read: impl FnMut(Read<'_>) -> Result<bool, LogError>,
+    ) -> Result<(), LogError> {
         // Copy the view under the lock, read without it, so a long replay never holds up a seal.
         // The pin keeps the Packs from GC; the handle keeps reading this active log after a seal
         // renames a new one over it. Rotation swaps the index under the same lock, so each
@@ -523,60 +602,65 @@ impl Shared {
                 start,
             )
         };
-        let more = std::cell::Cell::new(true);
-        let mut filtered = |r: &LogRecord| {
-            if (from_seq..=through).contains(&r.seq) {
-                more.set(visit(r));
-            }
-            more.get()
-        };
         for p in pin
             .manifest()
             .packs
             .iter()
             .filter(|p| p.last_seq >= from_seq && p.first_seq <= through && !skip_pack(p))
         {
-            if !more.get() {
-                return Ok(());
-            }
             let segments = &self.paths.segments;
             let offset = match p.first_seq < from_seq {
                 true => pack::seq_offset(&*self.fs, segments, p.pack_id, from_seq)?,
                 false => None,
             };
-            let path = pack::pack_path(segments, p.pack_id);
-            pack::read_pack_while(&*self.fs, &path, offset, &mut filtered)?;
+            if !read(Read::Pack(pack::pack_path(segments, p.pack_id), offset))? {
+                return Ok(());
+            }
         }
         // Between a seal's publish and its view swap, a newer pin may already list the Pack
         // while the old log still holds its records: read each Seq from one place.
         let mut sealed = pin.manifest().canonical_checkpoint();
         if let Some(s) = sealing.filter(|s| s.last_seq > sealed) {
-            if more.get() && s.last_seq >= from_seq && sealed < through {
-                active::scan_from(
-                    &*s.file,
-                    &self.paths.sealing,
-                    s.index.start_for(from_seq).unwrap_or(header),
-                    s.len,
-                    self.read_chunk,
-                    through,
-                    |r: &LogRecord| r.seq <= sealed || filtered(r),
-                )?;
+            if s.last_seq >= from_seq && sealed < through {
+                let log = Read::Log {
+                    file: &*s.file,
+                    path: &self.paths.sealing,
+                    start: s.index.start_for(from_seq).unwrap_or(header),
+                    end: s.len,
+                    sealed,
+                };
+                if !read(log)? {
+                    return Ok(());
+                }
             }
             sealed = s.last_seq;
         }
-        if more.get() && committed.seq >= from_seq.max(sealed + 1) && sealed < through {
-            active::scan_from(
-                &*active,
-                &self.paths.active,
-                active_start,
-                committed.len,
-                self.read_chunk,
-                through,
-                |r: &LogRecord| r.seq <= sealed || filtered(r),
-            )?;
+        if committed.seq >= from_seq.max(sealed + 1) && sealed < through {
+            read(Read::Log {
+                file: &*active,
+                path: &self.paths.active,
+                start: active_start,
+                end: committed.len,
+                sealed,
+            })?;
         }
         Ok(())
     }
+}
+
+/// A place [`Shared::replay_reads`] hands its reader.
+enum Read<'a> {
+    /// A Pack, from the block at the offset its `.dir` gives, or from its start.
+    Pack(PathBuf, Option<u64>),
+    /// A log's committed bytes from the frame at `start` to `end`, its Seqs through `sealed`
+    /// read from elsewhere.
+    Log {
+        file: &'a dyn FsFile,
+        path: &'a Path,
+        start: u64,
+        end: u64,
+        sealed: u64,
+    },
 }
 
 /// A Batch encoded at the API boundary, before its Seqs are known.
@@ -1513,42 +1597,38 @@ impl Shard {
         self.shared.replay(from_seq, u64::MAX, |_| false, visit)
     }
 
-    /// The committed records from `from_seq`, a Batch's first Seq, on, as whole Batches for a
-    /// Secondary Replica to append ([`Self::append_shipped`]): through the committed Seq, or
-    /// through the first Batch at whose end the Puts' record bytes reach `max_bytes`. Empty
-    /// past the committed Seq. [`LogError::NotShippable`] if `from_seq` starts no Batch or a
-    /// Seq from it on is gone, dropped by compaction: a retention pin keeps every Seq past its
-    /// own (CL9), so a Replica copied from the pinned manifest always finds them. It reads the
-    /// Pack holding `from_seq` from the block its `.dir` places it in, so a catch-up's parts
-    /// read each Pack about once, not from its start each time (thoth-ng-yyyx.81).
-    pub fn ship_log(&self, from_seq: u64, max_bytes: u64) -> Result<Vec<LogRecord>, LogError> {
+    /// The frames of the committed records from `from_seq`, a Batch's first Seq, on, as whole
+    /// Batches for a Secondary Replica to append ([`Self::append_shipped`]): through the
+    /// committed Seq, or through the first Batch at whose end the Puts' record bytes reach
+    /// `max_bytes`. Empty past the committed Seq. [`LogError::NotShippable`] if `from_seq`
+    /// starts no Batch or a Seq from it on is gone, dropped by compaction: a retention pin keeps
+    /// every Seq past its own (CL9), so a Replica copied from the pinned manifest always finds
+    /// them. It reads the Pack holding `from_seq` from the block its `.dir` places it in, so a
+    /// catch-up's parts read each Pack about once, not from its start each time
+    /// (thoth-ng-yyyx.81). The frames are the bytes stored, checked by their block's CRC or
+    /// their own, neither decoded nor encoded again (thoth-ng-yyyx.88): a frame is a function
+    /// of its record and Seq (L1), so they are the bytes the records would encode to.
+    pub fn ship_frames(&self, from_seq: u64, max_bytes: u64) -> Result<Vec<u8>, LogError> {
         let end = self.committed_seq();
-        let (mut records, mut bytes, mut full) = (Vec::<LogRecord>::new(), 0, false);
+        let (mut frames, mut next, mut bytes, mut full) = (Vec::new(), from_seq, 0, false);
         let mut refused = None;
-        self.shared.replay_while(
-            from_seq,
-            u64::MAX,
-            |_| false,
-            |r| {
-                let next = records.last().map_or(from_seq, |l| l.seq + 1);
-                if r.seq != next {
-                    refused = Some(format!("no record at Seq {next}"));
-                    return false;
-                }
-                if r.seq == from_seq && !matches!(r.body, RecordBody::BatchStart(_)) {
-                    refused = Some("it starts no Batch".into());
-                    return false;
-                }
-                if let RecordBody::Put(p) = &r.body {
-                    bytes += p.record_bytes() as u64;
-                }
-                full = matches!(r.body, RecordBody::BatchCommit(_)) && bytes >= max_bytes;
-                records.push(r.clone());
-                !full
-            },
-        )?;
+        self.shared.replay_frames_while(from_seq, |f| {
+            if f.seq != next {
+                refused = Some(format!("no record at Seq {next}"));
+                return false;
+            }
+            if f.seq == from_seq && f.kind != RecordKind::BatchStart {
+                refused = Some("it starts no Batch".into());
+                return false;
+            }
+            bytes += f.record_bytes() as u64;
+            full = f.kind == RecordKind::BatchCommit && bytes >= max_bytes;
+            frames.extend_from_slice(f.bytes);
+            next += 1;
+            !full
+        })?;
         // A compacted tail leaves no later record to show its gap.
-        let last = records.last().map_or(from_seq.saturating_sub(1), |r| r.seq);
+        let last = next.saturating_sub(1);
         if refused.is_none() && !full && last < end {
             refused = Some(format!("no record at Seq {}", last + 1));
         }
@@ -1557,11 +1637,27 @@ impl Shard {
                 seq: from_seq,
                 reason,
             }),
-            None => Ok(records),
+            None => Ok(frames),
         }
     }
 
-    /// Appends whole Batches its Primary Replica shipped ([`Self::ship_log`]) to this Secondary
+    /// [`Self::ship_frames`] decoded, for a caller that appends them in the same process.
+    pub fn ship_log(&self, from_seq: u64, max_bytes: u64) -> Result<Vec<LogRecord>, LogError> {
+        let frames = self.ship_frames(from_seq, max_bytes)?;
+        let (mut records, mut at) = (Vec::new(), 0);
+        while at < frames.len() {
+            let (r, len) =
+                LogRecord::decode(&frames[at..]).map_err(|e| LogError::NotShippable {
+                    seq: from_seq,
+                    reason: format!("a frame does not decode: {e}"),
+                })?;
+            records.push(r);
+            at += len;
+        }
+        Ok(records)
+    }
+
+    /// Appends whole Batches its Primary Replica shipped ([`Self::ship_frames`]) to this Secondary
     /// Replica's log, as they are: each record at the Seq it carries, the first at
     /// [`Self::committed_seq`] + 1, as one group under one sync, without Op id admission, the
     /// Ingest throttle or the ingest budgets. The Operation and PK directories take each Batch

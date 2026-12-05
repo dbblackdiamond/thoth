@@ -310,6 +310,22 @@ pub fn peek_frame(buf: &[u8]) -> Option<PeekedFrame<'_>> {
     })
 }
 
+impl PeekedFrame<'_> {
+    /// A Put's [`Put::record_bytes`], from its frame's length and vector count alone, as a
+    /// frame whose CRCs passed holds them; 0 for another record.
+    pub fn record_bytes(&self) -> usize {
+        let Some(pk) = self.pk.filter(|_| self.kind == RecordKind::Put) else {
+            return 0;
+        };
+        // `tag u8 | seq u64 | pk_len u16 | pk | count u8 | entries | head_crc32c u32 | values |
+        // payload_encoding u8 | payload_len u32 | payload`.
+        let count_at = FRAME_HEADER_BYTES + 11 + pk.len();
+        let count = self.bytes.get(count_at).map_or(0, |c| *c as usize);
+        let around = count_at + 1 + count * ENTRY_BYTES + 4 + 1 + 4;
+        self.bytes.len().saturating_sub(around)
+    }
+}
+
 impl RecordBody {
     pub fn kind(&self) -> RecordKind {
         match self {
