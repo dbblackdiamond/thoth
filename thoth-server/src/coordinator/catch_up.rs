@@ -199,12 +199,13 @@ impl Coordinator {
             self.appended(move_id);
             (parts, shipped) = (parts + 1, shipped + bytes);
             if ends {
-                // Once per backlog, not at each look of a hand-over that waits.
-                if through.is_none() && parts > 1 {
+                // Once per backlog, the tail's too, not at each look of a hand-over that waits.
+                if parts > 1 {
                     let (seqs, seconds) = (held - first, started.elapsed().as_secs_f64());
                     tracing::info!(
                         shard = identity.shard_id,
                         move_id,
+                        tail = through.is_some(),
                         parts,
                         seqs,
                         bytes = shipped,
