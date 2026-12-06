@@ -438,7 +438,13 @@ fn create_cut_then_restart(cut: usize, point: &str) {
     let create = call(&nodes[0].api, "POST", COLLECTIONS, &articles);
     let (status, body) = runtime().block_on(create);
     assert_ne!(status, StatusCode::CREATED, "{what}: {body}");
-    assert!(fault.crashed(), "{what}");
+    // On a loaded machine the create can answer at its deadline before the cut Node reaches
+    // the cut, which it still does.
+    let start = Instant::now();
+    while !fault.crashed() {
+        assert!(start.elapsed() < Duration::from_secs(60), "{what}: not cut");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     stop(nodes.remove(cut));
     nodes.insert(cut, up(cut, fault.recover()));
     let again = created(&nodes[0], &articles);
