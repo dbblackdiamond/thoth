@@ -1357,6 +1357,7 @@ impl Local {
         let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied));
         let runtime = self.runtime.as_ref().expect("taken only on drop");
         runtime.spawn(Runtime::scope(seed, seat));
+        runtime.spawn(Runtime::scope(seed, raft::step_down(raft.clone())));
         let handler = raft::handler(
             raft.clone(),
             transport,

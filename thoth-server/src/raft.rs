@@ -543,11 +543,16 @@ pub(crate) fn write_recovery(fs: &dyn Fs, dir: &Path, recovered: &Applied) -> io
 /// times a second.
 const LEADER_WAIT: Duration = Duration::from_secs(1);
 
-/// Refused, saying why, while `raft` leads or hears from a Leader within [`LEADER_WAIT`].
+/// Refused, saying why, while `raft` leads or hears from a Leader within [`LEADER_WAIT`]. A
+/// Leader whose voters are lost steps down ([`step_down`]).
 pub(crate) async fn no_leader(raft: &Raft) -> Result<(), String> {
     let m = raft.metrics().borrow_watched().clone();
     if m.current_leader == Some(m.id) {
-        return Err("this Node is the Leader".into());
+        return Err(format!(
+            "this Node is the Leader: once no quorum of its voters has answered it for \
+             {QUORUM_LOST_AFTER:?}, it stops leading within an election timeout, and the call \
+             can be made again"
+        ));
     }
     let before = m.last_leader_contact;
     let heard = move |m: &RaftMetrics<Types>| {
@@ -1088,6 +1093,68 @@ async fn seat(raft: &Raft, leader: NodeId, applied: &Mutex<Applied>) {
     match raft.change_membership_if(change, true, [unchanged]).await {
         Ok(_) => tracing::info!(?voters, "the voters are seated"),
         Err(e) => tracing::debug!(error = %e, "the voters are not seated yet"),
+    }
+}
+
+/// How long a Leader goes without an answer from a quorum of its voters before it steps down
+/// ([`step_down`]). Over twice the longest silence a Leader that has its quorum sees: its own
+/// write, then a follower's three in a row before it answers (`catalog::config`), 4.6 s at the
+/// slowest write measured, 1.15 s while gigabytes are written back; and over three times the
+/// longest election timeout, past which a follower that heard nothing campaigns already.
+pub const QUORUM_LOST_AFTER: Duration = Duration::from_secs(10);
+
+/// Steps this Node down once it has led for [`QUORUM_LOST_AFTER`] without an answer from a
+/// quorum of its voters (clustering design section 5.2). openraft 0.10 never does: such a Leader
+/// commits nothing, yet leads until it restarts, sending heartbeats to the Nodes it still
+/// reaches, so that neither it nor they take the cluster to have no Leader and a recovery is
+/// refused on each ([`no_leader`]), as on the survivor that led when the other voters were lost
+/// for good. It hands its leadership to another voter, openraft's one way for a Leader to stop:
+/// from then on it sends no heartbeat and takes no change, and, as no Node acts on a hand-over
+/// (the network does not carry it), it campaigns at the next term once an election timeout has
+/// passed, leading again only once a quorum votes for it. A Leader that is the only voter is a
+/// quorum alone, and never steps down. Runs until the group stops.
+pub async fn step_down(raft: Raft) {
+    let mut metrics = raft.metrics();
+    // The term this Node leads under, since when, and whether it handed it over: openraft
+    // reports no quorum's answer before the first.
+    let mut led: Option<(u64, tokio::time::Instant, bool)> = None;
+    loop {
+        let to = {
+            let m = metrics.borrow_watched();
+            let mut voters = m.membership_config.membership().voter_ids();
+            let other = voters.find(|v| *v != m.id);
+            match other.filter(|_| m.current_leader == Some(m.id)) {
+                None => {
+                    led = None;
+                    None
+                }
+                Some(to) => {
+                    if led.is_none_or(|(term, ..)| term != m.current_term) {
+                        led = Some((m.current_term, tokio::time::Instant::now(), false));
+                    }
+                    let (_, since, handed) = led.as_mut().expect("set above");
+                    let acked = m.last_quorum_acked.as_ref();
+                    let quiet = acked.map_or_else(|| since.elapsed(), |at| at.elapsed());
+                    let due = !*handed && quiet > QUORUM_LOST_AFTER;
+                    *handed |= due;
+                    due.then_some(to)
+                }
+            }
+        };
+        if let Some(to) = to {
+            tracing::warn!(
+                after = ?QUORUM_LOST_AFTER,
+                "no quorum of the voters answers this Leader: it steps down"
+            );
+            if raft.trigger().transfer_leader(to).await.is_err() {
+                return;
+            }
+        }
+        // A heartbeat: a Leader that hears from no one may see its metrics change no more.
+        let changed = tokio::time::timeout(Duration::from_millis(500), metrics.changed()).await;
+        if let Ok(Err(_)) = changed {
+            return;
+        }
     }
 }
 
