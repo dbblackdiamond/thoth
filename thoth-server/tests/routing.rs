@@ -1504,6 +1504,145 @@ fn a_call_another_node_takes_and_never_answers_is_a_503_before_the_request_deadl
     assert_eq!(pks(&searched(other, "notes", &found)).len(), 10);
 }
 
+/// thoth-ng-yyyx.77: a Delete job's reads, made Shard after Shard, are bounded once for the
+/// request. A Node that answers one Shard's read late, then one that takes the next Shard's and
+/// never answers it, is a 503 `shard_unavailable` at nine tenths of the request deadline from the
+/// request's start, not the deadline's 504: for a job's state, the list, and a submit, whose
+/// pending count and job state are read one after the other.
+#[test]
+fn a_delete_job_read_late_on_one_shard_then_never_answered_on_the_next_is_a_503_before_the_deadline(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(4);
+    let nodes = tuned_cluster(&network, &dirs, deadline, at_once);
+    created(&nodes[0], &articles(3).to_string());
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "articles").unwrap();
+    // One Shard on each Node, read in their order through the Node of the last.
+    let holder = |at: usize| {
+        (nodes.iter())
+            .position(|n| c.shards[at].primary_replica == Some(n.coordinator.node_id()))
+            .unwrap()
+    };
+    let (late, silent, here) = (holder(0), holder(1), &nodes[holder(2)]);
+    assert!(late != silent && holder(2) != late && holder(2) != silent);
+
+    // Armed with two ops: the first Shard's Node answers the first 2 s late, under nine tenths
+    // of the deadline, and the second's takes the second and never answers it.
+    let armed = Arc::new(Mutex::new(None::<[&'static str; 2]>));
+    for (i, node) in [late, silent].into_iter().enumerate() {
+        let armed = Arc::clone(&armed);
+        network.wrap(
+            &nodes[node].coordinator.node_id().to_string(),
+            move |inner| {
+                Arc::new(
+                    move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                        let op = shard_op(&request);
+                        let ops = *armed.lock().unwrap();
+                        match ops.filter(|ops| op.as_deref() == Some(ops[i])) {
+                            None => inner(request),
+                            Some(_) if i == 1 => Box::pin(std::future::pending()),
+                            Some(_) => {
+                                let answer = inner(request);
+                                Box::pin(async move {
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    answer.await
+                                })
+                            }
+                        }
+                    },
+                ) as Handler
+            },
+        );
+    }
+    let job = format!("{DELETE_JOBS}/{:016x}", 7);
+    let all = json!({ "filter": { "all": true } }).to_string();
+    for (ops, method, path, body) in [
+        (["DeleteJobState"; 2], "GET", job.as_str(), ""),
+        (["DeleteJobs"; 2], "GET", DELETE_JOBS, ""),
+        (
+            ["PendingDeleteJobs", "DeleteJobState"],
+            "POST",
+            DELETE_JOBS,
+            all.as_str(),
+        ),
+    ] {
+        *armed.lock().unwrap() = Some(ops);
+        let start = Instant::now();
+        let headers = [("Op-Id", "late-then-silent")];
+        let called = call_with(&here.api, method, path, &headers, body);
+        let (status, answer) = runtime().block_on(called);
+        let took = start.elapsed();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ops:?}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "shard_unavailable",
+            "{ops:?}: {answer}"
+        );
+        assert!(
+            took >= deadline * 9 / 10 && took < deadline,
+            "{ops:?}: {took:?}"
+        );
+    }
+    *armed.lock().unwrap() = None;
+    let (status, answer) = runtime().block_on(call(&here.api, "GET", &job, ""));
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+}
+
+/// thoth-ng-yyyx.77: a write whose call another Node takes and never answers is the request
+/// deadline's 504, its outcome unknown, logged at WARN naming that Node, the op, the Collection
+/// and the Shard.
+#[test]
+fn a_write_another_node_takes_and_never_answers_is_a_504_logged_naming_the_node_and_the_op() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(4);
+    let nodes = cluster(&network, &dirs, deadline);
+    created(&nodes[0], &articles(1).to_string());
+    let catalog = same(&nodes);
+    let shard = &catalog.collection(1, "articles").unwrap().shards[0];
+    let holder = (nodes.iter())
+        .position(|n| shard.primary_replica == Some(n.coordinator.node_id()))
+        .unwrap();
+    let address = nodes[holder].coordinator.node_id().to_string();
+    network.wrap(&address, |inner| {
+        Arc::new(
+            move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                match shard_op(&request).as_deref() {
+                    Some("Append") => Box::pin(std::future::pending()),
+                    _ => inner(request),
+                }
+            },
+        ) as Handler
+    });
+
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("log");
+    let file = Arc::new(std::fs::File::create(&log).unwrap());
+    let filter = thoth_server::log_filter(Some("warn")).unwrap();
+    let (body, path) = (article(1).to_string(), format!("{}/doc-1", documents()));
+    let put = || runtime().block_on(call(&nodes[1 - holder].api, "PUT", &path, &body));
+    let (status, answer) =
+        tracing::subscriber::with_default(thoth_server::json_logs(file, filter), put);
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    assert_eq!(answer["error"]["code"], "deadline", "{answer}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let lines = logged
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap());
+    let warned = lines
+        .filter(|l| l["level"] == "WARN" && l["fields"]["op"] == "Append")
+        .collect::<Vec<_>>();
+    assert_eq!(warned.len(), 1, "{logged}");
+    let fields = &warned[0]["fields"];
+    assert_eq!(fields["node"], address, "{logged}");
+    assert_eq!(
+        (&fields["collection"], &fields["shard"]),
+        (&json!("articles"), &json!(shard.shard_id)),
+        "{logged}"
+    );
+}
+
 /// `request` with `allow_partial`.
 fn partial(request: &Value) -> Value {
     let mut request = request.clone();
