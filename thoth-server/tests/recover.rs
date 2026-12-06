@@ -889,6 +889,84 @@ fn a_second_call_on_another_survivor_once_one_is_made_is_refused_heard_or_not() 
     assert_eq!(voting(&settled(&[c, &d], 1)), BTreeSet::from([ids[3]]));
 }
 
+/// The recovery count of the vote the Raft log of `dir` holds: its term's bits above the 40 of
+/// one recovery (`raft::RECOVERY_SHIFT`).
+fn vote_recovery(dir: &Path) -> u64 {
+    #[derive(serde::Deserialize)]
+    struct Log {
+        vote: Vote,
+    }
+    #[derive(serde::Deserialize)]
+    struct Vote {
+        leader_id: Leader,
+    }
+    #[derive(serde::Deserialize)]
+    struct Leader {
+        term: u64,
+    }
+    let bytes = std::fs::read(dir.join("raft-log")).unwrap();
+    // Past its CRC-32C.
+    let log: Log = ciborium::from_reader(&bytes[4..]).unwrap();
+    log.vote.leader_id.term >> 40
+}
+
+/// A survivor that never caught up with a recovery, the recovered Node named lost, would draw the
+/// Nodes that follow the recovered Catalog back to the Catalog of before: refused at the dry run,
+/// naming the Node that holds the later recovery, with nothing stopped or written. Made on that
+/// Node, the survivor with the highest held, the other following.
+#[test]
+fn a_survivor_behind_a_recovery_is_refused_naming_a_node_that_holds_it_and_nothing_is_written() {
+    let network = network();
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let mut fs: Vec<Arc<dyn Fs>> = (0..5).map(|_| unsynced_fs()).collect();
+    fs[3] = fault.clone();
+    let (mut stores, ids) = cluster(&dirs, &fs, &network);
+    let (e, d) = (stores.pop().unwrap(), stores.pop().unwrap());
+    drop(stores.drain(..2));
+    lose(&network, &ids[..2]);
+    let c = &stores[0];
+    let (c_at, d_at, e_at) = (ids[2].to_string(), ids[3].to_string(), ids[4].to_string());
+    // D's recovery is made, its snapshot durable, and D stops at once: C and E promised it, and C
+    // is cut off from D before D starts again, so it holds the Catalog of before.
+    let point = "snapshot.dir_synced";
+    fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+    let lost = BTreeSet::from([ids[0], ids[1]]);
+    assert!(d.make_only_voter(&lost, true).is_err());
+    drop(d);
+    network.partition(&c_at, &d_at);
+    let d = store(fault.recover(), dirs[3].path(), &network);
+    // E follows D, the only voter, and the Catalog changes on; then D is lost for good too.
+    commit(&[&d], "notes");
+    d.set_voter_count(1).unwrap();
+    let newer = settled(&[&d, &e], 1);
+    assert_eq!(names(&newer), ["articles", "notes"]);
+    drop(d);
+    lose(&network, &[&d_at]);
+    let before = c.snapshot();
+    assert_eq!(names(&before), ["articles"]);
+
+    // C, A, B and D named lost: refused, naming E, at the dry run and at the confirm. Neither
+    // C nor E writes a vote of the next recovery, and E keeps the newer Catalog.
+    let lost = BTreeSet::from([ids[0], ids[1], ids[3]]);
+    let later = format!("Node {e_at} holds a later Catalog, of recovery 1");
+    for confirm in [false, true] {
+        let why = refusal(c.make_only_voter(&lost, confirm));
+        assert!(why.contains(&later), "{why}");
+    }
+    let voted = [2, 4].map(|i| vote_recovery(dirs[i].path()));
+    assert_eq!(voted, [1, 1]);
+    assert_eq!((c.snapshot(), e.snapshot()), (before, newer));
+
+    // Made on E, D named lost: C promises it, its group running, and follows it.
+    let made = e.make_only_voter(&BTreeSet::from([ids[3]]), true).unwrap();
+    assert!(made.made);
+    commit(&[c, &e], "more");
+    let recovered = settled(&[c, &e], 1);
+    assert_eq!(names(&recovered), ["articles", "notes", "more"]);
+    assert_eq!(voting(&recovered), BTreeSet::from([ids[4]]));
+}
+
 #[test]
 fn a_lost_voter_that_returns_cannot_recover_the_cluster_back_to_the_catalog_of_before() {
     let network = network();
