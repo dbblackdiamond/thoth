@@ -521,6 +521,7 @@ impl Coordinator {
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
         let addr = NodeAddr {
             api: Some(config.server.api_bind),
+            api_address: Some(config.server.api_address.clone()).filter(|a| !a.is_empty()),
             cluster: address.clone(),
         };
         let kept = cluster.clone();

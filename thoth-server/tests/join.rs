@@ -606,6 +606,7 @@ fn a_node_restarted_at_another_address_is_recorded_there_never_at_another_node_s
     let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
     let at = |cluster: &str| NodeAddr {
         api: None,
+        api_address: None,
         cluster: Some(cluster.into()),
     };
     let join = Join {
@@ -650,6 +651,7 @@ fn a_new_node_at_the_cluster_address_of_a_listed_node_is_refused_until_that_node
     let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
     let at_b = NodeAddr {
         api: None,
+        api_address: None,
         cluster: Some(b_address.clone()),
     };
     let join = |id: Uuid, add| Join {

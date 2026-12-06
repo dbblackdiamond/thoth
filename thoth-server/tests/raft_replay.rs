@@ -191,6 +191,7 @@ async fn simulate(seed: u64) -> Run {
     }
     let addr = |id: NodeId| NodeAddr {
         api: None,
+        api_address: None,
         cluster: Some(id.to_string()),
     };
     let members = BTreeMap::from(NODES.map(|id| (id, addr(id))));
@@ -441,6 +442,7 @@ async fn seat(seed: u64) -> Seating {
     }
     let addr = |id: NodeId| NodeAddr {
         api: None,
+        api_address: None,
         cluster: Some(id.to_string()),
     };
     let voters = BTreeMap::from([1, 2, 3].map(|id| (id, addr(id))));

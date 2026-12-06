@@ -7,6 +7,7 @@
 //! server:
 //!   data_dir: /var/lib/thoth
 //!   api_bind: 127.0.0.1:8080
+//!   api_address: thoth-0.thoth:8080              # by default, the address api_bind binds
 //!   admin_bind: 127.0.0.1:8081
 //!   tenant: { name: default, id: 1 }
 //!   max_collections_per_tenant: 1
@@ -50,6 +51,10 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Loopback by default: exposing either listener further is an explicit change.
     pub api_bind: SocketAddr,
+    /// Where clients reach this Node's API, `host:port`, as the cluster records it and the
+    /// Node listing gives it: by default the address `api_bind` binds. Recorded as
+    /// `cluster_address` is.
+    pub api_address: String,
     pub admin_bind: SocketAddr,
     pub tenant: TenantConfig,
     pub max_collections_per_tenant: u32,
@@ -137,6 +142,7 @@ impl Default for ServerConfig {
         Self {
             data_dir: PathBuf::new(),
             api_bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            api_address: String::new(),
             admin_bind: SocketAddr::from(([127, 0, 0, 1], 8081)),
             tenant: TenantConfig::default(),
             max_collections_per_tenant: 1,
@@ -263,11 +269,16 @@ impl Config {
                 "is required when server.cluster_bind binds every interface",
             ));
         }
-        let host_port = (s.cluster_address.rsplit_once(':')).is_some_and(|(host, port)| {
-            !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
-        });
-        if !s.cluster_address.is_empty() && !host_port {
+        let host_port = |a: &str| {
+            a.rsplit_once(':').is_some_and(|(host, port)| {
+                !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
+            })
+        };
+        if !s.cluster_address.is_empty() && !host_port(&s.cluster_address) {
             return Err(invalid("server.cluster_address", "must be `host:port`"));
+        }
+        if !s.api_address.is_empty() && !host_port(&s.api_address) {
+            return Err(invalid("server.api_address", "must be `host:port`"));
         }
         Ok(())
     }
@@ -368,6 +379,8 @@ mod tests {
             "server:\n  data_dir: d\n  cluster_address: thoth-0\n",
             "server:\n  data_dir: d\n  cluster_address: :8082\n",
             "server:\n  data_dir: d\n  cluster_address: thoth-0:0\n",
+            "server:\n  data_dir: d\n  api_address: thoth-0\n",
+            "server:\n  data_dir: d\n  api_address: :8080\n",
         ] {
             assert!(Config::from_yaml(&format!("{bad}{KEYS}")).is_err(), "{bad}");
         }
@@ -389,5 +402,10 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c.server.cluster_address(), "thoth-0.thoth:9002");
+        let c = Config::from_yaml(&format!(
+            "server:\n  data_dir: d\n  api_address: thoth-0.thoth:8080\n{KEYS}"
+        ))
+        .unwrap();
+        assert_eq!(c.server.api_address, "thoth-0.thoth:8080");
     }
 }

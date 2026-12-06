@@ -895,6 +895,7 @@ mod tests {
         };
         let addr = NodeAddr {
             api: None,
+            api_address: None,
             cluster: Some("a".into()),
         };
         let fs: Arc<dyn Fs> = Arc::new(RealFs);
