@@ -474,15 +474,28 @@ fn recoveries(term: u64) -> u64 {
 /// it leads; and the highest term it used.
 pub(crate) fn held(fs: &dyn Fs, dir: &Path) -> io::Result<(Applied, u64)> {
     let log: Log = load(fs, dir, LOG)?.unwrap_or_default();
-    let mut applied: Applied = load(fs, dir, SNAPSHOT)?.unwrap_or_default();
+    let applied = past(load(fs, dir, SNAPSHOT)?.unwrap_or_default(), &log);
+    let voted = log.vote.map(|v| v.leader_id.term);
+    let term = voted.max(applied.last.map(|l| l.leader_id.term));
+    Ok((applied, term.unwrap_or_default()))
+}
+
+/// `applied` with every entry of `log` past it applied, committed or not.
+fn past(mut applied: Applied, log: &Log) -> Applied {
     let from = applied.last.next_index();
     for entry in log.entries.range(from..).map(|(_, e)| e.clone()) {
         // A refused change is applied as the group applies it: as nothing.
         let _ = applied.apply(entry);
     }
-    let voted = log.vote.map(|v| v.leader_id.term);
-    let term = voted.max(applied.last.map(|l| l.leader_id.term));
-    Ok((applied, term.unwrap_or_default()))
+    applied
+}
+
+/// The recovery count and the Catalog version of `held` ([`held`]). Of two Nodes, the one whose
+/// is the higher holds the later Catalog: of a later recovery, or of the same at a higher
+/// version (clustering design section 13.1).
+pub(crate) fn lineage(held: &Applied) -> (u64, u64) {
+    let term = held.last.map_or(0, |l| l.leader_id.term);
+    (recoveries(term), held.catalog.version)
 }
 
 /// The state a recovery makes of `held`, which used terms up to `term` ([`held`]): this Node,
@@ -561,6 +574,11 @@ pub struct Promised {
     pub vote: Vote,
     /// Why it refuses; `None` when it promised, or would.
     pub refused: Option<String>,
+    /// The [`lineage`] of what it holds, read as the recovering Node reads its own: its Catalog
+    /// with every entry of its log applied. `(0, 0)` from a Node of a release before it, which
+    /// does not report it.
+    #[serde(default)]
+    pub held: (u64, u64),
 }
 
 /// How long a Node holds a recovery's ask for its promise while openraft refuses the vote for
@@ -603,19 +621,26 @@ pub async fn ask_promise(
 /// once openraft holds its vote for the recovering Node at that term durable, through its own
 /// log storage: openraft then refuses any other Leader at that term or below. One ask at a time,
 /// through `promising`, so it promises one Node a term: openraft orders one term's votes by node
-/// id (`leader_id_adv`), and would grant a second.
+/// id (`leader_id_adv`), and would grant a second. Each answer reports what it holds, from
+/// `applied` and `log`, which the recovering Node checks.
 async fn promise(
     raft: &Raft,
+    (log, applied): (&LogStore, &Mutex<Applied>),
     promising: &tokio::sync::Mutex<()>,
     to: NodeId,
     ask: VoteRequest<Types>,
     keep: bool,
 ) -> Promised {
     let me = raft.metrics().borrow_watched().id;
+    let holds = || {
+        let applied = lock(applied).clone();
+        lineage(&past(applied, &lock(&log.log)))
+    };
     let refused = |why: String| Promised {
         node: me,
         vote: raft.metrics().borrow_watched().vote,
         refused: Some(why),
+        held: holds(),
     };
     if to != me {
         let (me, to) = (Uuid::from_u128(me), Uuid::from_u128(to));
@@ -662,6 +687,7 @@ async fn promise(
                 node: me,
                 vote: held,
                 refused: None,
+                held: holds(),
             };
         }
         let held_id = held.leader_id;
@@ -682,6 +708,7 @@ async fn promise(
                 node: me,
                 vote: voted.vote,
                 refused: None,
+                held: holds(),
             };
         }
         if tokio::time::Instant::now() >= deadline {
@@ -907,24 +934,26 @@ pub async fn reconciled(transport: &dyn Transport, to: &str, version: u64) -> Re
 
 /// What a Node serves to the others: their Raft messages, answered by `raft`, their Catalog
 /// changes, and their [`Join`]s, passed on to the Leader through `transport`, each answered
-/// against the Catalog `applied` holds, and the Catalog version it has reconciled to, from
-/// `reconciled`. Each arrives through the network, which refused it unless it held this Node's
-/// cluster key.
+/// against the Catalog `applied` holds, a recovery's ask for a promise against it and `log`
+/// too, and the Catalog version it has reconciled to, from `reconciled`. Each arrives through
+/// the network, which refused it unless it held this Node's cluster key.
 pub fn handler(
     raft: Raft,
     transport: Arc<dyn Transport>,
+    log: LogStore,
     applied: Arc<Mutex<Applied>>,
     reconciled: watch::Receiver<u64>,
 ) -> Handler {
     let promising = Arc::new(tokio::sync::Mutex::new(()));
     Arc::new(move |request: Vec<u8>| {
-        let (raft, transport) = (raft.clone(), Arc::clone(&transport));
+        let (raft, transport, log) = (raft.clone(), Arc::clone(&transport), log.clone());
         let (applied, reconciled) = (Arc::clone(&applied), reconciled.clone());
         let promising = Arc::clone(&promising);
         Box::pin(async move {
             serve(
                 &raft,
                 &*transport,
+                &log,
                 &applied,
                 &promising,
                 reconciled,
@@ -1386,6 +1415,7 @@ fn for_this_node(message: &Message, me: NodeId) -> Result<(), String> {
 async fn serve(
     raft: &Raft,
     transport: &dyn Transport,
+    log: &LogStore,
     applied: &Mutex<Applied>,
     promising: &tokio::sync::Mutex<()>,
     mut reconciled: watch::Receiver<u64>,
@@ -1452,7 +1482,7 @@ async fn serve(
             answer(Ok::<_, String>(*reconciled.borrow()))
         }
         Message::Promise { to, ask, keep } => {
-            let promised = promise(raft, promising, to, ask, keep).await;
+            let promised = promise(raft, (log, applied), promising, to, ask, keep).await;
             answer(Ok::<_, String>(promised))
         }
     }
