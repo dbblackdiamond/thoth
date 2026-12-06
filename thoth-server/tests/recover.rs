@@ -404,14 +404,31 @@ fn the_shards_of_nodes_lost_for_good_are_unavailable_on_the_survivor_never_empty
         .position(|s| s.placement == BTreeSet::from([b_id]))
         .unwrap();
 
-    // A and C are lost for good with their Shards' documents: B, left alone, recovers.
+    // A and C are lost for good with their Shards' documents: B, left alone, recovers. Its
+    // answer, asked first and confirmed, lists their Shards as unavailable, and not its own.
     stop(a);
     stop(c);
     lose(&network, &[&ids[0], &ids[2]]);
+    let listed: Vec<Value> = (0..3)
+        .filter(|at| *at != kept)
+        .map(|at| {
+            let s = &spread.shards[at];
+            json!({
+                "collection_id": spread.id,
+                "collection": "articles",
+                "shard_id": s.shard_id,
+                "placement": s.placement,
+            })
+        })
+        .collect();
     rt.block_on(async {
         let lost = [&*ids[0], &*ids[2]];
-        let (status, body) = recover_once_not_leader(&b, &lost, true).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        for confirm in [false, true] {
+            let (status, body) = recover_once_not_leader(&b, &lost, confirm).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["recovered"], confirm, "{body}");
+            assert_eq!(body["unavailable"], json!(listed), "{body}");
+        }
     });
     // Their Shards are unavailable through B, never empty: no write lands there, no get or
     // search answers as if they held nothing, and B holds no Replica of them; its own Shard
