@@ -1345,7 +1345,13 @@ impl Local {
         let network = Network(Arc::clone(&transport));
         // openraft draws its election timeouts from it: production seeds it from entropy.
         let seed = RandomState::new().hash_one(self.id);
-        let raft = Raft::new(self.id.as_u128(), config(), network, log, state_machine);
+        let raft = Raft::new(
+            self.id.as_u128(),
+            config(),
+            network,
+            log.clone(),
+            state_machine,
+        );
         let raft = self.block_on(Runtime::scope(seed, raft));
         let raft = raft.map_err(raft_error)?;
         let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied));
@@ -1354,6 +1360,7 @@ impl Local {
         let handler = raft::handler(
             raft.clone(),
             transport,
+            log,
             Arc::clone(&applied),
             self.reconciled.subscribe(),
         );

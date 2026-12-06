@@ -115,13 +115,14 @@ impl Node {
         let applied = Arc::clone(&state_machine.applied);
         let name = self.id.to_string();
         let network_side = Network(network.transport(&name));
-        let raft = Raft::new(self.id, config(), network_side, log, state_machine)
+        let raft = Raft::new(self.id, config(), network_side, log.clone(), state_machine)
             .await
             .unwrap();
         let reconciled = tokio::sync::watch::channel(0).1;
         let handler = handler(
             raft.clone(),
             network.transport(&name),
+            log,
             Arc::clone(&applied),
             reconciled,
         );

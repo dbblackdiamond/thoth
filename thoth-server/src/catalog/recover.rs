@@ -28,10 +28,16 @@
 //! refuses the call, whether it answers, answers a status, or does not answer within the wait.
 //! Two calls at once each stop their group before they ask, so each refuses the other.
 //!
+//! A recovery never draws a Node back to an older Catalog (INVARIANTS RG1): each answer reports
+//! the recovery count and the Catalog version of what the Node holds (`raft::lineage`), and the
+//! call is refused when one is above this Node's, as from a Node that follows a recovery made
+//! since that this survivor has not caught up with, the Node that made it named lost.
+//!
 //! Its steps, and what a cut at each leaves ([`CatalogStore::make_only_voter`]):
 //!
 //! 1. Ask every other Node of the Catalog whether it would promise, writing nothing: the
-//!    recovery's term is above every vote they report. The dry run ends here.
+//!    recovery's term is above every vote they report, and no Node holds a later Catalog. The
+//!    dry run ends here.
 //! 2. Stop the group: from here on this Node promises no other recovery.
 //! 3. Write its own vote at the recovery's term. A cut before it is durable changes nothing; one
 //!    after leaves the Node as it was under a vote of the next recovery: it refuses the Nodes of
@@ -67,8 +73,9 @@ impl CatalogStore {
     /// changes nothing and reports what it would make. Refused, with nothing changed, while
     /// this Node leads or hears from a Leader, while a join is under way, when a Node of `lost`
     /// is this one or not in its Catalog, when the voters left without `lost` could elect a
-    /// Leader, when a Node not named lost does not promise it, or would not, and when a Node
-    /// named lost runs. Returns once this Node leads. Blocking.
+    /// Leader, when a Node not named lost does not promise it, or would not, when a Node that
+    /// answers holds a later Catalog than this one, and when a Node named lost runs. Returns
+    /// once this Node leads. Blocking.
     pub fn make_only_voter(
         &self,
         lost: &BTreeSet<Uuid>,
@@ -85,14 +92,14 @@ impl CatalogStore {
             .block_on(raft::no_leader(&raft))
             .map_err(refused)?;
         let lost: BTreeSet<NodeId> = lost.iter().map(Uuid::as_u128).collect();
-        let (report, recovered, nodes) = recovery(fs, dir, id, &lost, 0)?;
-        let seen = self.promises(&nodes, &lost, &recovered, false)?;
+        let (report, recovered, nodes, held) = recovery(fs, dir, id, &lost, 0)?;
+        let seen = self.promises(&nodes, &lost, &recovered, held, false)?;
         if !confirm {
             return Ok(report);
         }
         // Stopped, so what is read is what is replaced, and this Node promises nothing else.
         self.local.block_on(raft.shutdown()).map_err(raft_error)?;
-        let (report, recovered, nodes) = match recovery(fs, dir, id, &lost, seen) {
+        let (report, recovered, nodes, held) = match recovery(fs, dir, id, &lost, seen) {
             Ok(made) => made,
             Err(e) => {
                 *lock(&self.group) = self.local.start()?;
@@ -100,7 +107,7 @@ impl CatalogStore {
             }
         };
         raft::write_recovery_vote(fs, dir, &recovered)?;
-        if let Err(e) = self.promises(&nodes, &lost, &recovered, true) {
+        if let Err(e) = self.promises(&nodes, &lost, &recovered, held, true) {
             *lock(&self.group) = self.local.start()?;
             return Err(e);
         }
@@ -129,12 +136,15 @@ impl CatalogStore {
     /// ([`raft::ask_promise`]), or with `keep` false whether it would; returns the highest term
     /// their votes hold. Refused, naming each, unless every Node not in `lost` promises, and no
     /// Node of `lost` runs: a connection made to its address, whatever comes of it but another
-    /// Node answering there, is that Node running.
+    /// Node answering there, is that Node running. Refused too, naming each, when a Node that
+    /// answers holds a later Catalog than `held`, this Node's ([`raft::lineage`]): it would be
+    /// drawn back, as one that follows a recovery this Node has not caught up with.
     fn promises(
         &self,
         nodes: &BTreeMap<NodeId, NodeAddr>,
         lost: &BTreeSet<NodeId>,
         recovered: &Applied,
+        held: (u64, u64),
         keep: bool,
     ) -> Result<u64, CatalogError> {
         let (id, transport) = (self.local.id.as_u128(), self.transport());
@@ -180,6 +190,14 @@ impl CatalogStore {
                     if let Some(r) = p.refused {
                         why.push(format!("Node {named} refuses: {r}"));
                     }
+                    if p.held > held {
+                        let ((r, v), (mine, at)) = (p.held, held);
+                        why.push(format!(
+                            "Node {named} holds a later Catalog, of recovery {r} at version {v}, \
+                             than this Node's, of recovery {mine} at version {at}: recover on the \
+                             survivor that holds the latest"
+                        ));
+                    }
                 }
             }
         }
@@ -195,15 +213,17 @@ impl CatalogStore {
 }
 
 /// What a recovery of the data directory `dir` of Node `id` makes, the Nodes `lost` leaving, at
-/// a term above `seen` and every term the Node used: the state it writes, and the Nodes of the
-/// Catalog it holds, which it asks; refused as [`CatalogStore::make_only_voter`] says.
+/// a term above `seen` and every term the Node used: the state it writes, the Nodes of the
+/// Catalog it holds, which it asks, and that Catalog's [`raft::lineage`]; refused as
+/// [`CatalogStore::make_only_voter`] says.
+#[allow(clippy::type_complexity)]
 fn recovery(
     fs: &dyn Fs,
     dir: &Path,
     id: NodeId,
     lost: &BTreeSet<NodeId>,
     seen: u64,
-) -> Result<(Recovery, Applied, BTreeMap<NodeId, NodeAddr>), CatalogError> {
+) -> Result<(Recovery, Applied, BTreeMap<NodeId, NodeAddr>, (u64, u64)), CatalogError> {
     let (held, term) = raft::held(fs, dir)?;
     let membership = held.membership.membership();
     if membership.get_node(&id).is_none() {
@@ -232,5 +252,5 @@ fn recovery(
         catalog: Arc::clone(&recovered.catalog),
         made: false,
     };
-    Ok((report, recovered, nodes))
+    Ok((report, recovered, nodes, raft::lineage(&held)))
 }
