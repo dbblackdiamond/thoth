@@ -891,8 +891,11 @@ mod tests {
         }
         assert!(b.service.shard(c.identity(0)).is_err());
 
-        // Copied slowly, each of its files' chunks late: the source answers throughout.
+        // Copied slowly, each of its files' chunks late: the source answers throughout. Its
+        // chunks wait until a round of calls begun once B imports is answered, so that one is
+        // made while it copies, however long a round takes.
         tap.slow.store(20, Ordering::SeqCst);
+        tap.reads_gated.store(true, Ordering::SeqCst);
         tap.held.store(false, Ordering::SeqCst);
         let (mut asked, mut while_copying) = (0, 0);
         let recorded = |node: &Arc<Coordinator>| {
@@ -909,6 +912,9 @@ mod tests {
             let (status, body) = put([&b, &a][asked % 2], &fresh());
             assert_eq!(status, StatusCode::OK, "{body}");
             while_copying += copying as usize;
+            if copying {
+                tap.reads_gated.store(false, Ordering::SeqCst);
+            }
             asked += 1;
         }
         assert!(while_copying > 0, "{asked} asked");
