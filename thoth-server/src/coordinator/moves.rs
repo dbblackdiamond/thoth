@@ -1413,7 +1413,7 @@ mod tests {
             pk: pks[4].clone().into_bytes(),
         };
         let routed = rt
-            .block_on(b.on_primary(&stale, old, 0, get))
+            .block_on(b.on_primary(&stale, old, 0, Instant::now(), get))
             .unwrap()
             .revision()
             .unwrap();

@@ -75,6 +75,28 @@ pub(super) async fn answered_by<T>(
     }
 }
 
+/// A write's call to another Node, for Shard `shard` of the Collection `collection`, logged at
+/// WARN if it is given up unanswered, at the request deadline or with its request: its outcome
+/// is unknown, and the Node that took it is named (thoth-ng-yyyx.77).
+struct Unanswered<'a> {
+    node: &'a str,
+    op: &'static str,
+    collection: &'a str,
+    shard: u32,
+    asked: Instant,
+    answered: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            let (node, op, collection, shard) = (self.node, self.op, self.collection, self.shard);
+            let waited = self.asked.elapsed();
+            tracing::warn!(node, op, collection, shard, ?waited, "another Node took a write's call and did not answer it before the request gave it up: its outcome is unknown");
+        }
+    }
+}
+
 impl Coordinator {
     /// Where an op that Shard `at` of `c`'s Primary Replica serves goes, as `catalog` places it,
     /// with the Primary term it carries. 503 for a Shard with no Primary Replica, for one placed
@@ -176,39 +198,43 @@ impl Coordinator {
             }
         }
         let request = ShardRequest::append(identity, primary_term, op_id, mutations, wait)?;
-        self.served((c, at), to, request).await?.appended()
+        self.served((c, at), to, request, Instant::now())
+            .await?
+            .appended()
     }
 
     /// The answer to the op `request` makes for Shard `at` of `c` under the Primary term
     /// `catalog` gives, from the Node `catalog` places its Primary Replica on, sent again on a
-    /// stale route ([`Coordinator::served`]). A Delete job's ops go this way (clustering design
-    /// section 6.4).
+    /// stale route ([`Coordinator::served`]), for a request begun at `start`. A Delete job's ops
+    /// go this way (clustering design section 6.4).
     pub(crate) async fn on_primary(
         &self,
         catalog: &Catalog,
         c: &Collection,
         at: usize,
+        start: Instant,
         request: impl FnOnce(ShardIdentity, u64) -> ShardRequest,
     ) -> Result<ShardResponse, ApiError> {
         let (to, primary_term) = self.primary(catalog, c, at)?;
         let request = request(c.identity(at), primary_term);
-        self.served((c, at), to, request).await
+        self.served((c, at), to, request, start).await
     }
 
     /// `request`, an op Shard `at` of `c`'s Primary Replica serves, sent `to` the Node this
-    /// Node's Catalog places that Replica on, this Node's a call to its own shard service. Refused
-    /// there on a stale route, it is routed again and sent once more, under the Primary term it
-    /// then gives, from the Catalog [`Coordinator::route_again`] gives, until served; and once
-    /// held for the ingest wait, answered [`ApiError::NoPrimaryReplica`]: so a write or a get
-    /// waits out a Move's hand-over (clustering design sections 6.1 and 8). Safe for a write: its
-    /// Op id deduplicates it.
+    /// Node's Catalog places that Replica on, this Node's a call to its own shard service, for a
+    /// request begun at `start` ([`Coordinator::sent`]). Refused there on a stale route, it is
+    /// routed again and sent once more, under the Primary term it then gives, from the Catalog
+    /// [`Coordinator::route_again`] gives, until served; and once held for the ingest wait,
+    /// answered [`ApiError::NoPrimaryReplica`]: so a write or a get waits out a Move's hand-over
+    /// (clustering design sections 6.1 and 8). Safe for a write: its Op id deduplicates it.
     pub(crate) async fn served(
         &self,
         (c, at): (&Collection, usize),
         to: To,
         mut request: ShardRequest,
+        start: Instant,
     ) -> Result<ShardResponse, ApiError> {
-        let mut answer = self.send((c, at), to, &request).await;
+        let mut answer = self.send((c, at), to, &request, start).await;
         let mut held = None;
         loop {
             let Err(ApiError::Misrouted(version)) = answer else {
@@ -219,48 +245,63 @@ impl Coordinator {
             let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
             let (to, term) = self.primary(&catalog, c, at)?;
             *primary_term = term;
-            answer = self.send((c, at), to, &request).await;
+            answer = self.send((c, at), to, &request, start).await;
         }
     }
 
-    /// `request` for Shard `at` of `c`, sent `to` its Node: another's through the transport,
-    /// this one's to its own shard service, which checks it as another Node's would.
+    /// `request` for Shard `at` of `c`, sent `to` its Node: another's through the transport
+    /// ([`Coordinator::sent`]), this one's to its own shard service, which checks it as another
+    /// Node's would.
     async fn send(
         &self,
         (c, at): (&Collection, usize),
         to: To,
         request: &ShardRequest,
+        start: Instant,
     ) -> Result<ShardResponse, ApiError> {
         let answer = match (to, self.remote()) {
-            (To::Node(client), _) => return self.sent(&client, request).await,
+            (To::Node(client), _) => return self.sent((c, at), &client, request, start).await,
             (To::Here(_), Some(remote)) => remote.call(request).await,
             (To::Here(_), None) => self.service.serve(request.clone()).await,
         };
         answer.map_err(|e| self.failed(c, at, e))
     }
 
-    /// `request` sent to `client`. A Node that does not answer a read (a get, a Delete job's
-    /// state, list or pending count) is a 503 by nine tenths of the request deadline
-    /// ([`answered_by`]); one that does not answer a write within the request deadline leaves
-    /// its outcome unknown, as the deadline does.
+    /// `request` for Shard `at` of `c`, sent to `client` for a request begun at `start`. A Node
+    /// that does not answer a read (a get, a Delete job's state, list or pending count) is a 503
+    /// by nine tenths of the request deadline from `start` ([`answered_by`]): one bound for all
+    /// the request's calls, so that a Delete job's reads, made Shard after Shard, answer before
+    /// the deadline too (thoth-ng-yyyx.77). One that does not answer a write within the request
+    /// deadline leaves its outcome unknown, as the deadline does, and is named once the write
+    /// is given up ([`Unanswered`]).
     async fn sent(
         &self,
+        (c, at): (&Collection, usize),
         client: &ShardClient,
         request: &ShardRequest,
+        start: Instant,
     ) -> Result<ShardResponse, ApiError> {
-        let read = match request {
-            ShardRequest::Get { .. } => "Get",
-            ShardRequest::DeleteJobState { .. } => "DeleteJobState",
-            ShardRequest::DeleteJobs { .. } => "DeleteJobs",
-            ShardRequest::PendingDeleteJobs { .. } => "PendingDeleteJobs",
-            _ => {
-                let answer =
-                    tokio::time::timeout(self.server.request_deadline, client.call(request));
-                return answer.await.unwrap_or(Err(ApiError::Deadline));
-            }
+        let op = request.op();
+        if let ShardRequest::Get { .. }
+        | ShardRequest::DeleteJobState { .. }
+        | ShardRequest::DeleteJobs { .. }
+        | ShardRequest::PendingDeleteJobs { .. } = request
+        {
+            let until = start + self.server.request_deadline * 9 / 10;
+            return answered_by(until, (client, op), client.call(request)).await;
+        }
+        let mut unanswered = Unanswered {
+            node: client.node(),
+            op,
+            collection: &c.name,
+            shard: c.shards[at].shard_id,
+            asked: Instant::now(),
+            answered: false,
         };
-        let until = Instant::now() + self.server.request_deadline * 9 / 10;
-        answered_by(until, (client, read), client.call(request)).await
+        let answer = tokio::time::timeout(self.server.request_deadline, client.call(request));
+        let answer = answer.await;
+        unanswered.answered = answer.is_ok();
+        answer.unwrap_or(Err(ApiError::Deadline))
     }
 
     /// The Catalog to route a call again from, refused on a stale route by a Node whose Catalog

@@ -147,7 +147,7 @@ impl Coordinator {
         op_id: Option<Vec<u8>>,
         filter: FilterIn,
     ) -> Result<DeleteJob, ApiError> {
-        let catalog = self.catalog.snapshot();
+        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let c = self.active(&catalog, tenant, collection)?;
         let filter = match filter {
             FilterIn::All(true) => Filter::And(vec![]),
@@ -172,7 +172,7 @@ impl Coordinator {
                 shard,
                 primary_term,
             };
-            let answer = self.on_primary(&catalog, c, at, request).await?;
+            let answer = self.on_primary(&catalog, c, at, start, request).await?;
             pending.extend(answer.pending_delete_jobs()?);
         }
         let max = self.server.max_pending_delete_jobs;
@@ -181,7 +181,10 @@ impl Coordinator {
         }
         // Who knows the job, as its state reads it: finished and unconsumed commands too, which
         // the pending ids leave out; a reset Shard that lost it is skipped.
-        let (known, resets) = (self.job_states(&catalog, c, job_id).await?, resets(c));
+        let (known, resets) = (
+            self.job_states(&catalog, c, job_id, start).await?,
+            resets(c),
+        );
         // The ingest wait bounds the whole submit, not each Shard's. A Shard that refuses
         // leaves the job on the Shards before it; a retry with the same Op id converges.
         let deadline = Instant::now() + self.server.ingest_wait;
@@ -198,7 +201,7 @@ impl Coordinator {
                 filter,
                 wait,
             };
-            self.on_primary(&catalog, c, at, request)
+            self.on_primary(&catalog, c, at, start, request)
                 .await?
                 .submitted()?;
         }
@@ -217,21 +220,24 @@ impl Coordinator {
         (tenant, collection): (&str, &str),
         job_id: &str,
     ) -> Result<DeleteJob, ApiError> {
-        let catalog = self.catalog.snapshot();
+        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let c = self.active(&catalog, tenant, collection)?;
         let not_found = || ApiError::NotFound(format!("no Delete job `{job_id}`"));
         let id = parse_job_id(job_id).ok_or_else(not_found)?;
-        let shards = self.job_states(&catalog, c, id).await?;
+        let shards = self.job_states(&catalog, c, id, start).await?;
         let combined = combine(&shards, &resets(c)).ok_or_else(not_found)?;
         Ok(view(id, combined, None))
     }
 
-    /// Each of `c`'s Shards' state of job `job_id`, `None` for one that does not know it.
+    /// Each of `c`'s Shards' state of job `job_id`, `None` for one that does not know it, read
+    /// for a request begun at `start`: the Shards one after the other, all within one bound
+    /// ([`Coordinator::on_primary`]).
     async fn job_states(
         &self,
         catalog: &Catalog,
         c: &Collection,
         job_id: u64,
+        start: Instant,
     ) -> Result<Vec<Option<DeleteJobStatus>>, ApiError> {
         let mut shards = Vec::new();
         for at in 0..c.shards.len() {
@@ -240,7 +246,7 @@ impl Coordinator {
                 primary_term,
                 job_id,
             };
-            let answer = self.on_primary(catalog, c, at, request).await?;
+            let answer = self.on_primary(catalog, c, at, start, request).await?;
             shards.push(answer.delete_job_state()?);
         }
         Ok(shards)
@@ -253,7 +259,7 @@ impl Coordinator {
         &self,
         (tenant, collection): (&str, &str),
     ) -> Result<Vec<DeleteJob>, ApiError> {
-        let catalog = self.catalog.snapshot();
+        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let c = self.active(&catalog, tenant, collection)?;
         // Each job, in the order first seen, with its state on each Shard and its encoded
         // filter if a Shard has it pending.
@@ -265,7 +271,7 @@ impl Coordinator {
                 primary_term,
             };
             let listed = self
-                .on_primary(&catalog, c, at, request)
+                .on_primary(&catalog, c, at, start, request)
                 .await?
                 .delete_jobs()?;
             for job in listed {

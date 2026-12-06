@@ -352,6 +352,31 @@ impl ShardRequest {
             _ => None,
         }
     }
+
+    /// The op's name, its variant's, as the logs give it.
+    pub fn op(&self) -> &'static str {
+        match self {
+            Self::Append { .. } => "Append",
+            Self::Get { .. } => "Get",
+            Self::Search { .. } => "Search",
+            Self::SearchRandom { .. } => "SearchRandom",
+            Self::Rerank { .. } => "Rerank",
+            Self::Rescore { .. } => "Rescore",
+            Self::Fetch { .. } => "Fetch",
+            Self::SubmitDeleteJob { .. } => "SubmitDeleteJob",
+            Self::DeleteJobState { .. } => "DeleteJobState",
+            Self::DeleteJobs { .. } => "DeleteJobs",
+            Self::PendingDeleteJobs { .. } => "PendingDeleteJobs",
+            Self::IndexStates { .. } => "IndexStates",
+            Self::SampleVectors { .. } => "SampleVectors",
+            Self::VectorHeld { .. } => "VectorHeld",
+            Self::ExportShard { .. } => "ExportShard",
+            Self::HandOver { .. } => "HandOver",
+            Self::MoveProgress { .. } => "MoveProgress",
+            Self::ExportPart { .. } => "ExportPart",
+            Self::ShipLog { .. } => "ShipLog",
+        }
+    }
 }
 
 impl ShardResponse {
@@ -890,15 +915,17 @@ type Parts = Vec<(ShardIdentity, Vec<DocKey>)>;
 /// A shard op's call to another Node, logged at DEBUG when it ends, however it ends.
 struct Ended<'a> {
     node: &'a str,
+    op: &'static str,
     asked: Instant,
     outcome: &'static str,
 }
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
-        let (node, took, outcome) = (self.node, self.asked.elapsed(), self.outcome);
+        let (node, op, took, outcome) = (self.node, self.op, self.asked.elapsed(), self.outcome);
         tracing::debug!(
             node,
+            op,
             ?took,
             outcome,
             "a shard op sent to another Node ended"
@@ -919,11 +946,12 @@ impl ShardClient {
         &self.node
     }
 
-    /// `request`, answered by the Node. Logged at DEBUG once it ends, with how long it took:
-    /// answered, failed, or dropped by its caller first, as at a deadline.
+    /// `request`, answered by the Node. Logged at DEBUG once it ends, with the op and how long it
+    /// took: answered, failed, or dropped by its caller first, as at a deadline.
     pub async fn call(&self, request: &ShardRequest) -> Result<ShardResponse, ApiError> {
         let mut ended = Ended {
             node: &self.node,
+            op: request.op(),
             asked: Instant::now(),
             outcome: "dropped before its answer",
         };
