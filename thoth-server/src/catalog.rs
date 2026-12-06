@@ -20,7 +20,7 @@
 mod join;
 mod recover;
 
-pub use recover::Recovery;
+pub use recover::{Recovery, Unavailable};
 
 use crate::file_copy::{self, Offers};
 use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};

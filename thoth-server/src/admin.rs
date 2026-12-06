@@ -294,12 +294,14 @@ const PRICE: &str = "A Catalog change that the lost Nodes held and this Node doe
     for good: the cluster goes on from the version this Node holds. The lost Nodes leave the \
     cluster, whose Nodes refuse them from then on: one returns only on an empty data directory, \
     as a new Node. Every other Node follows this one, dropping a change it holds that this one \
-    does not.";
+    does not. Each Shard `unavailable` lists went with the lost Nodes, its documents too: it \
+    answers 503 until it is reset, empty, onto a Node of the cluster \
+    (POST /cluster/collections/{id}/shards/{shard_id}/reset), or its Collection is dropped.";
 
 /// `POST /cluster/recover`, with a management key: this Node becomes the only voter of its
 /// cluster, which has no Leader, and the Nodes `lost` leave it; without `confirm`, nothing
-/// changes. Answers the Catalog version this Node holds, `held`, what the call costs, and the
-/// Node listing of the Catalog it makes.
+/// changes. Answers the Catalog version this Node holds, `held`, what the call costs, the Shards
+/// placed on lost Nodes only, `unavailable`, and the Node listing of the Catalog it makes.
 async fn recover(
     State(started): State<Started>,
     headers: HeaderMap,
@@ -319,6 +321,7 @@ async fn recover(
             answer["held"] = json!(recovery.held);
             answer["recovered"] = json!(recovery.made);
             answer["price"] = json!(PRICE);
+            answer["unavailable"] = json!(recovery.unavailable);
             Json(answer).into_response()
         }
         Err(e) => e.into_response(),
