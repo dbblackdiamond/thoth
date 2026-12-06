@@ -104,6 +104,9 @@ pub struct NodeAddr {
     /// Its API listener.
     #[serde(default)]
     pub api: Option<SocketAddr>,
+    /// Where clients reach its API, its `server.api_address`; `None` when it sets none.
+    #[serde(default)]
+    pub api_address: Option<String>,
     /// Where the other Nodes reach it: its name on the network between Nodes.
     #[serde(default)]
     pub cluster: Option<String>,
@@ -1807,6 +1810,7 @@ mod tests {
     fn open(fs: Arc<dyn Fs>, dir: &Path) -> Result<CatalogStore, CatalogError> {
         let addr = NodeAddr {
             api: Some(SocketAddr::from(([127, 0, 0, 1], 8080))),
+            api_address: None,
             cluster: None,
         };
         CatalogStore::open(fs, dir, addr, Cluster::default())
@@ -1923,6 +1927,30 @@ mod tests {
         let read: Catalog = serde_json::from_value(json).unwrap();
         assert!(read.collections[0].dropped_fields.is_empty());
         assert_eq!(read.collections[0].field_ids, None);
+    }
+
+    #[test]
+    fn a_node_s_addresses_written_before_its_api_address_was_recorded_still_read() {
+        // As a Raft log, snapshot or message of before carries them, in CBOR.
+        #[derive(Serialize)]
+        struct Before {
+            api: Option<SocketAddr>,
+            cluster: Option<String>,
+        }
+        let before = Before {
+            api: Some(SocketAddr::from(([10, 0, 0, 1], 8080))),
+            cluster: Some("thoth-0.thoth:8082".into()),
+        };
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&before, &mut cbor).unwrap();
+        let read: NodeAddr = ciborium::from_reader(cbor.as_slice()).unwrap();
+        let (api, cluster) = (before.api, before.cluster);
+        let expected = NodeAddr {
+            api,
+            api_address: None,
+            cluster,
+        };
+        assert_eq!(read, expected);
     }
 
     fn declared(names: &[&str]) -> BTreeMap<String, FieldDecl> {
@@ -2810,6 +2838,7 @@ mod tests {
         let expected = NodeRecord {
             addr: NodeAddr {
                 api,
+                api_address: None,
                 cluster: Some(id.to_string()),
             },
             state: NodeState::Active,
@@ -2843,6 +2872,7 @@ mod tests {
         let open_at = |cluster: Option<&str>| {
             let addr = NodeAddr {
                 api: None,
+                api_address: None,
                 cluster: cluster.map(str::to_owned),
             };
             CatalogStore::open(Arc::new(RealFs), dir.path(), addr, Cluster::default()).unwrap()

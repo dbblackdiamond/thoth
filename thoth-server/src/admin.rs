@@ -98,10 +98,12 @@ async fn stats(State(started): State<Started>) -> Response {
 }
 
 /// The cluster's Nodes as this Node's Catalog records them, its voter count and its version,
-/// and whether the Leader counts each Node down (`down`, `null` when no Leader answers).
+/// and whether the Leader counts each Node down (`down`, `null` when no Leader answers). A
+/// Node's `api` is its `api_address`, or its `api_bind` when it sets none.
 fn listing(catalog: &Catalog, down: Option<&BTreeSet<Uuid>>) -> Value {
     let node = |(id, n): (&Uuid, &crate::catalog::NodeRecord)| {
-        let (api, cluster, voter) = (n.addr.api, &n.addr.cluster, n.voter);
+        let api = (n.addr.api_address.clone()).or_else(|| n.addr.api.map(|a| a.to_string()));
+        let (cluster, voter) = (&n.addr.cluster, n.voter);
         let down = down.map(|d| d.contains(id));
         json!({ "id": id, "api": api, "cluster": cluster, "state": n.state, "voter": voter, "down": down })
     };
