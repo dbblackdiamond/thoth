@@ -15,10 +15,24 @@ spec:
       annotations:
         kubectl.kubernetes.io/default-container: thoth
     spec:
+      # Each pod on its own Kubernetes node where the scheduler can: a node lost takes every
+      # Node on it, and two voters of three leave no majority. Preferred, not required, so a
+      # cluster of fewer nodes than pods still schedules them all, sharing a node, each pod sized
+      # for its own work. Required: docs/kubernetes.md, "Spread over Kubernetes nodes".
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: thoth
       containers:
         - name: thoth
-          # The one value that differs per pod, its cluster address, written into a copy of the
-          # config; `exec` keeps the Server PID 1, which handles SIGTERM itself.
+          # The one value that differs per pod, its name, written into its cluster and API
+          # addresses in a copy of the config; `exec` keeps the Server PID 1, which handles
+          # SIGTERM itself.
           command: ["sh", "-c"]
           args:
             - >-

@@ -1,6 +1,6 @@
 # The cluster overlay's config: the base's (../base/thoth-server.yaml, which says why each value)
 # and the cluster listener. Every pod reads this one file; the container's command writes each
-# pod's own cluster address into it at start (statefulset.yaml).
+# pod's own name into its two addresses at start (statefulset.yaml).
 engine:
   memory:
     engine_budget_bytes: 2304Mi       # 2.25 GiB
@@ -9,6 +9,9 @@ engine:
 server:
   data_dir: /var/lib/thoth/data
   api_bind: 0.0.0.0:8080
+  # This pod's API at its stable name, as GET /cluster/nodes lists it (`{fqdn}`: below).
+  # Clients still call the thoth Service, which sends them to any ready pod.
+  api_address: "{fqdn}:8080"
   admin_bind: 0.0.0.0:8081
   max_shards_per_collection: 32
   management_key_file: /etc/thoth/keys/management.keys
