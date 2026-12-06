@@ -35,12 +35,15 @@ fn soak(shards: u32) -> (Report, String) {
 /// The small soak, with `extra` YAML appended.
 fn soak_with(shards: u32, extra: &str) -> (Report, String) {
     let dir = tempfile::tempdir().unwrap();
-    // 2 of 8 lists probed over ~1000 documents measured recall@10 0.92 to 0.94.
+    // 2 of 8 lists probed over ~1000 documents measured recall@10 0.92 to 0.94. The settle
+    // timeout only bounds a hang: the Delete jobs wait for the Deriver's Segments, which a loaded
+    // machine slows, finishing 25 s after a 12 s ingest beside a workspace test run and 32 busy
+    // loops, and up to 220 s after it with fsync loops besides (thoth-ng-yyyx.102).
     let workload = SoakConfig::from_yaml(&format!(
         "docs: 1200\nbatch_docs: 10\npayload_bytes: 200\nvector_dims: 16\nvector_latent_dims: 4\n\
          vocab_size: 500\nshards: {shards}\ningest_threads: 4\nget_threads: 2\nsearch_threads: 2\n\
          rewrite_every: 2\ndelete_every: 5\nfinal_search_checks: 200\ntick_interval: 20ms\n\
-         settle_timeout: 30s\ncriteria:\n  min_recall_at_10: 0.8\n{extra}"
+         settle_timeout: 300s\ncriteria:\n  min_recall_at_10: 0.8\n{extra}"
     ))
     .unwrap();
     let telemetry = Telemetry::new();
