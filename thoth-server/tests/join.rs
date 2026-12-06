@@ -18,6 +18,7 @@ use thoth_server::catalog::{
     shard_ranges, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
     CollectionState, NodeAddr,
 };
+use thoth_server::config::Config;
 use thoth_server::coordinator::Coordinator;
 use thoth_server::raft::{ask, Join, JoinAnswer};
 use thoth_server::transport::{Faults, InMemoryNetwork};
@@ -38,9 +39,13 @@ struct Node {
 
 /// A Node over `dir` on `network`, holding `key` as its cluster key, or none.
 fn node(dir: &Path, network: &Arc<InMemoryNetwork>, key: Option<&str>) -> Node {
-    let mut config = config(dir);
+    node_with(config(dir), network, key)
+}
+
+/// [`node`], over `config`'s data directory and with `config`.
+fn node_with(mut config: Config, network: &Arc<InMemoryNetwork>, key: Option<&str>) -> Node {
     if let Some(key) = key {
-        config.server.cluster_key_file = dir.join("cluster.key");
+        config.server.cluster_key_file = config.server.data_dir.join("cluster.key");
         std::fs::write(&config.server.cluster_key_file, key).unwrap();
     }
     let coordinator = Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(network));
@@ -500,6 +505,47 @@ fn a_node_that_restarts_rejoins_by_itself_and_one_on_an_empty_directory_is_a_new
             .map(|n| n["id"].as_str().unwrap())
             .collect();
         assert!(ids.len() == 3 && ids.contains(&&*b_id) && ids.contains(&&*fresh_id));
+    });
+}
+
+/// The `api` that `listing` gives the Node `id`.
+fn api_of<'a>(listing: &'a Value, id: &str) -> &'a Value {
+    let nodes = listing["nodes"].as_array().unwrap();
+    &nodes.iter().find(|n| n["id"] == id).unwrap()["api"]
+}
+
+#[test]
+fn a_node_is_listed_at_the_api_address_it_sets_and_restarted_with_another_at_that_one() {
+    let network = network();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let a = node(dirs[0].path(), &network, Some(CLUSTER_KEY));
+    let b_at = |api_address: &str| {
+        let mut config = config(dirs[1].path());
+        config.server.api_address = api_address.into();
+        node_with(config, &network, Some(CLUSTER_KEY))
+    };
+    let b = b_at("thoth-1.thoth-headless:8080");
+    let rt = runtime();
+    let (a_id, b_id, version) = rt.block_on(async {
+        let (a_id, a_address) = alone(&a).await;
+        let (b_id, _) = alone(&b).await;
+        let (status, body) = join(&b, Some(MANAGEMENT_KEY), &a_address).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Listed alike on both: B at the address it sets, A, which sets none, at its api_bind.
+        let listing = seated(&[&a, &b], 1).await;
+        assert_eq!(api_of(&listing, &b_id), "thoth-1.thoth-headless:8080");
+        assert_eq!(api_of(&listing, &a_id), "127.0.0.1:0");
+        (a_id, b_id, listing["version"].as_u64().unwrap())
+    });
+    // B, which does not lead, restarts with another: its start has the Leader record it, one
+    // Catalog change, as a new cluster address is.
+    drop(b);
+    let b = b_at("thoth-1.elsewhere:8080");
+    rt.block_on(async {
+        let listing = seated(&[&a, &b], 1).await;
+        assert_eq!(listing["version"], version + 1, "{listing}");
+        assert_eq!(api_of(&listing, &b_id), "thoth-1.elsewhere:8080");
+        assert_eq!(api_of(&listing, &a_id), "127.0.0.1:0");
     });
 }
 
