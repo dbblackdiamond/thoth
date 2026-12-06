@@ -516,6 +516,7 @@ The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
 |---|---|---|
 | `data_dir` | none: **required** | The one data directory the process owns. |
 | `api_bind` | `127.0.0.1:8080` | Address of the API listener. |
+| `api_address` | the address `api_bind` binds | Where clients reach this Node's API, `host:port`, as the cluster records it and `GET /cluster/nodes` lists it (`docs/api-layer-design.md` section 6.10). Recorded as `cluster_address` is. In Kubernetes, each pod's stable name (`docs/kubernetes.md`). |
 | `admin_bind` | `127.0.0.1:8081` | Address of the admin listener (`/livez`, `/readyz`, `/stats`, `/metrics`). |
 | `tenant.name` | `default` | The one Tenant v1 serves: the `{tenant}` in every API path. |
 | `tenant.id` | `1` | That Tenant's id, stored with its Collections in the Catalog. |
@@ -551,7 +552,8 @@ Constraints:
 - `move_stall_timeout` must be > 0.
 - `request_bytes` must be at least the larger of `max_document_bytes` and `max_batch_bytes`.
 - `cluster_address` is required when `cluster_bind` binds every interface (`0.0.0.0`), and must
-  be `host:port` with a port above 0. A cluster key file that is set must hold a key.
+  be `host:port` with a port above 0, as must `api_address` when set. A cluster key file that is
+  set must hold a key.
 
 When to change them:
 
