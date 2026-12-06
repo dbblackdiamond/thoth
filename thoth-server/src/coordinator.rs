@@ -1211,7 +1211,17 @@ impl Coordinator {
         let mut states = Vec::new();
         for shard in host.iter().flat_map(|h| h.shards.iter()) {
             states.push(match self.remote() {
-                Some(remote) => remote.index_states(shard.identity).await?,
+                // The drop task its commit starts can take the Shard out of the hosts before
+                // the drop answers: the service no longer finds it, held here and still open.
+                // A Shard still hosted is out of reach, and stays unavailable.
+                Some(remote) => match remote.index_states(shard.identity).await {
+                    Err(ApiError::ShardUnavailable)
+                        if self.service.shard(shard.identity).is_err() =>
+                    {
+                        shard_ops::index_states(shard)
+                    }
+                    states => states?,
+                },
                 None => shard_ops::index_states(shard),
             });
         }
