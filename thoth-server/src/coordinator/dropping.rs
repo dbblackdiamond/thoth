@@ -429,4 +429,38 @@ mod tests {
         assert!(!files.exists());
         assert_eq!(c.catalog().version, 4);
     }
+
+    /// thoth-ng-yyyx.91: a Node's drop task, run after the last report removed the Collection,
+    /// as a Node that returns to a cluster whose Leader reported for it, reports it done and
+    /// logs no error.
+    #[test]
+    fn a_drop_report_refused_as_the_collection_left_the_catalog_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = open(dir.path());
+        c.create("default", decl("notes")).unwrap();
+        let notes = c.catalog().collection(1, "notes").unwrap().clone();
+        rt.block_on(c.drop_collection("default", "notes")).unwrap();
+        let started = Instant::now();
+        while !c.catalog().collections.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(60), "the drop ends");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let log = dir.path().join("log");
+        let file = Arc::new(std::fs::File::create(&log).unwrap());
+        let logs = crate::json_logs(file, crate::log_filter(None).unwrap());
+        tracing::subscriber::with_default(logs, || {
+            Coordinator::finish_drop(|| Some(Arc::clone(&c)), &notes)
+        });
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("Collection dropped on this Node"),
+            "{logged}"
+        );
+        assert!(!logged.contains("ERROR"), "{logged}");
+    }
 }
