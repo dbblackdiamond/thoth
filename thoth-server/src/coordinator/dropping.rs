@@ -133,7 +133,8 @@ impl Coordinator {
 
     /// Commits this Node's report that `c` is dropped here, sent again while no Leader commits
     /// it, as no later change may come to retry it; until the Coordinator `held` gives for a try
-    /// is gone or stopping.
+    /// is gone or stopping. Made too once refused as the Collection left the Catalog: the Leader
+    /// reported it for this Node while it was lost ([`Coordinator::report_lost_drops`]).
     fn report_dropped<C: Deref<Target = Self>>(
         held: &impl Fn() -> Option<C>,
         c: &Collection,
@@ -149,6 +150,12 @@ impl Coordinator {
             match reported {
                 Err(CatalogError::Unavailable(why)) if this.stopping().is_none() => {
                     tracing::warn!(collection = %c.name, collection_id = %c.id, why, "the drop's report found no Leader: sent again")
+                }
+                // The snapshot holds the change that refused it.
+                Err(CatalogError::Refused(_))
+                    if !this.catalog().collections.iter().any(|l| l.id == c.id) =>
+                {
+                    return Ok(())
                 }
                 reported => {
                     return (reported.map(drop)).map_err(|e| format!("committing the catalog: {e}"))

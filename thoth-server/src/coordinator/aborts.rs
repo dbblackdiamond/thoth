@@ -261,37 +261,56 @@ impl Coordinator {
 
     /// Starts the thread on which this Node, while it leads, abandons each Move whose
     /// destination makes no progress for `server.move_stall_timeout` ([`Self::look_for_stalls`]),
-    /// and reports the drop of each lost Node (`Self::report_lost_drops`, `dropping.rs`),
-    /// looking every quarter of it, at most every 5 s. A Node that becomes the Leader starts each
-    /// Move's clock afresh, so a change of Leader delays an abort and never hastens one.
+    /// and the one on which it reports the drop of each lost Node (`Self::report_lost_drops`,
+    /// `dropping.rs`), each looking every quarter of it, at most every 5 s: apart, as a lost
+    /// Node whose address takes the connection and never answers holds a look of the second up
+    /// to 20 s. A Node that becomes the Leader starts each Move's clock afresh, so a change of
+    /// Leader delays an abort and never hastens one.
     pub(super) fn watch_stalls(self: &Arc<Self>) {
-        let this = Arc::downgrade(self);
         let every = (self.server.move_stall_timeout / 4).min(Duration::from_secs(5));
+        let mut seen = Seen::new();
+        self.while_leading(
+            "thoth-move-stalls",
+            every,
+            move |this, rt, leads| match leads {
+                true => this.look_for_stalls(rt, every, &mut seen),
+                false => seen.clear(),
+            },
+        );
+        self.while_leading("thoth-lost-drops", every, |this, rt, leads| {
+            if leads {
+                this.report_lost_drops(rt)
+            }
+        });
+    }
+
+    /// Runs `look` every `every` on a thread named `name`, telling it whether this Node leads,
+    /// holding the Coordinator only while it looks, until it is dropped or stops.
+    fn while_leading(
+        self: &Arc<Self>,
+        name: &str,
+        every: Duration,
+        mut look: impl FnMut(&Self, &tokio::runtime::Runtime, bool) + Send + 'static,
+    ) {
+        let this = Arc::downgrade(self);
         let watch = move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("a runtime for the Move stall thread");
-            let mut seen = Seen::new();
+                .expect("a runtime for a Leader's thread");
             loop {
                 {
                     let Some(this) = this.upgrade() else { return };
                     if this.stopping().is_some() {
                         return;
                     }
-                    match this.catalog.leader() == Some(this.node_id()) {
-                        true => {
-                            this.look_for_stalls(&rt, every, &mut seen);
-                            this.report_lost_drops(&rt);
-                        }
-                        false => seen.clear(),
-                    }
+                    look(&this, &rt, this.catalog.leader() == Some(this.node_id()));
                 }
                 std::thread::sleep(every);
             }
         };
-        let thread = std::thread::Builder::new().name("thoth-move-stalls".into());
-        thread.spawn(watch).expect("a thread for the Move stalls");
+        let thread = std::thread::Builder::new().name(name.into());
+        thread.spawn(watch).expect("a thread for a Leader's looks");
     }
 
     /// One look, on the Leader: asks the destination of each Move listed before its hand-over
