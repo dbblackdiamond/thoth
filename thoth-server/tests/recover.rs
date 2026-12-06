@@ -22,6 +22,7 @@ use thoth_server::catalog::{
     CollectionState, Recovery,
 };
 use thoth_server::coordinator::Coordinator;
+use thoth_server::raft::QUORUM_LOST_AFTER;
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -135,6 +136,22 @@ async fn recover(
     call_as(&node.admin, key, "POST", "/cluster/recover", &[], &body).await
 }
 
+/// Asks `node`, with the management key, to recover its cluster without the Nodes `lost`, again
+/// while it is refused as the Leader: a survivor that led when they were lost steps down once
+/// none of them has answered it for [`QUORUM_LOST_AFTER`], within an election timeout.
+async fn recover_once_not_leader(node: &Node, lost: &[&str], confirm: bool) -> (StatusCode, Value) {
+    let start = Instant::now();
+    loop {
+        let (status, body) = recover(node, Some(MANAGEMENT_KEY), lost, confirm).await;
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        if !message.contains("this Node is the Leader") {
+            return (status, body);
+        }
+        assert!(start.elapsed() < QUORUM_LOST_AFTER * 3, "{body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn create(node: &Node, name: &str) -> StatusCode {
     let body = json!({ "name": name }).to_string();
     call(&node.api, "POST", COLLECTIONS, &body).await.0
@@ -192,7 +209,7 @@ fn two_voters_of_three_lost_for_good_the_third_is_made_the_only_voter_on_the_adm
         // Each survivor reports the version it holds and the Catalog the call would make,
         // changing nothing.
         for (n, me) in [(&c, &ids[2]), (&d, &ids[3])] {
-            let (status, body) = recover(n, Some(MANAGEMENT_KEY), &lost, false).await;
+            let (status, body) = recover_once_not_leader(n, &lost, false).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["recovered"], false, "{body}");
             assert_eq!(body["held"], before.version, "{body}");
@@ -323,13 +340,13 @@ fn a_drop_held_back_only_by_a_node_lost_for_good_finishes_with_the_recovery_and_
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // A, the Leader, is lost for good with C: B, left alone, recovers. Taking C out finishes the
-    // drop, and the name is free again.
+    // A is lost for good with C: B, left alone, recovers, once it no longer leads if it did.
+    // Taking C out finishes the drop, and the name is free again.
     stop(a);
     lose(&network, &[&ids[0], &ids[2]]);
     rt.block_on(async {
         let lost = [&*ids[0], &*ids[2]];
-        let (status, body) = recover(&b, Some(MANAGEMENT_KEY), &lost, true).await;
+        let (status, body) = recover_once_not_leader(&b, &lost, true).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(create(&b, "articles").await, StatusCode::CREATED);
     });
@@ -393,7 +410,7 @@ fn the_shards_of_nodes_lost_for_good_are_unavailable_on_the_survivor_never_empty
     lose(&network, &[&ids[0], &ids[2]]);
     rt.block_on(async {
         let lost = [&*ids[0], &*ids[2]];
-        let (status, body) = recover(&b, Some(MANAGEMENT_KEY), &lost, true).await;
+        let (status, body) = recover_once_not_leader(&b, &lost, true).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     });
     // Their Shards are unavailable through B, never empty: no write lands there, no get or
@@ -596,6 +613,42 @@ fn cluster(
     let catalog = settled(&stores.iter().collect::<Vec<_>>(), 3);
     assert_eq!(voting(&catalog), ids[..3].iter().copied().collect());
     (stores, ids)
+}
+
+#[test]
+fn a_leader_whose_voters_are_lost_for_good_stops_leading_and_the_recovery_on_it_is_made() {
+    let network = network();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut stores, ids) = cluster(&dirs, &[], &network);
+    // The Leader, with its quorum: the three hear it.
+    let start = Instant::now();
+    let at = loop {
+        let heard = |at: usize| stores.iter().all(|s| s.leader() == Some(ids[at]));
+        if let Some(at) = (0..3).find(|at| heard(*at)) {
+            break at;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "no Leader");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The two other voters are lost for good. It leads still, and refuses the recovery.
+    let leader = stores.remove(at);
+    let lost: BTreeSet<Uuid> = ids.iter().copied().filter(|id| *id != ids[at]).collect();
+    drop(stores);
+    lose(&network, &lost.iter().collect::<Vec<_>>());
+    let lost_at = Instant::now();
+    assert_eq!(leader.leader(), Some(ids[at]));
+    let why = refusal(leader.make_only_voter(&lost, false));
+    assert!(why.contains("this Node is the Leader"), "{why}");
+    // It stops leading once none has answered it for QUORUM_LOST_AFTER, within an election
+    // timeout (3 s), and some slack for a loaded machine.
+    while leader.leader() == Some(ids[at]) {
+        let bound = QUORUM_LOST_AFTER + Duration::from_secs(10);
+        assert!(lost_at.elapsed() < bound, "leads still");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let made = leader.make_only_voter(&lost, true).unwrap();
+    assert!(made.made);
+    assert_eq!(voting(&made.catalog), BTreeSet::from([ids[at]]));
 }
 
 #[test]
