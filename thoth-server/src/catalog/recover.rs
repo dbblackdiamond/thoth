@@ -61,6 +61,42 @@ pub struct Recovery {
     pub catalog: Arc<Catalog>,
     /// Whether it is made, rather than only reported.
     pub made: bool,
+    /// The Shards it leaves unavailable, placed on lost Nodes only.
+    pub unavailable: Vec<Unavailable>,
+}
+
+/// A Shard of an active Collection placed on no Node of the cluster: it went with the Nodes a
+/// recovery named lost, and no Node serves it, its calls answering 503 `shard_unavailable`,
+/// until it is reset onto a Node of the cluster or its Collection is dropped (clustering design
+/// section 13.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unavailable {
+    pub collection_id: Uuid,
+    pub collection: String,
+    pub shard_id: u32,
+    /// The Nodes it is placed on, all lost.
+    pub placement: BTreeSet<Uuid>,
+}
+
+/// The Shards of `catalog`'s active Collections whose Placement, a Move's destination included,
+/// names no Node of its cluster, as the reset call takes a Node out of the cluster to be lost
+/// (`coordinator/reset.rs`): after a recovery, those placed only on Nodes it named lost, or one
+/// before it did, not reset since.
+fn unavailable(catalog: &Catalog) -> Vec<Unavailable> {
+    let mut unavailable = Vec::new();
+    for c in (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active) {
+        for s in &c.shards {
+            if !s.placement.iter().any(|n| catalog.nodes.contains_key(n)) {
+                unavailable.push(Unavailable {
+                    collection_id: c.id,
+                    collection: c.name.clone(),
+                    shard_id: s.shard_id,
+                    placement: s.placement.clone(),
+                });
+            }
+        }
+    }
+    unavailable
 }
 
 fn refused(why: impl Display) -> CatalogError {
@@ -251,6 +287,7 @@ fn recovery(
         held: held.catalog.version,
         catalog: Arc::clone(&recovered.catalog),
         made: false,
+        unavailable: unavailable(&recovered.catalog),
     };
     Ok((report, recovered, nodes, raft::lineage(&held)))
 }

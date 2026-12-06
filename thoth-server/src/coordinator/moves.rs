@@ -124,20 +124,16 @@ impl Coordinator {
     /// Catalog names the Primary Replica takes writes under the Catalog's Primary term, which an
     /// abort raised past the one a hand-over took; but a Move's source that handed over keeps
     /// its fence, a Primary term past the Catalog's, while the Catalog lists the Move: the
-    /// destination takes that Primary term. A Move's copy at its catch-up is never made the
-    /// Primary Replica here, though its Node be alone in its Catalog, as after a recovery naming
-    /// its source lost: it would act under its source's Primary term; a promotion names it under
-    /// one of its own (`aborts.rs`). A Primary term is never lowered. Every pin no Move from here
-    /// names is released.
+    /// destination takes that Primary term. So a Move's copy at its catch-up, which the Catalog
+    /// does not name, is never made the Primary Replica here, its source lost included: a
+    /// promotion names it under a Primary term of its own (`aborts.rs`). A Primary term is never
+    /// lowered. Every pin no Move from here names is released.
     fn hold_move(&self, s: &ShardRange, shard: &Shard) -> Result<(), String> {
         let here = self.node_id();
         let moving = s.moving.as_ref().filter(|m| m.source == here);
-        let copy = (s.moving.as_ref()).is_some_and(|m| m.destination == here)
-            && s.primary_replica != Some(here);
         let held = shard.replica();
         let fenced = moving.is_some() && held.primary_term > s.primary_term;
-        let leads = holds_primary(s, here) && !fenced && !copy;
-        let replica = leads.then(|| ReplicaState {
+        let replica = (holds_primary(s, here) && !fenced).then(|| ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: s.primary_term.max(held.primary_term),
         });
