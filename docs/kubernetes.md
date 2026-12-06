@@ -150,8 +150,8 @@ What the overlay changes:
 
 | Object | Change |
 |---|---|
-| StatefulSet `thoth` | 3 replicas, `podManagementPolicy: Parallel`: pods start and stop at once (OrderedReady would hold every pod behind a broken one). The Server listens on 8082 too, the cluster listener. A second container, `join`, joins the Node (below). |
-| ConfigMap `thoth-config` | `cluster/thoth-server.yaml`: the base's config with `cluster_key_file`, `cluster_bind: 0.0.0.0:8082` and `cluster_address: "{fqdn}:8082"`. The container's command replaces `{fqdn}` with the pod's stable name (`hostname -f`: `thoth-1.thoth-headless.thoth.svc.cluster.local`), so every pod has the same config. And `join.sh`. |
+| StatefulSet `thoth` | 3 replicas, `podManagementPolicy: Parallel`: pods start and stop at once (OrderedReady would hold every pod behind a broken one). Each pod on its own Kubernetes node where the scheduler can (Spread over Kubernetes nodes, below). The Server listens on 8082 too, the cluster listener. A second container, `join`, joins the Node (below). |
+| ConfigMap `thoth-config` | `cluster/thoth-server.yaml`: the base's config with `cluster_key_file`, `cluster_bind: 0.0.0.0:8082`, `cluster_address: "{fqdn}:8082"` and `api_address: "{fqdn}:8080"`. The container's command replaces `{fqdn}` with the pod's stable name (`hostname -f`: `thoth-1.thoth-headless.thoth.svc.cluster.local`), so every pod has the same config, and `GET /cluster/nodes` lists each Node at its pod's name, its API on 8080 and its cluster listener on 8082. And `join.sh`. |
 | Secret `thoth-keys` | `cluster.key` beside the two key files, the same on every pod: every call between Nodes carries it. |
 | Service `thoth-headless` | Port 8082, and `publishNotReadyAddresses`: a pod's name resolves from its start, as the Leader reaches a joining or restarting pod there before it is ready. A deleted pod's name stops resolving and a stopped Server's port refuses, so a recovery takes the Node as lost: no Node's address is ever a proxy or a Service's IP. |
 | Service `thoth-join` | The ready pods' port 8082, which a new pod joins through (below). Only for that. |
@@ -178,7 +178,7 @@ its Shards' part to the Nodes holding them.
    kubectl -n thoth rollout status statefulset/thoth --context <cluster>
    ```
 
-4. **Check it**: each pod lists the same three Nodes, all voters.
+4. **Check it**: each pod lists the same three Nodes, all voters, each at its pod's name.
 
    ```bash
    kubectl -n thoth exec thoth-2 -c join --context <cluster> -- curl -s 127.0.0.1:8081/cluster/nodes
@@ -247,6 +247,33 @@ name to finish the join.
   would know none of the others' (`thoth-ng-yyyx.44`): do not rename the StatefulSet, its
   Service or the namespace of a running cluster.
 
+### Spread over Kubernetes nodes
+
+A Kubernetes node lost takes every pod on it: two voters of three on one node leave no majority
+when it goes, and each pod's Shards go down with it. So the StatefulSet asks the scheduler to put
+each pod on a node of its own (pod anti-affinity by `kubernetes.io/hostname`), as a preference:
+on fewer nodes than pods, the pods still all run, some sharing a node. Each pod asks for the
+resources of its own work, so the scheduler places a second one on a node only where they fit.
+The scheduler places a pod only when it starts: a pod that shares a node goes on sharing it
+after nodes are added, until it is deleted and starts again (its Shards unavailable meanwhile),
+and a pod whose volume is bound to one node, as on local storage, stays there.
+
+To require the spread, replace the `affinity` block of `cluster/statefulset.yaml` with:
+
+```yaml
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: thoth
+```
+
+Required, a pod that finds no node without a thoth pod stays `Pending`, its Node down: keep at
+least as many schedulable nodes as pods, and one more for a node drain, or the drained node's pod
+waits for it to return.
+
 ### Scale up
 
 ```bash
@@ -304,7 +331,9 @@ When a pod's volume is gone for good (its disk, or its claim deleted):
 - **Pod 0** on an empty volume starts a cluster of its own when no other pod is ready, as when
   every pod lost its volume. Should that happen while the cluster's pods are only restarting,
   pod 0 turns ready as an empty cluster, which the Services send clients to: once the others are
-  ready, delete pod 0's claim and pod again.
+  ready, delete pod 0's claim and pod again, losing what clients wrote to that cluster. Pod 0
+  then starts on an empty volume once more and is refused while its old Node holds its name:
+  remove that Node, as above, and pod 0 joins by itself.
 
 ## Scale a cluster down
 
