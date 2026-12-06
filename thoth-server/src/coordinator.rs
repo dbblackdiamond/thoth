@@ -1524,7 +1524,7 @@ impl Coordinator {
         (tenant, collection, pk): (&str, &str, &str),
         vectors: bool,
     ) -> Result<Document, ApiError> {
-        let catalog = self.catalog.snapshot();
+        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let collection = self.active(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
         let (to, primary_term) = self.primary(&catalog, collection, at)?;
@@ -1548,7 +1548,7 @@ impl Coordinator {
                     primary_term,
                     pk: key,
                 };
-                let revision = self.served((collection, at), to, request).await?;
+                let revision = self.served((collection, at), to, request, start).await?;
                 revision.revision()?.map(document).transpose()
             }
         };
