@@ -135,7 +135,8 @@ impl Coordinator {
     /// Catalog still lists the Move at its catch-up: an abort applied before is not raced, and one
     /// applied after refuses the change, the Replica promoted being removed here unnamed. `None`
     /// to look at the Catalog again at once; why the hand-over waits while the Replica here is not
-    /// open or cannot lead.
+    /// open or cannot lead, a look at one that cannot lead raising the Move's progress
+    /// (`thoth-ng-yyyx.64`): the Leader abandons a destination stuck, not one that builds.
     fn take_over(
         &self,
         catalog: &Catalog,
@@ -156,6 +157,8 @@ impl Coordinator {
         let close = self.catch_up(&rt, &client, identity, m.id, None)?;
         let replica = self.service.shard(identity).map_err(|e| e.to_string())?;
         if let Some(why) = cannot_lead(c, &replica) {
+            // Up, open and caught up: not stalled, however long its builds take.
+            self.progressed(m.id);
             return Ok(Some(format!("its Replica cannot lead yet: {why}")));
         }
         // Not held across the call: a reconcile removing it here would wait on it.
