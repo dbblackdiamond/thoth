@@ -205,6 +205,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime};
+    use thoth_engine::config::Pool;
     use thoth_engine::fs::{FaultFs, Fs, RealFs};
     use thoth_engine::log::{importing, metric_names, Appended, Engine, Revision};
     use thoth_engine::search::{FieldBoost, TextQuery};
@@ -308,6 +309,8 @@ mod tests {
         held: AtomicBool,
         /// Each file read is answered this many milliseconds late.
         slow: AtomicU64,
+        /// Each file read's answer waits while set.
+        reads_gated: AtomicBool,
         /// The first answer to a read of a file whose name ends so has its last byte changed.
         corrupt: Mutex<Option<String>>,
         /// The file reads answered, by name and offset.
@@ -434,6 +437,9 @@ mod tests {
                 let Some((name, offset)) = read else {
                     return Ok(answer);
                 };
+                while tap.reads_gated.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 let slow = tap.slow.load(Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(slow)).await;
                 let mut corrupt = tap.corrupt.lock().unwrap();
@@ -2598,6 +2604,105 @@ mod tests {
         assert!(!b.catalog().nodes.contains_key(&ida));
         kept(&b, &c, &m, stall, "its source lost for good");
         stop(b);
+    }
+
+    #[test]
+    fn a_move_whose_destination_waits_to_lead_past_the_stall_timeout_while_its_source_takes_no_writes_is_kept_and_hands_over_once_it_can(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving { rt, a, b, c, .. } = moving(&dirs, &network, fs, &tap, NEVER);
+        // A, the Leader, restarts abandoning a Move that makes no progress for 1 s, and taking a
+        // second Collection.
+        let stall = Duration::from_secs(1);
+        stop(a);
+        let mut config = config(dirs[0].path());
+        config.server.move_stall_timeout = stall;
+        config.server.max_collections_per_tenant = 2;
+        let a = Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(&network)).unwrap();
+        eventually("A leads", || a.catalog.leader() == Some(a.node_id()));
+        // B builds nothing while the test holds its Engine's index-build pool, which a Shard of
+        // another Collection, placed on B, the Node holding the fewest Replicas, lends.
+        let other = json!({ "name": "other", "shards": 1, "fields": {} });
+        let other = serde_json::from_value(other).unwrap();
+        rt.block_on(a.create_collection("default", other)).unwrap();
+        let other = a.catalog().collection(1, "other").unwrap().identity(0);
+        eventually("B opens its Shard of `other`", || {
+            b.service.shard(other).is_ok()
+        });
+        let pool = b.service.shard(other).unwrap().shard.index_build_pool();
+        let all = Pool::IndexBuild.budget_bytes(&b.engine_config);
+        let mut builds = None;
+        eventually("the test holds B's index-build pool", || {
+            builds = pool.try_reserve(all);
+            builds.is_some()
+        });
+
+        // B's copy waits, the test raising its progress meanwhile, while a definition is added:
+        // A exported the Shard before it builds it, and the Catalog activates it, A alone in
+        // the In-sync set, before B opens its Replica, where it stays building.
+        tap.reads_gated.store(true, Ordering::SeqCst);
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        let m = listed(&a).unwrap();
+        let raising = Arc::new(AtomicBool::new(true));
+        let done = Arc::new(AtomicBool::new(false));
+        let raiser = {
+            let (b, id) = (Arc::clone(&b), m.id);
+            let (raising, done) = (Arc::clone(&raising), Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if raising.load(Ordering::SeqCst) {
+                        b.progressed(id);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        eventually("A answers B's export", || {
+            tap.exported.lock().unwrap().is_some()
+        });
+        let filter = json!({ "put_fields": { "title": { "text": {}, "filter": true } } });
+        let filter = serde_json::from_value(filter).unwrap();
+        rt.block_on(a.alter_collection("default", "notes", filter))
+            .unwrap();
+        let notes = || a.catalog().collection(1, "notes").unwrap().clone();
+        eventually("the Catalog activates the definition", || {
+            notes().active.len() == 2
+        });
+        tap.reads_gated.store(false, Ordering::SeqCst);
+        eventually("B opens its Replica", || {
+            b.service.shard(c.identity(0)).is_ok()
+        });
+        let replica = b.service.shard(c.identity(0)).unwrap();
+        assert!(cannot_lead(&notes(), &replica).is_some());
+        drop(replica);
+        raising.store(false, Ordering::SeqCst);
+
+        // B, caught up, waits to lead for four times the stall timeout, A taking no write: the
+        // Move is kept.
+        kept(&b, &c, &m, stall, "its destination waiting to lead");
+        // Once B builds the definition, it hands over: B alone holds the Shard. The test raises
+        // B's progress again, so that a hand-over slower than 1 s on a loaded host, which with
+        // an empty tail raises none from its fence to its change, is not abandoned.
+        raising.store(true, Ordering::SeqCst);
+        drop(builds);
+        let only_b = BTreeSet::from([b.node_id()]);
+        eventually("B holds the Shard alone", || {
+            [&a, &b].iter().all(|n| {
+                let catalog = n.catalog();
+                let s = &catalog.collections[0].shards[0];
+                (s.moving.is_none() && s.placement == only_b)
+                    && s.primary_replica == Some(b.node_id())
+            })
+        });
+        done.store(true, Ordering::SeqCst);
+        raiser.join().unwrap();
+        drop(pool);
+        stop(b);
+        stop(a);
     }
 
     /// `POST /cluster/moves/{move_id}/promote` through `node`'s admin listener, sending `key`,
