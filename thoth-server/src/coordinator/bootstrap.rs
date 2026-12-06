@@ -284,7 +284,7 @@ impl Coordinator {
     }
 
     /// Records that Move `move_id` went on here: its export answered, a keyspace loaded, a file
-    /// copied, a step taken.
+    /// copied, a step taken, a look while its Replica, caught up, waits to lead.
     pub(super) fn progressed(&self, move_id: u64) {
         if let Some(claim) = lock(&self.bootstraps).get_mut(&move_id) {
             claim.progress += 1;
