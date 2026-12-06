@@ -203,7 +203,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
     use thoth_engine::config::Pool;
     use thoth_engine::fs::{FaultFs, Fs, RealFs};
@@ -332,8 +332,8 @@ mod tests {
         /// How far each part of a Move's log left the destination behind the source's end when
         /// it was read, in Seqs, and whether a hand-over was asked before it.
         behind: Mutex<Vec<(u64, bool)>>,
-        /// Whether a Move's hand-over was asked.
-        handing_over: AtomicBool,
+        /// When a Move's hand-over was first asked.
+        handing_over: OnceLock<Instant>,
         /// The Node that opens tapped paces its Moves so, in bytes a second, if set
         /// (`server.move_bytes_per_second`).
         pace: AtomicU64,
@@ -391,7 +391,7 @@ mod tests {
                 return Box::pin(async move { Err(CallError::Unreachable(to)) });
             }
             if hand_over {
-                tap.handing_over.store(true, Ordering::SeqCst);
+                let _ = tap.handing_over.set(Instant::now());
             }
             let (answer, asked) = (self.0.call(to, request), Instant::now());
             Box::pin(async move {
@@ -423,7 +423,7 @@ mod tests {
                             (at, last) = (&at[len..], Some(r.seq));
                         }
                         if let Some(last) = last {
-                            let after = tap.handing_over.load(Ordering::SeqCst);
+                            let after = tap.handing_over.get().is_some();
                             tap.behind
                                 .lock()
                                 .unwrap()
@@ -1467,10 +1467,8 @@ mod tests {
         }
     }
 
-    /// A refusal a [`Writer`] was answered: its status and body, and whether its Node held no
-    /// Replica of the Shard as the Primary Replica under the Primary term of `c`'s time then, as
-    /// a Move's source that handed over.
-    type Refusal = (StatusCode, Value, bool);
+    /// A refusal a [`Writer`] was answered: its status and body, and when it came back.
+    type Refusal = (StatusCode, Value, Instant);
 
     /// A client writing new documents to Shard `at` of `c` through one Node's API while it runs,
     /// one after the other, each under an Op id of its own and sent again with it after a
@@ -1501,10 +1499,6 @@ mod tests {
                         .build()
                         .unwrap();
                     let api = routers(&node).0;
-                    let was = ReplicaState {
-                        role: ReplicaRole::PrimaryReplica,
-                        primary_term: c.shards[at].primary_term,
-                    };
                     let pks = (0..).map(|i| format!("{name}-{i}"));
                     let mut pks = pks.filter(|pk| c.shard_of(pk.as_bytes()) == at);
                     for i in 0.. {
@@ -1530,9 +1524,8 @@ mod tests {
                                 acked.lock().unwrap().push(live);
                                 break;
                             }
-                            let held = node.service.shard(c.identity(at));
-                            let handed_over = held.map_or(true, |s| s.shard.replica() != was);
-                            refused.lock().unwrap().push((status, answer, handed_over));
+                            let refusal = (status, answer, Instant::now());
+                            refused.lock().unwrap().push(refusal);
                             std::thread::sleep(Duration::from_millis(20));
                         }
                         if !running.load(Ordering::SeqCst) {
@@ -1863,13 +1856,19 @@ mod tests {
         let [(via_a, refused_a), (via_b, refused_b)] = writers.map(Writer::stop);
         let backpressure = |r: &&Refusal| r.0 == StatusCode::TOO_MANY_REQUESTS;
         // Through B, which holds a write longer than the hand-over takes, no write was refused;
-        // through A, one was only once A had handed the Shard over, as it waited for the tail to
-        // be shipped and one Catalog change. Backpressure aside.
+        // through A, one was only as A's fence refused it while the tail was shipped and one
+        // Catalog change made: first refused after B asked for the hand-over, then held for A's
+        // ingest wait. Backpressure aside.
         let refused: Vec<_> = refused_b.iter().filter(|r| !backpressure(r)).collect();
         assert!(refused.is_empty(), "{refused:?}");
-        for (status, body, handed_over) in refused_a.iter().filter(|r| !backpressure(r)) {
+        let asked = *tap.handing_over.get().unwrap();
+        for (status, body, at) in refused_a.iter().filter(|r| !backpressure(r)) {
             assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-            assert!(*handed_over, "refused before the hand-over: {body}");
+            let after = at.checked_duration_since(asked);
+            assert!(
+                after >= Some(a.server.ingest_wait),
+                "refused before the hand-over, {after:?} after it was asked: {body}"
+            );
         }
         holds_written(&rt, &b, &[via_a, via_b].concat(), what);
         stop(b);
