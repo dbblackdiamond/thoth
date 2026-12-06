@@ -74,7 +74,8 @@ pub struct ServerConfig {
     pub cluster_bind: SocketAddr,
     /// The address the other Nodes reach this one at, `host:port`, as the cluster records it:
     /// by default the address `cluster_bind` binds. Required when `cluster_bind` binds every
-    /// interface. Only the Leader records a changed one at its start: any other Node keeps it.
+    /// interface. A Node started with another one has the Leader record it, through any Node it
+    /// knows, before it waits for what it missed (clustering design section 13, Joining).
     pub cluster_address: String,
     /// A call still running past it is answered 504; a write's outcome is then unknown.
     #[serde(with = "humantime_serde")]
