@@ -3829,6 +3829,89 @@ mod tests {
         stop(a);
     }
 
+    /// thoth-ng-yyyx.91: a lost Node still in the cluster whose address takes each call and
+    /// answers none holds the Leader's ask for its drop 10 s at each look (20 s over TCP); a Move
+    /// whose destination makes no progress is abandoned all the same once it stalls.
+    #[test]
+    fn a_stalled_move_is_abandoned_on_time_while_a_lost_node_whose_address_answers_nothing_holds_a_drop(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // A leads, abandons a Move that makes no progress for 2 s, and takes two Collections.
+        let stall = Duration::from_secs(2);
+        let mut config = config(dirs[0].path());
+        config.server.move_stall_timeout = stall;
+        config.server.max_collections_per_tenant = 2;
+        let a = Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(&network)).unwrap();
+        let (b, third) = (
+            open(dirs[1].path(), &network),
+            open(dirs[2].path(), &network),
+        );
+        for node in [&b, &third] {
+            rt.block_on(node.join(a.node_id().to_string())).unwrap();
+        }
+        eventually("three voters", || {
+            let voters = a.catalog().nodes.values().filter(|n| n.voter).count();
+            voters == 3 && [&b, &third].iter().all(|n| !n.catalog.joint())
+        });
+        for name in ["notes", "other"] {
+            let decl = json!({ "name": name, "shards": 3, "fields": {} });
+            let decl = serde_json::from_value(decl).unwrap();
+            rt.block_on(a.create_collection("default", decl)).unwrap();
+        }
+        let (ida, idb) = (a.node_id(), b.node_id());
+        let notes = a.catalog().collection(1, "notes").unwrap().clone();
+        assert!(notes.shards.iter().any(|s| s.placement.contains(&idb)));
+        let other = a.catalog().collection(1, "other").unwrap().clone();
+        let on_a = other.shards.iter().find(|s| s.primary_replica == Some(ida));
+        let on_a = on_a.unwrap().shard_id;
+
+        // B stops, and its address takes each call and answers none: A counts B down.
+        let address = a.catalog().nodes[&idb].addr.cluster.clone().unwrap();
+        stop(b);
+        let nothing: Handler = Arc::new(|_| Box::pin(std::future::pending::<Vec<u8>>()));
+        let key = Some(blake3::hash(b"cluster-key"));
+        network.keyed(key).serve(&address, nothing);
+        eventually("A counts B down", || {
+            a.catalog.down().is_some_and(|d| d.contains(&idb))
+        });
+
+        // `notes` dropped: A and the third Node report their drop, and B's is waited for.
+        rt.block_on(a.drop_collection("default", "notes")).unwrap();
+        let placed = |n: &Coordinator| {
+            let catalog = n.catalog();
+            let c = catalog.collections.iter().find(|c| c.id == notes.id)?;
+            Some(c.shards.iter().flat_map(|s| s.placement.clone()).collect())
+        };
+        let only_b = Some(BTreeSet::from([idb]));
+        eventually("A and the third Node report their drop", || {
+            [&a, &third].iter().all(|n| placed(n) == only_b)
+        });
+
+        // A Move onto B, which makes no progress, is abandoned once it stalls, within a look.
+        rt.block_on(a.start_move(other.id, on_a, idb)).unwrap();
+        let started = Instant::now();
+        eventually("the Move is abandoned", || {
+            let catalog = a.catalog();
+            let c = catalog.collection(1, "other").unwrap();
+            let s = c.shards.iter().find(|s| s.shard_id == on_a).unwrap();
+            s.moving.is_none()
+        });
+        let took = started.elapsed();
+        assert!(took < stall * 3, "{took:?}");
+        assert_eq!(
+            placed(&a),
+            only_b,
+            "B takes the call: its drop is waited for"
+        );
+        stop(third);
+        stop(a);
+    }
+
     /// Shard 0 of `c`, on A alone, reset onto B once A is cut off, with B cut at the `point` the
     /// reset next reaches; B then restarts on what the cut left. A third Node joined first, the
     /// call made through it, or, `recovered`, none did and B was recovered the only voter, A
