@@ -519,10 +519,12 @@ mod tests {
         }
     }
 
+    /// Waits until `done`. Its bound only catches a hang: a loaded machine slows a Move's every
+    /// step, as a tail of hundreds of parts of the log.
     fn eventually(what: &str, mut done: impl FnMut() -> bool) {
         let start = Instant::now();
         while !done() {
-            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            assert!(start.elapsed() < Duration::from_secs(300), "{what}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
