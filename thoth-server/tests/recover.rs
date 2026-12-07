@@ -206,13 +206,14 @@ fn two_voters_of_three_lost_for_good_the_third_is_made_the_only_voter_on_the_adm
     drop((a, b));
     lose(&network, &ids[..2]);
     rt.block_on(async {
-        // Each survivor reports the version it holds and the Catalog the call would make,
-        // changing nothing.
+        // Each survivor reports the version it holds, of no recovery yet, and the Catalog the
+        // call would make, changing nothing.
         for (n, me) in [(&c, &ids[2]), (&d, &ids[3])] {
             let (status, body) = recover_once_not_leader(n, &lost, false).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["recovered"], false, "{body}");
             assert_eq!(body["held"], before.version, "{body}");
+            assert_eq!(body["held_recovery"], 0, "{body}");
             assert_eq!(body["version"], before.version + 1, "{body}");
             assert_eq!(voters(&body), BTreeSet::from([me.clone()]), "{body}");
             assert_eq!(body["nodes"].as_array().unwrap().len(), 2, "{body}");
@@ -235,6 +236,7 @@ fn two_voters_of_three_lost_for_good_the_third_is_made_the_only_voter_on_the_adm
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["recovered"], true, "{body}");
         assert_eq!(body["held"], before.version, "{body}");
+        assert_eq!(body["held_recovery"], 0, "{body}");
         assert_eq!(body["version"], before.version + 1, "{body}");
         assert_eq!(voters(&body), BTreeSet::from([ids[2].clone()]), "{body}");
         // The Catalog changes again.
@@ -266,6 +268,14 @@ fn two_voters_of_three_lost_for_good_the_third_is_made_the_only_voter_on_the_adm
     for n in &returned {
         assert_eq!(names(&n.coordinator.catalog()), ["articles", "island"]);
     }
+
+    // C is lost for good too: D, which follows C's recovery, reports it at its dry run.
+    stop(c);
+    lose(&network, &ids[2..3]);
+    let (status, body) = rt.block_on(recover(&d, Some(MANAGEMENT_KEY), &[&*ids[2]], false));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["held"], after.version, "{body}");
+    assert_eq!(body["held_recovery"], 1, "{body}");
 }
 
 /// Stops `node`, and returns once its Coordinator is dropped: no task of its own holds it on,
@@ -1019,18 +1029,27 @@ fn a_survivor_behind_a_recovery_is_refused_naming_a_node_that_holds_it_and_nothi
     // C, A, B and D named lost: refused, naming E, at the dry run and at the confirm. Neither
     // C nor E writes a vote of the next recovery, and E keeps the newer Catalog.
     let lost = BTreeSet::from([ids[0], ids[1], ids[3]]);
-    let later = format!("Node {e_at} holds a later Catalog, of recovery 1");
+    let later = format!(
+        "Node {e_at} holds a later Catalog, of recovery 1 at version {}, than this Node's, of \
+         recovery 0 at version {}",
+        newer.version, before.version
+    );
     for confirm in [false, true] {
         let why = refusal(c.make_only_voter(&lost, confirm));
         assert!(why.contains(&later), "{why}");
     }
     let voted = [2, 4].map(|i| vote_recovery(dirs[i].path()));
     assert_eq!(voted, [1, 1]);
-    assert_eq!((c.snapshot(), e.snapshot()), (before, newer));
+    assert_eq!((c.snapshot(), e.snapshot()), (before, Arc::clone(&newer)));
+
+    // E's dry run, D named lost, reports the later recovery C's refusal names.
+    let ahead = e.make_only_voter(&BTreeSet::from([ids[3]]), false).unwrap();
+    assert_eq!((ahead.held_recovery, ahead.held), (1, newer.version));
 
     // Made on E, D named lost: C promises it, its group running, and follows it.
     let made = e.make_only_voter(&BTreeSet::from([ids[3]]), true).unwrap();
     assert!(made.made);
+    assert_eq!((made.held_recovery, made.held), (1, newer.version));
     commit(&[c, &e], "more");
     let recovered = settled(&[c, &e], 1);
     assert_eq!(names(&recovered), ["articles", "notes", "more"]);
