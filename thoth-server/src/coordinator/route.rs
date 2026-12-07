@@ -4,10 +4,11 @@
 //! transport otherwise, and it carries the Shard's Primary term as that Catalog gives it. A Node
 //! that does not hold the Replica at that Primary term refuses, naming its Catalog version; the
 //! call is routed again once this Node's Catalog holds that version, and sent once more, then
-//! held, routed again every 10 ms, for the ingest wait, or, while that Catalog lists the Shard's
-//! Move at its catch-up, until nine tenths of the request deadline (section 8, a Move's
-//! hand-over). A search goes, per Shard, to a Node holding an in-sync Replica, the same way
-//! (section 6.2).
+//! held, routed again after pauses growing from 10 ms to half a second, for the ingest wait, or,
+//! while that Catalog lists the Shard's Move at its catch-up, until nine tenths of the request
+//! deadline (section 8, a Move's hand-over); nothing of it waits past nine tenths of the request
+//! deadline from the request's start. A search goes, per Shard, to a Node holding an in-sync
+//! Replica, the same way (section 6.2).
 use super::*;
 use crate::catalog::{MoveStep, ShardRange};
 use crate::shard_service::{self, ShardRequest, ShardResponse};
@@ -78,8 +79,9 @@ pub(super) async fn answered_by<T>(
 }
 
 /// A write's call to another Node, for Shard `shard` of the Collection `collection`, logged at
-/// WARN if it is given up unanswered, at the request deadline or with its request: its outcome
-/// is unknown, and the Node that took it is named (thoth-ng-yyyx.77).
+/// WARN if it is given up unanswered, at the request deadline or with its client gone: its
+/// outcome is unknown, and the Node that took it is named (thoth-ng-yyyx.77). A batch's part,
+/// which goes on without its client, is given up at its own deadline, each logged so.
 struct Unanswered<'a> {
     node: &'a str,
     op: &'static str,
@@ -94,7 +96,7 @@ impl Drop for Unanswered<'_> {
         if !self.answered {
             let (node, op, collection, shard) = (self.node, self.op, self.collection, self.shard);
             let waited = self.asked.elapsed();
-            tracing::warn!(node, op, collection, shard, ?waited, "another Node took a write's call and did not answer it before the request gave it up: its outcome is unknown");
+            tracing::warn!(node, op, collection, shard, ?waited, "another Node took a write's call and had not answered it when the write was given up, at the request deadline or with its client gone: its outcome is unknown");
         }
     }
 }
@@ -226,8 +228,9 @@ impl Coordinator {
     /// Node's Catalog places that Replica on, this Node's a call to its own shard service, for a
     /// request begun at `start` ([`Coordinator::sent`]). Refused there on a stale route, it is
     /// routed again and sent once more, under the Primary term it then gives, from the Catalog
-    /// [`Coordinator::route_again`] gives, until served; and once held for the ingest wait,
-    /// answered [`ApiError::NoPrimaryReplica`]: so a write or a get waits out a Move's hand-over
+    /// [`Coordinator::route_again`] gives, until served; and once held for the ingest wait, or
+    /// until nine tenths of the request deadline from `start` if that comes first, answered
+    /// [`ApiError::NoPrimaryReplica`]: so a write or a get waits out a Move's hand-over
     /// (clustering design sections 6.1 and 8). While that Catalog lists the Shard's Move at its
     /// catch-up, whose hand-over refuses the Shard's calls until a Catalog names the
     /// destination, it is held instead until nine tenths of the request deadline from `start`,
@@ -246,12 +249,13 @@ impl Coordinator {
             let Err(ApiError::Misrouted(version)) = answer else {
                 return answer;
             };
-            let catalog = self.route_again(&mut held, version).await?;
+            let catalog = self.route_again(&mut held, version, start).await?;
             let (identity, primary_term) = request.primary_term().expect("a Primary Replica's op");
             let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
             let moving = c.shards[at].moving.as_ref();
             if moving.is_some_and(|m| m.step == MoveStep::CatchUp) {
-                held = Some(start + self.server.request_deadline * 9 / 10);
+                let bound = start + self.server.request_deadline * 9 / 10;
+                held = held.map(|(since, _)| (since, bound));
             }
             let (to, term) = self.primary(&catalog, c, at)?;
             *primary_term = term;
@@ -315,36 +319,50 @@ impl Coordinator {
     }
 
     /// The Catalog to route a call again from, refused on a stale route by a Node whose Catalog
-    /// is at `version`: this Node's once it holds that version, at once the first time; after
-    /// that, while a Node whose Catalog is behind this one's refuses, or one this Node's still
-    /// routes to under a Primary term its Replica has left (a Move's hand-over), this Node's
-    /// newest every 10 ms, until the ingest wait has passed since the first refusal, then
-    /// [`ApiError::NoPrimaryReplica`]. `held` is when that wait ends, set at the first refusal;
-    /// [`Coordinator::served`] moves it while a Move hands the Shard over.
+    /// is at `version`, for a request begun at `start`: this Node's once it holds that version,
+    /// at once the first time; after that, while a Node whose Catalog is behind this one's
+    /// refuses, or one this Node's still routes to under a Primary term its Replica has left (a
+    /// Move's hand-over), this Node's newest after a pause of an eighth of the time held so
+    /// far, from 10 ms up to half a second, so that a hand-over that never ends is not asked
+    /// every 10 ms for the whole hold (thoth-ng-yyyx.117); until the ingest wait has passed
+    /// since the first refusal, then [`ApiError::NoPrimaryReplica`]. `held` is when the call
+    /// was first refused and when its hold ends, set then; [`Coordinator::served`] moves the
+    /// end while a Move hands the Shard over. Neither wait runs past nine tenths of the request
+    /// deadline from `start`, the bound of a read's calls, so that no call is sent again once
+    /// it has passed (thoth-ng-yyyx.114).
     pub(super) async fn route_again(
         &self,
-        held: &mut Option<Instant>,
+        held: &mut Option<(Instant, Instant)>,
         version: u64,
+        start: Instant,
     ) -> Result<Arc<Catalog>, ApiError> {
-        let catalog = self.catalog_at(version).await?;
-        match *held {
-            None => {
-                *held = Some(Instant::now() + self.server.ingest_wait);
-                Ok(catalog)
-            }
-            Some(until) if Instant::now() >= until => Err(ApiError::NoPrimaryReplica),
-            Some(_) => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                Ok(self.catalog.snapshot())
-            }
+        let bound = start + self.server.request_deadline * 9 / 10;
+        let catalog = self.catalog_at(version, bound).await?;
+        let now = Instant::now();
+        let Some((since, until)) = *held else {
+            *held = Some((now, (now + self.server.ingest_wait).min(bound)));
+            return match now < bound {
+                true => Ok(catalog),
+                false => Err(ApiError::NoPrimaryReplica),
+            };
+        };
+        let pause =
+            ((now - since) / 8).clamp(Duration::from_millis(10), Duration::from_millis(500));
+        tokio::time::sleep_until((now + pause).min(until).into()).await;
+        match Instant::now() < until {
+            true => Ok(self.catalog.snapshot()),
+            false => Err(ApiError::NoPrimaryReplica),
         }
     }
 
-    /// This Node's Catalog once it holds `version`, waited for up to nine tenths of the request
-    /// deadline, so that the call is answered before it: 503 if it does not by then, logged
-    /// with both versions.
-    pub(super) async fn catalog_at(&self, version: u64) -> Result<Arc<Catalog>, ApiError> {
-        let until = Instant::now() + self.server.request_deadline * 9 / 10;
+    /// This Node's Catalog once it holds `version`, waited for until `until`, nine tenths of
+    /// the request deadline from the request's start, so that the call is answered before it:
+    /// 503 if it does not by then, logged with both versions.
+    pub(super) async fn catalog_at(
+        &self,
+        version: u64,
+        until: Instant,
+    ) -> Result<Arc<Catalog>, ApiError> {
         loop {
             let catalog = self.catalog.snapshot();
             if catalog.version >= version {
