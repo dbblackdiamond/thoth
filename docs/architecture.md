@@ -186,11 +186,12 @@ Node holding none of the Collection's Shards encodes with a codec of the Catalog
 (`Coordinator::codec`). The receiving Node's `ShardService` refuses a call for a Shard whose
 Primary Replica it does not hold at that Primary term, or whose Replica holds a later Primary
 term (`fenced`), with `ApiError::Misrouted(version)`; the caller waits until its Catalog holds
-that version and sends once more, then routes again from its newest Catalog every 10 ms until
-the ingest wait has passed (`Coordinator::served`, `route_again`), answering 503 with
-`Retry-After`; while that Catalog lists the Shard's Move at its catch-up, whose hand-over
-refuses the call, until nine tenths of the request deadline from the request's start
-(`thoth-ng-yyyx.69`). A Delete job's ops go the same way (`Coordinator::on_primary`), and a search's
+that version and sends once more, then routes again from its newest Catalog after pauses
+growing from 10 ms to half a second (`thoth-ng-yyyx.117`) until the ingest wait has passed,
+never past nine tenths of the request deadline (`Coordinator::served`, `route_again`),
+answering 503 with `Retry-After`; while that Catalog lists the Shard's Move at its catch-up,
+whose hand-over refuses the call, until nine tenths of the request deadline from the request's
+start (`thoth-ng-yyyx.69`). A Delete job's ops go the same way (`Coordinator::on_primary`), and a search's
 rounds are held alike.
 A search groups the Collection's Shards by the Node holding an in-sync Replica of each
 (`Coordinator::search_route`, this Node first): this Node's are a function call through pinned
