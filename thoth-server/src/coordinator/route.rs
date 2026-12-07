@@ -417,7 +417,7 @@ impl Coordinator {
         if let ShardRequest::MoveProgress { shard, move_id } = request {
             let progress = self.move_progress(move_id);
             let held = self.seq_held(shard);
-            let appended_at_ms = self.appended_at(move_id);
+            let appended_at_ms = self.appended_at(move_id, shard).await;
             return Ok(ShardResponse::MoveProgress {
                 progress,
                 held,

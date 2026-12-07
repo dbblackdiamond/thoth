@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use thoth_engine::clock::{Clock, SystemClock};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::{importing, Directory, LogError, ShardExport, ShardIdentity};
-use thoth_format::{peek_frame, LogRecord};
+use thoth_format::{peek_frame, LogRecord, RecordBody};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -300,9 +300,33 @@ impl Coordinator {
     }
 
     /// When this Node last appended a part of Move `move_id`'s log, or ended its copy, in ms
-    /// since the Unix epoch: none until then, since its start included.
-    pub(super) fn appended_at(&self, move_id: u64) -> Option<u64> {
-        lock(&self.bootstraps).get(&move_id)?.appended_at_ms
+    /// since the Unix epoch, on its clock; since its start, until it does, the commit time the
+    /// last Batch its Replica of `identity` holds carries, on the source's clock, which committed
+    /// it before this Node appended it: the log keeps it across a restart, and a part appended
+    /// writes nothing more for it. None while that Replica is not open, or holds no Batch.
+    pub(super) async fn appended_at(
+        self: &Arc<Self>,
+        move_id: u64,
+        identity: ShardIdentity,
+    ) -> Option<u64> {
+        let appended = (lock(&self.bootstraps).get(&move_id)).and_then(|c| c.appended_at_ms);
+        if appended.is_some() {
+            return appended;
+        }
+        let this = Arc::clone(self);
+        let committed_at = tokio::task::spawn_blocking(move || {
+            let replica = this.service.shard(identity).ok()?;
+            let mut at = None;
+            let last = |r: &LogRecord| {
+                if let RecordBody::BatchCommit(c) = &r.body {
+                    at = Some(c.committed_at_ms);
+                }
+            };
+            let seq = replica.shard.committed_seq();
+            replica.shard.replay(seq, last).ok()?;
+            at
+        });
+        committed_at.await.ok().flatten()
     }
 
     /// The pace of what Move `move_id`, whose thread runs here, reads from its source.

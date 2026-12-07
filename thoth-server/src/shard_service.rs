@@ -258,8 +258,9 @@ pub enum ShardResponse {
         #[serde(default)]
         held: Option<u64>,
         /// When the destination last appended a part of the Move's log, or ended its copy, on
-        /// its clock, in ms since the Unix epoch: none until then, since its start included, or
-        /// from a release before it.
+        /// its clock, in ms since the Unix epoch; if it has not since its start, the commit time
+        /// the last Batch its Replica holds carries, on the source's clock; none while that
+        /// Replica is not open or holds no Batch, or from a release before it.
         #[serde(default)]
         appended_at_ms: Option<u64>,
         /// The Node answering: none from a release before it. Another than the Node asked
