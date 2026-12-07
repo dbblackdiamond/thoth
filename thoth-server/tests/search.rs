@@ -348,6 +348,19 @@ fn a_hit_carries_the_fields_and_vectors_asked_for_and_bad_searches_are_refused()
         let none = json!({ "vector": nearest, "top_k": 1, "return_fields": [], "return_vectors": [] });
         let none = hit(search(&router, "articles", &none).await);
         assert_eq!((&none["fields"], &none["vectors"]), (&json!({}), &json!({})));
+        // Every hit alike, whichever Shard holds it: spread, some are fetched from another Node,
+        // which leaves the vectors out unless they are asked for (thoth-ng-yyyx.74).
+        for vectors in [json!(null), json!(["embedding"])] {
+            let all = json!({ "vector": nearest, "top_k": DOCUMENTS, "return_vectors": vectors });
+            let all = search(&router, "articles", &all).await;
+            let hits = all["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), DOCUMENTS as usize);
+            for hit in hits {
+                let i: u64 = hit["pk"].as_str().unwrap()["doc-".len()..].parse().unwrap();
+                let want = (!vectors.is_null()).then(|| article(i)["vectors"].clone());
+                assert_eq!(hit.get("vectors"), want.as_ref(), "{hit}");
+            }
+        }
         // A vector in base64 of 16-bit floats searches as the same array.
         let base64 = json!({ "field": "embedding", "values": "ADwAAAAAAAAAAAAAAAAAAA==" });
         let by_base64 = search(&router, "articles", &json!({ "vector": base64, "top_k": 5 })).await;
