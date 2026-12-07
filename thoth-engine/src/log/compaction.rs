@@ -38,6 +38,7 @@ use crate::manifest::{Manifest, ManifestDelta, Pin, ProjectionChunk};
 use metrics::{Counter, Gauge};
 use roaring::RoaringTreemap;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use thoth_format::limits::FRAME_HEAD_BYTES;
 use thoth_format::{
@@ -50,8 +51,8 @@ use thoth_format::{
 pub enum CompactionOutcome {
     /// No trigger fired on Packs at or below `pk_directory_seq`.
     Idle,
-    /// The compaction pool could not hold the next block's buffers: nothing was published, and
-    /// the next run tries again.
+    /// The compaction pool could not hold the next block's buffers, or the Shard closes:
+    /// nothing was published, and the next run tries again.
     BackedOff,
     Compacted(CompactionReport),
     /// Seq-adjacent Projection chunks (one whose dead rows reached the trigger, or a run small
@@ -177,6 +178,9 @@ pub(crate) struct Compactor {
     metrics: CompactionMetrics,
     /// One run at a time, manual or background; holds the run's memory between runs.
     state: Mutex<State>,
+    /// Set as the Shard closes: a run under way stops at its next input block, its outputs
+    /// removed, publishing nothing, so the close waits for no whole run (thoth-ng-yyyx.96).
+    pub(super) closing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -306,6 +310,7 @@ fn job_floor(m: &Manifest, horizon: u64, derived: bool) -> u64 {
 /// Why a run stopped early.
 enum Stop {
     BackOff,
+    Closing,
     Failed(LogError),
 }
 
@@ -402,6 +407,7 @@ impl Compactor {
             pool,
             metrics: CompactionMetrics::new(),
             state: Mutex::default(),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -708,6 +714,10 @@ impl Compactor {
                 self.remove_staged(&ids)?;
                 state.spare.extend(ids);
                 return Ok(self.backed_off());
+            }
+            Err(Stop::Closing) => {
+                self.remove_staged(&ids)?;
+                return Ok(CompactionOutcome::BackedOff);
             }
         };
         state.spare.extend(unused);
@@ -1067,6 +1077,9 @@ impl Compactor {
             let mut blocks = PackBlocks::open(fs, &path)?;
             let mut records = 0u64;
             while let Some(block) = blocks.next_header()? {
+                if self.closing.load(Ordering::Relaxed) {
+                    return Err(Stop::Closing);
+                }
                 if block.is_oversized() {
                     // One frame (F11), never held: copied, or only checked, a piece at a time.
                     if !self.pool.try_hold(working + piece) {

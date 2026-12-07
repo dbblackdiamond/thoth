@@ -1834,6 +1834,11 @@ fn writer_gone() -> AppendError {
 
 impl Drop for Shard {
     fn drop(&mut self) {
+        // A compaction run under way stops at its next block, publishing nothing: a close
+        // never waits for a whole run, which takes tens of seconds on a large Shard.
+        if let Some(compactor) = &self.compactor {
+            (compactor.closing).store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // The visibility worker appends through the writer: it stops first.
         drop(self.visibility_stop.take());
         if let Some(thread) = self.visibility_thread.take() {
