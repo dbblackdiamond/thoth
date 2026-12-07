@@ -155,8 +155,11 @@ pub(crate) fn load<T: DeserializeOwned>(
 ///
 /// shortcut: each change rewrites the whole log, which snapshots keep short (openraft purges
 /// what a snapshot holds), synced twice on the Raft core's one thread: twice an append-only
-/// file's median, its length nearly free (`measure_the_log_append`); an append-only file, or
-/// the write off that thread, once the Catalog's change rate calls for one (thoth-ng-yyyx.49).
+/// file's median, its length nearly free (`measure_the_log_append`). Kept, rather than an
+/// append-only file or the write off that thread (thoth-ng-yyyx.49, clustering design section
+/// 15): the Catalog changes on events, and its timings follow a follower's three writes in a
+/// row, of which an append-only file shortens only the last. Revisit if the Catalog comes to
+/// change on a timer, or its write outgrows the budget of `catalog::config`.
 #[derive(Clone)]
 pub struct LogStore {
     fs: Arc<dyn Fs>,
