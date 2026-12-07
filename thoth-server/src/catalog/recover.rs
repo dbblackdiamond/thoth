@@ -57,6 +57,10 @@ use std::collections::BTreeMap;
 pub struct Recovery {
     /// The Catalog version this Node holds: its own, with every change its log holds applied.
     pub held: u64,
+    /// The count of the cluster's recoveries that Catalog follows: 0 before the first. Of two
+    /// survivors, the one with the higher `(held_recovery, held)` holds the later Catalog
+    /// ([`raft::lineage`]).
+    pub held_recovery: u64,
     /// The Catalog the recovery makes: this Node the only voter, the lost Nodes gone.
     pub catalog: Arc<Catalog>,
     /// Whether it is made, rather than only reported.
@@ -128,14 +132,14 @@ impl CatalogStore {
             .block_on(raft::no_leader(&raft))
             .map_err(refused)?;
         let lost: BTreeSet<NodeId> = lost.iter().map(Uuid::as_u128).collect();
-        let (report, recovered, nodes, held) = recovery(fs, dir, id, &lost, 0)?;
-        let seen = self.promises(&nodes, &lost, &recovered, held, false)?;
+        let (report, recovered, nodes) = recovery(fs, dir, id, &lost, 0)?;
+        let seen = self.promises(&nodes, &lost, &recovered, &report, false)?;
         if !confirm {
             return Ok(report);
         }
         // Stopped, so what is read is what is replaced, and this Node promises nothing else.
         self.local.block_on(raft.shutdown()).map_err(raft_error)?;
-        let (report, recovered, nodes, held) = match recovery(fs, dir, id, &lost, seen) {
+        let (report, recovered, nodes) = match recovery(fs, dir, id, &lost, seen) {
             Ok(made) => made,
             Err(e) => {
                 *lock(&self.group) = self.local.start()?;
@@ -143,7 +147,7 @@ impl CatalogStore {
             }
         };
         raft::write_recovery_vote(fs, dir, &recovered)?;
-        if let Err(e) = self.promises(&nodes, &lost, &recovered, held, true) {
+        if let Err(e) = self.promises(&nodes, &lost, &recovered, &report, true) {
             *lock(&self.group) = self.local.start()?;
             return Err(e);
         }
@@ -159,6 +163,7 @@ impl CatalogStore {
         tracing::warn!(
             node = %self.local.id,
             held = report.held,
+            held_recovery = report.held_recovery,
             lost = ?lost.iter().map(|n| Uuid::from_u128(*n)).collect::<Vec<_>>(),
             "the Node is the cluster's only voter: a change the lost Nodes held and it lacked is gone"
         );
@@ -173,14 +178,14 @@ impl CatalogStore {
     /// their votes hold. Refused, naming each, unless every Node not in `lost` promises, and no
     /// Node of `lost` runs: a connection made to its address, whatever comes of it but another
     /// Node answering there, is that Node running. Refused too, naming each, when a Node that
-    /// answers holds a later Catalog than `held`, this Node's ([`raft::lineage`]): it would be
-    /// drawn back, as one that follows a recovery this Node has not caught up with.
+    /// answers holds a later Catalog than this Node's, `report`'s ([`raft::lineage`]): it would
+    /// be drawn back, as one that follows a recovery this Node has not caught up with.
     fn promises(
         &self,
         nodes: &BTreeMap<NodeId, NodeAddr>,
         lost: &BTreeSet<NodeId>,
         recovered: &Applied,
-        held: (u64, u64),
+        report: &Recovery,
         keep: bool,
     ) -> Result<u64, CatalogError> {
         let (id, transport) = (self.local.id.as_u128(), self.transport());
@@ -199,6 +204,7 @@ impl CatalogStore {
         });
         let answers = self.local.block_on(futures_util::future::join_all(asks));
         let (mut seen, mut why) = (0, Vec::new());
+        let held = (report.held_recovery, report.held);
         for (n, answer) in answers {
             let (named, lost) = (Uuid::from_u128(n), lost.contains(&n));
             match answer {
@@ -249,17 +255,16 @@ impl CatalogStore {
 }
 
 /// What a recovery of the data directory `dir` of Node `id` makes, the Nodes `lost` leaving, at
-/// a term above `seen` and every term the Node used: the state it writes, the Nodes of the
-/// Catalog it holds, which it asks, and that Catalog's [`raft::lineage`]; refused as
-/// [`CatalogStore::make_only_voter`] says.
-#[allow(clippy::type_complexity)]
+/// a term above `seen` and every term the Node used: its report, the state it writes, and the
+/// Nodes of the Catalog it holds, which it asks; refused as [`CatalogStore::make_only_voter`]
+/// says.
 fn recovery(
     fs: &dyn Fs,
     dir: &Path,
     id: NodeId,
     lost: &BTreeSet<NodeId>,
     seen: u64,
-) -> Result<(Recovery, Applied, BTreeMap<NodeId, NodeAddr>, (u64, u64)), CatalogError> {
+) -> Result<(Recovery, Applied, BTreeMap<NodeId, NodeAddr>), CatalogError> {
     let (held, term) = raft::held(fs, dir)?;
     let membership = held.membership.membership();
     if membership.get_node(&id).is_none() {
@@ -283,11 +288,13 @@ fn recovery(
     }
     let nodes = (membership.nodes()).map(|(n, a)| (*n, a.clone())).collect();
     let recovered = raft::recovery(&held, term.max(seen), id, lost);
+    let (held_recovery, held) = raft::lineage(&held);
     let report = Recovery {
-        held: held.catalog.version,
+        held,
+        held_recovery,
         catalog: Arc::clone(&recovered.catalog),
         made: false,
         unavailable: unavailable(&recovered.catalog),
     };
-    Ok((report, recovered, nodes, raft::lineage(&held)))
+    Ok((report, recovered, nodes))
 }
