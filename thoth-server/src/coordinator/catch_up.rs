@@ -24,9 +24,10 @@ use super::{lock, ApiError, Coordinator};
 use crate::catalog::MoveStep;
 use crate::file_copy::{self, CALL_WAIT};
 use crate::shard_service::ShardClient;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use thoth_engine::log::{ShardIdentity, ShipTimes};
+use thoth_engine::log::{Shard, ShardIdentity, ShipTimes};
 use thoth_format::LogRecord;
 
 /// The bytes of Puts past which the source ships no more Batches in a part of its log: a file
@@ -79,6 +80,19 @@ impl Closing {
     }
 }
 
+/// Takes a Move out of [`Coordinator::pins`] if its pin's thread panics. Its every other end
+/// takes it out under the lock it decided under, so that an ask meanwhile either raises the Seq
+/// the thread follows next or starts another: a removal on any end could take out the next one's.
+struct Unwinding<'a>(&'a Mutex<BTreeMap<u64, u64>>, u64);
+
+impl Drop for Unwinding<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            lock(self.0).remove(&self.1);
+        }
+    }
+}
+
 /// The frames one after the other in `bytes`.
 fn records(mut bytes: &[u8]) -> Result<Vec<LogRecord>, String> {
     let mut records = Vec::new();
@@ -120,22 +134,25 @@ impl Coordinator {
         let end = host.shard.committed_seq();
         let frames = host.shard.ship_frames(from, PART_BYTES);
         let held = held.min(from.saturating_sub(1));
-        self.follow_pin(identity, (move_id, holder), held);
+        self.follow_pin((identity, &host.shard), (move_id, holder), held);
         Ok((frames.map_err(|e| failed(e.to_string()))?, end))
     }
 
-    /// Moves Move `move_id`'s pin, `holder`'s on the Replica here of Shard `identity`, onto the
-    /// Seq `held` its destination holds durably (`Shard::follow_retention_pin`, CL9), on a
-    /// thread of its own, so that no ask waits on its publish (thoth-ng-yyyx.98). One publish at
-    /// a time per Move: the asks meanwhile only raise the Seq the next follows, so the pin
-    /// trails the newest `held` an ask named by at most the parts asked during one publish. The
+    /// Moves Move `move_id`'s pin, `holder`'s on `shard`, the Replica here of Shard `identity`,
+    /// onto the Seq `held` its destination holds durably (`Shard::follow_retention_pin`, CL9),
+    /// on a thread of its own, so that no ask waits on its publish (thoth-ng-yyyx.98). One
+    /// publish at a time per Move: the asks meanwhile only raise the Seq the next follows, so
+    /// the pin trails the newest `held` an ask named by at most the parts asked during one
+    /// publish. An ask that finds none under way starts one only if the pin would rise
+    /// (`Shard::retention_pin_rises`): most parts end inside a Pack (thoth-ng-yyyx.123). The
     /// thread holds this Coordinator, which is not dropped before it ends, and the Replica only
     /// across a publish, taken from its host each time: none starts on a Replica the retire or
     /// [`Self::close`] took out, and both wait for the one under way. A publish that lands after
-    /// the pin's release, at an abort, is refused.
+    /// the pin's release, at an abort, is refused. Whatever ends the thread, a panic too, takes
+    /// the Move out of `pins`, so the next ask starts another and `close` does not wait on it.
     fn follow_pin(
         self: &Arc<Self>,
-        identity: ShardIdentity,
+        (identity, shard): (ShardIdentity, &Shard),
         (move_id, holder): (u64, String),
         held: u64,
     ) {
@@ -144,35 +161,43 @@ impl Coordinator {
             *next = held.max(*next);
             return;
         }
+        if !shard.retention_pin_rises(&holder, held) {
+            return;
+        }
         pins.insert(move_id, held);
         drop(pins);
         let this = Arc::clone(self);
-        let follow = move || loop {
-            let held = lock(&this.pins)[&move_id];
-            let Ok(host) = this.service.shard(identity) else {
-                lock(&this.pins).remove(&move_id);
+        let follow = move || {
+            let _unwinding = Unwinding(&this.pins, move_id);
+            loop {
+                let held = lock(&this.pins)[&move_id];
+                let Ok(host) = this.service.shard(identity) else {
+                    lock(&this.pins).remove(&move_id);
+                    return;
+                };
+                let followed = host.shard.follow_retention_pin(&holder, held);
+                drop(host);
+                let cut = followed.map_err(|e| e.to_string()).and_then(|f| match f {
+                    Some(_) => {
+                        (this.fs.crash_point("move.pin_followed")).map_err(|e| e.to_string())
+                    }
+                    None => Ok(()),
+                });
+                let mut pins = lock(&this.pins);
+                if cut.is_ok() && pins[&move_id] > held {
+                    continue;
+                }
+                pins.remove(&move_id);
+                if let Err(cause) = cut {
+                    tracing::warn!(
+                        shard = identity.shard_id,
+                        move_id,
+                        cause,
+                        "a Move's retention pin was not moved onto what its destination holds"
+                    );
+                }
                 return;
-            };
-            let followed = host.shard.follow_retention_pin(&holder, held);
-            drop(host);
-            let cut = followed.map_err(|e| e.to_string()).and_then(|f| match f {
-                Some(_) => (this.fs.crash_point("move.pin_followed")).map_err(|e| e.to_string()),
-                None => Ok(()),
-            });
-            let mut pins = lock(&this.pins);
-            if cut.is_ok() && pins[&move_id] > held {
-                continue;
             }
-            pins.remove(&move_id);
-            if let Err(cause) = cut {
-                tracing::warn!(
-                    shard = identity.shard_id,
-                    move_id,
-                    cause,
-                    "a Move's retention pin was not moved onto what its destination holds"
-                );
-            }
-            return;
         };
         let thread = std::thread::Builder::new().name("thoth-move-pin".into());
         thread.spawn(follow).expect("a thread for a Move's pin");

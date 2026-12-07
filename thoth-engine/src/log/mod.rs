@@ -1492,14 +1492,7 @@ impl Shard {
         holder: &str,
         through: u64,
     ) -> Result<Option<RetentionPin>, LogError> {
-        let risen = {
-            let committed = self.pin();
-            let m = committed.manifest();
-            let held = m.retention_pins.iter().find(|p| p.holder == holder);
-            let ended = (m.packs.iter().map(|p| p.last_seq)).filter(|&s| s <= through);
-            held.is_none_or(|p| ended.max().is_some_and(|s| p.seq < s))
-        };
-        if !risen {
+        if !self.retention_pin_rises(holder, through) {
             return Ok(None);
         }
         let m = self.shared.publish(ManifestDelta {
@@ -1508,6 +1501,17 @@ impl Shard {
         })?;
         let pin = m.retention_pins.iter().find(|p| p.holder == holder);
         Ok(Some(pin.expect("the publish moved it").clone()))
+    }
+
+    /// Whether [`Self::follow_retention_pin`] would publish for `holder` and `through` on the
+    /// committed manifest: a Pack past `holder`'s pin ends at or below `through`, or it holds
+    /// none. In memory, publishing nothing.
+    pub fn retention_pin_rises(&self, holder: &str, through: u64) -> bool {
+        let committed = self.pin();
+        let m = committed.manifest();
+        let held = m.retention_pins.iter().find(|p| p.holder == holder);
+        let ended = (m.packs.iter().map(|p| p.last_seq)).filter(|&s| s <= through);
+        held.is_none_or(|p| ended.max().is_some_and(|s| p.seq < s))
     }
 
     /// The committed manifest's retention pins.
