@@ -452,6 +452,7 @@ impl Coordinator {
                 held,
                 appended_at_ms,
                 node: Some(self.node_id()),
+                waiting: self.waits_to_lead(shard, move_id),
             });
         }
         let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());

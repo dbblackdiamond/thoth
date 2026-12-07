@@ -125,20 +125,31 @@ async fn nodes(State(started): State<Started>) -> Response {
 /// them, and its version; 503 while the Server is starting.
 async fn placement(State(started): State<Started>) -> Response {
     match started.get() {
-        Some(c) => placed(c),
+        Some(c) => placed(c).await,
         None => starting(),
     }
 }
 
 /// The Placement listing, as `coordinator` reads it.
-fn placed(coordinator: &Coordinator) -> Response {
-    Json(placement_of(coordinator)).into_response()
+async fn placed(coordinator: &Arc<Coordinator>) -> Response {
+    Json(placement_of(coordinator).await).into_response()
 }
 
-fn placement_of(coordinator: &Coordinator) -> Value {
+/// The Placement listing: a Move at its catch-up whose destination answers that it cannot lead
+/// yet lists why, `waiting` (`Coordinator::waiting_to_lead`).
+async fn placement_of(coordinator: &Arc<Coordinator>) -> Value {
     let catalog = coordinator.catalog();
+    let waiting = coordinator.waiting_to_lead(&catalog).await;
+    let shard = |s: &crate::catalog::ShardRange| {
+        let mut listed = json!(s);
+        if let Some(why) = s.moving.as_ref().and_then(|m| waiting.get(&m.id)) {
+            listed["moving"]["waiting"] = json!(why);
+        }
+        listed
+    };
     let collection = |c: &crate::catalog::Collection| {
-        let (id, name, state, shards) = (c.id, &c.name, c.state, &c.shards);
+        let (id, name, state) = (c.id, &c.name, c.state);
+        let shards: Vec<Value> = c.shards.iter().map(shard).collect();
         json!({ "id": id, "name": name, "state": state, "shards": shards })
     };
     let collections: Vec<Value> = catalog.collections.iter().map(collection).collect();
@@ -394,7 +405,7 @@ async fn start_move(
         coordinator.start_move(collection, shard, destination).await
     };
     match moved.await {
-        Ok(()) => placed(coordinator),
+        Ok(()) => placed(coordinator).await,
         Err(e) => e.into_response(),
     }
 }
@@ -415,7 +426,7 @@ async fn abort_move(
         coordinator.abort_move(id).await
     };
     match aborted.await {
-        Ok(()) => placed(coordinator),
+        Ok(()) => placed(coordinator).await,
         Err(e) => e.into_response(),
     }
 }
@@ -457,7 +468,7 @@ async fn promote_move(
         Ok(promotion) => {
             let at =
                 |ms| format_rfc3339_seconds(UNIX_EPOCH + Duration::from_millis(ms)).to_string();
-            let mut answer = placement_of(coordinator);
+            let mut answer = placement_of(coordinator).await;
             answer["held"] = json!(promotion.held);
             answer["appended_at"] = json!(promotion.appended_at_ms.map(at));
             answer["promoted"] = json!(promotion.promoted);
@@ -499,7 +510,7 @@ async fn reset_shard(
     };
     match reset.await {
         Ok(reset) => {
-            let mut answer = placement_of(coordinator);
+            let mut answer = placement_of(coordinator).await;
             answer["lost"] = json!(reset.lost);
             answer["node"] = json!(reset.node);
             answer["reset"] = json!(reset.made);
