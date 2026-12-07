@@ -9,6 +9,7 @@
 #       loopback. Node 1 starts the cluster, the others join it. Prints each Node's API port.
 #   srv.sh W cpu        one line: epoch seconds, then each Node's CPU seconds (utime + stime)
 #   srv.sh W placement  Node 1's GET /cluster/placement
+#   srv.sh W pids       each Node's PID, one per line
 #   srv.sh W key        the management key
 #   srv.sh W stop       SIGTERM to each Node started (60 s, then SIGKILL); its data removed, the
 #                       size kept in data_kib, its config and log kept
@@ -124,6 +125,7 @@ cpu)
   done
   echo "$line"
   ;;
+pids) for d in $(nodes); do alive "$d" || true; done ;;
 placement) curl -sf "http://127.0.0.1:$(($(cat "$W/node1/api_port") + 1))/cluster/placement" ;;
 key) cat "$W/management.keys" ;;
 stop)
