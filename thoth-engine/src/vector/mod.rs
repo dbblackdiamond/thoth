@@ -923,12 +923,14 @@ impl VectorIndex {
     /// This Shard's share of a sample for a training elsewhere ([`Self::train_version`]): up
     /// to `want[0]` usable vectors to train on, drawn as [`Self::train`] draws them in an order
     /// seeded by `seed`, then up to `want[1]` more held out. Each part is at most what one
-    /// training draws: `vector.training_sample_vectors`, and an eighth of it held out. The
-    /// trainer holds the samples it gathers under its share ([`Self::train_version`]).
+    /// training draws: `vector.training_sample_vectors`, and an eighth of it held out. Its rows'
+    /// bytes (`dims + 8` each) are held from the Shard's index-build pool while it is drawn,
+    /// waited for in line as a training's share is (`BackedOff` without room, nothing drawn),
+    /// unless a training of this Engine gathers it under the share it holds already
+    /// ([`Self::train_version`]); the trainer holds the samples it gathers under its share.
     ///
-    /// shortcut: this Shard's share of the sample (at most one training's draw, about 37 MiB at
-    /// 1,024 dims) is not reserved here while it is drawn and sent; reserve it from the
-    /// index-build pool if samples served for trainings elsewhere show in memory under load.
+    /// shortcut: the hold ends once the sample is drawn, before the Server encodes and sends
+    /// it; hold it to the send if served samples show in memory under load.
     pub fn sample(
         &self,
         shard: &Shard,
@@ -940,6 +942,15 @@ impl VectorIndex {
         let want = [want[0].min(most[0]), want[1].min(most[1])];
         let mut sample = Sample::new(d.def.dims as usize);
         let (pool, view) = (shard.index_build_pool(), shard.search_view());
+        let _held = match d.group.gathering() {
+            true => None,
+            false => {
+                let bytes = ((want[0] + want[1]) * (d.def.dims as usize + 8)) as u64;
+                let wait = d.config.projection.backoff_interval;
+                let held = pool.reserve_within(bytes, wait, None);
+                Some(held.ok_or(VectorError::BackedOff)?)
+            }
+        };
         let mut rng = kmeans::Rng::new(seed);
         d.sample_into((shard.shared(), &pool), &view, want, &mut rng, &mut sample)?;
         Ok(sample)
@@ -951,10 +962,12 @@ impl VectorIndex {
     /// `seed`, and returns its file and the file's BLAKE3 hash for [`Self::install_version`]:
     /// it reads and writes no Shard. Holds one index-build worker's share from before `gather`
     /// runs to the end, as the Engine's trainer holds one through its sampling, so the samples
-    /// gathered are in the pool's budget too (`BackedOff` without room, `gather` not run); stops
+    /// gathered are in the pool's budget too (`BackedOff` without room, `gather` not run), and a
+    /// sample this Engine's Shards draw for it meanwhile holds no more ([`Self::sample`]); stops
     /// once this Shard closes. A training that fails once it holds its share backs off as the
-    /// Engine's trainer's does, in the same group: `Waiting` until its wait ends, `gather` not
-    /// run.
+    /// Engine's trainer's does, in the same group, from the Engine's `vector.trainer_interval`
+    /// (a Server's, which opens its handles with none): `Waiting` until its wait ends, `gather`
+    /// not run.
     pub fn train_version(
         &self,
         version: u64,
@@ -966,13 +979,14 @@ impl VectorIndex {
         d.group.waiting()?;
         let shared = d.files.shared.upgrade().ok_or(VectorError::Stopped)?;
         let (pool, cores) = (&shared.engine.index_build, shared.engine.indexing.clone());
+        let interval = shared.engine.config.vector.trainer_interval;
         let nlist = scheduled_lists(entries, &d.config.vector) as usize;
         let _reservation = d.reserve(pool, nlist, rows)?;
         // No Shard is held through the gathering and k-means (thoth-ng-4lg).
         drop(shared);
         let train = || {
             let mut sample = Sample::new(d.def.dims as usize);
-            for s in gather()? {
+            for s in d.group.gather(gather)? {
                 if s.train.dims != sample.train.dims {
                     return Err(VectorError::Refused("a sample of other dims".into()));
                 }
@@ -985,7 +999,7 @@ impl VectorIndex {
             })
         };
         let trained = train();
-        d.group.tried(&trained, &d.config.vector);
+        d.group.tried(&trained, interval);
         trained
     }
 

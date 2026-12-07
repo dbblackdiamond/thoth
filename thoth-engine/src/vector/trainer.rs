@@ -20,6 +20,7 @@ use super::{
 use crate::config::VectorConfig;
 use crate::log::{SearchView, Shared};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use thoth_format::Codebook;
@@ -144,6 +145,8 @@ pub(crate) struct Group {
     /// Trainings failed in a row after sampling, and when the next may sample: each failure
     /// doubles the wait, from `vector.trainer_interval` (at least 1 s) up to 64 times it.
     failures: Mutex<(u32, Option<Instant>)>,
+    /// Trainings from samples gathered elsewhere gathering now ([`Self::gathering`]).
+    gathering: AtomicUsize,
 }
 
 /// New vectors' errors against one Codebook version.
@@ -182,7 +185,22 @@ impl Group {
             drift: Mutex::default(),
             gauge,
             failures: Mutex::default(),
+            gathering: AtomicUsize::default(),
         }
+    }
+
+    /// Runs `gather`, a training's gathering of samples under the share it holds: a sample this
+    /// Engine's Shards draw for it meanwhile is in that share already ([`Self::gathering`]).
+    pub fn gather<T>(&self, gather: impl FnOnce() -> T) -> T {
+        self.gathering.fetch_add(1, Ordering::Relaxed);
+        let gathered = gather();
+        self.gathering.fetch_sub(1, Ordering::Relaxed);
+        gathered
+    }
+
+    /// Whether a training of this group gathers samples on this Engine now.
+    pub fn gathering(&self) -> bool {
+        self.gathering.load(Ordering::Relaxed) > 0
     }
 
     pub fn join(&self, d: &Arc<Definition>) {
@@ -346,7 +364,7 @@ impl Group {
             (&weights, held),
         );
         drop(reservation);
-        self.tried(&trained, v);
+        self.tried(&trained, v.trainer_interval);
         trained
     }
 
@@ -362,16 +380,16 @@ impl Group {
     }
 
     /// Counts how a training that held its share ended: a failure makes the next wait
-    /// `vector.trainer_interval` (at least 1 s), doubled for each failure in a row up to 64
+    /// `interval`, the trainer's (at least 1 s), doubled for each failure in a row up to 64
     /// times it; a success ends the waits; a stop changes nothing.
-    pub fn tried<T>(&self, trained: &Result<T, VectorError>, v: &VectorConfig) {
+    pub fn tried<T>(&self, trained: &Result<T, VectorError>, interval: Duration) {
         let mut failures = lock(&self.failures);
         *failures = match trained {
             Ok(_) => (0, None),
             Err(VectorError::Stopped) => *failures,
             Err(_) => {
                 let n = failures.0 + 1;
-                let base = v.trainer_interval.max(Duration::from_secs(1));
+                let base = interval.max(Duration::from_secs(1));
                 (n, Some(Instant::now() + base * (1 << (n - 1).min(6))))
             }
         };
