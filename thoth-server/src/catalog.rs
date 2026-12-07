@@ -192,7 +192,9 @@ pub enum Change {
     /// The Codebook version the Replicas of the active Collection `id` install for its vector
     /// definition `definition`, proposed by the Node that trained it (clustering design section
     /// 7.3). Refused unless that Node trains the Collection's Codebooks ([`Catalog::trainer`]),
-    /// the definition is a declared vector definition, and the version advances the one named.
+    /// or, for a first version, holds the Primary Replica of one of its Shards (a stand-in,
+    /// [`Catalog::stand_in`]), the definition is a declared vector definition, and the version
+    /// advances the one named.
     Codebook {
         id: Uuid,
         definition: u64,
@@ -700,11 +702,13 @@ impl Catalog {
                 if !vectors.iter().any(|v| v.definition_id() == definition) {
                     return Err(format!("{id} declares no vector definition {definition}"));
                 }
-                if self.trainer(c) != Some(codebook.node) {
+                let named = c.codebooks.get(&definition).map_or(0, |n| n.version);
+                let primary = |s: &ShardRange| s.primary_replica == Some(codebook.node);
+                let stand_in = named == 0 && c.shards.iter().any(primary);
+                if self.trainer(c) != Some(codebook.node) && !stand_in {
                     let node = codebook.node;
                     return Err(format!("Node {node} does not train the Codebooks of {id}"));
                 }
-                let named = c.codebooks.get(&definition).map_or(0, |n| n.version);
                 if named >= codebook.version {
                     let proposed = codebook.version;
                     return Err(format!(
@@ -816,6 +820,20 @@ impl Catalog {
     /// None while that Shard has no Primary Replica.
     pub fn trainer(&self, c: &Collection) -> Option<Uuid> {
         c.shards.iter().min_by_key(|s| s.shard_id)?.primary_replica
+    }
+
+    /// The Node that trains a first Codebook version of `c` while the Nodes `down` are counted
+    /// down by the Leader: the one holding the Primary Replica of the lowest-numbered Shard whose
+    /// Primary Replica is on none of them; the trainer when it is not down (clustering design
+    /// section 7.3). A trainer lost before naming a version is so stood in for, no Primary
+    /// Replica moving; a version named, nothing retrains until it returns.
+    pub fn stand_in(&self, c: &Collection, down: &BTreeSet<Uuid>) -> Option<Uuid> {
+        let up = |s: &&ShardRange| s.primary_replica.is_some_and(|n| !down.contains(&n));
+        c.shards
+            .iter()
+            .filter(up)
+            .min_by_key(|s| s.shard_id)?
+            .primary_replica
     }
 
     /// Places each of `c`'s Shards on the active Node holding the fewest Replicas, the lowest
@@ -2221,6 +2239,68 @@ mod tests {
             ..catalog
         };
         assert_eq!(alone.trainer(&alone.collections[0]), Some(nodes[0]));
+    }
+
+    /// thoth-ng-yyyx.63: before a definition's first Codebook version is named, a Node holding
+    /// the Primary Replica of one of the Collection's Shards may name it, as a stand-in for a
+    /// trainer the Leader counts down; once one is named, only the trainer names the next.
+    #[test]
+    fn a_first_codebook_version_is_named_by_the_trainer_or_a_stand_in_holding_a_primary_replica() {
+        let nodes: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: nodes.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        let vector = FieldDecl {
+            vector: Some(VectorDecl {
+                dims: 8,
+                metric: Metric::L2,
+            }),
+            ..Default::default()
+        };
+        let mut c = collection("a");
+        let id = c.id;
+        (c.shards, c.dropped_fields) = (shard_ranges(3), BTreeSet::new());
+        c.fields = BTreeMap::from([("embedding".to_string(), vector.clone())]);
+        c.field_ids = Some(BTreeMap::new());
+        catalog.apply(creating(c)).unwrap();
+        // Shard n is on Node n, which holds its Primary Replica.
+        let created = catalog.collections[0].clone();
+        let down = |n: &[usize]| n.iter().map(|at| nodes[*at]).collect::<BTreeSet<_>>();
+        assert_eq!(catalog.stand_in(&created, &down(&[])), Some(nodes[0]));
+        assert_eq!(catalog.stand_in(&created, &down(&[0])), Some(nodes[1]));
+        assert_eq!(catalog.stand_in(&created, &down(&[0, 1])), Some(nodes[2]));
+        assert_eq!(catalog.stand_in(&created, &down(&[0, 1, 2])), None);
+        let embedding = vector.definitions(0)[0].definition_id();
+        let proposed = |version, node| Change::Codebook {
+            id,
+            definition: embedding,
+            codebook: CodebookVersion {
+                version,
+                hash: [version as u8; 32],
+                bytes: 1_000 + version,
+                node,
+            },
+        };
+        let outcomes: Vec<bool> = [
+            // A Node holding no Primary Replica of it stands in for none.
+            proposed(1, Uuid::from_u128(9)),
+            proposed(1, nodes[1]),
+            // Named: only the trainer names the next.
+            proposed(2, nodes[1]),
+            proposed(2, nodes[0]),
+        ]
+        .into_iter()
+        .map(|change| catalog.apply(change).is_ok())
+        .collect();
+        assert_eq!(outcomes, [false, true, false, true]);
+        assert_eq!(catalog.collections[0].codebooks[&embedding].node, nodes[0]);
     }
 
     #[test]
