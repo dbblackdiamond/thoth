@@ -1253,9 +1253,9 @@ mod tests {
             matches!(refused, Err(ApiError::Misrouted(_))),
             "{refused:?}"
         );
-        // Through A, which holds a write or a get for its ingest wait, 1 s, each answers 503 with
-        // `Retry-After`, the write appending nothing. Through B, which holds them for 10 s, each
-        // waits for the hand-over and succeeds.
+        // Through either Node, a write or a get waits for the hand-over and succeeds, though
+        // the hand-over outlasts A's ingest wait, 1 s: it is held while the Catalog lists the
+        // Move at its catch-up (thoth-ng-yyyx.69).
         let (api_a, api_b) = (routers(&a).0, routers(&b).0);
         let timed = |f| async move {
             let started = Instant::now();
@@ -1264,20 +1264,20 @@ mod tests {
         let paths: Vec<String> = pks[..4].iter().map(|pk| document(pk)).collect();
         let (w1, g1, w2, g2) = rt.block_on(async {
             tokio::join!(
-                call_as(
+                timed(call_as(
                     &api_a,
                     Some(DOCUMENT),
                     Some("w1"),
                     ("PUT", &paths[0]),
                     late(&pks[0])
-                ),
-                call_as(
+                )),
+                timed(call_as(
                     &api_a,
                     Some(DOCUMENT),
                     None,
                     ("GET", &paths[2]),
                     Value::Null
-                ),
+                )),
                 timed(call_as(
                     &api_b,
                     Some(DOCUMENT),
@@ -1294,14 +1294,9 @@ mod tests {
                 )),
             )
         });
-        for (status, retry_after, body) in [&w1, &g1] {
-            assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-            assert_eq!(body["error"]["code"], "shard_unavailable", "{body}");
-            assert_eq!(retry_after.as_deref(), Some("1"), "{body}");
-        }
-        for ((status, _, body), waited) in [&w2, &g2] {
+        for ((status, _, body), waited) in [&w1, &g1, &w2, &g2] {
             assert_eq!(*status, StatusCode::OK, "{body}");
-            assert!(*waited > Duration::from_millis(500), "{waited:?}");
+            assert!(*waited > a.server.ingest_wait, "{waited:?}");
         }
         let title = format!("flash note {}", pks[3]);
         assert_eq!(g2.0 .2["fields"]["title"], title.as_str(), "{}", g2.0 .2);
@@ -1365,8 +1360,7 @@ mod tests {
                 assert!(again.deduped && again.ack == appended.ack, "{op_id:?}");
             }
         }
-        // The write A refused, sent again with its Op id, is appended now; sent once more, it
-        // is the same write, as is the one B took.
+        // Each write held, sent again with its Op id through the other Node, is the same write.
         let put = |api, op_id, pk: &str| {
             let (path, body) = (document(pk), late(pk));
             rt.block_on(call_as(
@@ -1377,10 +1371,8 @@ mod tests {
                 body,
             ))
         };
-        let (status, _, first) = put(&api_a, "w1", &pks[0]);
-        assert_eq!(status, StatusCode::OK, "{first}");
         for (api, op_id, pk, written) in [
-            (&api_b, "w1", &pks[0], &first),
+            (&api_b, "w1", &pks[0], &w1.0 .2),
             (&api_a, "w2", &pks[1], &w2.0 .2),
         ] {
             assert_eq!(put(api, op_id, pk), (StatusCode::OK, None, written.clone()));
@@ -1437,6 +1429,85 @@ mod tests {
             assert!(!db.keyspace_exists(&identity.keyspace_name(directory)));
             assert!(db.keyspace_exists(&c.identity(1).keyspace_name(directory)));
         }
+    }
+
+    /// thoth-ng-yyyx.69: a hand-over that outlasts the ingest wait of a Node holding none of the
+    /// Shard. A write through that Node, refused by the fenced source, is held while its Catalog
+    /// lists the Move at its catch-up and acknowledged once it names the destination; one whose
+    /// request began nearer its deadline is answered 503 at nine tenths of it, appending nothing.
+    #[test]
+    fn a_write_through_a_third_node_waits_out_a_hand_over_past_its_ingest_wait_and_is_refused_at_its_request_s_bound(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        // A's answer to the hand-over reaches B 3 s late: meanwhile A serves the Shard no more,
+        // and no Catalog names B.
+        tap.hand_over_late.store(3_000, Ordering::SeqCst);
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let (moving, third) = moving_with_a_third(&dirs, &network, fs, &tap);
+        let Moving {
+            rt, a, b, c, pks, ..
+        } = moving;
+        let (identity, term) = (c.identity(0), c.shards[0].primary_term);
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        let fence = ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: term + 1,
+        };
+        eventually("A hands the Shard over", || {
+            (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
+        });
+        eventually("the third Node lists the Move at its catch-up", || {
+            phase(&third, &c, 0) == "catch_up"
+        });
+        // The third Node, whose ingest wait is 1 s: a client's write, and a write whose request
+        // began 1.5 s before nine tenths of its deadline.
+        let (api, catalog) = (routers(&third).0, third.catalog());
+        let notes = &catalog.collections[0];
+        let document = |pk: &str| format!("/v1/tenants/default/collections/notes/documents/{pk}");
+        let title = |word, pk: &str| json!({ "fields": { "title": format!("{word} note {pk}") } });
+        let (path, body) = (document(&pks[0]), title("held", &pks[0]));
+        let held = call_as(&api, Some(DOCUMENT), Some("held"), ("PUT", &path), body);
+        let left = Duration::from_millis(1_500);
+        let bound = third.server.request_deadline * 9 / 10;
+        let begun = Instant::now().checked_sub(bound - left).unwrap();
+        let document_in = serde_json::from_value(title("late", &pks[1])).unwrap();
+        let codec = third.codec(notes).unwrap();
+        let put = RecordBody::Put(codec.put(&pks[1], document_in).unwrap());
+        let late = third.on_primary(&catalog, notes, 0, begun, |shard, primary_term| {
+            let (op_id, wait) = (b"late".to_vec(), Duration::from_secs(5));
+            ShardRequest::append(shard, primary_term, op_id, vec![put], wait).unwrap()
+        });
+        let started = Instant::now();
+        let held = async { (held.await, started.elapsed()) };
+        let late = async { (late.await, started.elapsed()) };
+        let ((held, held_for), (late, late_for)) = rt.block_on(async { tokio::join!(held, late) });
+        let (status, _, answer) = held;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(held_for > third.server.ingest_wait, "{held_for:?}");
+        assert_eq!(late.err(), Some(ApiError::NoPrimaryReplica));
+        assert!(late_for >= left, "{late_for:?}");
+        // The write held is the destination's; the write refused appended nothing.
+        let get = |pk: &str| {
+            rt.block_on(call(
+                &api,
+                Some(DOCUMENT),
+                ("GET", &document(pk)),
+                Value::Null,
+            ))
+        };
+        let (status, got) = get(&pks[0]);
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["fields"], title("held", &pks[0])["fields"], "{got}");
+        let (status, got) = get(&pks[1]);
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["fields"], title("flash", &pks[1])["fields"], "{got}");
+        drop(api);
+        stop(third);
+        stop(b);
+        stop(a);
     }
 
     /// Where Shard 0 of `c` stands on A, its source: each of `pks`' Revision and its log's end.
@@ -1859,21 +1930,13 @@ mod tests {
         wrote_at("after");
         let [(via_a, refused_a), (via_b, refused_b)] = writers.map(Writer::stop);
         let backpressure = |r: &&Refusal| r.0 == StatusCode::TOO_MANY_REQUESTS;
-        // Through B, which holds a write longer than the hand-over takes, no write was refused;
-        // through A, one was only as A's fence refused it while the tail was shipped and one
-        // Catalog change made: first refused after B asked for the hand-over, then held for A's
-        // ingest wait. Backpressure aside.
-        let refused: Vec<_> = refused_b.iter().filter(|r| !backpressure(r)).collect();
+        // Through either Node no write was refused, backpressure aside: A's fence refuses the
+        // Shard's writes while the tail is shipped and one Catalog change made, and each Node
+        // holds them meanwhile, the Move listed at its catch-up (thoth-ng-yyyx.69).
+        let refused: Vec<_> = (refused_a.iter().chain(&refused_b))
+            .filter(|r| !backpressure(r))
+            .collect();
         assert!(refused.is_empty(), "{refused:?}");
-        let asked = *tap.handing_over.get().unwrap();
-        for (status, body, at) in refused_a.iter().filter(|r| !backpressure(r)) {
-            assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-            let after = at.checked_duration_since(asked);
-            assert!(
-                after >= Some(a.server.ingest_wait),
-                "refused before the hand-over, {after:?} after it was asked: {body}"
-            );
-        }
         holds_written(&rt, &b, &[via_a, via_b].concat(), what);
         stop(b);
         stop(a);
