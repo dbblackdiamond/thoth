@@ -225,10 +225,13 @@ impl Server {
                 Ok(())
             }
         };
-        let closing = Arc::clone(&coordinator);
+        let (closing, at) = (Arc::clone(&coordinator), std::time::Instant::now());
         tokio::task::spawn_blocking(move || closing.close())
             .await
             .map_err(std::io::Error::other)?;
+        // A stop that hangs past this line hangs in the runtime's end (thoth-ng-yyyx.96).
+        let seconds = at.elapsed().as_secs_f64();
+        tracing::info!(seconds, "the Server closed its Shards");
         match coordinator.stopping() {
             Some(Stop::ShardFailed) => Err(ServerError::ShardFailed),
             _ => served,
