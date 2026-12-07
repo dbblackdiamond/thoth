@@ -1843,6 +1843,124 @@ fn a_partial_search_leaves_out_a_node_that_does_not_answer_by_half_the_request_d
     );
 }
 
+/// thoth-ng-yyyx.90: with `allow_partial`, a Node that answers a search's clauses round and then
+/// refuses its `Rerank`, `Rescore` or `Fetch` unavailable, as a Shard closed in between, is left
+/// out, the search run again without its Shards: 200, `partial`, the Shards answered counted, the
+/// hits those of a search that left them out from its clauses round; without the flag, 503 as
+/// before. Under that loss the pages walk that one ranking; a next page of it once the Node
+/// answers again, or of a ranking with its Shards once it does not, is refused 409.
+#[test]
+fn a_partial_search_runs_again_without_a_shard_lost_after_its_clauses_round() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), coded);
+    created(&nodes[0], &tokened_articles(4).to_string());
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "articles").unwrap();
+    let lossy = nodes[1].coordinator.node_id();
+    let cut: BTreeSet<u64> = (c.shards.iter())
+        .filter(|s| s.primary_replica == Some(lossy))
+        .map(|s| u64::from(s.shard_id))
+        .collect();
+    assert!(!cut.is_empty() && cut.len() < 4, "{cut:?}");
+    let body = tokened(0..40).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[2].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 40);
+    coded_everywhere(&nodes, "articles");
+
+    // Node 1 answers every call of the op armed `shard_unavailable`, and serves the others.
+    let armed = Arc::new(Mutex::new(None::<&'static str>));
+    let refusing = Arc::clone(&armed);
+    network.wrap(&lossy.to_string(), move |inner| {
+        Arc::new(
+            move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                let armed = *refusing.lock().unwrap();
+                if !shard_op(&request).is_some_and(|op| Some(op.as_str()) == armed) {
+                    return inner(request);
+                }
+                let mut refused = Vec::new();
+                let answer = Err::<ShardResponse, _>(ApiError::ShardUnavailable);
+                ciborium::into_writer(&answer, &mut refused).unwrap();
+                Box::pin(std::future::ready(refused))
+            },
+        ) as Handler
+    });
+    let arm = |op: Option<&'static str>| *armed.lock().unwrap() = op;
+
+    // Each `top_k` holds every document, so each round asks every Node.
+    let near =
+        json!({ "field": "embedding", "values": [0.5, -1.0, 0.25, 2.0, 0.0, 1.5, -0.125, 7.0] });
+    let vector = json!({ "vector": near, "top_k": 40 });
+    let hybrid = json!({ "text": { "query": "search" }, "vector": near, "top_k": 40 });
+    let rescored = json!({ "text": { "query": "search" }, "rescore": rescore(40), "top_k": 40 });
+    let text = json!({ "text": { "query": "search" }, "top_k": 40 });
+    for (op, request) in [
+        ("Rerank", &vector),
+        ("Rerank", &hybrid),
+        ("Rescore", &rescored),
+        ("Fetch", &text),
+    ] {
+        // As ranked by a search that leaves Node 1's Shards out from its clauses round.
+        arm(Some("Search"));
+        let left_out = searched(&nodes[0], "articles", &partial(request));
+        assert_eq!(left_out["partial"], true, "{left_out}");
+        arm(Some(op));
+        let (status, failed) = search(&nodes[0], "articles", request);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{op}: {failed}");
+        assert_eq!(
+            failed["error"]["code"], "shard_unavailable",
+            "{op}: {failed}"
+        );
+        let found = searched(&nodes[0], "articles", &partial(request));
+        arm(None);
+        assert_eq!(found["partial"], true, "{op}: {found}");
+        let coverage = json!({ "shards_answered": 4 - cut.len(), "shards_total": 4 });
+        assert_eq!(found["coverage"], coverage, "{op}: {found}");
+        assert!(shards_in(&found, "hits").is_disjoint(&cut), "{op}: {found}");
+        let fresh = shards_in(&found, "freshness");
+        assert_eq!(fresh, shards_in(&left_out, "freshness"), "{op}: {found}");
+        assert!(
+            !found["hits"].as_array().unwrap().is_empty(),
+            "{op}: {found}"
+        );
+        assert_eq!(found["hits"], left_out["hits"], "{op}: {request}");
+    }
+
+    // Pages under a loss at the rerank, each ranked without Node 1's Shards, as its token's.
+    let paged = partial(&json!({ "vector": near, "top_k": 40, "page_size": 15 }));
+    let next = |page: &Value| {
+        let mut request = paged.clone();
+        request["pagination_token"] = page["pagination_token"].clone();
+        request
+    };
+    let refused = |request: &Value| {
+        let (status, refused) = search(&nodes[0], "articles", request);
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error"]["code"], "coverage_changed", "{refused}");
+    };
+    arm(Some("Rerank"));
+    let mut pages = vec![searched(&nodes[0], "articles", &paged)];
+    while pages.last().unwrap().get("pagination_token").is_some() {
+        let page = searched(&nodes[0], "articles", &next(pages.last().unwrap()));
+        assert_eq!(page["partial"], true, "{page}");
+        pages.push(page);
+    }
+    assert!(pages.len() > 1, "{pages:?}");
+    let joined: Vec<String> = pages.iter().flat_map(pks).collect();
+    assert_eq!(
+        joined,
+        pks(&searched(&nodes[0], "articles", &partial(&vector)))
+    );
+    arm(None);
+    refused(&next(&pages[0]));
+    let first = searched(&nodes[0], "articles", &paged);
+    assert_eq!(first["partial"], false, "{first}");
+    arm(Some("Rerank"));
+    refused(&next(&first));
+    arm(None);
+}
+
 #[test]
 fn shards_all_on_the_coordinating_node_take_no_message_and_elsewhere_one_call_per_round() {
     let network = InMemoryNetwork::new(0, Faults::default());
