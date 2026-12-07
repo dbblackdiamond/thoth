@@ -281,6 +281,7 @@ Top level:
 | `searchable_timeout` | `10m` | How long, after ingest, every Shard may take to index what it committed. Polled every 100 ms. |
 | `min_recall_at_10` | `0.9` | Least vector recall@10, judged when it is measured. |
 | `recall_nprobes` | `[]` | `vector.nprobe` values, e.g. `[32, 64, 128, 256, 512]`. When the recall is measured, it runs again at each, every recall search probing that many lists (thoth-ng-aywd.1). Empty: only the default-width pass. |
+| `existing` | `false` | The Collection `bench` exists at `server.url` and holds rows `0..docs`, stored by an earlier run: no create and no ingest, only the wait until searchable, the searches and the recall. `spread-bar` measures one ingest on one Node, then again once Moves spread its Shards (thoth-ng-yyyx.66.1). Needs `server.url`. |
 
 `server` (`Target`; every field optional):
 

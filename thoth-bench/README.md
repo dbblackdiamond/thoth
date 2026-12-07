@@ -451,6 +451,7 @@ search:
 searchable_timeout: 10m
 min_recall_at_10: 0.9
 recall_nprobes: []   # e.g. [32, 64, 128, 256, 512]: recall@10 also at each vector.nprobe
+existing: false      # true: `bench` already holds rows 0..docs at server.url; no create, no ingest
 server:              # without `url`, a Server started in-process
   url: null          # http://host:port of a Server's API listener
   key_file: ""       # a management key of that Server on its first line; required with `url`
