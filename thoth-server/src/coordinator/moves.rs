@@ -2961,6 +2961,18 @@ mod tests {
         eventually("A answers B's export", || {
             tap.exported.lock().unwrap().is_some()
         });
+        // The Move as the Placement listing of `node` gives it.
+        let in_listing = |node: &Arc<Coordinator>| {
+            let path = ("GET", "/cluster/placement");
+            let listing = rt.block_on(call(&routers(node).1, None, path, Value::Null));
+            listing.1["collections"][0]["shards"][0]["moving"].clone()
+        };
+        // B copies: no Node lists it waiting.
+        for node in [&a, &b] {
+            let listed = in_listing(node);
+            assert_eq!(listed["step"], "bootstrap", "{listed}");
+            assert_eq!(listed.get("waiting"), None, "{listed}");
+        }
         let filter = json!({ "put_fields": { "title": { "text": {}, "filter": true } } });
         let filter = serde_json::from_value(filter).unwrap();
         rt.block_on(a.alter_collection("default", "notes", filter))
@@ -2974,16 +2986,22 @@ mod tests {
             b.service.shard(c.identity(0)).is_ok()
         });
         let replica = b.service.shard(c.identity(0)).unwrap();
-        assert!(cannot_lead(&notes(), &replica).is_some());
+        let why = cannot_lead(&notes(), &replica).unwrap();
         drop(replica);
         raising.store(false, Ordering::SeqCst);
 
         // B, caught up, waits to lead for four times the stall timeout, A taking no write: the
-        // Move is kept.
+        // Move is kept, and the Placement listing of either Node says why it waits, as B
+        // answers it.
         kept(&b, &c, &m, stall, "its destination waiting to lead");
+        for node in [&a, &b] {
+            let listed = in_listing(node);
+            assert_eq!(listed["step"], "catch_up", "{listed}");
+            assert_eq!(listed["waiting"], json!(why), "{listed}");
+        }
         // Once B builds the definition, it hands over: B alone holds the Shard. The test raises
-        // B's progress again, so that a hand-over slower than 1 s on a loaded host, which with
-        // an empty tail raises none from its fence to its change, is not abandoned.
+        // B's progress again, so that a step of the hand-over slower than 1 s on a loaded host
+        // is not abandoned.
         raising.store(true, Ordering::SeqCst);
         drop(builds);
         let only_b = BTreeSet::from([b.node_id()]);
@@ -2995,9 +3013,68 @@ mod tests {
                     && s.primary_replica == Some(b.node_id())
             })
         });
+        assert_eq!(in_listing(&a), Value::Null);
         done.store(true, Ordering::SeqCst);
         raiser.join().unwrap();
         drop(pool);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_move_whose_hand_over_with_an_empty_tail_outlasts_the_stall_timeout_in_steps_shorter_than_it_is_handed_over(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving { rt, a, b, c, .. } = moving(&dirs, &network, fs, &tap, NEVER);
+        // A, the Leader, restarts abandoning a Move that makes no progress for 2 s.
+        let stall = Duration::from_secs(2);
+        stop(a);
+        let a = open_as(Arc::new(RealFs), dirs[0].path(), &network, stall);
+        eventually("A leads", || a.catalog.leader() == Some(a.node_id()));
+        // B copies and catches up, its hand-over held, the test raising its progress until B
+        // asks for the hand-over.
+        tap.hand_over_held.store(true, Ordering::SeqCst);
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        let m = listed(&a).unwrap();
+        let raiser = {
+            let (b, tap) = (Arc::clone(&b), Arc::clone(&tap));
+            std::thread::spawn(move || {
+                while tap.handing_over.get().is_none() {
+                    b.progressed(m.id);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        let identity = c.identity(0);
+        eventually("B holds A's log whole: the tail is empty", || {
+            phase(&a, &c, 0) == "catch_up" && b.seq_held(identity) == a.seq_held(identity)
+        });
+
+        // A answers the hand-over 1.4 s late; then B's promotion waits 1.4 s on a reconcile.
+        // Each step is shorter than the stall timeout, the hand-over longer.
+        let step = stall * 7 / 10;
+        tap.hand_over_late
+            .store(step.as_millis() as u64, Ordering::SeqCst);
+        let reconcile = lock(&b.changes);
+        tap.hand_over_held.store(false, Ordering::SeqCst);
+        eventually("B asks A to hand over", || tap.handing_over.get().is_some());
+        let asked = *tap.handing_over.get().unwrap();
+        std::thread::sleep((asked + step * 2).saturating_duration_since(Instant::now()));
+        drop(reconcile);
+        raiser.join().unwrap();
+
+        // Handed over, not abandoned: B alone holds the Shard.
+        eventually("the Move ends", || listed(&a).is_none());
+        let catalog = a.catalog();
+        let s = &catalog.collections[0].shards[0];
+        let only_b = BTreeSet::from([b.node_id()]);
+        assert_eq!(s.placement, only_b, "the Move was abandoned: {s:?}");
+        assert_eq!(s.primary_replica, Some(b.node_id()));
+        assert_eq!(s.primary_term, c.shards[0].primary_term + 1);
         stop(b);
         stop(a);
     }
