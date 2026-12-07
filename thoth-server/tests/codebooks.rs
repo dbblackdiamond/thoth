@@ -1003,8 +1003,9 @@ fn an_idle_collection_s_trainer_asks_its_shards_what_they_hold_less_and_less_oft
 /// thoth-ng-8x4o: a training that fails backs off as the Engine's trainer's does, though the
 /// Shards keep changing, so the trainer asks them what they hold at each look: documents
 /// without a vector, which the Shards count but give no sample of, are written all along, and
-/// in the 6 s from its first try the trainer samples the other Nodes' Shards at most then and
-/// after waits of 1 and 2 s, where it would sample them at each look.
+/// in the 5 s from its first try the trainer samples the other Nodes' Shards at most then and
+/// after waits of 0.2, 0.4, 0.8 and 1.6 s (the next waits 3.2 s), where it would sample them at
+/// each look: the waits start from the Node's `vector.trainer_interval` (thoth-ng-yyyx.63).
 #[test]
 fn a_failing_training_backs_off_before_sampling_the_shards_again() {
     global_telemetry();
@@ -1028,16 +1029,57 @@ fn a_failing_training_backs_off_before_sampling_the_shards_again() {
         if first_try.is_none() && sampled.load(Ordering::Relaxed) > 0 {
             first_try = Some(Instant::now());
         }
-        if first_try.is_some_and(|at| at.elapsed() > Duration::from_secs(6)) {
+        if first_try.is_some_and(|at| at.elapsed() > Duration::from_secs(5)) {
             break;
         }
         assert!(started.elapsed() < Duration::from_secs(120), "never tried");
         std::thread::sleep(Duration::from_millis(100));
     }
     let sampled = sampled.load(Ordering::Relaxed);
-    assert!(sampled <= 2 * 4, "{sampled} samples of the other Nodes");
+    assert!(sampled <= 2 * 5, "{sampled} samples of the other Nodes");
     let c = same(&nodes).collection(1, "vectors").unwrap().clone();
     assert!(c.codebooks.is_empty(), "{c:?}");
+}
+
+/// thoth-ng-yyyx.63: the Node that would train a Collection's first Codebook, holding the
+/// Primary Replica of its lowest Shard, is lost for good before it names one: once the Leader
+/// counts it down, the Node holding the Primary Replica of the next lowest Shard stands in,
+/// trains the first version from the Shards it reaches and names it, and every Replica left
+/// installs it, no Primary Replica having moved.
+#[test]
+fn a_trainer_lost_before_its_first_codebook_is_stood_in_for_by_the_next_shard_s_primary() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(3);
+    let mut nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(48)));
+    let c = create(&nodes, 3);
+    let trainer = same(&nodes).trainer(&c).unwrap();
+    let lowest = (c.shards.iter()).position(|s| s.primary_replica == Some(trainer));
+    let lowest = lowest.unwrap();
+    let at = (nodes.iter()).position(|n| n.coordinator.node_id() == trainer);
+    stop(nodes.remove(at.unwrap()));
+    network.stop(&trainer.to_string());
+    let counts: Vec<usize> = (0..3).map(|at| if at == lowest { 0 } else { 30 }).collect();
+    let mut rng = Rng::new(53);
+    let vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
+    write(&nodes[0], &spread(&c, "first", &counts, vector));
+    let (catalog, c, first) = named(&nodes);
+    let next = (c.shards.iter())
+        .filter(|s| s.primary_replica != Some(trainer))
+        .min_by_key(|s| s.shard_id);
+    assert_eq!(
+        (first.version, Some(first.node)),
+        (1, next.unwrap().primary_replica)
+    );
+    assert_eq!(
+        catalog.trainer(&c),
+        Some(trainer),
+        "a Primary Replica moved"
+    );
+    everywhere(&nodes, &c, &first);
+    for node in nodes {
+        stop(node);
+    }
 }
 
 /// A spread Collection of three Shards, one on each of three Nodes, on its first Codebook
