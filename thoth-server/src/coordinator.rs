@@ -339,6 +339,10 @@ pub struct Coordinator {
     /// Move's id: the latest export for it, until its `vis` is streamed or the Move leaves its
     /// bootstrap ([`Coordinator::export_part`]). Held across an export's pin and snapshot.
     exports: Mutex<BTreeMap<u64, bootstrap::Export>>,
+    /// Each Move from this Node whose pin a publish follows off its asks' path, by id: the
+    /// newest Seq its destination named held that the publish has yet to follow
+    /// ([`Coordinator::follow_pin`]).
+    pins: Mutex<BTreeMap<u64, u64>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -570,6 +574,7 @@ impl Coordinator {
             codebooks: Mutex::default(),
             bootstraps: Mutex::default(),
             exports: Mutex::default(),
+            pins: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             stats,
@@ -1010,10 +1015,14 @@ impl Coordinator {
     }
 
     /// Drops every host, so each Shard's writer drains its queue. A call still in flight keeps
-    /// its host until it ends. Blocking.
+    /// its host until it ends; a Move's pin publish under way ends first, and no other starts
+    /// (`catch_up.rs`). Blocking.
     pub fn close(&self) {
         let hosts = std::mem::take(&mut *lock(&self.hosts));
         drop(hosts);
+        while !lock(&self.pins).is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// A shard op's error, passed through. A Shard that failed must be reopened, which the
