@@ -271,6 +271,10 @@ pub enum ShardResponse {
         /// recreated on an empty volume.
         #[serde(default)]
         node: Option<Uuid>,
+        /// Why the Replica there, open at the Move's catch-up, cannot lead yet: none while it
+        /// can, or from a release before it (`thoth-ng-yyyx.108`).
+        #[serde(default)]
+        waiting: Option<String>,
     },
     /// A CBOR byte string, as a `Vec<u8>` would go as an array of integers, and its BLAKE3
     /// hash, which the destination checks.
@@ -1086,12 +1090,13 @@ impl ShardClient {
     }
 
     /// How far the destination of Move `move_id` has gone ([`ShardRequest::MoveProgress`]), the
-    /// Seq its Replica of `shard` holds, if open, and when it last appended a part of the log.
+    /// Seq its Replica of `shard` holds, if open, when it last appended a part of the log, and
+    /// why its Replica cannot lead yet, if it cannot.
     pub async fn move_progress(
         &self,
         shard: ShardIdentity,
         move_id: u64,
-    ) -> Result<(u64, Option<u64>, Option<u64>), ApiError> {
+    ) -> Result<(u64, Option<u64>, Option<u64>, Option<String>), ApiError> {
         match self
             .call(&ShardRequest::MoveProgress { shard, move_id })
             .await?
@@ -1100,8 +1105,9 @@ impl ShardClient {
                 progress,
                 held,
                 appended_at_ms,
+                waiting,
                 ..
-            } => Ok((progress, held, appended_at_ms)),
+            } => Ok((progress, held, appended_at_ms, waiting)),
             _ => Err(unexpected()),
         }
     }
@@ -1529,6 +1535,7 @@ mod tests {
                 held: Some(40),
                 appended_at_ms: Some(1_700_000_000_000),
                 node: Some(Uuid::from_u128(7)),
+                waiting: Some("definition 3 is not Active on it".into()),
             },
             ShardResponse::ShipLog {
                 bytes: ciborium::Value::Bytes(vec![1, 2, 3]),

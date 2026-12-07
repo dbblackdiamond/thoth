@@ -29,8 +29,9 @@ use crate::catalog::{Catalog, CatalogError, Change, Collection, CollectionState,
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
 use crate::shard_service::ShardClient;
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use thoth_engine::schema::IndexState;
@@ -69,7 +70,48 @@ pub(super) fn cannot_lead(c: &Collection, replica: &ShardHost) -> Option<String>
     })
 }
 
+/// How long the Placement listing waits for a Move's destination to say why it waits to lead.
+const WAITING_ASK: Duration = Duration::from_secs(1);
+
 impl Coordinator {
+    /// Why this Node's Replica of `identity`, the destination of Move `move_id` at its catch-up,
+    /// cannot lead yet ([`cannot_lead`]); none while it can, is not open, or this Node's Catalog
+    /// lists no such Move. Answered with the Move's progress (`thoth-ng-yyyx.108`).
+    pub(super) fn waits_to_lead(&self, identity: ShardIdentity, move_id: u64) -> Option<String> {
+        let catalog = self.catalog.snapshot();
+        let id = Uuid::from_u128(identity.collection_id);
+        let listed = listed_to(&catalog, (id, identity.shard_id, move_id), self.node_id());
+        let Some((c, _, MoveStep::CatchUp)) = listed else {
+            return None;
+        };
+        cannot_lead(c, &*self.service.shard(identity).ok()?)
+    }
+
+    /// Why the destination of each Move at its catch-up in `catalog` cannot lead yet, by the
+    /// Move's id, as each answers within [`WAITING_ASK`]: none for one that can, or does not
+    /// answer in time.
+    pub async fn waiting_to_lead(self: &Arc<Self>, catalog: &Catalog) -> BTreeMap<u64, String> {
+        let active = catalog.collections.iter();
+        let active = active.filter(|c| c.state == CollectionState::Active);
+        let moves = active.flat_map(|c| (0..c.shards.len()).map(move |at| (c, at)));
+        let asks = moves.filter_map(|(c, at)| {
+            let m = c.shards[at].moving.as_ref();
+            let m = m.filter(|m| m.step == MoveStep::CatchUp)?;
+            Some(async move {
+                let identity = c.identity(at);
+                if m.destination == self.node_id() {
+                    return Some((m.id, self.waits_to_lead(identity, m.id)?));
+                }
+                let to = catalog.nodes.get(&m.destination)?.addr.cluster.as_ref()?;
+                let client = ShardClient::new(Arc::clone(&self.transport), to);
+                let asked = tokio::time::timeout(WAITING_ASK, client.move_progress(identity, m.id));
+                Some((m.id, asked.await.ok()?.ok()?.3?))
+            })
+        });
+        let answers = futures_util::future::join_all(asks).await;
+        answers.into_iter().flatten().collect()
+    }
+
     /// What Move `m` of Shard `shard` of Collection `id` asks of this Node, its destination, one
     /// step after the other as the Catalog lists it: the copy ([`Self::bootstrap_once`]), the
     /// hand-over ([`Self::take_over`]), the retire of the source. `None` once nothing is left to
@@ -136,7 +178,9 @@ impl Coordinator {
     /// applied after refuses the change, the Replica promoted being removed here unnamed. `None`
     /// to look at the Catalog again at once; why the hand-over waits while the Replica here is not
     /// open or cannot lead, a look at one that cannot lead raising the Move's progress
-    /// (`thoth-ng-yyyx.64`): the Leader abandons a destination stuck, not one that builds.
+    /// (`thoth-ng-yyyx.64`): the Leader abandons a destination stuck, not one that builds. The
+    /// fence answered, the tail appended and the promotion each raise it too, an empty tail
+    /// appending nothing (`thoth-ng-yyyx.107`).
     fn take_over(
         &self,
         catalog: &Catalog,
@@ -171,7 +215,10 @@ impl Coordinator {
         let through = through.map_err(|e| format!("the source's hand-over: {e}"))?;
         // From here the Shard's writes and gets wait: for the tail and one Catalog change.
         let fenced = Instant::now();
+        // Each step is progress, as an empty tail appends none (`thoth-ng-yyyx.107`).
+        self.progressed(m.id);
         self.catch_up(&rt, &client, identity, m.id, Some(through))?;
+        self.progressed(m.id);
         let _change = lock(&self.changes);
         let catalog = self.catalog.snapshot();
         let here = listed_to(&catalog, (c.id, s.shard_id, m.id), self.node_id());
@@ -192,6 +239,7 @@ impl Coordinator {
         };
         let promoted = block_on(replica.shard.set_replica(primary));
         promoted.map_err(|e| format!("making the Replica here the Primary Replica: {e}"))?;
+        self.progressed(m.id);
         drop(replica);
         let cut = self.fs.crash_point("hand_over.promoted");
         cut.map_err(|e| format!("after making the Replica here the Primary Replica: {e}"))?;

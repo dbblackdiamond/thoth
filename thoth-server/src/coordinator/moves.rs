@@ -3034,6 +3034,7 @@ mod tests {
             held: None,
             appended_at_ms: None,
             node: Some(node),
+            waiting: None,
         };
         ciborium::into_writer(&Ok::<_, ApiError>(progress), &mut answer).unwrap();
         Arc::new(move |_| Box::pin(std::future::ready(answer.clone())))

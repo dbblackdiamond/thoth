@@ -240,7 +240,7 @@ impl Coordinator {
         let client = ShardClient::new(Arc::clone(&self.transport), &to);
         let asked = client.move_progress(identity, m.id);
         let asked = tokio::time::timeout(self.server.request_deadline, asked).await;
-        let (_, held, appended_at_ms) = asked.ok()?.ok()?;
+        let (_, held, appended_at_ms, _) = asked.ok()?.ok()?;
         Some((held?, appended_at_ms))
     }
 
