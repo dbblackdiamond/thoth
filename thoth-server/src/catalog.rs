@@ -1561,7 +1561,8 @@ impl CatalogStore {
 
     /// Commits `change` and returns the version it made, once applied: the snapshot holds it
     /// then, as it holds a change that refused it. A Node that is not the Leader passes it to
-    /// the Leader. Fails with [`CatalogError::Unavailable`] when no Leader is known or reached,
+    /// the Leader. Fails with [`CatalogError::Unavailable`] when no Leader is known (as on a
+    /// Leader that hands its leadership over, [`raft::leader_at`]) or reached,
     /// or none commits it within the wait: a Leader cut off from the voters' majority commits
     /// nothing; and when this Node is not in the cluster, as a removed one: the Leader refuses
     /// it, changing nothing. The change is committed once its log write is durable, so a call
@@ -1575,10 +1576,10 @@ impl CatalogStore {
                 Err(e) => e,
             };
             let leader = e.forward_to_leader().ok_or_else(|| raft_error(&e))?;
-            let to = (leader.leader_node.as_ref()).and_then(|n| n.cluster.clone());
+            let to = raft::leader_at(leader);
             let to = to.ok_or_else(|| CatalogError::Unavailable("no Leader is known".into()))?;
             let from = self.local.id.as_u128();
-            let proposed = raft::propose(&*transport, &to, from, &change).await;
+            let proposed = raft::propose(&*transport, to, from, &change).await;
             let (index, outcome) = proposed.map_err(CatalogError::Unavailable)?;
             let wait = raft.wait(Some(WAIT));
             let applied = wait

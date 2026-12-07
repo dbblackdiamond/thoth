@@ -17,7 +17,9 @@ use crate::catalog::{Catalog, Change, NodeAddr, NodeRecord, NodeState, Outcome};
 use crate::transport::{self, Handler, Transport};
 use futures_util::TryStreamExt;
 use openraft::async_runtime::WatchReceiver;
-use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::errors::{
+    ForwardReason, ForwardToLeader, RPCError, ReplicationClosed, StreamingError, Unreachable,
+};
 use openraft::network::RPCOption;
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
@@ -1034,16 +1036,26 @@ pub(crate) async fn join(
         Ok(_) => return JoinAnswer::Member,
         Err(e) => e,
     };
-    let leader = e.forward_to_leader().and_then(|f| f.leader_node.clone());
-    match leader.and_then(|leader| leader.cluster) {
+    match e.forward_to_leader().and_then(leader_at) {
         Some(to) if !join.forwarded => {
             let forwarded = Join {
                 forwarded: true,
                 ..join
             };
-            ask(transport, &to, &forwarded).await
+            ask(transport, to, &forwarded).await
         }
         _ => JoinAnswer::Retry(e.to_string()),
+    }
+}
+
+/// The cluster address of the Leader that `forward`, openraft's refusal of a call this Node
+/// cannot take, names: none while this Node hands its leadership over ([`step_down`]), as
+/// openraft then names the voter it hands it to, which has not taken it and, the network not
+/// carrying the hand-over, does not.
+pub(crate) fn leader_at(forward: &ForwardToLeader<Types>) -> Option<&str> {
+    match forward.reason {
+        ForwardReason::LeadershipTransfer => None,
+        _ => forward.leader_node.as_ref()?.cluster.as_deref(),
     }
 }
 
@@ -1112,7 +1124,8 @@ pub const QUORUM_LOST_AFTER: Duration = Duration::from_secs(10);
 /// reaches, so that neither it nor they take the cluster to have no Leader and a recovery is
 /// refused on each ([`no_leader`]), as on the survivor that led when the other voters were lost
 /// for good. It hands its leadership to another voter, openraft's one way for a Leader to stop:
-/// from then on it sends no heartbeat and takes no change, and, as no Node acts on a hand-over
+/// from then on it sends no heartbeat and takes no change, answering that no Leader is known
+/// ([`leader_at`]), and, as no Node acts on a hand-over
 /// (the network does not carry it), it campaigns at the next term once an election timeout has
 /// passed, leading again only once a quorum votes for it. A Leader that is the only voter is a
 /// quorum alone, and never steps down. Runs until the group stops.
