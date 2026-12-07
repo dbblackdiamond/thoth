@@ -526,10 +526,11 @@ impl Coordinator {
         let search = (&codec, &request, &clauses, token, (clauses_until, until));
         let (mut found, mut held) = (self.rounds(&catalog, c, search).await, None);
         while let Err(ApiError::Misrouted(version)) = found {
-            let catalog = (self.route_again(&mut held, version).await).map_err(|e| match e {
-                ApiError::NoPrimaryReplica => ApiError::ShardUnavailable,
-                e => e,
-            })?;
+            let catalog =
+                (self.route_again(&mut held, version, start).await).map_err(|e| match e {
+                    ApiError::NoPrimaryReplica => ApiError::ShardUnavailable,
+                    e => e,
+                })?;
             let (c, _) = locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
             found = self.rounds(&catalog, c, search).await;
         }
