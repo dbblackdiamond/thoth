@@ -667,10 +667,18 @@ fn a_leader_whose_voters_are_lost_for_good_stops_leading_and_the_recovery_on_it_
     let why = refusal(leader.make_only_voter(&lost, false));
     assert!(why.contains("this Node is the Leader"), "{why}");
     // It stops leading once none has answered it for QUORUM_LOST_AFTER, within an election
-    // timeout (3 s), and some slack for a loaded machine.
+    // timeout (3 s), and some slack for a loaded machine. Once its lease (3 s) is out, a change
+    // made on it finds no Leader at once, the hand-over included: it is not passed to the voter
+    // it hands its leadership to (thoth-ng-yyyx.111).
     while leader.leader() == Some(ids[at]) {
         let bound = QUORUM_LOST_AFTER + Duration::from_secs(10);
         assert!(lost_at.elapsed() < bound, "leads still");
+        if lost_at.elapsed() > Duration::from_secs(4) {
+            match leader.commit(change("refused")) {
+                Err(CatalogError::Unavailable(why)) if why == "no Leader is known" => {}
+                other => panic!("{other:?}"),
+            }
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
     let made = leader.make_only_voter(&lost, true).unwrap();
