@@ -5,12 +5,12 @@
 //! decodes each, its CRCs and content checked, before it appends them. The
 //! destination asks for the log past the Seq its Replica holds ([`ShardRequest::ShipLog`]), a
 //! part at a time, each asked before the one before is checked and appended, and names the Seq
-//! it holds durably: the source moves the Move's retention pin to follow it (CL9), so compaction
-//! waits only for what is not shipped yet. The source takes the Shard's writes throughout. The
-//! hand-over (`hand_over.rs`) starts once the destination holds the log to within a part of the
-//! source's end, or once [`GAINLESS_PARTS`] parts in a row leave it no closer to that end than it
-//! came, as when the source is written faster than the destination appends; then it ships the
-//! tail the source committed before its fence, which ends.
+//! it holds durably: the source moves the Move's retention pin to follow it (CL9), off the ask's
+//! path, so compaction waits only for what is not shipped yet. The source takes the Shard's
+//! writes throughout. The hand-over (`hand_over.rs`) starts once the destination holds the log
+//! to within a part of the source's end, or once [`GAINLESS_PARTS`] parts in a row leave it no
+//! closer to that end than it came, as when the source is written faster than the destination
+//! appends; then it ships the tail the source committed before its fence, which ends.
 //!
 //! The parts go at the Move's pace, as its copy does (`bootstrap.rs`, `thoth-ng-93ez`), but for
 //! the tail, which the Shard's writes wait for: each part takes its bytes once here. A paced part
@@ -20,10 +20,11 @@
 //!
 //! [`ShardRequest::ShipLog`]: crate::shard_service::ShardRequest::ShipLog
 use super::route::locate;
-use super::{ApiError, Coordinator};
+use super::{lock, ApiError, Coordinator};
 use crate::catalog::MoveStep;
 use crate::file_copy::{self, CALL_WAIT};
 use crate::shard_service::ShardClient;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::log::{ShardIdentity, ShipTimes};
 use thoth_format::LogRecord;
@@ -94,14 +95,14 @@ impl Coordinator {
     /// ([`ShardRequest::ShipLog`]): the frames of its log from Seq `from`, whole Batches up to
     /// about a part's bytes, as its log stores them (`Shard::ship_frames`), and its committed Seq
     /// before it read them. The destination, which decodes and checks them, holds the
-    /// log through `held` durably, so the Move's pin follows it there first, never past
-    /// `from - 1`. Refused naming this Node's Catalog version unless it lists the Move from here
-    /// at its catch-up, so a source an abort made the Primary Replica again ships nothing more.
-    /// Blocking.
+    /// log through `held` durably, so the Move's pin follows it there, never past `from - 1`,
+    /// once they are read and off the ask's path ([`Self::follow_pin`]). Refused naming this
+    /// Node's Catalog version unless it lists the Move from here at its catch-up, so a source an
+    /// abort made the Primary Replica again ships nothing more. Blocking.
     ///
     /// [`ShardRequest::ShipLog`]: crate::shard_service::ShardRequest::ShipLog
     pub(super) fn ship_log(
-        &self,
+        self: &Arc<Self>,
         identity: ShardIdentity,
         move_id: u64,
         (from, held): (u64, u64),
@@ -116,15 +117,65 @@ impl Coordinator {
         let host = self.service.shard(identity)?;
         let failed =
             |e: String| ApiError::Internal(format!("shipping the log for Move {move_id}: {e}"));
-        let held = held.min(from.saturating_sub(1));
-        let followed = host.shard.follow_retention_pin(&holder, held);
-        if followed.map_err(|e| failed(e.to_string()))?.is_some() {
-            let cut = self.fs.crash_point("move.pin_followed");
-            cut.map_err(|e| failed(e.to_string()))?;
-        }
         let end = host.shard.committed_seq();
         let frames = host.shard.ship_frames(from, PART_BYTES);
+        let held = held.min(from.saturating_sub(1));
+        self.follow_pin(identity, (move_id, holder), held);
         Ok((frames.map_err(|e| failed(e.to_string()))?, end))
+    }
+
+    /// Moves Move `move_id`'s pin, `holder`'s on the Replica here of Shard `identity`, onto the
+    /// Seq `held` its destination holds durably (`Shard::follow_retention_pin`, CL9), on a
+    /// thread of its own, so that no ask waits on its publish (thoth-ng-yyyx.98). One publish at
+    /// a time per Move: the asks meanwhile only raise the Seq the next follows, so the pin
+    /// trails the newest `held` an ask named by at most the parts asked during one publish. The
+    /// thread holds this Coordinator, which is not dropped before it ends, and the Replica only
+    /// across a publish, taken from its host each time: none starts on a Replica the retire or
+    /// [`Self::close`] took out, and both wait for the one under way. A publish that lands after
+    /// the pin's release, at an abort, is refused.
+    fn follow_pin(
+        self: &Arc<Self>,
+        identity: ShardIdentity,
+        (move_id, holder): (u64, String),
+        held: u64,
+    ) {
+        let mut pins = lock(&self.pins);
+        if let Some(next) = pins.get_mut(&move_id) {
+            *next = held.max(*next);
+            return;
+        }
+        pins.insert(move_id, held);
+        drop(pins);
+        let this = Arc::clone(self);
+        let follow = move || loop {
+            let held = lock(&this.pins)[&move_id];
+            let Ok(host) = this.service.shard(identity) else {
+                lock(&this.pins).remove(&move_id);
+                return;
+            };
+            let followed = host.shard.follow_retention_pin(&holder, held);
+            drop(host);
+            let cut = followed.map_err(|e| e.to_string()).and_then(|f| match f {
+                Some(_) => (this.fs.crash_point("move.pin_followed")).map_err(|e| e.to_string()),
+                None => Ok(()),
+            });
+            let mut pins = lock(&this.pins);
+            if cut.is_ok() && pins[&move_id] > held {
+                continue;
+            }
+            pins.remove(&move_id);
+            if let Err(cause) = cut {
+                tracing::warn!(
+                    shard = identity.shard_id,
+                    move_id,
+                    cause,
+                    "a Move's retention pin was not moved onto what its destination holds"
+                );
+            }
+            return;
+        };
+        let thread = std::thread::Builder::new().name("thoth-move-pin".into());
+        thread.spawn(follow).expect("a thread for a Move's pin");
     }
 
     /// The destination's side of Move `move_id`'s catch-up of Shard `identity`: appends the log
