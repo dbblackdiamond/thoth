@@ -434,7 +434,8 @@ struct PromoteIn {
 /// its Placement; what the source acknowledged past the copy is lost. Without `confirm`, nothing
 /// changes: the same checks, the same refusal. Answers the Placement, `held`, the Seq the
 /// destination held, the last one kept, `appended_at`, when it last appended a part of the log,
-/// on its clock, and `promoted`, once the destination holds it.
+/// on its clock, or since its restart the commit time of the last Batch it holds, and
+/// `promoted`, once the destination holds it.
 async fn promote_move(
     State(started): State<Started>,
     ApiPath(id): ApiPath<u64>,

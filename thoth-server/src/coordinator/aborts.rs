@@ -60,7 +60,8 @@ pub struct Promotion {
     /// every one past it lost.
     pub held: u64,
     /// When the destination last appended a part of the source's log, or ended its copy, on its
-    /// clock, in ms since the Unix epoch: none if it has not since its start.
+    /// clock, in ms since the Unix epoch; if it has not since its start, the commit time the last
+    /// Batch it holds carries, on the source's clock; none while it holds no Batch.
     pub appended_at_ms: Option<u64>,
     /// Whether the copy is promoted, rather than the promotion only reported.
     pub promoted: bool,
@@ -223,16 +224,17 @@ impl Coordinator {
     }
 
     /// The Seq the Replica of `identity` holds on the destination of `m`, and when it last
-    /// appended a part of the log, asked of it within the request deadline; none while that
-    /// Replica is not open, or the destination is not reached.
+    /// appended a part of the log ([`Self::appended_at`]), asked of it within the request
+    /// deadline; none while that Replica is not open, or the destination is not reached.
     async fn held_by(
-        &self,
+        self: &Arc<Self>,
         catalog: &Catalog,
         identity: ShardIdentity,
         m: &Move,
     ) -> Option<(u64, Option<u64>)> {
         if m.destination == self.node_id() {
-            return Some((self.seq_held(identity)?, self.appended_at(m.id)));
+            let held = self.seq_held(identity)?;
+            return Some((held, self.appended_at(m.id, identity).await));
         }
         let to = catalog.nodes.get(&m.destination)?.addr.cluster.clone()?;
         let client = ShardClient::new(Arc::clone(&self.transport), &to);
