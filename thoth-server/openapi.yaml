@@ -876,8 +876,10 @@ components:
           description: >
             In a cluster, answer from the Shards that answer rather than 503 when a Shard's
             Node is not reached, or has not answered the clauses round by half the request
-            deadline: the answer says `partial` and its `coverage`. Each Shard scores with its
-            own statistics, so the hits are those the Shards that answered rank alone.
+            deadline: the answer says `partial` and its `coverage`. A Shard lost at a later
+            round is left out too, the search run again without it. Each Shard scores with its
+            own statistics, so the hits are those the Shards that answered rank alone. Set per
+            request: a Collection sets no default.
     Filter:
       type: object
       description: >
