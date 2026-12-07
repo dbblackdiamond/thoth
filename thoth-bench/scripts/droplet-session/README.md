@@ -110,6 +110,7 @@ SERVER=<server private IP> SRV_SSH=root@<server private IP> \
 | `NPROBES` | `32,64,128,256,512` | Recall@10 per value (A, B) and D's steps. |
 | `E4G_PROPS` | `MemoryMax=6G CPUQuota=400%` | The `4g` arm's limits: its 4 GiB budget plus request bytes and allocator headroom. |
 | `SKIP_LIMITS` | empty | Unit properties to drop, e.g. `CPUQuota`; the arm runs without it. |
+| `BIG` | `10M` | The size of the full-size ingests (B and H), e.g. `40M` (`docs/benchmark-runbook-40m.md`). The set needs that many rows and its truth file. |
 | `SIZE`, `SHORT` | | The dry run, below. |
 
 **Watch:** `ssh $C tail /root/session3/session.log` (one line per step: name, exit, seconds, the

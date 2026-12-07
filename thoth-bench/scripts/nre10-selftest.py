@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Self-test of the nre10-* scripts on a tiny synthetic MS MARCO v2 (thoth-ng-nre.10). Seconds on a CPU.
 
-usage: nre10-selftest.py WORK_DIR [--relevance BIN --engine YAML] [--tokenizer tokenizer.json]
+usage: nre10-selftest.py WORK_DIR [--relevance BIN --engine YAML] [--tokenizer tokenizer.json] [--corpus-only]
 
 Builds in WORK_DIR (fresh) a fake MSMARCO_DIR (3 collection files, ColBERT shards of a selection, qrels,
 queries) and a fake mxbai dir, then runs nre10-corpus.py, thoth's first stages (the relevance example's
@@ -99,7 +99,16 @@ def build(work, rng):
         norm(np.array([vec[p] for p in mp])).tofile(f"{mx}/emb_{f:02d}.f16")
         open(f"{mx}/pids_{f:02d}.txt", "w").write("".join(p + "\n" for p in mp))
         json.dump({"shard": f, "subset_fraction": FRACTION, "n_passages": len(mp)}, open(f"{mx}/shard_{f:02d}.json", "w"))
-    return ms, mx, texts, judged, rel, selected
+    # An encoding of every passage (msmarco-v2-mxbai.py --all), for the 40M corpus.
+    mxa = f"{work}/mxbai-all"
+    os.makedirs(mxa)
+    for f in range(FILES):
+        fp = [p for p in pids if p.startswith(f"msmarco_passage_{f:02d}_")]
+        norm(np.array([vec.get(p, rng.normal(size=1024)) for p in fp])).tofile(f"{mxa}/emb_{f:02d}.f16")
+        open(f"{mxa}/pids_{f:02d}.txt", "w").write("".join(p + "\n" for p in fp))
+        json.dump({"shard": f, "passages": "all", "subset_fraction": 1.0, "n_passages": len(fp)},
+                  open(f"{mxa}/shard_{f:02d}.json", "w"))
+    return ms, mx, mxa, texts, judged, rel, selected
 
 
 def run(*args):
@@ -143,6 +152,31 @@ def check_corpus(work, ms, mx, texts, judged, rel, selected):
     assert len(rel) == meta["counts"]["relevant"]
     print(f"corpus ok: max {n}, s {s:.4f}, {meta['counts']}")
     return [p for p, _ in lines], emb, meta
+
+
+def check_corpus_all(c, mxa, texts, rel):
+    """The corpus over every passage, capped at the largest size: relevant first, then every other passage
+    by unit (s = 1), so each size is the relevant ones plus a uniform sample of all the others."""
+    meta = json.load(open(f"{c}/corpus.json"))
+    n = SIZES[-1]
+    assert meta["s"] == 1.0 and meta["every_passage"] and meta["max"] == COLLECTION and meta["n"] == n, meta
+    lines = [line.rstrip("\n").split("\t") for line in open(f"{c}/corpus.tsv")]
+    pids = [line.strip() for f in range(FILES) for line in open(f"{mxa}/pids_{f:02d}.txt")]
+    key = {p: -1 if p in rel else unit(p) for p in pids}
+    want = sorted(pids, key=lambda p: (key[p], unit(p)))[:n]
+    assert [p for p, _ in lines] == want, "corpus order"
+    assert all(t == " ".join(texts[p].split()) for p, t in lines), "corpus texts"
+    rows = {}
+    for f in range(FILES):
+        e = np.fromfile(f"{mxa}/emb_{f:02d}.f16", dtype="<f2").reshape(-1, 1024)
+        rows.update(zip([line.strip() for line in open(f"{mxa}/pids_{f:02d}.txt")], e))
+    emb = np.fromfile(f"{c}/corpus.f16", dtype="<f2").reshape(n, 1024)
+    assert all((emb[i] == rows[p]).all() for i, (p, _) in enumerate(lines)), "corpus rows"
+    for N in SIZES:
+        r = key[want[N - 1]]
+        assert set(want[:N]) == {p for p in pids if p in rel or unit(p) <= r}, N
+    assert meta["counts"]["relevant"] == len(rel) and not os.path.exists(f"{c}/tmp")
+    print(f"corpus over every passage ok: {n} of max {meta['max']}, {meta['counts']}")
 
 
 def fake_runs(work, pids, sizes, sets, rng):
@@ -216,18 +250,26 @@ def main():
     ap.add_argument("--relevance")
     ap.add_argument("--engine")
     ap.add_argument("--tokenizer")
+    ap.add_argument("--corpus-only", action="store_true", help="only nre10-corpus.py's checks (no torch)")
     a = ap.parse_args()
     work = os.path.abspath(a.work_dir)
     assert not os.path.exists(work), f"{work} exists"
     rng = np.random.default_rng(7)
     py = [sys.executable, "-I"]
-    load("nre10-eval").self_check()
+    if not a.corpus_only:
+        load("nre10-eval").self_check()
     if a.tokenizer:
         check_tokens(a.tokenizer)
-    ms, mx, texts, judged, rel, selected = build(work, rng)
+    ms, mx, mxa, texts, judged, rel, selected = build(work, rng)
     run(*py, f"{HERE}/nre10-corpus.py", ms, mx, f"{work}/corpus", "--sizes", ",".join(map(str, SIZES)) + ",max",
         "--collection", str(COLLECTION))
     pids, emb, meta = check_corpus(work, ms, mx, texts, judged, rel, selected)
+    run(*py, f"{HERE}/nre10-corpus.py", ms, mxa, f"{work}/corpus-all", "--sizes", ",".join(map(str, SIZES)),
+        "--collection", str(COLLECTION))
+    check_corpus_all(f"{work}/corpus-all", mxa, texts, rel)
+    if a.corpus_only:
+        print("SELFTEST OK (corpus only)")
+        return
     sizes = SIZES + [meta["max"]]
     qrels = {name: {line.split()[0] for line in open(f"{ms}/{rf}")} for name, _, _, rf, _ in SETS}
     sets = [(name, mxn, [line.split("\t")[0] for line in open(f"{mx}/queries_{mxn}.tsv")
