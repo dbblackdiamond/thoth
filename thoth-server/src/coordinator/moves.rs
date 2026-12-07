@@ -299,11 +299,13 @@ mod tests {
     }
 
     /// The machine's file system, but for the crash point `move.pin_followed`, a Move's source
-    /// having moved its pin onto what the destination holds: counted, and held while `held` is.
+    /// having moved its pin onto what the destination holds: counted, held while `held` is, and
+    /// a panic once if `panics` is set.
     #[derive(Default)]
     struct PinGate {
         held: AtomicBool,
         hits: AtomicU64,
+        panics: AtomicBool,
     }
 
     impl Fs for PinGate {
@@ -337,6 +339,10 @@ mod tests {
                 while self.held.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
+                assert!(
+                    !self.panics.swap(false, Ordering::SeqCst),
+                    "a pin's publish panics"
+                );
             }
             Ok(())
         }
@@ -2099,6 +2105,55 @@ mod tests {
         ended_on_b(&rt, [&a, &b], checked, (&before, through), what);
         let (written, _) = writer.stop();
         holds_written(&rt, &b, &written, what);
+        stop(b);
+        stop(a);
+    }
+
+    #[test]
+    fn a_move_s_pin_publish_that_panics_leaves_the_next_ask_to_follow_the_pin_and_the_node_to_close(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        tap.hand_over_held.store(true, Ordering::SeqCst);
+        let gate = Arc::new(PinGate::default());
+        gate.panics.store(true, Ordering::SeqCst);
+        let fs: [Arc<dyn Fs>; 2] = [gate.clone(), Arc::new(RealFs)];
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs, &network, fs, &tap, NEVER);
+        let (identity, shard_id) = (c.identity(0), c.shards[0].shard_id);
+        let (before, through) = held_by_a(&a, &c, &pks);
+        let writer = Writer::start(&b, (&c, 0), ("live", 0));
+        rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+            .unwrap();
+        let source = a.service.shard(identity).unwrap();
+        let pin = || source.shard.retention_pins()[0].seq;
+
+        // A's first publish moves the pin, then its thread panics. It leaves no publish
+        // behind it: the next ask that would raise the pin starts another, which does.
+        eventually("A's first pin publish panics", || {
+            !gate.panics.load(Ordering::SeqCst)
+        });
+        let pinned = pin();
+        eventually("A's pin follows again", || {
+            gate.hits.load(Ordering::SeqCst) > 1 && pin() > pinned
+        });
+        drop(source);
+
+        // The Move ends with no publish left, and A closes at once.
+        tap.hand_over_held.store(false, Ordering::SeqCst);
+        let checked = (&c, &pks[..], &acked[..]);
+        let what = "a Move whose source's pin publish panicked";
+        ended_on_b(&rt, [&a, &b], checked, (&before, through), what);
+        let (written, _) = writer.stop();
+        holds_written(&rt, &b, &written, what);
+        a.close();
         stop(b);
         stop(a);
     }
