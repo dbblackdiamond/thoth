@@ -2778,8 +2778,10 @@ mod tests {
         let address = a.catalog().nodes[&ida].addr.cluster.clone().unwrap();
         stop(a);
         network.stop(&address);
-        eventually("another Node leads", || {
+        // A Leader other than A before the cut counts A up for `raft::DOWN_AFTER` past it.
+        eventually("another Node leads, which counts A down", || {
             (nodes.iter()).all(|n| n.catalog.leader().is_some_and(|l| l != ida))
+                && (nodes[0].catalog.down()).is_some_and(|down| down.contains(&ida))
         });
         address
     }
@@ -2854,6 +2856,10 @@ mod tests {
         eventually("B holds writes made at its catch-up", || {
             let replica = b.service.shard(identity).unwrap();
             replica.shard.committed_seq() >= last.unwrap()
+        });
+        // Promoted through the third Node, once its Catalog lists the Move as A's does.
+        eventually("the third Node lists the Move at its catch-up", || {
+            phase(&third, &c, 0) == "catch_up"
         });
         cut_off(a, &network, [&b, &third]);
         let cut = SystemTime::now();
@@ -3060,6 +3066,65 @@ mod tests {
         let kept = |a: &Value| (a["held"].clone(), a["appended_at"].clone());
         assert_eq!(kept(&answer), kept(&asked), "{answer}");
         drop(placed_alone(&[&b, &third], &b, (&c, term + 2), "promoted"));
+        stop(third);
+        stop(b);
+    }
+
+    #[test]
+    fn a_move_s_destination_restarted_while_its_source_is_cut_off_answers_the_promotion_when_it_last_appended_a_part_of_the_source_s_log(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let (moving, third) = moving_with_a_third(&dirs, &network, fs, &tap);
+        let Moving {
+            rt, a, mut b, c, ..
+        } = moving;
+        let identity = c.identity(0);
+        let m = at_catch_up(&rt, [&a, &b], &c, &tap);
+        // Parts of A's log B appends two seconds past the end of its copy and of the Batches it
+        // holds, so that the time answered tells from both; the last one between `sent` and
+        // `appended`.
+        std::thread::sleep(Duration::from_secs(2));
+        let source = a.service.shard(identity).unwrap();
+        let (mut sent, mut appended) = (SystemTime::now(), SystemTime::now());
+        for round in 0..3 {
+            sent = SystemTime::now();
+            let pks = (0..).map(|i| format!("part-{round}-{i}"));
+            let pks = pks.filter(|pk| c.shard_of(pk.as_bytes()) == 0).take(3);
+            let documents: Vec<_> = pks.map(|pk| json!({ "pk": pk, "fields": {} })).collect();
+            let body = json!({ "documents": documents }).to_string();
+            rt.block_on(a.put_documents(("default", "notes"), None, body.as_bytes()))
+                .unwrap();
+            let seq = source.shard.committed_seq();
+            eventually("B appends the part", || {
+                (b.service.shard(identity)).is_ok_and(|r| r.shard.committed_seq() >= seq)
+            });
+            appended = SystemTime::now();
+        }
+        drop(source);
+        cut_off(a, &network, [&b, &third]);
+        stop(b);
+        b = open_tapped(Arc::new(RealFs), dirs[1].path(), &network, &tap);
+
+        // Asked through the third Node, and on B, the destination: that time, though B appended
+        // nothing since it started, read from its log.
+        for node in [&third, &b] {
+            let mut asked = Value::Null;
+            eventually("B answers the Seq it holds", || {
+                let (status, body) = ask_promote(&rt, node, Some(MANAGEMENT), m.id);
+                let leaderless = status == StatusCode::SERVICE_UNAVAILABLE;
+                assert!(status == StatusCode::OK || leaderless, "{status} {body}");
+                asked = body;
+                status == StatusCode::OK
+            });
+            let appended_at = asked["appended_at"].as_str();
+            let appended_at = parse_rfc3339(appended_at.expect("a time, not null")).unwrap();
+            // To the second, truncated.
+            let sent = sent - Duration::from_secs(1);
+            assert!(sent <= appended_at && appended_at <= appended, "{asked}");
+        }
         stop(third);
         stop(b);
     }
