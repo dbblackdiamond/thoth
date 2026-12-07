@@ -835,6 +835,65 @@ fn a_version_trained_from_samples_holds_its_share_while_it_gathers_them() {
     assert!(pool.try_reserve(whole).is_some(), "the share is kept");
 }
 
+/// thoth-ng-yyyx.63: a Shard's share of a sample for a training on another Node is held from
+/// its own index-build pool while it is drawn: without room it backs off, and the share goes
+/// back once drawn. Drawn for a training of this Engine as it gathers, it is in that training's
+/// share already and waits for no more room.
+#[test]
+fn a_sample_served_for_a_training_elsewhere_holds_its_share_of_the_pool_while_drawn() {
+    let mut w = World::new(config(), 1);
+    w.ingest(0, &cloud(&mut Rng(17), 100, 0.0, 0.2));
+    let (index, shard) = (&w.rigs[0].index, &w.rigs[0].shard);
+    let (pool, whole) = (
+        shard.index_build_pool(),
+        Pool::IndexBuild.budget_bytes(&w.config),
+    );
+    let held = pool.try_reserve(whole).unwrap();
+    let refused = index.sample(shard, [usize::MAX; 2], 3);
+    assert!(
+        matches!(refused, Err(VectorError::BackedOff)),
+        "{:?}",
+        refused.map(|s| s.rows())
+    );
+    drop(held);
+    let sample = index.sample(shard, [usize::MAX; 2], 3).unwrap();
+    assert_eq!(sample.rows(), [64, 8]);
+    assert!(pool.try_reserve(whole).is_some(), "the share is kept");
+    let gather = (72, || {
+        let share = w.config.memory.index_build_worker_bytes;
+        let _rest = pool.try_reserve(whole - share).unwrap();
+        Ok(vec![index.sample(shard, [usize::MAX; 2], 3)?])
+    });
+    index.train_version(1, 100, gather, 5).unwrap();
+}
+
+/// thoth-ng-yyyx.63: a training from samples gathered elsewhere that fails backs off from the
+/// Engine's `vector.trainer_interval`, though its handle was opened with none, as a Server opens
+/// its handles: 4 s here, not the 1 s a handle's zero gives.
+#[test]
+fn a_failed_training_from_samples_backs_off_from_the_engine_s_trainer_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.vector.trainer_interval = Duration::from_secs(4);
+    c.validate().unwrap();
+    let engine = Engine::open(&dir.path().join("directories"), c.clone()).unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let root = dir.path().join("shard-1");
+    let shard = (engine.open_shard(Arc::new(RealFs), &root, identity(1), clock)).unwrap();
+    let mut handles = c;
+    handles.vector.trainer_interval = Duration::ZERO;
+    let index = VectorIndex::open(&shard, def(), &handles).unwrap();
+    let failed = index.train_version(1, 100, (72, || Ok(vec![])), 5);
+    assert!(
+        matches!(failed, Err(VectorError::NotEnoughVectors { have: 0, .. })),
+        "{failed:?}"
+    );
+    match index.train_version(1, 100, (72, || Ok(vec![])), 5) {
+        Err(VectorError::Waiting(wait)) => assert!(wait > Duration::from_secs(3), "{wait:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Closing the Engine (its Shards, then itself) while a training is in k-means stops it
 /// within a bound: it installs nothing and gives its index-build share and cores back at
 /// once (thoth-ng-4lg).
