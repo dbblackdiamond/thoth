@@ -184,7 +184,7 @@ mod tests {
     use crate::config::Config;
     use crate::coordinator::bootstrap::FILES_AT_ONCE;
     use crate::coordinator::hand_over::cannot_lead;
-    use crate::file_copy::{self, CopyError, Offered};
+    use crate::file_copy::{self, CopyError, Offered, CALL_WAIT};
     use crate::host::ShardHost;
     use crate::shard_ops::{self, Clauses};
     use crate::shard_service::{ShardClient, ShardExported, ShardRequest, ShardResponse};
@@ -202,7 +202,7 @@ mod tests {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
     use thoth_engine::config::Pool;
-    use thoth_engine::fs::{FaultFs, Fs, RealFs};
+    use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
     use thoth_engine::log::{importing, metric_names, Appended, Engine, Revision};
     use thoth_engine::search::{FieldBoost, TextQuery};
     use thoth_engine::telemetry::Telemetry;
@@ -296,6 +296,50 @@ mod tests {
         std::fs::write(&config.server.cluster_key_file, "cluster-key").unwrap();
         config.validate().unwrap();
         config
+    }
+
+    /// The machine's file system, but for the crash point `move.pin_followed`, a Move's source
+    /// having moved its pin onto what the destination holds: counted, and held while `held` is.
+    #[derive(Default)]
+    struct PinGate {
+        held: AtomicBool,
+        hits: AtomicU64,
+    }
+
+    impl Fs for PinGate {
+        fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.create(path)
+        }
+        fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open(path)
+        }
+        fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open_append(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+            RealFs.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.remove(path)
+        }
+        fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+            RealFs.list(dir)
+        }
+        fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.create_dir_all(path)
+        }
+        fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+            RealFs.sync_dir(dir)
+        }
+        fn crash_point(&self, name: &str) -> Result<(), FsError> {
+            if name == "move.pin_followed" {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                while self.held.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(())
+        }
     }
 
     /// What a Node's calls to the others meet on their way ([`Tapped`]).
@@ -1851,6 +1895,7 @@ mod tests {
         let b_root = b.shard_root(c.id, s.shard_id);
         assert!(!importing(&RealFs, &b_root).unwrap(), "{what}");
         assert!(lock(&a.exports).is_empty(), "{what}");
+        assert!(lock(&a.pins).is_empty(), "{what}");
         assert!(a.not_open().is_empty() && b.not_open().is_empty(), "{what}");
     }
 
@@ -1916,6 +1961,25 @@ mod tests {
                 b = open_tapped(fault.recover(), dirs[1].path(), &network, &tap);
             }
         }
+        if shipping {
+            // The pin a cut left is never past what B holds durably (CL9).
+            let pins = a
+                .service
+                .shard(c.identity(0))
+                .unwrap()
+                .shard
+                .retention_pins();
+            let held = b
+                .service
+                .shard(c.identity(0))
+                .unwrap()
+                .shard
+                .committed_seq();
+            assert!(
+                pins.iter().all(|p| p.seq <= held),
+                "{what}: {pins:?} {held}"
+            );
+        }
         let catalog = a.catalog();
         let s = &catalog.collections[0].shards[0];
         if s.moving.is_none() && s.primary_replica == Some(a.node_id()) {
@@ -1974,10 +2038,69 @@ mod tests {
 
     #[test]
     fn a_move_cut_while_its_source_ships_its_log_finishes_once_the_cut_node_restarts() {
-        // A once it moved its pin onto what B holds; B as it appends a part of the log, synced
-        // and not recorded.
+        // A once it moved its pin onto what B holds, off the ask's path, the part asked
+        // answered or not; B as it appends a part of the log, synced and not recorded.
         move_cut_then_restart(0, ("move.pin_followed", 1), true);
         move_cut_then_restart(1, ("commit.synced", 1), true);
+    }
+
+    #[test]
+    fn a_move_s_source_answers_its_log_while_its_pin_s_publish_waits_then_the_pin_follows_the_newest_seq_held(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        tap.hand_over_held.store(true, Ordering::SeqCst);
+        let gate = Arc::new(PinGate::default());
+        gate.held.store(true, Ordering::SeqCst);
+        let fs: [Arc<dyn Fs>; 2] = [gate.clone(), Arc::new(RealFs)];
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs, &network, fs, &tap, NEVER);
+        let (identity, shard_id) = (c.identity(0), c.shards[0].shard_id);
+        let (before, through) = held_by_a(&a, &c, &pks);
+        let writer = Writer::start(&b, (&c, 0), ("live", 0));
+        rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+            .unwrap();
+        let source = a.service.shard(identity).unwrap();
+        let held = || {
+            b.service
+                .shard(identity)
+                .map_or(0, |r| r.shard.committed_seq())
+        };
+        let pin = || source.shard.retention_pins()[0].seq;
+
+        // A moved its pin once B held past a Pack's end, and that publish waits. B goes on past
+        // the end A's log had then, sooner than an ask waiting on the publish gives up, and A
+        // begins no other publish meanwhile: B's later Seqs wait for this one to end.
+        eventually("A moves its pin", || gate.hits.load(Ordering::SeqCst) == 1);
+        let (waiting, pinned) = (Instant::now(), pin());
+        let end = source.shard.committed_seq() + 1;
+        eventually("B catches up while A's publish waits", || held() >= end);
+        assert!(waiting.elapsed() < CALL_WAIT, "{:?}", waiting.elapsed());
+        assert_eq!((gate.hits.load(Ordering::SeqCst), pin()), (1, pinned));
+
+        // Once it ends, the pin follows what B holds, and never past it (CL9).
+        gate.held.store(false, Ordering::SeqCst);
+        eventually("A's pin follows what B holds", || {
+            let (pin, held) = (pin(), held());
+            assert!(pin <= held, "{pin} {held}");
+            pin > pinned
+        });
+        drop(source);
+        tap.hand_over_held.store(false, Ordering::SeqCst);
+        let checked = (&c, &pks[..], &acked[..]);
+        let what = "a Move whose source's pin publish waited";
+        ended_on_b(&rt, [&a, &b], checked, (&before, through), what);
+        let (written, _) = writer.stop();
+        holds_written(&rt, &b, &written, what);
+        stop(b);
+        stop(a);
     }
 
     #[test]
