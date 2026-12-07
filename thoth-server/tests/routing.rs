@@ -1645,6 +1645,156 @@ fn a_write_another_node_takes_and_never_answers_is_a_504_logged_naming_the_node_
     );
 }
 
+/// thoth-ng-yyyx.114: a batch whose parts another Node takes and never answers is the request
+/// deadline's 504, and each of those parts, appended in a task of its own, is logged at WARN once
+/// given up, naming that Node, the op, the Collection and its Shard.
+#[test]
+fn a_batch_whose_parts_another_node_takes_and_never_answers_logs_each_shard_s_part() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(4);
+    let nodes = cluster(&network, &dirs, deadline);
+    created(&nodes[0], &articles(4).to_string());
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "articles").unwrap();
+    // The Node holding the most Shards, two at least, takes their parts and never answers.
+    let held = |n: &Node| {
+        let id = Some(n.coordinator.node_id());
+        let held = c.shards.iter().filter(|s| s.primary_replica == id);
+        held.map(|s| s.shard_id).collect::<BTreeSet<_>>()
+    };
+    let silent = (0..2).max_by_key(|&n| held(&nodes[n]).len()).unwrap();
+    let theirs = held(&nodes[silent]);
+    assert!(theirs.len() >= 2, "{c:?}");
+    let address = nodes[silent].coordinator.node_id().to_string();
+    network.wrap(&address, |inner| {
+        Arc::new(
+            move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                match shard_op(&request).as_deref() {
+                    Some("Append") => Box::pin(std::future::pending()),
+                    _ => inner(request),
+                }
+            },
+        ) as Handler
+    });
+
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("log");
+    let file = Arc::new(std::fs::File::create(&log).unwrap());
+    let filter = thoth_server::log_filter(Some("warn")).unwrap();
+    // A document on each Shard.
+    let body = batch((0..4).map(|at| key_on(c, at))).to_string();
+    let path = documents();
+    let post = || runtime().block_on(call(&nodes[1 - silent].api, "POST", &path, &body));
+    let (status, answer) =
+        tracing::subscriber::with_default(thoth_server::json_logs(file, filter), post);
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    assert_eq!(answer["error"]["code"], "deadline", "{answer}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let lines = logged
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap());
+    let warned: Vec<_> = lines
+        .filter(|l| l["level"] == "WARN" && l["fields"]["op"] == "Append")
+        .collect();
+    for line in &warned {
+        let fields = &line["fields"];
+        assert_eq!(fields["node"], address, "{logged}");
+        assert_eq!(fields["collection"], "articles", "{logged}");
+    }
+    let shards: Vec<u32> = (warned.iter())
+        .map(|l| l["fields"]["shard"].as_u64().unwrap() as u32)
+        .collect();
+    assert_eq!(shards.len(), theirs.len(), "{logged}");
+    assert_eq!(
+        shards.into_iter().collect::<BTreeSet<_>>(),
+        theirs,
+        "{logged}"
+    );
+}
+
+/// thoth-ng-yyyx.114: a call refused on a stale route is answered by nine tenths of the request
+/// deadline from the request's start. A get, a Delete job's state or a search refused late,
+/// naming a Catalog version this Node never reaches, is a 503 `shard_unavailable` then, not the
+/// deadline's 504: the wait for that version is bounded from the request's start, not from its
+/// own. With an ingest wait past that bound, a get or a write refused again and again is held
+/// until it, then answered 503 with `Retry-After: 1`, as one held for the ingest wait is, not as
+/// a call another Node took and did not answer.
+#[test]
+fn a_call_refused_on_a_stale_route_is_answered_by_nine_tenths_of_the_deadline_from_its_start() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(4);
+    // Under the deadline, as the configuration asks, and past nine tenths of it.
+    let nodes = tuned_cluster(&network, &dirs, deadline, |config| {
+        config.server.ingest_wait = Duration::from_millis(3_900);
+    });
+    created(&nodes[0], &articles(1).to_string());
+    let catalog = same(&nodes);
+    let shard = &catalog.collection(1, "articles").unwrap().shards[0];
+    let holder = (nodes.iter())
+        .position(|n| shard.primary_replica == Some(n.coordinator.node_id()))
+        .unwrap();
+    let (here, other) = (&nodes[holder], &nodes[1 - holder]);
+
+    // The holder refuses every call of the op armed, so late, naming that Catalog version.
+    let armed = Arc::new(Mutex::new(None::<(&'static str, Duration, u64)>));
+    let refusing = Arc::clone(&armed);
+    network.wrap(&here.coordinator.node_id().to_string(), move |inner| {
+        Arc::new(
+            move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                let op = shard_op(&request);
+                let armed = *refusing.lock().unwrap();
+                let Some((_, late, version)) = armed.filter(|a| op.as_deref() == Some(a.0)) else {
+                    return inner(request);
+                };
+                Box::pin(async move {
+                    tokio::time::sleep(late).await;
+                    let mut refused = Vec::new();
+                    let misrouted = Err::<ShardResponse, _>(ApiError::Misrouted(version));
+                    ciborium::into_writer(&misrouted, &mut refused).unwrap();
+                    refused
+                })
+            },
+        ) as Handler
+    });
+    let (job, get) = (format!("{DELETE_JOBS}/{:016x}", 7), document("doc-1"));
+    let (search, text) = (
+        search_path("articles"),
+        json!({ "text": { "query": "search" }, "top_k": 1 }).to_string(),
+    );
+    let put = article(1).to_string();
+    let never = catalog.version + 1_000;
+    for (op, late, version, method, path, body) in [
+        ("Get", 2, never, "GET", &get, ""),
+        ("DeleteJobState", 2, never, "GET", &job, ""),
+        ("Search", 2, never, "POST", &search, text.as_str()),
+        ("Get", 0, catalog.version, "GET", &get, ""),
+        ("Append", 0, catalog.version, "PUT", &get, put.as_str()),
+    ] {
+        *armed.lock().unwrap() = Some((op, Duration::from_secs(late), version));
+        let start = Instant::now();
+        let sent = send(&other.api, method, path, &[], body);
+        let (status, headers, answer) = runtime().block_on(sent);
+        let took = start.elapsed();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{op}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "shard_unavailable",
+            "{op}: {answer}"
+        );
+        assert!(
+            took >= deadline * 9 / 10 && took < deadline,
+            "{op}: {took:?}"
+        );
+        // Held, not refused naming a version never reached.
+        let retry_after = headers.get("retry-after").map(|v| v.to_str().unwrap());
+        assert_eq!(retry_after, (version != never).then_some("1"), "{op}");
+    }
+    *armed.lock().unwrap() = None;
+    let (status, answer) = runtime().block_on(call(&other.api, "PUT", &get, &put));
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
 /// `request` with `allow_partial`.
 fn partial(request: &Value) -> Value {
     let mut request = request.clone();
