@@ -158,7 +158,8 @@ impl ShardHost {
 
 /// Opens a handle for each vector definition of `definitions` that `vectors` lacks. The Engine's
 /// trainer thread trains none of them: the Server trains through its Catalog
-/// (`coordinator::codebooks`).
+/// (`coordinator::codebooks`), whose failed trainings back off from the Engine's
+/// `vector.trainer_interval`, the Server's, not the handles' zero.
 fn open_vectors(
     shard: &Shard,
     definitions: &[IndexDefinition],

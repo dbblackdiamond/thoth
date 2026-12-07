@@ -1,6 +1,8 @@
 //! One Codebook version across Nodes (clustering design section 7.3). For each vector
 //! definition of a Collection one Node trains: the one holding the Primary Replica of the
-//! Collection's lowest-numbered Shard ([`Catalog::trainer`]), so nothing is elected. It asks
+//! Collection's lowest-numbered Shard ([`Catalog::trainer`]), so nothing is elected; a first
+//! version, while the Leader counts that Node down, the next such Node up does
+//! ([`Coordinator::stands_in`]). It asks
 //! every Replica of every Shard what it holds, and samples each Shard through the shard ops
 //! sent to whichever Node holds its Primary Replica; trains the version above every Shard's floor; writes the file and
 //! offers it; and names the version and the file's hash in the Catalog, one change
@@ -60,6 +62,9 @@ struct Asked {
 
 /// The trainer's last asks, by Collection and definition.
 type Asks = HashMap<(Uuid, u64), Asked>;
+
+/// The Nodes the Leader counts down, and when this Node last asked ([`Coordinator::stands_in`]).
+type Down = Option<(Instant, Option<BTreeSet<Uuid>>)>;
 
 /// The name a Codebook's file is offered under.
 fn offered_name(collection: Uuid, definition: u64, version: u64) -> String {
@@ -138,14 +143,14 @@ impl Coordinator {
                 .enable_all()
                 .build()
                 .expect("a runtime for the Codebook thread");
-            let mut asks = Asks::new();
+            let (mut asks, mut down) = (Asks::new(), None);
             loop {
                 {
                     let Some(this) = this.upgrade() else { return };
                     if this.stopping().is_some() {
                         return;
                     }
-                    this.look_at_codebooks(&rt, &mut asks);
+                    this.look_at_codebooks(&rt, (&mut asks, &mut down));
                 }
                 if woken.recv_timeout(every) == Err(RecvTimeoutError::Disconnected) {
                     return;
@@ -165,10 +170,15 @@ impl Coordinator {
 
     /// One look: for each vector definition of each active Collection with a Replica here,
     /// installs the Codebook version the Catalog names on the Replicas below it, then, when this
-    /// Node trains the Collection's Codebooks, proposes the next version once one is due, the
-    /// version named installed or no file of it here; then offers each named version it holds,
-    /// and removes the files of versions no longer needed.
-    fn look_at_codebooks(&self, rt: &tokio::runtime::Runtime, asks: &mut Asks) {
+    /// Node trains the Collection's Codebooks, or stands in for its trainer before a first
+    /// version ([`Self::stands_in`]), proposes the next version once one is due, the version
+    /// named installed or no file of it here; then offers each named version it holds, and
+    /// removes the files of versions no longer needed.
+    fn look_at_codebooks(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        (asks, down): (&mut Asks, &mut Down),
+    ) {
         let catalog = self.catalog.snapshot();
         let active = catalog.collections.iter();
         let mut trained = BTreeSet::new();
@@ -176,13 +186,15 @@ impl Coordinator {
             let Some(host) = lock(&self.hosts).get(&c.id).cloned() else {
                 continue;
             };
-            let trains = catalog.trainer(c) == Some(self.node_id());
+            let trainer = catalog.trainer(c) == Some(self.node_id());
             for d in c.vector_definitions() {
                 let named = c.codebooks.get(&d.definition_id());
                 let installed = match named {
                     Some(named) => self.install_codebook(rt, &catalog, (c, &host), &d, named),
                     None => Ok(()),
                 };
+                let trains =
+                    trainer || (named.is_none() && self.stands_in(&catalog, (c, &host), &d, down));
                 if trains {
                     trained.insert((c.id, d.definition_id()));
                 }
@@ -203,6 +215,35 @@ impl Coordinator {
         }
         asks.retain(|key, _| trained.contains(key));
         self.offer_codebooks(&catalog);
+    }
+
+    /// Whether this Node trains the first Codebook version of `c`'s definition `d` in place of
+    /// its trainer, lost before naming one ([`Catalog::stand_in`]): this Node holds the Primary
+    /// Replica of a Shard of `c` and vectors of `d`, and the Leader counts down the Node of the
+    /// Primary Replica of every Shard below it. The Leader is asked again once `down`, its last
+    /// answer, is older than it takes to count a Node down, so a Collection that never holds a
+    /// sample costs a call every few seconds, not one a look.
+    fn stands_in(
+        &self,
+        catalog: &Catalog,
+        (c, host): (&Collection, &CollectionHost),
+        d: &IndexDefinition,
+        down: &mut Down,
+    ) -> bool {
+        let here = self.node_id();
+        let primary = c.shards.iter().any(|s| s.primary_replica == Some(here));
+        let held = |s: &Arc<ShardHost>| s.vector(d.field_id).is_some_and(|i| i.held().weight > 0);
+        if !primary || !host.shards.iter().any(held) {
+            return false;
+        }
+        if down
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= raft::DOWN_AFTER)
+        {
+            *down = Some((Instant::now(), self.catalog.down()));
+        }
+        let down = down.as_ref().and_then(|(_, down)| down.as_ref());
+        down.is_some_and(|down| catalog.stand_in(c, down) == Some(here))
     }
 
     /// Where this Node keeps the file of Codebook `version` of `collection`'s `definition`: its
@@ -312,13 +353,15 @@ impl Coordinator {
     }
 
     /// Proposes the next Codebook version of `c`'s definition `d`, the Catalog naming `named`,
-    /// this Node training the Collection's Codebooks: the version above every Shard's floor and
-    /// the one named, trained once one is due ([`due`]) and the Shards reached hold
-    /// `vector.training_sample_vectors` vectors together ([`Self::train_codebook`]); its file is
-    /// written, offered, and named in the Catalog with its hash, before any Replica installs it.
-    /// A file written before a cut is named as it is, and so is a Codebook this Node's Replica of
-    /// the lowest Shard holds above the version named: a Collection of before, which the Engine
-    /// trained. The Shards are asked what they hold as [`Self::ask`] backs off, `asks` its record.
+    /// this Node training the Collection's Codebooks, or standing in for its trainer: the version
+    /// above every Shard's floor and the one named, trained once one is due ([`due`]) and the
+    /// Shards reached hold `vector.training_sample_vectors` vectors together
+    /// ([`Self::train_codebook`]); its file is written, offered, and named in the Catalog with
+    /// its hash, before any Replica installs it. It trains through this Node's Replica of the
+    /// lowest Shard whose Primary Replica is here: the lowest Shard, for the trainer. A file
+    /// written before a cut is named as it is, and so is a Codebook that Replica holds above the
+    /// version named: a Collection of before, which the Engine trained. The Shards are asked what
+    /// they hold as [`Self::ask`] backs off, `asks` its record.
     fn propose_codebook(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -331,8 +374,11 @@ impl Coordinator {
         if v.trainer_interval.is_zero() {
             return Ok(());
         }
-        let lowest = (0..c.shards.len()).min_by_key(|at| c.shards[*at].shard_id);
-        let identity = c.identity(lowest.ok_or("the Collection has no Shard")?);
+        let here = |at: &usize| c.shards[*at].primary_replica == Some(self.node_id());
+        let lowest = (0..c.shards.len())
+            .filter(here)
+            .min_by_key(|at| c.shards[*at].shard_id);
+        let identity = c.identity(lowest.ok_or("no Primary Replica of the Collection is here")?);
         let own = host.shards.iter().find(|s| s.identity == identity);
         let own = own.ok_or_else(|| format!("Shard {} is not open here", identity.shard_id))?;
         let index = (own.vector(d.field_id)).ok_or("the definition has no handle here")?;
@@ -396,11 +442,12 @@ impl Coordinator {
     }
 
     /// Codebook `version` of `c`'s definition `d` as its file, trained by `index`, this Node's
-    /// handle on the lowest Shard, from a sample of each Shard reached, in proportion to the
-    /// weight it `held` ([`shards`]), gathered under the index-build share the training holds;
+    /// handle on the Shard it trains through, from a sample of each Shard reached, in proportion to the
+    /// weight it `held` ([`shards`]), gathered under the index-build share the training holds,
+    /// each Shard's share held from the pool of the Node serving it while it is drawn;
     /// `None` while those Shards hold fewer than `vector.training_sample_vectors` vectors
-    /// together. A Shard not reached is left out of the sample, as the Engine's trainer leaves
-    /// out a Shard that is closed.
+    /// together, or a Node serving one has no room for its share. A Shard not reached is left
+    /// out of the sample, as the Engine's trainer leaves out a Shard that is closed.
     fn train_codebook(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -439,6 +486,9 @@ impl Coordinator {
                         let sample = answer.sample();
                         samples.push(sample.map_err(|e| VectorError::Refused(e.to_string()))?);
                     }
+                    // Its Node's index-build pool has no room for its share now: the training
+                    // backs off, as one whose own share waits, rather than leave the Shard out.
+                    Err(ApiError::Overloaded) => return Err(VectorError::BackedOff),
                     Err(e) => {
                         let shard = c.shards[*at].shard_id;
                         tracing::info!(collection = %c.name, shard, error = %e, "a Shard not reached is left out of the Codebook's sample");
@@ -462,8 +512,8 @@ impl Coordinator {
     }
 
     /// What each Replica of `c` reached holds of `d` ([`Self::held`]), asked again only once the
-    /// Collection changed in the Catalog, `own`, what this Node's Replica of the lowest Shard
-    /// holds, changed (hash routing gives it its share of new vectors), or the back-off ended:
+    /// Collection changed in the Catalog, `own`, what this Node's Replica of the Shard it trains
+    /// through holds, changed (hash routing gives it its share of new vectors), or the back-off ended:
     /// `vector.trainer_interval` after an ask that found something else than the one before, and
     /// doubled for each that found the same, up to 64 times it. `None` while none of these is
     /// so: nothing is asked.
@@ -471,7 +521,9 @@ impl Coordinator {
     /// shortcut: an idle Collection still costs a call per Replica and definition every 64
     /// intervals, and a Codebook lost or drifting on another Node while the trainer's own Shard
     /// is idle is seen up to 64 intervals late; have the Nodes push their changes if either
-    /// shows.
+    /// shows: each Node's look reads its own Replicas' `held()`, and one turned lost or drifted
+    /// sends the trainer a shard op its Coordinator answers (`serve_shard`), which asks at once
+    /// (thoth-ng-yyyx.63's comments).
     fn ask(
         &self,
         rt: &tokio::runtime::Runtime,

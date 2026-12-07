@@ -253,7 +253,8 @@ fn current(view: &SearchView, keys: Vec<DocKey>) -> Result<Vec<DocKey>, ApiError
 
 /// The Shard's share of a Codebook training's sample of `field_id`'s vector definition: up to
 /// `want[0]` vectors to train on, drawn from `seed`, and `want[1]` more held out, each part at
-/// most what one training draws (`thoth_engine::vector::VectorIndex::sample`). Reads files:
+/// most what one training draws (`thoth_engine::vector::VectorIndex::sample`), its bytes held
+/// from the index-build pool while it is drawn: `Overloaded` without room. Reads files:
 /// blocking.
 pub fn sample_vectors(
     shard: &ShardHost,
@@ -265,6 +266,7 @@ pub fn sample_vectors(
         .ok_or_else(|| ApiError::Internal(format!("vector field {field_id} has no handle")))?;
     index.sample(&shard.shard, want, seed).map_err(|e| match e {
         thoth_engine::vector::VectorError::Log(e) => read_error(e),
+        thoth_engine::vector::VectorError::BackedOff => ApiError::Overloaded,
         e => ApiError::Internal(e.to_string()),
     })
 }
