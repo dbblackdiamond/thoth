@@ -1435,6 +1435,8 @@ mod tests {
     /// Shard. A write through that Node, refused by the fenced source, is held while its Catalog
     /// lists the Move at its catch-up and acknowledged once it names the destination; one whose
     /// request began nearer its deadline is answered 503 at nine tenths of it, appending nothing.
+    /// A Delete job submitted through that Node is held alike, not refused at its ingest wait,
+    /// which bounds only its wait on the Shards' ingest budgets (thoth-ng-yyyx.117).
     #[test]
     fn a_write_through_a_third_node_waits_out_a_hand_over_past_its_ingest_wait_and_is_refused_at_its_request_s_bound(
     ) {
@@ -1480,15 +1482,35 @@ mod tests {
             let (op_id, wait) = (b"late".to_vec(), Duration::from_secs(5));
             ShardRequest::append(shard, primary_term, op_id, vec![put], wait).unwrap()
         });
+        // And a Delete job that matches nothing.
+        let (jobs, nothing) = (
+            "/v1/tenants/default/collections/notes/delete-jobs",
+            json!({ "filter": { "or": [] } }),
+        );
+        let submit = call_as(
+            &api,
+            Some(DOCUMENT),
+            Some("nothing"),
+            ("POST", jobs),
+            nothing,
+        );
         let started = Instant::now();
         let held = async { (held.await, started.elapsed()) };
         let late = async { (late.await, started.elapsed()) };
-        let ((held, held_for), (late, late_for)) = rt.block_on(async { tokio::join!(held, late) });
+        let submit = async { (submit.await, started.elapsed()) };
+        let ((held, held_for), (late, late_for), (submitted, submitted_for)) =
+            rt.block_on(async { tokio::join!(held, late, submit) });
         let (status, _, answer) = held;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert!(held_for > third.server.ingest_wait, "{held_for:?}");
         assert_eq!(late.err(), Some(ApiError::NoPrimaryReplica));
         assert!(late_for >= left, "{late_for:?}");
+        let (status, _, answer) = submitted;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert!(
+            submitted_for > third.server.ingest_wait,
+            "{submitted_for:?}"
+        );
         // The write held is the destination's; the write refused appended nothing.
         let get = |pk: &str| {
             rt.block_on(call(
@@ -1504,6 +1526,92 @@ mod tests {
         let (status, got) = get(&pks[1]);
         assert_eq!(status, StatusCode::OK, "{got}");
         assert_eq!(got["fields"], title("flash", &pks[1])["fields"], "{got}");
+        drop(api);
+        stop(third);
+        stop(b);
+        stop(a);
+    }
+
+    /// thoth-ng-yyyx.117: a hand-over that outlasts nine tenths of the request deadline of a
+    /// Node holding none of the Shard, as one whose Catalog change is never made. A write
+    /// through that Node is held until then and answered 503 `shard_unavailable` with
+    /// `Retry-After: 1`, appending nothing; meanwhile it is sent to the fenced source again
+    /// after ever longer pauses, not every 10 ms.
+    #[test]
+    fn a_write_held_at_a_hand_over_past_its_request_s_bound_is_a_503_with_retry_after_and_asks_the_fenced_source_ever_less_often(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        // A's answer to the hand-over reaches B 6 s late: meanwhile A serves the Shard no more,
+        // and no Catalog names B.
+        tap.hand_over_late.store(6_000, Ordering::SeqCst);
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving {
+            rt, a, b, c, pks, ..
+        } = moving(&dirs[..2], &network, fs, &tap, NEVER);
+        // A third Node, whose request deadline, 4 s, ends inside the hand-over.
+        let mut config = config(dirs[2].path());
+        config.server.request_deadline = Duration::from_secs(4);
+        let third = Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(&network));
+        let third = third.unwrap();
+        rt.block_on(third.join(a.node_id().to_string())).unwrap();
+        eventually("three voters", || {
+            let voters = a.catalog().nodes.values().filter(|n| n.voter).count();
+            voters == 3 && [&b, &third].iter().all(|n| !n.catalog.joint())
+        });
+        // The writes A is sent.
+        let ida = a.node_id();
+        let address = a.catalog().nodes[&ida].addr.cluster.clone().unwrap();
+        let asked = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&asked);
+        network.wrap(&address, move |inner| {
+            Arc::new(move |request: Vec<u8>| {
+                let message: Option<ciborium::Value> = ciborium::from_reader(&request[..]).ok();
+                if let Some(("ShardOp", op)) = message.as_ref().and_then(variant) {
+                    if variant(op).is_some_and(|(op, _)| op == "Append") {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                inner(request)
+            }) as Handler
+        });
+        let (identity, term) = (c.identity(0), c.shards[0].primary_term);
+        rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+            .unwrap();
+        let fence = ReplicaState {
+            role: ReplicaRole::SecondaryReplica,
+            primary_term: term + 1,
+        };
+        eventually("A hands the Shard over", || {
+            (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
+        });
+        eventually("the third Node lists the Move at its catch-up", || {
+            phase(&third, &c, 0) == "catch_up"
+        });
+        let api = routers(&third).0;
+        let path = format!("/v1/tenants/default/collections/notes/documents/{}", pks[0]);
+        let body = json!({ "fields": { "title": format!("held note {}", pks[0]) } });
+        let started = Instant::now();
+        let put = call_as(&api, Some(DOCUMENT), Some("held"), ("PUT", &path), body);
+        let (status, retry_after, answer) = rt.block_on(put);
+        let took = started.elapsed();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(answer["error"]["code"], "shard_unavailable", "{answer}");
+        assert_eq!(retry_after.as_deref(), Some("1"));
+        let deadline = third.server.request_deadline;
+        assert!(took >= deadline * 9 / 10 && took < deadline, "{took:?}");
+        // Every 10 ms, 3.6 s of it would be some 360 sends; pausing an eighth of the time held
+        // so far, some 40.
+        let asked = asked.load(Ordering::SeqCst);
+        assert!(asked < 100, "{asked}");
+        // Once the third Node names B, it reads what the Shard held: the write appended nothing.
+        eventually("the third Node names B", || phase(&third, &c, 0) == "after");
+        let get = call(&api, Some(DOCUMENT), ("GET", &path), Value::Null);
+        let (status, got) = rt.block_on(get);
+        assert_eq!(status, StatusCode::OK, "{got}");
+        let flash = format!("flash note {}", pks[0]);
+        assert_eq!(got["fields"]["title"], flash.as_str(), "{got}");
         drop(api);
         stop(third);
         stop(b);
