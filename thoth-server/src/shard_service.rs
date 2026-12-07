@@ -85,6 +85,9 @@ pub enum ShardRequest {
         keys: Vec<(ShardIdentity, Vec<DocKey>)>,
         #[serde(default)]
         primary_terms: Vec<u64>,
+        /// Each Revision without its vectors, for a search that returns none (thoth-ng-yyyx.74).
+        #[serde(default)]
+        without_vectors: bool,
     },
     SubmitDeleteJob {
         shard: ShardIdentity,
@@ -496,18 +499,24 @@ where
 /// current.
 pub type FramedPart = Vec<(DocKey, Option<RevisionFrame>)>;
 
-/// A Revision on the wire: its DocKey and its Put's frame, which the decode checks whole.
+/// A Revision on the wire: its DocKey and its Put's frame, which the decode checks whole, as a
+/// CBOR byte string, as `ExportPart`'s bytes (thoth-ng-yyyx.74).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RevisionFrame {
     pub doc_key: DocKey,
-    pub frame: Vec<u8>,
+    pub frame: ciborium::Value,
 }
 
 impl RevisionFrame {
-    fn of(r: Revision) -> Result<Self, ApiError> {
+    /// `r`'s frame, without its vectors if `without_vectors`.
+    fn of(r: Revision, without_vectors: bool) -> Result<Self, ApiError> {
         let put = Put {
             pk: r.pk,
-            vectors: r.vectors,
+            vectors: if without_vectors {
+                Vec::new()
+            } else {
+                r.vectors
+            },
             payload_encoding: r.payload_encoding,
             payload: r.payload,
         };
@@ -518,12 +527,15 @@ impl RevisionFrame {
         let frame = frame(record).map_err(|e| ApiError::Internal(e.to_string()))?;
         Ok(Self {
             doc_key: r.doc_key,
-            frame,
+            frame: ciborium::Value::Bytes(frame),
         })
     }
 
     fn revision(self) -> Result<Revision, ApiError> {
-        match LogRecord::decode_owned(self.frame) {
+        let ciborium::Value::Bytes(frame) = self.frame else {
+            return Err(ApiError::Internal("a Revision's frame is not bytes".into()));
+        };
+        match LogRecord::decode_owned(frame) {
             Ok(LogRecord {
                 body: RecordBody::Put(p),
                 ..
@@ -725,7 +737,7 @@ impl ShardService {
             } => {
                 let shard = self.primary(shard, primary_term)?;
                 let revision = blocking(move || shard_ops::get(&shard, &pk)).await??;
-                let revision = revision.map(RevisionFrame::of).transpose()?;
+                let revision = revision.map(|r| RevisionFrame::of(r, false)).transpose()?;
                 A::Get { revision }
             }
             Q::Search {
@@ -792,6 +804,7 @@ impl ShardService {
             Q::Fetch {
                 keys,
                 primary_terms,
+                without_vectors,
             } => {
                 // Each Shard's part at once, as the Coordinator reads its own Shards'.
                 let reads: Vec<_> = (self.in_sync(keys, &primary_terms)?.into_iter())
@@ -800,8 +813,9 @@ impl ShardService {
                             let read = thoth_engine::fs::for_search(|| {
                                 shard_ops::fetch_by_key(&shard, keys)
                             })?;
+                            let framed = |r| RevisionFrame::of(r, without_vectors);
                             (read.into_iter())
-                                .map(|(key, r)| Ok((key, r.map(RevisionFrame::of).transpose()?)))
+                                .map(|(key, r)| Ok((key, r.map(framed).transpose()?)))
                                 .collect()
                         })
                     })
@@ -1189,15 +1203,18 @@ impl ShardClient {
         }
     }
 
+    /// The Revisions at `keys`, without their vectors if `without_vectors`.
     pub async fn fetch(
         &self,
         keys: Parts,
         primary_terms: Vec<u64>,
+        without_vectors: bool,
     ) -> Result<Vec<Result<FetchedPart, ApiError>>, ApiError> {
         let asked = keys.len();
         let request = ShardRequest::Fetch {
             keys,
             primary_terms,
+            without_vectors,
         };
         let revisions = match self.call(&request).await? {
             ShardResponse::Fetch { revisions } => each(asked, revisions)?,
@@ -1387,6 +1404,7 @@ mod tests {
             ShardRequest::Fetch {
                 keys,
                 primary_terms: vec![3],
+                without_vectors: true,
             },
             ShardRequest::SubmitDeleteJob {
                 shard: shard(),
@@ -1440,7 +1458,7 @@ mod tests {
         let bodies: Vec<_> = decoded.map(|r| r.unwrap().body).collect();
         assert_eq!(bodies, [put, delete]);
 
-        let frame = RevisionFrame::of(revision()).unwrap();
+        let frame = RevisionFrame::of(revision(), false).unwrap();
         let sample = SampleRows {
             dims: 2,
             train: (vec![0, 255, 7, 9], vec![(-1.0, 0.5), (0.0, 0.25)]),
@@ -1534,7 +1552,19 @@ mod tests {
         }
         // What a Revision's frame and a sample's rows carry comes back whole, and rows that
         // are not whole are refused.
-        assert_eq!(frame.revision().unwrap(), revision());
+        assert_eq!(frame.clone().revision().unwrap(), revision());
+        // A frame goes as a CBOR byte string, not one integer per byte; a fetch for a search
+        // that returns no vectors leaves them out.
+        let ciborium::Value::Bytes(bytes) = &frame.frame else {
+            panic!("{frame:?}")
+        };
+        assert!(encode(&frame).len() < bytes.len() + 64);
+        let bare = RevisionFrame::of(revision(), true).unwrap();
+        let without = Revision {
+            vectors: Vec::new(),
+            ..revision()
+        };
+        assert_eq!(bare.revision().unwrap(), without);
         assert_eq!(SampleRows::of(sample.clone().sample().unwrap()), sample);
         let torn = SampleRows { dims: 3, ..sample };
         assert!(torn.sample().is_err());
@@ -1555,6 +1585,7 @@ mod tests {
         let fetch = ShardRequest::Fetch {
             keys: vec![(other, vec![key(1)])],
             primary_terms: Vec::new(),
+            without_vectors: false,
         };
         assert_eq!(fetch.named(), [other]);
         let rescore = ShardRequest::Rescore {
