@@ -384,7 +384,9 @@ fn a_node_that_lacks_a_shard_refuses_naming_its_catalog_version_and_a_second_ref
         let refused = client.get(shard, 0, format!("doc-{i}").into_bytes()).await;
         assert_eq!(refused, Err(ApiError::Misrouted(lagging.version)));
         // A search's round too: Node 2 holds no in-sync Replica of the Shard in its Catalog.
-        let refused = client.fetch(vec![(shard, Vec::new())], vec![0]).await;
+        let refused = client
+            .fetch(vec![(shard, Vec::new())], vec![0], false)
+            .await;
         assert_eq!(refused, Err(ApiError::Misrouted(lagging.version)));
         // Through Node 1, whose Catalog is past that version: routed again to Node 2, which
         // refuses again, and the write and the search answer 503.
@@ -1105,9 +1107,9 @@ fn a_search_through_any_node_is_one_call_per_round_to_each_other_node_holding_it
     let client = ShardClient::new(network.keyed(key).transport("test"), &ids[1].to_string());
     let (c, at) = placed_on(&catalog, "articles", ids[1]);
     let part = vec![(c.identity(at), Vec::new())];
-    let fetched = runtime().block_on(client.fetch(part.clone(), vec![0]));
+    let fetched = runtime().block_on(client.fetch(part.clone(), vec![0], false));
     assert_eq!(fetched, Ok(vec![Ok(Vec::new())]));
-    let stale = runtime().block_on(client.fetch(part, vec![1]));
+    let stale = runtime().block_on(client.fetch(part, vec![1], false));
     let version = nodes[1].coordinator.catalog().version;
     assert_eq!(stale, Err(ApiError::Misrouted(version)));
 }

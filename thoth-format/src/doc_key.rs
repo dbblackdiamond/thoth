@@ -3,11 +3,29 @@ use crate::FormatError;
 use serde::{Deserialize, Serialize};
 
 /// Persisted identity of a Revision inside a Shard: `(origin_shard_id, put_seq)`.
-/// The collection is implied by the containing file.
+/// The collection is implied by the containing file. Through serde, the pair
+/// `[origin_shard_id, put_seq]`, not a map naming each: a search's candidates cross between
+/// Nodes by the hundred (thoth-ng-yyyx.74).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(from = "(u32, u64)", into = "(u32, u64)")]
 pub struct DocKey {
     pub origin_shard_id: u32,
     pub put_seq: u64,
+}
+
+impl From<(u32, u64)> for DocKey {
+    fn from((origin_shard_id, put_seq): (u32, u64)) -> Self {
+        Self {
+            origin_shard_id,
+            put_seq,
+        }
+    }
+}
+
+impl From<DocKey> for (u32, u64) {
+    fn from(k: DocKey) -> Self {
+        (k.origin_shard_id, k.put_seq)
+    }
 }
 
 impl DocKey {

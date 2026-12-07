@@ -743,7 +743,7 @@ impl Coordinator {
                     let parts = (ats.iter())
                         .map(|at| (c.identity(*at), std::mem::take(&mut keys[*at])))
                         .collect();
-                    let fetch = client.fetch(parts, terms(&ats));
+                    let fetch = client.fetch(parts, terms(&ats), vectors.is_none());
                     let fetch = answered_by(until, (client, "Fetch"), fetch);
                     sent.push(async move { (ats, fetch.await) });
                 }
