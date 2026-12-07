@@ -234,8 +234,9 @@ pub enum ApiError {
     #[error("this Node does not hold the Shard's Replica as the call takes it; its Catalog is at version {0}")]
     Misrouted(u64),
     /// A write, a get or a Delete job's op refused on every route this Node's Catalog gave it
-    /// for the ingest wait, as while a Move hands its Shard over (clustering design section
-    /// 6.1). Answered where the call is coordinated, never sent between Nodes.
+    /// for the ingest wait, or, while a Move hands its Shard over, until nine tenths of the
+    /// request deadline (clustering design section 6.1). Answered where the call is
+    /// coordinated, never sent between Nodes.
     #[error("no Replica serves the Shard's writes and gets as this Node's Catalog routes them now, as during a Move's hand-over; retry shortly, a write with the same Op id")]
     NoPrimaryReplica,
     /// A page of a search with `allow_partial` whose Shards answering differ from those its

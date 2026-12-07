@@ -4,10 +4,12 @@
 //! transport otherwise, and it carries the Shard's Primary term as that Catalog gives it. A Node
 //! that does not hold the Replica at that Primary term refuses, naming its Catalog version; the
 //! call is routed again once this Node's Catalog holds that version, and sent once more, then
-//! held, routed again every 10 ms, for the ingest wait (section 8, a Move's hand-over). A
-//! search goes, per Shard, to a Node holding an in-sync Replica, the same way (section 6.2).
+//! held, routed again every 10 ms, for the ingest wait, or, while that Catalog lists the Shard's
+//! Move at its catch-up, until nine tenths of the request deadline (section 8, a Move's
+//! hand-over). A search goes, per Shard, to a Node holding an in-sync Replica, the same way
+//! (section 6.2).
 use super::*;
-use crate::catalog::ShardRange;
+use crate::catalog::{MoveStep, ShardRange};
 use crate::shard_service::{self, ShardRequest, ShardResponse};
 use crate::transport::{Handler, Network, Transport};
 use std::sync::{OnceLock, Weak};
@@ -226,7 +228,11 @@ impl Coordinator {
     /// routed again and sent once more, under the Primary term it then gives, from the Catalog
     /// [`Coordinator::route_again`] gives, until served; and once held for the ingest wait,
     /// answered [`ApiError::NoPrimaryReplica`]: so a write or a get waits out a Move's hand-over
-    /// (clustering design sections 6.1 and 8). Safe for a write: its Op id deduplicates it.
+    /// (clustering design sections 6.1 and 8). While that Catalog lists the Shard's Move at its
+    /// catch-up, whose hand-over refuses the Shard's calls until a Catalog names the
+    /// destination, it is held instead until nine tenths of the request deadline from `start`,
+    /// so a hand-over slower than the ingest wait is waited out too (thoth-ng-yyyx.69). Safe
+    /// for a write: its Op id deduplicates it.
     pub(crate) async fn served(
         &self,
         (c, at): (&Collection, usize),
@@ -243,6 +249,10 @@ impl Coordinator {
             let catalog = self.route_again(&mut held, version).await?;
             let (identity, primary_term) = request.primary_term().expect("a Primary Replica's op");
             let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
+            let moving = c.shards[at].moving.as_ref();
+            if moving.is_some_and(|m| m.step == MoveStep::CatchUp) {
+                held = Some(start + self.server.request_deadline * 9 / 10);
+            }
             let (to, term) = self.primary(&catalog, c, at)?;
             *primary_term = term;
             answer = self.send((c, at), to, &request, start).await;
@@ -309,7 +319,8 @@ impl Coordinator {
     /// that, while a Node whose Catalog is behind this one's refuses, or one this Node's still
     /// routes to under a Primary term its Replica has left (a Move's hand-over), this Node's
     /// newest every 10 ms, until the ingest wait has passed since the first refusal, then
-    /// [`ApiError::NoPrimaryReplica`]. `held` is when that wait ends, set at the first refusal.
+    /// [`ApiError::NoPrimaryReplica`]. `held` is when that wait ends, set at the first refusal;
+    /// [`Coordinator::served`] moves it while a Move hands the Shard over.
     pub(super) async fn route_again(
         &self,
         held: &mut Option<Instant>,
