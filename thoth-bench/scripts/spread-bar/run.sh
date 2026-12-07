@@ -14,6 +14,20 @@
 # a second host driving the Servers' host over ssh (SRV_SSH, SRV_HOST, and the SRV_* paths as
 # that host sees them, in single quotes so that ~ expands there). The set is read here.
 #
+# With PROFILE_S (macOS, the Servers on this host), each kind is then searched once more at the
+# first rate, uncounted, while xctrace's Time Profiler records every process for PROFILE_S
+# seconds; only its samples table is kept (the trace also holds the environment), and
+# profile.py breaks each setup's CPU per search down from it (thoth-ng-yyyx.74).
+#
+# On a laptop (thoth-ng-yyyx.74): nothing is pinned without taskset, each Node's engine only
+# sized to its core set, and the reads of a 12-core engine contend on macOS (a pread per vector
+# candidate, the block cache's lock) enough to cost more CPU than the 4 spread Nodes together,
+# so the one Node is sized as one spread Node is. The set is real vectors with made-up text:
+#   python3 -I local-set.py ~/thoth-datasets/cohere-wiki-en-v3 ~/thoth-datasets/spread-bar-local 1000000
+#   ONE_CORES=0-2 RATES=50 DURATION=20s PORT=28080 PROFILE_S=10 \
+#     run.sh target/release ~/thoth-datasets/spread-bar-local <results dir> 1000000
+#   python3 -I profile.py <results dir>
+#
 # Usage: run.sh <release dir> <dataset dir> <results dir, new or empty> <docs>
 set -euo pipefail
 [ $# -eq 4 ] || { echo "usage: run.sh <release dir> <dataset dir> <results dir> <docs>" >&2; exit 2; }
@@ -42,6 +56,11 @@ SETTLE_CORES=${SETTLE_CORES:-0.1}            # idle: the Servers together use le
 SETTLE_MAX=${SETTLE_MAX:-1200}               # seconds to wait for it, then go on (noted)
 INGEST_CLIENTS=${INGEST_CLIENTS:-8}
 SRV_SSH=${SRV_SSH:-}                         # ssh destination of the Servers' host; empty: this host
+PROFILE_S=${PROFILE_S:-}                     # seconds of Time Profiler per kind (macOS); empty: none
+if [ -n "$PROFILE_S" ] && { [ -n "$SRV_SSH" ] || ! command -v xcrun > /dev/null; }; then
+  echo "PROFILE_S needs macOS's xcrun and the Servers on this host" >&2
+  exit 2
+fi
 if [ -n "$SRV_SSH" ]; then
   for v in SRV_HOST SRV_DIR SRV_BIN SRV_SCRIPT; do
     [ -n "${!v:-}" ] || { echo "SRV_SSH needs $v, as the Servers' host sees it" >&2; exit 2; }
@@ -115,6 +134,7 @@ MEM_SCALE=$MEM_SCALE
 IN_FLIGHT=$IN_FLIGHT
 SRV_SSH=$SRV_SSH
 SRV_HOST=$SRV_HOST
+PROFILE_S=$PROFILE_S
 TASKSET=$(command -v taskset > /dev/null && echo yes || echo no)
 EOF
 
@@ -179,6 +199,19 @@ EOF
         --mode "$mode" --users "$rate" --duration "$DURATION" --json "$D/$mode-$rate.json" > "$D/$mode-$rate.txt"
       echo "$mode-$rate-end $(srv cpu)" >> "$D/cpu.txt"
     done
+    if [ -n "$PROFILE_S" ]; then
+      log "$name: $mode, profiled for $PROFILE_S s at $FIRST_RATE/s"
+      srv pids > "$D/pids.txt"
+      (sleep 3; xcrun xctrace record --template 'Time Profiler' --all-processes \
+        --time-limit "${PROFILE_S}s" --output "$D/$mode.trace" > /dev/null 2>&1) &
+      local tracer=$!
+      pin "$REL/search-load" --url "$urls" --key-file "$OUT/management.keys" --set "$SET" \
+        --mode "$mode" --users "$FIRST_RATE" --duration "$((PROFILE_S + 6))s" > "$D/profile-$mode.txt"
+      wait "$tracer"
+      xcrun xctrace export --input "$D/$mode.trace" \
+        --xpath '/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]' > "$D/$mode-profile.xml"
+      rm -rf "$D/$mode.trace"
+    fi
   done
   idle "$D" idle-after
   log "$name: idle at $busy cores after the searches"
