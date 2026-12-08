@@ -2,9 +2,10 @@
 
 The image holds `thoth-server`, the API Server, with the engine in the same process. It is
 published as `dbblackdiamond/thoth` on Docker Hub, which is public. Each image is tagged with
-the main commit it was built from, a release also with its version (`0.0.1`), and `latest` is
-the newest one. From `3b1af0c` (v0.0.1) on, an image holds both `linux/amd64` and
-`linux/arm64`. Of the older tags, `1dd45be` is amd64 only and `635b173` arm64 only.
+the main commit it was built from, a release also with its version (`0.0.2` is `ddee55c`,
+`0.0.1` is `3b1af0c`), and `latest` is the newest one. From `3b1af0c` (v0.0.1) on, an image
+holds both `linux/amd64` and `linux/arm64`. Of the older tags, `1dd45be` is amd64 only and
+`635b173` arm64 only.
 
 The image is built by the multi-stage `Dockerfile` at the repo root:
 
