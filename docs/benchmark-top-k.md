@@ -25,7 +25,7 @@ setting ran once. Across 49 measured runs, 84,378 searches
 completed with zero HTTP 429 responses, failures, or incomplete results.
 For the corpus and the earlier hardware and corpus-size sweeps, see the
 [MS MARCO API set](droplet-baseline.md#8-the-ms-marco-api-set-from-spaces)
-and [single-node performance](performance.md).
+and [performance benchmarking](performance.md).
 
 ## Default requests at 25 users
 
