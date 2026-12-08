@@ -31,10 +31,13 @@ The image is built by the multi-stage `Dockerfile` at the repo root:
 - **Stopping:** the Server is PID 1 and handles SIGTERM itself. It stops taking requests, lets
   the requests in flight finish, and exits 0. `docker stop` sends SIGTERM and waits 10 s by
   default; give it more with `-t` (or `stop_grace_period` in compose) for large Batches.
-- **Logs:** one JSON line per request, on stdout and stderr (`docker logs`).
+- **Logs:** one JSON line per request, on stdout and stderr (`docker logs`), at INFO and
+  above; `-e THOTH_LOG=debug` (or `environment:` in compose) logs more
+  (`docs/configuration.md`, "The log level").
 - **CPUs:** the engine counts the CPUs it is allowed to use, so it respects `--cpus`. It sizes
   its thread pools and its search limit from that count. With `--cpus 4`, the Server refused 8
-  closed-loop search clients with 429 where the full 12-core host did not.
+  closed-loop search clients with 429 where the full 12-core host did not (its limit was then 4
+  searches in flight; since thoth-ng-bpwv it is 8 at 4 CPUs).
 
 ## Run
 
@@ -127,7 +130,7 @@ The Server reads `/etc/thoth/thoth-server.yaml` at start (the image's copy is
      management_key_file: /etc/thoth/keys/management.keys
      document_key_file: /etc/thoth/keys/document.keys
      request_deadline: 60s         # default 30s; a call still running then is answered 504
-     max_searches_in_flight: 64    # default 0: 4 x the engine's searching cores; one more is 429
+     max_searches_in_flight: 64    # default 0: 4 x the engine's searching cores x the Nodes; one more is 429
    ```
 
 3. Run with it: the usual command plus a third `-v`. In compose, uncomment the third volume

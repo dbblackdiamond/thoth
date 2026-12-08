@@ -561,6 +561,7 @@ fn queries_are_validated_and_unready_definitions_are_reported() {
         top_k,
         vector: None,
         rescore: None,
+        active: None,
     };
     for (what, query) in [
         ("top_k", q(None, None, 10_001)),
@@ -936,6 +937,7 @@ fn builds_beyond_their_memory_spill_runs_and_write_the_files_an_unspilled_build_
                     top_k: 1000,
                     vector: None,
                     rescore: None,
+                    active: None,
                 },
             )
             .unwrap();
@@ -1110,6 +1112,7 @@ fn searches_run_concurrently_with_builds_merges_and_gc() {
         top_k: 5,
         vector: None,
         rescore: None,
+        active: None,
     };
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
@@ -3827,10 +3830,45 @@ fn random_sets_are_live_distinct_seeded_and_spread_by_segment_size() {
     }
 }
 
+/// thoth-ng-yyyx.43: a seed's sequence depends on the live documents only, not on the Segments
+/// holding them, so the pages of an empty search slice one ranking across a merge.
+#[test]
+fn a_seeds_sequence_survives_a_merge_that_drops_dead_rows() {
+    let (h, shard, s, _) = random_corpus();
+    let kills: Vec<RecordBody> = (0..200)
+        .step_by(4)
+        .map(|i| delete(&format!("pk-{i}")))
+        .collect();
+    append(&shard, "kills", kills).unwrap();
+    seal_now(&h, &shard);
+    derive_all(&mut deriver_for(&h, &shard, &s), &shard);
+    let sequence = |k| {
+        s.search_random(&shard.search_view(), 7, k)
+            .map(|r| keys(&r.hits))
+            .unwrap()
+    };
+    let rows = || -> u64 {
+        let view = shard.search_view();
+        view.manifest().rowsets.iter().map(|r| r.doc_keys).sum()
+    };
+    let before = sequence(1000);
+    assert_eq!((before.len(), rows()), (150, 200));
+    // Three Segments merge into one, without the 50 dead rows.
+    let mut c = h.config.clone();
+    c.segments.merge_fan_in = 3;
+    let builders = s.builders();
+    let mut merger =
+        thoth_engine::derived::Deriver::new(&shard, IndexBuildPool::new(&c), builders, c).unwrap();
+    derive_all(&mut merger, &shard);
+    assert_eq!(rows(), 150);
+    assert_eq!(sequence(1000), before);
+    assert_eq!(sequence(10), before[..10]);
+}
+
 #[test]
 fn random_sets_over_mostly_dead_rows_return_live_ones_only() {
     let (_h, shard, s, _) = random_corpus();
-    // 190 of 200 dead: a small top_k's draws often find none and the scan finds the rest.
+    // 190 of 200 dead: most of the lowest-ranked keys are dead and skipped.
     let kills: Vec<RecordBody> = (10..200).map(|i| delete(&format!("pk-{i}"))).collect();
     append(&shard, "kills", kills).unwrap();
     assert_eq!(filter_reference(&shard, None).len(), 10);

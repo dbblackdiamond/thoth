@@ -70,6 +70,10 @@ pub struct ApiConfig {
     /// When a truth applies, the recall pass also runs at each of these `vector.nprobe` values
     /// (1 to 512), after the default-width pass (thoth-ng-aywd.1). Empty: only that pass.
     pub recall_nprobes: Vec<u32>,
+    /// The Collection exists at `server.url` and holds rows `0..docs`, stored by an earlier run:
+    /// no create and no ingest, only the wait until searchable, the searches and the recall
+    /// (spread-bar measures one ingest before and after Moves, thoth-ng-yyyx.66.1).
+    pub existing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -198,6 +202,7 @@ impl Default for ApiConfig {
             searchable_timeout: Duration::from_secs(600),
             min_recall_at_10: 0.9,
             recall_nprobes: Vec::new(),
+            existing: false,
         }
     }
 }
@@ -246,6 +251,10 @@ impl ApiConfig {
                 // The Server's default vector.max_nprobe: catch a typo before a long ingest.
                 c.recall_nprobes.iter().all(|n| (1..=512).contains(n)),
                 "recall_nprobes must each be 1 to 512",
+            ),
+            (
+                !c.existing || c.server.url.is_some(),
+                "existing needs server.url",
             ),
         ];
         match checks.iter().find(|(holds, _)| !holds) {
@@ -1051,8 +1060,8 @@ impl Bench {
         })
     }
 
-    /// Create, ingest, wait, search. A failure is left in `http.failure` and ends the run.
-    async fn phases(self: &Arc<Self>, report: &mut Report) {
+    /// Creates the Collection and ingests rows `0..docs`: whether the run goes on.
+    async fn fill(self: &Arc<Self>, tally: &Arc<Mutex<Tally>>, report: &mut Report) -> bool {
         let c = &self.c;
         let declaration = serde_json::json!({
             "name": COLLECTION,
@@ -1071,29 +1080,42 @@ impl Bench {
             Instant::now(),
         );
         if created.await.is_none() {
-            return;
+            return false;
         }
 
         let closed = c.ingest.closed.docs;
-        let (tally, since) = (Arc::default(), Instant::now());
+        let since = Instant::now();
         closed_loop(
             c.ingest.closed.clients,
-            &tally,
-            self.batches(0, closed, &tally),
+            tally,
+            self.batches(0, closed, tally),
         )
         .await;
-        report.ingest.closed = Loop::of(&tally, since);
+        report.ingest.closed = Loop::of(tally, since);
         let since = Instant::now();
-        open_loop(&c.ingest.open, &tally, self.batches(closed, c.docs, &tally)).await;
-        report.ingest.open = Loop::of(&tally, since);
+        open_loop(&c.ingest.open, tally, self.batches(closed, c.docs, tally)).await;
+        report.ingest.open = Loop::of(tally, since);
         // Every batch a loop took was stored, or the run failed: rows `0..docs`.
         report.docs = report.ingest.closed.documents + report.ingest.open.documents;
         if self.http.failed() {
-            return;
+            return false;
         }
         // Now, as well as in the summary: the searches may run for a while yet.
         if let Some(warning) = report.short_ingest() {
             eprintln!("{warning}");
+        }
+        true
+    }
+
+    /// Create, ingest, wait, search; with `existing`, wait and search. A failure is left in
+    /// `http.failure` and ends the run.
+    async fn phases(self: &Arc<Self>, report: &mut Report) {
+        let c = &self.c;
+        let tally = Arc::default();
+        if c.existing {
+            report.docs = c.docs;
+        } else if !self.fill(&tally, report).await {
+            return;
         }
 
         let since = Instant::now();
@@ -1349,6 +1371,17 @@ mod tests {
         assert!(report.summary()[0].contains("searchable: not measured"));
         report.searchable_seconds = Some(4.25);
         assert!(report.summary()[0].contains("searchable 4.2 s after ingest"));
+    }
+
+    #[test]
+    fn existing_needs_a_server_url() {
+        // thoth-ng-yyyx.66.1: the in-process Server starts empty, so there is nothing to reuse.
+        let c = ApiConfig::from_yaml("dataset_dir: /set").unwrap();
+        assert!(!c.existing);
+        let why = ApiConfig::from_yaml("dataset_dir: /set\nexisting: true").unwrap_err();
+        assert_eq!(why, "existing needs server.url");
+        let yaml = "dataset_dir: /set\nexisting: true\nserver: { url: http://h:1, key_file: k }";
+        assert!(ApiConfig::from_yaml(yaml).unwrap().existing);
     }
 
     #[test]

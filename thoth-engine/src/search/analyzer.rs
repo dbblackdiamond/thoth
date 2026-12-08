@@ -25,9 +25,11 @@ pub enum Language {
     English,
 }
 
-/// What an [`Analyzer`] does; the default is English.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+/// What an [`Analyzer`] does; the default is English. Read from a human-readable format, as a
+/// client's JSON, a member it does not know is refused; from CBOR, as a manifest, the Catalog
+/// or a message between Nodes, it is skipped, as one a later release added (clustering design
+/// section 13.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AnalyzerConfig {
     pub lowercase: bool,
     /// Compared with each token after lowercasing, before stemming. A set: order and
@@ -35,6 +37,33 @@ pub struct AnalyzerConfig {
     pub stop_words: BTreeSet<String>,
     /// Snowball stemmer, `None` to keep tokens whole.
     pub stemmer: Option<Language>,
+}
+
+impl<'de> Deserialize<'de> for AnalyzerConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "AnalyzerConfig",
+            deny_unknown_fields,
+            default = "AnalyzerConfig::default"
+        )]
+        struct Strict {
+            lowercase: bool,
+            stop_words: BTreeSet<String>,
+            stemmer: Option<Language>,
+        }
+        #[derive(Deserialize)]
+        #[serde(remote = "AnalyzerConfig", default = "AnalyzerConfig::default")]
+        struct Lenient {
+            lowercase: bool,
+            stop_words: BTreeSet<String>,
+            stemmer: Option<Language>,
+        }
+        match d.is_human_readable() {
+            true => Strict::deserialize(d),
+            false => Lenient::deserialize(d),
+        }
+    }
 }
 
 impl Default for AnalyzerConfig {
@@ -317,6 +346,27 @@ mod tests {
             nested.extend(memo(&plain, term));
         });
         assert_eq!(nested, ["runner", "run"]);
+    }
+
+    #[test]
+    fn a_member_it_does_not_know_is_refused_from_yaml_or_json_and_skipped_from_cbor() {
+        let refused = serde_yaml_ng::from_str::<AnalyzerConfig>("stemmer: null\nfolding: true");
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("unknown field `folding`"), "{refused}");
+        // As a later release's manifest, Catalog or message carries it: skipped, and a member
+        // it lacks takes its default.
+        let later = ciborium::Value::Map(vec![
+            ("stemmer".into(), ciborium::Value::Null),
+            ("folding".into(), true.into()),
+        ]);
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&later, &mut cbor).unwrap();
+        let read: AnalyzerConfig = ciborium::from_reader(cbor.as_slice()).unwrap();
+        let expected = AnalyzerConfig {
+            stemmer: None,
+            ..Default::default()
+        };
+        assert_eq!(read, expected);
     }
 
     #[test]

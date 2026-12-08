@@ -95,6 +95,7 @@ fn body() -> impl Strategy<Value = RecordBody> {
                 })
             }
         ),
+        any::<u64>().prop_map(|primary_term| RecordBody::PrimaryTermMarker { primary_term }),
     ]
 }
 
@@ -135,7 +136,9 @@ proptest! {
                 RecordBody::Put(p) => Some((decoded.seq, p.clone())),
                 _ => None,
             };
+            let record_bytes = put.as_ref().map_or(0, |(_, p)| p.record_bytes());
             prop_assert_eq!(in_place(rest).unwrap(), put);
+            prop_assert_eq!(peek_frame(rest).unwrap().record_bytes(), record_bytes);
             rest = &rest[consumed..];
         }
         prop_assert!(rest.is_empty());

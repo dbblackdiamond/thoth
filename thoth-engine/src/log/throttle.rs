@@ -2,10 +2,11 @@
 //! oldest committed Seq that the Segments do not cover, visibility has not applied, or that
 //! submitted a Delete job not completed yet. Above `search.freshness_target`, or at or above
 //! `search.freshness_resume` with a backlog its capacity estimate would take longer than the
-//! target to clear, the Shard's client appends are rate limited to a cap, a fraction of its
-//! capacity estimate (the mean derive rate of the Engine's backlogged Shards; before any, a
-//! fifth of the rate its backlog was committed at), until the lag
-//! falls below `search.freshness_resume`; the cap then rises [`RAMP`]-fold a window, to at most
+//! target to clear, and with at least one full Pack (`log.seal_size_bytes`, the most one Segment
+//! build covers) of log unsettled, the Shard's client appends are rate limited to a cap, a
+//! fraction of its capacity estimate (the mean derive rate of the Engine's backlogged Shards;
+//! before any, a fifth of the rate its backlog was committed at), until the lag falls below
+//! `search.freshness_resume`; the cap then rises [`RAMP`]-fold a window, to at most
 //! [`CEILING`] times the capacity, until it no longer binds, and only then does the throttle
 //! turn off. A lag passing the target meanwhile steps it down again, a step below the current
 //! cap but to at most [`START_PERCENT`] of the capacity.
@@ -77,6 +78,9 @@ pub(crate) struct Throttle {
     state: Mutex<State>,
     target_ms: u64,
     resume_ms: u64,
+    /// One full Pack (`log.seal_size_bytes`), the most one Segment build covers: below it no
+    /// throttle can shorten the build the lag waits on, so it only delays the client (ik0u).
+    build_bytes: u64,
     /// Commit times are sampled at most this often (`log.maintenance_interval`).
     sample_ms: u64,
     metrics: [::metrics::Gauge; 5],
@@ -158,6 +162,7 @@ impl Throttle {
             state: Mutex::default(),
             target_ms: ms(config.search.freshness_target),
             resume_ms: ms(config.search.freshness_resume),
+            build_bytes: config.log.seal_size_bytes,
             sample_ms: ms(config.log.maintenance_interval),
             metrics: metrics.throttle.clone(),
             throttled_millis: metrics.throttled_millis.clone(),
@@ -246,8 +251,9 @@ impl Throttle {
     /// The writer's, after each group and each maintenance tick, so the switch moves even when
     /// ingest has stopped. `frontier` is the Seq both covered by Segments and applied by
     /// visibility, which sets the derive rate; `settled` is at most that and below the oldest
-    /// pending Delete job's command, which sets the lag and the backlog.
-    pub fn update(&self, now: u64, committed: u64, frontier: u64, settled: u64) {
+    /// pending Delete job's command, which sets the lag and the backlog; `bytes` is the log the
+    /// Seqs past `settled` lie in, which engagement compares with one build's.
+    pub fn update(&self, now: u64, committed: u64, frontier: u64, settled: u64, bytes: u64) {
         let mut s = self.state();
         let was_on = self.on.load(Ordering::Acquire);
         if self.derivers.load(Ordering::Relaxed) == 0 {
@@ -255,7 +261,7 @@ impl Throttle {
             s.advances.clear();
             s.capacity = 0.0;
             self.metrics[3].set(0.0);
-            self.switch(&mut s, now, 0, 0, None);
+            self.switch(&mut s, now, (0, 0, 0), None);
             drop(s);
             if was_on {
                 self.wake.notify_waiters();
@@ -299,7 +305,7 @@ impl Throttle {
         };
         self.metrics[3].set(coverage_lag as f64 / 1000.0);
         let backlog = committed.saturating_sub(settled);
-        self.switch(&mut s, now, lag, backlog, Some(derive_rate));
+        self.switch(&mut s, now, (lag, backlog, bytes), Some(derive_rate));
         drop(s);
         if was_on {
             self.wake.notify_waiters();
@@ -312,15 +318,24 @@ impl Throttle {
     /// rising until the Seqs committed at full speed are derived. Below the resume the
     /// cap rises a window at a time, steps down again at once from where it is, to at most the
     /// start percentage, if the lag passes the target meanwhile, and turns off after a window in
-    /// which no Batch waited for it.
+    /// which no Batch waited for it. A Shard not throttled whose `bytes` are below one build's is
+    /// not backlogged: it neither engages nor takes a capacity estimate.
     /// `derive_rate` is `None` with no Deriver attached.
-    fn switch(&self, s: &mut State, now: u64, lag: u64, backlog: u64, derive_rate: Option<f64>) {
-        let backlogged = lag >= self.resume_ms;
+    fn switch(
+        &self,
+        s: &mut State,
+        now: u64,
+        (lag, backlog, bytes): (u64, u64, u64),
+        derive_rate: Option<f64>,
+    ) {
+        let mut on = self.on.load(Ordering::Acquire);
+        // Under CPU load one build of a few Seqs outlasted the resume, and the start-up rule held
+        // 2-11 small writes 1-88 s each (ik0u). Once throttled, the staged release still decides.
+        let backlogged = lag >= self.resume_ms && (on || bytes >= self.build_bytes);
         let shard = derive_rate
             .filter(|_| backlogged)
             .map(|rate| (rate, backlog));
         let (share, engine_backlog) = self.backlogged.share(self.id, shard);
-        let mut on = self.on.load(Ordering::Acquire);
         if backlogged && share > 0.0 {
             s.capacity = share;
         } else if backlogged && s.capacity == 0.0 {
@@ -375,9 +390,9 @@ impl Throttle {
                 }
                 s.stage = (now, engine_backlog);
             }
-        } else if s.capacity > 0.0
-            && (lag > self.target_ms
-                || lag >= self.resume_ms && backlog as f64 > s.capacity * self.target_ms as f64)
+        } else if backlogged
+            && s.capacity > 0.0
+            && (lag > self.target_ms || backlog as f64 > s.capacity * self.target_ms as f64)
         {
             // No capacity measured yet: nothing to limit to. Engages on the age, or as soon as
             // the backlog would take the derive rate just measured longer than the target to
@@ -479,10 +494,11 @@ mod tests {
         let attached = throttle.attach();
         // 1,000 Seqs derived over 10 s, then 1,000 more committed and left for 31 s.
         throttle.note_commit(1, 0);
-        throttle.update(0, 1000, 0, 0);
+        let pack = config.log.seal_size_bytes;
+        throttle.update(0, 1000, 0, 0, pack);
         throttle.note_commit(1001, 10_000);
-        throttle.update(10_000, 2000, 1000, 1000);
-        throttle.update(41_000, 2000, 1000, 1000);
+        throttle.update(10_000, 2000, 1000, 1000, pack);
+        throttle.update(41_000, 2000, 1000, 1000, pack);
         assert!(throttle.on.load(Ordering::Acquire));
         assert_eq!(throttle.state().rate, 0.09);
         (throttle, attached, ManualClock::new(41_000))

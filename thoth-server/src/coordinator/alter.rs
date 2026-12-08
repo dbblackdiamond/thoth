@@ -1,8 +1,10 @@
 //! Alter Collection: fields declared, declared anew or dropped. The change is committed by its
-//! catalog write; the reconcile then applies it to each hosted Shard's Schema and swaps the
-//! Collection's host for one whose codec knows the new fields.
+//! write to the Catalog's log; each Node's reconcile then applies it to the Schema of each
+//! Replica it holds and swaps the Collection's host for one whose codec knows the new fields.
+//! A new definition serves once the Catalog activates it: when every Node holding a Replica has
+//! reported it `Active` on each (clustering design section 7.2).
 use super::{lock, ApiError, CollectionDecl, CollectionInfo, Coordinator, NotOpen};
-use crate::catalog::{Catalog, Collection, CollectionState, FieldDecl};
+use crate::catalog::{Change, Collection, CollectionState, FieldDecl};
 use crate::codec::Codec;
 use crate::host::{align, CollectionHost};
 use serde::Deserialize;
@@ -21,9 +23,12 @@ pub struct CollectionAlter {
 
 impl Coordinator {
     /// Alters a Collection and returns once the change is committed to the catalog and applied
-    /// to its Shards' Schemas. A new definition is then built by Backfill while the Collection
-    /// keeps serving; the returned `index_state` and each later get report it. An alter that
-    /// changes nothing returns the Collection as it is.
+    /// to the Schema of every Replica, on each Node holding one; the other Nodes are waited for
+    /// until nine tenths of the request deadline have passed, then the alter is answered 503
+    /// with the change committed ([`Coordinator::placed_open`]). A new definition is then built
+    /// by Backfill while the Collection keeps serving; the returned `index_state` and each later
+    /// get report it. An alter that changes nothing returns the Collection as it is, once every
+    /// Replica's Schema is.
     pub async fn alter_collection(
         self: &Arc<Self>,
         tenant: &str,
@@ -36,18 +41,30 @@ impl Coordinator {
             name.to_owned(),
             tracing::Span::current(),
         );
+        let until = std::time::Instant::now() + self.server.request_deadline * 9 / 10;
         // Syncs the catalog, the field dictionary and each Shard's manifest: blocking file work.
-        tokio::task::spawn_blocking(move || span.in_scope(|| this.alter(&tenant, &name, alter)))
+        let altered = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| {
+                let altered = this.alter(&tenant, &name, alter)?;
+                let altered_changed = ("altered", "changed", "alter");
+                this.placed_open(&altered, until, altered_changed)?;
+                // As the other Nodes' reports left it meanwhile.
+                this.applied_collection(altered.id)
+            })
+        });
+        let altered = altered
             .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .map_err(|e| ApiError::Internal(e.to_string()))??;
+        self.info(&altered).await
     }
 
+    /// The Collection altered, or as it is when the alter changes nothing.
     fn alter(
         &self,
         tenant: &str,
         name: &str,
         alter: CollectionAlter,
-    ) -> Result<CollectionInfo, ApiError> {
+    ) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
         let _change = lock(&self.changes);
         let catalog = self.catalog.snapshot();
@@ -89,39 +106,41 @@ impl Coordinator {
             ));
         }
         if altered == *current {
-            return Ok(self.info(current));
+            // Its Replicas here may wait for this Node's reconcile of a change another made.
+            self.reconcile_placed();
+            self.serving(tenant)?;
+            return self.applied_collection(altered.id);
         }
-        let mut next = Catalog::clone(&catalog);
-        next.version += 1;
-        altered.version = next.version;
-        for c in next.collections.iter_mut().filter(|c| c.id == altered.id) {
-            *c = altered.clone();
-        }
-        // The change is committed by this write; the reconcile after it is finished at the
-        // next start if the process stops first.
-        self.catalog
-            .commit(next)
-            .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))?;
-        self.reconcile(&altered);
+        // The change is committed by its write to the Catalog's log; the reconcile after it is
+        // finished at the next start if the process stops first.
+        let change = Change::Alter {
+            id: altered.id,
+            fields: altered.fields,
+            dropped_fields: altered.dropped_fields,
+        };
+        let id = self.applied(altered.id, change)?.id;
+        // Reports what its Replicas here hold Active already, as on a Collection without
+        // documents: alone, the Node activates it before the alter returns.
+        self.reconcile_placed();
         self.serving(tenant)?;
+        let altered = self.applied_collection(id)?;
         tracing::info!(collection = %altered.name, collection_id = %altered.id, version = altered.version, "Collection altered");
-        Ok(self.info(&altered))
+        Ok(altered)
     }
 
-    /// The reconcile of a Collection that is hosted already: resolves the declared names to
-    /// field ids, brings each Shard's Schema into line with the declaration, then puts a host
-    /// with the new codec in place, over the same Shards. A Shard that could not be brought
-    /// into line is reported as not open: the Server stops serving, and the reconcile at its
-    /// next start finishes the change.
+    /// The reconcile of a Collection that is hosted already: writes its field dictionary's
+    /// local copy from the catalog, brings each Shard's Schema into line with the declaration,
+    /// then puts a host with the new codec in place, over the same Shards. A Shard that could
+    /// not be brought into line is reported as not open: the Server stops serving, and the
+    /// reconcile at its next start finishes the change.
     pub(super) fn realign(&self, c: &Collection, host: &CollectionHost) {
-        let names: Vec<&str> = c.fields.keys().map(String::as_str).collect();
-        let ids = (host.fields.resolve(&names)).map_err(|e| format!("field dictionary: {e}"));
+        let ids = self.local_dictionary(c, &host.fields);
         let mut aligned = ids.is_ok();
-        for (range, shard) in c.shards.iter().zip(&host.shards) {
+        for shard in &host.shards {
             let applied = match &ids {
                 Ok(ids) => {
                     let definitions = c.definitions(ids);
-                    align(&shard.shard, ids, &definitions)
+                    align(&shard.shard, ids, &definitions, &c.active)
                         .and_then(|()| shard.add_vectors(&definitions, &self.engine_config))
                 }
                 Err(cause) => Err(cause.clone()),
@@ -131,12 +150,12 @@ impl Coordinator {
                 "the Collection's catalog version {} is not applied: {cause}",
                 c.version
             );
-            tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard's Schema is not in line with the catalog");
+            tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard.identity.shard_id, cause, "the Shard's Schema is not in line with the catalog");
             shard.not_open();
             lock(&self.not_open).push(NotOpen {
                 collection: c.name.clone(),
                 collection_id: c.id,
-                shard: range.shard_id,
+                shard: shard.identity.shard_id,
                 cause,
             });
             aligned = false;
@@ -144,7 +163,7 @@ impl Coordinator {
         if let (true, Ok(ids)) = (aligned, ids) {
             let host = CollectionHost {
                 fields: Arc::clone(&host.fields),
-                codec: Codec::new(&c.fields, &ids),
+                codec: Arc::new(Codec::new(&c.fields, &ids)),
                 shards: host.shards.clone(),
             };
             lock(&self.hosts).insert(c.id, Arc::new(host));
@@ -156,10 +175,12 @@ impl Coordinator {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::host::ShardHost;
     use serde_json::{json, Value};
     use std::path::Path;
     use std::time::{Duration, Instant};
     use thoth_engine::fs::RealFs;
+    use thoth_engine::schema::IndexState;
     use thoth_engine::search::{FieldBoost, Filter, FilterValue, Query, TextQuery};
 
     /// A Server whose Packs seal, and whose Segments are built from them, within a moment.
@@ -209,13 +230,21 @@ mod tests {
         block_on(c.put_document(("default", "notes", pk), None, document)).map(|w| w.seq)
     }
 
-    fn alter(c: &Coordinator, alter: Value) -> Result<CollectionInfo, ApiError> {
+    fn alter(c: &Coordinator, alter: Value) -> Result<Collection, ApiError> {
         c.alter("default", "notes", serde_json::from_value(alter).unwrap())
+    }
+
+    /// What the reconcile thread does at each look, which this Server, made without one, does
+    /// not run by itself: reconcile, and report the definitions its Replicas hold Active.
+    fn follow(c: &Coordinator) {
+        let _change = lock(&c.changes);
+        c.reconcile_placed();
     }
 
     fn wait_active(c: &Coordinator, field: &str) {
         wait(&format!("`{field}` is active"), || {
-            let info = c.info(&c.catalog().collections[0]);
+            follow(c);
+            let info = block_on(c.info(&c.catalog().collections[0])).unwrap();
             info.fields[field].index_state == Some("active")
         });
     }
@@ -282,8 +311,10 @@ mod tests {
         // A text definition and a filter definition over them: the alter succeeds, both reach
         // active, and Backfill skipped the values that do not fit.
         let both = json!({ "put_fields": { "body": { "text": {} }, "kind": { "filter": true } } });
-        assert_eq!(alter(&c, both.clone()).unwrap().version, 2);
-        assert_eq!(alter(&c, both).unwrap().version, 2, "the same alter again");
+        let first = alter(&c, both.clone()).unwrap();
+        assert_eq!(first.version, 2);
+        let again = alter(&c, both).unwrap();
+        assert_eq!(again.fields, first.fields, "the same alter again");
         wait_active(&c, "body");
         wait_active(&c, "kind");
         let disk = |c: &Coordinator| matched(c, Some(("body", "disk")), None);
@@ -306,8 +337,8 @@ mod tests {
         wait_indexed(&c, later);
         assert_eq!(disk(&c), [seqs[0], seqs[1], later]);
 
-        // Another analyzer replaces the text definition: the engine retires the old one once
-        // the new one is Active.
+        // Another analyzer replaces the text definition: the old one is retired once the
+        // Catalog activates the new one.
         let body = field_id(&c, "body");
         let of_body = |c: &Coordinator| {
             let schema = host(c).shards[0].shard.schema();
@@ -322,6 +353,7 @@ mod tests {
         .unwrap();
         wait_active(&c, "body");
         wait("the replaced definition is retired", || {
+            follow(&c);
             of_body(&c).len() == 1
         });
         assert_ne!(of_body(&c), replaced);
@@ -335,10 +367,7 @@ mod tests {
                 && schema.live().all(|i| i.definition.field_id != kind_id)
         };
         let altered = alter(&c, json!({ "drop_fields": ["kind"] })).unwrap();
-        assert_eq!(
-            (altered.version, altered.fields.contains_key("kind")),
-            (4, false)
-        );
+        assert!(!altered.fields.contains_key("kind"));
         assert!(dropped(&c));
         let got = block_on(c.get_document(("default", "notes", "doc-0"), false)).unwrap();
         assert_eq!(got.fields.keys().collect::<Vec<_>>(), ["body"]);
@@ -354,5 +383,102 @@ mod tests {
         assert_eq!(of_body(&c), live);
         wait_active(&c, "body");
         assert_eq!(disk(&c), [seqs[0], seqs[1], later]);
+    }
+
+    /// The pks a search of `words` in `field` finds, through the Coordinator: every Shard, the
+    /// definitions the Catalog says are active.
+    fn found(c: &Coordinator, field: &str, words: &str) -> Result<Vec<String>, ApiError> {
+        let request = json!({
+            "text": { "query": words, "fields": [{ "field": field }] },
+            "top_k": 100
+        });
+        let request = serde_json::from_value(request).unwrap();
+        let found = block_on(c.search(("default", "notes"), request))?;
+        let mut pks: Vec<String> = found.hits.into_iter().map(|h| h.document.pk).collect();
+        pks.sort_unstable();
+        Ok(pks)
+    }
+
+    /// The Catalog decides which definition a search reads (clustering design section 7.2): a
+    /// definition every Shard holds Active serves only from the Catalog change that activates
+    /// it, and a replacement takes over from its predecessor at that change on every Shard.
+    #[test]
+    fn a_definition_serves_from_the_catalog_change_that_activates_it_on_every_shard_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(dir.path());
+        let notes = json!({ "name": "notes", "shards": 2,
+            "fields": { "body": { "text": {} }, "kind": {} } });
+        c.create("default", serde_json::from_value(notes).unwrap())
+            .unwrap();
+        // Stemmed, `searching` finds `search` too; unstemmed, only itself.
+        let pks: Vec<String> = (0..8).map(|i| format!("doc-{i}")).collect();
+        for (i, pk) in pks.iter().enumerate() {
+            let body = ["search engines", "searching engines"][i % 2];
+            put(&c, pk, &json!({ "body": body, "kind": "alpha" })).unwrap();
+        }
+        wait("the Segments of both Shards hold every document", || {
+            found(&c, "body", "searching").is_ok_and(|f| f == pks)
+        });
+        let host = host(&c);
+        assert_eq!(host.shards.len(), 2);
+        for shard in &host.shards {
+            assert!(shard.shard.pin().manifest().segment_coverage() > 0);
+        }
+
+        // The replacement and the new definition are registered on Shards with Segments: not
+        // Active there, so not reported, and the Catalog activates neither.
+        let alter_both = json!({ "put_fields": {
+            "body": { "text": { "stemmer": null } }, "kind": { "text": {} } } });
+        let altered = alter(&c, alter_both).unwrap();
+        let ids = altered.declared_ids().unwrap();
+        let declared = altered.definitions(&ids);
+        let stemmed = (altered.active.iter())
+            .find(|a| a.field_id == ids[0])
+            .unwrap()
+            .definition_id();
+        assert!(declared.iter().all(|d| !altered.active.contains(d)));
+        let both_active = |s: &Arc<ShardHost>| {
+            let states = crate::shard_ops::index_states(s);
+            (declared.iter()).all(|d| states.contains(&(d.definition_id(), IndexState::Active)))
+        };
+        wait("every Shard holds both Active", || {
+            host.shards.iter().all(both_active)
+        });
+
+        // Active on every Shard, yet not for the Collection: the search reads the stemmed
+        // definition on both Shards, and one of `kind` is not ready.
+        assert_eq!(c.catalog().collections[0].version, altered.version);
+        assert_eq!(found(&c, "body", "searching").unwrap(), pks);
+        assert!(matches!(
+            found(&c, "kind", "alpha"),
+            Err(ApiError::IndexNotReady(_))
+        ));
+        let info = block_on(c.info(&c.catalog().collections[0])).unwrap();
+        for field in ["body", "kind"] {
+            assert_eq!(
+                info.fields[field].index_state,
+                Some("backfilling"),
+                "{field}"
+            );
+        }
+
+        // The reconcile thread's look reports both: one Catalog change activates them, and
+        // the stemmed definition leaves every Shard at that version.
+        follow(&c);
+        let catalog = c.catalog();
+        let activated = &catalog.collections[0];
+        assert_eq!(activated.version, altered.version + 1);
+        assert_eq!(activated.active, declared);
+        let odd: Vec<String> = pks.iter().skip(1).step_by(2).cloned().collect();
+        assert_eq!(found(&c, "body", "searching").unwrap(), odd);
+        assert_eq!(found(&c, "kind", "alpha").unwrap(), pks);
+        for shard in &host.shards {
+            let schema = shard.shard.schema();
+            assert!(schema.live().all(|i| i.definition_id != stemmed));
+        }
+        let info = block_on(c.info(activated)).unwrap();
+        for field in ["body", "kind"] {
+            assert_eq!(info.fields[field].index_state, Some("active"), "{field}");
+        }
     }
 }

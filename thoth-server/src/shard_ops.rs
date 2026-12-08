@@ -1,13 +1,14 @@
 //! Shard ops: one function per Shard-local operation. Each takes a hosted Shard and plain
 //! data and returns plain data, so the coordinator never touches a `Shard`. Here a shard op is
-//! a function call; in a cluster it becomes an RPC to the node that holds the Shard.
+//! a function call; to a Shard on another Node it is a message (`shard_service`).
 use crate::coordinator::ApiError;
 use crate::host::ShardHost;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::config::EngineConfig;
-use thoth_engine::log::{AppendError, Appended, LogError, Revision, SearchView};
+use thoth_engine::log::{AppendError, Appended, Engine, LogError, Revision, SearchView};
 use thoth_engine::manifest::{DeleteJobState, DeleteJobStatus};
 use thoth_engine::search::{
     self, ClauseLists, Filter, Query, Rescore, SearchError, TextBound, TextQuery, VectorQuery,
@@ -15,16 +16,18 @@ use thoth_engine::search::{
 use thoth_engine::visibility::{self, VisibilityError};
 use thoth_format::{DocKey, RecordBody};
 
-/// Appends one Batch and returns once it is in the Committed prefix, saying whether this call
-/// appended it or its Op id had. A Batch still waiting on the Ingest throttle or an ingest
-/// budget after `wait` is refused, with nothing appended.
+/// Appends one Batch under the caller's `primary_term` (CL5) and returns once it is in the
+/// Committed prefix, saying whether this call appended it or its Op id had. A Batch still
+/// waiting on the Ingest throttle or an ingest budget after `wait` is refused, with nothing
+/// appended.
 pub async fn append(
     shard: &ShardHost,
+    primary_term: u64,
     op_id: Vec<u8>,
     mutations: Vec<RecordBody>,
     wait: Duration,
 ) -> Result<Appended, ApiError> {
-    let appended = shard.shard.append_batch_within(op_id, mutations, wait);
+    let appended = (shard.shard).append_batch_under(primary_term, op_id, mutations, wait);
     appended.await.map_err(append_error)
 }
 
@@ -33,14 +36,18 @@ pub fn get(shard: &ShardHost, pk: &[u8]) -> Result<Option<Revision>, ApiError> {
     shard.shard.get(pk).map_err(read_error)
 }
 
-/// A search's clauses, the vector clause by its field id with its probe width, if set.
-#[derive(Debug, Clone)]
+/// A search's clauses, the vector clause by its field id with its probe width, if set, and the
+/// definitions active for the Collection, which its text and filter clauses read
+/// (`Query::active`, clustering design section 7.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clauses {
     pub text: Option<TextQuery>,
     pub vector: Option<(u16, Vec<f32>, Option<u32>)>,
     pub filter: Option<Filter>,
     pub rescore: Option<Rescore>,
     pub top_k: usize,
+    #[serde(default)]
+    pub active: Option<Vec<u64>>,
 }
 
 /// The engine's query of `clauses` on `shard`.
@@ -64,6 +71,7 @@ fn query(shard: &ShardHost, clauses: Clauses) -> Result<Query, ApiError> {
         filter: clauses.filter,
         rescore: clauses.rescore,
         top_k: clauses.top_k,
+        active: clauses.active,
     })
 }
 
@@ -74,8 +82,8 @@ fn query(shard: &ShardHost, clauses: Clauses) -> Result<Query, ApiError> {
 /// candidates come back unreranked, for the search to rerank its best through [`rerank`].
 /// Blocking.
 ///
-/// shortcut: the view is an in-process handle; in a cluster the fetch is a second RPC on a
-/// newer view, which drops a winner that died in between (design section 9.3).
+/// The view is an in-process handle: a Shard on another Node keeps none, and its later rounds
+/// take a new one each ([`rerank_by_key`], [`rescore_by_key`], [`fetch_by_key`]).
 pub fn search_clauses(
     shard: &ShardHost,
     clauses: Clauses,
@@ -115,6 +123,28 @@ pub fn search_clauses_pooled(
             Ok((view, l.map_err(search_error)?))
         })
         .collect()
+}
+
+/// The clauses of every Shard of `shards`, as one search: with `rerank`, each Shard's
+/// [`search_clauses`] reranked; without, [`search_clauses_pooled`] under the text bound the
+/// Shards share. Under one turn (`Engine::search_each`). Each Shard's outcome, in their order.
+/// Blocking.
+pub fn search_shards(
+    engine: &Engine,
+    shards: &[Arc<ShardHost>],
+    clauses: &Clauses,
+    rerank: bool,
+) -> Vec<Result<(SearchView, ClauseLists), ApiError>> {
+    // The text lists merge by score, cut at the window: the Shards prune together.
+    let bound = (shards.len() > 1 && clauses.text.is_some()).then(TextBound::new);
+    if !rerank {
+        // The Shards' clause work from one pool, under the one turn this takes.
+        let pooled = |_: &()| search_clauses_pooled(shards, clauses, bound.as_ref());
+        return engine.search_each(vec![()], pooled).pop().expect("one");
+    }
+    engine.search_each(shards.iter().collect(), |shard| {
+        search_clauses(shard, clauses.clone(), true, bound.as_ref())
+    })
 }
 
 /// The vector clause's rerank of `keys`, this Shard's part of the search's best approximate
@@ -175,6 +205,84 @@ pub fn fetch(
     read.into_iter().map(|r| r.map_err(read_error)).collect()
 }
 
+/// [`rerank`] of `keys`, found by an earlier round, through a new view of the Shard: nothing of
+/// that round is needed, as for a Shard on another Node (clustering design section 6.2). A key
+/// that died since is dropped. Blocking.
+pub fn rerank_by_key(
+    shard: &ShardHost,
+    clauses: Clauses,
+    keys: Vec<DocKey>,
+) -> Result<Vec<(DocKey, f32)>, ApiError> {
+    let view = shard.shard.search_view();
+    let keys = current(&view, keys)?;
+    rerank(shard, &view, clauses, keys)
+}
+
+/// [`rescore`] of `keys` through a new view of the Shard, as [`rerank_by_key`]. Blocking.
+pub fn rescore_by_key(
+    shard: &ShardHost,
+    clauses: Clauses,
+    keys: Vec<DocKey>,
+) -> Result<Vec<(DocKey, f64)>, ApiError> {
+    let view = shard.shard.search_view();
+    let keys = current(&view, keys)?;
+    rescore(shard, &view, clauses, keys)
+}
+
+/// [`fetch`] of `keys` through a new view of the Shard, as [`rerank_by_key`]. Blocking.
+pub fn fetch_by_key(
+    shard: &ShardHost,
+    keys: Vec<DocKey>,
+) -> Result<Vec<(DocKey, Option<Revision>)>, ApiError> {
+    let view = shard.shard.search_view();
+    let keys = current(&view, keys)?;
+    fetch(&view, keys)
+}
+
+/// Those of `keys` still current in `view`, in their order: the rounds after the clauses check
+/// liveness again, as the engine's rerank and rescore trust their view's clauses to have.
+fn current(view: &SearchView, keys: Vec<DocKey>) -> Result<Vec<DocKey>, ApiError> {
+    let mut live = Vec::with_capacity(keys.len());
+    for key in keys {
+        if view.is_current(key).map_err(read_error)? {
+            live.push(key);
+        }
+    }
+    Ok(live)
+}
+
+/// The Shard's share of a Codebook training's sample of `field_id`'s vector definition: up to
+/// `want[0]` vectors to train on, drawn from `seed`, and `want[1]` more held out, each part at
+/// most what one training draws (`thoth_engine::vector::VectorIndex::sample`), its bytes held
+/// from the index-build pool while it is drawn: `Overloaded` without room. Reads files:
+/// blocking.
+pub fn sample_vectors(
+    shard: &ShardHost,
+    field_id: u16,
+    want: [usize; 2],
+    seed: u64,
+) -> Result<thoth_engine::vector::Sample, ApiError> {
+    let index = (shard.vector(field_id))
+        .ok_or_else(|| ApiError::Internal(format!("vector field {field_id} has no handle")))?;
+    index.sample(&shard.shard, want, seed).map_err(|e| match e {
+        thoth_engine::vector::VectorError::Log(e) => read_error(e),
+        thoth_engine::vector::VectorError::BackedOff => ApiError::Overloaded,
+        e => ApiError::Internal(e.to_string()),
+    })
+}
+
+/// What the Shard holds of `field_id`'s vector definition, for a Codebook training across
+/// Nodes: its entries, its weight in a sample and its version floor
+/// (`thoth_engine::vector::VectorIndex::held`).
+pub fn vector_held(
+    shard: &ShardHost,
+    field_id: u16,
+) -> Result<thoth_engine::vector::Held, ApiError> {
+    let index = (shard.vector(field_id))
+        .ok_or_else(|| ApiError::Internal(format!("vector field {field_id} has no handle")))?;
+    Ok(index.held())
+}
+
 fn read_error(e: LogError) -> ApiError {
     match e {
         LogError::WriterStopped(_) => ApiError::ShardFailed(e.to_string()),
@@ -233,6 +341,7 @@ pub fn delete_job_state(
 }
 
 /// One Delete job as a Shard's manifest knows it, with a pending job's encoded filter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShardJob {
     pub job_id: u64,
     pub status: DeleteJobStatus,
@@ -273,7 +382,24 @@ pub fn delete_jobs(shard: &ShardHost) -> Vec<ShardJob> {
     pending.chain(finished).collect()
 }
 
-fn append_error(e: AppendError) -> ApiError {
+/// The job ids of the Shard's pending Delete jobs: not those whose command the visibility
+/// worker has not consumed.
+pub fn pending_delete_jobs(shard: &ShardHost) -> Vec<u64> {
+    let pin = shard.shard.pin();
+    let pending = pin.manifest().visibility.pending_jobs.iter();
+    pending.map(|j| j.job_id).collect()
+}
+
+/// The state of each Index definition the Shard's Schema lists, by definition id.
+pub fn index_states(shard: &ShardHost) -> Vec<(u64, thoth_engine::schema::IndexState)> {
+    let pin = shard.shard.pin();
+    let m = pin.manifest();
+    (m.schema.indexes.iter())
+        .filter_map(|i| Some((i.definition_id, m.index_state(i.definition_id)?)))
+        .collect()
+}
+
+pub(crate) fn append_error(e: AppendError) -> ApiError {
     match e {
         AppendError::Refused(_)
         | AppendError::InvalidVector { .. }
@@ -287,8 +413,15 @@ fn append_error(e: AppendError) -> ApiError {
         AppendError::Backpressure { retry_after } => ApiError::Backpressure {
             retry_after_secs: retry_after.map_or(1, |d| d.as_secs_f64().ceil().max(1.0) as u64),
         },
-        // The coordinator builds Puts and DeleteByIds only.
-        AppendError::NotAMutation | AppendError::EngineRecord => ApiError::Internal(e.to_string()),
+        // Retryable: nothing was appended. Every Shard here is a Primary Replica at term 0 until
+        // a cluster tells it otherwise.
+        AppendError::NotPrimaryReplica | AppendError::StalePrimaryTerm { .. } => {
+            ApiError::ShardUnavailable
+        }
+        // The coordinator builds Puts and DeleteByIds only, and ships no log.
+        AppendError::NotAMutation | AppendError::EngineRecord | AppendError::ShipRefused { .. } => {
+            ApiError::Internal(e.to_string())
+        }
     }
 }
 

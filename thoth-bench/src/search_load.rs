@@ -6,7 +6,8 @@
 //! answered in over 1 s, the next goes at once. A zero cycle never pauses (a stress test).
 //! Users start spread evenly over the first cycle, so the searches arrive at a steady `users`
 //! per cycle from the start, not in one burst each cycle. A `warmup` before the timed period
-//! runs the same load uncounted.
+//! runs the same load uncounted. `url` may name several Servers, comma-separated, such as the
+//! Nodes of a cluster: the searches go to them in turn (thoth-ng-yyyx.25).
 //!
 //! The rules a request is counted by:
 //! - Only searches first sent in the timed period count: one sent during the warmup counts
@@ -63,7 +64,8 @@ impl std::str::FromStr for Mode {
 
 #[derive(Clone)]
 pub struct Params {
-    /// `http://host:port`, the Server's API listener.
+    /// `http://host:port`, the Server's API listener; several, comma-separated, are searched in
+    /// turn.
     pub url: String,
     /// Holds a management key on its first line.
     pub key_file: PathBuf,
@@ -299,26 +301,38 @@ pub fn run(p: &Params) -> Result<Summary, String> {
     let keys = std::fs::read_to_string(&p.key_file)
         .map_err(|e| format!("{}: {e}", p.key_file.display()))?;
     let key = keys.lines().next().unwrap_or_default().trim();
-    let http = Arc::new(Http::new(p.url.trim_end_matches('/'), &p.tenant, key));
-    let url: Arc<str> = format!("{}/{}/search", http.collections, p.collection).into();
+    // Every send names its whole URL, so one client serves every Server.
+    let http = Arc::new(Http::new("", &p.tenant, key));
+    let urls: Vec<Arc<str>> = (p.url.split(','))
+        .map(|base| {
+            let base = base.trim_end_matches('/');
+            format!("{base}{}/{}/search", http.collections, p.collection).into()
+        })
+        .collect();
     let client = runtime("client")?;
 
-    // Before the timed period: a wrong key, Collection or dims fails here, with the Server's
-    // message.
-    let first = http.send(Method::POST, &url, None, body(&set, p, 0));
-    match client.block_on(async { tokio::time::timeout(TIMEOUT, first).await }) {
-        Err(_) => return Err(format!("the first search: no answer within {TIMEOUT:?}")),
-        Ok(Err(e)) => return Err(format!("the first search: transport error: {e}")),
-        Ok(Ok(a)) if a.status != 200 => {
-            return Err(format!(
-                "the first search was answered {}: {}",
-                a.status,
-                a.text()
-            ))
-        }
-        Ok(Ok(a)) => {
-            serde_json::from_slice::<Found>(&a.body)
-                .map_err(|e| format!("the first search's answer: {e}: {}", a.text()))?;
+    // Before the timed period, on each Server: a wrong key, Collection or dims fails here, with
+    // the Server's message.
+    for url in &urls {
+        let first = http.send(Method::POST, url, None, body(&set, p, 0));
+        match client.block_on(async { tokio::time::timeout(TIMEOUT, first).await }) {
+            Err(_) => {
+                return Err(format!(
+                    "{url}: the first search: no answer within {TIMEOUT:?}"
+                ))
+            }
+            Ok(Err(e)) => return Err(format!("{url}: the first search: transport error: {e}")),
+            Ok(Ok(a)) if a.status != 200 => {
+                return Err(format!(
+                    "{url}: the first search was answered {}: {}",
+                    a.status,
+                    a.text()
+                ))
+            }
+            Ok(Ok(a)) => {
+                serde_json::from_slice::<Found>(&a.body)
+                    .map_err(|e| format!("{url}: the first search's answer: {e}: {}", a.text()))?;
+            }
         }
     }
 
@@ -336,11 +350,12 @@ pub fn run(p: &Params) -> Result<Summary, String> {
             } else {
                 &tally
             };
-            let x = splitmix(seed ^ picks.fetch_add(1, Ordering::Relaxed)) % rows;
+            let n = picks.fetch_add(1, Ordering::Relaxed);
+            let x = splitmix(seed ^ n) % rows;
             let request = body(&set, &p, x);
             let job = search(
                 Arc::clone(&http),
-                Arc::clone(&url),
+                Arc::clone(&urls[n as usize % urls.len()]),
                 request,
                 deadline,
                 Arc::clone(tally),
@@ -430,6 +445,67 @@ mod tests {
             nprobe: None,
             seed: 42,
         }
+    }
+
+    #[test]
+    fn several_servers_are_searched_in_turn() {
+        // thoth-ng-yyyx.25: the Nodes of a cluster. Two stub Servers, each counting the searches
+        // it is sent at the search path, and answering 404 at any other.
+        let dir = tempfile::tempdir().unwrap();
+        let fbin = |rows: u32| {
+            let mut b = [rows, 4].map(u32::to_le_bytes).concat();
+            b.extend((0..rows * 4).flat_map(|i| (i as f32).to_le_bytes()));
+            b
+        };
+        std::fs::write(dir.path().join("base.fbin"), fbin(1)).unwrap();
+        std::fs::write(dir.path().join("queries.fbin"), fbin(100)).unwrap();
+        std::fs::write(dir.path().join("keys"), "key\n").unwrap();
+        let stubs = runtime("stubs").unwrap();
+        let servers: Vec<(String, Arc<AtomicU64>)> = (0..2)
+            .map(|_| {
+                let seen = Arc::new(AtomicU64::new(0));
+                let count = Arc::clone(&seen);
+                let stub = move |uri: axum::http::Uri| {
+                    let ok = uri.path() == "/v1/tenants/default/collections/bench/search";
+                    count.fetch_add(u64::from(ok), Ordering::Relaxed);
+                    async move {
+                        match ok {
+                            true => {
+                                r#"{"hits":[],"incomplete":false,"freshness":[]}"#.into_response()
+                            }
+                            false => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                };
+                let bound = stubs.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"));
+                let listener = bound.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                stubs.spawn(async move {
+                    let app = axum::Router::new().fallback(stub);
+                    axum::serve(listener, app).await.unwrap();
+                });
+                (base, seen)
+            })
+            .collect();
+        let p = Params {
+            url: format!("{},{}/", servers[0].0, servers[1].0),
+            key_file: dir.path().join("keys"),
+            set: dir.path().to_owned(),
+            mode: Mode::Vector,
+            users: 4,
+            duration: Duration::from_millis(500),
+            cycle: Duration::from_millis(100),
+            ..params()
+        };
+        let s = run(&p).unwrap();
+        let seen: Vec<u64> = (servers.iter())
+            .map(|(_, n)| n.load(Ordering::Relaxed))
+            .collect();
+        // A first search on each, then the timed searches alternate between them.
+        assert_eq!(seen[0] + seen[1], s.requests + 2, "{seen:?}");
+        assert!(seen[0].abs_diff(seen[1]) <= 1, "{seen:?}");
+        assert!(s.requests >= 4 && s.successful == s.requests, "{s:?}");
+        assert_eq!(s.server, p.url);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 use thoth_engine::log::PackInfo;
-use thoth_engine::manifest::{ManifestDelta, ManifestError, ManifestStore};
+use thoth_engine::manifest::{ManifestDelta, ManifestError, ManifestStore, RetentionPin};
 
 struct Dir {
     _tmp: tempfile::TempDir,
@@ -405,6 +405,75 @@ fn a_pinned_manifest_keeps_its_files_through_gc_and_a_released_pin_lets_gc_delet
     assert!(!names(&d.root, "docs/segments")
         .iter()
         .any(|n| n.starts_with("doc-000004")));
+}
+
+fn take(holder: &str) -> ManifestDelta {
+    ManifestDelta {
+        take_retention_pin: Some((holder.into(), 7)),
+        ..Default::default()
+    }
+}
+
+fn release(holder: &str) -> ManifestDelta {
+    ManifestDelta {
+        release_retention_pins: vec![holder.into()],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_retention_pin_keeps_its_manifest_and_packs_through_gc_and_a_reopen_until_released() {
+    let d = dir();
+    let s = replaced(&d, Arc::new(RealFs));
+    let taken = s.publish(take("move-1")).unwrap();
+    // Manifest 1's Packs end at Seq 20: compaction keeps the log past it whole (CL9).
+    let pin = RetentionPin {
+        holder: "move-1".into(),
+        manifest_id: 1,
+        seq: 20,
+        taken_at_ms: 7,
+    };
+    assert_eq!(taken.retention_pins, vec![pin.clone()]);
+    // One pin per holder, and only a held pin is released: neither publishes.
+    for delta in [take("move-1"), release("move-2")] {
+        assert!(matches!(s.publish(delta), Err(ManifestError::Conflict(_))));
+    }
+    replace(&s);
+    drop(s);
+
+    let s = store(Arc::new(RealFs), &d.root);
+    assert_eq!(s.current().unwrap().retention_pins, vec![pin]);
+    let pinned = [
+        "docs/segments/doc-000001.pack",
+        "docs/segments/doc-000001.dir",
+        "docs/segments/doc-000002.pack",
+        "docs/segments/doc-000002.dir",
+        "MANIFEST-000001",
+    ];
+    let present = |f: &str| d.root.join(f).exists();
+    s.gc().unwrap();
+    for f in pinned {
+        assert!(present(f), "{f} kept while pinned");
+    }
+
+    // A pinned manifest that cannot be read refuses the GC, which then deletes nothing.
+    let manifest = std::fs::read(d.root.join("MANIFEST-000001")).unwrap();
+    flip_byte(&d.root.join("MANIFEST-000001"), 20);
+    touch_pack(&RealFs, &d.root, 5);
+    assert!(matches!(s.gc(), Err(ManifestError::Corrupt { .. })));
+    assert!(present("docs/segments/doc-000005.pack"));
+    std::fs::write(d.root.join("MANIFEST-000001"), manifest).unwrap();
+
+    s.publish(release("move-1")).unwrap();
+    s.gc().unwrap();
+    for f in pinned {
+        assert!(present(f), "{f} kept while the predecessor holds the pin");
+    }
+    s.publish(ManifestDelta::default()).unwrap();
+    s.gc().unwrap();
+    for f in pinned {
+        assert!(!present(f), "{f} reclaimed once released");
+    }
 }
 
 #[test]

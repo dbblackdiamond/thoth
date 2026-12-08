@@ -38,7 +38,7 @@ segments:
 cpu:
   cores: 0                            # what the caps default from; 0 = the machine's
   max_indexing_cores: 0               # threads all Shards build indexes on together; 0 = 50% of cores
-  max_searching_cores: 0              # searches run at once; 0 = 30% of cores
+  max_searching_cores: 0              # searches run at once; 0 = 50% of cores, at least 2
   rerank_readers: 0                   # threads searches share reads and scoring with; 0 = 70% of cores
   background_nice: 0                  # nice of derived, compaction and trainer threads (Linux); 0 = off. Nice 10 cost 35% of ingest and 2.6x the indexing lag for no search gain (o1qu.3)
 projection:

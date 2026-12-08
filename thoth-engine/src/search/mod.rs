@@ -21,7 +21,9 @@
 //! field and kind its Active definition, so a replacement serves only once complete. A field
 //! whose only definitions are still backfilling is `IndexNotReady`, unless the search allows
 //! partial results ([`Searcher::search_partial`]): then it reads the newest of them on the
-//! Segments it covers and skips the others.
+//! Segments it covers and skips the others. A query that names the definitions activated
+//! across Shards ([`Query::active`], ds2.42) reads only those: the outside signal decides,
+//! and a field without one is `IndexNotReady` whatever this Shard has built.
 mod analyzer;
 pub(crate) mod build;
 mod codec;
@@ -254,10 +256,14 @@ pub struct Query {
     /// `top_k` without a rescore, its `window` with one. The best `top_k` are returned.
     pub rescore: Option<Rescore>,
     pub top_k: usize,
+    /// The definitions a caller activated across Shards (ds2.42): a text or filter clause
+    /// reads its field's definition among these, `IndexNotReady` if it has none or this Shard
+    /// does not cover it yet. `None`: the Shard's own Active one.
+    pub active: Option<Vec<u64>>,
 }
 
 /// A rescore stage over the fused candidates (ADR-0013 item 4).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Rescore {
     /// Exact late interaction (ColBERT's MaxSim) of the query's token rows against each
     /// candidate's rows of a multi-vector field, read through rerank's frame reads
@@ -304,13 +310,13 @@ impl std::fmt::Debug for VectorQuery {
 }
 
 /// Query text scored over several fields: the sum of each field's BM25 times its boost.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextQuery {
     pub text: String,
     pub fields: Vec<FieldBoost>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FieldBoost {
     pub field_id: u16,
     /// Finite and positive.
@@ -318,7 +324,7 @@ pub struct FieldBoost {
 }
 
 /// The filter AST. A field matches a value when it holds it, or holds an array with it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Filter {
     And(Vec<Filter>),
     Or(Vec<Filter>),
@@ -340,7 +346,7 @@ pub enum Filter {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FilterValue {
     Bool(bool),
     Int(i64),
@@ -368,7 +374,7 @@ pub struct Results {
 /// lists of several Shards can be merged by score and fused once with [`crate::hybrid::rrf`].
 /// A list holds at most the clause window: `top_k`, or a rescore's window (the rescore is the
 /// caller's to apply, after fusion).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClauseLists {
     /// With a text clause: `(DocKey, BM25 score)`, higher is better; best first, ties by
     /// DocKey. Alone, it is what [`Searcher::search`] returns.
@@ -387,6 +393,7 @@ pub struct ClauseLists {
     pub freshness: Freshness,
     /// As [`Results::incomplete`].
     pub incomplete: bool,
+    #[serde(default)]
     pub timings: SearchTimings,
 }
 
@@ -439,8 +446,11 @@ fn ordered(x: f64) -> u64 {
 }
 
 /// Where one search's time went (thoth-ng-o1qu.6). In a hybrid search the clauses overlap.
-/// Any two compare equal, so two searches' [`Results`] compare by their answers.
-#[derive(Debug, Clone, Copy, Default)]
+/// Any two compare equal, so two searches' [`Results`] compare by their answers. A search's
+/// round answers them to the Node that coordinates it, which reads one a release changed the
+/// timings of, their members missing taken as zero (clustering design section 13.5).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SearchTimings {
     /// The search's whole run in the engine, its turn wait included.
     pub total: std::time::Duration,
@@ -485,7 +495,7 @@ pub enum ScoreKind {
 
 /// What a result covers: the Segments of `manifest_id` index Seqs through `indexed_seq`, while
 /// the Shard had committed through `committed_seq`. Later Seqs are not searched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Freshness {
     pub manifest_id: u64,
     pub indexed_seq: u64,
@@ -694,7 +704,7 @@ impl Searcher {
                 Filter::Eq { field_id, .. }
                 | Filter::In { field_id, .. }
                 | Filter::Range { field_id, .. } => {
-                    if self.definition(m, *field_id, false, false).is_err() {
+                    if self.definition(m, *field_id, false, false, None).is_err() {
                         return false;
                     }
                 }
@@ -704,13 +714,14 @@ impl Searcher {
     }
 
     /// `m`'s definition of `field_id`'s text (or filter) index: its Active one, else with
-    /// `partial` the newest one backfilling.
+    /// `partial` the newest one backfilling. With `active`, only one listed there.
     fn definition(
         &self,
         m: &Manifest,
         field_id: u16,
         text: bool,
         partial: bool,
+        active: Option<&[u64]>,
     ) -> Result<Arc<Definition>, SearchError> {
         let candidates: Vec<&SchemaIndex> = m
             .schema
@@ -730,9 +741,11 @@ impl Searcher {
                 kind: if text { "text" } else { "filter" },
             });
         };
-        let chosen = match candidates.iter().rev().find(|i| m.covers(i.definition_id)) {
+        let listed = |i: &&&SchemaIndex| active.is_none_or(|a| a.contains(&i.definition_id));
+        let mut listed = candidates.iter().rev().filter(listed);
+        let chosen = match listed.clone().find(|i| m.covers(i.definition_id)) {
             Some(active) => active,
-            None if partial => newest,
+            None if partial => listed.next().unwrap_or(newest),
             None => {
                 return Err(SearchError::IndexNotReady {
                     field_id,
@@ -815,9 +828,10 @@ impl Searcher {
     /// The empty search: up to `top_k` random live documents of the Segments `view` pins
     /// (Seqs past `Freshness::indexed_seq` are not searched, as for any search), unscored,
     /// in an order drawn from `seed` rather than by DocKey. Every live document is equally
-    /// likely, whatever its Segment; none comes twice. The same seed over the same Segments
-    /// gives the same sequence, so one `top_k` can be paged by slicing it; another seed
-    /// gives another. A Shard whose drawn rows are mostly dead falls back to a scan.
+    /// likely, whatever its Segment; none comes twice. The same seed over the same live
+    /// documents gives the same sequence, whatever Segments hold them, so one `top_k` can be
+    /// paged by slicing it across seals and merges; another seed gives another. One pass over
+    /// the Segments' DocKeys.
     pub fn search_random(
         &self,
         view: &SearchView,

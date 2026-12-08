@@ -23,7 +23,8 @@ fn requests_are_counted_and_timed_by_route_template_and_status_and_metrics_rende
     let dir = tempfile::tempdir().unwrap();
     let telemetry = Telemetry::new();
     let rt = runtime();
-    let coordinator = telemetry.in_scope(|| Coordinator::open(unsynced_fs(), &config(dir.path())));
+    let config = config(dir.path());
+    let coordinator = telemetry.in_scope(|| Coordinator::open(unsynced_fs(), &config));
     let coordinator = Arc::new(coordinator.unwrap());
     let api = http::router(Arc::clone(&coordinator));
     let started = admin::Started::new(OnceLock::from(coordinator));
@@ -109,6 +110,10 @@ fn requests_are_counted_and_timed_by_route_template_and_status_and_metrics_rende
         "{text}"
     );
     assert_eq!(sample(&text, "thoth_api_searches_in_flight"), Some(0.0));
+    // A single Server's search cap: 4 places per Engine search turn.
+    let cap = 4 * config.engine.cpu.searching_cores();
+    let max = sample(&text, "thoth_api_max_searches_in_flight");
+    assert_eq!(max, Some(cap as f64), "{text}");
 }
 
 #[test]

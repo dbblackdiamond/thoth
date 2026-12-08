@@ -20,12 +20,16 @@
 //! where it is retires the old one. So at most one definition per field and kind is Active,
 //! and a query never mixes two.
 //!
+//! Under outside activation ([`SchemaChange::OutsideActivation`], ds2.42), a Shard of several
+//! whose definitions a caller activates across them all: a complete replacement retires
+//! nothing, and the caller drops the old definition ([`SchemaChange::DropIndex`]) at its own
+//! signal, on every Shard alike. Until then both are live, and a query names the definitions
+//! it reads ([`crate::search::Query::active`]), so a search of several Shards reads one
+//! definition per field and kind on all of them, whichever each Shard has completed.
+//!
 //! Field ids come from the Collection's field dictionary ([`crate::fields`]), which never
 //! renumbers. The schema holds which of them are active, at most [`MAX_ACTIVE_FIELDS`]:
 //! orphaning a field retires its definitions and frees its slot, and its id stays its own.
-//!
-//! shortcut: per Shard; a Collection-wide change needs a catalog activation epoch across
-//! Shards (spec "Online field-specific backfill" step 6), which waits for a cluster.
 use crate::log::{LogError, Shard};
 use crate::manifest::{Manifest, ManifestError};
 use crate::search::{IndexDefinition, IndexKind};
@@ -44,6 +48,10 @@ pub struct Schema {
     /// Registering one again takes it out.
     #[serde(default)]
     pub dropped: Vec<u64>,
+    /// Set for good by [`SchemaChange::OutsideActivation`]: a complete replacement retires no
+    /// definition, its caller drops the old one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside_activation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +61,7 @@ pub struct SchemaIndex {
     pub retired: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexState {
     Registered,
     Backfilling,
@@ -74,6 +82,9 @@ pub enum SchemaChange {
         definition: IndexDefinition,
     },
     DropIndex(u64),
+    /// Puts the Shard under outside activation, for good: from then on a complete replacement
+    /// retires nothing, and the caller retires the old definition with `DropIndex`.
+    OutsideActivation,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -189,6 +200,10 @@ impl Schema {
                 }
                 Ok(())
             }
+            SchemaChange::OutsideActivation => {
+                self.outside_activation = true;
+                Ok(())
+            }
         }
     }
 
@@ -276,8 +291,12 @@ impl Manifest {
     }
 
     /// Retires, per field and kind, every definition registered before the newest Active one:
-    /// replaced definitions leave in the manifest where their replacement is complete.
+    /// replaced definitions leave in the manifest where their replacement is complete. Under
+    /// outside activation, none: the caller drops them.
     pub(crate) fn retire_replaced(&mut self) {
+        if self.schema.outside_activation {
+            return;
+        }
         let covered: Vec<bool> = self
             .schema
             .indexes
@@ -452,6 +471,28 @@ mod tests {
         empty.retire_replaced();
         assert_eq!(empty.index_state(a), Some(IndexState::Active));
         assert_eq!(empty.index_state(b), Some(IndexState::Active));
+        // Under outside activation a complete replacement retires nothing: the caller drops.
+        let mut outside = manifest(&[&ids[..2]]);
+        outside
+            .schema
+            .apply(&SchemaChange::OutsideActivation)
+            .unwrap();
+        let ids = [
+            AnalyzerConfig::default(),
+            AnalyzerConfig {
+                stemmer: None,
+                ..Default::default()
+            },
+        ]
+        .map(|a| add(&mut outside, IndexDefinition::text(1, a)));
+        outside.retire_replaced();
+        assert!(outside.schema.indexes.iter().all(|i| !i.retired));
+        outside
+            .schema
+            .apply(&SchemaChange::DropIndex(ids[0]))
+            .unwrap();
+        assert_eq!(outside.index_state(ids[0]), Some(IndexState::Retired));
+        assert_eq!(outside.index_state(ids[1]), Some(IndexState::Active));
     }
 
     #[test]

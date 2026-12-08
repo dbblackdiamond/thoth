@@ -24,11 +24,18 @@ pub struct LogRecord {
 pub enum RecordBody {
     BatchStart(BatchStart),
     Put(Put),
-    DeleteById { pk: Vec<u8> },
+    DeleteById {
+        pk: Vec<u8>,
+    },
     DeleteByFilter(DeleteByFilter),
     DeleteDocKeys(DeleteDocKeys),
     DeleteJobDone(DeleteJobDone),
     BatchCommit(BatchCommit),
+    /// The first mutation a Primary Replica writes under a new Primary term, alone in an engine
+    /// Batch: where two Replicas' logs part, the markers say (clustering design 9.3).
+    PrimaryTermMarker {
+        primary_term: u64,
+    },
 }
 
 /// Opens a Batch. Not a commit boundary on its own.
@@ -202,6 +209,7 @@ mod tag {
     pub const DELETE_DOC_KEYS: u8 = 0x05;
     pub const DELETE_JOB_DONE: u8 = 0x06;
     pub const BATCH_COMMIT: u8 = 0x07;
+    pub const PRIMARY_TERM_MARKER: u8 = 0x08;
 }
 
 impl RecordBody {
@@ -214,6 +222,7 @@ impl RecordBody {
             RecordBody::DeleteDocKeys(_) => tag::DELETE_DOC_KEYS,
             RecordBody::DeleteJobDone(_) => tag::DELETE_JOB_DONE,
             RecordBody::BatchCommit(_) => tag::BATCH_COMMIT,
+            RecordBody::PrimaryTermMarker { .. } => tag::PRIMARY_TERM_MARKER,
         }
     }
 }
@@ -228,6 +237,7 @@ pub enum RecordKind {
     DeleteDocKeys,
     DeleteJobDone,
     BatchCommit,
+    PrimaryTermMarker,
 }
 
 impl RecordKind {
@@ -240,6 +250,7 @@ impl RecordKind {
             tag::DELETE_DOC_KEYS => RecordKind::DeleteDocKeys,
             tag::DELETE_JOB_DONE => RecordKind::DeleteJobDone,
             tag::BATCH_COMMIT => RecordKind::BatchCommit,
+            tag::PRIMARY_TERM_MARKER => RecordKind::PrimaryTermMarker,
             _ => return None,
         })
     }
@@ -299,6 +310,22 @@ pub fn peek_frame(buf: &[u8]) -> Option<PeekedFrame<'_>> {
     })
 }
 
+impl PeekedFrame<'_> {
+    /// A Put's [`Put::record_bytes`], from its frame's length and vector count alone, as a
+    /// frame whose CRCs passed holds them; 0 for another record.
+    pub fn record_bytes(&self) -> usize {
+        let Some(pk) = self.pk.filter(|_| self.kind == RecordKind::Put) else {
+            return 0;
+        };
+        // `tag u8 | seq u64 | pk_len u16 | pk | count u8 | entries | head_crc32c u32 | values |
+        // payload_encoding u8 | payload_len u32 | payload`.
+        let count_at = FRAME_HEADER_BYTES + 11 + pk.len();
+        let count = self.bytes.get(count_at).map_or(0, |c| *c as usize);
+        let around = count_at + 1 + count * ENTRY_BYTES + 4 + 1 + 4;
+        self.bytes.len().saturating_sub(around)
+    }
+}
+
 impl RecordBody {
     pub fn kind(&self) -> RecordKind {
         match self {
@@ -309,6 +336,7 @@ impl RecordBody {
             RecordBody::DeleteDocKeys(_) => RecordKind::DeleteDocKeys,
             RecordBody::DeleteJobDone(_) => RecordKind::DeleteJobDone,
             RecordBody::BatchCommit(_) => RecordKind::BatchCommit,
+            RecordBody::PrimaryTermMarker { .. } => RecordKind::PrimaryTermMarker,
         }
     }
 }
@@ -502,6 +530,9 @@ impl LogRecord {
                 out.extend_from_slice(&b.actual_count.to_le_bytes());
                 out.extend_from_slice(&b.batch_crc32c.to_le_bytes());
                 out.extend_from_slice(&b.committed_at_ms.to_le_bytes());
+            }
+            RecordBody::PrimaryTermMarker { primary_term } => {
+                out.extend_from_slice(&primary_term.to_le_bytes());
             }
         }
         let len = out.len() - start - FRAME_HEADER_BYTES;
@@ -987,6 +1018,9 @@ fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
                 committed_at_ms: r.u64()?,
             })
         }
+        tag::PRIMARY_TERM_MARKER => RecordBody::PrimaryTermMarker {
+            primary_term: r.u64()?,
+        },
         other => return Err(FormatError::UnknownRecordTag(other)),
     };
     r.finish()?;

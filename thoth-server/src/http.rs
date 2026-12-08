@@ -165,11 +165,20 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         }
         ApiError::NotIndexed(_) => (StatusCode::BAD_REQUEST, "not_indexed"),
         ApiError::IndexNotReady(_) => (StatusCode::SERVICE_UNAVAILABLE, "index_not_ready"),
-        ApiError::ShardUnavailable | ApiError::ShardFailed(_) => {
-            (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
-        }
+        ApiError::ShardUnavailable
+        | ApiError::ShardFailed(_)
+        | ApiError::Misrouted(_)
+        | ApiError::NoPrimaryReplica => (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable"),
         ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
         ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+        ApiError::JoinRefused(_) => (StatusCode::CONFLICT, "join_refused"),
+        ApiError::SeatRefused(_) => (StatusCode::CONFLICT, "seat_refused"),
+        ApiError::RemoveRefused(_) => (StatusCode::CONFLICT, "remove_refused"),
+        ApiError::MoveRefused(_) => (StatusCode::CONFLICT, "move_refused"),
+        ApiError::ClusterUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "cluster_unavailable"),
+        ApiError::RecoveryRefused(_) => (StatusCode::CONFLICT, "recovery_refused"),
+        ApiError::ResetRefused(_) => (StatusCode::CONFLICT, "reset_refused"),
+        ApiError::CoverageChanged => (StatusCode::CONFLICT, "coverage_changed"),
         ApiError::Deadline => (StatusCode::GATEWAY_TIMEOUT, "deadline"),
         ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }
@@ -182,7 +191,8 @@ fn retry_after(error: &ApiError) -> Option<u64> {
         ApiError::Overloaded
         | ApiError::PendingJobs(_)
         | ApiError::TooManySearches
-        | ApiError::IndexNotReady(_) => Some(1),
+        | ApiError::IndexNotReady(_)
+        | ApiError::NoPrimaryReplica => Some(1),
         _ => None,
     }
 }
@@ -303,7 +313,7 @@ async fn identity_encoding_only(request: Request, next: Next) -> Response {
 
 /// `Path`, refusing in the one error shape: a path parameter that is not UTF-8 once decoded
 /// would otherwise get axum's plain text.
-struct ApiPath<T>(T);
+pub(crate) struct ApiPath<T>(pub T);
 
 impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for ApiPath<T> {
     type Rejection = ApiError;
@@ -318,7 +328,9 @@ impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for ApiPath
 
 /// The body as JSON. Read as bytes, not through `Json`, so a wrong content type or bad JSON
 /// gets the one error shape. The route's body limit bounds it (axum's default is 2 MiB).
-fn parse<T: DeserializeOwned>(body: Result<Bytes, BytesRejection>) -> Result<T, ApiError> {
+pub(crate) fn parse<T: DeserializeOwned>(
+    body: Result<Bytes, BytesRejection>,
+) -> Result<T, ApiError> {
     serde_json::from_slice(&read(body)?).map_err(|e| ApiError::InvalidRequest(e.to_string()))
 }
 

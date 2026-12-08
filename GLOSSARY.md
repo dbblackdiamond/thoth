@@ -128,6 +128,10 @@ _Avoid_: Index (when the generation is meant), mapping
 **Backfill**:
 Building a new or changed Index definition over existing Rowsets, from Projections (a vector definition: from the Packs), while the previous definition keeps serving.
 
+**Activation**:
+The Catalog change from which an Index definition is active for its Collection: searches read it from that Catalog version on, on every Node and Shard, and a definition it replaces of the same field and kind stops serving at that same version. It is made once every Node holding a Replica of the Collection has reported the definition Active on each Replica it holds; a create's definitions are active from the create. Distinct from a definition being Active on one Shard.
+_Avoid_: Activation epoch (the design's earlier name), promotion, go-live
+
 **Schema**:
 A Shard's active fields and registered Index definitions, kept in its manifest.
 _Avoid_: Mapping
@@ -142,7 +146,7 @@ A subset of one term's postings in a Segment's text index, cut by BM25 tf part, 
 _Avoid_: Tier alone (a Segment's merge tier is another thing), layer
 
 **Codebook**:
-The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and the PQ centroids its codes use (older Codebooks hold SQ8 parameters instead, read until a retrain replaces them), and the drift baselines of the vectors held out of its training. The Shards of a Collection in one Engine share one version, trained across them and installed in each manifest by the Codebook trainer (ADR 0015). A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
+The versioned, collection-level quantization parameters a vector index is built against: coarse centroids and the PQ centroids its codes use (older Codebooks hold SQ8 parameters instead, read until a retrain replaces them), and the drift baselines of the vectors held out of its training. The Shards of a Collection in one Engine share one version, trained across them and installed in each manifest by the Codebook trainer (ADR 0015); on a Server, the Catalog names the version every Replica on every Node installs, trained by the Collection's Trainer. A Segment's IVF lists name the version they were built with; after a new version is installed, an older one stays listed and searchable for the Segments whose lists still need it, and leaves once they are rebuilt.
 _Avoid_: Centroids (that is one part), model
 
 **PQ code**:
@@ -154,7 +158,7 @@ A query's asymmetric-distance table for one Codebook: per subspace, the query's 
 _Avoid_: Lookup table, distance cache
 
 **List-count schedule**:
-How many lists a Codebook is trained with: the largest power of two at most the square root of the Rowset entries (dead revisions included) of the Collection's Shards in the Engine together, within `vector.ivf_list_count` and `vector.max_ivf_lists`, so lists double each time the Collection quadruples and stop at the cap (ADR 0011's C; the Shards' sum since thoth-ng-s2ev.1, ADR 0015). `VectorIndex::retrain_due` says when the installed Codebook falls behind it.
+How many lists a Codebook is trained with: the largest power of two at most the square root of the Rowset entries (dead revisions included) of the Collection's Shards in the Engine together (on a Server, of its Shards on every Node, which the Trainer asks), within `vector.ivf_list_count` and `vector.max_ivf_lists`, so lists double each time the Collection quadruples and stop at the cap (ADR 0011's C; the Shards' sum since thoth-ng-s2ev.1, ADR 0015). `VectorIndex::retrain_due` says when the installed Codebook falls behind it.
 _Avoid_: Growth rule, nlist policy
 
 **Codebook trainer**:
@@ -190,7 +194,7 @@ The immutable per-Replica composition of canonical files, Index generations, a V
 _Avoid_: Metadata file, superblock
 
 **Pin**:
-A reader's, job's or replica's hold on a Manifest and the files it references; nothing pinned is garbage-collected.
+A reader's, job's or replica's hold on a Manifest and the files it references; nothing pinned is garbage-collected. A reader's pin lives in memory; a retention pin is durable, kept in the Manifest under its holder's name until the Shard releases it, as a Move's bootstrap needs, and holds compaction back past its Seq, which follows what the Move's destination holds once the source ships its log.
 _Avoid_: Lock, lease
 
 **Seal**:
@@ -212,7 +216,7 @@ The process that hosts one Engine and exposes it to network clients through the 
 _Avoid_: Node (kept for a member of a cluster), instance, daemon
 
 **Catalog**:
-The cluster's versioned record of its Nodes, its Collections and where each Shard's Replicas are. Per Collection: its Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions. Per Shard: its Placement and its In-sync set. Every change is one new immutable version, the same on every Node.
+The cluster's versioned record of its Nodes, its Collections and where each Shard's Replicas are. Per Collection: its Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions, the Index definitions active for it (Activation) and the reports toward the next ones, and its field dictionary, whose ids the change declaring each Field assigns. Per Shard: its Placement, its Primary Replica, its Primary term and its In-sync set. Every change is one new immutable version, the same on every Node.
 _Avoid_: Metadata store, registry, placement map, Schema (that is one Replica's)
 
 **Field**:
@@ -234,12 +238,24 @@ The Node that currently leads the cluster: Catalog changes pass through it, and 
 _Avoid_: Controller, master, coordinator (that is a request's)
 
 **Voter**:
-A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say. A cluster has a voter count, and the Leader is always a Voter.
+A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say. A cluster has a voter count, 1, 3 or 5 as an operator sets it (3 by default): Nodes are seated in the order they join, as many as the largest odd number the count and the Nodes allow, and a count lowered takes the seats of the voters that joined most recently. The Leader is always a Voter, and keeps its seat when the count is lowered. A voter that is down (the Leader has had no answer from it for 3 seconds) keeps its seat until an operator call takes its vote; the seat then goes to a Node that is up and not far behind (lacking no more than 100 changes of the Leader's log).
 _Avoid_: Learner, observer
+
+**Draining**:
+The state of a Node an operator call marked so that no create places a Shard on it; the same call takes the mark away. A Node is removed from the cluster only while draining and named by no Placement, and once removed it is refused if it asks to join again: it comes back only on an empty data directory, as a new Node.
+_Avoid_: Cordoned, decommissioning, evacuating
+
+**Cluster listener**:
+A Node's third listener, for the other Nodes only: every call between Nodes goes to it, and carries the cluster key, the one secret every Node of a cluster holds. A Node is reached there at its cluster address.
+_Avoid_: Peer port, internal API, RPC server
 
 **Placement**:
 Which Nodes hold a Shard's Replicas, as the Catalog records it.
 _Avoid_: Assignment, allocation, placement map
+
+**Reconcile**:
+What a Node does at start and after each Catalog change it applies: it brings the Replicas the Catalog places on it into line with the Catalog, and records the Catalog version it reached, which it reports to the other Nodes. Then it reports to the Catalog the Index definitions not yet active that every Replica it holds has Active (Activation). Running it again changes nothing.
+_Avoid_: Sync, converge, apply (that is the Catalog's, of a change)
 
 **Primary Replica**:
 The one Replica of a Shard that accepts its writes and answers gets of its Primary keys. Named by the Catalog; only a Catalog change makes another Replica the Primary Replica. Never the bare word "primary": it is a Primary Replica or a Primary key.
@@ -262,5 +278,21 @@ The state of a Replica that copies its Shard's Canonical log and is not in the I
 _Avoid_: Learner, lagging, out of sync
 
 **Move**:
-Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves.
+Bringing up a Replica of a Shard on another Node and retiring the one it replaces, while the Shard serves, its writes included but for the Hand-over. The Catalog lists it on its Shard, under the id the change that starts it assigns and with its step, so a restarted Node takes it up where it stands; its source's retention pin is held under that id for as long as the Catalog lists it.
 _Avoid_: Relocation, migration, rebalance (that is a policy that triggers Moves)
+
+**Hand-over**:
+The step of a Move at which its source stops serving the Shard's writes and gets, for good, ships the destination the tail of its log, and one Catalog change makes the destination the Primary Replica under the next Primary term. It is the only step of a Move at which the Shard's writes wait: one that meets it waits briefly at the Coordinator that routed it, or is refused with `Retry-After`.
+_Avoid_: Handoff, cutover, switchover, failover (that replaces a lost Primary Replica)
+
+**Abort** (of a Move):
+One Catalog change that abandons a Move before its hand-over, made by an operator's cancel or by the Leader once the destination makes no progress for the stall timeout, never at the catch-up while the source is down, the destination's copy maybe the Shard's only one: the destination leaves the Placement and removes what it copied, and the source is the Primary Replica again, under a Primary term above any the hand-over may have taken. A Move handed over is not aborted: it only finishes.
+_Avoid_: Rollback (nothing is undone on the source), cancel (that is the operator's call that makes one)
+
+**Trainer**:
+The Node that trains a Collection's Codebooks: the one holding the Primary Replica of its lowest-numbered Shard, as the Catalog places it, so it is named, not elected. It samples every Shard it reaches, trains a version, offers its file, and names the version and the file's hash in the Catalog; every Node then installs that version on the Replicas it holds. It retrains for the whole Collection when a Shard's Codebook is lost, the list count falls behind the entries of every Shard on every Node, or new vectors drift on a Node, as each Shard tells it; no other Node trains.
+_Avoid_: Codebook trainer (that is the Engine's thread), Leader (that is the Catalog's), master
+
+**Offered file**:
+A file a Node lets the other Nodes copy, under a name, until it withdraws it. A Node copies one by its name, never by a path, and keeps it only if it hashes to the hash it was given: a Codebook's file, a Move's Packs and derived files, and the keyspaces and frames its source stages for it.
+_Avoid_: Shared file, download, export (that is a Shard's)

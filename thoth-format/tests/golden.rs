@@ -273,6 +273,13 @@ fn sample_records() -> Vec<(&'static str, LogRecord)> {
                 }),
             },
         ),
+        (
+            "record_primary_term_marker.hex",
+            LogRecord {
+                seq: 1007,
+                body: RecordBody::PrimaryTermMarker { primary_term: 2 },
+            },
+        ),
     ]
 }
 

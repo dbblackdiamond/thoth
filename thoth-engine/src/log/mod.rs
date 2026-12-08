@@ -12,14 +12,20 @@
 use crate::clock::Clock;
 use crate::config::EngineConfig;
 use crate::fs::{Fs, FsError, FsFile};
-use crate::manifest::{GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin};
+use crate::manifest::{
+    GcReport, Manifest, ManifestDelta, ManifestError, ManifestStore, Pin, ReplicaRole,
+    ReplicaState, RetentionPin,
+};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, MAX_RECORD_BYTES};
-use thoth_format::{validate_payload, FileHeader, FormatError, LogRecord, RecordBody};
+use thoth_format::{
+    validate_payload, FileHeader, FormatError, LogRecord, PeekedFrame, RecordBody, RecordKind,
+};
 use tokio::sync::OwnedSemaphorePermit;
 
 mod active;
@@ -35,6 +41,7 @@ pub(crate) mod pk;
 mod prefix_crc;
 pub(crate) mod read;
 mod sealer;
+mod shard_copy;
 pub(crate) mod throttle;
 pub(crate) mod view;
 mod writer;
@@ -47,10 +54,11 @@ pub use metrics::names as metric_names;
 pub use pack::PackInfo;
 pub(crate) use read::FieldRead;
 pub use read::Revision;
+pub use shard_copy::{importing, Directory, ShardExport, ShardImport};
 pub use view::SearchView;
 
 /// Who owns a Shard's files; every file header carries it and opening checks it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ShardIdentity {
     pub tenant_id: u64,
     pub collection_id: u128,
@@ -81,7 +89,7 @@ impl ShardIdentity {
 
 /// Outcome of a committed Batch: `first_seq` is its BatchStart, `last_seq` its BatchCommit.
 /// Mutation `i` of the Batch has Seq `first_seq + 1 + i`; a Put's Seq is its DocKey's put_seq.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ack {
     pub first_seq: u64,
     pub last_seq: u64,
@@ -90,10 +98,31 @@ pub struct Ack {
 /// What [`Shard::append_batch_within`] came to: the Batch's [`Ack`], and whether this call
 /// appended it. `deduped` when it did not: its Op id was committed before, or another call
 /// with it was in flight and appended it, and the Ack is that Batch's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Appended {
     pub ack: Ack,
     pub deduped: bool,
+}
+
+/// Where one [`Shard::append_shipped_timed`] spent its time, for a caller that sums it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShipTimes {
+    /// Checking that the records are whole Batches and encoding them again, hashes compared.
+    pub checks: Duration,
+    /// Queued for the writer, behind its maintenance between groups (a full log's seal).
+    pub queued: Duration,
+    /// Writing the frames to the active log, their Seqs and CRCs stamped.
+    pub write: Duration,
+    /// Its one sync.
+    pub sync: Duration,
+    /// Waiting for frozen PK memtables to flush (`Engine::wait_for_room`).
+    pub room: Duration,
+    /// Staging the Operation directory's entries.
+    pub ops: Duration,
+    /// Gathering and staging the PK directory's.
+    pub pk: Duration,
+    /// Committing the directories' one batch, and rotating memtables over budget.
+    pub commit: Duration,
 }
 
 /// Why a Shard cannot open, replay or keep writing.
@@ -111,6 +140,10 @@ pub enum LogError {
     /// Checksum-valid content that breaks Batch framing, Seq order, identity or file layout.
     #[error("{path}: {reason}")]
     Inconsistent { path: PathBuf, reason: String },
+    /// An import into this Shard directory has not finished ([`ShardImport`]): what it wrote
+    /// is not a Shard yet. An import begun there again starts over.
+    #[error("{0}: an import into this directory has not finished")]
+    Importing(PathBuf),
     #[error("operation directory: {0}")]
     OpDirectory(#[from] fjall::Error),
     #[error(transparent)]
@@ -125,10 +158,16 @@ pub enum LogError {
     /// directories.
     #[error("Shard {0:?} is already open in this engine")]
     AlreadyOpen(ShardIdentity),
-    /// The Engine removed this identity's keyspaces (`remove_shard_keyspaces`): it is never
-    /// opened again, so its leftover files are not served next to empty directories.
+    /// The Engine removed this identity's keyspaces (`remove_shard_keyspaces`,
+    /// `retire_shard_keyspaces`): it is not opened again, a retired one only once an import has
+    /// copied it anew, so its leftover files are not served next to empty directories.
     #[error("Shard {0:?} was dropped from this engine")]
     Dropped(ShardIdentity),
+    /// [`Shard::ship_log`] cannot ship whole Batches from `seq`: it is not a Batch's first Seq,
+    /// or compaction dropped records past it (CL9). A Replica that needs them is bootstrapped
+    /// from files.
+    #[error("the log cannot be shipped from Seq {seq}: {reason}")]
+    NotShippable { seq: u64, reason: String },
 }
 
 /// Why a Batch was not acknowledged.
@@ -155,8 +194,8 @@ pub enum AppendError {
     /// Op ids starting with [`RESERVED_OP_ID_PREFIX`] are the engine's own.
     #[error("op ids starting with the reserved prefix are the engine's")]
     ReservedOpId,
-    /// `DeleteByFilter`, `DeleteDocKeys` and `DeleteJobDone` are the engine's own records:
-    /// a forged one could delete any DocKey or set any snapshot cut.
+    /// `DeleteByFilter`, `DeleteDocKeys`, `DeleteJobDone` and `PrimaryTermMarker` are the
+    /// engine's own records: a forged one could delete any DocKey or set any snapshot cut.
     #[error("Delete job records are the engine's, appended under its reserved Op ids")]
     EngineRecord,
     /// The writer failed (a failed sync is fatal) or the Operation directory failed. The Batch
@@ -169,6 +208,19 @@ pub enum AppendError {
     /// bound, when the throttle held the Batch; `None` when a budget did.
     #[error("held by ingest backpressure past the bound")]
     Backpressure { retry_after: Option<Duration> },
+    /// This Replica is not its Shard's Primary Replica (CL7). Nothing was appended: retry on
+    /// the Primary Replica with the same Op id.
+    #[error("this Replica is not its Shard's Primary Replica")]
+    NotPrimaryReplica,
+    /// The caller's Primary term is below this Replica's (CL5). Nothing was appended: retry
+    /// under the current Primary term with the same Op id.
+    #[error("Primary term {primary_term} is below this Replica's {current}")]
+    StalePrimaryTerm { primary_term: u64, current: u64 },
+    /// Only from [`Shard::append_shipped`]: the records are not whole Batches from this
+    /// Replica's next Seq, `next_seq`, or this Replica is not a Secondary Replica (CL10).
+    /// Nothing was appended: ship again from `next_seq`.
+    #[error("shipped records refused at Seq {next_seq}: {reason}")]
+    ShipRefused { next_seq: u64, reason: String },
 }
 
 pub(crate) struct Paths {
@@ -246,7 +298,7 @@ pub(crate) struct Shared {
     /// Held across each visibility worker step, so a Shard's workers take turns.
     pub(crate) visibility_turn: Mutex<()>,
     /// Committed Seq minus `visibility_seq`, and minus the compaction horizon (per `shard`).
-    visibility_lag: [::metrics::Gauge; 3],
+    visibility_lag: [::metrics::Gauge; 5],
     /// Rate limits client appends while the indexing lag is over the freshness target.
     pub(crate) throttle: throttle::Throttle,
     pub manifests: Arc<ManifestStore>,
@@ -268,6 +320,22 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// The Replica's role and Primary term, as the committed manifest records them.
+    fn replica(&self) -> ReplicaState {
+        self.manifests
+            .current()
+            .map(|m| m.replica)
+            .unwrap_or_default()
+    }
+
+    /// Refuses an append on a Replica that is not its Shard's Primary Replica (CL7).
+    fn check_writes(&self) -> Result<(), AppendError> {
+        match self.replica().role {
+            ReplicaRole::PrimaryReplica => Ok(()),
+            ReplicaRole::SecondaryReplica => Err(AppendError::NotPrimaryReplica),
+        }
+    }
+
     /// The Seq compaction may drop dead Puts through: the PK directory's durable runs name
     /// their successors, and the visibility worker has durably consumed them, so neither
     /// replays a dropped Put.
@@ -297,11 +365,13 @@ impl Shared {
         Ok(())
     }
 
-    /// Sets the visibility lag gauges against `committed_seq`, and moves the ingest throttle:
-    /// the writer's on each commit and maintenance tick, so they trail a worker's step by at
-    /// most `log.maintenance_interval`.
+    /// Sets the visibility lag and retention pin gauges against `committed_seq`, and moves the
+    /// ingest throttle: the writer's on each commit and maintenance tick, so they trail a
+    /// worker's step by at most `log.maintenance_interval`.
     pub(crate) fn report_visibility(&self, committed_seq: u64) {
-        let (visibility_seq, frontier, settled, pending) = {
+        let now = self.clock.now_ms();
+        let active = self.committed().len.saturating_sub(FileHeader::LEN as u64);
+        let (visibility_seq, frontier, settled, pending, pinned, bytes) = {
             let view = self.view();
             let m = view.pin.manifest();
             let visibility_seq = m.derived_checkpoints.visibility_seq;
@@ -310,14 +380,32 @@ impl Shared {
             let pending = &m.visibility.pending_jobs;
             let jobs = pending.iter().map(|j| j.command_seq - 1);
             let settled = jobs.fold(frontier, u64::min);
-            (visibility_seq, frontier, settled, pending.len())
+            let oldest = m.retention_pins.iter().map(|p| p.taken_at_ms).min();
+            let held_back = (m.canonical_checkpoint()).saturating_sub(m.retained_seq());
+            let pinned = oldest.map(|t| (now.saturating_sub(t), held_back));
+            // The unsettled log in whole Packs, then the sealing and active logs past them.
+            let unsettled = m.packs.partition_point(|p| p.last_seq <= settled);
+            let packs: u64 = m.packs[unsettled..].iter().map(|p| p.bytes).sum();
+            let sealing = view.sealing.as_ref().map_or(0, |s| s.len);
+            let bytes = packs + sealing + active;
+            (
+                visibility_seq,
+                frontier,
+                settled,
+                pending.len(),
+                pinned,
+                bytes,
+            )
         };
-        let [generation, horizon, jobs] = &self.visibility_lag;
+        let [generation, horizon, jobs, pin_age, held_back] = &self.visibility_lag;
         generation.set(committed_seq.saturating_sub(visibility_seq) as f64);
         horizon.set(committed_seq.saturating_sub(self.compaction_horizon()) as f64);
         jobs.set(pending as f64);
+        let (age_ms, seqs) = pinned.unwrap_or_default();
+        pin_age.set(age_ms as f64 / 1000.0);
+        held_back.set(seqs as f64);
         self.throttle
-            .update(self.clock.now_ms(), committed_seq, frontier, settled);
+            .update(now, committed_seq, frontier, settled, bytes);
     }
 
     /// The Engine's Projection index cache and this Shard's tag in it.
@@ -416,9 +504,10 @@ impl Shared {
     }
 
     /// Visits every committed record with `from_seq <= seq <= through`, in Seq order: the
-    /// Packs, except those `skip_pack` names, then the committed prefix of the active log. Each
-    /// log is read from its sparse frame index's entry at or before `from_seq` and stops past
-    /// `through`, so a step over a few records of a large log reads about those.
+    /// Packs, except those `skip_pack` names, then the committed prefix of the active log. A
+    /// Pack begun before `from_seq` is read from its `.dir`'s block at or before it, each log
+    /// from its sparse frame index's entry at or before it, and each stops past `through`, so a
+    /// step over a few records of a large Pack or log reads about those.
     pub(crate) fn replay(
         &self,
         from_seq: u64,
@@ -441,6 +530,83 @@ impl Shared {
         skip_pack: impl Fn(&PackInfo) -> bool,
         mut visit: impl FnMut(&LogRecord) -> bool,
     ) -> Result<(), LogError> {
+        let mut more = true;
+        self.replay_reads(from_seq, through, skip_pack, |read| {
+            let mut filtered = |r: &LogRecord| {
+                if (from_seq..=through).contains(&r.seq) {
+                    more = visit(r);
+                }
+                more
+            };
+            match read {
+                Read::Pack(path, offset) => {
+                    pack::read_pack_while(&*self.fs, &path, offset, &mut filtered)?
+                }
+                Read::Log {
+                    file,
+                    path,
+                    start,
+                    end,
+                    sealed,
+                } => active::scan_from(file, path, start, end, self.read_chunk, through, |r| {
+                    r.seq <= sealed || filtered(r)
+                })?,
+            }
+            Ok(more)
+        })
+    }
+
+    /// The committed frames from `from_seq` on, in Seq order, as stored and unparsed, until
+    /// `visit` returns false: read where [`Self::replay_while`] reads the records, each checked
+    /// by its block's CRC or by its own.
+    pub(crate) fn replay_frames_while(
+        &self,
+        from_seq: u64,
+        mut visit: impl FnMut(PeekedFrame<'_>) -> bool,
+    ) -> Result<(), LogError> {
+        let mut more = true;
+        self.replay_reads(
+            from_seq,
+            u64::MAX,
+            |_| false,
+            |read| {
+                let mut filtered = |f: PeekedFrame<'_>| {
+                    if f.seq >= from_seq {
+                        more = visit(f);
+                    }
+                    more
+                };
+                match read {
+                    Read::Pack(path, offset) => {
+                        pack::read_pack_frames(&*self.fs, &path, offset, &mut filtered)?
+                    }
+                    Read::Log {
+                        file,
+                        path,
+                        start,
+                        end,
+                        sealed,
+                    } => active::scan_frames_from(file, path, start, end, |f| {
+                        f.seq <= sealed || filtered(f)
+                    })?,
+                }
+                Ok(more)
+            },
+        )
+    }
+
+    /// Hands `read`, in Seq order, each place holding committed records with `from_seq <= seq
+    /// <= through`, until it returns false: the Packs, except those `skip_pack` names, then the
+    /// committed prefix of the sealing and active logs. A Pack begun before `from_seq` is read
+    /// from its `.dir`'s block at or before it, each log from its sparse frame index's entry at
+    /// or before it.
+    fn replay_reads(
+        &self,
+        from_seq: u64,
+        through: u64,
+        skip_pack: impl Fn(&PackInfo) -> bool,
+        mut read: impl FnMut(Read<'_>) -> Result<bool, LogError>,
+    ) -> Result<(), LogError> {
         // Copy the view under the lock, read without it, so a long replay never holds up a seal.
         // The pin keeps the Packs from GC; the handle keeps reading this active log after a seal
         // renames a new one over it. Rotation swaps the index under the same lock, so each
@@ -457,58 +623,65 @@ impl Shared {
                 start,
             )
         };
-        let more = std::cell::Cell::new(true);
-        let mut filtered = |r: &LogRecord| {
-            if (from_seq..=through).contains(&r.seq) {
-                more.set(visit(r));
-            }
-            more.get()
-        };
         for p in pin
             .manifest()
             .packs
             .iter()
             .filter(|p| p.last_seq >= from_seq && p.first_seq <= through && !skip_pack(p))
         {
-            if !more.get() {
+            let segments = &self.paths.segments;
+            let offset = match p.first_seq < from_seq {
+                true => pack::seq_offset(&*self.fs, segments, p.pack_id, from_seq)?,
+                false => None,
+            };
+            if !read(Read::Pack(pack::pack_path(segments, p.pack_id), offset))? {
                 return Ok(());
             }
-            pack::read_pack_while(
-                &*self.fs,
-                &pack::pack_path(&self.paths.segments, p.pack_id),
-                &mut filtered,
-            )?;
         }
         // Between a seal's publish and its view swap, a newer pin may already list the Pack
         // while the old log still holds its records: read each Seq from one place.
         let mut sealed = pin.manifest().canonical_checkpoint();
         if let Some(s) = sealing.filter(|s| s.last_seq > sealed) {
-            if more.get() && s.last_seq >= from_seq && sealed < through {
-                active::scan_from(
-                    &*s.file,
-                    &self.paths.sealing,
-                    s.index.start_for(from_seq).unwrap_or(header),
-                    s.len,
-                    self.read_chunk,
-                    through,
-                    |r: &LogRecord| r.seq <= sealed || filtered(r),
-                )?;
+            if s.last_seq >= from_seq && sealed < through {
+                let log = Read::Log {
+                    file: &*s.file,
+                    path: &self.paths.sealing,
+                    start: s.index.start_for(from_seq).unwrap_or(header),
+                    end: s.len,
+                    sealed,
+                };
+                if !read(log)? {
+                    return Ok(());
+                }
             }
             sealed = s.last_seq;
         }
-        if more.get() && committed.seq >= from_seq.max(sealed + 1) && sealed < through {
-            active::scan_from(
-                &*active,
-                &self.paths.active,
-                active_start,
-                committed.len,
-                self.read_chunk,
-                through,
-                |r: &LogRecord| r.seq <= sealed || filtered(r),
-            )?;
+        if committed.seq >= from_seq.max(sealed + 1) && sealed < through {
+            read(Read::Log {
+                file: &*active,
+                path: &self.paths.active,
+                start: active_start,
+                end: committed.len,
+                sealed,
+            })?;
         }
         Ok(())
     }
+}
+
+/// A place [`Shared::replay_reads`] hands its reader.
+enum Read<'a> {
+    /// A Pack, from the block at the offset its `.dir` gives, or from its start.
+    Pack(PathBuf, Option<u64>),
+    /// A log's committed bytes from the frame at `start` to `end`, its Seqs through `sealed`
+    /// read from elsewhere.
+    Log {
+        file: &'a dyn FsFile,
+        path: &'a Path,
+        start: u64,
+        end: u64,
+        sealed: u64,
+    },
 }
 
 /// A Batch encoded at the API boundary, before its Seqs are known.
@@ -525,6 +698,12 @@ struct Prepared {
     /// A vector the registered definitions refuse (SC7). Decided after the Op id is admitted,
     /// so a retry of a Batch committed before a registration still gets its Ack.
     refused: Option<AppendError>,
+    /// A shipped Batch's BatchStart Seq and commit time, which the writer keeps (CL10).
+    shipped: Option<(u64, u64)>,
+    /// The Primary term the caller appends under, which the writer checks (CL5).
+    primary_term: Option<u64>,
+    /// A Primary term marker's: the role the writer takes with it (CL7).
+    promotes: Option<ReplicaState>,
 }
 
 /// Leads the Op ids of the Batches the engine appends itself (Delete jobs); client Batches
@@ -633,7 +812,66 @@ fn prepare(
         pk_writes,
         job_writes,
         refused,
+        shipped: None,
+        primary_term: None,
+        promotes: None,
     })
+}
+
+/// Checks that `records` are whole Batches from Seq `next_seq` on, and encodes each as `prepare`
+/// does, carrying its Seq and commit time. The payload hash must be the BatchStart's: the
+/// mutations then encode to the frames shipped, so the writer writes those bytes (CL10).
+fn prepare_shipped(records: Vec<LogRecord>, next_seq: u64) -> Result<Vec<Prepared>, AppendError> {
+    let refuse = |reason: String| AppendError::ShipRefused { next_seq, reason };
+    let (mut batches, mut seq) = (Vec::new(), next_seq);
+    let mut records = records.into_iter();
+    while let Some(first) = records.next() {
+        let RecordBody::BatchStart(start) = first.body else {
+            return Err(refuse(format!("Seq {} is not a BatchStart", first.seq)));
+        };
+        if first.seq != seq {
+            return Err(refuse(format!(
+                "a Batch at Seq {} where {seq} is next",
+                first.seq
+            )));
+        }
+        let mut mutations = Vec::new();
+        let commit = loop {
+            let next = seq + 1 + mutations.len() as u64;
+            let Some(r) = records.next() else {
+                return Err(refuse(format!("the Batch at Seq {seq} has no BatchCommit")));
+            };
+            if r.seq != next {
+                return Err(refuse(format!("Seq {} where {next} is next", r.seq)));
+            }
+            match r.body {
+                RecordBody::BatchCommit(c) => break c,
+                RecordBody::BatchStart(_) => {
+                    return Err(refuse(format!("Seq {next} nests a Batch")))
+                }
+                body => mutations.push(body),
+            }
+        };
+        let n = mutations.len();
+        if commit.op_id != start.op_id
+            || commit.actual_count as usize != n
+            || start.expected_count as usize != n
+        {
+            return Err(refuse(format!("the Batch at Seq {seq} is not whole")));
+        }
+        // Delete job records only under the engine's Op ids, as on the Primary Replica.
+        let mut p =
+            prepare(start.op_id, mutations, false, &[]).map_err(|e| refuse(e.to_string()))?;
+        if p.payload_hash != start.payload_hash {
+            return Err(refuse(format!(
+                "the Batch at Seq {seq} fails its payload hash"
+            )));
+        }
+        p.shipped = Some((seq, commit.committed_at_ms));
+        seq += n as u64 + 2;
+        batches.push(p);
+    }
+    Ok(batches)
 }
 
 /// One open Shard's Canonical log. Dropping it stops the writer after the queued Batches.
@@ -685,6 +923,9 @@ impl Shard {
     ) -> Result<Self, LogError> {
         let config = engine.config.clone();
         let slot = engine.register(identity)?;
+        if shard_copy::importing(&*fs, root)? {
+            return Err(LogError::Importing(root.to_owned()));
+        }
         let paths = Paths::new(root);
         let read_chunk = config.pack.block_target_max_bytes as usize;
         // shortcut: the new `docs/` and `docs/segments/` are not dir-synced into their parents;
@@ -931,6 +1172,7 @@ impl Shard {
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
             return Err(AppendError::ReservedOpId);
         }
+        self.shared.check_writes()?;
         let rules = self
             .shared
             .manifests
@@ -1007,15 +1249,30 @@ impl Shard {
         mutations: Vec<RecordBody>,
         wait: Duration,
     ) -> Result<Appended, AppendError> {
+        self.append_within(None, op_id, mutations, wait).await
+    }
+
+    /// [`Self::append_batch_within`], the writer checking `primary_term` if given (CL5).
+    async fn append_within(
+        &self,
+        primary_term: Option<u64>,
+        op_id: Vec<u8>,
+        mutations: Vec<RecordBody>,
+        wait: Duration,
+    ) -> Result<Appended, AppendError> {
         use tokio::time::timeout_at;
         // As `append_batch` prepares it.
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
             return Err(AppendError::ReservedOpId);
         }
+        self.shared.check_writes()?;
         let rules = (self.shared.manifests.current())
             .map(|m| m.schema.vector_rules())
             .unwrap_or_default();
-        let prepared = prepare(op_id, mutations, true, &rules)?;
+        let prepared = Prepared {
+            primary_term,
+            ..prepare(op_id, mutations, true, &rules)?
+        };
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
         let (shared, engine) = (&*self.shared, &self.shared.engine);
         let (seqs, bytes) = (
@@ -1038,6 +1295,88 @@ impl Shard {
         submit(shared, tx, prepared, permits).await
     }
 
+    /// [`Shard::append_batch_within`] under the caller's Primary term: one below this
+    /// Replica's is refused with [`AppendError::StalePrimaryTerm`], nothing appended (CL5). The
+    /// writer checks it again, so a Batch held in backpressure across a new Primary term is
+    /// refused too.
+    pub async fn append_batch_under(
+        &self,
+        primary_term: u64,
+        op_id: Vec<u8>,
+        mutations: Vec<RecordBody>,
+        wait: Duration,
+    ) -> Result<Appended, AppendError> {
+        let current = self.shared.replica().primary_term;
+        if primary_term < current {
+            return Err(AppendError::StalePrimaryTerm {
+                primary_term,
+                current,
+            });
+        }
+        (self.append_within(Some(primary_term), op_id, mutations, wait)).await
+    }
+
+    /// This Replica's role and its Shard's Primary term. A Shard never told them is the
+    /// Primary Replica at Primary term 0.
+    pub fn replica(&self) -> ReplicaState {
+        self.shared.replica()
+    }
+
+    /// Makes this Replica `replica.role` under `replica.primary_term`, durably: the manifest
+    /// keeps both across a restart. A Primary term below the current one is refused with
+    /// [`AppendError::StalePrimaryTerm`] (CL1). The writer takes the change first, behind the
+    /// Batches queued before it: it commits those, then as a Secondary Replica refuses every
+    /// later one, and replies with its last committed Seq `L`, which this returns once the
+    /// manifest is published. After a demotion every acknowledged Batch is at or below `L`, and
+    /// nothing commits past it until the Replica is named the Primary Replica again (CL7).
+    /// Becoming the Primary Replica under a higher Primary term first appends a Batch holding
+    /// only its Primary term marker (clustering design 9.3), with which the writer takes the
+    /// role. `AppendError::Failed` if that append, the writer or the manifest publish failed:
+    /// calling again with the same state is safe.
+    pub async fn set_replica(&self, replica: ReplicaState) -> Result<u64, AppendError> {
+        let current = self.shared.replica();
+        if replica.primary_term < current.primary_term {
+            return Err(AppendError::StalePrimaryTerm {
+                primary_term: replica.primary_term,
+                current: current.primary_term,
+            });
+        }
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        if replica.role == ReplicaRole::PrimaryReplica
+            && replica.primary_term > current.primary_term
+        {
+            // Before the publish: a crash between them leaves the marker under the old state,
+            // and the call made again finds the marker's Op id committed and appends no other.
+            let name = format!("primary-term-{}", replica.primary_term);
+            let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
+            let marker = RecordBody::PrimaryTermMarker {
+                primary_term: replica.primary_term,
+            };
+            let prepared = Prepared {
+                promotes: Some(replica),
+                ..prepare(op_id, vec![marker], true, &[])?
+            };
+            append_prepared(&self.shared, tx, prepared).await?;
+        }
+        // Even when the manifest has it already: a change whose publish failed left the writer
+        // ahead of the manifest.
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        (tx.send(writer::Message::Replica { replica, reply })).map_err(|_| writer_gone())?;
+        let last = rx.await.unwrap_or_else(|_| Err(writer_gone()))?;
+        // A crash from here to the publish reopens under the manifest's state, with the log
+        // ending at `last`: the writer committed nothing past it.
+        let failed = |e: LogError| AppendError::Failed(Arc::new(e));
+        (self.shared.fs.crash_point("replica.fenced")).map_err(|e| failed(e.into()))?;
+        if replica != current {
+            let delta = ManifestDelta {
+                replica: Some(replica),
+                ..Default::default()
+            };
+            self.shared.publish(delta).map_err(failed)?;
+        }
+        Ok(last)
+    }
+
     /// [`Self::append_engine_batch`] that gives up before the writer, as
     /// [`Self::append_batch_within`] does on the ingest bytes budget and the group-commit
     /// backlog. The engine's own Batches never wait on the Ingest throttle.
@@ -1047,6 +1386,7 @@ impl Shard {
         mutations: Vec<RecordBody>,
         wait: Duration,
     ) -> Result<Ack, AppendError> {
+        self.shared.check_writes()?;
         let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
         let prepared = prepare(op_id, mutations, true, &[])?;
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
@@ -1115,6 +1455,68 @@ impl Shard {
             .manifests
             .pin()
             .expect("an open Shard always has a committed manifest")
+    }
+
+    /// Takes `holder`'s durable retention pin on the committed manifest: GC keeps that manifest
+    /// and every file it names, across restarts, until the pin is released (M5). A holder holds
+    /// at most one; a second is a `Conflict`.
+    pub fn take_retention_pin(&self, holder: &str) -> Result<RetentionPin, LogError> {
+        let m = self.shared.publish(ManifestDelta {
+            take_retention_pin: Some((holder.to_owned(), self.shared.clock.now_ms())),
+            ..Default::default()
+        })?;
+        let pin = m.retention_pins.iter().find(|p| p.holder == holder);
+        Ok(pin.expect("the publish took it").clone())
+    }
+
+    /// Releases `holder`'s retention pin, whether or not the holder is still there; one it
+    /// does not hold is a `Conflict`. GC then reclaims what only that pin kept, once the
+    /// manifest before the release is no longer the predecessor (M6).
+    pub fn release_retention_pin(&self, holder: &str) -> Result<(), LogError> {
+        self.shared.publish(ManifestDelta {
+            release_retention_pins: vec![holder.to_owned()],
+            ..Default::default()
+        })?;
+        Ok(())
+    }
+
+    /// Moves `holder`'s retention pin onto the committed manifest, its Seq raised to that
+    /// manifest's last Packed Seq or `through`, whichever is lower, keeping the time it was
+    /// first taken: the Replica it was taken for holds the log through `through` durably, so
+    /// compaction need wait only for the log past it (CL9). The pin's `Some` once moved; `None`,
+    /// publishing nothing, unless a Pack past its Seq ends at or below `through`: compaction
+    /// takes whole Packs, so a rise inside one frees nothing, and a catch-up's every ask would
+    /// wait on a manifest's syncs (thoth-ng-yyyx.87). A `Conflict` if `holder` holds none.
+    pub fn follow_retention_pin(
+        &self,
+        holder: &str,
+        through: u64,
+    ) -> Result<Option<RetentionPin>, LogError> {
+        if !self.retention_pin_rises(holder, through) {
+            return Ok(None);
+        }
+        let m = self.shared.publish(ManifestDelta {
+            follow_retention_pin: Some((holder.to_owned(), through)),
+            ..Default::default()
+        })?;
+        let pin = m.retention_pins.iter().find(|p| p.holder == holder);
+        Ok(Some(pin.expect("the publish moved it").clone()))
+    }
+
+    /// Whether [`Self::follow_retention_pin`] would publish for `holder` and `through` on the
+    /// committed manifest: a Pack past `holder`'s pin ends at or below `through`, or it holds
+    /// none. In memory, publishing nothing.
+    pub fn retention_pin_rises(&self, holder: &str, through: u64) -> bool {
+        let committed = self.pin();
+        let m = committed.manifest();
+        let held = m.retention_pins.iter().find(|p| p.holder == holder);
+        let ended = (m.packs.iter().map(|p| p.last_seq)).filter(|&s| s <= through);
+        held.is_none_or(|p| ended.max().is_some_and(|s| p.seq < s))
+    }
+
+    /// The committed manifest's retention pins.
+    pub fn retention_pins(&self) -> Vec<RetentionPin> {
+        self.shared.view().pin.manifest().retention_pins.clone()
     }
 
     /// Publishes `delta` and moves the readers' view onto the result, as canonical compaction
@@ -1222,6 +1624,105 @@ impl Shard {
     pub fn replay(&self, from_seq: u64, visit: impl FnMut(&LogRecord)) -> Result<(), LogError> {
         self.shared.replay(from_seq, u64::MAX, |_| false, visit)
     }
+
+    /// The frames of the committed records from `from_seq`, a Batch's first Seq, on, as whole
+    /// Batches for a Secondary Replica to append ([`Self::append_shipped`]): through the
+    /// committed Seq, or through the first Batch at whose end the Puts' record bytes reach
+    /// `max_bytes`. Empty past the committed Seq. [`LogError::NotShippable`] if `from_seq`
+    /// starts no Batch or a Seq from it on is gone, dropped by compaction: a retention pin keeps
+    /// every Seq past its own (CL9), so a Replica copied from the pinned manifest always finds
+    /// them. It reads the Pack holding `from_seq` from the block its `.dir` places it in, so a
+    /// catch-up's parts read each Pack about once, not from its start each time
+    /// (thoth-ng-yyyx.81). The frames are the bytes stored, checked by their block's CRC or
+    /// their own, neither decoded nor encoded again (thoth-ng-yyyx.88): a frame is a function
+    /// of its record and Seq (L1), so they are the bytes the records would encode to.
+    pub fn ship_frames(&self, from_seq: u64, max_bytes: u64) -> Result<Vec<u8>, LogError> {
+        let end = self.committed_seq();
+        let (mut frames, mut next, mut bytes, mut full) = (Vec::new(), from_seq, 0, false);
+        let mut refused = None;
+        self.shared.replay_frames_while(from_seq, |f| {
+            if f.seq != next {
+                refused = Some(format!("no record at Seq {next}"));
+                return false;
+            }
+            if f.seq == from_seq && f.kind != RecordKind::BatchStart {
+                refused = Some("it starts no Batch".into());
+                return false;
+            }
+            bytes += f.record_bytes() as u64;
+            full = f.kind == RecordKind::BatchCommit && bytes >= max_bytes;
+            frames.extend_from_slice(f.bytes);
+            next += 1;
+            !full
+        })?;
+        // A compacted tail leaves no later record to show its gap.
+        let last = next.saturating_sub(1);
+        if refused.is_none() && !full && last < end {
+            refused = Some(format!("no record at Seq {}", last + 1));
+        }
+        match refused {
+            Some(reason) => Err(LogError::NotShippable {
+                seq: from_seq,
+                reason,
+            }),
+            None => Ok(frames),
+        }
+    }
+
+    /// [`Self::ship_frames`] decoded, for a caller that appends them in the same process.
+    pub fn ship_log(&self, from_seq: u64, max_bytes: u64) -> Result<Vec<LogRecord>, LogError> {
+        let frames = self.ship_frames(from_seq, max_bytes)?;
+        let (mut records, mut at) = (Vec::new(), 0);
+        while at < frames.len() {
+            let (r, len) =
+                LogRecord::decode(&frames[at..]).map_err(|e| LogError::NotShippable {
+                    seq: from_seq,
+                    reason: format!("a frame does not decode: {e}"),
+                })?;
+            records.push(r);
+            at += len;
+        }
+        Ok(records)
+    }
+
+    /// Appends whole Batches its Primary Replica shipped ([`Self::ship_frames`]) to this Secondary
+    /// Replica's log, as they are: each record at the Seq it carries, the first at
+    /// [`Self::committed_seq`] + 1, as one group under one sync, without Op id admission, the
+    /// Ingest throttle or the ingest budgets. The Operation and PK directories take each Batch
+    /// as the writer takes its own, its Op id with the commit time its BatchCommit carries, so
+    /// lookups and their expiry answer as on the Primary Replica (CL10). Resolves once durable,
+    /// with the committed Seq. [`AppendError::ShipRefused`] appends nothing.
+    pub async fn append_shipped(&self, records: Vec<LogRecord>) -> Result<u64, AppendError> {
+        Ok(self.append_shipped_timed(records).await?.0)
+    }
+
+    /// [`Self::append_shipped`], with where it spent its time.
+    pub async fn append_shipped_timed(
+        &self,
+        records: Vec<LogRecord>,
+    ) -> Result<(u64, ShipTimes), AppendError> {
+        let next_seq = self.committed_seq() + 1;
+        // The only writer of a Secondary Replica's log (CL7); a Primary Replica writes its own.
+        if self.shared.replica().role != ReplicaRole::SecondaryReplica {
+            let reason = "this Replica is not a Secondary Replica".into();
+            return Err(AppendError::ShipRefused { next_seq, reason });
+        }
+        let started = Instant::now();
+        let batches = prepare_shipped(records, next_seq)?;
+        if batches.is_empty() {
+            return Ok((next_seq - 1, ShipTimes::default()));
+        }
+        let sent = Instant::now();
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        tx.send(writer::Message::Ship { batches, reply })
+            .map_err(|_| writer_gone())?;
+        let (seq, mut t) = rx.await.unwrap_or_else(|_| Err(writer_gone()))?;
+        t.checks = sent - started;
+        let served = t.write + t.sync + t.room + t.ops + t.pk + t.commit;
+        t.queued = sent.elapsed().saturating_sub(served);
+        Ok((seq, t))
+    }
 }
 
 /// Admits `prepared` against the Operation directory and hands it to the writer.
@@ -1289,7 +1790,7 @@ async fn submit(
                 prepared,
                 _permits: permits,
             };
-            if tx.send(writer::Message::Batch(request)).is_err() {
+            if tx.send(writer::Message::Batch(Box::new(request))).is_err() {
                 shared.ops.resolve(&op_id, &Err(writer_gone()));
             }
             (rx, false)
@@ -1314,6 +1815,7 @@ impl ShardHandle {
         name: &str,
         mutations: Vec<RecordBody>,
     ) -> Result<Ack, AppendError> {
+        self.shared.check_writes()?;
         let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
         append_prepared(
             &self.shared,
@@ -1332,6 +1834,11 @@ fn writer_gone() -> AppendError {
 
 impl Drop for Shard {
     fn drop(&mut self) {
+        // A compaction run under way stops at its next block, publishing nothing: a close
+        // never waits for a whole run, which takes tens of seconds on a large Shard.
+        if let Some(compactor) = &self.compactor {
+            (compactor.closing).store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // The visibility worker appends through the writer: it stops first.
         drop(self.visibility_stop.take());
         if let Some(thread) = self.visibility_thread.take() {

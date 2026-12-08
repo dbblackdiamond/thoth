@@ -1,7 +1,7 @@
 # The small overlay's config: the base's (../base/thoth-server.yaml) with the engine's pools cut to fit
 # a 512 MiB budget (thoth-bench/config/gate-512m.yaml) and a 64 MiB request budget, so the process
-# stays well inside the pod's 768 MiB. With a 1-CPU limit the engine runs 1 indexing core, 1
-# searching core and 1 rerank reader, and the Server takes 4 searches at once (429 past them).
+# stays well inside the pod's 768 MiB. With a 1-CPU limit the engine runs 1 indexing core, 2
+# searching cores and 1 rerank reader, and the Server takes 8 searches at once (429 past them).
 engine:
   memory:
     engine_budget_bytes: 512Mi

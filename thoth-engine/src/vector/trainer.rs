@@ -7,15 +7,20 @@
 //! Codebook is installed yet, one was lost, the list-count schedule wants more lists, or new
 //! vectors drifted from the installed Codebook's held-out baselines.
 //!
-//! The seam for a catalog: a Codebook is the Collection's, its file the same bytes in every
-//! Shard, so another node could install a version this one trained by `install`; which node
-//! trains, and how versions are agreed across nodes, waits for a catalog.
+//! The seam for a Catalog: a Codebook is the Collection's, its file the same bytes in every
+//! Shard. A pass trains a version from a sample into a file and its BLAKE3 hash without
+//! touching a Shard, then installs that version, file and hash in each Shard as one named
+//! from outside: the halves `VectorIndex::train_version` and `VectorIndex::install_version`
+//! give a trainer on another Node, which samples each Shard by `VectorIndex::sample`. Which
+//! Node trains, and how versions are agreed across Nodes, is the Catalog's (thoth-ng-yyyx.22).
 use super::{
-    kmeans, rowset_entries, sample_size, scheduled_lists, Definition, Sample, VectorError,
+    kmeans, rowset_entries, sample_size, sample_weight, scheduled_lists, Definition, Sample,
+    VectorError,
 };
 use crate::config::VectorConfig;
 use crate::log::{SearchView, Shared};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use thoth_format::Codebook;
@@ -140,6 +145,8 @@ pub(crate) struct Group {
     /// Trainings failed in a row after sampling, and when the next may sample: each failure
     /// doubles the wait, from `vector.trainer_interval` (at least 1 s) up to 64 times it.
     failures: Mutex<(u32, Option<Instant>)>,
+    /// Trainings from samples gathered elsewhere gathering now ([`Self::gathering`]).
+    gathering: AtomicUsize,
 }
 
 /// New vectors' errors against one Codebook version.
@@ -178,7 +185,22 @@ impl Group {
             drift: Mutex::default(),
             gauge,
             failures: Mutex::default(),
+            gathering: AtomicUsize::default(),
         }
+    }
+
+    /// Runs `gather`, a training's gathering of samples under the share it holds: a sample this
+    /// Engine's Shards draw for it meanwhile is in that share already ([`Self::gathering`]).
+    pub fn gather<T>(&self, gather: impl FnOnce() -> T) -> T {
+        self.gathering.fetch_add(1, Ordering::Relaxed);
+        let gathered = gather();
+        self.gathering.fetch_sub(1, Ordering::Relaxed);
+        gathered
+    }
+
+    /// Whether a training of this group gathers samples on this Engine now.
+    pub fn gathering(&self) -> bool {
+        self.gathering.load(Ordering::Relaxed) > 0
     }
 
     pub fn join(&self, d: &Arc<Definition>) {
@@ -246,7 +268,7 @@ impl Group {
     /// measured across the Shards too). A retrain samples every entry, so it fits new vectors
     /// only once they are a fair share of them; and a retrain rebuilds every Segment's lists,
     /// so a quarter bounds the rebuilds a drifting stream causes to about four per entry.
-    fn drifted(&self, cb: &Codebook, entries: u64, v: &VectorConfig) -> bool {
+    pub fn drifted(&self, cb: &Codebook, entries: u64, v: &VectorConfig) -> bool {
         let d = lock(&self.drift);
         d.seen >= entries / 4
             && d.ratio(cb, v.drift_min_vectors.into())
@@ -311,10 +333,7 @@ impl Group {
         // What each Shard can give a sample: its entries, or before any Segment its sealed
         // Packs' records, which stand for its vectors.
         let weights: Vec<u64> = (manifests.iter().zip(&entries))
-            .map(|(m, &e)| match (m, e) {
-                (Some(m), 0) => m.packs.iter().map(|p| p.record_count).sum(),
-                _ => e,
-            })
+            .map(|(m, &e)| m.as_deref().map_or(e, |m| sample_weight(m, e)))
             .collect();
         let held: u64 = weights.iter().sum();
         let crcs = || installed.iter().flatten().map(|c| c.crc());
@@ -332,11 +351,7 @@ impl Group {
         let Some(reason) = reason else {
             return Ok(Maintained::Idle);
         };
-        if let (_, Some(at)) = *lock(&self.failures) {
-            if let Some(wait) = at.checked_duration_since(Instant::now()) {
-                return Err(VectorError::Waiting(wait));
-            }
-        }
+        self.waiting()?;
         let nlist = scheduled_lists(total, v) as usize;
         let rows = sample_size(v.training_sample_vectors);
         let engine = &members[0].1.engine;
@@ -349,21 +364,40 @@ impl Group {
             (&weights, held),
         );
         drop(reservation);
+        self.tried(&trained, v.trainer_interval);
+        trained
+    }
+
+    /// `Waiting` until the wait a failed training set ends ([`Self::tried`]).
+    pub fn waiting(&self) -> Result<(), VectorError> {
+        match *lock(&self.failures) {
+            (_, Some(at)) => match at.checked_duration_since(Instant::now()) {
+                Some(wait) => Err(VectorError::Waiting(wait)),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    /// Counts how a training that held its share ended: a failure makes the next wait
+    /// `interval`, the trainer's (at least 1 s), doubled for each failure in a row up to 64
+    /// times it; a success ends the waits; a stop changes nothing.
+    pub fn tried<T>(&self, trained: &Result<T, VectorError>, interval: Duration) {
         let mut failures = lock(&self.failures);
-        *failures = match &trained {
+        *failures = match trained {
             Ok(_) => (0, None),
             Err(VectorError::Stopped) => *failures,
             Err(_) => {
                 let n = failures.0 + 1;
-                let base = v.trainer_interval.max(Duration::from_secs(1));
+                let base = interval.max(Duration::from_secs(1));
                 (n, Some(Instant::now() + base * (1 << (n - 1).min(6))))
             }
         };
-        trained
     }
 
     /// Samples `members` by `weights`, trains version `max floor + 1` and installs it in every
-    /// Shard still open: the part of a pass that backs off when it fails.
+    /// Shard still open: the part of a pass that backs off when it fails. The training touches
+    /// no Shard and each install checks the file's hash, as across Nodes.
     fn train(
         &self,
         (members, manifests): (Vec<Member>, Vec<Option<Arc<crate::manifest::Manifest>>>),
@@ -398,10 +432,10 @@ impl Group {
         let stores: Vec<_> = members.iter().map(|(d, _)| Arc::clone(&d.store)).collect();
         drop((members, manifests));
         let stop = || stores.iter().all(|s| s.is_closed());
-        let cb = lead.fit(cores, version, nlist, sample, &mut rng, &stop)?;
+        let (file, hash) = lead.train_version(cores, version, nlist, sample, &mut rng, &stop)?;
         let members = self.members();
         for (d, shared) in &members {
-            d.install_in(shared, cb.clone())?;
+            d.install_version(shared, version, &hash, &file)?;
         }
         tracing::info!(
             version,

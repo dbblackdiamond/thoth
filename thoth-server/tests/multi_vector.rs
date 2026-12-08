@@ -9,9 +9,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use thoth_engine::fs::RealFs;
 use thoth_server::coordinator::Coordinator;
-use thoth_server::http;
 
 const DOCUMENTS: u64 = 30;
 const DIMS: usize = 4;
@@ -21,9 +19,7 @@ fn open(dir: &Path) -> (Arc<Coordinator>, Router) {
     let mut config = config(dir);
     config.engine.log.seal_age = Duration::from_millis(100);
     config.engine.log.maintenance_interval = Duration::from_millis(50);
-    let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), &config).unwrap());
-    let router = http::router(Arc::clone(&coordinator));
-    (coordinator, router)
+    common::open(&config)
 }
 
 fn declaration(name: &str, shards: u32) -> Value {

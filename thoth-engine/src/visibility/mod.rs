@@ -22,7 +22,8 @@
 //!   Each chunk counts the keys the job deletes: the Revisions live at S (the `vis` keyspace
 //!   names it now, or holds it as killed after S) that no earlier job deleted.
 //!   Dropping the Shard interrupts a resolve before it appends anything; the reopened Shard
-//!   resumes the job from its applied chunks.
+//!   resumes the job from its applied chunks. Only a Primary Replica's worker resolves (CL7): a
+//!   Secondary Replica's applies the job's records as they arrive in its log.
 //!
 //! Each step stages and syncs its run files, publishes the generation, then applies the `vis`
 //! keyspace with the Seq it reached. On open a keyspace behind the manifest replays forward
@@ -40,7 +41,7 @@ use crate::derived::{DerivedError, DerivedFiles, Staging};
 use crate::fs::FsError;
 use crate::log::{Ack, AppendError, LogError, Shard, ShardHandle, Shared};
 use crate::manifest::{
-    FinishedJob, ManifestDelta, ManifestError, PendingJob, TombstoneRun, TombstoneSet,
+    FinishedJob, ManifestDelta, ManifestError, PendingJob, ReplicaRole, TombstoneRun, TombstoneSet,
     VisibilityState, VISIBILITY_DIR,
 };
 use crate::search::{decode_filter, encode_filter, put_matches, Filter, SearchError, Searcher};
@@ -772,6 +773,8 @@ impl VisibilityWorker {
         let coverage = m.segment_coverage();
         let committed = shared.committed_seq();
         self.job_waited = false;
+        // Only the Primary Replica appends a job's records (CL7); elsewhere they are shipped.
+        let resolves = m.replica.role == ReplicaRole::PrimaryReplica;
         // Before any apply: under steady ingest the log is never all consumed, and the runs
         // piled up, each walked by every search's liveness check (thoth-ng-fotu).
         let limit = self.config.visibility.consolidate_at_runs as usize;
@@ -788,7 +791,7 @@ impl VisibilityWorker {
         if committed > from {
             // Under steady ingest the log is never all consumed: a pending job resolves
             // between apply steps, else every job waits for ingest to stop (ADR-0007).
-            if let Some(job) = m.visibility.pending_jobs.first() {
+            if let Some(job) = m.visibility.pending_jobs.first().filter(|_| resolves) {
                 if self.appended <= from {
                     match self.resolve(h, m, job, stopped)? {
                         VisibilityStep::Waiting { .. } => self.job_waited = true,
@@ -806,7 +809,7 @@ impl VisibilityWorker {
         {
             return self.activate(shared, &m.visibility, coverage);
         }
-        match m.visibility.pending_jobs.first() {
+        match m.visibility.pending_jobs.first().filter(|_| resolves) {
             Some(job) => {
                 let step = self.resolve(h, m, job, stopped)?;
                 self.job_waited = matches!(step, VisibilityStep::Waiting { .. });

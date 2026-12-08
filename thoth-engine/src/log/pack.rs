@@ -14,9 +14,9 @@ use thoth_format::limits::{
     BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, FRAME_HEAD_BYTES, MAX_FRAME_BYTES,
 };
 use thoth_format::{
-    frame_body_crc, whole_frames, BlockDirectory, BlockHeader, DirEntry, FileHeader, FileKind,
-    FormatError, FrameSlot, LogRecord, RecordBody, RecordKind, SealFooter, FRAMES_LAYOUT,
-    NO_PUT_SEQ,
+    frame_body_crc, peek_frame, whole_frames, BlockDirectory, BlockHeader, DirEntry, FileHeader,
+    FileKind, FormatError, FrameSlot, LogRecord, PeekedFrame, RecordBody, RecordKind, SealFooter,
+    FRAMES_LAYOUT, NO_PUT_SEQ,
 };
 
 /// How a Pack's body is laid out, from its header's codec id.
@@ -302,6 +302,8 @@ pub(crate) struct PackBlocks {
     /// An unblocked Pack's reads stop here: the next `.dir` entry after a [`Self::seek`].
     until: u64,
     blocks: u32,
+    /// Read from the first block: no [`Self::seek`], so the footer's counts can be checked.
+    whole: bool,
 }
 
 impl PackBlocks {
@@ -321,6 +323,7 @@ impl PackBlocks {
             end,
             until: end,
             blocks: 0,
+            whole: true,
         })
     }
 
@@ -328,7 +331,8 @@ impl PackBlocks {
     /// count matches the footer's (an unblocked Pack's reads are not its blocks).
     pub fn next_header(&mut self) -> Result<Option<BlockHeader>, LogError> {
         if self.pos >= self.end {
-            if self.layout != Layout::Frames && self.blocks != self.footer.block_count {
+            if self.whole && self.layout != Layout::Frames && self.blocks != self.footer.block_count
+            {
                 return Err(inconsistent(
                     &self.path,
                     "block count disagrees with the footer",
@@ -366,10 +370,12 @@ impl PackBlocks {
     }
 
     /// Moves to the block at `offset`, as a `.dir` entry names it; `until` is the next entry's
-    /// offset (or `u64::MAX`), where an unblocked Pack's block read stops.
+    /// offset (or `u64::MAX`), where an unblocked Pack's block read stops. The blocks before it
+    /// go uncounted, so the footer's counts are no longer checked.
     pub fn seek(&mut self, offset: u64, until: u64) {
         self.pos = offset;
         self.until = until;
+        self.whole = false;
     }
 
     /// Offset of the current block's first frame: past its header in a blocked Pack.
@@ -474,13 +480,15 @@ const READ_AHEAD_BYTES: u64 = 8 << 20;
 
 /// Visits every record of a Pack in order, verifying each block and the footer's counts, and
 /// reads ahead of the blocks it verifies, until `visit` returns false; the rest of that block
-/// is read, not visited.
+/// is read, not visited. From `offset`, a block's ([`seq_offset`]), it visits the records from
+/// that block on, the footer's counts unchecked.
 pub(crate) fn read_pack_while(
     fs: &dyn Fs,
     path: &Path,
+    offset: Option<u64>,
     mut visit: impl FnMut(&LogRecord) -> bool,
 ) -> Result<(), LogError> {
-    read_pack_holding(fs, path, |_| Some(()), |r, _| visit(&r))
+    read_pack_from(fs, path, offset, |_| Some(()), |r, _| visit(&r))
 }
 
 /// [`read_pack_while`], handing `visit` each record by value. Before an oversized block (F11)
@@ -489,11 +497,121 @@ pub(crate) fn read_pack_while(
 pub(crate) fn read_pack_holding<H>(
     fs: &dyn Fs,
     path: &Path,
+    hold: impl FnMut(u64) -> Option<H>,
+    visit: impl FnMut(LogRecord, Option<H>) -> bool,
+) -> Result<(), LogError> {
+    read_pack_from(fs, path, None, hold, visit)
+}
+
+/// The offset of the block of Pack `pack_id` a read starts at to find every record from `seq`
+/// on: the last block its `.dir` lists whose first Put is at or before `seq`, for the blocks
+/// before it hold only Seqs below that Put's. `None` when no block listed is, so the read
+/// starts at the Pack's start.
+pub(crate) fn seq_offset(
+    fs: &dyn Fs,
+    segments: &Path,
+    pack_id: u64,
+    seq: u64,
+) -> Result<Option<u64>, LogError> {
+    let path = dir_path(segments, pack_id);
+    let dir = read_dir(&*fs.open(&path)?, &path)?;
+    Ok(dir.locate(seq).map(|e| e.offset))
+}
+
+fn read_pack_from<H>(
+    fs: &dyn Fs,
+    path: &Path,
+    offset: Option<u64>,
     mut hold: impl FnMut(u64) -> Option<H>,
     mut visit: impl FnMut(LogRecord, Option<H>) -> bool,
 ) -> Result<(), LogError> {
+    read_blocks(fs, path, offset, |blocks, block| {
+        let pos = blocks.pos;
+        let held = if block.is_oversized() {
+            let Some(h) = hold(PackBlocks::read_bytes(&block)) else {
+                return Ok(None);
+            };
+            Some(h)
+        } else {
+            None
+        };
+        let raw = blocks.read(&block)?;
+        let invalid = || {
+            let error = FormatError::Malformed("invalid frame inside a verified block");
+            corrupt(path, pos, error)
+        };
+        // An oversized block is one raw frame (F11): its Put takes the read buffer over, so the
+        // record is held once, not as the block and its decoding (thoth-ng-ds2.69).
+        if block.is_oversized() {
+            let record = LogRecord::decode_owned(raw).map_err(|_| invalid())?;
+            return Ok(visit(record, held).then_some(1));
+        }
+        // Any invalid frame fails the read, so no search after it (ds2.31).
+        let (mut at, mut more, mut records) = (0, true, 0);
+        while at < raw.len() {
+            let (record, len) = LogRecord::decode(&raw[at..]).map_err(|_| invalid())?;
+            records += 1;
+            more = more && visit(record, None);
+            at += len;
+        }
+        Ok(more.then_some(records))
+    })
+}
+
+/// [`read_pack_while`] handing `visit` each frame as stored, unparsed: its block's CRC covers it,
+/// or in an unblocked Pack its own. A part of a Move's catch-up ships these (thoth-ng-yyyx.88).
+pub(crate) fn read_pack_frames(
+    fs: &dyn Fs,
+    path: &Path,
+    offset: Option<u64>,
+    mut visit: impl FnMut(PeekedFrame<'_>) -> bool,
+) -> Result<(), LogError> {
+    read_blocks(fs, path, offset, |blocks, block| {
+        let pos = blocks.pos;
+        visit_frames(&blocks.read(&block)?, path, pos, &mut visit)
+    })
+}
+
+/// Hands `visit` each frame of `raw`, frames at `pos` of `path` whose CRCs passed, their block's
+/// or their own, until it returns false: how many there were, or `None` if it stopped.
+pub(crate) fn visit_frames(
+    raw: &[u8],
+    path: &Path,
+    pos: u64,
+    visit: &mut impl FnMut(PeekedFrame<'_>) -> bool,
+) -> Result<Option<u64>, LogError> {
+    let (mut at, mut frames) = (0, 0);
+    while at < raw.len() {
+        let frame = peek_frame(&raw[at..]).ok_or_else(|| {
+            let error = FormatError::Malformed("invalid frame inside a verified block");
+            corrupt(path, pos, error)
+        })?;
+        if !visit(frame) {
+            return Ok(None);
+        }
+        (at, frames) = (at + frame.bytes.len(), frames + 1);
+    }
+    Ok(Some(frames))
+}
+
+/// Reads the blocks of a Pack in order, from its start or from `offset`, a block's, reading
+/// ahead of them, and hands `block` each one's header and the reader to read it with, until it
+/// returns `None`. Each `Some` counts its block's records, which a read from the start checks
+/// against the footer's.
+fn read_blocks(
+    fs: &dyn Fs,
+    path: &Path,
+    offset: Option<u64>,
+    mut block: impl FnMut(&mut PackBlocks, BlockHeader) -> Result<Option<u64>, LogError>,
+) -> Result<(), LogError> {
     let mut blocks = PackBlocks::open(fs, path)?;
-    let mut more = true;
+    if let Some(offset) = offset {
+        // Past the blocks, a read would end at once, the records from there unvisited.
+        if offset >= blocks.end {
+            return Err(inconsistent(path, "a .dir entry points past the blocks"));
+        }
+        blocks.seek(offset, u64::MAX);
+    }
     let mut records = 0u64;
     let mut advised = blocks.pos;
     loop {
@@ -504,52 +622,15 @@ pub(crate) fn read_pack_holding<H>(
             advised = (blocks.pos + READ_AHEAD_BYTES).min(blocks.end);
             blocks.file.will_need(from, advised - from);
         }
-        let Some(block) = blocks.next_header()? else {
+        let Some(header) = blocks.next_header()? else {
             break;
         };
-        let pos = blocks.pos;
-        let held = if block.is_oversized() {
-            let Some(h) = hold(PackBlocks::read_bytes(&block)) else {
-                return Ok(());
-            };
-            Some(h)
-        } else {
-            None
-        };
-        let raw = blocks.read(&block)?;
-        // An oversized block is one raw frame (F11): its Put takes the read buffer over, so the
-        // record is held once, not as the block and its decoding (thoth-ng-ds2.69).
-        if block.is_oversized() {
-            let Ok(record) = LogRecord::decode_owned(raw) else {
-                let error = FormatError::Malformed("invalid frame inside a verified block");
-                return Err(corrupt(path, pos, error));
-            };
-            records += 1;
-            more = more && visit(record, held);
-            if !more {
-                return Ok(());
-            }
-            continue;
-        }
-        // Any invalid frame fails the read, so no search after it (ds2.31).
-        let mut at = 0;
-        while at < raw.len() {
-            let Ok((record, len)) = LogRecord::decode(&raw[at..]) else {
-                return Err(corrupt(
-                    path,
-                    pos,
-                    FormatError::Malformed("invalid frame inside a verified block"),
-                ));
-            };
-            records += 1;
-            more = more && visit(record, None);
-            at += len;
-        }
-        if !more {
-            return Ok(());
+        match block(&mut blocks, header)? {
+            Some(n) => records += n,
+            None => return Ok(()),
         }
     }
-    if records != blocks.footer.record_count {
+    if blocks.whole && records != blocks.footer.record_count {
         return Err(inconsistent(path, "record count disagrees with the footer"));
     }
     Ok(())

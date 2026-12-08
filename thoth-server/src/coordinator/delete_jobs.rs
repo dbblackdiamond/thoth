@@ -1,9 +1,12 @@
 //! Delete jobs (sections 6.6 and 9.4): one job per Shard, all under the same job id, derived
-//! from the Op id. A Shard's job state is read from its manifest, then from its Operation
-//! directory; the Collection's state is combined from its Shards'.
-use super::{client_op_id, ApiError, Coordinator};
+//! from the Op id, each Shard's op sent to its Primary Replica on whichever Node holds it
+//! (clustering design section 6.4). A Shard's job state is read from its manifest, then from its
+//! Operation directory; the Collection's state is combined from its Shards', a Shard reset since
+//! the submit counted done ([`combine`]) and skipped by a retry ([`lost_at_reset`]).
+use super::{client_op_id, lock, ApiError, Coordinator};
+use crate::catalog::{Catalog, Collection, ShardRange};
 use crate::filter::FilterIn;
-use crate::shard_ops;
+use crate::shard_service::ShardRequest;
 use humantime_serde::re::humantime::format_rfc3339_seconds;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -40,7 +43,7 @@ pub struct DeleteJob {
 
 /// The job id of the Op id: `BLAKE3(op_id)`, first 8 bytes, so a retry names the same job on
 /// every Shard and the engine deduplicates it.
-fn job_id_of(op_id: &[u8]) -> u64 {
+pub(super) fn job_id_of(op_id: &[u8]) -> u64 {
     let hash = blake3::hash(op_id);
     u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes"))
 }
@@ -53,15 +56,36 @@ fn parse_job_id(text: &str) -> Option<u64> {
     u64::from_str_radix(text, 16).ok()
 }
 
+/// Whether Shard `at` lost a job at its reset, given each Shard's state of the job, `None` for a
+/// Shard that does not know it, and the Catalog version that last reset each Shard, if any
+/// ([`ShardRange::reset`]): it was reset and does not know the job, which some Shard knows and no
+/// Shard reset after it knows. A submit made since its reset reaches it before any Shard reset
+/// earlier or never reset ([`submit_order`]), so the job predates its reset and was lost with its
+/// documents: it has nothing left to delete there, and a retry must not run it there, on the
+/// documents ingested again since.
+fn lost_at_reset(shards: &[Option<DeleteJobStatus>], resets: &[Option<u64>], at: usize) -> bool {
+    let later = |j: usize| resets[j] > resets[at] && shards[j].is_some();
+    shards[at].is_none()
+        && resets[at].is_some()
+        && shards.iter().any(Option::is_some)
+        && !(0..shards.len()).any(later)
+}
+
 /// The Collection's state of a job from each Shard's, `None` for a Shard that does not know
-/// it; `None` if no Shard knows it. Aborted if any Shard aborted, completed when all
-/// completed, otherwise pending: a Shard that does not know the job has not run it.
-fn combine(shards: &[Option<DeleteJobStatus>]) -> Option<DeleteJobStatus> {
+/// it, given the Catalog version that last reset each Shard, if any; `None` if no Shard knows
+/// it. Aborted if any Shard aborted, completed when all completed, otherwise pending: a Shard
+/// that does not know the job has not run it, unless it lost it at its reset
+/// ([`lost_at_reset`]), which counts done, deleting none.
+fn combine(shards: &[Option<DeleteJobStatus>], resets: &[Option<u64>]) -> Option<DeleteJobStatus> {
     let known = || shards.iter().flatten();
     known().next()?;
+    let done = |at: usize| match shards[at] {
+        Some(s) => s.state == DeleteJobState::Completed,
+        None => lost_at_reset(shards, resets, at),
+    };
     let state = if known().any(|s| s.state == DeleteJobState::Aborted) {
         DeleteJobState::Aborted
-    } else if (shards.iter()).all(|s| s.is_some_and(|s| s.state == DeleteJobState::Completed)) {
+    } else if (0..shards.len()).all(done) {
         DeleteJobState::Completed
     } else {
         DeleteJobState::Pending
@@ -77,6 +101,20 @@ fn combine(shards: &[Option<DeleteJobStatus>]) -> Option<DeleteJobStatus> {
             _ => known().filter_map(|s| s.finished_at_ms).max(),
         },
     })
+}
+
+/// The order a submit reaches `shards` in: the reset ones first, the latest reset first, then the
+/// others; a reset Shard that does not know a job a Shard after it knows lost it at its reset
+/// ([`lost_at_reset`]).
+fn submit_order(shards: &[ShardRange]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..shards.len()).collect();
+    order.sort_by_key(|&at| Reverse(shards[at].reset));
+    order
+}
+
+/// The Catalog version that last reset each of `c`'s Shards, if any.
+fn resets(c: &Collection) -> Vec<Option<u64>> {
+    c.shards.iter().map(|s| s.reset).collect()
 }
 
 fn view(job_id: u64, s: DeleteJobStatus, filter: Option<FilterIn>) -> DeleteJob {
@@ -95,8 +133,12 @@ fn view(job_id: u64, s: DeleteJobStatus, filter: Option<FilterIn>) -> DeleteJob 
 }
 
 impl Coordinator {
-    /// Starts a Delete job of `filter` on every Shard of the Collection and returns once each
-    /// Shard's command is in its Committed prefix; each Shard's visibility worker runs it.
+    /// Starts a Delete job of `filter` on every Shard of the Collection, at its Primary Replica,
+    /// and returns once each Shard's command is in its Committed prefix; each Shard's visibility
+    /// worker runs it. The reset Shards come first, the latest reset first ([`submit_order`]),
+    /// but for one that lost the job at its reset, which a retry skips ([`lost_at_reset`]). A
+    /// Shard not reached refuses the submit as an unavailable Shard does, leaving the job on the
+    /// Shards before it.
     /// `{"all": true}` matches every document: an empty `and`, which the engine takes under any
     /// filter limits.
     pub async fn submit_delete_job(
@@ -105,55 +147,63 @@ impl Coordinator {
         op_id: Option<Vec<u8>>,
         filter: FilterIn,
     ) -> Result<DeleteJob, ApiError> {
-        let catalog = self.catalog.snapshot();
-        let (c, host) = self.hosted(&catalog, tenant, collection)?;
+        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
+        let c = self.active(&catalog, tenant, collection)?;
         let filter = match filter {
             FilterIn::All(true) => Filter::And(vec![]),
             FilterIn::All(false) => {
                 return Err(ApiError::InvalidRequest("`all` takes only `true`".into()))
             }
             filter => {
-                let field_id = |name: &str| {
-                    (c.fields
-                        .contains_key(name)
-                        .then(|| host.fields.id(name))
-                        .flatten())
-                    .ok_or_else(|| {
-                        ApiError::InvalidRequest(format!("field `{name}` is not declared"))
-                    })
-                };
+                // The field ids a write encodes with, on a Node holding none of the Shards too.
+                let codec = self.codec(c)?;
+                let field_id = |name: &str| codec.declared(name).map(|(id, _)| id);
                 filter.to_filter(&field_id, &self.engine_config.text_index)?
             }
         };
         let job_id = job_id_of(&client_op_id(op_id)?);
+        // The cap is the Collection's: the distinct jobs pending on its Shards, on every Node.
         // shortcut: counts the jobs the manifests hold, so a burst of submits faster than the
         // visibility workers consume them passes the cap; count submitted ones too if the cap
         // must be exact.
         let mut pending = HashSet::new();
-        for shard in &host.shards {
-            let pin = shard.shard.pin();
-            pending.extend(
-                pin.manifest()
-                    .visibility
-                    .pending_jobs
-                    .iter()
-                    .map(|j| j.job_id),
-            );
+        for at in 0..c.shards.len() {
+            let request = |shard, primary_term| ShardRequest::PendingDeleteJobs {
+                shard,
+                primary_term,
+            };
+            let answer = self.on_primary(&catalog, c, at, start, request).await?;
+            pending.extend(answer.pending_delete_jobs()?);
         }
         let max = self.server.max_pending_delete_jobs;
         if !pending.contains(&job_id) && pending.len() >= max {
             return Err(ApiError::PendingJobs(max));
         }
+        // Who knows the job, as its state reads it: finished and unconsumed commands too, which
+        // the pending ids leave out; a reset Shard that lost it is skipped.
+        let (known, resets) = (
+            self.job_states(&catalog, c, job_id, start).await?,
+            resets(c),
+        );
         // The ingest wait bounds the whole submit, not each Shard's. A Shard that refuses
         // leaves the job on the Shards before it; a retry with the same Op id converges.
         let deadline = Instant::now() + self.server.ingest_wait;
         // shortcut: one Shard after the other, a commit wait each, so up to 32 waits at the
         // default ceiling; submit them together if submits under load prove slow.
-        for (at, shard) in host.shards.iter().enumerate() {
+        let order = submit_order(&c.shards).into_iter();
+        for at in order.filter(|&at| !lost_at_reset(&known, &resets, at)) {
             let wait = deadline.saturating_duration_since(Instant::now());
-            let submitted =
-                shard_ops::submit_delete_job(shard, &self.engine_config, job_id, &filter, wait);
-            submitted.await.map_err(|e| self.failed(c, at, e))?;
+            let filter = filter.clone();
+            let request = |shard, primary_term| ShardRequest::SubmitDeleteJob {
+                shard,
+                primary_term,
+                job_id,
+                filter,
+                wait,
+            };
+            self.on_primary(&catalog, c, at, start, request)
+                .await?
+                .submitted()?;
         }
         let pending = DeleteJobStatus {
             state: DeleteJobState::Pending,
@@ -170,24 +220,36 @@ impl Coordinator {
         (tenant, collection): (&str, &str),
         job_id: &str,
     ) -> Result<DeleteJob, ApiError> {
-        let catalog = self.catalog.snapshot();
-        let (c, host) = self.hosted(&catalog, tenant, collection)?;
+        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
+        let c = self.active(&catalog, tenant, collection)?;
         let not_found = || ApiError::NotFound(format!("no Delete job `{job_id}`"));
         let id = parse_job_id(job_id).ok_or_else(not_found)?;
-        // Reads each Shard's Operation directory: blocking.
-        let read = tokio::task::spawn_blocking(move || {
-            let states = host
-                .shards
-                .iter()
-                .map(|s| shard_ops::delete_job_state(s, id));
-            states.collect::<Vec<_>>()
-        });
+        let shards = self.job_states(&catalog, c, id, start).await?;
+        let combined = combine(&shards, &resets(c)).ok_or_else(not_found)?;
+        Ok(view(id, combined, None))
+    }
+
+    /// Each of `c`'s Shards' state of job `job_id`, `None` for one that does not know it, read
+    /// for a request begun at `start`: the Shards one after the other, all within one bound
+    /// ([`Coordinator::on_primary`]).
+    async fn job_states(
+        &self,
+        catalog: &Catalog,
+        c: &Collection,
+        job_id: u64,
+        start: Instant,
+    ) -> Result<Vec<Option<DeleteJobStatus>>, ApiError> {
         let mut shards = Vec::new();
-        let read = read.await.map_err(|e| ApiError::Internal(e.to_string()))?;
-        for (at, state) in read.into_iter().enumerate() {
-            shards.push(state.map_err(|e| self.failed(c, at, e))?);
+        for at in 0..c.shards.len() {
+            let request = |shard, primary_term| ShardRequest::DeleteJobState {
+                shard,
+                primary_term,
+                job_id,
+            };
+            let answer = self.on_primary(catalog, c, at, start, request).await?;
+            shards.push(answer.delete_job_state()?);
         }
-        Ok(view(id, combine(&shards).ok_or_else(not_found)?, None))
+        Ok(shards)
     }
 
     /// The pending Delete jobs, each with its filter, then the most recently finished, the most
@@ -197,16 +259,24 @@ impl Coordinator {
         &self,
         (tenant, collection): (&str, &str),
     ) -> Result<Vec<DeleteJob>, ApiError> {
-        let catalog = self.catalog.snapshot();
-        let (_, host) = self.hosted(&catalog, tenant, collection)?;
+        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
+        let c = self.active(&catalog, tenant, collection)?;
         // Each job, in the order first seen, with its state on each Shard and its encoded
         // filter if a Shard has it pending.
         let mut jobs = Vec::new();
         let mut index = HashMap::new();
-        for (at, shard) in host.shards.iter().enumerate() {
-            for job in shard_ops::delete_jobs(shard) {
+        for at in 0..c.shards.len() {
+            let request = |shard, primary_term| ShardRequest::DeleteJobs {
+                shard,
+                primary_term,
+            };
+            let listed = self
+                .on_primary(&catalog, c, at, start, request)
+                .await?
+                .delete_jobs()?;
+            for job in listed {
                 let i = *index.entry(job.job_id).or_insert_with(|| {
-                    jobs.push((job.job_id, vec![None; host.shards.len()], None));
+                    jobs.push((job.job_id, vec![None; c.shards.len()], None));
                     jobs.len() - 1
                 });
                 jobs[i].1[at] = Some(job.status);
@@ -214,14 +284,18 @@ impl Coordinator {
             }
         }
         let limits = &self.engine_config.text_index;
-        let name = |id: u16| {
-            host.fields
-                .name(id)
-                .unwrap_or_else(|| format!("field {id}"))
+        // The field dictionary, dropped fields included: this Node's copy, or the Catalog's on a
+        // Node holding none of the Shards.
+        let names = match lock(&self.hosts).get(&c.id) {
+            Some(host) => host.fields.names(),
+            None => c.field_names(),
         };
-        let (mut listed, mut finished) = (Vec::new(), Vec::new());
+        let name = |id: u16| {
+            (names.get(usize::from(id)).cloned()).unwrap_or_else(|| format!("field {id}"))
+        };
+        let (mut listed, mut finished, resets) = (Vec::new(), Vec::new(), resets(c));
         for (id, shards, predicate) in jobs {
-            let status = combine(&shards).expect("a listed job is known");
+            let status = combine(&shards, &resets).expect("a listed job is known");
             if status.state != DeleteJobState::Pending {
                 finished.push((id, status));
                 continue;
@@ -256,13 +330,14 @@ mod tests {
     fn the_collections_state_combines_its_shards_states() {
         use DeleteJobState::*;
         let done = |r, at| Some(status(Completed, r, Some(at)));
-        assert_eq!(combine(&[None, None]), None);
-        let all = combine(&[done(2, 10), done(3, 30), done(0, 20)]).unwrap();
+        let never = [None; 3];
+        assert_eq!(combine(&[None, None], &never[..2]), None);
+        let all = combine(&[done(2, 10), done(3, 30), done(0, 20)], &never).unwrap();
         assert_eq!(all, status(Completed, 5, Some(30)));
         let part = [done(2, 10), Some(status(Pending, 1, None)), None];
-        assert_eq!(combine(&part).unwrap(), status(Pending, 3, None));
+        assert_eq!(combine(&part, &never).unwrap(), status(Pending, 3, None));
         assert_eq!(
-            combine(&[done(2, 10), None]).unwrap(),
+            combine(&[done(2, 10), None], &never[..2]).unwrap(),
             status(Pending, 2, None)
         );
         let aborted = DeleteJobStatus {
@@ -270,9 +345,49 @@ mod tests {
             resolved: None,
             finished_at_ms: Some(40),
         };
-        let one_aborted = combine(&[done(2, 50), Some(aborted), None]).unwrap();
+        let one_aborted = combine(&[done(2, 50), Some(aborted), None], &never).unwrap();
         assert_eq!((one_aborted.state, one_aborted.resolved), (Aborted, None));
         assert_eq!(one_aborted.finished_at_ms, Some(50));
+    }
+
+    #[test]
+    fn a_reset_shard_that_does_not_know_a_job_counts_done_deleting_none_unless_a_shard_reset_after_it_knows_it(
+    ) {
+        use DeleteJobState::*;
+        let done = |r, at| Some(status(Completed, r, Some(at)));
+        // The third Shard, reset at version 7, does not know a job the others completed: the
+        // job is completed, counting none of its documents.
+        let reset = [None, None, Some(7)];
+        let job = combine(&[done(2, 10), done(3, 30), None], &reset).unwrap();
+        assert_eq!(job, status(Completed, 5, Some(30)));
+        let pending = [done(2, 10), Some(status(Pending, 1, None)), None];
+        assert_eq!(combine(&pending, &reset).unwrap(), status(Pending, 3, None));
+        assert_eq!(combine(&[None, None, None], &reset), None);
+        // The second, reset at 9 after the third: a job the second knows was submitted after
+        // both resets, so the third, which does not know it, has not run it.
+        let resets = [None, Some(9), Some(7)];
+        let after = combine(&[done(2, 10), done(1, 40), None], &resets).unwrap();
+        assert_eq!(after, status(Pending, 3, None));
+        // One the third knows and the second does not predates the second's reset.
+        let before = combine(&[done(2, 10), None, done(1, 40)], &resets).unwrap();
+        assert_eq!(before, status(Completed, 3, Some(40)));
+        // A retry skips the Shards that lost the job at their reset, the same rule: the second
+        // there, none for a job the second knows or no Shard knows.
+        let skipped = |known: &[Option<DeleteJobStatus>]| -> Vec<usize> {
+            (0..3)
+                .filter(|&at| lost_at_reset(known, &resets, at))
+                .collect()
+        };
+        assert_eq!(skipped(&[done(2, 10), None, done(1, 40)]), [1]);
+        assert!(skipped(&[None, done(1, 40), None]).is_empty());
+        assert!(skipped(&[None; 3]).is_empty());
+        // A submit reaches them in that order: the second, the third, then the first.
+        let mut shards = crate::catalog::shard_ranges(3);
+        for (s, reset) in shards.iter_mut().zip(resets) {
+            s.reset = reset;
+        }
+        assert_eq!(submit_order(&shards), [1, 2, 0]);
+        assert_eq!(submit_order(&crate::catalog::shard_ranges(3)), [0, 1, 2]);
     }
 
     #[test]

@@ -6,11 +6,13 @@
 use super::compaction::CompactionPool;
 use super::metrics::{names, Budget};
 use super::read::Caches;
+use super::shard_copy::ShardImport;
 use super::{LogError, Shard, ShardIdentity};
 use crate::clock::Clock;
 use crate::config::{EngineConfig, Pool};
 use crate::cores::Cores;
 use crate::fs::Fs;
+use crate::manifest::Manifest;
 use crate::readers::Readers;
 use crate::telemetry::POOL_BYTES;
 use fjall::config::PartitioningPolicy;
@@ -119,7 +121,8 @@ pub(crate) struct EngineInner {
     /// Every Shard's ingest throttle shares its capacity estimate through it (ADR-0007).
     pub backlogged: Arc<super::throttle::Backlogged>,
     open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
-    /// Identities whose keyspaces were removed, keyed by [`dropped_key`]: never opened again.
+    /// Identities whose keyspaces were removed, keyed by [`dropped_key`], each [`FOR_GOOD`],
+    /// never claimed again, or [`RETIRED`], claimed again by an import only.
     dropped: Keyspace,
     stalled: Mutex<f64>,
     /// Held across a budget rotation: two writers over budget at once would both pick the
@@ -217,29 +220,40 @@ impl Engine {
 
     /// Removes a closed Shard's `ops`, `pk` and `vis` keyspaces from the Database, for
     /// dropping it; its files are the caller's. It first marks the identity dropped, durably and
-    /// for good: opening it again, in this Engine or after a restart, fails with
+    /// for good: opening or importing it again, in this Engine or after a restart, fails with
     /// [`LogError::Dropped`]. Keyspaces already gone are skipped, so a drop interrupted at any
     /// step can call it again. Refused with [`LogError::AlreadyOpen`] while the identity is open
     /// in this Engine, and then nothing is marked.
     pub fn remove_shard_keyspaces(&self, identity: ShardIdentity) -> Result<(), LogError> {
-        let inner = &self.inner;
-        // Held throughout, so a `register` cannot claim the identity between check and removal.
-        let open = inner.lock_open();
+        self.inner.remove_keyspaces(identity, FOR_GOOD)
+    }
+
+    /// [`Self::remove_shard_keyspaces`] for a Replica that leaves this Engine and may be copied
+    /// back: its mark refuses an open as a drop's does, until an import claims the identity
+    /// again ([`Self::import_shard`]) and clears what a removal cut short left. A mark for good
+    /// stays so.
+    pub fn retire_shard_keyspaces(&self, identity: ShardIdentity) -> Result<(), LogError> {
+        self.inner.remove_keyspaces(identity, RETIRED)
+    }
+
+    /// Whether `identity` was retired here ([`Self::retire_shard_keyspaces`]) and no import has
+    /// claimed it since: what its removal left is not a Shard.
+    pub fn retired(&self, identity: ShardIdentity) -> Result<bool, LogError> {
+        self.inner.retired(identity)
+    }
+
+    /// Lifts the mark of an identity retired here ([`Self::retire_shard_keyspaces`]), so that
+    /// a Shard opens empty in its place: what a removal cut short left of its keyspaces is
+    /// removed, then the mark, durably. Its files are the caller's, removed first. A mark for
+    /// good stays. Refused with [`LogError::AlreadyOpen`] while the identity is open.
+    pub fn unretire_shard(&self, identity: ShardIdentity) -> Result<(), LogError> {
+        let open = self.inner.lock_open();
         if open.contains_key(&identity) {
             return Err(LogError::AlreadyOpen(identity));
         }
-        inner.dropped.insert(dropped_key(identity), [])?;
-        // The journal is persisted by hand (`manual_journal_persist`): the mark must be on disk
-        // before any keyspace goes, or a crash between could let the identity open empty.
-        inner.db.persist(PersistMode::SyncAll)?;
-        // Flushed to a table, so its memtable does not pin old journals.
-        let _ = inner.dropped.rotate_memtable();
-        for directory in ["ops", "pk", "vis"] {
-            let name = identity.keyspace_name(directory);
-            if inner.db.keyspace_exists(&name) {
-                let handle = inner.db.keyspace(&name, KeyspaceCreateOptions::default)?;
-                inner.db.delete_keyspace(handle)?;
-            }
+        if self.inner.retired(identity)? {
+            self.inner.delete_keyspaces(identity)?;
+            self.inner.unretire(identity)?;
         }
         Ok(())
     }
@@ -256,7 +270,24 @@ impl Engine {
     pub fn backlog_queued(&self) -> u64 {
         self.inner.backlog.queued()
     }
+
+    /// Starts importing the Shard `manifest` names at `root`, from a [`super::ShardExport`] of
+    /// another Engine's Replica of it (clustering design 8.1): see [`ShardImport`].
+    pub fn import_shard(
+        &self,
+        fs: Arc<dyn Fs>,
+        root: &Path,
+        manifest: Manifest,
+        through: u64,
+    ) -> Result<ShardImport, LogError> {
+        ShardImport::begin(Arc::clone(&self.inner), fs, root, manifest, through)
+    }
 }
+
+/// The `dropped` keyspace's mark of an identity a drop removed: never claimed again.
+const FOR_GOOD: &[u8] = &[];
+/// The mark of an identity a retire removed: claimed again by an import only.
+const RETIRED: &[u8] = &[1];
 
 /// `identity`'s key in the Engine's `dropped` keyspace: 28 bytes, big-endian.
 fn dropped_key(identity: ShardIdentity) -> Vec<u8> {
@@ -402,7 +433,7 @@ fn resident_bytes() -> i64 {
 
 /// Registers an open Shard's keyspaces with its Engine; dropping it unregisters them.
 pub(crate) struct Slot {
-    engine: Arc<EngineInner>,
+    pub engine: Arc<EngineInner>,
     pub identity: ShardIdentity,
     pub keyspaces: Keyspaces,
     /// Leads the Shard's keys in the Engine's caches.
@@ -429,16 +460,75 @@ impl EngineInner {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Removes `identity`'s keyspaces; those already gone are skipped.
+    fn delete_keyspaces(&self, identity: ShardIdentity) -> Result<(), LogError> {
+        for directory in ["ops", "pk", "vis"] {
+            let name = identity.keyspace_name(directory);
+            if self.db.keyspace_exists(&name) {
+                let handle = self.db.keyspace(&name, KeyspaceCreateOptions::default)?;
+                self.db.delete_keyspace(handle)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks `identity` removed with `mark`, durably, unless it is marked for good already,
+    /// then removes its keyspaces; refused while it is open.
+    fn remove_keyspaces(&self, identity: ShardIdentity, mark: &[u8]) -> Result<(), LogError> {
+        // Held throughout, so a `register` cannot claim the identity between check and removal.
+        let open = self.lock_open();
+        if open.contains_key(&identity) {
+            return Err(LogError::AlreadyOpen(identity));
+        }
+        let key = dropped_key(identity);
+        if mark == FOR_GOOD || self.dropped.get(&key)?.is_none() {
+            self.dropped.insert(key, mark)?;
+            // The journal is persisted by hand (`manual_journal_persist`): the mark must be on
+            // disk before any keyspace goes, or a crash between could let the identity open empty.
+            self.db.persist(PersistMode::SyncAll)?;
+            // Flushed to a table, so its memtable does not pin old journals.
+            let _ = self.dropped.rotate_memtable();
+        }
+        self.delete_keyspaces(identity)
+    }
+
+    /// Whether `identity` is marked [`RETIRED`].
+    pub fn retired(&self, identity: ShardIdentity) -> Result<bool, LogError> {
+        let mark = self.dropped.get(dropped_key(identity))?;
+        Ok(mark.is_some_and(|m| *m == *RETIRED))
+    }
+
+    /// Lifts `identity`'s [`RETIRED`] mark, durably: for an import, once the Shard directory's
+    /// marker refuses an open in its place. A mark for good stays.
+    pub fn unretire(&self, identity: ShardIdentity) -> Result<(), LogError> {
+        if self.retired(identity)? {
+            self.dropped.remove(dropped_key(identity))?;
+            self.db.persist(PersistMode::SyncAll)?;
+        }
+        Ok(())
+    }
+
     /// Creates or opens `identity`'s keyspaces and claims them for one Shard.
     pub fn register(self: &Arc<Self>, identity: ShardIdentity) -> Result<Slot, LogError> {
+        self.claim(identity, false)
+    }
+
+    /// [`Self::register`], first removing `identity`'s keyspaces if `clear`: an import starts
+    /// over on what an interrupted one or a retired Replica left, in keyspaces created empty,
+    /// and claims a [`RETIRED`] identity, which nothing else claims.
+    pub fn claim(self: &Arc<Self>, identity: ShardIdentity, clear: bool) -> Result<Slot, LogError> {
         // Taken before the keyspaces are opened: `remove_shard_keyspaces` holds it too, so an
         // open racing a drop either fails or claims the keyspaces before they can be removed.
         let mut open = self.lock_open();
-        if self.dropped.contains_key(dropped_key(identity))? {
+        let mark = self.dropped.get(dropped_key(identity))?;
+        if mark.is_some_and(|m| !(clear && *m == *RETIRED)) {
             return Err(LogError::Dropped(identity));
         }
         if open.contains_key(&identity) {
             return Err(LogError::AlreadyOpen(identity));
+        }
+        if clear {
+            self.delete_keyspaces(identity)?;
         }
         let ops_memtable = self.config.memory.op_cache_bytes / 2;
         let pk_memtable = self.config.memory.memtable_bytes;
