@@ -1,13 +1,13 @@
 # Benchmarking Results
 
-The purpose of this document is to showcase the performance of the `thoth` database during
-ingestion and retrieval on a single node with a medium sized corpus of data, i.e. 10M
-documents. These results can be used to inform potential sizing for single node operations. 
+These benchmarks measure ingestion and search on a single `thoth` Server with 10M and 40M
+MS MARCO v2 documents. The 10M baseline appears first, followed by the
+[40M results](#40m-documents).
 
-To gain a deeper understanding of why each workload behaves as it does, see `docs/workload-sensitivities.md`. 
-For how the benchmarks run, see `docs/benchmark-msmarco-api.md`. The scripts that ran this session are in
-`thoth-bench/scripts/droplet-session/`, and `analyze.py` there prints every table below from
-the raw results. The raw results are not in the repository.
+The [API benchmark guide](benchmark-msmarco-api.md) describes the workloads, and
+[Workload sensitivities](workload-sensitivities.md) explains how they respond to configuration
+changes. The scripts in `thoth-bench/scripts/droplet-session/` run the sessions and summarize
+the results.
 
 ## Setup
 
@@ -322,10 +322,8 @@ calls `scan_share`, which the compiler inlined, so perf charges that scan to the
 - **perf itself slowed the 4-Shard run.** Its p99 was 78 ms under perf, against 30 ms
 without.
 
-## What was not measured
+## Limits of the 10M baseline
 
-- **More than 10M documents.** The engine-level soaks reach 40M; see
-`docs/workload-sensitivities.md`.
 - **Retrieval quality** (MRR@10, nDCG). It does not depend on hardware, and it comes from the
 engine-level relevance harness (`docs/benchmark-msmarco-api.md` section 0).
 - **Filtered search on its own.** The ingest runs' search mix is a quarter filtered, but the
@@ -344,3 +342,142 @@ writes on each.
 block I showed two hosts of one type differing by much more.
 - **More than one Collection or Tenant at once, and more than one Node.** Clustering is not
 built.
+
+## 40M documents
+
+Droplet session 4 ran on December 7–8, 2026 UTC at `cffc70b`. The Server had 16 vCPUs
+(Xeon Platinum 8358), 64 GB RAM, and 480 GiB of local disk capacity. A 4-vCPU client drove
+the Server over the private network. Both droplets ran Ubuntu 24.04 with Linux 6.8.
+All 33 steps exited successfully, and the workstation copy matched the 440-file manifest.
+
+The 40M set uses a new nested sample of MS MARCO v2 and 1,024-dimensional vectors from
+the same `mxbai-embed-large-v1` model as the 10M baseline. The 1M smoke test uses a prefix
+of that new sample.
+Each 40M Collection exceeds the Server's RAM. The main search sweeps keep the page cache
+between steps, and the deployment-profile tests drop it before each profile.
+See the [40M benchmark runbook](benchmark-runbook-40m.md).
+
+### Ingest and searchability at 40M
+
+The ingest workload uses six clients sending batches of 2,000 documents. Peak indexing lag
+is the largest five-second sample for any individual Shard during the run.
+
+| Run | Shards | Documents | Acknowledged in | Docs/s | Searchable after last ack | 429 retries | Peak indexing lag |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Smoke | 1 | 1,000,000 | 16.3 s | 61,448 | 5.8 s | 0 | 7.3 s |
+| Ingest alone | 1 | 40,000,000 | 42.1 min | 15,839 | 13.1 s | 1,855 | 62.1 s |
+| Ingest alone | 4 | 40,000,000 | 28.2 min | 23,643 | 15.7 s | 1,157 | 126.1 s |
+| Ingest with hybrid search | 4 | 40,000,000 | 29.2 min | 22,800 | 11.1 s | 1,423 | 141.0 s |
+
+Four Shards ingested 49% more documents per second than one Shard at 40M, up from 12.5% at
+10M. After the last acknowledgement, indexing took 13 to 16 seconds on the 40M ingest-only
+runs, compared with 8 to 9 seconds at 10M. The settled 40M Collections had 16 Segments on
+one Shard and 32 on four Shards, up from 7 and 25 at 10M.
+
+### Search under load at 40M
+
+Each cell gives successful searches per second and p50 / p99 latency. Latency includes
+time spent waiting on 429 retries. An asterisk marks levels with 429 responses.
+
+| Mode | Users | 1 Shard: rate, p50 / p99 | 4 Shards: rate, p50 / p99 |
+|---|---:|---|---|
+| BM25 | 25 | 25.0/s, 5.3 / 24.0 ms | 25.0/s, 5.8 / 26.6 ms |
+| BM25 | 50 | 49.9/s, 4.3 / 21.7 ms | 50.0/s, 5.2 / 27.6 ms |
+| BM25 | 100 | 99.9/s, 3.9 / 23.1 ms | 99.9/s, 5.1 / 28.9 ms |
+| BM25 | 200 | 199.8/s, 6.2 / 36.7 ms | 199.8/s, 8.9 / 48.3 ms |
+| BM25 | 400 | 343.9/s\*, 132 ms / 4.12 s | 296.5/s\*, 168 ms / 5.29 s |
+| BM25 | 800 | 343.9/s\*, 223 ms / 14.23 s | 298.7/s\*, 273 ms / 16.22 s |
+| Vector | 25 | 25.0/s, 11.7 / 14.1 ms | 25.0/s, 11.2 / 14.0 ms |
+| Vector | 50 | 50.0/s, 8.9 / 12.6 ms | 49.9/s, 9.6 / 12.8 ms |
+| Vector | 100 | 99.9/s, 9.1 / 15.5 ms | 99.9/s, 10.0 / 17.8 ms |
+| Vector | 200 | 199.8/s, 19.9 / 36.1 ms | 199.7/s, 44.0 / 70.3 ms |
+| Vector | 400 | 219.8/s\*, 227 ms / 9.22 s | 204.1/s\*, 318 ms / 10.25 s |
+| Vector | 800 | 217.9/s\*, 1.21 / 22.26 s | 201.7/s\*, 1.16 / 24.38 s |
+| Hybrid | 25 | 25.0/s, 10.6 / 26.7 ms | 25.0/s, 12.7 / 32.3 ms |
+| Hybrid | 50 | 49.9/s, 10.3 / 29.0 ms | 49.9/s, 12.8 / 36.9 ms |
+| Hybrid | 100 | 99.9/s, 14.7 / 51.0 ms | 99.9/s, 24.2 / 80.0 ms |
+| Hybrid | 200 | 131.6/s\*, 376 ms / 5.51 s | 118.7/s\*, 420 ms / 5.41 s |
+| Hybrid | 400 | 129.6/s\*, 621 ms / 19.38 s | 119.2/s\*, 610 ms / 20.44 s |
+| Hybrid | 800 | 129.5/s\*, 1.37 / 36.40 s | 117.9/s\*, 1.42 / 40.44 s |
+
+At 10M, both shard layouts sustained 200 hybrid searches/s with p99 latencies of 17.3 and
+30.4 ms. At the same offered load at 40M, both used about 14.5 Server CPU cores, returned
+429s, and had p99 latencies above 5 seconds. BM25 and vector still kept up at 200 users,
+with higher latency than at 10M.
+
+### Recall and probe width at 40M
+
+Recall@10 uses the exact inner-product top 10 for all 3,903 dev queries. The throughput,
+latency, and CPU columns come from a separate vector sweep at 100 users.
+
+| `nprobe` | 1 Shard recall@10 | 4 Shards recall@10 | 1 Shard: rate, p50 / p99 | 4 Shards: rate, p50 / p99 | CPU ms/search, 1 / 4 Shards |
+|---:|---:|---:|---|---|---:|
+| 32 | 0.9138 | 0.9118 | 99.9/s, 5.9 / 9.2 ms | 99.9/s, 6.6 / 10.5 ms | 30.0 / 35.2 |
+| 64 | 0.9452 | 0.9426 | 99.9/s, 7.3 / 12.6 ms | 99.9/s, 8.2 / 13.6 ms | 44.4 / 50.0 |
+| 128 | 0.9663 | 0.9635 | 99.9/s, 14.1 / 29.3 ms | 99.8/s, 23.4 / 43.8 ms | 70.0 / 78.4 |
+| 256 | 0.9799 | 0.9769 | 99.9/s, 59.1 / 123.4 ms | 99.8/s, 68.6 / 145.3 ms | 132.4 / 143.1 |
+| 512 | 0.9880 | 0.9843 | 60.2/s, 620 ms / 8.84 s | 56.4/s, 820 ms / 11.91 s | 258.0 / 271.7 |
+
+Doubling `nprobe` from 128 to 256 raised recall by 1.3 to 1.4 percentage points and nearly
+doubled CPU time per search. At 512 probes, both layouts saturated at 100 users. On the
+1M smoke test, the default probe width reached 0.9831 recall@10.
+
+### Deployment profiles and CPU scaling at 40M
+
+Each deployment profile starts with a cold page cache on the four-Shard Collection.
+Each cell gives successful searches per second and p50 / p99 latency for hybrid search.
+
+| Profile | 50 users | 100 users | 150 users | 200 users |
+|---|---|---|---|---|
+| 64 GB host, 16 vCPUs | 49.9/s, 22.3 / 64.9 ms | 99.9/s, 34.2 / 108.6 ms | 115.4/s, 394 ms / 3.54 s | 112.3/s, 476 ms / 6.28 s |
+| Kubernetes pod, 8 CPUs and 8 GiB | 43.6/s, 455 ms / 4.32 s | 44.7/s, 598 ms / 12.53 s | 43.7/s, 693 ms / 24.34 s | 43.1/s, 756 ms / 25.71 s |
+| 6 GiB host, 4 CPUs | 12.2/s, 387 ms / 27.31 s | 12.4/s, 413 ms / 41.54 s | 11.6/s, 412 ms / 53.41 s | 11.5/s, 415 ms / 63.46 s |
+
+At 100 users, the two memory-capped profiles read about 125 and 133 MB/s from disk,
+compared with 17 MB/s on the 64 GB host. Host I/O pressure (PSI `some`) was 9.4% and 15.3%
+under the memory caps, compared with 1.4% on the 64 GB host. The pod profile uses the
+64 MiB block cache, which reached 100 searches/s with a 27 ms p99 at 10M.
+
+The separate CPU-quota tests use warm caches and the 16 GiB engine budget. Sustained rates
+are the highest tested without 429s. Peak rates include overloaded levels.
+
+| CPU quota | 1 Shard sustained, p99 | 1 Shard peak | 4 Shards sustained, p99 | 4 Shards peak |
+|---:|---|---:|---|---:|
+| 4 | 47.9/s, 198.5 ms | 53.0/s | 24.0/s, 202.7 ms | 44.3/s |
+| 8 | 47.9/s, 49.4 ms | 89.3/s | 47.9/s, 98.5 ms | 78.1/s |
+| 16 | 95.9/s, 92.2 ms | 130.3/s | 95.8/s, 193.7 ms | 114.0/s |
+
+### Ingest and search together at 40M
+
+In the four-Shard mixed run, 100 hybrid users began searching 60 seconds into ingest and
+ran for 480 seconds. Acknowledged documents grew from about 3M to 7M during that window,
+compared with about 1M to 8M in the 10M session. The table compares the same workload across
+the two sessions.
+
+| Measure | 10M | 40M |
+|---|---:|---:|
+| Ingest with concurrent search | 15,071 docs/s | 22,800 docs/s |
+| Ingest rate change from ingest alone | −8.0% | −3.6% |
+| Hybrid searches answered | 100/s | 97.8/s |
+| Hybrid p50 / p99 | 16.0 / 49.3 ms | 19.4 / 82.3 ms |
+| Search 429 responses | 0 | 673 |
+| Unsuccessful searches | 0 | 0 |
+
+### CPU profile at 40M
+
+`perf` sampled 60 seconds of hybrid search at 200 users. PQ/ADC scanning includes inlined
+scan work. The shares below use the symbol groups in `analyze.py`.
+
+| Where | 1 Shard | 4 Shards |
+|---|---:|---:|
+| Vector: PQ/ADC scan | 39.5% | 37.8% |
+| Vector: nearest centroids and rerank dot products | 1.1% | 1.1% |
+| Text: MaxScore scoring | 18.5% | 19.0% |
+| Text: postings decode | 14.0% | 13.3% |
+| Kernel read path | 4.2% | 4.8% |
+| crc32c | 1.7% | 1.7% |
+| Block directory and caches | 0.8% | 0.7% |
+| malloc / free | 0.6% | 1.0% |
+| Locks and scheduling | 0.2% | 0.3% |
+| Other listed symbols | 9.9% | 9.4% |
+| Symbols below perf's 0.2% listing limit | 9.6% | 11.0% |
