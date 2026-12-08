@@ -36,7 +36,8 @@ The image is built by the multi-stage `Dockerfile` at the repo root:
   (`docs/configuration.md`, "The log level").
 - **CPUs:** the engine counts the CPUs it is allowed to use, so it respects `--cpus`. It sizes
   its thread pools and its search limit from that count. With `--cpus 4`, the Server refused 8
-  closed-loop search clients with 429 where the full 12-core host did not.
+  closed-loop search clients with 429 where the full 12-core host did not (its limit was then 4
+  searches in flight; since thoth-ng-bpwv it is 8 at 4 CPUs).
 
 ## Run
 

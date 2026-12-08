@@ -85,8 +85,9 @@ older tags, `1dd45be` is amd64 only and `635b173` arm64 only; see `docs/docker.m
 The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal limits).
 
 - **CPU.** The engine counts the CPUs its cgroup allows and sizes itself from them: 50% for
-  indexing, 30% for searching, 70% for rerank readers, and the Server's search cap at 4 x the
-  searching cores (one more search is answered 429). At 8 CPUs: 4, 2, 5 and 8 searches at once.
+  indexing, 50% (at least 2) for searching, 70% for rerank readers, and the Server's search cap
+  at 4 x the searching cores (one more search is answered 429). At 8 CPUs: 4, 4, 5 and 16
+  searches at once.
   Set a CPU limit, or the engine sizes itself for the whole node.
 - **Memory.** The engine's pools are capped at `memory.engine_budget_bytes` and the request
   bodies at `server.request_bytes` (256 MiB). The rest of the limit is page cache for the data,
@@ -105,7 +106,7 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
   `docs/kubernetes-storage.md`.
 - **The small overlay** sets 250m CPU requested and 1 CPU limit, 768 MiB, a 1 GiB volume, and an
   engine budget of 512 MiB (the `gate-512m` pools) with a 64 MiB request budget. At 1 CPU the
-  engine runs 1 indexing core, 1 searching core and 1 rerank reader, and takes 4 searches at once.
+  engine runs 1 indexing core, 2 searching cores and 1 rerank reader, and takes 8 searches at once.
   For some thousands to a few hundred thousand documents; not for benchmarks.
 
 ## Change it

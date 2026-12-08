@@ -259,8 +259,8 @@ applies. In addition:
 ### Mechanism (D)
 
 - **Admission.** A Server admits `server.max_searches_in_flight` searches. The default is 4 ×
-  `cpu.max_searching_cores` (`server.searches_per_search_turn`), and that defaults to 30% of
-  the cores: 3 on 12, so 12 in flight; in a cluster, that times the Nodes
+  `cpu.max_searching_cores` (`server.searches_per_search_turn`), and that defaults to 50% of
+  the cores, at least 2: 6 on 12, so 24 in flight; in a cluster, that times the Nodes
   (`thoth-server/src/coordinator/search.rs`). It refuses the next search with 429 at once. The Engine
   runs `max_searching_cores` searches at a time, each sharing its work with
   `cpu.rerank_readers` threads (70% of the cores: 8 on 12).
@@ -319,8 +319,8 @@ applies. In addition:
   29 to 42 (thoth-ng-o1qu notes, M8 vs M8C8). The 70% readers default comes from these runs.
 - **M, the admission cap follows the cores:** in a container limited to 4 CPUs (everest,
   2026-11-24), 8 closed-loop search clients got 429s that the 12-thread host did not
-  (`docs/docker.md`). That is the cap: 30% of 4 is 1 searching core, so 4 searches in flight.
-  It is not a capacity measurement.
+  (`docs/docker.md`). That is the cap: the default then, 30% of 4, was 1 searching core, so 4
+  searches in flight (2 and 8 since thoth-ng-bpwv). It is not a capacity measurement.
 - **M, CPU per search grows with N:** on the droplet, vector CPU per clause went from 121 ms at
   20M to 232 ms at 40M, and text from 26 to 51 ms (thoth-ng-o1qu, 2026-11-17, before
   o1qu.1/.4/.5 cut both). Throughput at fixed cores therefore falls as a Collection grows.
@@ -402,9 +402,10 @@ applies. In addition:
 
 ## Ingest and search together
 
-- **D, the default split is overcommitted on purpose:** 50% indexing, 30% searching and 70%
-  rerank readers (`thoth-bench/config/default.yaml`, thoth-ng-i2l, thoth-ng-o1qu.2). When cores
-  are idle each side gets more; under saturation the scheduler decides. `cpu.background_nice`
+- **D, the default split is overcommitted on purpose:** 50% indexing, 50% searching (at least
+  2) and 70% rerank readers (`thoth-bench/config/default.yaml`, thoth-ng-i2l, thoth-ng-bpwv,
+  thoth-ng-o1qu.2). When cores are idle each side gets more; under saturation the scheduler
+  decides. `cpu.background_nice`
   (default 0) can lower the build threads' priority on Linux.
 - **M, a closed-loop reader takes what ingest frees, and the reverse:**
   - Nice 10 on the builds freed CPU that the soak's searchers turned into 5-10% more searches,
@@ -486,7 +487,7 @@ Details and defaults: `docs/configuration.md`.
 |---|---|---|
 | `cpu.cores` (or `--cpus` in Docker) | Every CPU cap and the search admission cap derive from it | D: `config.rs`; M: `docs/docker.md` |
 | `cpu.max_indexing_cores` (50%) | Build parallelism. Binds on ~12-thread hosts; idle cores beyond do not raise ingest (4, 8 and 12 on 16 vCPU: the same time until searchable) | M: thoth-ng-weod, session 3 G |
-| `cpu.max_searching_cores` (30%) | Searches run at once, and through 4× it `server.max_searches_in_flight`, the 429 point. May cap vector search before the CPU does (N) | M: section 11, `docs/docker.md` |
+| `cpu.max_searching_cores` (50%, at least 2) | Searches run at once, and through 4× it `server.max_searches_in_flight`, the 429 point. At 1 turn on 4 cores it capped search at 2.1-2.6 cores busy; may cap vector search before the CPU does on more cores (N) | M: section 11, `docs/docker.md`, thoth-ng-bpwv |
 | `server.max_searches_in_flight` | Refuse (429) or queue past the cap: raising it makes searches wait for a core | D: section 11 |
 | `cpu.rerank_readers` (70%) | Per-search fan-out of vector probes, rerank and text shares: latency at the same CPU | M: thoth-ng-1n3k, o1qu M8C8 |
 | `cpu.background_nice` (0) | Trades ingest (-35%) for search throughput under a closed loop. No latency gain measured | M: thoth-ng-o1qu.3 |
