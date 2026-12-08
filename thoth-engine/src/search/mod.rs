@@ -393,6 +393,7 @@ pub struct ClauseLists {
     pub freshness: Freshness,
     /// As [`Results::incomplete`].
     pub incomplete: bool,
+    #[serde(default)]
     pub timings: SearchTimings,
 }
 
@@ -445,8 +446,11 @@ fn ordered(x: f64) -> u64 {
 }
 
 /// Where one search's time went (thoth-ng-o1qu.6). In a hybrid search the clauses overlap.
-/// Any two compare equal, so two searches' [`Results`] compare by their answers.
+/// Any two compare equal, so two searches' [`Results`] compare by their answers. A search's
+/// round answers them to the Node that coordinates it, which reads one a release changed the
+/// timings of, their members missing taken as zero (clustering design section 13.5).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SearchTimings {
     /// The search's whole run in the engine, its turn wait included.
     pub total: std::time::Duration,
