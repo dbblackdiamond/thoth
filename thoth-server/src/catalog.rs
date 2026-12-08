@@ -2715,6 +2715,77 @@ mod tests {
     }
 
     #[test]
+    fn a_move_between_two_releases_starts_once_one_change_allows_them_either_way_round_never_with_a_node_of_no_release(
+    ) {
+        let node = NodeRecord {
+            addr: released(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let ids: Vec<Uuid> = (1..=2).map(Uuid::from_u128).collect();
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        catalog.apply(creating(collection("a"))).unwrap();
+        let (a, s) = (&catalog.collections[0], &catalog.collections[0].shards[0]);
+        let source = s.primary_replica.unwrap();
+        let destination = *ids.iter().find(|id| **id != source).unwrap();
+        let start = Change::StartMove {
+            id: a.id,
+            shard: s.shard_id,
+            destination,
+        };
+        // The destination of a later release.
+        let at = catalog.nodes.get_mut(&destination).unwrap();
+        at.addr.release = Some("99.0.0".into());
+        assert!(catalog.clone().apply(start.clone()).is_err());
+
+        // Allowed by one change, stored in order; the same pair again, the other way round,
+        // changes nothing.
+        let allow = |a: &str, b: &str| Change::AllowMovesBetween {
+            releases: [a.into(), b.into()],
+        };
+        let version = catalog.apply(allow("99.0.0", RELEASE)).unwrap();
+        let pair = BTreeSet::from([[RELEASE.to_string(), "99.0.0".to_string()]]);
+        assert_eq!((catalog.version, &catalog.moves_between), (version, &pair));
+        let allowed = catalog.clone();
+        assert_eq!(catalog.apply(allow(RELEASE, "99.0.0")), Ok(version));
+        assert_eq!(catalog.apply(allow("99.0.0", RELEASE)), Ok(version));
+        assert_eq!(catalog, allowed);
+
+        // A Node of no release recorded is refused all the same, source or destination.
+        for at in [destination, source] {
+            let mut unknown = catalog.clone();
+            unknown.nodes.get_mut(&at).unwrap().addr.release = None;
+            let unchanged = unknown.clone();
+            let refused = unknown.apply(start.clone()).unwrap_err();
+            assert!(refused.contains("a release not recorded"), "{refused}");
+            assert_eq!(unknown, unchanged);
+        }
+        // Between the two releases allowed: started.
+        let version = catalog.apply(start).unwrap();
+        let moving = catalog.collections[0].shards[0].moving.as_ref();
+        assert_eq!(
+            moving.map(|m| (m.id, m.destination)),
+            Some((version, destination))
+        );
+    }
+
+    #[test]
+    fn an_allowance_of_moves_between_one_release_or_an_empty_one_is_refused_changing_nothing() {
+        let mut catalog = Catalog::default();
+        for [a, b] in [[RELEASE, RELEASE], ["", RELEASE], [RELEASE, ""], ["", ""]] {
+            let unchanged = catalog.clone();
+            let releases = [a.into(), b.into()];
+            let refused = catalog.apply(Change::AllowMovesBetween { releases });
+            assert!(refused.is_err(), "{a:?} and {b:?}");
+            assert_eq!(catalog, unchanged);
+        }
+    }
+
+    #[test]
     fn a_move_is_started_bootstrapped_handed_over_and_retired_by_one_change_each_or_refused_changing_nothing(
     ) {
         let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();

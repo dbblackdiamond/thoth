@@ -181,7 +181,7 @@ pub(super) fn block_on<F: Future>(f: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{Cluster, MoveStep};
+    use crate::catalog::{Cluster, MoveStep, RELEASE};
     use crate::config::Config;
     use crate::coordinator::bootstrap::FILES_AT_ONCE;
     use crate::coordinator::hand_over::cannot_lead;
@@ -3075,6 +3075,126 @@ mod tests {
         drop(pool);
         stop(b);
         stop(a);
+    }
+
+    /// Has the Catalog record Node `node` of `nodes` running `release`, as its start on it does:
+    /// a member's join at its addresses, asked of the first, one membership change; returns once
+    /// both hold it.
+    fn record_release(
+        rt: &tokio::runtime::Runtime,
+        network: &Arc<InMemoryNetwork>,
+        nodes: [&Coordinator; 2],
+        node: Uuid,
+        release: &str,
+    ) {
+        let catalog = nodes[0].catalog();
+        let mut addr = catalog.nodes[&node].addr.clone();
+        addr.release = Some(release.into());
+        let join = crate::raft::Join {
+            id: node.as_u128(),
+            addr,
+            add: true,
+            forwarded: false,
+        };
+        let key = Some(blake3::hash(b"cluster-key"));
+        let transport = network.keyed(key).transport("the-test");
+        let to = catalog.nodes[&nodes[0].node_id()].addr.cluster.clone();
+        let answer = rt.block_on(crate::raft::ask(&*transport, &to.unwrap(), &join));
+        assert_eq!(answer, crate::raft::JoinAnswer::Member);
+        eventually("both Nodes record the release", || {
+            let at = |n: &&Coordinator| n.catalog().nodes[&node].addr.release.clone();
+            nodes.iter().all(|n| at(n).as_deref() == Some(release))
+        });
+    }
+
+    #[test]
+    fn a_move_whose_nodes_releases_differ_waits_at_its_catch_up_its_source_taking_writes_and_hands_over_once_they_match_or_are_allowed(
+    ) {
+        for allowed in [false, true] {
+            let network = InMemoryNetwork::new(0, Faults::default());
+            let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+            let tap = Arc::new(Tap::default());
+            let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+            let Moving {
+                rt, a, b, c, pks, ..
+            } = moving(&dirs, &network, fs, &tap, NEVER);
+            // A, the Leader, restarts abandoning a Move that makes no progress for 1 s.
+            let stall = Duration::from_secs(1);
+            stop(a);
+            let a = open_as(Arc::new(RealFs), dirs[0].path(), &network, stall);
+            eventually("A leads", || a.catalog.leader() == Some(a.node_id()));
+            // B copies and catches up, its hand-over held, the test raising its progress; then
+            // the Catalog records B at a later release, as B's restart on it would.
+            let raising = Arc::new(AtomicBool::new(true));
+            let done = Arc::new(AtomicBool::new(false));
+            let m = at_catch_up(&rt, [&a, &b], &c, &tap);
+            let raiser = {
+                let (b, id) = (Arc::clone(&b), m.id);
+                let (raising, done) = (Arc::clone(&raising), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::SeqCst) {
+                        if raising.load(Ordering::SeqCst) {
+                            b.progressed(id);
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                })
+            };
+            record_release(&rt, &network, [&a, &b], b.node_id(), "99.0.0");
+            tap.hand_over_held.store(false, Ordering::SeqCst);
+            eventually("B asks A to hand over", || tap.handing_over.get().is_some());
+            raising.store(false, Ordering::SeqCst);
+
+            // A refuses to fence: the Move waits at its catch-up past four times the stall
+            // timeout, and the Placement listing of either Node says why, naming both releases.
+            kept(&b, &c, &m, stall, "its Nodes' releases differing");
+            for node in [&a, &b] {
+                let path = ("GET", "/cluster/placement");
+                let listing = rt.block_on(call(&routers(node).1, None, path, Value::Null));
+                let listed = &listing.1["collections"][0]["shards"][0]["moving"];
+                assert_eq!(listed["step"], "catch_up", "{listed}");
+                let waiting = listed["waiting"].as_str().unwrap_or_default();
+                let ours = format!("release {RELEASE}");
+                let both = waiting.contains("release 99.0.0") && waiting.contains(&ours);
+                assert!(both, "{listed}");
+            }
+            // A, not fenced, takes the Shard's writes meanwhile, one through B too.
+            let host = a.service.shard(c.identity(0)).unwrap();
+            let term = a.catalog().collections[0].shards[0].primary_term;
+            assert!(!crate::coordinator::fenced(&host, term));
+            drop(host);
+            let put = json!({ "documents": [{ "pk": pks[0], "fields": { "title": "waiting" } }] });
+            let put = put.to_string();
+            rt.block_on(b.put_documents(("default", "notes"), None, put.as_bytes()))
+                .unwrap();
+
+            // Once B is recorded at A's release again, or the Catalog allows Moves between the
+            // two, proposed through B, which does not lead, the Move hands over: B alone holds
+            // the Shard. The test raises B's progress again, so that a step of the hand-over
+            // slower than 1 s on a loaded host is not abandoned.
+            raising.store(true, Ordering::SeqCst);
+            match allowed {
+                true => {
+                    let releases = [RELEASE.into(), "99.0.0".into()];
+                    b.catalog.allow_moves_between(releases).unwrap();
+                }
+                false => record_release(&rt, &network, [&a, &b], b.node_id(), RELEASE),
+            }
+            let only_b = BTreeSet::from([b.node_id()]);
+            eventually("B holds the Shard alone", || {
+                [&a, &b].iter().all(|n| {
+                    let catalog = n.catalog();
+                    let s = &catalog.collections[0].shards[0];
+                    (s.moving.is_none() && s.placement == only_b)
+                        && s.primary_replica == Some(b.node_id())
+                })
+            });
+            assert_eq!(a.catalog().moves_between.len(), usize::from(allowed));
+            done.store(true, Ordering::SeqCst);
+            raiser.join().unwrap();
+            stop(b);
+            stop(a);
+        }
     }
 
     #[test]
