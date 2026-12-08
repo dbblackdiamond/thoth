@@ -56,13 +56,18 @@ use uuid::Uuid;
 /// Where v0.0.2's fixtures are, under the crate.
 const FIXTURES: &str = "tests/fixtures/v0.0.2";
 
-/// Every file of [`FIXTURES`], each read by a test below.
-const FILES: [&str; 11] = [
+/// Every file of [`FIXTURES`], each read by a test below but `directories/*`, which
+/// thoth-engine's `tests/shard_copy.rs` reads, beside the history that makes them.
+const FILES: [&str; 15] = [
+    "MANIFEST-000012",
     "data/join",
     "data/node-id",
     "data/raft-log",
     "data/raft-snapshot",
     "definition-ids.cbor",
+    "directories/ops.hex",
+    "directories/pk.hex",
+    "directories/vis.hex",
     "file-copy.cbor",
     "raft-answers.cbor",
     "raft-messages.cbor",
@@ -1199,6 +1204,19 @@ fn v0_0_2_s_raft_messages_and_their_answers_still_decode() {
 fn v0_0_2_s_shard_ops_and_their_answers_still_decode() {
     message("shard-requests.cbor", &shard_requests());
     message("shard-responses.cbor", &shard_responses());
+}
+
+/// A `MANIFEST` file as v0.0.2 writes it, [`manifest`] after its header: `THMF`, version 1, a
+/// reserved u16, the body's length and its CRC-32C. Written the same while the header's
+/// version is 1 and the body's encoding is ciborium's.
+#[test]
+fn v0_0_2_s_manifest_file_still_reads_and_is_written_the_same() {
+    let name = "MANIFEST-000012";
+    let bytes = std::fs::read(dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let read = Manifest::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(value(&read), value(&manifest()), "{name}");
+    assert_eq!(bytes[..8], *b"THMF\x01\x00\x00\x00", "{name}");
+    assert!(manifest().encode() == bytes, "{name}");
 }
 
 #[test]

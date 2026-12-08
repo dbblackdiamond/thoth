@@ -21,7 +21,7 @@ use thoth_engine::log::{
 };
 use thoth_engine::manifest::{Manifest, ReplicaRole, ReplicaState};
 use thoth_engine::search::{FieldBoost, Filter, FilterValue, Query, Searcher, TextQuery};
-use thoth_engine::visibility::VisibilityWorker;
+use thoth_engine::visibility::{submit_delete_job, VisibilityStep, VisibilityWorker};
 use thoth_format::{encode_payload, LogRecord, PayloadEncoding, Put, RecordBody};
 
 const MOVE: &str = "move-1";
@@ -813,6 +813,128 @@ fn crash_case(
     assert_eq!(shard.committed_seq(), c.through, "{what}");
     assert_eq!(shard.replica().role, ReplicaRole::SecondaryReplica);
     whole
+}
+
+/// v0.0.2's entries of `d`, in thoth-server's frozen fixtures of v0.0.2 (clustering design
+/// section 13.5): one per line, its key then its value in hex, a `#` starting a comment.
+fn v0_0_2_entries(d: Directory) -> Entries {
+    let name = match d {
+        Directory::Operation => "ops",
+        Directory::Pk => "pk",
+        Directory::Visibility => "vis",
+    };
+    let path = format!(
+        "{}/../thoth-server/tests/fixtures/v0.0.2/directories/{name}.hex",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let hex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_else(|e| panic!("{path}: {e}")))
+            .collect()
+    };
+    let entry = |line: &str| {
+        let mut fields = line.split('#').next().unwrap().split_whitespace();
+        // An empty value is written as nothing after its key.
+        Some((hex(fields.next()?), hex(fields.next().unwrap_or(""))))
+    };
+    text.lines().filter_map(entry).collect()
+}
+
+/// The `ops`, `pk` and `vis` entries a Move copies as they are (clustering design section 8.1):
+/// v0.0.2's, golden, every kind of key included (a Delete job resolving: its first chunk's key
+/// waiting in `pk`, the Revisions killed after its cut noted in `vis`). Today's export writes
+/// them byte for byte from the same history (the engine's encodings are v0.0.2's), and an
+/// import of them answers as v0.0.2's did: each Primary key's Revision, each Batch's Ack, and
+/// the job resolved from where it was.
+#[test]
+fn v0_0_2_s_directory_entries_are_exported_byte_for_byte_and_import_to_the_same_answers() {
+    let mut config = small_config();
+    // Chunks of one key: the job's first leaves its key waiting for the next.
+    config.visibility.delete_chunk_keys = 1;
+    config.validate().unwrap();
+    let h = harness_with(config);
+    let src = h.open(unsynced_fs());
+    let keys = ["pk-0", "pk-1", "pk-2", "pk-3"];
+    let batch = |op_id: &str, mutations: Vec<RecordBody>| {
+        let ack = append(&src, op_id, mutations.clone()).unwrap();
+        let op_id = op_id.to_owned();
+        Written {
+            op_id,
+            mutations,
+            ack,
+        }
+    };
+    let a = batch("a", keys.map(|pk| doc(pk, 0)).into());
+    let red = Filter::Eq {
+        field_id: TAG,
+        value: FilterValue::Text("red".into()),
+    };
+    block_on(submit_delete_job(&src, &h.config, 1, &red)).unwrap();
+    // After the job's cut: pk-2 put blue, pk-3 deleted.
+    let b = batch("b", vec![doc("pk-2", 1), delete("pk-3")]);
+    let mut w = VisibilityWorker::new(&src, None, h.config.clone()).unwrap();
+    loop {
+        match w.step(&src).unwrap() {
+            VisibilityStep::Resolved { job_id: 1, keys: 1 } => break,
+            VisibilityStep::Idle => panic!("the job's first chunk"),
+            _ => {}
+        }
+    }
+    let export = src.export(MOVE).unwrap();
+    let mut copy = copied(&src, &export);
+    let golden = Directory::ALL.map(v0_0_2_entries);
+    let kinds = |e: &Entries| e.iter().map(|(k, _)| k[0]).collect::<BTreeSet<u8>>();
+    let set = |s: &str| s.bytes().collect::<BTreeSet<u8>>();
+    assert_eq!(
+        golden.each_ref().map(kinds),
+        ["emo", "jmp", "comp"].map(set)
+    );
+    for (d, (got, want)) in Directory::ALL
+        .into_iter()
+        .zip(copy.directories.iter().zip(&golden))
+    {
+        assert_eq!(got, want, "{d:?}");
+    }
+
+    copy.directories = golden;
+    let dst = h.root.with_file_name("replica");
+    let engine = Engine::open(
+        &h.root.with_file_name("replica-directories"),
+        h.config.clone(),
+    );
+    let engine = engine.unwrap();
+    import_copied(&copy, &h.root, &engine, unsynced_fs(), &dst).unwrap();
+    let replica = engine
+        .open_shard(unsynced_fs(), &dst, IDENTITY, h.clock.clone())
+        .unwrap();
+    let put_seqs = || {
+        keys.map(|pk| {
+            replica
+                .get(pk.as_bytes())
+                .unwrap()
+                .map(|r| r.doc_key.put_seq)
+        })
+    };
+    let (a1, b1) = (a.ack.first_seq + 1, b.ack.first_seq + 1);
+    assert_eq!(put_seqs(), [Some(a1), Some(a1 + 1), Some(b1), None]);
+    let primary = ReplicaState {
+        role: ReplicaRole::PrimaryReplica,
+        primary_term: 1,
+    };
+    block_on(replica.set_replica(primary)).unwrap();
+    for w in [&a, &b] {
+        let r = retry(&replica, w).unwrap();
+        assert!(r.deduped && r.ack == w.ack, "{}", w.op_id);
+    }
+    // The job counts the four red Revisions of its cut, two of them killed after it, and
+    // deletes the two still Current, pk-0 waiting already.
+    let mut w = VisibilityWorker::new(&replica, None, h.config.clone()).unwrap();
+    while w.step(&replica).unwrap() != VisibilityStep::Idle {}
+    let job = replica.pin().manifest().visibility.delete_job(1).unwrap();
+    assert_eq!(job.resolved, Some(4));
+    assert_eq!(put_seqs(), [None, None, Some(b1), None]);
 }
 
 /// The keyspace copy's time per directory, measured locally (the 10M droplet run is still to
