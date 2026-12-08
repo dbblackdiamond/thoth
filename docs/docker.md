@@ -7,6 +7,14 @@ the main commit it was built from, a release also with its version (`0.0.2` is `
 holds both `linux/amd64` and `linux/arm64`. Of the older tags, `1dd45be` is amd64 only and
 `635b173` arm64 only.
 
+**Upgrading from v0.0.1 is one way.** v0.0.2, and so `latest`, converts a v0.0.1 data directory
+at its first start: its `catalog-*` files give way to `raft-log` and `raft-snapshot`. v0.0.1
+started on the converted directory turns healthy but finds no Collection (a search answers 404
+`not_found`), though the Shards' data is still there. If you may need to go back, stop the
+container and copy the data directory first (`cp -a ~/thoth/data ~/thoth/data-0.0.1` for the
+bind mount below); going back means restoring that copy, not starting `0.0.1` on the converted
+directory.
+
 The image is built by the multi-stage `Dockerfile` at the repo root:
 
 - `rust:1.100.0-bookworm` builds the release binary (`--locked`).
