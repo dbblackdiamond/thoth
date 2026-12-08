@@ -192,7 +192,8 @@ pub enum Change {
     /// Node `destination` (clustering design section 8): the destination joins the Shard's
     /// Placement, catching up, and the Shard lists the Move, its id the version this change
     /// makes. Refused for a destination out of the cluster, draining or holding a Replica of the
-    /// Shard, and for a Shard with no Primary Replica or moving already.
+    /// Shard, for a Shard with no Primary Replica or moving already, and when the source and the
+    /// destination do not record the same release (clustering design section 13.5).
     StartMove {
         id: Uuid,
         shard: u32,
@@ -741,6 +742,9 @@ impl Catalog {
                 destination,
             } => {
                 let state = self.nodes.get(&destination).map(|n| n.state);
+                let releases: BTreeMap<Uuid, Option<String>> = (self.nodes.iter())
+                    .map(|(n, r)| (*n, r.addr.release.clone()))
+                    .collect();
                 let c = self.find(id, CollectionState::Active)?;
                 let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
                     .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
@@ -762,6 +766,20 @@ impl Catalog {
                     }
                     (_, Some(source), _) => source,
                 };
+                // A Move copies files, keyspaces and log records its destination's release may
+                // not read; checked when applied, so every Node of a release refuses it alike.
+                let release = |n: &Uuid| releases.get(n).cloned().flatten();
+                let (from, to) = (release(&source), release(&destination));
+                if from.is_none() || from != to {
+                    let runs = |r: Option<String>| {
+                        r.map_or("a release not recorded".into(), |r| format!("release {r}"))
+                    };
+                    return Err(format!(
+                        "Node {source} runs {} and Node {destination} {}: a Move between Nodes of different releases is refused; move {named} before or after the upgrade",
+                        runs(from),
+                        runs(to)
+                    ));
+                }
                 s.placement.insert(destination);
                 s.moving = Some(Move {
                     id: version,
@@ -2590,12 +2608,20 @@ mod tests {
         assert_eq!(catalog.collections, []);
     }
 
+    /// A Node's addresses as a Node of this release records them.
+    fn released() -> NodeAddr {
+        NodeAddr {
+            release: Some(RELEASE.into()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn a_move_is_started_bootstrapped_handed_over_and_retired_by_one_change_each_or_refused_changing_nothing(
     ) {
         let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
         let node = NodeRecord {
-            addr: NodeAddr::default(),
+            addr: released(),
             state: NodeState::Active,
             voter: false,
             joined: 0,
@@ -2754,7 +2780,7 @@ mod tests {
     fn a_move_is_aborted_by_one_change_before_its_hand_over_its_source_the_primary_replica_again() {
         let ids: Vec<Uuid> = (1..=2).map(Uuid::from_u128).collect();
         let node = NodeRecord {
-            addr: NodeAddr::default(),
+            addr: released(),
             state: NodeState::Active,
             voter: false,
             joined: 0,
@@ -2833,7 +2859,7 @@ mod tests {
     ) {
         let ids: Vec<Uuid> = (1..=2).map(Uuid::from_u128).collect();
         let node = NodeRecord {
-            addr: NodeAddr::default(),
+            addr: released(),
             state: NodeState::Active,
             voter: false,
             joined: 0,
@@ -2902,7 +2928,7 @@ mod tests {
     {
         let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
         let node = NodeRecord {
-            addr: NodeAddr::default(),
+            addr: released(),
             state: NodeState::Active,
             voter: false,
             joined: 0,
