@@ -387,7 +387,7 @@ section 16.
 |---|---|---|
 | Body size per route (`max_document_bytes`, `max_batch_bytes`; 2 MiB elsewhere) | `http.rs`, `DefaultBodyLimit` | 413 `too_large` |
 | Request memory budget (`request_bytes`), a semaphore of bytes held from before the body is read until the answer | `within_request_bytes` | 429 `overloaded` |
-| Searches in flight (`max_searches_in_flight`, default `searches_per_search_turn` (4) x searching cores x the Catalog's Nodes), with the search rounds other Nodes send | `Coordinator::search_slot`, from `Coordinator::search` and `Coordinator::serve_shard` | 429 `overloaded` |
+| Searches in flight (`max_searches_in_flight`, default `searches_per_search_turn` (4) x searching cores x the Catalog's Nodes), with the search rounds other Nodes send | `Coordinator::search_slot`, from `Coordinator::search`; a round other Nodes send waits for a place up to twice the cap, `Coordinator::round_slot` from `Coordinator::serve_shard` | 429 `overloaded` |
 | Pending Delete jobs per Collection (`max_pending_delete_jobs`) | `submit_delete_job` | 429 `overloaded` |
 | Ingest wait (`ingest_wait`): a write held by the Ingest throttle, the ingest bytes budget or the group-commit backlog for that long | `Shard::append_batch_within` | 429 `backpressure`, `Retry-After` from the throttle |
 | Request deadline (`request_deadline`) | `within_deadline` | 504 `deadline` |
