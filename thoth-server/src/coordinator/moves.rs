@@ -3118,28 +3118,30 @@ mod tests {
             let Moving {
                 rt, a, b, c, pks, ..
             } = moving(&dirs, &network, fs, &tap, NEVER);
-            // A, the Leader, restarts abandoning a Move that makes no progress for 1 s.
-            let stall = Duration::from_secs(1);
+            // A, the Leader, restarts abandoning a Move that makes no progress for 2 s.
+            let stall = Duration::from_secs(2);
             stop(a);
             let a = open_as(Arc::new(RealFs), dirs[0].path(), &network, stall);
             eventually("A leads", || a.catalog.leader() == Some(a.node_id()));
-            // B copies and catches up, its hand-over held, the test raising its progress; then
-            // the Catalog records B at a later release, as B's restart on it would.
+            // B copies and catches up, its hand-over held, the test raising the progress of the
+            // Move A lists from its start, so that a step slower than 2 s on a loaded host is not
+            // abandoned; then the Catalog records B at a later release, as B's restart on it
+            // would.
             let raising = Arc::new(AtomicBool::new(true));
             let done = Arc::new(AtomicBool::new(false));
-            let m = at_catch_up(&rt, [&a, &b], &c, &tap);
             let raiser = {
-                let (b, id) = (Arc::clone(&b), m.id);
+                let (a, b) = (Arc::clone(&a), Arc::clone(&b));
                 let (raising, done) = (Arc::clone(&raising), Arc::clone(&done));
                 std::thread::spawn(move || {
                     while !done.load(Ordering::SeqCst) {
-                        if raising.load(Ordering::SeqCst) {
-                            b.progressed(id);
+                        if let Some(m) = listed(&a).filter(|_| raising.load(Ordering::SeqCst)) {
+                            b.progressed(m.id);
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 })
             };
+            let m = at_catch_up(&rt, [&a, &b], &c, &tap);
             record_release(&rt, &network, [&a, &b], b.node_id(), "99.0.0");
             tap.hand_over_held.store(false, Ordering::SeqCst);
             eventually("B asks A to hand over", || tap.handing_over.get().is_some());
