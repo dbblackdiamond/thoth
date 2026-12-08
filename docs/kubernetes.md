@@ -243,6 +243,13 @@ name to finish the join.
   ordinal first, each once the one before is ready. Each pod's Shards are unavailable while it
   restarts: about 5 seconds a pod on kind with little data (Tested, below), longer with more
   Shards to open.
+- **Moves and an upgrade.** Finish or cancel the Moves under way (`GET /cluster/placement`,
+  `DELETE /cluster/moves/{id}`) before a new image upgrades a Node in one. A Move between Nodes of
+  different releases is refused (409 `move_refused`), or, under way when a Node in it restarts
+  on the new release, waits at its hand-over, listed `waiting` with both releases, its source
+  taking the writes, unless the later release allows the pair (`docs/clustering-design.md`
+  section 13.5). It hands over once both Nodes run the new image. Move Shards before or after
+  the upgrade.
 - **Keep the stable names.** The cluster records each Node at its pod's name. One Node back at a
   new address is recorded again through the Leader, but every Node back at new addresses at once
   would know none of the others' (`thoth-ng-yyyx.44`): do not rename the StatefulSet, its
