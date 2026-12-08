@@ -73,13 +73,13 @@ DURATION=${DURATION:-60s}                    # each rate's timed run
 WARMUP=${WARMUP:-10s}                        # each kind's uncounted run, at the first rate
 PORT=${PORT:-18080}                          # Node i: PORT+10(i-1) API, +1 admin, +2 cluster
 MEM_SCALE=${MEM_SCALE:-1}                    # each spread Node's read caches, x the engine's defaults
-# Every Node's max_searches_in_flight (0: the Server's, 4 x its searching cores x the Nodes, 4 on
-# one 3-core Node, 16 on each of 4). Each round another Node sends takes a place too (yyyx.53);
+# Every Node's max_searches_in_flight (0: the Server's, 4 x its searching cores x the Nodes, 8 on
+# one 3-core Node, 32 on each of 4). Each round another Node sends takes a place too (yyyx.53);
 # before yyyx.73 the default, then 4 x the turns, refused 429s spread at 100/s. Above the cap,
 # a search waits for an engine turn instead, as latency.
 IN_FLIGHT=${IN_FLIGHT:-64}
 # Every Node's engine.cpu.max_searching_cores, the searches its Engine runs at once; 0: the
-# Engine's 30% of its cores, at least 1 (1 on 4 cores, so one search at a time: thoth-ng-yyyx.66).
+# Engine's 50% of its cores, at least 2 (2 on 4 cores; 30%, at least 1, before thoth-ng-bpwv).
 SEARCH_TURNS=${SEARCH_TURNS:-0}
 SETTLE_CORES=${SETTLE_CORES:-0.1}            # idle: the Servers together use less, over 10 s
 SETTLE_MAX=${SETTLE_MAX:-1200}               # seconds to wait for it, then go on (noted)
