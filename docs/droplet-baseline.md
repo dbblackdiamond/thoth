@@ -156,7 +156,9 @@ Two scripts copy it to a droplet without the Spaces key ever reaching it:
   of its line), never the host's `~/.aws`.
 - `thoth-bench/scripts/spaces-fetch.sh` runs on the droplet. It streams each `.zst` object
   through zstd into the target directory, so no compressed copy lands on disk, then checks
-  `SHA256SUMS`. It needs curl and zstd.
+  `SHA256SUMS`. It needs curl and zstd. With `PREFIX_DOCS=N` it keeps the set's first N
+  documents and stops each download there (`thoth-bench/scripts/spread-bar/README.md`,
+  "Droplets"); `spaces-fetch-test.sh` tests it against a local http server.
 
 From the Mac, with `K` the host holding the key (`K=user@host`) and `KEY` its key file there:
 

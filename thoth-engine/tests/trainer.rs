@@ -16,7 +16,9 @@ use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
 use thoth_engine::manifest::CodebookInfo;
 use thoth_engine::telemetry::{Telemetry, CORES_IN_USE};
-use thoth_engine::vector::{Maintained, Reason, VectorDefinition, VectorError, VectorIndex, DRIFT};
+use thoth_engine::vector::{
+    Maintained, Reason, Sample, VectorDefinition, VectorError, VectorIndex, DRIFT,
+};
 use thoth_format::{encode_payload, InlineVector, Metric, PayloadEncoding, Put, RecordBody};
 
 /// 4-dim PQ subspaces: at 1-dim ones the sampled rows' 8-bit rounding is as large as the code
@@ -368,11 +370,14 @@ fn new_vectors_that_drift_retrain_and_stationary_ones_do_not() {
         "stationary drift {stationary}"
     );
     assert_eq!(gauge(), Some(stationary));
+    // A trainer on another Node reads the same judgement from the Shard (thoth-ng-yyyx.39).
+    assert!(!w.rigs[0].index.held().drifted);
     assert_eq!(w.rigs[0].index.maintain().unwrap(), Maintained::Idle);
     // Vectors from elsewhere: far from every centroid.
     w.ingest(0, &cloud(&mut rng, 200, 3.0, 0.3));
     let drifted = w.rigs[0].index.drift().unwrap();
     assert!(drifted > c.vector.drift_retrain_ratio, "drift {drifted}");
+    assert!(w.rigs[0].index.held().drifted);
     assert_eq!(
         w.rigs[0].index.maintain().unwrap(),
         Maintained::Trained {
@@ -382,6 +387,32 @@ fn new_vectors_that_drift_retrain_and_stationary_ones_do_not() {
         }
     );
     assert_eq!(w.rigs[0].index.drift(), None, "the estimate starts afresh");
+    assert!(!w.rigs[0].index.held().drifted);
+}
+
+/// A Shard tells a trainer on another Node that its Codebook was lost, before its Deriver marks
+/// it lost and after, its floor kept (thoth-ng-yyyx.39).
+#[test]
+fn a_shard_tells_a_trainer_elsewhere_that_its_codebook_was_lost() {
+    let mut w = World::new(config(), 2);
+    let mut rng = Rng(15);
+    for i in 0..2 {
+        w.ingest(i, &cloud(&mut rng, 40, 0.0, 0.3));
+    }
+    w.rigs[0].index.maintain().unwrap();
+    let held = |w: &World, i: usize| {
+        let h = w.rigs[i].index.held();
+        (h.floor, h.lost)
+    };
+    assert_eq!([held(&w, 0), held(&w, 1)], [(1, false); 2]);
+    drop(w.rigs.pop());
+    std::fs::remove_dir_all(w.root(2).join("indexes")).unwrap();
+    std::fs::create_dir(w.root(2).join("indexes")).unwrap();
+    let rig = w.rig(Arc::new(RealFs), 2).unwrap();
+    w.rigs.push(rig);
+    assert_eq!(held(&w, 1), (1, true));
+    w.derive();
+    assert_eq!([held(&w, 0), held(&w, 1)], [(1, false), (1, true)]);
 }
 
 #[test]
@@ -634,6 +665,34 @@ fn a_failed_training_backs_off_before_sampling_again() {
     ));
 }
 
+/// thoth-ng-8x4o: a training from samples gathered elsewhere that fails backs off as the
+/// Engine's trainer's does, in the same group: the next one waits, gathering nothing, and so
+/// does a pass of the Engine's trainer.
+#[test]
+fn a_failed_training_from_samples_backs_off_before_gathering_again() {
+    let mut w = World::new(config(), 1);
+    w.ingest(0, &cloud(&mut Rng(16), 100, 0.0, 0.2));
+    let index = &w.rigs[0].index;
+    let failed = index.train_version(1, 100, (72, || Ok(vec![])), 5);
+    assert!(
+        matches!(failed, Err(VectorError::NotEnoughVectors { have: 0, .. })),
+        "{failed:?}"
+    );
+    let mut gathered = false;
+    let gather = (72, || {
+        gathered = true;
+        Ok(vec![])
+    });
+    let waiting = index.train_version(1, 100, gather, 5);
+    assert!(
+        matches!(waiting, Err(VectorError::Waiting(_))),
+        "{waiting:?}"
+    );
+    assert!(!gathered);
+    let pass = index.maintain();
+    assert!(matches!(pass, Err(VectorError::Waiting(_))), "{pass:?}");
+}
+
 /// A Shard whose Packs are not derived yet still gives the first Codebook its share of the
 /// sample, by its Pack records.
 #[test]
@@ -669,6 +728,170 @@ fn an_unstopped_training_trains_the_same_codebook_bytes() {
     w.rigs[0].index.maintain().unwrap();
     let crc = w.rigs[0].index.codebook().unwrap().unwrap().crc();
     assert_eq!(crc, 0x4058_ce0d, "{crc:#010x}");
+}
+
+/// The trainer trains a file and installs that file by its hash in each Shard, and it is the
+/// file the trainer wrote before that split: the same Codebook, so the same recall (BLAKE3
+/// pinned from the trainer before thoth-ng-yyyx.38, on the data of the test above).
+#[test]
+fn the_trainer_installs_the_file_it_installed_before_the_split() {
+    let mut c = config();
+    c.vector.max_ivf_lists = 4;
+    let mut w = World::new(c, 2);
+    let mut rng = Rng(12);
+    for i in 0..2 {
+        w.ingest(i, &cloud(&mut rng, 40, 4.0 * i as f32, 0.2));
+    }
+    w.rigs[0].index.maintain().unwrap();
+    let info = w.shared_version();
+    for id in 1..=2 {
+        let file = std::fs::read(w.root(id).join(info.path())).unwrap();
+        assert_eq!(
+            blake3::hash(&file).to_hex().as_str(),
+            "f042e2303a0dad539683d99ccc30a7861b258547a1259e9e76473dbe6593ea31"
+        );
+    }
+}
+
+/// What a trainer on another Node runs (thoth-ng-yyyx.38): each Shard gives a sample of at
+/// most what one training draws, a version trains from the samples into a file and its hash
+/// with no Shard changed, and each Shard installs it from that file only.
+#[test]
+fn a_version_trained_from_samples_installs_only_from_its_own_file() {
+    let mut w = World::new(config(), 2);
+    let mut rng = Rng(14);
+    w.ingest(0, &cloud(&mut rng, 100, 0.0, 0.2));
+    w.ingest(1, &cloud(&mut rng, 40, 4.0, 0.2));
+    let samples: Vec<Sample> = (w.rigs.iter())
+        .map(|r| r.index.sample(&r.shard, [usize::MAX; 2], 3).unwrap())
+        .collect();
+    // 64 to train on and 8 held out at most; the second Shard has 40 in all.
+    let rows: Vec<_> = samples.iter().map(Sample::rows).collect();
+    assert_eq!(rows, [[64, 8], [40, 0]]);
+    let gather = (112, || Ok(samples));
+    let (file, hash) = (w.rigs[0].index).train_version(1, 140, gather, 5).unwrap();
+    assert_eq!(blake3::hash(&file).as_bytes(), &hash);
+    assert_eq!(w.installed(), [None, None], "training installs nothing");
+    let mut other = file.clone();
+    *other.last_mut().unwrap() ^= 1;
+    for rig in &w.rigs {
+        let differs = rig.index.install_version(&rig.shard, 1, &hash, &other);
+        assert!(
+            matches!(differs, Err(VectorError::Refused(_))),
+            "{differs:?}"
+        );
+        let misnamed = rig.index.install_version(&rig.shard, 2, &hash, &file);
+        assert!(
+            matches!(misnamed, Err(VectorError::Refused(_))),
+            "{misnamed:?}"
+        );
+    }
+    assert_eq!(w.installed(), [None, None]);
+    for rig in &w.rigs {
+        rig.index
+            .install_version(&rig.shard, 1, &hash, &file)
+            .unwrap();
+    }
+    let info = w.shared_version();
+    assert_eq!(info.version, 1);
+    for id in 1..=2 {
+        assert_eq!(std::fs::read(w.root(id).join(info.path())).unwrap(), file);
+    }
+    // 140 entries schedule 8 lists, so the Engine's trainer has nothing to do.
+    assert_eq!(w.rigs[1].index.codebook().unwrap().unwrap().nlist(), 8);
+    assert_eq!(w.rigs[0].index.maintain().unwrap(), Maintained::Idle);
+}
+
+/// thoth-ng-yyyx.55: a trainer on another Node holds its index-build share while it gathers
+/// the Shards' samples, as the Engine's trainer holds one through its sampling; without room
+/// in the pool it backs off before it gathers any.
+#[test]
+fn a_version_trained_from_samples_holds_its_share_while_it_gathers_them() {
+    let mut w = World::new(config(), 1);
+    w.ingest(0, &cloud(&mut Rng(15), 100, 0.0, 0.2));
+    let (index, shard) = (&w.rigs[0].index, &w.rigs[0].shard);
+    let (pool, whole) = (
+        shard.index_build_pool(),
+        Pool::IndexBuild.budget_bytes(&w.config),
+    );
+    let held = pool.try_reserve(whole).unwrap();
+    let mut gathered = false;
+    let gather = (72, || {
+        gathered = true;
+        Ok(vec![])
+    });
+    let refused = index.train_version(1, 100, gather, 5);
+    assert!(
+        matches!(refused, Err(VectorError::BackedOff)),
+        "{refused:?}"
+    );
+    assert!(!gathered);
+    drop(held);
+    let gather = (72, || {
+        assert!(pool.try_reserve(whole).is_none(), "no share held");
+        Ok(vec![index.sample(shard, [usize::MAX; 2], 3)?])
+    });
+    index.train_version(1, 100, gather, 5).unwrap();
+    assert!(pool.try_reserve(whole).is_some(), "the share is kept");
+}
+
+/// thoth-ng-yyyx.63: a Shard's share of a sample for a training on another Node is held from
+/// its own index-build pool while it is drawn: without room it backs off, and the share goes
+/// back once drawn. Drawn for a training of this Engine as it gathers, it is in that training's
+/// share already and waits for no more room.
+#[test]
+fn a_sample_served_for_a_training_elsewhere_holds_its_share_of_the_pool_while_drawn() {
+    let mut w = World::new(config(), 1);
+    w.ingest(0, &cloud(&mut Rng(17), 100, 0.0, 0.2));
+    let (index, shard) = (&w.rigs[0].index, &w.rigs[0].shard);
+    let (pool, whole) = (
+        shard.index_build_pool(),
+        Pool::IndexBuild.budget_bytes(&w.config),
+    );
+    let held = pool.try_reserve(whole).unwrap();
+    let refused = index.sample(shard, [usize::MAX; 2], 3);
+    assert!(
+        matches!(refused, Err(VectorError::BackedOff)),
+        "{:?}",
+        refused.map(|s| s.rows())
+    );
+    drop(held);
+    let sample = index.sample(shard, [usize::MAX; 2], 3).unwrap();
+    assert_eq!(sample.rows(), [64, 8]);
+    assert!(pool.try_reserve(whole).is_some(), "the share is kept");
+    let gather = (72, || {
+        let share = w.config.memory.index_build_worker_bytes;
+        let _rest = pool.try_reserve(whole - share).unwrap();
+        Ok(vec![index.sample(shard, [usize::MAX; 2], 3)?])
+    });
+    index.train_version(1, 100, gather, 5).unwrap();
+}
+
+/// thoth-ng-yyyx.63: a training from samples gathered elsewhere that fails backs off from the
+/// Engine's `vector.trainer_interval`, though its handle was opened with none, as a Server opens
+/// its handles: 4 s here, not the 1 s a handle's zero gives.
+#[test]
+fn a_failed_training_from_samples_backs_off_from_the_engine_s_trainer_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.vector.trainer_interval = Duration::from_secs(4);
+    c.validate().unwrap();
+    let engine = Engine::open(&dir.path().join("directories"), c.clone()).unwrap();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let root = dir.path().join("shard-1");
+    let shard = (engine.open_shard(Arc::new(RealFs), &root, identity(1), clock)).unwrap();
+    let mut handles = c;
+    handles.vector.trainer_interval = Duration::ZERO;
+    let index = VectorIndex::open(&shard, def(), &handles).unwrap();
+    let failed = index.train_version(1, 100, (72, || Ok(vec![])), 5);
+    assert!(
+        matches!(failed, Err(VectorError::NotEnoughVectors { have: 0, .. })),
+        "{failed:?}"
+    );
+    match index.train_version(1, 100, (72, || Ok(vec![])), 5) {
+        Err(VectorError::Waiting(wait)) => assert!(wait > Duration::from_secs(3), "{wait:?}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Closing the Engine (its Shards, then itself) while a training is in k-means stops it

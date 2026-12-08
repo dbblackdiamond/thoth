@@ -1,0 +1,49 @@
+# thoth-join: the cluster port of the ready pods, which are all members, for join.sh to join a
+# new pod's Node through. Only for that: each Node is reached at its own name (services.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: thoth-join
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: thoth
+  ports:
+    - name: cluster
+      port: 8082
+      targetPort: cluster
+---
+# At most one pod evicted at a time (a node drain): of 3 voters, two down leave no majority, and
+# each pod down takes its Shards with it. Scaling down and a deleted pod are not evictions.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: thoth
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: thoth
+---
+# The cluster port takes calls from the thoth pods only: the Nodes speak plain HTTP/2 to each
+# other, a cluster key on every call, documents and all. The API and admin ports stay open as
+# without the policy. A NetworkPolicy does nothing on a network plugin that does not enforce it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: thoth
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: thoth
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: api
+        - port: admin
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: thoth
+      ports:
+        - port: cluster

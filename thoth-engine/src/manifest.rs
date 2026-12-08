@@ -190,7 +190,7 @@ impl From<FinishedJob> for (u64, u64, u64) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeleteJobState {
     Pending,
     Completed,
@@ -198,7 +198,7 @@ pub enum DeleteJobState {
 }
 
 /// What a manifest knows of one Delete job ([`VisibilityState::delete_job`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteJobStatus {
     pub state: DeleteJobState,
     /// Documents deleted ([`FinishedJob::resolved`]): so far while pending, final once
@@ -365,13 +365,42 @@ pub struct DerivedCheckpoints {
     pub visibility_seq: u64,
 }
 
-/// A durable hold on an older manifest (a replica bootstrap, a Delete job). Kept in the format
-/// so the bead that first sets one (ds2.8) does not change it; nothing sets one yet, and GC
-/// does not read them.
+/// A durable hold on a manifest, named by its holder (a Move's bootstrap): GC keeps that
+/// manifest and every file it names, across restarts, until the pin is released (M5). The Shard
+/// may release it without its holder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionPin {
     pub holder: String,
     pub manifest_id: u64,
+    /// The pinned manifest's last Packed Seq, or a Seq below it once the pin follows the Replica
+    /// it was taken for ([`ManifestDelta::follow_retention_pin`]): while the pin is held
+    /// compaction takes no input past it, so the log past it ships as frames (CL9). 0 in a pin
+    /// written before it, which holds every Pack back.
+    #[serde(default)]
+    pub seq: u64,
+    /// The Shard's clock when it was taken, Unix milliseconds: its age is reported per Shard
+    /// (clustering design section 8). 0 in a pin written before it.
+    #[serde(default)]
+    pub taken_at_ms: u64,
+}
+
+/// A Replica's part in its Shard (clustering design 9.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicaRole {
+    /// Accepts the Shard's writes, and its workers append their own records.
+    #[default]
+    PrimaryReplica,
+    /// Copies the Primary Replica's log: refuses client appends, and its workers append
+    /// nothing (CL7).
+    SecondaryReplica,
+}
+
+/// A Replica's role and its Shard's Primary term, as it was last told them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaState {
+    pub role: ReplicaRole,
+    /// Only grows (CL1). Term 0 has no Primary term marker: the log's start is its own.
+    pub primary_term: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +436,9 @@ pub struct Manifest {
     /// Active fields and Index definitions (ds2.9).
     #[serde(default)]
     pub schema: Schema,
+    /// Absent from manifests written before it: the Primary Replica at Primary term 0.
+    #[serde(default)]
+    pub replica: ReplicaState,
 }
 
 impl Manifest {
@@ -433,6 +465,7 @@ impl Manifest {
             codebooks: Vec::new(),
             visibility: VisibilityState::default(),
             schema: Schema::default(),
+            replica: ReplicaState::default(),
         }
     }
 
@@ -449,6 +482,15 @@ impl Manifest {
     /// Last Seq covered by Segments, 0 without any.
     pub fn segment_coverage(&self) -> u64 {
         self.segments.last().map_or(0, |s| s.last_seq)
+    }
+
+    /// Every file this manifest names, relative to the Shard directory: each Pack and its block
+    /// directory, then [`Self::derived_files`]. Its own `MANIFEST-*` is not among them.
+    pub fn files(&self) -> impl Iterator<Item = String> + '_ {
+        let packs = self.packs.iter().flat_map(|p| {
+            ["pack", "dir"].map(|ext| format!("docs/segments/doc-{:06}.{ext}", p.pack_id))
+        });
+        packs.chain(self.derived_files())
     }
 
     /// Every derived file this manifest references, relative to the Shard directory.
@@ -499,6 +541,15 @@ impl Manifest {
     /// Last Seq held by the Packs, 0 without any.
     pub fn canonical_checkpoint(&self) -> u64 {
         self.packs.last().map_or(0, |p| p.last_seq)
+    }
+
+    /// The last Seq compaction may rewrite while the retention pins are held (CL9).
+    pub fn retained_seq(&self) -> u64 {
+        self.retention_pins
+            .iter()
+            .map(|p| p.seq)
+            .min()
+            .unwrap_or(u64::MAX)
     }
 
     /// The Pack whose Seq range holds `seq`.
@@ -587,6 +638,17 @@ pub struct ManifestDelta {
     pub visibility: Option<VisibilityState>,
     /// Only advances.
     pub visibility_seq: Option<u64>,
+    /// A holder that takes a retention pin on the latest manifest, at a clock time in Unix
+    /// milliseconds; one it already holds is a `Conflict`.
+    pub take_retention_pin: Option<(String, u64)>,
+    /// Holders whose retention pins are released, before `take_retention_pin`; each must hold
+    /// one, else `Conflict`.
+    pub release_retention_pins: Vec<String>,
+    /// A holder whose retention pin moves onto the latest manifest, keeping the time it was
+    /// taken, its Seq raised to that manifest's last Packed Seq or the Seq given, whichever is
+    /// lower, and never lowered: the Replica the pin was taken for holds the log through that
+    /// Seq (CL9). One the holder does not hold is a `Conflict`.
+    pub follow_retention_pin: Option<(String, u64)>,
     /// `(definition, version)` Codebooks whose file is lost (R8): marked lost if that is still
     /// the definition's version, so a newer install meanwhile is untouched. Applied before
     /// `add_codebooks`.
@@ -601,6 +663,8 @@ pub struct ManifestDelta {
     /// purged is left as it is. Each one's newest Codebook stays, marked lost, as its version
     /// floor (V1, SC5).
     pub purge_definitions: Vec<u64>,
+    /// Replaces the Replica's state; refused under a Primary term below the latest's (CL1).
+    pub replica: Option<ReplicaState>,
 }
 
 impl ManifestDelta {
@@ -645,6 +709,33 @@ impl ManifestDelta {
         if m.packs.iter().any(|p| p.pack_id >= m.active_pack_id) {
             return conflict("a Pack id at or above the active log's".into());
         }
+        for holder in &self.release_retention_pins {
+            let Some(i) = m.retention_pins.iter().position(|p| p.holder == *holder) else {
+                return conflict(format!("{holder} holds no retention pin"));
+            };
+            m.retention_pins.remove(i);
+        }
+        if let Some((holder, taken_at_ms)) = &self.take_retention_pin {
+            if m.retention_pins.iter().any(|p| p.holder == *holder) {
+                return conflict(format!("{holder} already holds a retention pin"));
+            }
+            if base.manifest_id == 0 {
+                return conflict("no committed manifest to pin".into());
+            }
+            m.retention_pins.push(RetentionPin {
+                holder: holder.clone(),
+                manifest_id: base.manifest_id,
+                seq: base.canonical_checkpoint(),
+                taken_at_ms: *taken_at_ms,
+            });
+        }
+        if let Some((holder, through)) = &self.follow_retention_pin {
+            let Some(pin) = m.retention_pins.iter_mut().find(|p| p.holder == *holder) else {
+                return conflict(format!("{holder} holds no retention pin"));
+            };
+            pin.manifest_id = base.manifest_id;
+            pin.seq = pin.seq.max(base.canonical_checkpoint().min(*through));
+        }
         let c = &mut m.derived_checkpoints;
         c.committed_seq = c.committed_seq.max(self.committed_seq.unwrap_or(0));
         c.pk_directory_seq = c.pk_directory_seq.max(self.pk_directory_seq.unwrap_or(0));
@@ -671,6 +762,15 @@ impl ManifestDelta {
             }
         }
         c.projection_seq.sort_unstable();
+        if let Some(r) = self.replica {
+            if r.primary_term < m.replica.primary_term {
+                return conflict(format!(
+                    "Primary term {} is below {}",
+                    r.primary_term, m.replica.primary_term
+                ));
+            }
+            m.replica = r;
+        }
         self.apply_derived(base, &mut m)?;
         m.retire_replaced();
         Ok(m)
@@ -1108,6 +1208,15 @@ impl ManifestStore {
         Ok(m)
     }
 
+    /// `MANIFEST-{id}`, which a retention pin names, read from its file: also after a restart,
+    /// when no pin holds it in process.
+    pub(crate) fn retained(&self, id: u64) -> Result<Manifest, ManifestError> {
+        self.load(id).map_err(|reason| ManifestError::Corrupt {
+            path: self.root.join(manifest_name(id)),
+            reason: format!("retention-pinned manifest: {reason}"),
+        })
+    }
+
     /// Refuses every later publish and GC. Taken under the publisher lock, so it waits for one
     /// in progress.
     pub fn close(&self) {
@@ -1171,6 +1280,20 @@ impl ManifestStore {
 
     /// Applies `delta` to the latest manifest and commits the result durably.
     pub fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, ManifestError> {
+        self.publish_with(|base| delta.apply(base))
+    }
+
+    /// Commits `m` whole under the next manifest id, whatever is latest: a Move's import of
+    /// another Replica's manifest (clustering design 8.1).
+    pub(crate) fn install(&self, m: Manifest) -> Result<Arc<Manifest>, ManifestError> {
+        self.publish_with(|_| Ok(m))
+    }
+
+    /// Commits `next` of the latest manifest durably, under the next manifest id.
+    fn publish_with(
+        &self,
+        next: impl FnOnce(&Manifest) -> Result<Manifest, ManifestError>,
+    ) -> Result<Arc<Manifest>, ManifestError> {
         let mut latest = lock(&self.latest);
         latest.usable()?;
         let base = latest
@@ -1178,7 +1301,7 @@ impl ManifestStore {
             .as_deref()
             .cloned()
             .unwrap_or_else(|| Manifest::empty(self.identity));
-        let mut next = delta.apply(&base)?;
+        let mut next = next(&base)?;
         next.manifest_id = latest.next_id;
         // The id is spent even if the publish fails, so a retry never meets a leftover file.
         latest.next_id += 1;
@@ -1228,7 +1351,8 @@ impl ManifestStore {
     }
 
     /// Deletes every Pack, block directory and manifest that no live root reaches. Live roots
-    /// are the committed manifest and its predecessor, pinned manifests and staged Pack ids; Pack ids at or above the active log's belong to the seal protocol and
+    /// are the committed manifest and its predecessor, pinned and retention-pinned manifests
+    /// and staged Pack ids; Pack ids at or above the active log's belong to the seal protocol and
     /// are never touched, nor are `.tmp` files. A crash part-way is safe: a rerun recomputes.
     pub fn gc(&self) -> Result<GcReport, ManifestError> {
         let latest = lock(&self.latest);
@@ -1240,6 +1364,18 @@ impl ManifestStore {
         let mut roots: Vec<Arc<Manifest>> = vec![Arc::clone(&current)];
         roots.extend(latest.previous.clone());
         roots.extend(lock(&self.pins).by_id.values().map(|(_, m)| Arc::clone(m)));
+        // Retention pins, the predecessor's too so it stays a whole fallback (M4), each read
+        // from its file: one that cannot be read refuses the GC rather than lose its files.
+        let retained: BTreeSet<u64> = [Some(&current), latest.previous.as_ref()]
+            .into_iter()
+            .flatten()
+            .flat_map(|m| m.retention_pins.iter().map(|p| p.manifest_id))
+            .collect();
+        for id in retained {
+            if roots.iter().all(|m| m.manifest_id != id) {
+                roots.push(Arc::new(self.retained(id)?));
+            }
+        }
         let (mut live_packs, mut live_files) = (BTreeSet::new(), BTreeSet::new());
         // Staging is checked at each removal, not snapshotted here: a worker stages a file,
         // then writes and renames it into place while GC runs. A file GC lists was renamed
@@ -1247,9 +1383,6 @@ impl ManifestStore {
         // belongs to a failed build, because publishing waits for GC (one publisher lock).
         let staged_pack = |id: u64| lock(&self.pins).staged.contains_key(&id);
         let staged_file = |rel: &str| lock(&self.pins).staged_files.contains_key(rel);
-        // shortcut: `retention_pins` has no producer yet (Delete jobs and backfills each hold
-        // a pin for one step, which needs none); the one that adds them also makes them GC
-        // roots here.
         let mut live_manifests = BTreeSet::new();
         for m in &roots {
             live_manifests.insert(m.manifest_id);

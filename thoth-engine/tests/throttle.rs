@@ -3,6 +3,8 @@
 //! rate of the Engine's backlogged Shards), stepping down while the lag does not fall, until the
 //! lag falls below `search.freshness_resume`; the cap then rises a quarter a window, to at most
 //! twice the capacity, and the throttle turns off after a window in which no Batch waited for it.
+//! A Shard whose unsettled log is less than one full Pack, the most one build covers, never
+//! engages: the Batches that make each test's backlog fill a Pack ([`heavy`]).
 mod common;
 use common::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +46,8 @@ fn multi(shards: u32) -> Multi {
     config.search.freshness_resume = 10 * SECOND;
     // A visibility step applies a part of a Batch: the frontier can move inside one.
     config.visibility.step_records = 20;
+    // The least Pack the config allows, so a test's backlog can fill one (ik0u).
+    config.log.seal_size_bytes = config.pack.block_target_max_bytes;
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let telemetry = Telemetry::new();
@@ -84,6 +88,14 @@ fn multi(shards: u32) -> Multi {
 fn puts(prefix: &str, n: usize) -> Vec<thoth_format::RecordBody> {
     (0..n)
         .map(|i| put(&format!("{prefix}-{i}"), b"x"))
+        .collect()
+}
+
+/// [`puts`] whose Batch alone fills a Pack of [`multi`]'s: the least backlog that engages.
+fn heavy(prefix: &str, n: usize) -> Vec<thoth_format::RecordBody> {
+    let bytes = vec![b'x'; small_config().pack.block_target_max_bytes as usize / n];
+    (0..n)
+        .map(|i| put(&format!("{prefix}-{i}"), &bytes))
         .collect()
 }
 
@@ -221,7 +233,7 @@ fn a_lagging_shard_is_rate_limited_to_its_derive_rate_while_another_runs_free() 
     let rate_per_s = 0.9 * derived as f64 / 10.0;
 
     // A commits at t and is left unbuilt for 31 s; B keeps up.
-    append(&m.rigs[a].shard, "lag", puts("lag", 10)).unwrap();
+    append(&m.rigs[a].shard, "lag", heavy("lag", 10)).unwrap();
     append(&m.rigs[b].shard, "lag", puts("lag", 10)).unwrap();
     m.seal(m.clock_step(), &[a, b]);
     m.catch_up(b);
@@ -281,7 +293,7 @@ fn a_lagging_shard_is_rate_limited_to_its_derive_rate_while_another_runs_free() 
 fn a_stalled_derive_steps_the_factor_down_and_the_throttle_releases_with_ingest_stopped() {
     let mut m = multi(1);
     m.warm_up(&[0]);
-    append(&m.rigs[0].shard, "lag", puts("lag", 10)).unwrap();
+    append(&m.rigs[0].shard, "lag", heavy("lag", 10)).unwrap();
     m.seal(31 * SECOND, &[0]);
     eventually("throttled", || m.throttled(0));
     assert_eq!(m.factor(0), 0.9);
@@ -324,7 +336,7 @@ fn a_stalled_derive_steps_the_factor_down_and_the_throttle_releases_with_ingest_
     // The next time it lags, it starts again at 90%.
     m.seal(m.clock_step(), &[0]);
     m.catch_up(0);
-    append(&m.rigs[0].shard, "again", puts("again", 10)).unwrap();
+    append(&m.rigs[0].shard, "again", heavy("again", 10)).unwrap();
     m.seal(31 * SECOND, &[0]);
     eventually("throttled again", || m.throttled(0));
     assert_eq!(m.factor(0), 0.9);
@@ -351,10 +363,40 @@ fn a_shard_without_a_deriver_is_never_throttled() {
 }
 
 #[test]
+fn a_backlog_under_one_full_pack_is_not_throttled_however_long_its_build_takes() {
+    let m = multi(1);
+    let shard = Arc::clone(&m.rigs[0].shard);
+    // A fresh Shard's first build is held while small writes, each sealed into a Pack of its
+    // own, wait on it: under CPU load one build of a few Seqs outlasted the resume, and the
+    // start-up rule held such writes for 1-88 s (ik0u). No throttle shortens that build.
+    for i in 0..3 {
+        append(&shard, &format!("w{i}"), puts(&format!("w{i}"), 1)).unwrap();
+        m.seal(m.clock_step(), &[0]);
+    }
+    eventually("the lag past the resume", || m.lag(0) == 15.0);
+    assert!(!m.throttled(0));
+    assert_eq!(m.capacity(0), 0.0, "no start-up estimate from it either");
+    append_within(&shard, "resume", puts("resume", 1), Duration::ZERO).unwrap();
+
+    // Nor past the target.
+    m.clock.advance(20 * SECOND);
+    eventually("the lag past the target", || m.lag(0) == 35.0);
+    assert!(!m.throttled(0));
+    append_within(&shard, "target", puts("target", 1), Duration::ZERO).unwrap();
+
+    // A Pack's worth more engages it as before, nothing derived yet: at 90% of a fifth of the
+    // rate the backlog was committed at.
+    append(&shard, "full", heavy("full", 10)).unwrap();
+    eventually("throttled", || m.at(0, 0.9));
+    let estimate = shard.committed_seq() as f64 / 35.0 / 5.0;
+    assert!((m.capacity(0) - estimate).abs() < 1e-9, "{}", m.capacity(0));
+}
+
+#[test]
 fn a_backlog_that_shrinks_holds_the_factor_while_the_lag_still_rises() {
     let mut m = multi(1);
     m.warm_up(&[0]);
-    append(&m.rigs[0].shard, "lag", puts("lag", 100)).unwrap();
+    append(&m.rigs[0].shard, "lag", heavy("lag", 100)).unwrap();
     m.seal(31 * SECOND, &[0]);
     eventually("throttled", || m.throttled(0));
     assert_eq!(m.factor(0), 0.9);
@@ -383,8 +425,8 @@ fn a_shard_whose_frontier_stands_still_holds_while_the_engines_backlog_shrinks()
     let mut m = multi(2);
     let (a, b) = (0, 1);
     m.warm_up(&[a, b]);
-    append(&m.rigs[a].shard, "lag", puts("lag", 10)).unwrap();
-    append(&m.rigs[b].shard, "lag", puts("lag", 100)).unwrap();
+    append(&m.rigs[a].shard, "lag", heavy("lag", 10)).unwrap();
+    append(&m.rigs[b].shard, "lag", heavy("lag", 100)).unwrap();
     m.seal(31 * SECOND, &[a, b]);
     for r in [a, b] {
         eventually("throttled", || m.at(r, 0.9));
@@ -430,13 +472,19 @@ fn a_pending_delete_job_counts_in_the_lag_and_its_records_are_never_throttled() 
         value: FilterValue::Text("nothing".into()),
     };
     let job = block_on(submit_delete_job(&m.rigs[0].shard, &config, 1, &nothing)).unwrap();
+    // A Pack's worth after it, sealed with it: the job's backlog fills a Pack (ik0u).
+    let after = append(&m.rigs[0].shard, "after", heavy("after", 10)).unwrap();
 
-    // Segments cover the command and visibility applies it, stopping there: the job is
-    // pending, the rest caught up.
+    // Segments cover the command and visibility applies it and the Batch after, stopping there:
+    // the job is pending, the rest caught up.
     m.seal(m.clock_step(), &[0]);
+    assert_eq!(
+        m.rigs[0].shard.packs().last().unwrap().first_seq,
+        job.first_seq
+    );
     let r = &mut m.rigs[0];
     while !matches!(r.deriver.step().unwrap(), Step::Idle) {}
-    while m.visibility_seq(0) < job.last_seq {
+    while m.visibility_seq(0) < after.last_seq {
         let r = &mut m.rigs[0];
         r.visibility.step(&r.shard).unwrap();
     }
@@ -486,7 +534,7 @@ fn while_the_cap_binds_it_rises_a_quarter_a_window_to_twice_what_it_keeps_up_wit
         0.0,
         "not measured: the lag stayed under the resume"
     );
-    append(&m.rigs[0].shard, "lag", puts("lag", 10)).unwrap();
+    append(&m.rigs[0].shard, "lag", heavy("lag", 10)).unwrap();
     m.seal(31 * SECOND, &[0]);
     eventually("throttled", || m.at(0, 0.9));
     // The warm-up's 1104 Seqs per 10 s, measured once the lag passed the resume.
@@ -599,7 +647,7 @@ fn a_rising_cap_stays_within_twice_a_capacity_estimate_that_drops() {
     let mut m = multi(1);
     m.warm_up(&[0]);
     // The lag reaches the target with a Batch committed 4 s before, not sealed yet.
-    append(&m.rigs[0].shard, "lag", puts("lag", 10)).unwrap();
+    append(&m.rigs[0].shard, "lag", heavy("lag", 10)).unwrap();
     m.seal(27 * SECOND, &[0]);
     append(&m.rigs[0].shard, "more", puts("more", 10)).unwrap();
     m.clock.advance(4 * SECOND);
@@ -630,7 +678,7 @@ fn at_start_up_a_backlog_the_first_derive_rate_cannot_clear_within_the_target_en
     let mut m = multi(1);
     // A fresh Shard commits far more than it derives: nothing is derived for 10 s, then the
     // first advance of its frontier, visibility applying part of the Batch.
-    append(&m.rigs[0].shard, "burst", puts("burst", 1000)).unwrap();
+    append(&m.rigs[0].shard, "burst", heavy("burst", 1000)).unwrap();
     m.seal(10 * SECOND, &[0]);
     // Nothing derived a resume after the first Seq: throttled already, on a fifth of the rate
     // the backlog was committed at. Without a measurement it ran free until the first advance
@@ -727,7 +775,7 @@ fn at_start_up_shards_sharing_the_engine_engage_at_its_first_advance_on_the_mean
     // is derived for 10 s, then one Shard's frontier advances; the others' builds are still
     // queued for the Engine's indexing cores and workers, so their frontiers have not moved.
     for r in &m.rigs[..4] {
-        append(&r.shard, "burst", puts("burst", 1000)).unwrap();
+        append(&r.shard, "burst", heavy("burst", 1000)).unwrap();
     }
     m.seal(10 * SECOND, &[0, 1, 2, 3]);
     let r = &mut m.rigs[0];
@@ -770,7 +818,7 @@ fn append_within(
 fn throttled_shard() -> (Multi, Arc<Shard>) {
     let mut m = multi(1);
     m.warm_up(&[0]);
-    append(&m.rigs[0].shard, "lag", puts("lag", 10)).unwrap();
+    append(&m.rigs[0].shard, "lag", heavy("lag", 10)).unwrap();
     m.seal(31 * SECOND, &[0]);
     eventually("throttled", || m.at(0, 0.9));
     let shard = Arc::clone(&m.rigs[0].shard);

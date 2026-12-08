@@ -35,7 +35,7 @@ fn gated(shards: u32, set: impl FnOnce(&mut Config)) -> (tempfile::TempDir, Arc<
 
 type Answer = (StatusCode, axum::http::HeaderMap, Value);
 
-/// Sends a request on its own task, and lets it run until it waits.
+/// Sends a request once on its own task, and lets it run until it waits.
 async fn start(
     router: &Router,
     method: &'static str,
@@ -50,7 +50,8 @@ async fn start(
         } else {
             body.to_string()
         };
-        send(&router, method, &path, &[("Op-Id", op_id)], &body).await
+        let (key, headers) = (Some(MANAGEMENT_KEY), [("Op-Id", op_id)]);
+        send_once_as(&router, key, method, &path, &headers, &body).await
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     sent
@@ -96,14 +97,19 @@ fn a_write_held_past_the_ingest_wait_gets_429_with_retry_after_and_appends_nothi
         gate.open();
         assert_eq!(first.await.unwrap().0, StatusCode::OK);
         // Nothing of the refused writes was appended, and their Op ids are not remembered:
-        // each goes through under its own now.
+        // each goes through under its own now, sent again if held back again.
         for pk in ["late", "doc-0", "doc-11"] {
             let (status, _) = call(&router, "GET", &document(pk), "").await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{pk}");
         }
         for (method, path, op_id, body) in &writes {
-            let sent = start(&router, method, path.clone(), op_id, body.clone()).await;
-            let (status, headers, answer) = sent.await.unwrap();
+            let body = if body.is_null() {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            let (status, headers, answer) =
+                send(&router, method, path, &[("Op-Id", *op_id)], &body).await;
             assert_eq!(status, StatusCode::OK, "{method}: {answer}");
             assert!(headers.get("retry-after").is_none());
         }
@@ -169,8 +175,9 @@ fn an_ingest_wait_of_zero_refuses_a_held_write_at_once() {
         gate.close();
         let first = start(&router, "PUT", document("held"), "op-0", article(0)).await;
         let started = std::time::Instant::now();
-        let (status, answer) =
-            call(&router, "PUT", &document("late"), &article(1).to_string()).await;
+        let (late, body) = (document("late"), article(1).to_string());
+        let key = Some(MANAGEMENT_KEY);
+        let (status, _, answer) = send_once_as(&router, key, "PUT", &late, &[], &body).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
         assert!(started.elapsed() < Duration::from_millis(500));
         gate.open();
@@ -244,10 +251,8 @@ fn a_batch_of_which_one_shard_refuses_under_backpressure_is_429_with_each_outcom
 
         // The retry with the same Op id converges: the committed Shard returns its first
         // acknowledgement, the other appends.
-        let (status, _, retried) = start(&router, "POST", documents(), "op-1", batch(0..40))
-            .await
-            .await
-            .unwrap();
+        let (op_id, body) = ([("Op-Id", "op-1")], batch(0..40).to_string());
+        let (status, _, retried) = send(&router, "POST", &documents(), &op_id, &body).await;
         assert_eq!(status, StatusCode::OK, "{retried}");
         let again = retried["shards"].as_array().unwrap();
         assert!(again.contains(committed[0]), "{retried}");

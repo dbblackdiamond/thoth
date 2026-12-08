@@ -29,7 +29,7 @@ The repo's git remote is `origin` (github.com/dbblackdiamond/thoth, **public**):
 When ending a work session:
 
 1. **File issues for remaining work** - `bd create` for anything that needs follow-up
-2. **Run quality gates** (if code changed) - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
+2. **Run quality gates** (if code changed) - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and the Server suite again with every shard op through the in-memory transport: `THOTH_TEST_SHARD_TRANSPORT=1 cargo test -p thoth-server --tests`
 3. **Update issue status** - Close finished work, update in-progress items
 4. **Commit** - Nothing uncommitted left in your worktree (a `WIP` commit beats lost work; never `git stash`, the stash is shared across worktrees)
 5. **Hand off** - Provide context for next session

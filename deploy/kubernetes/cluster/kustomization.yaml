@@ -1,0 +1,34 @@
+# A cluster of several Nodes (docs/kubernetes.md, "A cluster of several Nodes"): the base's
+# StatefulSet at 3 replicas, each pod a Node with its own volume, which join pod 0's cluster by
+# themselves. Make the base's two key files and this overlay's cluster key first (keys/ is not
+# committed in either), then:
+#
+#   kubectl apply -k deploy/kubernetes/cluster --context <your cluster>
+#
+# For a new StatefulSet only: podManagementPolicy cannot change on one that exists.
+# The image is the base's pin; it must carry clustering, which v0.0.1 (3b1af0c) does not.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: thoth
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: thoth
+resources:
+  - ../base
+  - cluster.yaml
+configMapGenerator:
+  # The base's config with the cluster listener, and the script that joins a pod's Node.
+  - name: thoth-config
+    behavior: replace
+    files:
+      - thoth-server.yaml
+      - join.sh
+secretGenerator:
+  # The cluster key, the same file on every pod, beside the base's two key files.
+  - name: thoth-keys
+    behavior: merge
+    files:
+      - keys/cluster.key
+patches:
+  - path: statefulset.yaml
+  - path: services.yaml

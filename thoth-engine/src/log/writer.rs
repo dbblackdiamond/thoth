@@ -10,10 +10,10 @@ use super::compaction::PoolHold;
 use super::metrics::{Budget, LogMetrics};
 use super::pk::PkWrites;
 use super::sealer::{self, SealJob};
-use super::{Ack, AppendError, Committed, LogError, Prepared, Shared};
+use super::{Ack, AppendError, Committed, LogError, Prepared, Shared, ShipTimes};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
-use crate::manifest::ManifestDelta;
+use crate::manifest::{ManifestDelta, ReplicaRole, ReplicaState};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
@@ -31,7 +31,7 @@ pub(crate) struct Request {
 
 /// What the writer serves. Compaction's requests go through it so they never race a seal.
 pub(crate) enum Message {
-    Batch(Request),
+    Batch(Box<Request>),
     /// Reserve `count` Pack ids below the next active log's: the writer rotates the active log (or
     /// replaces it, when empty) to an id past them, and replies with the first one. Parked while
     /// a seal is in flight and the active log is not empty.
@@ -43,6 +43,18 @@ pub(crate) enum Message {
     Settle {
         reply: SyncSender<Result<(), LogError>>,
     },
+    /// Shipped Batches, appended at the Seqs they carry as one group, unless the first is not
+    /// the next Seq; replies with the committed Seq and where the append spent its time (CL10).
+    Ship {
+        batches: Vec<Prepared>,
+        reply: tokio::sync::oneshot::Sender<Result<(u64, ShipTimes), AppendError>>,
+    },
+    /// A change of this Replica's role or Primary term, taken once every Batch queued before
+    /// it is decided; replies with the last committed Seq (CL7).
+    Replica {
+        replica: ReplicaState,
+        reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
+    },
 }
 
 pub(crate) struct Writer {
@@ -50,6 +62,9 @@ pub(crate) struct Writer {
     file: Box<dyn FsFile>,
     header: FileHeader,
     next_seq: u64,
+    /// What decides whether a Batch commits (CL5, CL7): the manifest's at open, then each
+    /// change of role, which reaches the writer before the manifest.
+    replica: ReplicaState,
     config: EngineConfig,
     metrics: LogMetrics,
     budgets: [Budget; 2],
@@ -85,6 +100,7 @@ impl Writer {
         pool: PoolHold,
     ) -> Result<Self, LogError> {
         let now = shared.clock.now_ms();
+        let replica = shared.replica();
         let empty = recovered.committed_len == FileHeader::LEN as u64;
         metrics.active_bytes.set(recovered.committed_len as f64);
         let (seal_tx, jobs) = mpsc::channel();
@@ -102,6 +118,7 @@ impl Writer {
             file: recovered.file,
             header: recovered.header,
             next_seq: recovered.committed_seq + 1,
+            replica,
             config,
             metrics,
             budgets,
@@ -163,7 +180,13 @@ impl Writer {
                     let (mut group, mut requests) = (Vec::new(), Vec::new());
                     for m in std::iter::once(first).chain(rx.try_iter()) {
                         match m {
-                            Message::Batch(r) => group.push(r),
+                            Message::Batch(r) => group.push(*r),
+                            // The Batches queued before it are decided under the old role, every
+                            // later one under the new.
+                            Message::Replica { replica, reply } => {
+                                self.commit_group(std::mem::take(&mut group));
+                                let _ = reply.send(self.change_role(replica));
+                            }
                             other => requests.push(other),
                         }
                     }
@@ -171,7 +194,12 @@ impl Writer {
                         self.commit_group(group);
                     }
                     for r in requests {
-                        self.serve_compaction(r);
+                        match r {
+                            Message::Ship { batches, reply } => {
+                                let _ = reply.send(self.append_shipped(batches));
+                            }
+                            r => self.serve_compaction(r),
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -209,7 +237,9 @@ impl Writer {
             }
         }
         let waits = match &request {
-            Message::Batch(_) => unreachable!("Batches are grouped"),
+            Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
+                unreachable!("served by `serve`")
+            }
             Message::Reserve { .. } => self.sealing && !self.active_empty(),
             Message::Settle { .. } => self.sealing,
         };
@@ -228,7 +258,9 @@ impl Writer {
             Message::Settle { reply } => {
                 let _ = reply.send(Ok(()));
             }
-            Message::Batch(_) => unreachable!("Batches are grouped"),
+            Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
+                unreachable!("served by `serve`")
+            }
         }
     }
 
@@ -268,18 +300,37 @@ impl Writer {
         }
     }
 
-    fn commit_group(&mut self, mut group: Vec<Request>) {
+    fn commit_group(&mut self, group: Vec<Request>) {
+        let (mut batches, permits): (Vec<_>, Vec<_>) =
+            group.into_iter().map(|r| (r.prepared, r._permits)).unzip();
+        // Whatever the entry checks saw, a Batch this writer's role or Primary term refuses is
+        // never written (CL5, CL7).
+        let mut refused = Vec::new();
+        batches.retain(|p| {
+            let admitted = self.admit(p);
+            if let Err(e) = &admitted {
+                refused.push((p.op_id.clone(), e.clone()));
+            }
+            admitted.is_ok()
+        });
         let outcome = match &self.failure {
             Some(e) => Err(Arc::clone(e)),
-            None => self.write_group(&mut group).map_err(|e| {
-                self.fail(e);
-                Arc::clone(self.failure.as_ref().unwrap())
-            }),
+            None if batches.is_empty() => Ok(Vec::new()),
+            None => self
+                .write_group(&mut batches, &mut ShipTimes::default())
+                .map_err(|e| {
+                    self.fail(e);
+                    Arc::clone(self.failure.as_ref().unwrap())
+                }),
         };
         // Release the budgets (and report them) before any ack: a client woken by its ack must
         // find its bytes and backlog unit free, and the gauges at zero (thoth-ng-gud).
-        let op_ids: Vec<_> = group.into_iter().map(|r| r.prepared.op_id).collect();
+        drop(permits);
+        let op_ids: Vec<_> = batches.into_iter().map(|p| p.op_id).collect();
         self.budgets.iter().for_each(Budget::report);
+        for (op_id, e) in refused {
+            self.shared.ops.resolve(&op_id, &Err(e));
+        }
         match outcome {
             Ok(acks) => {
                 for (op_id, ack) in op_ids.iter().zip(acks) {
@@ -296,20 +347,107 @@ impl Writer {
         }
     }
 
-    fn write_group(&mut self, group: &mut [Request]) -> Result<Vec<Ack>, LogError> {
+    /// Whether this writer commits `p`: only as the Primary Replica, and not under a Primary
+    /// term below its own (CL5, CL7). A Primary term marker's Batch makes it that Primary Replica
+    /// first, so the marker is the first Batch of its term.
+    fn admit(&mut self, p: &Prepared) -> Result<(), AppendError> {
+        if let Some(replica) = p.promotes {
+            self.take_role(replica)?;
+        }
+        let current = self.replica.primary_term;
+        match p.primary_term {
+            _ if self.replica.role != ReplicaRole::PrimaryReplica => {
+                Err(AppendError::NotPrimaryReplica)
+            }
+            Some(primary_term) if primary_term < current => Err(AppendError::StalePrimaryTerm {
+                primary_term,
+                current,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes `replica` as the role and Primary term Batches are decided under; the Primary term
+    /// only grows (CL1).
+    fn take_role(&mut self, replica: ReplicaState) -> Result<(), AppendError> {
+        let current = self.replica.primary_term;
+        if replica.primary_term < current {
+            let primary_term = replica.primary_term;
+            return Err(AppendError::StalePrimaryTerm {
+                primary_term,
+                current,
+            });
+        }
+        self.replica = replica;
+        Ok(())
+    }
+
+    /// A change of role, every Batch queued before it decided: replies with the last committed
+    /// Seq, past which a Secondary Replica's writer commits no Batch of its own (CL7).
+    fn change_role(&mut self, replica: ReplicaState) -> Result<u64, AppendError> {
+        if let Some(e) = &self.failure {
+            return Err(AppendError::Failed(Arc::clone(e)));
+        }
+        self.take_role(replica)?;
+        Ok(self.next_seq - 1)
+    }
+
+    /// Appends shipped Batches as one group, unless the first is not the next Seq: nothing is
+    /// appended then, and the writer goes on (CL10). `batches` is not empty.
+    fn append_shipped(
+        &mut self,
+        mut batches: Vec<Prepared>,
+    ) -> Result<(u64, ShipTimes), AppendError> {
+        if let Some(e) = &self.failure {
+            return Err(AppendError::Failed(Arc::clone(e)));
+        }
+        let first = batches[0].shipped.expect("shipped").0;
+        if first != self.next_seq {
+            let reason = format!("the first Batch is at Seq {first}");
+            let next_seq = self.next_seq;
+            return Err(AppendError::ShipRefused { next_seq, reason });
+        }
+        let mut times = ShipTimes::default();
+        match self.write_group(&mut batches, &mut times) {
+            Ok(_) => Ok((self.next_seq - 1, times)),
+            Err(e) => {
+                self.fail(e);
+                Err(AppendError::Failed(Arc::clone(
+                    self.failure.as_ref().unwrap(),
+                )))
+            }
+        }
+    }
+
+    /// Commits `group`, `times` taking where it spent them.
+    fn write_group(
+        &mut self,
+        group: &mut [Prepared],
+        times: &mut ShipTimes,
+    ) -> Result<Vec<Ack>, LogError> {
         let fs = &*self.shared.fs;
+        let mut at = Instant::now();
+        // The time since the last lap, which starts the next.
+        let mut lap = || std::mem::replace(&mut at, Instant::now()).elapsed();
         // One commit time per group, read at its start: each BatchCommit carries it, and those
-        // frames are the bytes the sync makes durable, so it cannot be read after the sync.
+        // frames are the bytes the sync makes durable, so it cannot be read after the sync. A
+        // shipped Batch keeps the Seq and commit time it carries.
         let now = self.shared.clock.now_ms();
+        let committed_at = |p: &Prepared| p.shipped.map_or(now, |(_, at)| at);
         if self.file.len() == FileHeader::LEN as u64 {
             self.first_batch_at = Some(now);
         }
         let mut acks = Vec::with_capacity(group.len());
         let mut frame = Vec::new();
         let mut indexed = Vec::new();
-        for request in group.iter_mut() {
-            let p = &mut request.prepared;
+        for p in group.iter_mut() {
             let first_seq = self.next_seq;
+            if p.shipped.is_some_and(|(seq, _)| seq != first_seq) {
+                return Err(active::inconsistent(
+                    &self.shared.paths.active,
+                    format!("a shipped Batch out of line at Seq {first_seq}"),
+                ));
+            }
             let count = p.frame_lens.len() as u32;
             frame.clear();
             encode(
@@ -341,7 +479,7 @@ impl Writer {
                     op_id: p.op_id.clone(),
                     actual_count: count,
                     batch_crc32c: crc,
-                    committed_at_ms: now,
+                    committed_at_ms: committed_at(p),
                 }),
             );
             self.file.append(&frame)?;
@@ -352,9 +490,10 @@ impl Writer {
             });
         }
         fs.crash_point("commit.appended")?;
-        let started = Instant::now();
+        times.write = lap();
         self.file.sync_data()?;
-        let took = started.elapsed();
+        let took = lap();
+        times.sync = took;
         self.metrics.sync_seconds.record(took.as_secs_f64());
         self.metrics.syncs.increment(1);
         self.metrics.sync_micros.increment(took.as_micros() as u64);
@@ -380,11 +519,11 @@ impl Writer {
         let outcomes: Vec<_> = group
             .iter()
             .zip(&acks)
-            .map(|(r, ack)| (&r.prepared.op_id[..], r.prepared.payload_hash, *ack, now))
+            .map(|(p, ack)| (&p.op_id[..], p.payload_hash, *ack, committed_at(p)))
             .collect();
         let mut writes = PkWrites::new();
-        for (request, ack) in group.iter().zip(&acks) {
-            for (i, pk, is_put) in &request.prepared.pk_writes {
+        for (p, ack) in group.iter().zip(&acks) {
+            for (i, pk, is_put) in &p.pk_writes {
                 let doc_key = DocKey {
                     origin_shard_id: self.header.origin_shard_id,
                     put_seq: ack.first_seq + 1 + *i as u64,
@@ -394,15 +533,20 @@ impl Writer {
             }
         }
         let (ops, pk, engine) = (&self.shared.ops, &self.shared.pk, &self.shared.engine);
+        times.pk = lap();
         engine.wait_for_room()?;
+        times.room = lap();
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, committed.seq);
-        let jobs = group.iter().flat_map(|r| &r.prepared.job_writes);
+        times.ops = lap();
+        let jobs = group.iter().flat_map(|p| &p.job_writes);
         pk.stage(&mut batch, &mut writes, jobs, committed.seq)?;
+        times.pk += lap();
         ops.commit(batch)?;
         engine.note_batch();
         pk.note_committed(committed.seq);
         self.report_pk(committed.seq);
+        times.commit = lap();
         fs.crash_point("commit.recorded")?;
         self.metrics.groups.increment(1);
         self.metrics.group_batches.record(group.len() as f64);
@@ -639,7 +783,9 @@ fn reply_err(request: Message, error: LogError) {
         Message::Settle { reply } => {
             let _ = reply.send(Err(error));
         }
-        Message::Batch(_) => unreachable!("Batches are grouped"),
+        Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
+            unreachable!("served by `serve`")
+        }
     }
 }
 

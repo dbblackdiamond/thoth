@@ -1,0 +1,1924 @@
+//! The Catalog's Raft group (ADR-0016, clustering design section 5.2): `openraft`, with its log
+//! and snapshots written through the engine's [`Fs`] and its messages carried by the
+//! [`Transport`]. An entry is one Catalog [`Change`], and the state machine is the [`Catalog`]
+//! it is applied to. A Node asks to join the group with a [`Join`], which any Node passes to the
+//! Leader (clustering design section 13), and a Node that is not the Leader [`propose`]s its
+//! changes to it. A Node asks another for the Catalog version it has [`reconciled`] to.
+//!
+//! A run replays from its seed (`tests/raft_replay.rs`): openraft draws its election timeouts
+//! from [`Runtime`]'s seed, reads the time from tokio's clock and wakes its tasks in a fixed
+//! order, so on one thread in paused time every Node created inside one seed's scope makes the
+//! same choices at the same instants.
+mod runtime;
+
+pub use runtime::Runtime;
+
+use crate::catalog::{Catalog, Change, NodeAddr, NodeRecord, NodeState, Outcome};
+use crate::transport::{self, Handler, Transport};
+use futures_util::TryStreamExt;
+use openraft::async_runtime::WatchReceiver;
+use openraft::errors::{
+    ForwardReason, ForwardToLeader, RPCError, ReplicationClosed, StreamingError, Unreachable,
+};
+use openraft::network::RPCOption;
+use openraft::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
+    VoteResponse,
+};
+use openraft::storage::{EntryResponder, IOFlushed, LogState, RaftStateMachine, Snapshot};
+use openraft::type_config::alias::{
+    EntryOf, LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+};
+use openraft::{
+    ChangeMembers, EntryPayload, Instant, LogIdOptionExt, OptionalSend, Precondition,
+    RaftLogReader, RaftMetrics, RaftNetworkFactory, RaftNetworkV2, RaftSnapshotBuilder,
+    StoredMembership,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{Debug, Display};
+use std::future::Future;
+use std::io;
+use std::ops::RangeBounds;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use thoth_engine::fs::{Fs, FsError};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+openraft::declare_raft_types!(
+    /// The Catalog's Raft types: an entry is a Catalog change and its response what applying it
+    /// came to; a Node is known by its id and reached at its addresses.
+    pub Types:
+        D = Change,
+        R = Outcome,
+        NodeId = NodeId,
+        Node = NodeAddr,
+        AsyncRuntime = Runtime,
+);
+
+pub type Raft = openraft::Raft<Types, StateMachine>;
+/// A Node's id, its UUIDv7 as a number (`Uuid::as_u128`).
+pub type NodeId = u128;
+type LogId = LogIdOf<Types>;
+type Vote = VoteOf<Types>;
+type Entry = EntryOf<Types>;
+
+pub(crate) const LOG: &str = "raft-log";
+pub(crate) const SNAPSHOT: &str = "raft-snapshot";
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn io(e: FsError) -> io::Error {
+    match e {
+        FsError::Io(e) => e,
+        e => io::Error::other(e),
+    }
+}
+
+fn cbor(value: &impl Serialize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).expect("CBOR into a Vec does not fail");
+    bytes
+}
+
+/// Writes `value` as `dir/name`: its CRC-32C then its CBOR ([`write_whole`]).
+pub(crate) fn save(
+    fs: &dyn Fs,
+    dir: &Path,
+    (name, point): (&str, &str),
+    value: &impl Serialize,
+) -> Result<(), FsError> {
+    let body = cbor(value);
+    let crc = crc32c::crc32c(&body).to_le_bytes();
+    write_whole(fs, dir, (name, point), &[&crc, &body])
+}
+
+/// Writes `parts` one after the other as `dir/name`, to a `.tmp`, synced, renamed into place,
+/// directory synced, with the crash points `{point}.synced`, `.renamed` and `.dir_synced` after
+/// each step. A crash leaves the old file or the new one.
+pub(crate) fn write_whole(
+    fs: &dyn Fs,
+    dir: &Path,
+    (name, point): (&str, &str),
+    parts: &[&[u8]],
+) -> Result<(), FsError> {
+    let (path, tmp) = (dir.join(name), dir.join(format!("{name}.tmp")));
+    let mut file = match fs.create(&tmp) {
+        // A crash before the rename left one.
+        Err(FsError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs.remove(&tmp)?;
+            fs.create(&tmp)?
+        }
+        file => file?,
+    };
+    for part in parts {
+        file.append(part)?;
+    }
+    file.sync_data()?;
+    drop(file);
+    fs.crash_point(&format!("{point}.synced"))?;
+    fs.rename(&tmp, &path)?;
+    fs.crash_point(&format!("{point}.renamed"))?;
+    fs.sync_dir(dir)?;
+    fs.crash_point(&format!("{point}.dir_synced"))
+}
+
+/// What [`save`] wrote as `dir/name`, or `None` if it never did.
+pub(crate) fn load<T: DeserializeOwned>(
+    fs: &dyn Fs,
+    dir: &Path,
+    name: &str,
+) -> io::Result<Option<T>> {
+    let file = match fs.open(&dir.join(name)) {
+        Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file.map_err(io)?,
+    };
+    let mut bytes = vec![0; file.len() as usize];
+    file.read_at(0, &mut bytes).map_err(io)?;
+    let corrupt = || io::Error::new(io::ErrorKind::InvalidData, format!("{name}: corrupt"));
+    let (crc, body) = bytes.split_at_checked(4).ok_or_else(corrupt)?;
+    if crc != crc32c::crc32c(body).to_le_bytes() {
+        return Err(corrupt());
+    }
+    ciborium::from_reader(body)
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+/// One Node's Raft log: in memory, and written whole to `raft-log` at each change. A Catalog
+/// change is committed by this write: its crash points are `catalog.*`, as the catalog files'
+/// before it.
+///
+/// shortcut: each change rewrites the whole log, which snapshots keep short (openraft purges
+/// what a snapshot holds), synced twice on the Raft core's one thread: twice an append-only
+/// file's median, its length nearly free (`measure_the_log_append`). Kept, rather than an
+/// append-only file or the write off that thread (thoth-ng-yyyx.49, clustering design section
+/// 15): the Catalog changes on events, and its timings follow a follower's three writes in a
+/// row, of which an append-only file shortens only the last. Revisit if the Catalog comes to
+/// change on a timer, or its write outgrows the budget of `catalog::config`.
+#[derive(Clone)]
+pub struct LogStore {
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+    log: Arc<Mutex<Log>>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Log {
+    pub(crate) vote: Option<Vote>,
+    pub(crate) purged: Option<LogId>,
+    pub(crate) entries: BTreeMap<u64, Entry>,
+}
+
+impl LogStore {
+    pub fn open(fs: Arc<dyn Fs>, dir: &Path) -> io::Result<Self> {
+        fs.create_dir_all(dir).map_err(io)?;
+        let log = load(&*fs, dir, LOG)?.unwrap_or_default();
+        Ok(Self {
+            fs,
+            dir: dir.to_owned(),
+            log: Arc::new(Mutex::new(log)),
+        })
+    }
+
+    /// Changes the log, then makes it durable.
+    fn change(&self, change: impl FnOnce(&mut Log)) -> io::Result<()> {
+        let mut log = lock(&self.log);
+        change(&mut log);
+        save(&*self.fs, &self.dir, (LOG, "catalog"), &*log).map_err(io)
+    }
+}
+
+impl RaftLogReader<Types> for LogStore {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> io::Result<Vec<Entry>> {
+        Ok(lock(&self.log)
+            .entries
+            .range(range)
+            .map(|(_, e)| e.clone())
+            .collect())
+    }
+
+    async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
+        Ok(lock(&self.log).vote)
+    }
+}
+
+impl openraft::storage::RaftLogStorage<Types> for LogStore {
+    type LogReader = Self;
+
+    async fn get_log_state(&mut self) -> io::Result<LogState<Types>> {
+        let log = lock(&self.log);
+        let last = log.entries.values().next_back().map(|e| e.log_id);
+        Ok(LogState {
+            last_purged_log_id: log.purged,
+            last_log_id: last.or(log.purged),
+        })
+    }
+
+    async fn get_log_reader(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
+        self.change(|log| log.vote = Some(*vote))
+    }
+
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types>) -> io::Result<()>
+    where
+        I: IntoIterator<Item = Entry> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let entries = entries.into_iter().map(|e| (e.log_id.index(), e));
+        self.change(|log| log.entries.extend(entries))?;
+        callback.io_completed(Ok(()));
+        Ok(())
+    }
+
+    async fn truncate_after(&mut self, last: Option<LogId>) -> io::Result<()> {
+        let from = last.map_or(0, |id| id.index() + 1);
+        self.change(|log| drop(log.entries.split_off(&from)))
+    }
+
+    async fn purge(&mut self, upto: LogId) -> io::Result<()> {
+        self.change(|log| {
+            log.purged = Some(upto);
+            log.entries = log.entries.split_off(&(upto.index() + 1));
+        })
+    }
+}
+
+/// The state machine's state, and its snapshot: the Catalog, and the last entry applied to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Applied {
+    pub last: Option<LogId>,
+    pub membership: StoredMembershipOf<Types>,
+    pub catalog: Arc<Catalog>,
+}
+
+impl Applied {
+    /// Applies `entry`, the next of the log.
+    fn apply(&mut self, entry: Entry) -> Outcome {
+        self.last = Some(entry.log_id);
+        let catalog = Arc::make_mut(&mut self.catalog);
+        match entry.payload {
+            EntryPayload::Blank => Ok(catalog.version),
+            EntryPayload::Normal(change) => catalog.apply(change),
+            // Raft's own entry: the Nodes follow it. One that changes them is a Catalog change,
+            // so that a version is one Catalog on every Node; the first records the Node that
+            // started the cluster, and does not count, and places the Collections of a Server of
+            // before, which that Node holds. A Node votes in any config of a joint membership, so
+            // a promotion's joint entry is its one version, and the entry that ends the joint
+            // membership changes nothing. A Node keeps its state, which is the Catalog's (a
+            // draining mark), and one that leaves the membership is recorded `removed`; a drop
+            // that only Nodes leaving held back is finished, as their report would.
+            EntryPayload::Membership(m) => {
+                let voters: BTreeSet<NodeId> = m.voter_ids().collect();
+                let next = catalog.version + u64::from(!catalog.nodes.is_empty());
+                let record = |(id, addr): (&NodeId, &NodeAddr)| {
+                    let (addr, voter) = (addr.clone(), voters.contains(id));
+                    let uuid = Uuid::from_u128(*id);
+                    let known = catalog.nodes.get(&uuid);
+                    let state = known.map_or(NodeState::Active, |n| n.state);
+                    let joined = known.map_or(next, |n| n.joined);
+                    (
+                        uuid,
+                        NodeRecord {
+                            addr,
+                            state,
+                            voter,
+                            joined,
+                        },
+                    )
+                };
+                let nodes: BTreeMap<Uuid, NodeRecord> = m.nodes().map(record).collect();
+                let first = catalog.nodes.is_empty();
+                if !first && catalog.nodes != nodes {
+                    catalog.version += 1;
+                }
+                let left = catalog.nodes.keys().filter(|id| !nodes.contains_key(id));
+                let left: Vec<Uuid> = left.copied().collect();
+                let leaving = !left.is_empty();
+                catalog.removed.extend(left);
+                catalog.nodes = nodes;
+                // Nodes leaving change the Nodes, so this is in the version counted above.
+                if leaving {
+                    catalog.take_out_dropped();
+                }
+                if first {
+                    catalog.place_unplaced();
+                }
+                let version = catalog.version;
+                self.membership = StoredMembership::new(Some(entry.log_id), m);
+                Ok(version)
+            }
+        }
+    }
+
+    fn snapshot(self) -> SnapshotOf<Types, Applied> {
+        let meta = SnapshotMetaOf::<Types> {
+            last_log_id: self.last,
+            last_membership: self.membership.clone(),
+        };
+        Snapshot {
+            meta,
+            snapshot: self,
+        }
+    }
+}
+
+/// The Catalog, applied from the log. Its state is in memory only: a restart takes it back to
+/// its snapshot in `raft-snapshot`, and openraft applies the log again from there. A data
+/// directory converted from catalog files starts from a snapshot of none of the log
+/// (`Applied::last` is `None`).
+pub struct StateMachine {
+    /// What this Node has applied; shared, so the Catalog's readers see it.
+    pub applied: Arc<Mutex<Applied>>,
+    /// Told after each batch of entries applied and each snapshot installed, when set. A full
+    /// channel already holds a notice its reader has not taken: one is enough.
+    pub changed: Option<SyncSender<()>>,
+    /// The Catalog version its Node has reconciled to, when set: a snapshot that takes the
+    /// Catalog back takes it back too.
+    pub reconciled: Option<watch::Sender<u64>>,
+    snapshots: Arc<Snapshots>,
+}
+
+/// The newest snapshot written, so a slow build never writes an older one over it.
+struct Snapshots {
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+    newest: Mutex<Option<Applied>>,
+}
+
+impl Snapshots {
+    /// Writes `state` as the snapshot unless a newer one is written already; returns the newest.
+    fn save(&self, state: Applied) -> io::Result<SnapshotOf<Types, Applied>> {
+        let mut newest = lock(&self.newest);
+        if newest.as_ref().is_none_or(|n| n.last < state.last) {
+            save(&*self.fs, &self.dir, (SNAPSHOT, "snapshot"), &state).map_err(io)?;
+            *newest = Some(state);
+        }
+        Ok(newest.clone().expect("written above or newer").snapshot())
+    }
+}
+
+impl StateMachine {
+    fn notify(&self) {
+        if let Some(changed) = &self.changed {
+            let _ = changed.try_send(());
+        }
+    }
+
+    pub fn open(fs: Arc<dyn Fs>, dir: &Path) -> io::Result<Self> {
+        fs.create_dir_all(dir).map_err(io)?;
+        let newest: Option<Applied> = load(&*fs, dir, SNAPSHOT)?;
+        Ok(Self {
+            applied: Arc::new(Mutex::new(newest.clone().unwrap_or_default())),
+            changed: None,
+            reconciled: None,
+            snapshots: Arc::new(Snapshots {
+                fs,
+                dir: dir.to_owned(),
+                newest: Mutex::new(newest),
+            }),
+        })
+    }
+}
+
+/// A copy of the state as it was when openraft asked for a snapshot.
+pub struct SnapshotBuilder(Applied, Arc<Snapshots>);
+
+impl RaftSnapshotBuilder<Types> for SnapshotBuilder {
+    type SnapshotData = Applied;
+
+    async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<Types, Applied>> {
+        self.1.save(self.0.clone())
+    }
+}
+
+impl RaftStateMachine<Types> for StateMachine {
+    type SnapshotData = Applied;
+    type SnapshotBuilder = SnapshotBuilder;
+
+    async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembershipOf<Types>)> {
+        let applied = lock(&self.applied);
+        Ok((applied.last, applied.membership.clone()))
+    }
+
+    async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
+    where
+        S: futures_util::Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
+    {
+        while let Some((entry, responder)) = entries.try_next().await? {
+            let outcome = lock(&self.applied).apply(entry);
+            if let Some(responder) = responder {
+                responder.send(outcome);
+            }
+        }
+        crate::catalog::publish(&lock(&self.applied).catalog);
+        self.notify();
+        Ok(())
+    }
+
+    async fn get_snapshot_builder(&mut self) -> SnapshotBuilder {
+        SnapshotBuilder(lock(&self.applied).clone(), Arc::clone(&self.snapshots))
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        _meta: &SnapshotMetaOf<Types>,
+        snapshot: Applied,
+    ) -> io::Result<()> {
+        self.snapshots.save(snapshot.clone())?;
+        crate::catalog::publish(&snapshot.catalog);
+        // A recovered Node's Catalog may lack changes this one applied: its Node reconciled the
+        // Catalog that holds them only up to the version they share. Before the Catalog shows.
+        let version = snapshot.catalog.version;
+        if let Some(reconciled) = &self.reconciled {
+            reconciled.send_if_modified(|v| {
+                let back = *v > version;
+                if back {
+                    *v = version;
+                }
+                back
+            });
+        }
+        *lock(&self.applied) = snapshot;
+        self.notify();
+        Ok(())
+    }
+
+    async fn get_current_snapshot(&mut self) -> io::Result<Option<SnapshotOf<Types, Applied>>> {
+        Ok(lock(&self.snapshots.newest).clone().map(Applied::snapshot))
+    }
+}
+
+/// How many low bits of a term and of a log index belong to one recovery of the cluster
+/// (clustering design section 13): its terms and log indexes are below `1 << 40` until its first
+/// recovery, and from `k << 40` on after its `k`th. A recovery's first term and index are above
+/// any the cluster used before, so the other Nodes follow the recovered Node by openraft's own
+/// rules, and every Node refuses what is sent under an earlier recovery's term
+/// ([`of_this_recovery`]).
+const RECOVERY_SHIFT: u32 = 40;
+
+/// The count of recoveries the cluster had when it used `term`.
+fn recoveries(term: u64) -> u64 {
+    term >> RECOVERY_SHIFT
+}
+
+/// What a Node holds in its data directory `dir` while its Raft group is stopped: its snapshot
+/// with every entry of its log applied past it, committed or not, as the group applies them once
+/// it leads; and the highest term it used.
+pub(crate) fn held(fs: &dyn Fs, dir: &Path) -> io::Result<(Applied, u64)> {
+    let log: Log = load(fs, dir, LOG)?.unwrap_or_default();
+    let applied = past(load(fs, dir, SNAPSHOT)?.unwrap_or_default(), &log);
+    let voted = log.vote.map(|v| v.leader_id.term);
+    let term = voted.max(applied.last.map(|l| l.leader_id.term));
+    Ok((applied, term.unwrap_or_default()))
+}
+
+/// `applied` with every entry of `log` past it applied, committed or not.
+fn past(mut applied: Applied, log: &Log) -> Applied {
+    let from = applied.last.next_index();
+    for entry in log.entries.range(from..).map(|(_, e)| e.clone()) {
+        // A refused change is applied as the group applies it: as nothing.
+        let _ = applied.apply(entry);
+    }
+    applied
+}
+
+/// The recovery count and the Catalog version of `held` ([`held`]). Of two Nodes, the one whose
+/// is the higher holds the later Catalog: of a later recovery, or of the same at a higher
+/// version (clustering design section 13.1).
+pub(crate) fn lineage(held: &Applied) -> (u64, u64) {
+    let term = held.last.map_or(0, |l| l.leader_id.term);
+    (recoveries(term), held.catalog.version)
+}
+
+/// The state a recovery makes of `held`, which used terms up to `term` ([`held`]): this Node,
+/// `id`, the only voter, the Nodes of `lost` out of the membership and every other Node in it
+/// as a non-voter. The membership entry that records it is applied under the next recovery's
+/// first term and log index, as written by `id` leading then.
+pub(crate) fn recovery(held: &Applied, term: u64, id: NodeId, lost: &BTreeSet<NodeId>) -> Applied {
+    let start = (recoveries(term) + 1) << RECOVERY_SHIFT;
+    let nodes: BTreeMap<NodeId, NodeAddr> = (held.membership.membership().nodes())
+        .filter(|(n, _)| !lost.contains(n))
+        .map(|(n, addr)| (*n, addr.clone()))
+        .collect();
+    let membership = MembershipOf::<Types>::new(vec![BTreeSet::from([id])], nodes);
+    let membership = membership.expect("the recovered Node is a member");
+    let leader = Vote::new_committed(start, id).leader_id;
+    let entry = Entry {
+        log_id: LogId::new(leader, start),
+        payload: EntryPayload::Membership(membership),
+    };
+    let mut recovered = held.clone();
+    let _ = recovered.apply(entry);
+    recovered
+}
+
+/// Writes the first state of `recovered` ([`recovery`]) to the stopped Raft group of `dir`: the
+/// committed vote of the Leader that records it. A cut before it is durable changes nothing; once
+/// it is, the group of before is under a vote of the next recovery, whose sender no Node of
+/// before follows.
+pub(crate) fn write_recovery_vote(fs: &dyn Fs, dir: &Path, recovered: &Applied) -> io::Result<()> {
+    let leader = recovered.last.expect("a recovery's log id").leader_id;
+    let mut log: Log = load(fs, dir, LOG)?.unwrap_or_default();
+    log.vote = Some(Vote::new_committed(leader.term, leader.node_id));
+    save(fs, dir, (LOG, "catalog"), &log).map_err(io)
+}
+
+/// Writes the rest of `recovered` to the stopped Raft group of `dir`, its vote durable
+/// ([`write_recovery_vote`]): the snapshot. Once it is durable the group starts on it, and
+/// openraft purges the log beneath it, every entry of which is below its index.
+pub(crate) fn write_recovery(fs: &dyn Fs, dir: &Path, recovered: &Applied) -> io::Result<()> {
+    save(fs, dir, (SNAPSHOT, "snapshot"), recovered).map_err(io)
+}
+
+/// How long a Node listens for a Leader before it takes the cluster to have none, when it
+/// recovers the cluster or is asked to promise a recovery. A Leader sends to every Node several
+/// times a second.
+const LEADER_WAIT: Duration = Duration::from_secs(1);
+
+/// Refused, saying why, while `raft` leads or hears from a Leader within [`LEADER_WAIT`]. A
+/// Leader whose voters are lost steps down ([`step_down`]).
+pub(crate) async fn no_leader(raft: &Raft) -> Result<(), String> {
+    let m = raft.metrics().borrow_watched().clone();
+    if m.current_leader == Some(m.id) {
+        return Err(format!(
+            "this Node is the Leader: once no quorum of its voters has answered it for \
+             {QUORUM_LOST_AFTER:?}, it stops leading within an election timeout, and the call \
+             can be made again"
+        ));
+    }
+    let before = m.last_leader_contact;
+    let heard = move |m: &RaftMetrics<Types>| {
+        let contact = m.last_leader_contact;
+        m.current_leader == Some(m.id) || (contact.is_some() && contact != before)
+    };
+    let wait = raft.wait(Some(LEADER_WAIT));
+    match wait.metrics(heard, "a Leader").await {
+        Ok(m) => Err(format!(
+            "this Node hears from a Leader, Node {}: the cluster needs no recovery",
+            m.current_leader
+                .map_or_else(String::new, |l| Uuid::from_u128(l).to_string())
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// A Node's answer to a recovery's [`Message::Promise`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Promised {
+    /// The Node that answers: another than the one asked holds its cluster address now.
+    pub node: NodeId,
+    /// The vote it holds as it answers.
+    pub vote: Vote,
+    /// Why it refuses; `None` when it promised, or would.
+    pub refused: Option<String>,
+    /// The [`lineage`] of what it holds, read as the recovering Node reads its own: its Catalog
+    /// with every entry of its log applied. `(0, 0)` from a Node of a release before it, which
+    /// does not report it.
+    #[serde(default)]
+    pub held: (u64, u64),
+}
+
+/// How long a Node holds a recovery's ask for its promise while openraft refuses the vote for
+/// the lease of the Leader it last heard from: the lease is the election timeout's max, 3 s
+/// (`catalog::config`), from that Leader's last message or the Node's start.
+const LEASE_WAIT: Duration = Duration::from_secs(3);
+
+/// Asks the Node `node`, at the cluster address `to`, to promise the recovery whose state
+/// `recovered` is ([`recovery`]): to hold a durable vote for its Node at its term. With `keep`
+/// false, only whether it would, writing nothing. Over a connection made for the ask
+/// ([`Transport::call_fresh`]): `Err` unreachable when none is made within [`ASK_WAIT`], and
+/// unanswered when no answer comes within [`ASK_WAIT`] once one is; `Ok(Err)` when what answers
+/// there does not read the ask, as a Node of an earlier release, which does not know it.
+pub async fn ask_promise(
+    transport: &dyn Transport,
+    to: &str,
+    node: NodeId,
+    recovered: &Applied,
+    keep: bool,
+) -> Result<Result<Promised, String>, transport::CallError> {
+    let last = recovered.last.expect("a recovery's log id");
+    let vote = Vote::new(last.leader_id.term, last.leader_id.node_id);
+    let ask = VoteRequest::new(vote, Some(last));
+    let message = cbor(&Message::Promise {
+        to: node,
+        ask,
+        keep,
+    });
+    let answer = transport.call_fresh(to, message, ASK_WAIT).await?;
+    let read = ciborium::from_reader::<Result<Promised, String>, _>(answer.as_slice());
+    Ok(read.unwrap_or_else(|e| Err(e.to_string())))
+}
+
+/// This Node's answer to a recovery's ask for its promise, `ask` naming the recovering Node and
+/// its term (clustering design section 13). Refused while it leads or hears from a Leader, while
+/// it is in no cluster yet (its join under way), when it is the only voter of its Catalog, as
+/// after a recovery it made, when its membership does not list the recovering Node (removed, or
+/// named lost by a recovery), while its Raft group is stopped, as while it makes one, and, with
+/// `keep`, when it holds a vote at that term or later for another Node. With `keep`, promised
+/// once openraft holds its vote for the recovering Node at that term durable, through its own
+/// log storage: openraft then refuses any other Leader at that term or below. One ask at a time,
+/// through `promising`, so it promises one Node a term: openraft orders one term's votes by node
+/// id (`leader_id_adv`), and would grant a second. Each answer reports what it holds, from
+/// `applied` and `log`, which the recovering Node checks.
+async fn promise(
+    raft: &Raft,
+    (log, applied): (&LogStore, &Mutex<Applied>),
+    promising: &tokio::sync::Mutex<()>,
+    to: NodeId,
+    ask: VoteRequest<Types>,
+    keep: bool,
+) -> Promised {
+    let me = raft.metrics().borrow_watched().id;
+    let holds = || {
+        let applied = lock(applied).clone();
+        lineage(&past(applied, &lock(&log.log)))
+    };
+    let refused = |why: String| Promised {
+        node: me,
+        vote: raft.metrics().borrow_watched().vote,
+        refused: Some(why),
+        held: holds(),
+    };
+    if to != me {
+        let (me, to) = (Uuid::from_u128(me), Uuid::from_u128(to));
+        return refused(format!("this is Node {me}, not Node {to}"));
+    }
+    if let Err(why) = no_leader(raft).await {
+        return refused(why);
+    }
+    // The membership its log holds: a Node without a Leader applies its log only once one
+    // tells it what is committed.
+    let membership = raft.metrics().borrow_watched().membership_config.clone();
+    if membership.get_node(&me).is_none() {
+        return refused("this Node is in no cluster yet: its join is under way".into());
+    }
+    if membership.voter_ids().eq([me]) {
+        return refused(
+            "this Node is the only voter of its Catalog, as after a recovery it made: it leads"
+                .into(),
+        );
+    }
+    // A lost Node returned on its data directory would recover the Catalog of before.
+    let from = ask.vote.leader_id.node_id;
+    if membership.get_node(&from).is_none() {
+        return refused(format!(
+            "Node {} is not in this Node's cluster: it was removed, or named lost by a recovery",
+            Uuid::from_u128(from)
+        ));
+    }
+    let _one = promising.lock().await;
+    let asked = ask.vote.leader_id;
+    let deadline = tokio::time::Instant::now() + LEASE_WAIT;
+    loop {
+        let stopped = |e: &dyn Display| {
+            refused(format!(
+                "its Raft group is stopped, as while it makes a recovery itself: {e}"
+            ))
+        };
+        let held = match raft.with_raft_state(|s| *s.vote_ref()).await {
+            Ok(held) => held,
+            Err(e) => return stopped(&e),
+        };
+        if !keep {
+            return Promised {
+                node: me,
+                vote: held,
+                refused: None,
+                held: holds(),
+            };
+        }
+        let held_id = held.leader_id;
+        if held_id.term >= asked.term && held_id != asked {
+            return refused(format!(
+                "it holds a vote at term {} (of recovery {}) for Node {}",
+                held_id.term,
+                recoveries(held_id.term),
+                Uuid::from_u128(held_id.node_id)
+            ));
+        }
+        let voted = match raft.vote(ask.clone()).await {
+            Ok(voted) => voted,
+            Err(e) => return stopped(&e),
+        };
+        if voted.vote_granted {
+            return Promised {
+                node: me,
+                vote: voted.vote,
+                refused: None,
+                held: holds(),
+            };
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return refused(format!(
+                "openraft did not grant the vote within {LEASE_WAIT:?}: the lease of the Leader \
+                 it last heard from held"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A Raft message, as the transport carries it: CBOR, as every message between Nodes.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Message {
+    /// Raft's own messages, each after the id of the Node it is for, which the Node at that
+    /// address refuses unless it is that Node ([`for_this_node`]).
+    Append(NodeId, AppendEntriesRequest<Types>),
+    Vote(NodeId, VoteRequest<Types>),
+    PreVote(NodeId, VoteRequest<Types>),
+    /// Boxed: it carries the whole Catalog.
+    Snapshot(NodeId, Box<(Vote, SnapshotMetaOf<Types>, Applied)>),
+    Join(Join),
+    /// A Catalog change, from the Node `from`, which is not the Leader. Each message that asks
+    /// the Leader to change something names its sender, which it refuses unless a member
+    /// ([`of_a_member`]).
+    Change {
+        from: NodeId,
+        change: Change,
+    },
+    /// To the Leader, from the Node `from`: take a vote away.
+    Unseat {
+        from: NodeId,
+        unseat: Unseat,
+    },
+    /// To the Leader, from the Node `from`: take the Node `node` out of the cluster.
+    Remove {
+        from: NodeId,
+        node: NodeId,
+    },
+    /// To the Leader: the Nodes it counts down.
+    Down,
+    /// Asks for the Catalog version the Node has reconciled to, once it reaches this one or
+    /// [`REPORT_WAIT`] passes.
+    Reconciled(u64),
+    /// To the Node `to`, from a Node that recovers the cluster: promise the recovery whose
+    /// Node, term and log id `ask` names ([`promise`]); with `keep` false, only say whether it
+    /// would.
+    Promise {
+        to: NodeId,
+        ask: VoteRequest<Types>,
+        keep: bool,
+    },
+}
+
+/// A Node's side of the Raft group's messages: it reaches the other Nodes at their cluster
+/// address.
+pub struct Network(pub Arc<dyn Transport>);
+
+impl RaftNetworkFactory<Types> for Network {
+    type Network = ToNode;
+
+    async fn new_client(&mut self, target: NodeId, node: &NodeAddr) -> ToNode {
+        ToNode {
+            transport: Arc::clone(&self.0),
+            to: node.cluster.clone().unwrap_or_default(),
+            id: target,
+        }
+    }
+}
+
+/// The messages to one Node, `id`, at its cluster address `to`. An answer that does not come
+/// back within the deadline openraft gives (`RPCOption::soft_ttl`), or that is an error, makes
+/// the Node unreachable to openraft, which then backs off: openraft waits on a call for as long
+/// as it runs, so a Node that never answers would otherwise hold its replication for good.
+pub struct ToNode {
+    transport: Arc<dyn Transport>,
+    to: String,
+    id: NodeId,
+}
+
+impl ToNode {
+    async fn call<T: DeserializeOwned>(
+        &self,
+        message: &Message,
+        option: &RPCOption,
+    ) -> Result<T, Unreachable<Types>> {
+        let unreachable = |e: &dyn Display| Unreachable::from_string(e);
+        let ttl = option.soft_ttl();
+        let answer = tokio::time::timeout(ttl, self.transport.call(&self.to, cbor(message))).await;
+        let late = |_| unreachable(&format!("no answer from `{}` within {ttl:?}", self.to));
+        let answer = answer.map_err(late)?;
+        let answer = answer.map_err(|e: transport::CallError| unreachable(&e))?;
+        let answer: Result<T, String> =
+            ciborium::from_reader(answer.as_slice()).map_err(|e| unreachable(&e))?;
+        answer.map_err(|e| unreachable(&e))
+    }
+}
+
+impl RaftNetworkV2<Types> for ToNode {
+    type SnapshotData = Applied;
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<Types>,
+        option: RPCOption,
+    ) -> Result<AppendResult<Types>, RPCError<Types>> {
+        // No conflict hint on the wire: the Leader finds the matching entry by search.
+        let message = Message::Append(self.id, rpc);
+        let appended: StreamAppendResult<Types> = self.call(&message, &option).await?;
+        Ok(appended.map_err(Into::into))
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<Types>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        Ok(self.call(&Message::Vote(self.id, rpc), &option).await?)
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<Types>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        Ok(self.call(&Message::PreVote(self.id, rpc), &option).await?)
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote,
+        snapshot: SnapshotOf<Types, Applied>,
+        _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
+        let snapshot = Box::new((vote, snapshot.meta, snapshot.snapshot));
+        let message = Message::Snapshot(self.id, snapshot);
+        Ok(self.call(&message, &option).await?)
+    }
+}
+
+/// A Node's request to join the cluster, sent to any Node of it, which passes it to the Leader;
+/// from a member, to be reached at `addr` now ([`join`]). It carries no key: the network refuses
+/// the call unless both Nodes hold the same cluster key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Join {
+    pub id: NodeId,
+    pub addr: NodeAddr,
+    /// Asks to be added; without it, only whether the cluster would add it.
+    pub add: bool,
+    /// Passed on by a Node that is not the Leader, so not passed on again.
+    #[serde(default)]
+    pub forwarded: bool,
+}
+
+/// The cluster's answer to a [`Join`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinAnswer {
+    /// The Node is a member of the cluster.
+    Member,
+    /// The cluster would add it: the answer to a `Join` that does not ask to be added.
+    Welcome,
+    /// The cluster refuses it, and would again.
+    Refused(String),
+    /// Not now: the Node named is not reached, no Leader is known, or the membership is changing.
+    Retry(String),
+}
+
+/// How long a [`Join`] waits for its answer: adding a Node is one Catalog change. A recovery's
+/// ask for a promise waits as long for its connection, then as long again for its answer, and so
+/// does a promotion's ask of a Move's source (`coordinator::aborts`).
+pub(crate) const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Sends `join` to the Node at the cluster address `to`.
+pub async fn ask(transport: &dyn Transport, to: &str, join: &Join) -> JoinAnswer {
+    let call = transport.call(to, cbor(&Message::Join(join.clone())));
+    let answer = match tokio::time::timeout(ASK_WAIT, call).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(transport::CallError::Refused(_))) => {
+            return JoinAnswer::Refused("the two Nodes do not hold the same cluster key".into())
+        }
+        Ok(Err(e)) => return JoinAnswer::Retry(e.to_string()),
+        Err(_) => return JoinAnswer::Retry(format!("no answer from `{to}` within {ASK_WAIT:?}")),
+    };
+    match ciborium::from_reader::<Result<JoinAnswer, String>, _>(answer.as_slice()) {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(e)) => JoinAnswer::Retry(e),
+        Err(e) => JoinAnswer::Retry(e.to_string()),
+    }
+}
+
+/// Proposes `change`, from the Node `from`, to the Node at the cluster address `to`, the Leader
+/// as the caller knows it: the index of the log entry it committed, and what applying it came
+/// to. Refused unless that Node is the Leader and `from` a member; not passed on.
+pub async fn propose(
+    transport: &dyn Transport,
+    to: &str,
+    from: NodeId,
+    change: &Change,
+) -> Result<(u64, Outcome), String> {
+    let change = change.clone();
+    let message = cbor(&Message::Change { from, change });
+    let answer = transport
+        .call(to, message)
+        .await
+        .map_err(|e| e.to_string())?;
+    let answer = ciborium::from_reader::<Result<(u64, Outcome), String>, _>(answer.as_slice());
+    answer.map_err(|e| e.to_string())?
+}
+
+/// How long a Node holds a [`reconciled`] call for the version it asks for.
+const REPORT_WAIT: Duration = Duration::from_secs(1);
+
+/// The Catalog version the Node at the cluster address `to` has reconciled to: once it reaches
+/// `version`, or [`REPORT_WAIT`] passes.
+pub async fn reconciled(transport: &dyn Transport, to: &str, version: u64) -> Result<u64, String> {
+    let message = cbor(&Message::Reconciled(version));
+    let answer = (transport.call(to, message).await).map_err(|e| e.to_string())?;
+    let answer = ciborium::from_reader::<Result<u64, String>, _>(answer.as_slice());
+    answer.map_err(|e| e.to_string())?
+}
+
+/// What a Node serves to the others: their Raft messages, answered by `raft`, their Catalog
+/// changes, and their [`Join`]s, passed on to the Leader through `transport`, each answered
+/// against the Catalog `applied` holds, a recovery's ask for a promise against it and `log`
+/// too, and the Catalog version it has reconciled to, from `reconciled`. Each arrives through
+/// the network, which refused it unless it held this Node's cluster key.
+pub fn handler(
+    raft: Raft,
+    transport: Arc<dyn Transport>,
+    log: LogStore,
+    applied: Arc<Mutex<Applied>>,
+    reconciled: watch::Receiver<u64>,
+) -> Handler {
+    let promising = Arc::new(tokio::sync::Mutex::new(()));
+    Arc::new(move |request: Vec<u8>| {
+        let (raft, transport, log) = (raft.clone(), Arc::clone(&transport), log.clone());
+        let (applied, reconciled) = (Arc::clone(&applied), reconciled.clone());
+        let promising = Arc::clone(&promising);
+        Box::pin(async move {
+            serve(
+                &raft,
+                &*transport,
+                &log,
+                &applied,
+                &promising,
+                reconciled,
+                &request,
+            )
+            .await
+        })
+    })
+}
+
+/// The answer to `join`: a member already, or added as a non-voter by the Leader, this Node or
+/// the one it passes `join` on to through `transport`. A member that asks to be added at other
+/// addresses than those recorded, as after a restart on a new port, is recorded at them instead:
+/// one membership change (`SetNodes`), so one Catalog change. Refused, a new Node's first ask
+/// included, at a cluster address another Node holds, which must leave the cluster first; and
+/// for a Node that left it, as `applied` records it (clustering design section 13): it comes
+/// back only on an empty data directory, as a new Node.
+pub(crate) async fn join(
+    raft: &Raft,
+    transport: &dyn Transport,
+    applied: &Mutex<Applied>,
+    join: Join,
+) -> JoinAnswer {
+    let m = raft.metrics().borrow_watched().clone();
+    if let Err(e) = m.running_state {
+        return JoinAnswer::Retry(e.to_string());
+    }
+    let id = Uuid::from_u128(join.id);
+    if lock(applied).catalog.removed.contains(&id) {
+        return JoinAnswer::Refused(format!(
+            "Node {id} was removed from the cluster: it joins again only on an empty data \
+             directory, as a new Node"
+        ));
+    }
+    // Committed: a membership a Leader appended may be lost with it.
+    let membership = m.committed_membership_config;
+    let recorded = membership.get_node(&join.id);
+    if recorded.is_some_and(|r| *r == join.addr || !join.add) {
+        return JoinAnswer::Member;
+    }
+    if membership.voter_ids().next().is_none() {
+        return JoinAnswer::Retry("the Node named is not in a cluster yet".into());
+    }
+    // openraft dials a Node at the address its membership holds: two Nodes there would be one
+    // process, its answers counted for both.
+    let to = join.addr.cluster.as_ref();
+    let held = |(id, a): &(&NodeId, &NodeAddr)| **id != join.id && a.cluster.as_ref() == to;
+    if let Some((held, _)) = membership.nodes().find(held) {
+        let held = Uuid::from_u128(*held);
+        return JoinAnswer::Refused(format!(
+            "Node {held} holds that cluster address: remove it from the cluster first"
+        ));
+    }
+    if !join.add {
+        return JoinAnswer::Welcome;
+    }
+    // Without waiting for the Node to catch up: it waits itself, and a Leader waiting on a
+    // Node that went down would never answer.
+    let done = match recorded {
+        None => raft.add_learner(join.id, join.addr.clone(), false).await,
+        Some(_) => {
+            let nodes = ChangeMembers::SetNodes(BTreeMap::from([(join.id, join.addr.clone())]));
+            let unchanged = Precondition::LastMembershipLogId {
+                last_membership_log_id: *membership.log_id(),
+            };
+            raft.change_membership_if(nodes, false, [unchanged]).await
+        }
+    };
+    let e = match done {
+        Ok(_) => return JoinAnswer::Member,
+        Err(e) => e,
+    };
+    match e.forward_to_leader().and_then(leader_at) {
+        Some(to) if !join.forwarded => {
+            let forwarded = Join {
+                forwarded: true,
+                ..join
+            };
+            ask(transport, to, &forwarded).await
+        }
+        _ => JoinAnswer::Retry(e.to_string()),
+    }
+}
+
+/// The cluster address of the Leader that `forward`, openraft's refusal of a call this Node
+/// cannot take, names: none while this Node hands its leadership over ([`step_down`]), as
+/// openraft then names the voter it hands it to, which has not taken it and, the network not
+/// carrying the hand-over, does not.
+pub(crate) fn leader_at(forward: &ForwardToLeader<Types>) -> Option<&str> {
+    match forward.reason {
+        ForwardReason::LeadershipTransfer => None,
+        _ => forward.leader_node.as_ref()?.cluster.as_deref(),
+    }
+}
+
+/// The voters in join order (clustering design section 13): while this Node is the Leader,
+/// each time its metrics change it seats the voters its applied Catalog says
+/// ([`Catalog::voters`]): it promotes the first joined Nodes while there are fewer than the
+/// voter count allows, and takes the seats of the voters that joined most recently, never its
+/// own, while there are more. It ends a joint membership a Leader before it left first. So the
+/// Leader that adds a Node, or applies a voter count, seats the voters once that is applied,
+/// and if it stops in between, the next Leader does. A change is proposed only while the
+/// membership is the one the Catalog was read from. Runs until the group stops.
+pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
+    let mut metrics = raft.metrics();
+    loop {
+        let leader = {
+            let m = metrics.borrow_watched();
+            (m.current_leader == Some(m.id)).then_some(m.id)
+        };
+        if let Some(leader) = leader {
+            seat(&raft, leader, &applied).await;
+        }
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// One step of [`seat_voters`] on the Leader `leader`. A step that fails is tried again at the
+/// next change of the metrics, as the change it waited for (an entry applied, a Leader's first
+/// entry committed) makes one. A voter it leaves out, as a joint membership of an [`Unseat`]'s
+/// does, stays a Node, a non-voter, as the cluster never removes one.
+async fn seat(raft: &Raft, leader: NodeId, applied: &Mutex<Applied>) {
+    let (voters, membership) = {
+        let applied = lock(applied);
+        let voters = applied.catalog.voters(Uuid::from_u128(leader));
+        let voters: BTreeSet<NodeId> = voters.iter().map(Uuid::as_u128).collect();
+        (voters, applied.membership.clone())
+    };
+    let voters = match membership.membership().get_joint_config().as_slice() {
+        [] => return,
+        [seated] if voters.is_empty() || voters == *seated => return,
+        [_] => voters,
+        // Ended to the config it was going to.
+        [.., last] => last.clone(),
+    };
+    let unchanged = Precondition::LastMembershipLogId {
+        last_membership_log_id: *membership.log_id(),
+    };
+    let change = ChangeMembers::ReplaceAllVoters(voters.clone());
+    match raft.change_membership_if(change, true, [unchanged]).await {
+        Ok(_) => tracing::info!(?voters, "the voters are seated"),
+        Err(e) => tracing::debug!(error = %e, "the voters are not seated yet"),
+    }
+}
+
+/// How long a Leader goes without an answer from a quorum of its voters before it steps down
+/// ([`step_down`]). Over twice the longest silence a Leader that has its quorum sees: its own
+/// write, then a follower's three in a row before it answers (`catalog::config`), 4.6 s at the
+/// slowest write measured, 1.15 s while gigabytes are written back; and over three times the
+/// longest election timeout, past which a follower that heard nothing campaigns already.
+pub const QUORUM_LOST_AFTER: Duration = Duration::from_secs(10);
+
+/// Steps this Node down once it has led for [`QUORUM_LOST_AFTER`] without an answer from a
+/// quorum of its voters (clustering design section 5.2). openraft 0.10 never does: such a Leader
+/// commits nothing, yet leads until it restarts, sending heartbeats to the Nodes it still
+/// reaches, so that neither it nor they take the cluster to have no Leader and a recovery is
+/// refused on each ([`no_leader`]), as on the survivor that led when the other voters were lost
+/// for good. It hands its leadership to another voter, openraft's one way for a Leader to stop:
+/// from then on it sends no heartbeat and takes no change, answering that no Leader is known
+/// ([`leader_at`]), and, as no Node acts on a hand-over
+/// (the network does not carry it), it campaigns at the next term once an election timeout has
+/// passed, leading again only once a quorum votes for it. A Leader that is the only voter is a
+/// quorum alone, and never steps down. Runs until the group stops.
+pub async fn step_down(raft: Raft) {
+    let mut metrics = raft.metrics();
+    // The term this Node leads under, since when, and whether it handed it over: openraft
+    // reports no quorum's answer before the first.
+    let mut led: Option<(u64, tokio::time::Instant, bool)> = None;
+    loop {
+        let to = {
+            let m = metrics.borrow_watched();
+            let mut voters = m.membership_config.membership().voter_ids();
+            let other = voters.find(|v| *v != m.id);
+            match other.filter(|_| m.current_leader == Some(m.id)) {
+                None => {
+                    led = None;
+                    None
+                }
+                Some(to) => {
+                    if led.is_none_or(|(term, ..)| term != m.current_term) {
+                        led = Some((m.current_term, tokio::time::Instant::now(), false));
+                    }
+                    let (_, since, handed) = led.as_mut().expect("set above");
+                    let acked = m.last_quorum_acked.as_ref();
+                    let quiet = acked.map_or_else(|| since.elapsed(), |at| at.elapsed());
+                    let due = !*handed && quiet > QUORUM_LOST_AFTER;
+                    *handed |= due;
+                    due.then_some(to)
+                }
+            }
+        };
+        if let Some(to) = to {
+            tracing::warn!(
+                after = ?QUORUM_LOST_AFTER,
+                "no quorum of the voters answers this Leader: it steps down"
+            );
+            if raft.trigger().transfer_leader(to).await.is_err() {
+                return;
+            }
+        }
+        // A heartbeat: a Leader that hears from no one may see its metrics change no more.
+        let changed = tokio::time::timeout(Duration::from_millis(500), metrics.changed()).await;
+        if let Ok(Err(_)) = changed {
+            return;
+        }
+    }
+}
+
+/// A Node the Leader has had no answer from for this long is down (clustering design section
+/// 13): six heartbeats. A Node's answers are held back by its own writes, three in a row at
+/// most, 280 ms at the slowest measured under a test suite (`catalog::config`). It is the
+/// Leader's view, in its memory only.
+pub const DOWN_AFTER: Duration = Duration::from_secs(3);
+
+/// A Node that lacks more of the Leader's log than this is far behind, and takes no seat: as
+/// many changes as the Leader keeps between snapshots (`catalog::config`), past which what it
+/// lacks may be purged, so that only the whole Catalog would catch it up. The log written whole
+/// at this length costs about a millisecond more than at one entry: the syncs cost the rest.
+pub const FAR_BEHIND: u64 = 100;
+
+/// A Node as the Leader sees it, from openraft's progress of each Node: when the Node last
+/// acknowledged a heartbeat or an append, and the last entry of the Leader's log it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub voter: bool,
+    /// No answer from it for [`DOWN_AFTER`], or none since this Leader was elected. Never the
+    /// Leader itself.
+    pub down: bool,
+    /// How many entries of the Leader's log it lacks.
+    pub behind: u64,
+}
+
+/// Each Node of the membership as the Leader whose metrics `m` are sees it; `None` unless `m`
+/// is a Leader's.
+pub fn seen(m: &RaftMetrics<Types>) -> Option<BTreeMap<NodeId, Seen>> {
+    let (heartbeat, replication) = (m.heartbeat.as_ref()?, m.replication.as_ref()?);
+    let membership = m.membership_config.membership();
+    let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
+    let held = |log: Option<&LogId>| log.map_or(0, |l| l.index() + 1);
+    let last = m.last_log_index.map_or(0, |i| i + 1);
+    let seen = |id: &NodeId| {
+        let acked = heartbeat.get(id).and_then(Option::as_ref);
+        let down = *id != m.id && acked.is_none_or(|at| at.elapsed() > DOWN_AFTER);
+        let behind = last.saturating_sub(held(replication.get(id).and_then(Option::as_ref)));
+        let voter = voters.contains(id);
+        Seen {
+            voter,
+            down,
+            behind,
+        }
+    };
+    Some(membership.nodes().map(|(id, _)| (*id, seen(id))).collect())
+}
+
+/// The Node that takes the seat of a voter that loses its vote: `named`, if it may, or else the
+/// Node that is up with the most recent Catalog, the lowest id breaking ties. A Node may if it
+/// does not vote, is not down and is not far behind. A function of what the Leader sees and
+/// nothing else, so the same state gives the same choice.
+pub fn successor(seen: &BTreeMap<NodeId, Seen>, named: Option<NodeId>) -> Result<NodeId, String> {
+    let unfit = |s: &Seen| {
+        if s.voter {
+            Some("votes already".to_owned())
+        } else if s.down {
+            Some(format!("is down: no answer for {DOWN_AFTER:?}"))
+        } else if s.behind > FAR_BEHIND {
+            let behind = s.behind;
+            Some(format!(
+                "is far behind: it lacks {behind} Catalog changes, more than {FAR_BEHIND}"
+            ))
+        } else {
+            None
+        }
+    };
+    let Some(id) = named else {
+        let fit = seen.iter().filter(|(_, s)| unfit(s).is_none());
+        let first = fit.min_by_key(|(id, s)| (s.behind, **id));
+        return first
+            .map(|(id, _)| *id)
+            .ok_or_else(|| "no Node that is up and not far behind can take the seat".into());
+    };
+    let named = Uuid::from_u128(id);
+    match seen.get(&id).map(unfit) {
+        None => Err(format!("Node {named} is not in the cluster")),
+        Some(Some(why)) => Err(format!("Node {named} {why}")),
+        Some(None) => Ok(id),
+    }
+}
+
+/// A request to the Leader: take the vote from `node`, and give its seat to `successor`, or to
+/// the Node [`successor`] chooses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Unseat {
+    pub node: NodeId,
+    #[serde(default)]
+    pub successor: Option<NodeId>,
+}
+
+/// The Leader's answer to an [`Unseat`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Seated {
+    /// The seat is this Node's now; `None` when no seat was filled: the Node named did not vote,
+    /// or is out of the cluster.
+    To(Option<NodeId>),
+    /// Refused, and would be again.
+    Refused(String),
+    /// Not now: this Node does not lead, or the voters are changing.
+    Retry(String),
+}
+
+/// Takes the vote from a Node, on the Leader, or with `remove` takes the Node out of the
+/// cluster. One membership change, proposed only while the membership is the one the successor
+/// was chosen from: its joint entry seats the successor, the entry after it takes the vote away,
+/// or the Node out, each a Catalog version. Without `remove` the Node stays a Node, a non-voter.
+/// A Leader cut between the two leaves the joint membership, which the next Leader's
+/// [`seat_voters`] ends, keeping the Node as a non-voter. Refused for the Leader, which keeps
+/// its seat, and when asked by `from` that is not a member ([`of_a_member`]).
+///
+/// A removal is refused unless the Catalog `applied` holds, read with the membership, marks the
+/// Node draining and no Placement names it ([`Catalog::removable`]): a create applied after the
+/// mark places nothing on it, so none can before the Node is out. A voter's seat is filled only
+/// when the Nodes left are due as many voters as stay; otherwise its vote just goes. A Node
+/// removed already succeeds at once.
+async fn unseat(
+    raft: &Raft,
+    applied: &Mutex<Applied>,
+    from: NodeId,
+    Unseat { node, successor }: Unseat,
+    remove: bool,
+) -> Seated {
+    let m = raft.metrics().borrow_watched().clone();
+    let Some(seen) = self::seen(&m) else {
+        return Seated::Retry("this Node does not lead".into());
+    };
+    if let Err(why) = of_a_member(&m, from) {
+        return Seated::Refused(why);
+    }
+    let membership = &m.membership_config;
+    let configs = membership.membership().get_joint_config();
+    let (catalog, read) = {
+        let applied = lock(applied);
+        (Arc::clone(&applied.catalog), *applied.membership.log_id())
+    };
+    if configs.len() > 1 || (remove && read != *membership.log_id()) {
+        return Seated::Retry("the voters are changing".into());
+    }
+    let named = Uuid::from_u128(node);
+    let voter = match seen.get(&node) {
+        None if remove && catalog.removed.contains(&named) => return Seated::To(None),
+        None => return Seated::Refused(format!("Node {named} is not in the cluster")),
+        Some(s) if !s.voter && !remove => return Seated::To(None),
+        _ if node == m.id => {
+            let then = match remove {
+                true => ": stop it, and remove it once another Node leads",
+                false => "",
+            };
+            return Seated::Refused(format!("Node {named} leads: it keeps its seat{then}"));
+        }
+        Some(s) => s.voter,
+    };
+    let removable = match remove {
+        true => catalog.removable(named),
+        false => Ok(()),
+    };
+    if let Err(why) = removable {
+        return Seated::Refused(why);
+    }
+    let due = !remove || {
+        let mut left = (*catalog).clone();
+        left.nodes.remove(&named);
+        left.seats() > left.nodes.values().filter(|n| n.voter).count()
+    };
+    let mut voters = configs[0].clone();
+    voters.remove(&node);
+    let mut to = None;
+    if voter && due {
+        match self::successor(&seen, successor) {
+            Ok(id) => to = voters.insert(id).then_some(id),
+            Err(why) => return Seated::Refused(why),
+        }
+    }
+    let change = match voter {
+        true => ChangeMembers::ReplaceAllVoters(voters),
+        false => ChangeMembers::RemoveNodes(BTreeSet::from([node])),
+    };
+    let unchanged = Precondition::LastMembershipLogId {
+        last_membership_log_id: *membership.log_id(),
+    };
+    match raft
+        .change_membership_if(change, !remove, [unchanged])
+        .await
+    {
+        Ok(_) => {
+            let successor = to.map(Uuid::from_u128);
+            match remove {
+                true => tracing::info!(node = %named, ?successor, "a Node left the cluster"),
+                false => tracing::info!(node = %named, ?successor, "a voter's seat changed hands"),
+            }
+            Seated::To(to)
+        }
+        Err(e) => Seated::Retry(e.to_string()),
+    }
+}
+
+/// The Nodes this Node counts down, if it leads.
+pub fn down(raft: &Raft) -> Option<BTreeSet<NodeId>> {
+    let seen = seen(&raft.metrics().borrow_watched())?;
+    Some(
+        seen.into_iter()
+            .filter(|(_, s)| s.down)
+            .map(|(id, _)| id)
+            .collect(),
+    )
+}
+
+/// Sends `message` to the Leader `raft` knows of, itself included, through `transport`, and
+/// waits `wait` at most for its answer.
+async fn to_leader<T: DeserializeOwned>(
+    raft: &Raft,
+    transport: &dyn Transport,
+    message: &Message,
+    wait: Duration,
+) -> Result<T, String> {
+    let to = {
+        let metrics = raft.metrics();
+        let m = metrics.borrow_watched();
+        let leader = m.current_leader.as_ref();
+        let leader = leader.and_then(|id| m.membership_config.membership().get_node(id));
+        leader.and_then(|n| n.cluster.clone())
+    };
+    let to = to.ok_or("no Leader is known")?;
+    let answer = tokio::time::timeout(wait, transport.call(&to, cbor(message))).await;
+    let answer = answer.map_err(|_| format!("no answer from the Leader within {wait:?}"))?;
+    let answer = answer.map_err(|e| e.to_string())?;
+    ciborium::from_reader::<Result<T, String>, _>(answer.as_slice()).map_err(|e| e.to_string())?
+}
+
+/// Asks the Leader for an [`Unseat`], waiting as long as a join (one membership change);
+/// `Retry` when it does not answer.
+pub async fn ask_unseat(raft: &Raft, transport: &dyn Transport, unseat: Unseat) -> Seated {
+    let from = raft.metrics().borrow_watched().id;
+    let message = Message::Unseat { from, unseat };
+    let answer = to_leader(raft, transport, &message, ASK_WAIT).await;
+    answer.unwrap_or_else(Seated::Retry)
+}
+
+/// Asks the Leader to take the Node `node` out of the cluster, as [`ask_unseat`].
+pub async fn ask_remove(raft: &Raft, transport: &dyn Transport, node: NodeId) -> Seated {
+    let from = raft.metrics().borrow_watched().id;
+    let message = Message::Remove { from, node };
+    let answer = to_leader(raft, transport, &message, ASK_WAIT).await;
+    answer.unwrap_or_else(Seated::Retry)
+}
+
+/// Refuses what the Node `from` asks of the Leader whose metrics are `m` unless its membership
+/// lists `from`: a Node removed, restarted on its data directory, still knows the Leader and
+/// would pass it its changes (clustering design section 13). A Node in the Catalog's `removed`
+/// is never listed again.
+fn of_a_member(m: &RaftMetrics<Types>, from: NodeId) -> Result<(), String> {
+    match m.membership_config.membership().get_node(&from) {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "Node {} is not in the cluster: the Leader takes no change from it",
+            Uuid::from_u128(from)
+        )),
+    }
+}
+
+/// The Nodes the Leader counts down, asked of it; `None` when it does not answer within a
+/// second, so that the Node listing never waits long on a Leader cut off. The Leader answers
+/// from memory once its one Catalog thread is out of its writes: three in a row at most, 280 ms
+/// at the slowest measured under a test suite, not a write-back of gigabytes.
+pub async fn ask_down(raft: &Raft, transport: &dyn Transport) -> Option<BTreeSet<NodeId>> {
+    let wait = Duration::from_secs(1);
+    to_leader(raft, transport, &Message::Down, wait).await.ok()
+}
+
+/// Refuses a Raft message to a Node whose term is `mine` that was sent under an earlier
+/// recovery's term: by a Node lost for good, or one that has not followed the recovered Node yet,
+/// which must not draw this one back to the Catalog of before. Refuses too one that carries a log
+/// id of an earlier recovery than its term's, by its index: its sender took a later recovery's
+/// vote without its snapshot, and must neither lead nor be elected on the log of before.
+fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
+    let (vote, ids) = match message {
+        Message::Append(_, rpc) => {
+            let first = rpc.entries.first().map(|e| e.log_id);
+            (&rpc.vote, [rpc.prev_log_id, first])
+        }
+        Message::Vote(_, rpc) | Message::PreVote(_, rpc) => (&rpc.vote, [rpc.last_log_id, None]),
+        Message::Snapshot(_, message) => (&message.0, [message.1.last_log_id, None]),
+        // Not Raft's: answered as the Node's own state stands.
+        Message::Join(_)
+        | Message::Change { .. }
+        | Message::Unseat { .. }
+        | Message::Remove { .. }
+        | Message::Down
+        | Message::Reconciled(_)
+        | Message::Promise { .. } => return Ok(()),
+    };
+    let sent = recoveries(vote.leader_id.term);
+    if sent < recoveries(mine) {
+        return Err("sent under a term of before the cluster's last recovery");
+    }
+    if ids.iter().flatten().any(|id| recoveries(id.index()) < sent) {
+        return Err("a log of before the cluster's last recovery, under a term of after it");
+    }
+    Ok(())
+}
+
+/// Refuses a Raft message for another Node than `me`: the sender's membership holds that Node
+/// at this one's cluster address, as when a Server on an empty volume takes the stable name of
+/// a Node still listed, and that Node's log is not this one's.
+fn for_this_node(message: &Message, me: NodeId) -> Result<(), String> {
+    let to = match message {
+        Message::Append(to, _)
+        | Message::Vote(to, _)
+        | Message::PreVote(to, _)
+        | Message::Snapshot(to, _) => *to,
+        _ => return Ok(()),
+    };
+    match to == me {
+        true => Ok(()),
+        false => Err(format!(
+            "this is Node {}, not Node {}: they share a cluster address",
+            Uuid::from_u128(me),
+            Uuid::from_u128(to)
+        )),
+    }
+}
+
+async fn serve(
+    raft: &Raft,
+    transport: &dyn Transport,
+    log: &LogStore,
+    applied: &Mutex<Applied>,
+    promising: &tokio::sync::Mutex<()>,
+    mut reconciled: watch::Receiver<u64>,
+    request: &[u8],
+) -> Vec<u8> {
+    fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
+        cbor(&answer.map_err(|e| e.to_string()))
+    }
+    let message = match ciborium::from_reader::<Message, _>(request) {
+        Ok(message) => message,
+        Err(e) => return answer::<()>(Err(e)),
+    };
+    let (me, term) = {
+        let metrics = raft.metrics();
+        let m = metrics.borrow_watched();
+        (m.id, m.current_term)
+    };
+    if let Err(why) = for_this_node(&message, me) {
+        return answer::<()>(Err(why));
+    }
+    if let Err(why) = of_this_recovery(&message, term) {
+        return answer::<()>(Err(why));
+    }
+    match message {
+        Message::Append(_, rpc) => answer(
+            (raft.append_entries(rpc).await)
+                .map(|r| -> StreamAppendResult<Types> { r.map_err(Into::into) }),
+        ),
+        Message::Vote(_, rpc) => answer(raft.vote(rpc).await),
+        Message::PreVote(_, rpc) => answer(raft.pre_vote(rpc).await),
+        Message::Snapshot(_, message) => {
+            let (vote, meta, snapshot) = *message;
+            answer(
+                raft.install_full_snapshot(vote, Snapshot { meta, snapshot })
+                    .await,
+            )
+        }
+        Message::Join(message) => answer(Ok::<_, String>(
+            join(raft, transport, applied, message).await,
+        )),
+        Message::Change { from, change } => {
+            if let Err(why) = of_a_member(&raft.metrics().borrow_watched(), from) {
+                return answer::<()>(Err(why));
+            }
+            let written = raft.client_write(change).await;
+            answer(written.map(|written| (written.log_id.index(), written.data)))
+        }
+        Message::Unseat { from, unseat: u } => {
+            answer(Ok::<_, String>(unseat(raft, applied, from, u, false).await))
+        }
+        Message::Remove { from, node } => {
+            let remove = Unseat {
+                node,
+                successor: None,
+            };
+            answer(Ok::<_, String>(
+                unseat(raft, applied, from, remove, true).await,
+            ))
+        }
+        Message::Down => answer(down(raft).ok_or("this Node does not lead")),
+        Message::Reconciled(version) => {
+            let reached = reconciled.wait_for(|v| *v >= version);
+            let _ = tokio::time::timeout(REPORT_WAIT, reached).await;
+            answer(Ok::<_, String>(*reconciled.borrow()))
+        }
+        Message::Promise { to, ask, keep } => {
+            let promised = promise(raft, (log, applied), promising, to, ask, keep).await;
+            answer(Ok::<_, String>(promised))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::type_config::alias::EntryPayloadOf;
+
+    #[test]
+    fn a_snapshot_that_takes_the_catalog_back_takes_the_reconciled_version_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = StateMachine::open(Arc::new(thoth_engine::fs::RealFs), dir.path()).unwrap();
+        let reconciled = watch::Sender::new(7);
+        state.reconciled = Some(reconciled.clone());
+        let at = |version| Applied {
+            catalog: Arc::new(Catalog {
+                version,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let meta = SnapshotMetaOf::<Types>::default();
+        rt.block_on(state.install_snapshot(&meta, at(9))).unwrap();
+        assert_eq!(*reconciled.borrow(), 7, "ahead: reconciled to 7 still");
+        rt.block_on(state.install_snapshot(&meta, at(5))).unwrap();
+        assert_eq!(
+            *reconciled.borrow(),
+            5,
+            "back: reconciled to the version both hold"
+        );
+    }
+
+    #[test]
+    fn a_seat_goes_to_the_named_node_if_it_may_or_to_the_most_recent_up_node_lowest_id_first() {
+        let node = |voter, down, behind| Seen {
+            voter,
+            down,
+            behind,
+        };
+        // 1 votes; 2 is down; 3 is far behind; 4 and 6 lack one change, 5 two.
+        let mut seen = BTreeMap::from([
+            (1, node(true, false, 0)),
+            (2, node(false, true, 0)),
+            (3, node(false, false, FAR_BEHIND + 1)),
+            (4, node(false, false, 1)),
+            (5, node(false, false, 2)),
+            (6, node(false, false, 1)),
+        ]);
+        assert_eq!(successor(&seen, None), Ok(4));
+        assert_eq!(successor(&seen, Some(5)), Ok(5));
+        for (named, why) in [
+            (1, "votes already"),
+            (2, "is down"),
+            (3, "is far behind"),
+            (7, "not in the cluster"),
+        ] {
+            let refused = successor(&seen, Some(named)).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+        // At the limit a Node is not far behind; with no Node fit, the seat is not filled.
+        seen.insert(3, node(false, false, FAR_BEHIND));
+        assert_eq!(successor(&seen, Some(3)), Ok(3));
+        seen.retain(|id, _| *id <= 2);
+        assert!(successor(&seen, None).is_err());
+    }
+
+    fn log_id(term: u64, index: u64) -> LogId {
+        LogId::new(Vote::new_committed(term, 1).leader_id, index)
+    }
+
+    #[test]
+    fn a_membership_keeps_each_node_s_draining_mark_and_records_the_nodes_that_left() {
+        let membership = |ids: &[NodeId]| {
+            let nodes: BTreeMap<NodeId, NodeAddr> =
+                ids.iter().map(|id| (*id, NodeAddr::default())).collect();
+            let m = MembershipOf::<Types>::new(vec![BTreeSet::from([1])], nodes).unwrap();
+            EntryPayload::Membership(m)
+        };
+        let mut applied = Applied::default();
+        for (index, payload) in [
+            membership(&[1, 2, 3]),
+            EntryPayload::Normal(Change::Drain {
+                node: Uuid::from_u128(2),
+                draining: true,
+            }),
+            membership(&[1, 2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let log_id = log_id(1, index as u64);
+            applied.apply(Entry { log_id, payload }).unwrap();
+        }
+        let catalog = &applied.catalog;
+        let states: Vec<NodeState> = catalog.nodes.values().map(|n| n.state).collect();
+        assert_eq!(states, [NodeState::Active, NodeState::Draining]);
+        assert_eq!(catalog.removed, BTreeSet::from([Uuid::from_u128(3)]));
+        // The first entry does not count; the mark and the Node leaving do.
+        assert_eq!(catalog.version, 2);
+    }
+
+    /// A Collection `name` of `shards` Shards, as its create carries it.
+    fn collection(name: &str, shards: u32) -> crate::catalog::Collection {
+        crate::catalog::Collection {
+            tenant_id: 1,
+            name: name.into(),
+            id: Uuid::now_v7(),
+            state: crate::catalog::CollectionState::Active,
+            shards: crate::catalog::shard_ranges(shards),
+            fields: BTreeMap::new(),
+            dropped_fields: BTreeSet::new(),
+            field_ids: None,
+            active: Vec::new(),
+            reported: Default::default(),
+            codebooks: Default::default(),
+            version: 0,
+        }
+    }
+
+    fn creating(c: &crate::catalog::Collection) -> Change {
+        Change::Create {
+            collection: c.clone(),
+            max_collections: u32::MAX,
+        }
+    }
+
+    /// The membership of Nodes 1, 2 and 3, the three voting.
+    fn three() -> EntryPayloadOf<Types> {
+        let nodes: BTreeMap<NodeId, NodeAddr> =
+            (1..=3).map(|id| (id, NodeAddr::default())).collect();
+        let m = MembershipOf::<Types>::new(vec![BTreeSet::from([1, 2, 3])], nodes).unwrap();
+        EntryPayload::Membership(m)
+    }
+
+    /// What applying `log` from its start makes, each entry under term 1.
+    fn applied(log: &[EntryPayloadOf<Types>]) -> Applied {
+        let mut applied = Applied::default();
+        for (index, payload) in log.iter().cloned().enumerate() {
+            let log_id = log_id(1, index as u64);
+            applied.apply(Entry { log_id, payload }).unwrap();
+        }
+        applied
+    }
+
+    #[test]
+    fn a_drop_held_back_only_by_a_node_a_recovery_takes_out_finishes_with_the_recovery() {
+        use crate::catalog::CollectionState;
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let a = collection("a", 3);
+        let dropped = |node| EntryPayload::Normal(Change::Dropped { id: a.id, node });
+        // Three Shards, one on each Node. Nodes 1 and 2 report the drop; 3, down, does not.
+        let log = [
+            three(),
+            EntryPayload::Normal(creating(&a)),
+            EntryPayload::Normal(Change::Drop(a.id)),
+            dropped(ids[0]),
+            dropped(ids[1]),
+        ];
+        let before = applied(&log);
+        let c = before.catalog.collection(1, "a").unwrap();
+        let placed: Vec<&BTreeSet<Uuid>> = c.shards.iter().map(|s| &s.placement).collect();
+        let none = BTreeSet::new();
+        assert_eq!(placed, [&none, &none, &BTreeSet::from([ids[2]])]);
+        assert_eq!(c.state, CollectionState::Dropping);
+        // Node 3 is lost for good with the voter 2: the recovery's membership finishes the drop,
+        // in the one version it counts, and the name is free again.
+        let lost = BTreeSet::from([2, 3]);
+        let recovered = recovery(&before, 1, 1, &lost);
+        assert_eq!(recovered.catalog.collections, []);
+        assert_eq!(recovered.catalog.version, before.catalog.version + 1);
+        let mut catalog = (*recovered.catalog).clone();
+        assert!(catalog.apply(creating(&collection("a", 3))).is_ok());
+        // Every Node applying the same log reaches the same Catalog.
+        assert_eq!(recovery(&applied(&log), 1, 1, &lost), recovered);
+    }
+
+    #[test]
+    fn a_drop_no_node_of_the_cluster_is_placed_on_finishes_as_it_is_applied() {
+        use crate::catalog::CollectionState;
+        // b's one Shard on Node 1, c's two on Nodes 2 and 3.
+        let (b, c) = (collection("b", 1), collection("c", 2));
+        let log = [
+            three(),
+            EntryPayload::Normal(creating(&b)),
+            EntryPayload::Normal(creating(&c)),
+        ];
+        // Nodes 1 and 2 are lost for good: no Node left is placed on b, which has no Node to
+        // report its drop. Applied, the drop finishes at once, in its own version.
+        let recovered = recovery(&applied(&log), 1, 3, &BTreeSet::from([1, 2]));
+        let mut catalog = (*recovered.catalog).clone();
+        let version = catalog.version + 1;
+        assert_eq!(catalog.apply(Change::Drop(b.id)), Ok(version));
+        assert_eq!(catalog.collection(1, "b"), None);
+        assert_eq!(catalog.version, version);
+        assert!(catalog.apply(creating(&collection("b", 1))).is_ok());
+        // Node 3, left, is placed on c: its drop waits for its report.
+        catalog.apply(Change::Drop(c.id)).unwrap();
+        let held = catalog.collection(1, "c").unwrap();
+        assert_eq!(held.state, CollectionState::Dropping);
+    }
+
+    /// The Catalog's append as a follower makes it, the whole `raft-log` written and synced at
+    /// each, at log lengths up to past the snapshot interval; beside it, one entry appended to an
+    /// open file and synced, what an append-only log would cost. Each Change creates a Collection
+    /// of 16 Shards, 4 text fields under the default analyzer, a vector and 4 filters. Run in
+    /// release, on the disk under test:
+    /// `THOTH_RAFT_LOG_DIR=/path cargo test --release -p thoth-server --lib measure_the_log_append -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_the_log_append() {
+        use crate::catalog::{
+            shard_ranges, Collection, CollectionState, FieldDecl, Metric, VectorDecl,
+        };
+        use std::time::Instant;
+        use thoth_engine::fs::RealFs;
+        let rounds: usize = std::env::var("THOTH_RAFT_ROUNDS").map_or(200, |v| v.parse().unwrap());
+        let root = std::env::var("THOTH_RAFT_LOG_DIR")
+            .map_or_else(|_| std::env::temp_dir(), PathBuf::from);
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let text = FieldDecl {
+            text: Some(Default::default()),
+            ..FieldDecl::default()
+        };
+        let mut fields: BTreeMap<String, FieldDecl> = (0..4)
+            .map(|i| (format!("text_{i}"), text.clone()))
+            .collect();
+        for i in 0..4 {
+            let filter = FieldDecl {
+                filter: true,
+                ..FieldDecl::default()
+            };
+            fields.insert(format!("filter_{i}"), filter);
+        }
+        let vector = FieldDecl {
+            vector: Some(VectorDecl {
+                dims: 768,
+                metric: Metric::Cosine,
+            }),
+            ..FieldDecl::default()
+        };
+        fields.insert("embedding".into(), vector);
+        let entry = |index: u64| Entry {
+            log_id: log_id(1, index),
+            payload: EntryPayload::Normal(Change::Create {
+                collection: Collection {
+                    tenant_id: 1,
+                    name: format!("collection-{index}"),
+                    id: Uuid::now_v7(),
+                    state: CollectionState::Active,
+                    shards: shard_ranges(16),
+                    fields: fields.clone(),
+                    dropped_fields: BTreeSet::new(),
+                    field_ids: None,
+                    active: Vec::new(),
+                    reported: Default::default(),
+                    codebooks: Default::default(),
+                    version: 0,
+                },
+                max_collections: u32::MAX,
+            }),
+        };
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let report = |what: &str, mut took: Vec<Duration>| {
+            took.sort_unstable();
+            let at = |q: f64| ms(took[((took.len() - 1) as f64 * q) as usize]);
+            eprintln!(
+                "{what}: p50 {:.2} ms, p90 {:.2}, p99 {:.2}, max {:.2} ({} rounds)",
+                at(0.5),
+                at(0.9),
+                at(0.99),
+                ms(*took.last().unwrap()),
+                took.len()
+            );
+        };
+        for entries in [1, 10, 50, 100, 200] {
+            let log = Log {
+                vote: Some(Vote::new_committed(1, 1)),
+                purged: None,
+                entries: (0..entries).map(|i| (i, entry(i))).collect(),
+            };
+            let bytes = cbor(&log).len();
+            let mut took = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let t = Instant::now();
+                save(&RealFs, dir.path(), (LOG, "catalog"), &log).unwrap();
+                took.push(t.elapsed());
+            }
+            let encode = Instant::now();
+            for _ in 0..rounds {
+                crc32c::crc32c(&cbor(&log));
+            }
+            let encode = ms(encode.elapsed()) / rounds as f64;
+            report(
+                &format!("{entries} entries, {bytes} bytes, encode {encode:.2} ms; written whole"),
+                took,
+            );
+        }
+        let one = cbor(&entry(0));
+        let mut file = RealFs.create(&dir.path().join("append-only")).unwrap();
+        let mut took = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let t = Instant::now();
+            file.append(&one).unwrap();
+            file.sync_data().unwrap();
+            took.push(t.elapsed());
+        }
+        report(&format!("one entry of {} bytes appended", one.len()), took);
+    }
+
+    /// From Node 1, to Node 2.
+    fn append(term: u64, prev: Option<LogId>) -> Message {
+        let rpc = AppendEntriesRequest {
+            vote: Vote::new_committed(term, 1),
+            prev_log_id: prev,
+            entries: Vec::new(),
+            leader_commit: None,
+        };
+        Message::Append(2, rpc)
+    }
+
+    fn vote(term: u64, last: Option<LogId>) -> Message {
+        Message::Vote(2, VoteRequest::new(Vote::new(term, 1), last))
+    }
+
+    #[test]
+    fn a_node_refuses_a_raft_message_for_another_node_at_its_address() {
+        assert!(for_this_node(&append(1, None), 2).is_ok());
+        assert!(for_this_node(&vote(1, None), 3).is_err());
+        assert!(for_this_node(&append(1, None), 3).is_err());
+        assert!(for_this_node(&Message::Down, 3).is_ok());
+    }
+
+    #[test]
+    fn a_node_refuses_what_is_sent_under_an_earlier_recovery_or_on_a_log_of_before_it() {
+        let first = 1 << RECOVERY_SHIFT;
+        let (recovered, before) = (Some(log_id(first, first)), Some(log_id(9, 30)));
+        // Before any recovery, and within one.
+        assert!(of_this_recovery(&append(9, before), 9).is_ok());
+        assert!(of_this_recovery(&append(first + 2, recovered), first + 2).is_ok());
+        assert!(of_this_recovery(&vote(first + 3, recovered), first + 1).is_ok());
+        // From the recovered Node to a Node of before, which follows it.
+        assert!(of_this_recovery(&append(first + 1, recovered), 9).is_ok());
+        // From a Node of before to a recovered one.
+        assert!(of_this_recovery(&append(9, before), first + 1).is_err());
+        assert!(of_this_recovery(&vote(10, before), first + 1).is_err());
+        // A later recovery's term on a log of before, to any Node.
+        assert!(of_this_recovery(&vote(first + 2, before), 9).is_err());
+        let blank = Some(log_id(first + 2, 31));
+        assert!(of_this_recovery(&append(first + 2, blank), 9).is_err());
+    }
+}

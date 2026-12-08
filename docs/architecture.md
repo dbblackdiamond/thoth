@@ -28,7 +28,7 @@ background and published through a per-Shard manifest.
 |---|---|---|
 | `thoth-format` | On-disk formats: log records and frames, Packs, payloads, Projections, Rowsets, index files (postings, bitmaps, docvalues), IVF lists and Codebooks, PQ, tombstone runs, the field dictionary, format limits. Pure encode/decode; no I/O. | nothing in the workspace |
 | `thoth-engine` | The storage and search engine as a library: the Engine, Shards, the Canonical log, manifests, derived state, text, filter and vector search, visibility, memory and CPU pools. No network code. | `thoth-format` |
-| `thoth-server` | The `thoth-server` binary and its library: HTTP API and admin listeners, Coordinator, catalog, Shard hosts, document codec. | `thoth-engine`, `thoth-format` |
+| `thoth-server` | The `thoth-server` binary and its library: HTTP API, admin and cluster listeners, Coordinator, catalog, Shard hosts, document codec. | `thoth-engine`, `thoth-format` |
 | `thoth-bench` | Benchmark and gate harness (`thoth-bench`), not part of a running Server. It holds its own copy of the Shard wiring (`ShardRig`, `thoth-bench/src/soak.rs`) and the ANN prototypes of ADR-0011 (`thoth-bench/src/ann/`). | all three |
 
 The dependency direction is one way: `format <- engine <- server <- bench`.
@@ -36,15 +36,15 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 ### The whole system
 
 ```text
-  clients                              Prometheus, probes
-     |  HTTP/JSON, Bearer key               |  no key
-     v                                      v
-+------------------+               +-------------------+
-| API listener     |               | admin listener    |
-| http.rs router   |               | admin.rs router   |
-+--------+---------+               +---------+---------+
-         |                                   |  /readyz /stats /metrics
-         v                                   v
+  clients                    Prometheus, probes         other Nodes
+     |  HTTP/JSON, Bearer key     |  no key                  |  HTTP/2, CBOR, cluster key
+     v                            v                          v
++------------------+     +-------------------+     +---------------------+
+| API listener     |     | admin listener    |     | cluster listener    |
+| http.rs router   |     | admin.rs router   |     | transport/http2.rs  |
++--------+---------+     +---------+---------+     +----------+----------+
+         |                         |  /readyz /stats /metrics  |  Raft messages, joins
+         v                         v                           v
 +--------------------------------------------------------------+
 | Coordinator (coordinator.rs)                                 |
 |   catalog snapshot (CatalogStore)   keys, budgets, stats     |
@@ -70,34 +70,41 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 +------------------------------+-------------------------------+
                                |  Fs seam (fs/)
                                v
-  data_dir/  catalog-*  directories/  collections/{id}/fields/
+  data_dir/  node-id  raft-log  raft-snapshot  directories/  collections/{id}/fields/
              collections/{id}/shard-{n}/  (log, Packs, manifest, derived, indexes)
 ```
 
 ## 2. The Server
 
 `thoth-server/src/lib.rs` lists the modules: `admin`, `http`, `coordinator`, `codec`, `filter`,
-`shard_ops`, `stats`, `host`, `catalog`, `config`. The behaviour of every call is specified in
+`shard_ops`, `shard_service`, `file_copy`, `transport`, `raft`, `stats`, `host`, `catalog`, `config`. The behaviour of every call is specified in
 `docs/api-layer-design.md`; `thoth-server/openapi.yaml` is the HTTP contract.
 
 ### 2.1 Process, start and stop
 
 - **Binary.** `thoth-server <config.yaml>` (`thoth-server/src/main.rs`). It parses the YAML
   (`config.rs`: an `engine:` section, the engine's `EngineConfig`, and a `server:` section,
-  `ServerConfig`), installs JSON line logs (`json_logs`) and the global metrics recorder
+  `ServerConfig`), installs JSON line logs (`json_logs`, at the levels `THOTH_LOG` names, INFO
+  by default) and the global metrics recorder
   (`Telemetry`), and runs `Server` on a tokio multi-thread runtime.
-- **Start** (`Server::bind`, `Server::serve`): bind both listeners, so a bad address fails
-  first; serve the admin router at once; then, on a blocking thread, `Coordinator::open`: read
-  the key files, `Engine::open` at `data_dir/directories`, `CatalogStore::open`, and reconcile
-  every Collection. Only then does the API router serve. `/livez` passes from the first moment,
-  `/readyz` only once the Coordinator is open and every Shard is open.
+- **Start** (`Server::bind`, `Server::serve`): bind the listeners, the cluster listener only
+  when `server.cluster_key_file` is set, so a bad address fails first, and log the addresses
+  bound ("the Server listens"); serve the admin router at once, and the cluster listener with
+  the cluster key read; then, on a blocking thread, `Coordinator::open` (or `open_in`, on the
+  cluster listener): read the key files, `Engine::open` at `data_dir/directories`,
+  `CatalogStore::open`, and reconcile every Collection placed on this Node; `open_in` then
+  starts the thread that reconciles after each change the Node applies (`Coordinator::follow`).
+  Only then does the API router serve.
+  `/livez` passes from the first moment, `/readyz` only once the Coordinator is open and every
+  Shard is open.
 - **Stop.** On SIGTERM the Coordinator records `Stop::Terminated`; readiness fails, the API
   listener stops accepting, requests in flight get up to `server.request_deadline`, then
   `Coordinator::close` drops every host so each Shard's writer drains its queue. Exit 0.
 - **A failed Shard.** A shard op that meets a failed writer (`ApiError::ShardFailed`) records
   `Stop::ShardFailed` (`Coordinator::failed`): the Server stops as on SIGTERM and exits non-zero,
   so its supervisor restarts it and the engine's open path recovers the Shard. The Server never
-  reopens a Shard in place.
+  reopens a Shard in place. In a cluster it is the Node holding the Shard that stops, whichever
+  Node the request came through.
 - **A Shard that cannot open** at start does not stop the process: it is listed in
   `Coordinator::not_open`, `/readyz` answers 503 naming it, and every API call answers 503
   `shard_unavailable` (`Coordinator::serving`).
@@ -113,14 +120,30 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   `within_request_bytes` (section 2.6). `ApiError` maps to one status and code (`status`) and,
   for 429 and some 503s, a `Retry-After` header (`retry_after`).
 - **Admin port** (`server.admin_bind`, `admin.rs`): `/livez`, `/readyz`, `/stats` (`ApiStats`,
-  `stats.rs`) and `/metrics` (the `Telemetry` snapshot as Prometheus text). Read-only, no key.
+  `stats.rs`), `/metrics` (the `Telemetry` snapshot as Prometheus text) and `GET
+  /cluster/nodes` (the Catalog's Nodes, and which the Leader counts down), read-only and
+  without a key; `POST /cluster/join` (`Coordinator::join`), `POST
+  /cluster/nodes/{id}/unseat` (`Coordinator::unseat`) and `POST /cluster/recover`
+  (`Coordinator::recover`, `catalog/recover.rs`: one surviving Node made the only voter), with a
+  management key.
+- **Cluster port** (`server.cluster_bind`, `transport/http2.rs`, `Http2::router`), bound only
+  with a cluster key: `POST /` over HTTP/2 without TLS, a CBOR message to this Node's handler
+  (`shard_service::handler`: a shard op, a `ShardOp` message, answered by the Coordinator once
+  it is open; anything else to `file_copy::handler`: a chunk of a file the Node offered; and
+  anything else to `raft::handler`: Raft messages, refused when sent under an earlier
+  recovery's term; joins; a recovery's ask for a promise; and a vote taken away or the Nodes
+  down, asked of the Leader) and its
+  CBOR answer. 401 unless the call sends
+  the cluster key as `Authorization: Bearer <key>`, checked before the body is read (at most
+  `MAX_MESSAGE_BYTES`); 503 until the Raft group serves.
 
 ### 2.3 Authentication
 
 Keys are read at start from `server.management_key_file` and `server.document_key_file`, one per
 line, and kept only as BLAKE3 hashes with their `KeyClass` (`read_keys`, `Coordinator.keys`).
 `Coordinator::authenticate` hashes the `Authorization: Bearer <key>` value and compares it with
-every configured hash.
+every configured hash. The cluster listener does the same with the cluster key
+(`server.cluster_key_file`, `read_cluster_key`), which the Node's own calls send.
 
 | Key class | Accepted on |
 |---|---|
@@ -132,8 +155,8 @@ every configured hash.
 
 ### 2.4 The Coordinator
 
-`thoth-server/src/coordinator.rs` and `coordinator/` (`alter.rs`, `delete_jobs.rs`,
-`dropping.rs`, `search.rs`). The part of a request's handling that is not local to one Shard:
+`thoth-server/src/coordinator.rs` and `coordinator/` (`alter.rs`, `codebooks.rs`,
+`delete_jobs.rs`, `dropping.rs`, `route.rs`, `search.rs`). The part of a request's handling that is not local to one Shard:
 look up the Collection, encode, route, fan out, merge. Each call is a plain async function over
 plain structs; it never touches a `Shard` directly, only through `shard_ops.rs`.
 
@@ -142,10 +165,12 @@ What `Coordinator` owns:
 | Field | What |
 |---|---|
 | `engine: Engine` | the process's one Engine |
-| `catalog: CatalogStore` | the catalog and its in-memory snapshot |
-| `hosts: Mutex<HashMap<Uuid, Arc<CollectionHost>>>` | the hosted Collections |
+| `catalog: Arc<CatalogStore>` | the catalog and its in-memory snapshot |
+| `hosts: Mutex<HashMap<Uuid, Arc<CollectionHost>>>` | the hosted Collections: on a Node of a cluster, over the Shards placed on it |
+| `service: Arc<ShardService>` | the shard ops of the hosted Shards, as other Nodes call them |
 | `not_open: Mutex<Vec<NotOpen>>` | Shards that are not open, and why (readiness) |
-| `changes: Mutex<()>` | held across a catalog change and its reconcile: changes are serial |
+| `changes: Mutex<()>` | held across a catalog change and its reconcile, and across each reconcile: changes are serial |
+| `codebooks` | wakes the Codebook thread after each change the Node applies |
 | `keys` | key hashes and classes |
 | `stop: watch::Sender<Option<Stop>>` | why the Server stops, once it does |
 | `searches: Semaphore` | the searches-in-flight cap |
@@ -153,30 +178,149 @@ What `Coordinator` owns:
 
 Routing: `Collection::shard_of` hashes `BLAKE3(collection_id ‖ pk)`, reads the first 8 bytes
 big-endian and finds the Shard whose `ShardRange` holds it (`catalog.rs`, `shard_ranges`: `n`
-equal contiguous ranges).
+equal contiguous ranges). A write's or a get's Shard then goes to the Node holding its Primary
+Replica in the Catalog snapshot the request read (`coordinator/route.rs`, `Coordinator::primary`;
+a Node alone in its Catalog too, `holds_primary`): a `shard_ops` call when that is this Node,
+a `ShardClient` message to its cluster address otherwise, carrying the Shard's Primary term. A
+Node holding none of the Collection's Shards encodes with a codec of the Catalog's declaration
+(`Coordinator::codec`). The receiving Node's `ShardService` refuses a call for a Shard whose
+Primary Replica it does not hold at that Primary term, or whose Replica holds a later Primary
+term (`fenced`), with `ApiError::Misrouted(version)`; the caller waits until its Catalog holds
+that version and sends once more, then routes again from its newest Catalog after pauses
+growing from 10 ms to half a second (`thoth-ng-yyyx.117`) until the ingest wait has passed,
+never past nine tenths of the request deadline (`Coordinator::served`, `route_again`),
+answering 503 with `Retry-After`; while that Catalog lists the Shard's Move at its catch-up,
+whose hand-over refuses the call, until nine tenths of the request deadline from the request's
+start (`thoth-ng-yyyx.69`). A Delete job's ops go the same way (`Coordinator::on_primary`), and a search's
+rounds are held alike.
+A search groups the Collection's Shards by the Node holding an in-sync Replica of each
+(`Coordinator::search_route`, this Node first): this Node's are a function call through pinned
+views, and each other Node gets one `Search`, `SearchRandom`, `Rerank`, `Rescore` or `Fetch`
+message per round naming its Shards and their Primary terms, refused by a Node not holding an
+in-sync Replica at that term (clustering design section 6.2). The vector clause's rerank keeps
+the Collection's best candidates and sends each Node its part (`Coordinator::rerank_once`); the
+fusion runs once, here; the rescore sends each Node its part of the fused window, the same round
+by key (`Coordinator::by_key`).
+
+Codebooks (`coordinator/codebooks.rs`, clustering design section 7.3): a Node's thread
+`thoth-trainer-codebooks`, started with the reconcile thread (`Coordinator::follow`), looks at
+start, after each change the Node applies and every `vector.trainer_interval`. For each vector
+definition of a Collection with a Replica here it installs the version the Catalog names
+(`Collection::codebooks`) on each Replica below it, from its copy in `data_dir/codebooks/`, or
+copied from the Node that trained it, else another placed on the Collection, a source another
+follows given up on after about `server.request_deadline` (`file_copy::fetch_within`); and on
+the Node that trains the Collection's Codebooks (`Catalog::trainer`: the one holding the
+Primary Replica of Shard 1), it asks each Replica what it holds (`ShardRequest::VectorHeld`:
+entries, floor, a lost Codebook, a drift; again once the Collection or its own Shard 1
+changed, or after a back-off up to 64 looks), and when the first version or a retrain is due,
+samples each (`SampleVectors`) and trains (`VectorIndex::train_version`, under one index-build
+worker's share taken before the samples are asked), writes and offers the file and commits
+`Change::Codebook`.
+Each Node removes the files of versions below the one named once its Replicas hold them, and
+those of a definition an alter dropped. The
+Engine's own `thoth-trainer` thread does not run on a Server, whose vector handles it opens
+with `vector.trainer_interval` 0 (`host.rs`): every Collection retrains through the Catalog.
 
 ### 2.5 The catalog
 
-`thoth-server/src/catalog.rs`. The versioned record of which Collections exist: `Catalog`
-(`version`, `collections`), each `Collection` with its Tenant, name, UUIDv7 id,
+`thoth-server/src/catalog.rs`. The versioned record of the Nodes and of which Collections
+exist: `Catalog` (`version`, `nodes`, `collections`), each `NodeRecord` with its addresses
+(`NodeAddr`), state and whether it votes, each `Collection` with its Tenant, name, UUIDv7 id,
 `CollectionState` (`Active` or `Dropping`), `ShardRange`s, declared fields (`FieldDecl`: text
 analyzer, filter, vector or multi-vector), dropped field names and the version that last
 changed it.
 
-- **On disk:** `data_dir/catalog-{version:06}`, each a complete version (JSON behind a CRC
-  line), written to `.tmp`, synced, renamed, directory synced, through the engine's `Fs`. The
-  newest readable version is the catalog; the previous one is kept.
-- **In memory:** `CatalogStore::snapshot` returns an `Arc<Catalog>`; `CatalogStore::commit`
-  makes the next version durable, then swaps the snapshot. A failed write fails every later
-  change until restart.
-- **Reconcile** (`Coordinator::reconcile`, idempotent, run for every Collection at start and
-  after every change): for an active Collection, open its field dictionary
-  (`FieldDictionaryStore`, `data_dir/collections/{id}/fields/`), resolve the declared names to
-  field ids, open each Shard through `ShardHost::open` and bring its Schema into line
-  (`host::align`). A hosted Collection after an alter is realigned (`realign`) and gets a new
-  `CollectionHost` with the new codec over the same Shards. A `Dropping` Collection runs the
-  drop task (`finish_drop`: close its Shards, `Engine::remove_shard_keyspaces`, delete
-  `collections/{id}/`, commit a version without it), resuming wherever it stopped.
+- **Changes:** a `Change` (create, alter, drop, a Node's report that it dropped its Replicas,
+  a Move's start, among others) is one entry of the Catalog's Raft log (`raft.rs`), applied by
+  `Catalog::apply`, which checks it against the Catalog it applies to
+  and answers the version it made or why it is refused. The version is the count of changes
+  applied. The membership sets `nodes`: a membership entry that changes them counts, except the
+  first, which records the Node that started the cluster; a blank entry does not. A Server is a
+  cluster of one Node, its only voter, initialized at its first start (`CatalogStore::open`),
+  which elects itself at once.
+- **Joining** (`catalog/join.rs`, `CatalogStore::join`): the Node asks the Node named (a
+  `raft::Join` through the `Transport`, which refuses it unless the two Nodes hold the same
+  cluster key) whether its cluster would add it (not a member already), checks it holds no
+  Collection, marks the join in `data_dir/join`, drops
+  its own `raft-log` and `raft-snapshot`, marks that done, starts an empty Raft group, and asks
+  again to be added: the Node named adds it as a non-voter if it is the Leader, or passes the
+  request to the Leader. It returns once the Catalog it applies lists it, and removes the
+  mark. A start that finds the mark finishes the join. A converted directory's snapshot is
+  never left beneath an unpurged log, so a Node that joins is sent the snapshot, not only the
+  log after it.
+- **Voters** (`raft.rs`): on the Leader, `seat_voters` seats the voters the applied Catalog
+  says (`Catalog::voters`): Nodes promoted in join order up to the voter count, and past it,
+  after `CatalogStore::set_voter_count` commits a lower one, the voters that joined most
+  recently demoted, the Leader keeping its seat. Liveness is the Leader's openraft progress (`raft::seen`): a Node is
+  down after `DOWN_AFTER` (3 s) without acknowledging a heartbeat or append, far behind past
+  `FAR_BEHIND` (100) missing entries. `CatalogStore::unseat` sends a `raft::Unseat` to the
+  Leader, which picks the successor (`raft::successor`, pure) and replaces the voters in one
+  `change_membership_if`, retaining the Node that lost its vote as a non-voter. Any Node asks
+  the Leader for the Nodes it counts down (`CatalogStore::down`) for the Node listing; the
+  Leader's `thoth_cluster_voters_down` is set at each scrape.
+- **On disk:** `data_dir/node-id` (the Node's UUIDv7, made at its first start),
+  `data_dir/raft-log` (the vote and the log) and `data_dir/raft-snapshot` (the applied Catalog,
+  every 100 changes), each written whole behind its CRC-32C to `.tmp`, synced, renamed,
+  directory synced, through the engine's `Fs`. The log write keeps the crash points of the
+  catalog files it replaced (`catalog.synced`, `.renamed`, `.dir_synced`). A data directory of
+  before (`catalog-{version:06}` files, JSON behind a CRC line) is converted at its first
+  start: its newest readable version becomes the first `raft-snapshot`, then the files are
+  removed.
+- **In memory:** `CatalogStore::snapshot` returns the applied `Arc<Catalog>`;
+  `CatalogStore::commit` writes the change to the log and returns once it is applied. Raft's
+  tasks run on a runtime of their own (`thoth-catalog`), so a commit blocks its caller as the
+  file write did. A failed write stops the Raft group, so every later change fails until
+  restart.
+- **Reconcile** (`Coordinator::reconcile`, idempotent; clustering design section 5.3): at
+  start for every Collection with a Shard the Catalog places on this Node (a Node alone in its
+  Catalog too: a single Server's places every Shard on it), and after every change (`reconcile_placed`, under
+  `changes`) for each active Collection changed since the Node's reconciled version: within the
+  request for a change the Node makes, and on the `thoth-reconcile` thread (`follow`) for each
+  batch of entries the Catalog's state machine applies, which it signals
+  (`CatalogStore::watch_applied`). The Node then records the version of the Catalog it read as
+  its reconciled version (`CatalogStore::report_reconciled`), while every Shard is open. A
+  create asks each other Node placed for it (`CatalogStore::unreconciled`, the cluster
+  listener's `Reconciled` message) until nine tenths of the request deadline, then answers 503
+  `cluster_unavailable` with the change committed. For an active Collection, write the local
+  copy of its field dictionary
+  (`FieldDictionaryStore`, `data_dir/collections/{id}/fields/`) from the Catalog's `field_ids`,
+  which the change declaring a field assigns (`local_dictionary`; a Collection of before first
+  records its local copy in the Catalog, `Change::FieldDictionary`), take the declared fields'
+  ids from the Catalog, open each Shard placed on this Node through `ShardHost::open` and bring
+  its Schema into line (`host::align`); a Collection with no Shard here is left alone, and a
+  Node that does not hold a Collection of before's local copy never records it. A hosted
+  Collection after an alter is realigned (`realign`) and gets a new
+  `CollectionHost` with the new codec over the same Shards. Each hosted Shard is then held as
+  the Catalog's Moves ask (`Coordinator::hold_moves`, `coordinator/moves.rs`): one a listed
+  Move takes from this Node holds the retention pin `move-{id}` and goes on taking writes; one
+  the Catalog names the Primary Replica takes writes, but for a Move's source fenced for its
+  hand-over; every other pin is released (INVARIANTS MV4). A Move's destination opens
+  nothing while the Move is at its bootstrap (`ShardRange::hosted_on`): `bootstraps` claims the
+  Move and a `thoth-move` thread copies the Shard (`coordinator/bootstrap.rs`), asking the
+  source for an export (`ShardRequest::ExportShard`, answered by the source's Coordinator, which
+  holds a snapshot of the keyspaces and offers its Manifest's files), importing the keyspaces and
+  the frames streamed from the source (`ShardRequest::ExportPart`) and each file checked, two
+  at a time (`Engine::import_shard`, `file_copy::fetch`), then committing
+  `Change::MoveBootstrapped`; its reconcile then opens the Replica beside those the Collection
+  has here (INVARIANTS MV5). The same thread then follows the source's log
+  (`coordinator/catch_up.rs`): it asks for the frames past what its Replica holds
+  (`ShardRequest::ShipLog`) and appends them as they are (`Shard::append_shipped`), and the
+  source moves the Move's pin to follow what it holds (`Shard::follow_retention_pin`;
+  INVARIANTS MV8). Then it hands the Shard over (`coordinator/hand_over.rs`): once the Replica
+  holds the log to within a part of the source's end and serves every active definition, the
+  source takes the next Primary term as a Secondary Replica (`ShardRequest::HandOver`), the
+  destination ships the tail through the Seq it names, takes the next Primary term as the
+  Primary Replica and commits `Change::MoveHandedOver`, then
+  `Change::MoveRetired`; each reconcile first removes this Node's Replica of every Shard whose
+  Placement does not name it (`Coordinator::retire`: close, `Engine::remove_shard_keyspaces`,
+  delete its directory; INVARIANTS MV6). A `Dropping` Collection's Shards
+  are not opened: each Node placed on it runs the drop task (`finish_drop`: close its Shards
+  there, `Engine::remove_shard_keyspaces`, delete `collections/{id}/`, commit
+  `Change::Dropped`, which takes the Node out of the Placement and, the last, the Collection
+  out of the Catalog), resuming wherever it stopped. `drops` claims it once per start: at
+  start, in the task the drop call on its Node starts, once it runs, and on the
+  `thoth-reconcile` thread, which runs it on a `thoth-drop` thread. The report is sent again
+  with a backoff while no Leader commits it; another step that fails gives the claim back.
 
 ### 2.6 Shard hosts, the codec and shard ops
 
@@ -193,7 +337,46 @@ changed it.
 - **`FilterIn`** (`filter.rs`): the JSON filter grammar to the engine's `Filter`.
 - **`shard_ops.rs`**: one function per Shard-local operation (`append`, `get`,
   `search_clauses`, `search_random`, `rescore`, `fetch`, `submit_delete_job`,
-  `delete_job_state`, `delete_jobs`). This is the seam a cluster would turn into RPCs.
+  `delete_job_state`, `delete_jobs`). This is the seam a cluster turns into RPCs.
+- **`shard_service.rs`** and **`transport.rs`**: each shard op as a request and a response
+  message, CBOR, that the Coordinator sends to the Node holding the Shards through the `Transport`
+  trait (clustering design sections 4 and 6). A Node serves the others' messages on its
+  `transport::Network` side. Two implementations: `InMemoryNetwork`, which delays, drops, reorders
+  and partitions messages from a seed and refuses a call between Nodes that do not hold the same
+  cluster key (`InMemoryNetwork::keyed`); and `transport::http2::Http2`, the cluster listener and
+  its client (HTTP/2 without TLS, one pooled connection per Node, `TCP_NODELAY` at both ends, the
+  cluster key on every call, every call on the runtime the Server serves on). A call has no answer as `CallError::Unreachable`, or
+  `CallError::Refused` for another key. The shard service goes over the cluster listener: a shard
+  op travels as `ShardOp(request)`, a variant no other message there has, so the listener's
+  handler (`shard_service::handler`, put around the Catalog's by the network side
+  `coordinator::route::ShardOps`) tells it from the others; the Coordinator answers it once open,
+  and 503 while it starts or after it stops. A shard op on the Coordinator's own Node stays a
+  function call; the test-only `server.shard_ops_through_transport` sends the Server's own through
+  the in-memory network, and a Node out of reach is answered as an unavailable Shard (503).
+- **`file_copy.rs`**: a file one Node offers under a name (`Offers`, held by its
+  `catalog::Cluster`) and another copies (`fetch`), for Codebook files and a Move's files
+  (clustering design section 8.2). The copier asks for 4 MiB chunks up to 4 calls at a time,
+  over either transport, writes them in order through `Fs` to a `.tmp` and renames it into place
+  only once the whole file hashes to the BLAKE3 hash it was given; a Node that answers another
+  length than the one given is refused at its first chunk; a call with no answer is sent again
+  for the same offset. The Node serves the files it offered and nothing else, at most 4 chunk
+  reads at once, beside its Raft group (`file_copy::handler`, wrapped around `raft::handler` in
+  `CatalogStore`). INVARIANTS MV3.
+- **`raft.rs`**: the Catalog's Raft group on `openraft` (ADR-0016): its log and snapshots
+  written whole through `Fs`, its messages and joins as CBOR through the `Transport`, to each
+  Node at its cluster address (`NodeAddr::cluster`: `server.cluster_address`, by default the
+  address the cluster listener binds; recorded when the Node starts its cluster or joins one,
+  and at a start that finds it changed, before the wait for what it missed: the Node sends a
+  `Join` of a member at its new addresses to itself, then to the Nodes it knows, and the Leader
+  records it with `ChangeMembers::SetNodes`, a Catalog change, refused for a cluster address
+  another Node holds; openraft dials each Node at the address its membership holds), and the
+  Catalog as its state machine (section 2.5). A message waits for
+  its answer as long as openraft's deadline (`RPCOption::soft_ttl`), a join 10 seconds; past
+  it the Node is unreachable. Without a cluster key the Node is alone on an in-memory network,
+  reached at its id; the Nodes of a test share one through `Coordinator::open_on`, each at its
+  id. Its runtime
+  (`raft/runtime.rs`) draws election timeouts from a seed and wakes tasks in a fixed order, so
+  a seeded simulation of three Nodes with cuts and partitions replays (`tests/raft_replay.rs`).
 
 ### 2.7 Limits and budgets
 
@@ -204,11 +387,11 @@ section 16.
 |---|---|---|
 | Body size per route (`max_document_bytes`, `max_batch_bytes`; 2 MiB elsewhere) | `http.rs`, `DefaultBodyLimit` | 413 `too_large` |
 | Request memory budget (`request_bytes`), a semaphore of bytes held from before the body is read until the answer | `within_request_bytes` | 429 `overloaded` |
-| Searches in flight (`max_searches_in_flight`, default 4 x searching cores) | `Coordinator::search`, `searches.try_acquire` | 429 `overloaded` |
+| Searches in flight (`max_searches_in_flight`, default `searches_per_search_turn` (4) x searching cores x the Catalog's Nodes), with the search rounds other Nodes send | `Coordinator::search_slot`, from `Coordinator::search` and `Coordinator::serve_shard` | 429 `overloaded` |
 | Pending Delete jobs per Collection (`max_pending_delete_jobs`) | `submit_delete_job` | 429 `overloaded` |
 | Ingest wait (`ingest_wait`): a write held by the Ingest throttle, the ingest bytes budget or the group-commit backlog for that long | `Shard::append_batch_within` | 429 `backpressure`, `Retry-After` from the throttle |
 | Request deadline (`request_deadline`) | `within_deadline` | 504 `deadline` |
-| A definition some Shard is still building | engine `SearchError::IndexNotReady` | 503 `index_not_ready` |
+| A definition the Catalog has not activated for the Collection | engine `SearchError::IndexNotReady` | 503 `index_not_ready` |
 
 The request memory budget sits beside the engine's budget, not inside it (section 3.14).
 
@@ -217,8 +400,9 @@ The request memory budget sits beside the engine's budget, not inside it (sectio
 - `ApiStats` (`stats.rs`) counts documents acknowledged (not deduplicated retries) and searches
   answered, with rates over 10 s, 5 min and 15 min, for `GET /stats`.
 - Every `thoth_*` series, the engine's and the Server's (`thoth_api_*`, `thoth_catalog_version`,
-  `thoth_collections_dropping`), goes through the `metrics` facade into the one global
-  `Telemetry` recorder, rendered by `MetricsSnapshot::prometheus()` (section 3.17).
+  `thoth_collections_dropping`, `thoth_cluster_voters_down`), goes through the `metrics` facade
+  into the one global `Telemetry` recorder, rendered by `MetricsSnapshot::prometheus()` (section
+  3.17).
 
 ## 3. The engine
 
@@ -269,8 +453,16 @@ open once per Engine.
 
 - **Responsibility.** The only synchronous durable write of ingest. A Batch is `BatchStart`,
   its mutations (`Put`, `DeleteById`, or the engine's own `DeleteByFilter`, `DeleteDocKeys`,
-  `DeleteJobDone`), and `BatchCommit`, each a CRC-framed record with a Seq. Only whole Batches
-  inside the synced prefix count (the Committed prefix).
+  `DeleteJobDone`, `PrimaryTermMarker`), and `BatchCommit`, each a CRC-framed record with a
+  Seq. Only whole Batches inside the synced prefix count (the Committed prefix). A Secondary
+  Replica refuses client Batches, and its workers append nothing (CL7).
+- **Shipping.** `Shard::ship_frames` reads the committed log from a Seq as whole Batches, from
+  the block of its Pack that holds that Seq (the `.dir` locates it), its frames as stored and
+  unparsed (`Shard::ship_log` decodes them), and refuses where
+  compaction dropped records; a retention pin holds compaction below its Seq,
+  so the log past it ships (CL9). A Secondary Replica's writer appends them with
+  `Shard::append_shipped`, each record at the Seq it carries and each Op id at the commit time
+  it carries, without admission (CL10).
 - **Writer.** One `Writer` thread per Shard (`thoth-log-{shard_id}`) is the single serialized
   appender. Each wake it takes every queued Batch as one group: append them all to
   `docs/active.log`, `sync_data` once, record outcomes in the Operation directory and PK
@@ -402,10 +594,17 @@ reads".
   state follows from the manifest: `Registered`, `Backfilling`, `Active` (every Segment carries
   it), `Retired`. A replacement on the same field and kind serves only once Active; a dropped
   definition leaves only its id, as a tombstone. Changes go through `Shard::change_schema`
-  (`SchemaChange`), which the Server's `align` drives. The Schema is per Shard; a
-  Collection-wide activation epoch is a noted `shortcut:`.
-- **Field dictionary** (`FieldDictionaryStore`): the Collection's append-only map from field
-  name to `u16` id (ADR-0002), as `fields-{version:06}.dict` files. Ids never renumber.
+  (`SchemaChange`), which the Server's `align` drives. The Schema is per Shard. A Shard
+  under outside activation (`SchemaChange::OutsideActivation`, every Shard the Server
+  hosts) retires no replaced definition by itself: the caller drops it, and a `Query` names
+  the definitions it reads (`Query::active`). The Server's Catalog activates a definition
+  for the Collection once every Node holding a Replica reports it Active on each
+  (`Change::IndexesActive`, clustering design section 7.2), and each search names the
+  definitions active in the Catalog it read.
+- **Field dictionary** (`FieldDictionaryStore`): a Node's local copy of the Collection's
+  append-only map from field name to `u16` id (ADR-0002), as `fields-{version:06}.dict` files.
+  The Catalog assigns the ids; `extend` takes its names in id order and assigns none. Ids never
+  renumber.
 
 ### 3.9 Text and filter indexes, and the Searcher
 
@@ -422,7 +621,9 @@ INVARIANTS: "BM25, filters and search".
   `SearchView` pins: filters become per-Segment ordinal bitmaps, the text clause is scored by
   MaxScore over impact tiers, multi-field BM25 with per-field boosts. Liveness is checked as a
   document would enter the top k. Results carry `Freshness` (`indexed_seq`, `committed_seq`,
-  `visibility_seq`). A field whose definition is still backfilling is `IndexNotReady`.
+  `visibility_seq`). A field whose definition is still backfilling, or, when the query
+  names the definitions it reads, whose named one is not there or not complete, is
+  `IndexNotReady`.
 - **SearchView** (`log/view.rs`): one manifest pin plus a fjall snapshot of the PK directory.
   Every clause of one search goes through the same view. The default view excludes what the
   pinned Visibility generation excludes; `Shard::search_view_latest` also checks the PK
@@ -566,7 +767,7 @@ the engine budget, and pins glibc's mmap and trim thresholds (`start_malloc_trim
 | Pool | Type | Default size | Used by |
 |---|---|---|---|
 | Indexing cores | `Cores` (counted, no threads) | 50% of `cpu.cores` | each Deriver step and the build threads it starts |
-| Searching cores | `Cores`; a search holds one `Turn`, whatever its Shards (`Engine::search_each`) | 30% of `cpu.cores` | `Searcher` runs (`SearchView::turn`); excess searches wait |
+| Searching cores | `Cores`; a search holds one `Turn`, whatever its Shards (`Engine::search_each`) | 50% of `cpu.cores`, at least 2 | `Searcher` runs (`SearchView::turn`); excess searches wait |
 | Rerank readers | `Readers`, threads `thoth-rerank-{i}` | 70% of `cpu.cores` | vector rerank reads, list scoring, text clause shares, the second clause of a hybrid search, a multi-Shard search's Shard searches (`Readers::map`) |
 
 `cpu.cores` of 0 is `std::thread::available_parallelism`. `cpu.background_nice` lowers the
@@ -717,11 +918,13 @@ SearchResults {hits, score_kind, incomplete, freshness per Shard, pagination_tok
 ### 4.4 A Delete job
 
 `POST .../delete-jobs` (or `DELETE .../documents` for all): the Coordinator derives the job id
-from the Op id (`job_id_of`), checks the pending-job cap, and on each Shard in turn calls
-`shard_ops::submit_delete_job`, which appends a `DeleteByFilter` engine Batch. Each Shard's
-visibility worker resolves the job at its own Snapshot cut and publishes it in one generation.
-`GET .../delete-jobs/{id}` combines the Shards' states (`combine`): aborted if any aborted,
-completed when all completed. Completion is per Shard, not atomic across Shards.
+from the Op id (`job_id_of`), checks the pending-job cap against every Shard's pending jobs, and
+on each Shard in turn sends `SubmitDeleteJob` to its Primary Replica (`Coordinator::on_primary`:
+this Node's shard service or another Node's), whose `shard_ops::submit_delete_job` appends a
+`DeleteByFilter` engine Batch. Each Shard's visibility worker resolves the job at its own
+Snapshot cut and publishes it in one generation. `GET .../delete-jobs/{id}` combines the Shards'
+states, each read from its Primary Replica (`combine`): aborted if any aborted, completed when
+all completed. Completion is per Shard, not atomic across Shards.
 
 ### 4.5 Background jobs
 
@@ -731,13 +934,17 @@ completed when all completed. Completion is per Shard, not atomic across Shards.
 | Derived build, merge, refresh | `thoth-derived` (+ helpers) | poll every `projection.poll_interval` for sealed ranges, tiers due, stale or missing definitions | Projections, Rowsets, `indexes/` | Segments, Projection chunks, checkpoints |
 | Canonical compaction | `thoth-compaction-{n}` | every `compaction.interval`: dead fraction, small Packs, Projection chunks | new Packs, Projection chunks | Pack and chunk swap |
 | Visibility | `thoth-visibility-{n}` | committed log past `visibility_seq`; pending Delete jobs; every `visibility.interval` when idle | `visibility/run-*.tsr`; job Batches in the log | Visibility generation, `visibility_seq` |
-| Codebook trainer | `thoth-trainer` | every `vector.trainer_interval` | `indexes/cb-*.cbk` | Codebook in each Shard's manifest |
+| Codebook trainer | `thoth-trainer` | every `vector.trainer_interval`; not on a Server's Shards | `indexes/cb-*.cbk` | Codebook in each Shard's manifest |
+| Codebooks across Nodes | `thoth-trainer-codebooks` | the Node's start, each change it applies, every `vector.trainer_interval` | `codebooks/{id}/`, `indexes/cb-*.cbk` | the trainer's `Change::Codebook`; the version in each Replica's manifest |
 | Resident list load | `resident-lists` | a probe of a Segment whose lists fit the free room | none (memory) | none |
 | Manifest GC | writer `thoth-log-{n}` | on open and every `manifest.gc_interval` | deletes files | none |
 | Op id sweep | writer `thoth-log-{n}` | every `log.op_id_sweep_interval` | Operation directory | none |
 | Memtable flushes | fjall workers | memtable rotation by the Engine or fjall | fjall tables under `directories/` | `pk_directory_seq` |
 | malloc trim | `thoth-trim` | every 10 s (Linux, glibc) | none | none |
-| Collection drop | tokio blocking thread | `DELETE .../collections/{c}`, or reconcile at start | removes `collections/{id}/`, keyspaces | catalog version |
+| Collection drop, per Node placed | tokio blocking thread, or `thoth-drop` | `DELETE .../collections/{c}` on that Node, the `dropping` state applied, or reconcile at start | removes `collections/{id}/`, keyspaces | the Node's report (`Change::Dropped`) |
+| Reconcile after an applied change | `thoth-reconcile` | the Catalog's state machine applied entries | field dictionary, new Shards, a moving Shard's role and retention pin; removes a Replica no longer placed here | the Node's reconciled version |
+| A Move, on its destination | `thoth-move` | the reconcile finds a Move to this Node | the Shard's directory and keyspaces (an import); its Replica's role | `Change::MoveBootstrapped`, `Change::MoveHandedOver`, `Change::MoveRetired` |
+| Catalog's Raft group | `thoth-catalog` | a change committed; openraft's timers | `raft-log`; `raft-snapshot` every 100 changes | the applied Catalog |
 
 ## 5. Threads and concurrency
 
@@ -748,7 +955,8 @@ completed when all completed. Completion is per Shard, not atomic across Shards.
 | tokio workers | one per core (tokio's default) | the runtime in `main.rs` | the machine |
 | tokio blocking threads | on demand | `spawn_blocking`: search, fetch, get, create, alter, drop, start | tokio's default cap |
 | `thoth-rerank-{i}` | `cpu.rerank_readers` | Engine (`Readers`) | 70% of cores by default |
-| `thoth-trainer` | 1, once a vector definition opens | Engine (`Trainer`) | |
+| `thoth-trainer` | 1, once a vector definition opens, none on a Server | Engine (`Trainer`) | |
+| `thoth-trainer-codebooks` | 1 | Coordinator (`coordinator/codebooks.rs`) | |
 | `thoth-trim` | 1, Linux glibc only | process | |
 | fjall workers | `log.op_directory_worker_threads` | Engine's Database | |
 | `resident-lists` | at most 1 at a time | Engine (`Caches.resident_loading`) | |
@@ -767,7 +975,7 @@ Shard threads are named by `shard_id` only, so Shard 1 of two Collections both r
 
 | Mechanism | What it protects | Where |
 |---|---|---|
-| Catalog snapshot (`Arc<Catalog>` swapped on commit) | requests read one catalog version without locking it | `CatalogStore::snapshot`, `commit` |
+| Catalog snapshot (`Arc<Catalog>`, replaced as each change is applied) | requests read one catalog version without locking it | `CatalogStore::snapshot`, `raft::StateMachine` |
 | `Coordinator.changes` mutex | create, alter and drop are serial, each with its reconcile | `coordinator.rs` |
 | `CollectionHost` swap | an alter replaces the host; calls in flight keep the old `Arc` | `Coordinator.hosts` |
 | Writer channel and group commit | one appender per Shard; Batches queue in an `mpsc` channel | `log/writer.rs` |
@@ -787,9 +995,13 @@ in `log/mod.rs` and `manifest.rs`.
 
 ```text
 data_dir/
-  catalog-000041, catalog-000042        catalog versions (CatalogStore)
+  node-id                               the Node's id, a UUIDv7 (CatalogStore::open)
+  raft-log, raft-snapshot               the Catalog's Raft log and its snapshot (raft.rs)
+  join                                  a join under way (CatalogStore::join), until it is done
   directories/                          the Engine's fjall Database (Engine::open):
                                           ops.*, pk.*, vis.* keyspaces per Shard, dropped
+  codebooks/{collection_id}/
+    {definition}-{version}.cbk          a Codebook's file, trained here or copied (codebooks.rs)
   collections/{collection_id}/
     fields/fields-000003.dict           field dictionary versions (FieldDictionaryStore)
     shard-{n}/
@@ -813,8 +1025,12 @@ data_dir/
 
 | Path | Written by | Read by |
 |---|---|---|
-| `catalog-*` | `CatalogStore::commit` | `CatalogStore::open` at start |
+| `node-id` | `CatalogStore::open` at the first start | `CatalogStore::open` |
+| `raft-log`, `raft-snapshot` | the Catalog's Raft group (`LogStore`, `StateMachine`); removed by a join | `CatalogStore::open` at start |
+| `join` | `CatalogStore::join`, removed once the join is done | `CatalogStore::open` at start, which finishes the join |
+| `catalog-*` (before the Raft log) | a Server of before | `CatalogStore::open`, once: it converts them, then removes them |
 | `directories/` | the writer's fjall batches, the visibility worker, fjall flushes | `get`, dedupe, `SearchView` |
+| `codebooks/{id}/` | the Codebook thread: the trainer's file, or a copy of it; removed once no active Collection is `{id}` | the Codebook thread's installs, every Node's `Offers` of the versions the Catalog names |
 | `collections/{id}/fields/` | `FieldDictionaryStore` on create and alter | reconcile, `Codec` |
 | `CURRENT`, `MANIFEST-*` | `ManifestStore::publish` | open, every pin |
 | `docs/active.log`, `sealing.log` | writer | recovery, `get`, seal |
@@ -866,9 +1082,9 @@ Differences between the design documents and `main`; the code is what runs.
   (INVARIANTS.md VG3), counted once in the budget sum although each Shard's visibility worker
   may hold one step's worth.
 - **Replication and clustering.** Quorum commit, leader terms and fencing, follower
-  reconciliation, relocation, Shard splits and catalog activation epochs are not implemented.
-  Commit is a local `sync_data`. The Schema is per Shard (`schema.rs`, `shortcut:`), and the
-  trainer's cross-node agreement waits for a catalog (`trainer.rs`).
+  reconciliation, relocation and Shard splits are not implemented. Commit is a local
+  `sync_data`. The Catalog names one Codebook version per vector definition across Nodes, and
+  its trainer retrains it for the whole Collection (`coordinator/codebooks.rs`).
 - **Phase-1 scope fence.** Superseded by ADR-0001: the first gate covers the full engine.
 - **Search consistency options.** The design's opt-in `latest-exclusions` read exists in the
   engine (`Shard::search_view_latest`) but the Server always uses the default snapshot view; a

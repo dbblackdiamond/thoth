@@ -8,7 +8,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 use thoth_bench::search_load::{self, Mode, Params};
 
-const USAGE: &str = "usage: search-load --url <http://host:port> --key-file <file> --set <dir> \
+const USAGE: &str =
+    "usage: search-load --url <http://host:port[,http://host:port...], searched in turn> \
+--key-file <file> --set <dir> \
 --mode bm25|vector|hybrid --users <N> --duration <e.g. 60s> [--cycle 1s, 0s: no pause] \
 [--warmup 0s] [--tenant default] [--collection bench] [--top-k 10] [--nprobe <1..max_nprobe>] \
 [--seed 42] [--json <out.json>]
@@ -71,8 +73,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Parsed, String> {
         nprobe,
         seed,
     };
-    if !params.url.starts_with("http://") {
-        return Err("--url must be http://host:port".into());
+    if !params.url.split(',').all(|url| url.starts_with("http://")) {
+        return Err("--url must be http://host:port, or several comma-separated".into());
     }
     if params.users == 0
         || params.top_k == 0
@@ -147,5 +149,16 @@ mod tests {
             assert!(parsed(&["--nprobe", bad]).is_err(), "{bad}");
         }
         assert!(parsed(&["--nprobe"]).is_err());
+    }
+
+    #[test]
+    fn url_may_list_several_servers_each_http() {
+        // thoth-ng-yyyx.25: the Nodes of a cluster, searched in turn.
+        let (p, _) = parsed(&["--url", "http://a:1,http://b:2"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.url, "http://a:1,http://b:2");
+        assert!(parsed(&["--url", "http://a:1,b:2"]).is_err());
+        assert!(parsed(&["--url", "http://a:1,"]).is_err());
     }
 }

@@ -21,7 +21,7 @@ impl Rng {
     }
 
     /// Uniform enough below `n` for sampling (`n` is far below 2^64).
-    pub(crate) fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
@@ -31,9 +31,9 @@ impl Rng {
 /// (thoth-ng-7oh); a value is off by at most half a step, 1/510 of its row's range.
 pub struct Rows {
     pub dims: usize,
-    codes: Vec<u8>,
+    pub(super) codes: Vec<u8>,
     /// `(min, step)` per row.
-    ranges: Vec<(f32, f32)>,
+    pub(super) ranges: Vec<(f32, f32)>,
 }
 
 impl Rows {
@@ -63,6 +63,13 @@ impl Rows {
         self.codes.resize(self.codes.len() + self.dims, 0);
         self.ranges.push((0.0, 0.0));
         self.set(self.len() - 1, row);
+    }
+
+    /// Appends `other`'s rows, of the same dims, as they are.
+    pub fn append(&mut self, other: Rows) {
+        assert_eq!(self.dims, other.dims, "rows of other dims");
+        self.codes.extend(other.codes);
+        self.ranges.extend(other.ranges);
     }
 
     /// Replaces row `i` with a row of finite values.

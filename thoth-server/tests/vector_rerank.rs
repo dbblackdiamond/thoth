@@ -56,7 +56,9 @@ fn a_search_of_several_shards_reranks_its_best_candidates_once() {
     // The `en` filter probes the lists rather than comparing its matches exactly.
     v.exact_filter_max_docs = 8;
     config.validate().unwrap();
-    let (_coordinator, router) = open(&config);
+    let (coordinator, router) = open(&config);
+    // Its Codebook thread trains each Collection's, as the Server's does (thoth-ng-yyyx.22).
+    coordinator.follow();
     let rt = runtime();
     rt.block_on(async {
         for (name, shards) in [("one", 1), ("many", 4)] {

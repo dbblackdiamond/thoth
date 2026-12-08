@@ -1,0 +1,91 @@
+# The base's StatefulSet as a cluster: every pod a Node with its own volume, the same config and
+# keys, the cluster listener on 8082, and a container that joins it to the cluster.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: thoth
+spec:
+  replicas: 3
+  # All pods start and stop at once. OrderedReady would hold a pod's start until the pods before
+  # it are ready, so one broken pod would keep the others from restarting. Scale down one ordinal
+  # at a time all the same (docs/kubernetes.md, "Scale a cluster down").
+  podManagementPolicy: Parallel
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/default-container: thoth
+    spec:
+      # Each pod on its own Kubernetes node where the scheduler can: a node lost takes every
+      # Node on it, and two voters of three leave no majority. Preferred, not required, so a
+      # cluster of fewer nodes than pods still schedules them all, sharing a node, each pod sized
+      # for its own work. Required: docs/kubernetes.md, "Spread over Kubernetes nodes".
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: thoth
+      containers:
+        - name: thoth
+          # The one value that differs per pod, its name, written into its cluster and API
+          # addresses in a copy of the config; `exec` keeps the Server PID 1, which handles
+          # SIGTERM itself.
+          command: ["sh", "-c"]
+          args:
+            - >-
+              sed "s/{fqdn}/$(hostname -f)/" /etc/thoth/config/thoth-server.yaml
+              > /run/thoth/thoth-server.yaml
+              && exec thoth-server /run/thoth/thoth-server.yaml
+          ports:
+            - name: cluster
+              containerPort: 8082
+          volumeMounts:
+            - name: run
+              mountPath: /run/thoth
+        # Makes the Node a member of the cluster (join.sh), then marks it joined and idles. Its
+        # readiness is the mark: the pod takes no client call before its Node is a member. Not a
+        # postStart hook: the kubelet publishes the pod's IP only once that returns, and the
+        # Leader must reach the pod at its name to finish the join. The shell is PID 1, which
+        # SIGTERM stops only through a trap, run only between commands: both wait in `wait`.
+        - name: join
+          image: dbblackdiamond/thoth
+          command: ["sh", "-c"]
+          args:
+            - >-
+              trap 'exit 0' TERM;
+              sh /etc/thoth/config/join.sh & wait $! && touch /run/thoth/joined || exit 1;
+              sleep infinity & wait
+          readinessProbe:
+            exec:
+              command: ["test", "-e", "/run/thoth/joined"]
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/thoth/config
+              readOnly: true
+            - name: keys
+              mountPath: /etc/thoth/keys
+              readOnly: true
+            - name: run
+              mountPath: /run/thoth
+      volumes:
+        # The config with this pod's address and the joined mark (the root filesystem is
+        # read-only), for this pod's life.
+        - name: run
+          emptyDir:
+            sizeLimit: 1Mi

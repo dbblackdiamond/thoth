@@ -16,7 +16,7 @@ use crate::vector::{VectorHits, VectorWork};
 use roaring::RoaringBitmap;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -396,6 +396,7 @@ impl Searcher {
     /// Checks the query and resolves the definitions it reads in `m`.
     fn check(&self, m: &Manifest, query: &Query, partial: bool) -> Result<Defs, SearchError> {
         let mut defs = Defs::default();
+        let active = query.active.as_deref();
         let bad = |m: String| Err(SearchError::InvalidQuery(m));
         if query.top_k > self.config.max_top_k as usize {
             return bad(format!(
@@ -414,7 +415,7 @@ impl Searcher {
                 if t.fields[..i].iter().any(|g| g.field_id == f.field_id) {
                     return bad(format!("field {} twice", f.field_id));
                 }
-                let d = self.definition(m, f.field_id, true, partial)?;
+                let d = self.definition(m, f.field_id, true, partial, active)?;
                 defs.text.push((f.field_id, d));
             }
         }
@@ -429,7 +430,7 @@ impl Searcher {
         }
         if let Some(f) = &query.filter {
             let mut leaves = 0;
-            self.check_filter(m, f, 1, &mut leaves, partial, &mut defs)?;
+            self.check_filter(m, f, 1, &mut leaves, (partial, active), &mut defs)?;
         }
         if let Some(Rescore::MaxSim {
             definition,
@@ -483,7 +484,7 @@ impl Searcher {
         f: &Filter,
         depth: u32,
         leaves: &mut u32,
-        partial: bool,
+        (partial, active): (bool, Option<&[u64]>),
         defs: &mut Defs,
     ) -> Result<(), SearchError> {
         if depth > self.config.max_filter_depth {
@@ -493,10 +494,10 @@ impl Searcher {
             )));
         }
         match f {
-            Filter::And(fs) | Filter::Or(fs) => fs
-                .iter()
-                .try_for_each(|f| self.check_filter(m, f, depth + 1, leaves, partial, defs)),
-            Filter::Not(f) => self.check_filter(m, f, depth + 1, leaves, partial, defs),
+            Filter::And(fs) | Filter::Or(fs) => fs.iter().try_for_each(|f| {
+                self.check_filter(m, f, depth + 1, leaves, (partial, active), defs)
+            }),
+            Filter::Not(f) => self.check_filter(m, f, depth + 1, leaves, (partial, active), defs),
             Filter::Eq { field_id, .. }
             | Filter::In { field_id, .. }
             | Filter::Range { field_id, .. } => {
@@ -508,7 +509,7 @@ impl Searcher {
                     )));
                 }
                 if defs.filter.iter().all(|(g, _)| g != field_id) {
-                    let d = self.definition(m, *field_id, false, partial)?;
+                    let d = self.definition(m, *field_id, false, partial, active)?;
                     defs.filter.push((*field_id, d));
                 }
                 Ok(())
@@ -575,7 +576,7 @@ impl Searcher {
         f: &Filter,
     ) -> Result<Vec<SegmentMatch>, SearchError> {
         let (mut leaves, mut defs) = (0, Defs::default());
-        self.check_filter(m, f, 1, &mut leaves, false, &mut defs)?;
+        self.check_filter(m, f, 1, &mut leaves, (false, None), &mut defs)?;
         self.segments(m)?
             .iter()
             .map(|s| {
@@ -1622,62 +1623,50 @@ fn filter_only(
     Ok(())
 }
 
-/// Draws per document asked that [`random_live`] makes before it scans instead.
-const RANDOM_DRAWS_PER_HIT: u64 = 16;
-
-/// Up to `k` live documents of `segments` in a random order from `seed`: their rows drawn
-/// without replacement (a lazy Fisher-Yates shuffle of all rows), each row equally likely, so
-/// each Segment in proportion to its rows and every live document alike. A dead row is drawn
-/// and skipped. After `RANDOM_DRAWS_PER_HIT` × `k` draws (a live share under about 1/16), the
-/// rows not drawn are scanned in order from a seeded one, as [`filter_only`] scans: so the
-/// cost is at most that many random reads, then at worst one pass over the rest, and a Shard
-/// of mostly dead rows still returns its live ones, though no longer uniformly. The same seed
-/// over the same Segments and view gives the same sequence.
+/// Up to `k` live documents of `segments` in a random order from `seed`: those whose keyed
+/// hash of `seed` and DocKey is lowest, lowest first, so every live document is equally likely,
+/// whatever its Segment. The order depends on the seed and the live documents only, not on the
+/// Segments that hold them: a seal, merge or compaction between two pages of an empty search
+/// moves none of them (rows drawn by position from the seed moved once a merge dropped dead
+/// rows, thoth-ng-yyyx.43). The cost is one pass over the Rowsets' DocKeys, and a liveness
+/// check only for a key that ranks among the `k` lowest so far.
 fn random_live(
     view: &SearchView,
     segments: &[SegmentCtx<'_>],
     seed: u64,
     k: usize,
 ) -> Result<Vec<DocKey>, SearchError> {
-    let ends: Vec<u64> = segments
-        .iter()
-        .scan(0, |end, s| {
-            *end += s.len;
-            Some(*end)
-        })
-        .collect();
-    let n = ends.last().copied().unwrap_or(0);
-    let live = |row: u64| -> Result<Option<DocKey>, SearchError> {
-        let i = ends.partition_point(|&end| end <= row);
-        let start = if i == 0 { 0 } else { ends[i - 1] };
-        let key = segments[i].rowset.doc_key((row - start) as u32)?;
-        Ok(view.is_current(key)?.then_some(key))
+    use crate::vector::kmeans::Rng;
+    const CHUNK: u64 = 4096;
+    // Stable across builds and restarts, as the pagination token that carries the seed is.
+    let rank = |key: DocKey| {
+        let at = Rng::new(key.put_seq).next() ^ u64::from(key.origin_shard_id);
+        Rng::new(seed ^ at).next()
     };
-    let mut out = Vec::with_capacity(k.min(n as usize));
-    let mut rng = crate::vector::kmeans::Rng::new(seed);
-    // The shuffle's positions whose row moved; a position is never read once drawn.
-    let mut moved: HashMap<u64, u64> = HashMap::new();
-    let row_at = |moved: &HashMap<u64, u64>, p: u64| moved.get(&p).map_or(p, |r| *r);
-    let draws = (k as u64).saturating_mul(RANDOM_DRAWS_PER_HIT).min(n);
-    let mut p = 0;
-    while p < draws && out.len() < k {
-        let j = p + rng.below(n - p);
-        let row = row_at(&moved, j);
-        moved.insert(j, row_at(&moved, p));
-        moved.remove(&p);
-        out.extend(live(row)?);
-        p += 1;
-    }
-    if out.len() < k && p < n {
-        let from = p + rng.below(n - p);
-        for q in (from..n).chain(p..from) {
-            if out.len() >= k {
-                break;
+    let mut lowest: BinaryHeap<(u64, DocKey)> = BinaryHeap::new();
+    for seg in segments {
+        for from in (0..seg.len).step_by(CHUNK as usize) {
+            let to = (from + CHUNK).min(seg.len);
+            for key in seg.rowset.doc_keys_in(from as u32..to as u32)? {
+                let ranked = (rank(key), key);
+                // Checked live only once it ranks among the `k` lowest (thoth-ng-o63).
+                if lowest.len() >= k && lowest.peek().is_none_or(|top| ranked >= *top) {
+                    continue;
+                }
+                if view.is_current(key)? {
+                    if lowest.len() >= k {
+                        lowest.pop();
+                    }
+                    lowest.push(ranked);
+                }
             }
-            out.extend(live(row_at(&moved, q))?);
         }
     }
-    Ok(out)
+    Ok(lowest
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect())
 }
 
 /// A heap entry ordered worst first: lower score, then higher DocKey.

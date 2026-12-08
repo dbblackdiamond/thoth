@@ -1,17 +1,27 @@
 //! Drop Collection, asynchronous. The call commits the state `dropping`, and from that commit
-//! the Collection is not found for every call but get and list. The drop task then closes its
-//! Shards, removes their keyspaces from the Engine's Database, deletes its files and its field
-//! dictionary, and commits a catalog version without it. The task is driven by the catalog
-//! state and every step is idempotent, so a drop cut at any step is finished by the reconcile
-//! at the next start.
+//! the Collection is not found for every call but get and list. On each Node placed on it, the
+//! drop task then closes the Shards there, removes their keyspaces from the Engine's Database,
+//! deletes the Collection's files and its field dictionary there, and reports it in a Catalog
+//! change ([`Change::Dropped`]); the Collection leaves the Catalog with the last Node's report.
+//! The task is driven by the catalog state and every step is idempotent, so a drop cut at any
+//! step is finished by the reconcile at the Node's next start.
+//!
+//! A Node lost for good but still in the cluster never reports. The Leader reports for it once
+//! the same check as a reset's tells it is lost ([`Coordinator::report_lost_drops`]), so the
+//! drop ends and the Node can be removed. Should that Node return on its data directory, its
+//! reconcile removes what it holds of a Collection its Catalog no longer places on it
+//! ([`Coordinator::remove_dropped`]).
 use super::{lock, ApiError, CollectionInfo, Coordinator};
-use crate::catalog::{Catalog, Collection, CollectionState};
+use crate::catalog::{CatalogError, Change, Collection, CollectionState, ShardRange};
 use crate::host::ShardHost;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
+use uuid::Uuid;
 
 impl Coordinator {
     /// Drops a Collection: returns once the state `dropping` is committed, and leaves the work
@@ -37,10 +47,23 @@ impl Coordinator {
         let (this, dropping) = dropping
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))??;
-        let info = this.info(&dropping);
-        // Long on a large Collection: the call does not wait for it.
-        tokio::task::spawn_blocking(move || span.in_scope(|| this.reconcile(&dropping)));
-        Ok(info)
+        let info = this.info(&dropping).await;
+        // Long on a large Collection: the call does not wait for it. Claimed once it starts, so a
+        // task its runtime cancels first leaves the drop to the reconcile thread.
+        let drop = move || {
+            let drops = {
+                let _change = lock(&this.changes);
+                this.drops()
+            };
+            // Dropped, not shadowed: the task holds the Coordinator by a `Weak` from here on.
+            let held = Arc::downgrade(&this);
+            std::mem::drop(this);
+            drops
+                .iter()
+                .for_each(|c| Self::finish_drop(|| held.upgrade(), c))
+        };
+        tokio::task::spawn_blocking(move || span.in_scope(drop));
+        info
     }
 
     fn mark_dropping(&self, tenant: &str, name: &str) -> Result<Collection, ApiError> {
@@ -51,66 +74,245 @@ impl Coordinator {
             .filter(|c| c.state == CollectionState::Active)
             .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?
             .clone();
-        let mut next = Catalog::clone(&catalog);
-        next.version += 1;
-        dropping.state = CollectionState::Dropping;
-        dropping.version = next.version;
-        for c in next.collections.iter_mut().filter(|c| c.id == dropping.id) {
-            *c = dropping.clone();
-        }
         // The drop is committed by this write and cannot be cancelled from here on.
-        self.catalog
-            .commit(next)
-            .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))?;
+        dropping.version = self.commit(Change::Drop(dropping.id))?;
+        dropping.state = CollectionState::Dropping;
         tracing::info!(collection = %dropping.name, collection_id = %dropping.id, version = dropping.version, "Collection dropping");
         Ok(dropping)
     }
 
-    /// The drop task, from wherever an earlier run stopped. A step that fails leaves the
-    /// Collection `dropping`, for the reconcile at the next start.
-    pub(super) fn finish_drop(&self, c: &Collection) {
-        match self.drop_steps(c) {
+    /// Whether its Catalog places Shard `s` on this Node, as a Move's destination too, which a
+    /// drop must report as well; this Node alone in its Catalog too ([`holds_primary`]).
+    ///
+    /// [`holds_primary`]: super::holds_primary
+    fn placed_here(&self, s: &ShardRange) -> bool {
+        s.placement.contains(&self.node_id())
+    }
+
+    /// Claims the drop task of each `dropping` Collection placed on this Node whose task has not
+    /// started here since the start, for the caller to run at once ([`Coordinator::finish_drop`]):
+    /// a claim never waits on a task that may not run. Run under `changes`, or at start, so no
+    /// reconcile reading the Collection active opens its Shards meanwhile.
+    pub(super) fn drops(&self) -> Vec<Collection> {
+        let catalog = self.catalog.snapshot();
+        let mut started = lock(&self.drops);
+        let placed = |c: &&Collection| {
+            c.state == CollectionState::Dropping && (c.shards.iter()).any(|s| self.placed_here(s))
+        };
+        (catalog.collections.iter().filter(placed))
+            .filter(|c| started.insert(c.id))
+            .cloned()
+            .collect()
+    }
+
+    /// The drop task on this Node, from wherever an earlier run stopped, run by the Coordinator
+    /// `held` gives, asked again for each try at the report, which is sent until a Leader commits
+    /// it: a task holding the Coordinator by a `Weak` keeps it only while it works, and ends once
+    /// it is dropped, leaving the report to the next start. Another step that fails leaves the
+    /// Collection `dropping` and this Node in its Placement, for the reconcile after the next
+    /// change this Node applies, or at its next start.
+    pub(super) fn finish_drop<C: Deref<Target = Self>>(
+        held: impl Fn() -> Option<C>,
+        c: &Collection,
+    ) {
+        let Some(this) = held() else { return };
+        let steps = this.drop_steps(c);
+        drop(this);
+        match steps.and_then(|()| Self::report_dropped(&held, c)) {
             Ok(()) => {
-                tracing::info!(collection = %c.name, collection_id = %c.id, "Collection dropped")
+                tracing::info!(collection = %c.name, collection_id = %c.id, "Collection dropped on this Node")
             }
             Err(cause) => {
-                tracing::error!(collection = %c.name, collection_id = %c.id, cause, "the drop did not finish: the next start resumes it")
+                if let Some(this) = held() {
+                    lock(&this.drops).remove(&c.id);
+                }
+                tracing::error!(collection = %c.name, collection_id = %c.id, cause, "the drop did not finish on this Node: the next change it applies, or its next start, resumes it")
             }
         }
     }
 
+    /// Commits this Node's report that `c` is dropped here, sent again while no Leader commits
+    /// it, as no later change may come to retry it; until the Coordinator `held` gives for a try
+    /// is gone or stopping. Made too once refused as the Collection left the Catalog: the Leader
+    /// reported it for this Node while it was lost ([`Coordinator::report_lost_drops`]).
+    fn report_dropped<C: Deref<Target = Self>>(
+        held: &impl Fn() -> Option<C>,
+        c: &Collection,
+    ) -> Result<(), String> {
+        let mut wait = Duration::from_millis(100);
+        loop {
+            let this = held().ok_or("the Server stopped before a Leader committed the report")?;
+            let reported = {
+                let _change = lock(&this.changes);
+                let node = this.catalog.id();
+                this.catalog.commit(Change::Dropped { id: c.id, node })
+            };
+            match reported {
+                Err(CatalogError::Unavailable(why)) if this.stopping().is_none() => {
+                    tracing::warn!(collection = %c.name, collection_id = %c.id, why, "the drop's report found no Leader: sent again")
+                }
+                // The snapshot holds the change that refused it.
+                Err(CatalogError::Refused(_))
+                    if !this.catalog().collections.iter().any(|l| l.id == c.id) =>
+                {
+                    return Ok(())
+                }
+                reported => {
+                    return (reported.map(drop)).map_err(|e| format!("committing the catalog: {e}"))
+                }
+            }
+            drop(this);
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(5));
+        }
+    }
+
+    /// Closes this Node's Shards of `c`, removes their keyspaces and deletes its files here.
     fn drop_steps(&self, c: &Collection) -> Result<(), String> {
-        let host = lock(&self.hosts).remove(&c.id);
+        let placed = c.shards.iter().filter(|s| self.placed_here(s));
+        self.remove_here((c.tenant_id, c.id), placed.map(|s| s.shard_id).collect())
+    }
+
+    /// Closes this Node's Shards of Collection `id` of Tenant `tenant_id`, removes the keyspaces
+    /// of its Shards `shards` and deletes its files here.
+    fn remove_here(
+        &self,
+        (tenant_id, id): (u64, Uuid),
+        shards: BTreeSet<u32>,
+    ) -> Result<(), String> {
+        // A Move's bootstrap here holds its Shard's keyspaces until its next file, where it
+        // finds the Collection dropping.
+        while lock(&self.bootstraps).values().any(|r| r.collection == id) {
+            if self.stopping().is_some() {
+                return Err("the Server stops before a Move's bootstrap here ended".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let host = lock(&self.hosts).remove(&id);
         for shard in host.map(|h| h.shards.clone()).into_iter().flatten() {
             self.close_shard(shard)?;
         }
         // Each Shard is closed, or was never opened by this process: a Shard of a `dropping`
         // Collection is not opened, so its drop mark is never met here.
-        for range in &c.shards {
+        for shard_id in shards {
             let identity = ShardIdentity {
-                tenant_id: c.tenant_id,
-                collection_id: c.id.as_u128(),
-                shard_id: range.shard_id,
+                tenant_id,
+                collection_id: id.as_u128(),
+                shard_id,
             };
             let removed = self.engine.remove_shard_keyspaces(identity);
-            removed
-                .map_err(|e| format!("Shard {}: removing its keyspaces: {e}", range.shard_id))?;
+            removed.map_err(|e| format!("Shard {shard_id}: removing its keyspaces: {e}"))?;
             let crash = self.fs.crash_point("drop.keyspaces_removed");
             crash.map_err(|e| e.to_string())?;
         }
         let collections = self.server.data_dir.join("collections");
-        let deleted = remove_tree(&*self.fs, &collections.join(c.id.to_string()))
-            .and_then(|()| self.fs.sync_dir(&collections));
-        deleted.map_err(|e| format!("deleting its files: {e}"))?;
-        let _change = lock(&self.changes);
-        let mut next = Catalog::clone(&self.catalog.snapshot());
-        next.version += 1;
-        next.collections.retain(|x| x.id != c.id);
-        (self.catalog.commit(next)).map_err(|e| format!("committing the catalog: {e}"))
+        // A Move's destination that copied nothing yet never made `collections/`.
+        let synced = || match collections.exists() {
+            true => self.fs.sync_dir(&collections),
+            false => Ok(()),
+        };
+        let deleted =
+            remove_tree(&*self.fs, &collections.join(id.to_string())).and_then(|()| synced());
+        deleted.map_err(|e| format!("deleting its files: {e}"))
+    }
+
+    /// One look, on the Leader: reports the drop of each `dropping` Collection for each Node
+    /// still in the cluster placed on it that is lost, as a reset tells one
+    /// ([`Coordinator::runs`]): counted down, and no connection reaches it or another Node
+    /// answers at its address. Such a Node never reports, and would hold the Collection
+    /// `dropping`, and itself in the cluster, for good. A Node that answers as itself, any
+    /// status, or takes the connection runs, and its drop is waited for.
+    pub(super) fn report_lost_drops(&self, rt: &tokio::runtime::Runtime) {
+        let Some(down) = self.catalog.down_here() else {
+            return;
+        };
+        let catalog = self.catalog.snapshot();
+        let dropping: Vec<&Collection> = (catalog.collections.iter())
+            .filter(|c| c.state == CollectionState::Dropping)
+            .collect();
+        // Each Node counted down, and one Shard it holds, for the ask.
+        let mut placed = BTreeMap::new();
+        for c in &dropping {
+            for (at, s) in c.shards.iter().enumerate() {
+                for node in s.placement.iter().filter(|n| down.contains(n)) {
+                    placed.entry(*node).or_insert_with(|| c.identity(at));
+                }
+            }
+        }
+        for (node, identity) in placed {
+            if rt
+                .block_on(self.runs(&catalog, &down, node, identity))
+                .is_some()
+            {
+                continue;
+            }
+            let held = |c: &&&Collection| c.shards.iter().any(|s| s.placement.contains(&node));
+            for c in dropping.iter().filter(held) {
+                let _change = lock(&self.changes);
+                match self.catalog.commit(Change::Dropped { id: c.id, node }) {
+                    Ok(_) => {
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, %node, "a lost Node's drop is reported for it: it removes its Replicas if it returns")
+                    }
+                    Err(e) => {
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, %node, error = ?e, "a lost Node's drop is not reported yet")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes, as a drop does, what this Node holds, files or hosts, of each Collection its
+    /// Catalog lists no more, or lists `dropping` placing none of its Shards here, but one whose
+    /// drop or Move's bootstrap runs here: what a drop the Leader reported for this Node while
+    /// it was lost left ([`Coordinator::report_lost_drops`]). Only while its Catalog holds every
+    /// entry its Raft log does ([`CatalogStore::holds_its_log`]): a Node started with no Leader
+    /// holds an older Catalog, which may lack a Collection it holds. Under `changes`; a step
+    /// that fails is taken up at the next reconcile.
+    ///
+    /// [`CatalogStore::holds_its_log`]: crate::catalog::CatalogStore::holds_its_log
+    pub(super) fn remove_dropped(&self) {
+        let collections = self.server.data_dir.join("collections");
+        let listed = self.fs.list(&collections).unwrap_or_default();
+        let mut held: BTreeSet<Uuid> = listed.iter().filter_map(|n| n.parse().ok()).collect();
+        held.extend(lock(&self.hosts).keys());
+        if held.is_empty() || !self.catalog.holds_its_log() {
+            return;
+        }
+        // Read after what it holds: each was listed in this Catalog's past.
+        let catalog = self.catalog.snapshot();
+        let claimed = lock(&self.drops).clone();
+        let running = |id: &Uuid| lock(&self.bootstraps).values().any(|r| r.collection == *id);
+        let placed = |c: &Collection| {
+            c.state == CollectionState::Active || c.shards.iter().any(|s| self.placed_here(s))
+        };
+        for id in held {
+            let c = catalog.collections.iter().find(|c| c.id == id);
+            if c.is_some_and(placed) || claimed.contains(&id) || running(&id) {
+                continue;
+            }
+            let hosted = lock(&self.hosts).get(&id).cloned();
+            let hosted = hosted.iter().flat_map(|h| &h.shards);
+            let mut shards: BTreeSet<u32> = hosted.map(|s| s.identity.shard_id).collect();
+            let files = (self.fs.list(&collections.join(id.to_string()))).unwrap_or_default();
+            let on_disk = files
+                .iter()
+                .filter_map(|n| n.strip_prefix("shard-")?.parse().ok());
+            shards.extend(on_disk.collect::<Vec<u32>>());
+            // A Collection no longer listed is of the one Tenant a Node serves.
+            let tenant_id = c.map_or(self.server.tenant.id, |c| c.tenant_id);
+            match self.remove_here((tenant_id, id), shards) {
+                Ok(()) => {
+                    tracing::info!(collection_id = %id, "the Replicas here of a Collection dropped while this Node was lost are removed")
+                }
+                Err(cause) => {
+                    tracing::error!(collection_id = %id, cause, "the Replicas here of a Collection dropped while this Node was lost are not removed yet: the next reconcile resumes it")
+                }
+            }
+        }
     }
 
     /// Drops `shard`, which closes it, once no call in flight holds it.
-    fn close_shard(&self, mut shard: Arc<ShardHost>) -> Result<(), String> {
+    pub(super) fn close_shard(&self, mut shard: Arc<ShardHost>) -> Result<(), String> {
         loop {
             match Arc::try_unwrap(shard) {
                 Ok(host) => {
@@ -130,7 +332,7 @@ impl Coordinator {
 /// Removes `dir` and everything under it; gone already is fine. A directory's removals are
 /// durable before the directory itself goes, so a cut never leaves a file to restore in a
 /// directory that is gone.
-fn remove_tree(fs: &dyn Fs, dir: &Path) -> Result<(), FsError> {
+pub(super) fn remove_tree(fs: &dyn Fs, dir: &Path) -> Result<(), FsError> {
     if !dir.exists() {
         return Ok(());
     }
@@ -226,5 +428,39 @@ mod tests {
         let files = dir.path().join("collections").join(notes.id.to_string());
         assert!(!files.exists());
         assert_eq!(c.catalog().version, 4);
+    }
+
+    /// thoth-ng-yyyx.91: a Node's drop task, run after the last report removed the Collection,
+    /// as a Node that returns to a cluster whose Leader reported for it, reports it done and
+    /// logs no error.
+    #[test]
+    fn a_drop_report_refused_as_the_collection_left_the_catalog_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = open(dir.path());
+        c.create("default", decl("notes")).unwrap();
+        let notes = c.catalog().collection(1, "notes").unwrap().clone();
+        rt.block_on(c.drop_collection("default", "notes")).unwrap();
+        let started = Instant::now();
+        while !c.catalog().collections.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(60), "the drop ends");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let log = dir.path().join("log");
+        let file = Arc::new(std::fs::File::create(&log).unwrap());
+        let logs = crate::json_logs(file, crate::log_filter(None).unwrap());
+        tracing::subscriber::with_default(logs, || {
+            Coordinator::finish_drop(|| Some(Arc::clone(&c)), &notes)
+        });
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("Collection dropped on this Node"),
+            "{logged}"
+        );
+        assert!(!logged.contains("ERROR"), "{logged}");
     }
 }

@@ -9,10 +9,11 @@ publish.workspace = true
 [dependencies]
 thoth-engine.workspace = true
 thoth-format.workspace = true
-# The route template a request matched labels its metrics.
-axum = { workspace = true, features = ["matched-path"] }
+# The route template a request matched labels its metrics; `http2` for the cluster listener.
+axum = { workspace = true, features = ["matched-path", "http2"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
-serde.workspace = true
+# `rc`: the Catalog's Raft snapshot holds the `Arc<Catalog>` requests read.
+serde = { workspace = true, features = ["rc"] }
 # A float a client sends is stored as the nearest 64-bit float, not one a unit away.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_yaml_ng.workspace = true
@@ -26,9 +27,19 @@ uuid.workspace = true
 ciborium.workspace = true
 blake3.workspace = true
 half.workspace = true
+openraft.workspace = true
+openraft-rt.workspace = true
+openraft-rt-tokio.workspace = true
+futures-util.workspace = true
+# The cluster listener's client: HTTP/2 without TLS, one pooled connection per Node.
+hyper = { workspace = true, features = ["client", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http2", "tokio"] }
+http-body-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Paused time, so the in-memory transport's delays replay from its seed.
+tokio = { workspace = true, features = ["test-util"] }
 # To check that a drop left none of its keyspaces in the Engine's Database.
 fjall.workspace = true
 tower.workspace = true

@@ -2,21 +2,28 @@
 //! is a plain async function that takes and returns plain structs, so the HTTP handlers stay
 //! thin and another transport can call the same functions.
 use crate::catalog::{
-    shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Collection, CollectionState,
-    FieldDecl,
+    shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
+    CollectionState, FieldDecl, NodeAddr, NodeState, Recovery, ShardRange, VOTER_COUNTS,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
+use crate::shard_service::{ShardClient, ShardRequest, ShardService};
 use crate::stats::ApiStats;
+use crate::transport::{Faults, InMemoryNetwork};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
-use thoth_engine::log::{Ack, Engine, LogError, ShardIdentity, RESERVED_OP_ID_PREFIX};
+use thoth_engine::log::{Ack, Engine, LogError, Revision, RESERVED_OP_ID_PREFIX};
+use thoth_engine::schema::IndexState;
+use thoth_engine::search::IndexDefinition;
 use thoth_format::limits::{
     MAX_ACTIVE_FIELDS, MAX_BATCH_BYTES, MAX_FIELD_NAME_BYTES, MAX_OP_ID_BYTES, MAX_VECTOR_DIMS,
     MAX_VECTOR_ROWS,
@@ -26,18 +33,39 @@ use tokio::sync::watch;
 use tracing::Instrument;
 use uuid::Uuid;
 
+mod aborts;
 mod alter;
+mod bootstrap;
+mod catch_up;
+mod codebooks;
 mod delete_jobs;
 mod dropping;
+mod hand_over;
+mod moves;
+mod reset;
+mod route;
 mod search;
+pub use aborts::Promotion;
 pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
+pub use reset::Reset;
+use route::To;
+pub(crate) use route::{fenced, holds_in_sync, holds_primary};
 pub use search::{SearchRequest, SearchResults};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
 pub const SHARD_OPEN: &str = "thoth_api_shard_open";
 /// Searches in flight (gauge).
 pub const SEARCHES_IN_FLIGHT: &str = "thoth_api_searches_in_flight";
+/// The search cap in force (gauge): [`Coordinator::search_cap`].
+pub const MAX_SEARCHES_IN_FLIGHT: &str = "thoth_api_max_searches_in_flight";
+/// Tests only: the names of the Coordinator and of the Node holding its Shards on the
+/// in-memory network of `server.shard_ops_through_transport`.
+#[doc(hidden)]
+pub const IN_MEMORY_NODES: [&str; 2] = ["coordinator", "node"];
+/// How often the reconcile thread looks at the Replicas building a definition not active for
+/// its Collection yet, to report it once built ([`Coordinator::follow`]).
+const REPORT_EVERY: Duration = Duration::from_millis(200);
 
 /// Adds `amount` to a gauge for as long as it lives, so a call the deadline cancels gives it
 /// back too.
@@ -150,8 +178,9 @@ pub enum Stop {
     ShardFailed,
 }
 
-/// A call's refusal; the HTTP layer maps each to its status and code.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+/// A call's refusal; the HTTP layer maps each to its status and code. A shard op's crosses
+/// between Nodes (`shard_service`).
+#[derive(Debug, Clone, PartialEq, thiserror::Error, Serialize, Deserialize)]
 pub enum ApiError {
     #[error("{0}")]
     InvalidRequest(String),
@@ -200,10 +229,48 @@ pub enum ApiError {
     /// A Shard failed at run time; the cause is logged, not sent.
     #[error("a Shard is not open or has failed")]
     ShardFailed(String),
+    /// A shard op sent to a Node that does not hold the Replica it is for at the Primary term it
+    /// carries, refused there; the Node's Catalog version (clustering design section 6.1).
+    #[error("this Node does not hold the Shard's Replica as the call takes it; its Catalog is at version {0}")]
+    Misrouted(u64),
+    /// A write, a get or a Delete job's op refused on every route this Node's Catalog gave it
+    /// for the ingest wait, or, while a Move hands its Shard over, until nine tenths of the
+    /// request deadline (clustering design section 6.1). Answered where the call is
+    /// coordinated, never sent between Nodes.
+    #[error("no Replica serves the Shard's writes and gets as this Node's Catalog routes them now, as during a Move's hand-over; retry shortly, a write with the same Op id")]
+    NoPrimaryReplica,
+    /// A page of a search with `allow_partial` whose Shards answering differ from those its
+    /// pagination token's page was ranked over (clustering design section 6.2). Answered where
+    /// the search is coordinated, never sent between Nodes.
+    #[error("the Shards answering this search differ from those its pagination token's page was ranked over; search again from the first page")]
+    CoverageChanged,
     #[error("no valid key: send `Authorization: Bearer <key>`")]
     Unauthenticated,
-    #[error("creating, altering and dropping a Collection need a management key")]
+    #[error("this call needs a management key")]
     Forbidden,
+    /// A join refused, which would be again.
+    #[error("{0}")]
+    JoinRefused(String),
+    /// The cluster did not answer a join: the Node named is not reached, or has no Leader.
+    #[error("{0}")]
+    ClusterUnavailable(String),
+    /// Taking a vote away is refused, and would be again.
+    #[error("{0}")]
+    SeatRefused(String),
+    /// Removing a Node is refused: it leads, is not draining, or a Placement names it.
+    #[error("{0}")]
+    RemoveRefused(String),
+    /// A Move not started: its destination is draining or holds the Shard, or the Shard is
+    /// moving already.
+    #[error("{0}")]
+    MoveRefused(String),
+    /// The recovery call refused; nothing changed.
+    #[error("{0}")]
+    RecoveryRefused(String),
+    /// A Shard not reset: a Node holding it may run, a Move of it is listed, or the Node named
+    /// is draining or down; nothing changed.
+    #[error("{0}")]
+    ResetRefused(String),
     #[error(
         "the request deadline passed; a write's outcome is unknown: retry it with the same Op id"
     )]
@@ -223,23 +290,69 @@ pub enum StartError {
     Keys(String),
 }
 
+/// A Move to this Node whose thread runs here: its Shard, one Move's thread at a time, and its
+/// progress, which the Leader asks for to tell a stalled Move (`coordinator::aborts`).
+struct MoveClaim {
+    collection: Uuid,
+    shard: u32,
+    /// Raised at each file the copy finishes and each step the Move takes here.
+    progress: u64,
+    /// This Node's clock, in ms since the Unix epoch, when it last appended a part of the
+    /// source's log, or ended the copy: none until then, since its start included.
+    appended_at_ms: Option<u64>,
+    /// What the Move reads from its source, paced (`server.move_bytes_per_second`), its bytes
+    /// counted as progress too.
+    pace: Arc<crate::file_copy::Pace>,
+}
+
 pub struct Coordinator {
     server: ServerConfig,
     engine_config: EngineConfig,
     fs: Arc<dyn Fs>,
     engine: Engine,
-    catalog: CatalogStore,
-    hosts: Mutex<HashMap<Uuid, Arc<CollectionHost>>>,
+    catalog: Arc<CatalogStore>,
+    /// The cluster the Node was opened on: its network, and the files it offers the other Nodes
+    /// (`Cluster::offers`).
+    cluster: Cluster,
+    /// This Node's side of `cluster`'s network, from its cluster address: the calls it makes to
+    /// the other Nodes, as a file copy.
+    transport: Arc<dyn crate::transport::Transport>,
+    /// Shared with the shard service. A Collection is hosted on a Node that holds a Replica of
+    /// one of its Shards, over those Replicas.
+    hosts: Arc<Mutex<HashMap<Uuid, Arc<CollectionHost>>>>,
+    /// The shard ops of this Node's Shards, as other Nodes call them.
+    service: Arc<ShardService>,
+    /// Tests only (`server.shard_ops_through_transport`): the shard ops go to this Server's own
+    /// Shards through an in-memory network, rather than being called.
+    remote: Option<(ShardClient, Arc<InMemoryNetwork>)>,
     not_open: Mutex<Vec<NotOpen>>,
-    /// Held across a catalog change and its reconcile.
+    /// Held across a catalog change and its reconcile, and across each reconcile.
     changes: Mutex<()>,
+    /// The `dropping` Collections whose drop task started on this Node since its start: each
+    /// runs once per start ([`Coordinator::drops`]).
+    drops: Mutex<BTreeSet<Uuid>>,
+    /// Wakes the Codebook thread, once it runs ([`Coordinator::follow`]).
+    codebooks: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    /// The Moves to this Node whose thread runs here, by id ([`Coordinator::bootstraps`]).
+    bootstraps: Mutex<BTreeMap<u64, MoveClaim>>,
+    /// The copy of each Move from this Node whose destination streams its keyspaces, by the
+    /// Move's id: the latest export for it, until its `vis` is streamed or the Move leaves its
+    /// bootstrap ([`Coordinator::export_part`]). Held across an export's pin and snapshot.
+    exports: Mutex<BTreeMap<u64, bootstrap::Export>>,
+    /// Each Move from this Node whose pin a publish follows off its asks' path, by id: the
+    /// newest Seq its destination named held that the publish has yet to follow
+    /// ([`Coordinator::follow_pin`]).
+    pins: Mutex<BTreeMap<u64, u64>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
     stop: watch::Sender<Option<Stop>>,
-    /// The searches in flight: without a cap a burst parks a blocking thread per waiting
-    /// search and Shard.
-    searches: tokio::sync::Semaphore,
+    /// The places held in the search cap, [`Coordinator::search_cap`]: without a cap a burst
+    /// parks a blocking thread per waiting search and Shard.
+    searches: AtomicUsize,
+    /// `searches_per_search_turn` x the Engine's search turns: the default search cap's
+    /// places for each Node of the cluster.
+    searches_per_node: usize,
     /// The uptime, and the documents acknowledged and the searches answered since the start.
     stats: Arc<ApiStats>,
 }
@@ -258,6 +371,29 @@ fn read_keys(s: &ServerConfig) -> Result<Vec<(blake3::Hash, KeyClass)>, StartErr
         keys.extend(lines.map(|k| (blake3::hash(k.as_bytes()), class)));
     }
     Ok(keys)
+}
+
+/// The cluster key, the file's one line, when the file is set.
+pub fn read_cluster_key(s: &ServerConfig) -> Result<Option<String>, StartError> {
+    let path = &s.cluster_key_file;
+    if path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| StartError::Keys(format!("{}: {e}", path.display())))?;
+    match text.trim() {
+        "" => Err(StartError::Keys(format!("{}: no key", path.display()))),
+        key => Ok(Some(key.to_owned())),
+    }
+}
+
+/// The hash of the key an `Authorization: Bearer <key>` header sends, if it is one.
+pub(crate) fn bearer(authorization: Option<&[u8]>) -> Option<blake3::Hash> {
+    authorization
+        .and_then(|a| std::str::from_utf8(a).ok())
+        .and_then(|a| a.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, key)| blake3::hash(key.trim().as_bytes()))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -323,38 +459,481 @@ impl CollectionDecl {
 }
 
 impl Coordinator {
-    /// Start: opens the Engine, loads the catalog and reconciles every Collection. A Shard that
-    /// cannot open does not fail the start: it is reported by [`Coordinator::not_open`] and no
-    /// Collection is served. Blocking.
+    /// Start: opens the Engine, loads the catalog and reconciles every Collection the Catalog
+    /// places on this Node. A Shard that cannot open does not fail the start: it is reported by
+    /// [`Coordinator::not_open`] and no Collection is served. The Node is alone on an in-memory
+    /// network, a cluster of one for good; the Server opens it on the cluster listener
+    /// ([`Coordinator::open_in`]). Blocking.
     pub fn open(fs: Arc<dyn Fs>, config: &Config) -> Result<Self, StartError> {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let key = read_cluster_key(&config.server)?.map(|key| blake3::hash(key.as_bytes()));
+        let cluster = Cluster {
+            network: network.keyed(key),
+            key,
+            offers: Arc::default(),
+        };
+        Self::start(fs, config, cluster, None)
+    }
+
+    /// [`Coordinator::open_in`], the Node on `network` with the other Nodes there, each reached
+    /// at its id: a cluster in one process. Blocking.
+    pub fn open_on(
+        fs: Arc<dyn Fs>,
+        config: &Config,
+        network: Arc<InMemoryNetwork>,
+    ) -> Result<Arc<Self>, StartError> {
+        let key = read_cluster_key(&config.server)?.map(|key| blake3::hash(key.as_bytes()));
+        let cluster = Cluster {
+            network: network.keyed(key),
+            key,
+            offers: Arc::default(),
+        };
+        Self::open_in(fs, config, cluster, None)
+    }
+
+    /// [`Coordinator::open`], the Node on `cluster`, reached at the cluster address `address`,
+    /// or at its id when there is none, where it serves the other Nodes' shard ops once open;
+    /// then, after each change the Node applies, it reconciles what the Catalog places on it
+    /// ([`Coordinator::follow`]). Blocking.
+    pub fn open_in(
+        fs: Arc<dyn Fs>,
+        config: &Config,
+        cluster: Cluster,
+        address: Option<String>,
+    ) -> Result<Arc<Self>, StartError> {
+        let this = Arc::new(OnceLock::new());
+        let network = Arc::new(route::ShardOps {
+            network: cluster.network,
+            coordinator: Arc::clone(&this),
+        });
+        let cluster = Cluster { network, ..cluster };
+        let coordinator = Arc::new(Self::start(fs, config, cluster, address)?);
+        let _ = this.set(Arc::downgrade(&coordinator));
+        coordinator.follow();
+        Ok(coordinator)
+    }
+
+    fn start(
+        fs: Arc<dyn Fs>,
+        config: &Config,
+        cluster: Cluster,
+        address: Option<String>,
+    ) -> Result<Self, StartError> {
         let stats = Arc::new(ApiStats::new());
         thoth_engine::telemetry::record_pool_budgets(&config.engine);
         let keys = read_keys(&config.server)?;
         let dir = &config.server.data_dir;
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
-        let catalog = CatalogStore::open(Arc::clone(&fs), dir)?;
-        let searches = match config.server.max_searches_in_flight {
-            0 => 4 * config.engine.cpu.searching_cores(),
-            n => n,
+        let addr = NodeAddr {
+            api: Some(config.server.api_bind),
+            api_address: Some(config.server.api_address.clone()).filter(|a| !a.is_empty()),
+            cluster: address.clone(),
+            release: Some(crate::catalog::RELEASE.into()),
         };
+        let kept = cluster.clone();
+        let catalog = Arc::new(CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?);
+        // Its cluster address, or its id when it has none, as its Catalog records it.
+        let own = address.unwrap_or_else(|| catalog.id().to_string());
+        let transport = kept.network.transport(&own);
+        let turns = config.engine.cpu.searching_cores();
+        let searches_per_node = (config.server.searches_per_search_turn * turns) as usize;
+        let hosts = Arc::<Mutex<_>>::default();
+        let service = Arc::new(ShardService {
+            hosts: Arc::clone(&hosts),
+            engine: engine.clone(),
+            config: config.engine.clone(),
+            catalog: Arc::downgrade(&catalog),
+        });
+        let remote = config.server.shard_ops_through_transport.then(|| {
+            // Each message held up to a millisecond, so concurrent ones reorder.
+            let faults = Faults {
+                drop: 0.0,
+                max_delay: Duration::from_millis(1),
+            };
+            let network = InMemoryNetwork::new(1, faults);
+            let [coordinator, node] = IN_MEMORY_NODES;
+            network.serve(node, Arc::clone(&service).handler());
+            let client = ShardClient::new(network.transport(coordinator), node);
+            (client, network)
+        });
         let coordinator = Self {
-            searches: tokio::sync::Semaphore::new(searches as usize),
+            searches: AtomicUsize::new(0),
+            searches_per_node,
             server: config.server.clone(),
             engine_config: config.engine.clone(),
             fs,
             engine,
             catalog,
-            hosts: Mutex::default(),
+            cluster: kept,
+            transport,
+            hosts,
+            service,
+            remote,
             not_open: Mutex::default(),
             changes: Mutex::default(),
+            drops: Mutex::default(),
+            codebooks: Mutex::default(),
+            bootstraps: Mutex::default(),
+            exports: Mutex::default(),
+            pins: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             stats,
         };
-        for collection in &coordinator.catalog.snapshot().collections {
+        // Every Collection: one no longer placed here may have left a Replica to remove.
+        let catalog = coordinator.catalog.snapshot();
+        for collection in &catalog.collections {
             coordinator.reconcile(collection);
         }
+        // shortcut: at start a drop left unfinished runs before the Server serves; move it to
+        // a background task if a large one delays starts.
+        for dropping in coordinator.drops() {
+            Self::finish_drop(|| Some(&coordinator), &dropping);
+        }
+        coordinator.reconciled(catalog.version);
+        coordinator.search_cap();
+        // A Node alone leads its Catalog: it reports what its Replicas hold Active now. In a
+        // cluster the reconcile thread does, once it runs ([`Coordinator::follow`]).
+        if catalog.nodes.len() < 2 {
+            coordinator.reconcile_placed();
+        }
         Ok(coordinator)
+    }
+
+    /// The directory of Shard `shard` of Collection `id` on this Node.
+    fn shard_root(&self, id: Uuid, shard: u32) -> std::path::PathBuf {
+        let collections = self.server.data_dir.join("collections");
+        collections
+            .join(id.to_string())
+            .join(format!("shard-{shard}"))
+    }
+
+    /// Reconciles what the Catalog places on this Node after each change it applies, on a
+    /// thread of its own, until the Coordinator is dropped or stops
+    /// ([`Coordinator::reconcile_placed`]), and starts the drop task of each `dropping`
+    /// Collection placed here, and the bootstrap of each Move to this Node, each on a thread of
+    /// its own ([`Coordinator::drops`], [`Coordinator::bootstraps`]); and while a
+    /// definition its Replicas are building is not active for its Collection, every
+    /// [`REPORT_EVERY`] too, to report it once built. It starts the Codebook thread too, which
+    /// it wakes after each change applied (`coordinator::codebooks`). A Server whose Node is
+    /// alone for good ([`Coordinator::open`]) starts it once in an `Arc`.
+    pub fn follow(self: &Arc<Self>) {
+        let Some(applied) = self.catalog.watch_applied() else {
+            return;
+        };
+        self.start_codebooks();
+        self.watch_stalls();
+        let this = Arc::downgrade(self);
+        // Holds the Coordinator only while it reconciles, not while a change made here holds
+        // `changes`, so a Coordinator dropped meanwhile is dropped by its owner.
+        let follow = move || {
+            // A first look soon after the start, which in a cluster reports nothing.
+            let mut building = true;
+            loop {
+                let woken = match building {
+                    true => applied.recv_timeout(REPORT_EVERY),
+                    false => applied.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                if woken == Err(RecvTimeoutError::Disconnected) {
+                    return;
+                }
+                loop {
+                    let reconciled = {
+                        let Some(this) = this.upgrade() else { return };
+                        if this.stopping().is_some() {
+                            return;
+                        }
+                        let change = match this.changes.try_lock() {
+                            Ok(change) => Some(change),
+                            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                            Err(std::sync::TryLockError::WouldBlock) => None,
+                        };
+                        if change.is_some() {
+                            this.search_cap();
+                            building = this.reconcile_placed();
+                            if woken.is_ok() {
+                                this.wake_codebooks();
+                            }
+                            for dropping in this.drops() {
+                                let this = Arc::downgrade(&this);
+                                let task = std::thread::Builder::new().name("thoth-drop".into());
+                                let finish =
+                                    move || Self::finish_drop(|| this.upgrade(), &dropping);
+                                let task = task.spawn(finish);
+                                task.expect("a thread for the drop task");
+                            }
+                            this.run_moves();
+                        }
+                        change.is_some()
+                    };
+                    if reconciled {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("thoth-reconcile".into());
+        thread.spawn(follow).expect("a thread for the reconcile");
+    }
+
+    /// Reports that this Node reconciled to `version`, while every Shard is open: a Node with a
+    /// Shard not open reports no further version until it is restarted.
+    fn reconciled(&self, version: u64) {
+        if lock(&self.not_open).is_empty() {
+            self.catalog.report_reconciled(version);
+        }
+    }
+
+    /// Brings what this Node's applied Catalog places on it into line: each active Collection
+    /// changed since the version this Node last reconciled to, then reports that Catalog's
+    /// version; then reports the definitions its Replicas hold Active ([`Coordinator::report`]),
+    /// and reconciles again what that changed. A `dropping` Collection is left to its drop task
+    /// ([`Coordinator::drops`]), and what this Node holds of one dropped while it was lost is
+    /// removed ([`Coordinator::remove_dropped`]). A Move's copy held here for no Move listed is let go
+    /// ([`Coordinator::unstage_exports`]). Idempotent; run under `changes` after each change this
+    /// Node makes and each one it applies. Whether a definition here is still building.
+    fn reconcile_placed(&self) -> bool {
+        loop {
+            let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
+            self.unstage_exports(&catalog);
+            if !lock(&self.not_open).is_empty() {
+                return false;
+            }
+            if since < catalog.version {
+                let changed = (catalog.collections.iter())
+                    .filter(|c| c.state == CollectionState::Active && c.version > since);
+                for c in changed {
+                    self.reconcile(c);
+                }
+                self.reconciled(catalog.version);
+            }
+            self.remove_dropped();
+            let building = self.report(&catalog);
+            if self.catalog.snapshot().version == catalog.version {
+                return building;
+            }
+        }
+    }
+
+    /// Reports to the Catalog, per Collection placed here, the declared definitions not active
+    /// for it yet that every Replica this Node holds has `Active` ([`Change::IndexesActive`]),
+    /// once each: the Catalog activates one when every Node holding a Replica has (clustering
+    /// design section 7.2). Whether some such definition is not `Active` on every Replica here
+    /// yet, or its report did not commit: it is to be looked at again.
+    fn report(&self, catalog: &Catalog) -> bool {
+        let me = self.catalog.id();
+        let mut building = false;
+        for c in (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active) {
+            let Some(ids) = c.declared_ids() else {
+                continue;
+            };
+            let pending: Vec<u64> = (c.definitions(&ids).iter())
+                .filter(|d| !c.active.contains(d))
+                .map(IndexDefinition::definition_id)
+                .collect();
+            let host = lock(&self.hosts).get(&c.id).cloned();
+            let Some(host) = host.filter(|h| !pending.is_empty() && !h.shards.is_empty()) else {
+                continue;
+            };
+            let states: Vec<_> = host
+                .shards
+                .iter()
+                .map(|s| shard_ops::index_states(s))
+                .collect();
+            let everywhere = |id: &u64| {
+                let active = |s: &Vec<(u64, IndexState)>| s.contains(&(*id, IndexState::Active));
+                states.iter().all(active)
+            };
+            let built: BTreeSet<u64> = pending.iter().copied().filter(everywhere).collect();
+            building |= built.len() < pending.len();
+            let reported = c.reported.get(&me);
+            if built
+                .iter()
+                .all(|id| reported.is_some_and(|r| r.contains(id)))
+            {
+                continue;
+            }
+            let change = Change::IndexesActive {
+                id: c.id,
+                node: me,
+                definitions: built,
+            };
+            if let Err(e) = self.commit(change) {
+                tracing::warn!(collection = %c.name, collection_id = %c.id, error = ?e, "the definitions this Node holds Active are not reported yet");
+                building = true;
+            }
+        }
+        building
+    }
+
+    /// Waits until every other Node `c` is placed on has reported a Catalog version that holds
+    /// it, so holds its Replicas open and their Schema changed, until `until`. The change is in
+    /// the Catalog either way: a Node that does not report in time is answered 503, and the
+    /// same call sent again waits again. `(done, ready, call)` name the call in the answer:
+    /// `("created", "open", "create")` or `("altered", "changed", "alter")`.
+    fn placed_open(
+        &self,
+        c: &Collection,
+        until: Instant,
+        (done, ready, call): (&str, &str, &str),
+    ) -> Result<(), ApiError> {
+        let catalog = self.catalog.snapshot();
+        let nodes: BTreeSet<Uuid> = (c.shards.iter().flat_map(|s| s.placement.iter()))
+            .filter(|n| catalog.nodes.len() > 1 && catalog.nodes.contains_key(n))
+            .copied()
+            .collect();
+        let late = self.catalog.unreconciled(nodes, c.version, until);
+        if late.is_empty() {
+            return Ok(());
+        }
+        let late: Vec<String> = late.iter().map(Uuid::to_string).collect();
+        Err(ApiError::ClusterUnavailable(format!(
+            "Collection `{}` is {done} (Catalog version {}), and its Replicas on Node {} are not {ready} yet; the same {call}, sent again, returns once they are",
+            c.name,
+            c.version,
+            late.join(", ")
+        )))
+    }
+
+    /// Joins the cluster of the Node at the cluster address `address`, and returns once this
+    /// Node holds the cluster's Catalog (clustering design section 13). It holds no Replica of
+    /// the cluster's Collections. Refused if this Node holds a Collection, or the two Nodes do
+    /// not hold the same cluster key.
+    pub async fn join(self: &Arc<Self>, address: String) -> Result<(), ApiError> {
+        let this = Arc::clone(self);
+        let joined = tokio::task::spawn_blocking(move || {
+            // No create while the Catalog is replaced.
+            let _change = lock(&this.changes);
+            this.catalog.join(&address)
+        });
+        let joined = joined
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        joined.map_err(|e| match e {
+            CatalogError::JoinRefused(why) => ApiError::JoinRefused(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("joining: {e}")),
+        })
+    }
+
+    /// Takes the vote from the Node `node`, and the cluster gives its seat to `successor` or by
+    /// its rule ([`CatalogStore::unseat`]). 404 for a Node this Node's Catalog does not list.
+    pub async fn unseat(
+        self: &Arc<Self>,
+        node: Uuid,
+        successor: Option<Uuid>,
+    ) -> Result<(), ApiError> {
+        if !self.catalog().nodes.contains_key(&node) {
+            return Err(ApiError::NotFound(format!("no Node {node} in the cluster")));
+        }
+        let this = Arc::clone(self);
+        let unseated = tokio::task::spawn_blocking(move || this.catalog.unseat(node, successor));
+        let unseated = unseated
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        unseated.map_err(|e| match e {
+            CatalogError::SeatRefused(why) => ApiError::SeatRefused(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("taking a vote away: {e}")),
+        })
+    }
+
+    /// Sets the cluster's voter count to 1, 3 or 5 ([`CatalogStore::set_voter_count`]); any other
+    /// is refused as invalid.
+    pub async fn set_voter_count(self: &Arc<Self>, count: usize) -> Result<(), ApiError> {
+        if !VOTER_COUNTS.contains(&count) {
+            let why = format!("`voter_count` is 1, 3 or 5, not {count}");
+            return Err(ApiError::InvalidRequest(why));
+        }
+        let this = Arc::clone(self);
+        let set = tokio::task::spawn_blocking(move || this.catalog.set_voter_count(count));
+        let set = set.await.map_err(|e| ApiError::Internal(e.to_string()))?;
+        set.map_err(|e| match e {
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("setting the voter count: {e}")),
+        })
+    }
+
+    /// Marks the Node `node` draining, so that no create places a Shard on it, or takes the mark
+    /// away; a Node in that state already changes nothing (clustering design section 13). 404
+    /// for a Node this Node's Catalog does not list.
+    pub async fn drain(self: &Arc<Self>, node: Uuid, draining: bool) -> Result<(), ApiError> {
+        let missing = || ApiError::NotFound(format!("no Node {node} in the cluster"));
+        let state = self.catalog().nodes.get(&node).ok_or_else(missing)?.state;
+        if (state == NodeState::Draining) == draining {
+            return Ok(());
+        }
+        let this = Arc::clone(self);
+        let change = Change::Drain { node, draining };
+        let drained = tokio::task::spawn_blocking(move || this.catalog.commit(change));
+        let drained = drained
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        drained.map(drop).map_err(|e| match e {
+            // Removed meanwhile.
+            CatalogError::Refused(why) => ApiError::NotFound(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("marking a Node draining: {e}")),
+        })
+    }
+
+    /// Takes the Node `node` out of the cluster ([`CatalogStore::remove`]). A Node removed
+    /// already succeeds at once; 404 for one this Node's Catalog does not list.
+    pub async fn remove(self: &Arc<Self>, node: Uuid) -> Result<(), ApiError> {
+        let catalog = self.catalog();
+        if catalog.removed.contains(&node) {
+            return Ok(());
+        }
+        if !catalog.nodes.contains_key(&node) {
+            return Err(ApiError::NotFound(format!("no Node {node} in the cluster")));
+        }
+        let this = Arc::clone(self);
+        let removed = tokio::task::spawn_blocking(move || this.catalog.remove(node));
+        let removed = removed
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        removed.map_err(|e| match e {
+            CatalogError::RemoveRefused(why) => ApiError::RemoveRefused(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("removing a Node: {e}")),
+        })
+    }
+
+    /// The Nodes the Leader has had no answer from, asked of it; `None` when no Leader answers.
+    pub async fn down(self: &Arc<Self>) -> Option<BTreeSet<Uuid>> {
+        let this = Arc::clone(self);
+        let down = tokio::task::spawn_blocking(move || this.catalog.down()).await;
+        down.ok().flatten()
+    }
+
+    /// How many voters this Node has had no answer from if it leads; 0 if it does not.
+    pub fn voters_down(&self) -> usize {
+        let (catalog, down) = (self.catalog(), self.catalog.down_here().unwrap_or_default());
+        let voter = |id: &&Uuid| catalog.nodes.get(id).is_some_and(|n| n.voter);
+        down.iter().filter(voter).count()
+    }
+
+    /// Makes this Node the only voter of its cluster, when the voters lost for good leave no
+    /// majority: the Nodes `lost` leave it, and every other Node follows this one (clustering
+    /// design section 13). Unless `confirm`, only reports what it would make, the Catalog
+    /// version this Node holds included.
+    pub async fn recover(
+        self: &Arc<Self>,
+        lost: BTreeSet<Uuid>,
+        confirm: bool,
+    ) -> Result<Recovery, ApiError> {
+        let this = Arc::clone(self);
+        let recovered = tokio::task::spawn_blocking(move || {
+            // No create while the Catalog is replaced.
+            let _change = lock(&this.changes);
+            this.catalog.make_only_voter(&lost, confirm)
+        });
+        let recovered = (recovered.await).map_err(|e| ApiError::Internal(e.to_string()))?;
+        recovered.map_err(|e| match e {
+            CatalogError::RecoveryRefused(why) => ApiError::RecoveryRefused(why),
+            e => ApiError::Internal(format!("recovering: {e}")),
+        })
     }
 
     /// The Shards that are not open. While there is one the Server is not ready and every call
@@ -367,6 +946,29 @@ impl Coordinator {
         self.catalog.snapshot()
     }
 
+    /// This Node's id.
+    pub fn node_id(&self) -> Uuid {
+        self.catalog.id()
+    }
+
+    /// Tests only: the in-memory network of `server.shard_ops_through_transport`.
+    #[doc(hidden)]
+    pub fn in_memory_network(&self) -> Option<&Arc<InMemoryNetwork>> {
+        self.remote.as_ref().map(|(_, network)| network)
+    }
+
+    /// Tests only: the Replicas of Collection `id` this Node holds open.
+    #[doc(hidden)]
+    pub fn replicas(&self, id: Uuid) -> Vec<Arc<ShardHost>> {
+        let hosts = lock(&self.hosts);
+        hosts.get(&id).map(|h| h.shards.clone()).unwrap_or_default()
+    }
+
+    /// The shard ops' client, when they go through the transport.
+    fn remote(&self) -> Option<&ShardClient> {
+        self.remote.as_ref().map(|(client, _)| client)
+    }
+
     /// The uptime, the documents ingested, the searches answered and their rates: the body of
     /// `GET /stats`.
     pub fn stats(&self) -> crate::stats::Stats {
@@ -376,12 +978,7 @@ impl Coordinator {
     /// The class of the key sent as `authorization`, an `Authorization: Bearer <key>` header.
     /// Hashes compare in constant time, and every configured key is compared.
     pub fn authenticate(&self, authorization: Option<&[u8]>) -> Result<KeyClass, ApiError> {
-        let key = authorization
-            .and_then(|a| std::str::from_utf8(a).ok())
-            .and_then(|a| a.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, key)| blake3::hash(key.trim().as_bytes()))
-            .ok_or(ApiError::Unauthenticated)?;
+        let key = bearer(authorization).ok_or(ApiError::Unauthenticated)?;
         let mut class = None;
         for (hash, c) in &self.keys {
             if *hash == key {
@@ -419,10 +1016,14 @@ impl Coordinator {
     }
 
     /// Drops every host, so each Shard's writer drains its queue. A call still in flight keeps
-    /// its host until it ends. Blocking.
+    /// its host until it ends; a Move's pin publish under way ends first, and no other starts
+    /// (`catch_up.rs`). Blocking.
     pub fn close(&self) {
         let hosts = std::mem::take(&mut *lock(&self.hosts));
         drop(hosts);
+        while !lock(&self.pins).is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// A shard op's error, passed through. A Shard that failed must be reopened, which the
@@ -442,9 +1043,7 @@ impl Coordinator {
                 });
             }
             drop(not_open);
-            // A Collection with a failed Shard was serving, so all its Shards are hosted.
-            let host = lock(&self.hosts).get(&c.id).cloned();
-            if let Some(shard) = host.as_ref().and_then(|h| h.shards.get(at)) {
+            if let Ok(shard) = self.service.shard(c.identity(at)) {
                 shard.not_open();
             }
             self.stop(Stop::ShardFailed);
@@ -457,52 +1056,82 @@ impl Coordinator {
         &self.server
     }
 
-    /// Brings one Collection into line with its catalog entry: opens its field dictionary and
-    /// resolves the declared names to field ids, then opens and hosts each Shard, which
-    /// registers the declared definitions its Schema lacks, drops the ones no longer declared
-    /// and orphans the dropped fields. A `dropping` Collection's Shards are not opened: the
-    /// drop task runs from wherever it stopped. Idempotent; runs for every Collection at start
-    /// and after each catalog change.
+    /// Brings one Collection into line with its catalog entry: writes its field dictionary's
+    /// local copy from the catalog ([`Coordinator::local_dictionary`]), then opens and hosts
+    /// each Shard the Catalog places on this Node, which registers the declared definitions its
+    /// Schema lacks, drops the ones no longer declared and orphans the dropped fields. A
+    /// Collection with no Shard here is left alone. A `dropping` Collection's Shards are not
+    /// opened: its drop task removes them ([`Coordinator::drops`]). Then holds each hosted Shard
+    /// as the Moves the Catalog lists ask ([`Coordinator::hold_moves`]). Idempotent; runs for every
+    /// Collection at start and after each catalog change. First it removes the Replicas here of
+    /// the Shards whose Placement no longer names this Node ([`Coordinator::retire`]).
     fn reconcile(&self, c: &Collection) {
-        // shortcut: at start a drop left unfinished runs before the Server serves; move it to
-        // a background task if a large one delays starts.
         if c.state == CollectionState::Dropping {
-            return self.finish_drop(c);
+            return;
         }
+        self.retire(c);
+        self.open_placed(c);
+        self.hold_moves(c);
+    }
+
+    /// Realigns the Shards hosted here, then opens and hosts beside them each one the Catalog
+    /// places here that is not hosted yet ([`ShardRange::hosted_on`]): a Move's destination's
+    /// once the Catalog records its copy. A Node alone in its Catalog opens no other
+    /// ([`holds_primary`]).
+    fn open_placed(&self, c: &Collection) {
         let hosted = lock(&self.hosts).get(&c.id).cloned();
         if let Some(host) = hosted {
-            return self.realign(c, &host);
+            self.realign(c, &host);
         }
-        let dir = self
-            .server
-            .data_dir
-            .join("collections")
-            .join(c.id.to_string());
-        let names: Vec<&str> = c.fields.keys().map(String::as_str).collect();
-        let fields = FieldDictionaryStore::open(
-            Arc::clone(&self.fs),
-            &dir.join("fields"),
-            c.tenant_id,
-            c.id.as_u128(),
-        )
-        .and_then(|fields| fields.resolve(&names).map(|ids| (fields, ids)));
-        let mut shards = Vec::new();
-        for range in &c.shards {
-            let identity = ShardIdentity {
-                tenant_id: c.tenant_id,
-                collection_id: c.id.as_u128(),
-                shard_id: range.shard_id,
-            };
+        let hosted = lock(&self.hosts).get(&c.id).cloned();
+        let catalog = self.catalog.snapshot();
+        let open = |s: &ShardRange| {
+            (hosted.iter().flat_map(|h| &h.shards)).any(|h| h.identity.shard_id == s.shard_id)
+        };
+        let placed: Vec<_> = (c.shards.iter().enumerate())
+            .filter(|(_, s)| s.hosted_on(self.node_id()) && !open(s))
+            .collect();
+        if placed.is_empty() {
+            return;
+        }
+        let collections = self.server.data_dir.join("collections");
+        let dir = collections.join(c.id.to_string());
+        // Only the Node holding the local copy records a Collection of before's (J5); a Node
+        // that does not opens its Replicas once the Catalog holds it, which changes the
+        // Collection.
+        let held = || (self.fs.list(&collections).unwrap_or_default()).contains(&c.id.to_string());
+        if c.field_ids.is_none() && catalog.nodes.len() > 1 && !held() {
+            tracing::info!(collection = %c.name, collection_id = %c.id, "the Collection's Replicas here wait for the Node holding its field dictionary to record it");
+            return;
+        }
+        let fields = match &hosted {
+            Some(host) => Ok(Arc::clone(&host.fields)),
+            None => FieldDictionaryStore::open(
+                Arc::clone(&self.fs),
+                &dir.join("fields"),
+                c.tenant_id,
+                c.id.as_u128(),
+            )
+            .map(Arc::new)
+            .map_err(|e| format!("field dictionary: {e}")),
+        };
+        let fields =
+            fields.and_then(|fields| (self.local_dictionary(c, &fields)).map(|ids| (fields, ids)));
+        let mut shards = hosted.map(|h| h.shards.clone()).unwrap_or_default();
+        for (at, range) in placed {
+            let identity = c.identity(at);
             let opened = match &fields {
-                Err(e) => Err(format!("field dictionary: {e}")),
-                Ok((_, ids)) => ShardHost::open(
-                    &self.engine,
-                    &self.engine_config,
-                    Arc::clone(&self.fs),
-                    &dir.join(format!("shard-{}", range.shard_id)),
-                    identity,
-                    (ids, c.definitions(ids)),
-                ),
+                Err(cause) => Err(cause.clone()),
+                Ok((_, ids)) => self.make_way(c, range, identity).and_then(|()| {
+                    ShardHost::open(
+                        &self.engine,
+                        &self.engine_config,
+                        Arc::clone(&self.fs),
+                        &self.shard_root(c.id, range.shard_id),
+                        identity,
+                        (ids, c.definitions(ids), &c.active),
+                    )
+                }),
             };
             match opened {
                 Ok(host) => shards.push(Arc::new(host)),
@@ -519,14 +1148,63 @@ impl Coordinator {
             }
         }
         if let Ok((fields, ids)) = fields {
-            let codec = Codec::new(&c.fields, &ids);
+            let codec = Arc::new(Codec::new(&c.fields, &ids));
             let host = CollectionHost {
-                fields: Arc::new(fields),
+                fields,
                 codec,
                 shards,
             };
             lock(&self.hosts).insert(c.id, Arc::new(host));
         }
+    }
+
+    /// Writes the local copy of `c`'s field dictionary from the catalog's and returns the ids of
+    /// the declared fields. The copy assigns no id. A Collection created before the catalog held
+    /// field dictionaries first records the copy's names there: until that commit the copy is
+    /// their only record and is left as it is, so a cut on either side of it is finished by the
+    /// reconcile at the next start.
+    fn local_dictionary(
+        &self,
+        c: &Collection,
+        local: &FieldDictionaryStore,
+    ) -> Result<Vec<u16>, String> {
+        let recorded;
+        let c = match c.field_ids {
+            Some(_) => c,
+            None => {
+                let names = local.names();
+                let change = Change::FieldDictionary { id: c.id, names };
+                recorded = (self.applied(c.id, change))
+                    .map_err(|e| format!("recording the field dictionary: {e:?}"))?;
+                tracing::info!(collection = %c.name, collection_id = %c.id, version = recorded.version, "the catalog records the Collection's field dictionary");
+                &recorded
+            }
+        };
+        (local.extend(&c.field_names())).map_err(|e| format!("field dictionary: {e}"))?;
+        (c.declared_ids()).ok_or_else(|| "the catalog gives a declared field no id".into())
+    }
+
+    /// Commits a Catalog change; returns the version it made.
+    fn commit(&self, change: Change) -> Result<u64, ApiError> {
+        self.catalog.commit(change).map_err(|e| match e {
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("committing the catalog: {e}")),
+        })
+    }
+
+    /// Commits a change to Collection `id`; returns the Collection as applied, with the field
+    /// ids the change assigned.
+    fn applied(&self, id: Uuid, change: Change) -> Result<Collection, ApiError> {
+        self.commit(change)?;
+        self.applied_collection(id)
+    }
+
+    /// Collection `id` as this Node's Catalog holds it.
+    fn applied_collection(&self, id: Uuid) -> Result<Collection, ApiError> {
+        let catalog = self.catalog.snapshot();
+        let c = catalog.collections.iter().find(|c| c.id == id);
+        c.cloned()
+            .ok_or_else(|| ApiError::Internal(format!("Collection {id} left the catalog")))
     }
 
     /// The Tenant's id, once the Server serves and `tenant` is the Tenant it serves.
@@ -540,56 +1218,146 @@ impl Coordinator {
         Ok(self.server.tenant.id)
     }
 
-    fn info(&self, c: &Collection) -> CollectionInfo {
+    async fn info(&self, c: &Collection) -> Result<CollectionInfo, ApiError> {
         let host = lock(&self.hosts).get(&c.id).cloned();
+        let mut states = Vec::new();
+        for shard in host.iter().flat_map(|h| h.shards.iter()) {
+            states.push(match self.remote() {
+                // The drop task its commit starts can take the Shard out of the hosts before
+                // the drop answers: the service no longer finds it, held here and still open.
+                // A Shard still hosted is out of reach, and stays unavailable.
+                Some(remote) => match remote.index_states(shard.identity).await {
+                    Err(ApiError::ShardUnavailable)
+                        if self.service.shard(shard.identity).is_err() =>
+                    {
+                        shard_ops::index_states(shard)
+                    }
+                    states => states?,
+                },
+                None => shard_ops::index_states(shard),
+            });
+        }
         let field = |(name, decl): (&String, &FieldDecl)| {
-            let index_state = host.as_ref().and_then(|h| h.index_state(name, decl));
+            let index_state = host
+                .as_ref()
+                .and_then(|h| h.index_state(name, decl, &states, &c.active));
             let decl = decl.clone();
             (name.clone(), FieldInfo { decl, index_state })
         };
-        CollectionInfo {
+        Ok(CollectionInfo {
             name: c.name.clone(),
             id: c.id,
             state: c.state,
             shards: c.shards.len() as u32,
             version: c.version,
             fields: c.fields.iter().map(field).collect(),
-        }
+        })
     }
 
     /// Creates a Collection and returns once the catalog change is committed and its Shards
-    /// are open and hosted. A name that exists with the same declaration returns the existing
-    /// Collection.
+    /// are open and hosted, each on the Node the Catalog places it on; the other Nodes are
+    /// waited for until nine tenths of the request deadline have passed
+    /// ([`Coordinator::placed_open`]). A name that exists with the same declaration returns the
+    /// existing Collection, once its Shards are.
     pub async fn create_collection(
         self: &Arc<Self>,
         tenant: &str,
         decl: CollectionDecl,
     ) -> Result<CollectionInfo, ApiError> {
+        let until = Instant::now() + self.server.request_deadline * 9 / 10;
         let (this, tenant, span) = (
             Arc::clone(self),
             tenant.to_owned(),
             tracing::Span::current(),
         );
         // Syncs the catalog and opens Shards: blocking file work.
-        tokio::task::spawn_blocking(move || span.in_scope(|| this.create(&tenant, decl)))
+        let created = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| {
+                let created = this.create(&tenant, decl)?;
+                let created_open = ("created", "open", "create");
+                this.placed_open(&created, until, created_open)
+                    .map(|()| created)
+            })
+        });
+        let created = created
             .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .map_err(|e| ApiError::Internal(e.to_string()))??;
+        self.info(&created).await
     }
 
-    fn create(&self, tenant: &str, decl: CollectionDecl) -> Result<CollectionInfo, ApiError> {
+    /// The Collection created, or the existing one of the same declaration.
+    fn create(&self, tenant: &str, decl: CollectionDecl) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
         decl.validate(self.server.max_shards_per_collection)?;
         let _change = lock(&self.changes);
+        if let Some(existing) = self.existing(tenant_id, &decl)? {
+            // Its Replicas here may wait for this Node's reconcile of a change another made.
+            self.reconcile_placed();
+            self.serving(tenant)?;
+            return Ok(existing);
+        }
+        // Applying the create refuses it too, whatever this Catalog says.
+        let catalog = self.catalog();
+        let nodes = &catalog.nodes;
+        if !nodes.is_empty() && nodes.values().all(|n| n.state == NodeState::Draining) {
+            let why = "every Node is draining: no Node can hold a Shard".into();
+            return Err(ApiError::ClusterUnavailable(why));
+        }
+        let id = Uuid::now_v7();
+        let collection = Collection {
+            tenant_id,
+            name: decl.name.clone(),
+            id,
+            state: CollectionState::Active,
+            shards: shard_ranges(decl.shards),
+            fields: decl.fields.clone(),
+            dropped_fields: Default::default(),
+            // Applying the change assigns the field ids.
+            field_ids: Some(BTreeMap::new()),
+            active: Vec::new(),
+            reported: Default::default(),
+            codebooks: Default::default(),
+            version: 0,
+        };
+        let change = Change::Create {
+            collection,
+            max_collections: self.server.max_collections_per_tenant,
+        };
+        // The change is committed by its write to the Catalog's log, which places its Shards;
+        // the reconcile after it, here and on each Node placed, is finished at the next start
+        // if the process stops first. Applying it checks the name and the limit again: a create
+        // on another Node may have come first, and this Node holds it once refused.
+        if let Err(e) = self.commit(change) {
+            let existing = self.existing(tenant_id, &decl)?.ok_or(e)?;
+            self.reconcile_placed();
+            self.serving(tenant)?;
+            return Ok(existing);
+        }
+        let collection = self.applied_collection(id)?;
+        self.reconcile_placed();
+        self.serving(tenant)?;
+        tracing::info!(collection = %collection.name, collection_id = %collection.id, shards = decl.shards, version = collection.version, "Collection created");
+        Ok(collection)
+    }
+
+    /// The Tenant's Collection of `decl`'s name and declaration, as this Node's Catalog holds
+    /// it; refused if the name is taken by another declaration or a drop, or if the Tenant
+    /// holds its limit of Collections.
+    fn existing(
+        &self,
+        tenant_id: u64,
+        decl: &CollectionDecl,
+    ) -> Result<Option<Collection>, ApiError> {
         let catalog = self.catalog.snapshot();
         if let Some(existing) = catalog.collection(tenant_id, &decl.name) {
             if existing.state == CollectionState::Dropping {
-                return Err(ApiError::CollectionDropping(decl.name));
+                return Err(ApiError::CollectionDropping(decl.name.clone()));
             }
             let same =
                 existing.shards.len() == decl.shards as usize && existing.fields == decl.fields;
             return match same {
-                true => Ok(self.info(existing)),
-                false => Err(ApiError::CollectionExists(decl.name)),
+                true => Ok(Some(existing.clone())),
+                false => Err(ApiError::CollectionExists(decl.name.clone())),
             };
         }
         let limit = self.server.max_collections_per_tenant;
@@ -599,28 +1367,7 @@ impl Coordinator {
         if held >= limit as usize {
             return Err(ApiError::CollectionLimit(limit));
         }
-        let mut next = Catalog::clone(&catalog);
-        next.version += 1;
-        let collection = Collection {
-            tenant_id,
-            name: decl.name,
-            id: Uuid::now_v7(),
-            state: CollectionState::Active,
-            shards: shard_ranges(decl.shards),
-            fields: decl.fields,
-            dropped_fields: Default::default(),
-            version: next.version,
-        };
-        next.collections.push(collection.clone());
-        // The change is committed by this write; the reconcile after it is finished at the
-        // next start if the process stops first.
-        self.catalog
-            .commit(next)
-            .map_err(|e| ApiError::Internal(format!("committing the catalog: {e}")))?;
-        self.reconcile(&collection);
-        self.serving(tenant)?;
-        tracing::info!(collection = %collection.name, collection_id = %collection.id, shards = decl.shards, version = collection.version, "Collection created");
-        Ok(self.info(&collection))
+        Ok(None)
     }
 
     pub async fn get_collection(
@@ -630,7 +1377,7 @@ impl Coordinator {
     ) -> Result<CollectionInfo, ApiError> {
         let tenant_id = self.serving(tenant)?;
         match self.catalog.snapshot().collection(tenant_id, name) {
-            Some(c) => Ok(self.info(c)),
+            Some(c) => self.info(c).await,
             None => Err(ApiError::NotFound(format!("no Collection `{name}`"))),
         }
     }
@@ -638,28 +1385,32 @@ impl Coordinator {
     pub async fn list_collections(&self, tenant: &str) -> Result<Vec<CollectionInfo>, ApiError> {
         let tenant_id = self.serving(tenant)?;
         let catalog = self.catalog.snapshot();
-        Ok((catalog.collections.iter())
+        let mut listed = Vec::new();
+        for c in catalog
+            .collections
+            .iter()
             .filter(|c| c.tenant_id == tenant_id)
-            .map(|c| self.info(c))
-            .collect())
+        {
+            listed.push(self.info(c).await?);
+        }
+        Ok(listed)
     }
 
-    /// The Collection `name` of `tenant` in `catalog` and its host, when it is served.
-    fn hosted<'a>(
+    /// The active Collection `name` of `tenant` in `catalog`, once the Server serves.
+    fn active<'a>(
         &self,
         catalog: &'a Catalog,
         tenant: &str,
         name: &str,
-    ) -> Result<(&'a Collection, Arc<CollectionHost>), ApiError> {
+    ) -> Result<&'a Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
-        let collection = (catalog.collection(tenant_id, name))
+        (catalog.collection(tenant_id, name))
             .filter(|c| c.state == CollectionState::Active)
-            .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?;
-        let host = lock(&self.hosts).get(&collection.id).cloned();
-        Ok((collection, host.ok_or(ApiError::ShardUnavailable)?))
+            .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))
     }
 
-    /// Appends one mutation of `pk` as its own Batch, on the Shard that owns the key.
+    /// Appends one mutation of `pk` as its own Batch, on the Shard that owns the key, at its
+    /// Primary Replica.
     async fn write(
         &self,
         (tenant, collection, pk): (&str, &str, &str),
@@ -667,17 +1418,16 @@ impl Coordinator {
         mutation: impl FnOnce(&Codec) -> Result<RecordBody, ApiError>,
     ) -> Result<Written, ApiError> {
         let catalog = self.catalog.snapshot();
-        let (collection, host) = self.hosted(&catalog, tenant, collection)?;
+        let collection = self.active(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
-        let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
-        let mutation = mutation(&host.codec)?;
+        let mutation = mutation(&*self.codec(collection)?)?;
         let puts = matches!(mutation, RecordBody::Put(_)) as usize;
         let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
         // shortcut: a request dropped between the hand-off and the Ack leaves its Put
         // uncounted, and its retry appends nothing; spawn the append if that ever matters.
-        let appended = shard_ops::append(shard, op_id, vec![mutation], wait)
-            .await
-            .map_err(|e| self.failed(collection, at, e))?;
+        let mutations = vec![mutation];
+        let appended = self.append(&catalog, (collection, at), op_id, mutations, wait);
+        let appended = appended.await?;
         if !appended.deduped {
             self.stats.record_ingest(puts);
         }
@@ -723,18 +1473,16 @@ impl Coordinator {
     /// shortcut: the body is decoded on the caller's worker thread, tens of milliseconds at
     /// 16 MiB; move it under `spawn_blocking` if ingest measurements show it starves others.
     pub async fn put_documents(
-        &self,
+        self: &Arc<Self>,
         (tenant, collection): (&str, &str),
         op_id: Option<Vec<u8>>,
         body: &[u8],
     ) -> Result<Vec<ShardPart>, ApiError> {
         let catalog = self.catalog.snapshot();
-        let (collection, host) = self.hosted(&catalog, tenant, collection)?;
-        if host.shards.len() < collection.shards.len() {
-            return Err(ApiError::ShardUnavailable);
-        }
+        let collection = self.active(&catalog, tenant, collection)?;
+        let codec = self.codec(collection)?;
         let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
-        let puts = host.codec.batch(body, self.server.max_batch_documents)?;
+        let puts = codec.batch(body, self.server.max_batch_documents)?;
         // Split by Shard, keeping the request's order within each.
         let mut parts = vec![(0, Vec::new()); collection.shards.len()];
         for put in puts {
@@ -747,18 +1495,20 @@ impl Coordinator {
                 "{bytes} encoded bytes for one Shard, over the limit of {MAX_BATCH_BYTES}"
             )));
         }
-        // The parts are appended together; one that is with its writer commits even if the
-        // client has gone, and its documents are counted then: those of a part this request
-        // appended, not of one its Op id had already committed.
+        // The parts are appended together, each at its Shard's Primary Replica; one that is
+        // with its writer commits even if the client has gone, and its documents are counted
+        // then: those of a part this request appended, not of one its Op id had already
+        // committed.
+        let c = Arc::new(collection.clone());
         let appends: Vec<_> = (parts.into_iter().enumerate())
             .filter(|(_, (_, part))| !part.is_empty())
             .map(|(at, (_, part))| {
-                let (host, op_id, documents) = (Arc::clone(&host), op_id.clone(), part.len());
-                let stats = Arc::clone(&self.stats);
+                let (this, catalog, c) = (Arc::clone(self), Arc::clone(&catalog), Arc::clone(&c));
+                let (op_id, documents) = (op_id.clone(), part.len());
                 let append = async move {
-                    let appended = shard_ops::append(&host.shards[at], op_id, part, wait).await?;
+                    let appended = this.append(&catalog, (&c, at), op_id, part, wait).await?;
                     if !appended.deduped {
-                        stats.record_ingest(documents);
+                        this.stats.record_ingest(documents);
                     }
                     Ok(appended.ack)
                 };
@@ -772,35 +1522,47 @@ impl Coordinator {
             outcomes.push(ShardPart {
                 shard: collection.shards[at].shard_id,
                 documents,
-                outcome: outcome.map_err(|e| self.failed(collection, at, e)),
+                outcome,
             });
         }
         Ok(outcomes)
     }
 
-    /// The Current revision of `pk`, with its vectors when asked. Reflects every acknowledged
-    /// write of the key.
+    /// The Current revision of `pk`, with its vectors when asked, from the Primary Replica of
+    /// its Shard. Reflects every acknowledged write of the key.
     pub async fn get_document(
         &self,
         (tenant, collection, pk): (&str, &str, &str),
         vectors: bool,
     ) -> Result<Document, ApiError> {
-        let catalog = self.catalog.snapshot();
-        let (collection, host) = self.hosted(&catalog, tenant, collection)?;
+        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
+        let collection = self.active(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
-        let key = pk.as_bytes().to_vec();
-        // Reads files and decodes a payload: blocking.
-        let read = tokio::task::spawn_blocking(move || {
-            let shard = host.shards.get(at).ok_or(ApiError::ShardUnavailable)?;
-            let revision = shard_ops::get(shard, &key)?;
-            revision
-                .map(|r| host.codec.document(&r, vectors))
-                .transpose()
-        });
-        let document = read
-            .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?
-            .map_err(|e| self.failed(collection, at, e))?;
-        document.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")))
+        let (to, primary_term) = self.primary(&catalog, collection, at)?;
+        let (codec, key) = (self.codec(collection)?, pk.as_bytes().to_vec());
+        let document = |r: Revision| codec.document(&r, vectors);
+        let identity = collection.identity(at);
+        let document = match (to, self.remote()) {
+            // Reads files and decodes a payload: blocking.
+            (To::Here(shard), None) if !fenced(&shard, primary_term) => {
+                let codec = Arc::clone(&codec);
+                let read = tokio::task::spawn_blocking(move || {
+                    let revision = shard_ops::get(&shard, &key)?;
+                    revision.map(|r| codec.document(&r, vectors)).transpose()
+                });
+                let read = read.await.map_err(|e| ApiError::Internal(e.to_string()))?;
+                read.map_err(|e| self.failed(collection, at, e))
+            }
+            (to, _) => {
+                let request = ShardRequest::Get {
+                    shard: identity,
+                    primary_term,
+                    pk: key,
+                };
+                let revision = self.served((collection, at), to, request, start).await?;
+                revision.revision()?.map(document).transpose()
+            }
+        };
+        document?.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")))
     }
 }

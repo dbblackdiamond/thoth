@@ -833,6 +833,56 @@ fn gc_between_the_outputs_renames_and_their_publish_leaves_them_alone() {
     assert_gapless(&shard.packs(), shard.committed_seq());
 }
 
+/// thoth-ng-yyyx.96: a Server's stop waited 27 s on a Move's destination's Shard, whose close
+/// joined its compaction thread in the middle of a run.
+#[test]
+fn a_shard_closed_while_its_background_compaction_runs_stops_the_run_which_publishes_nothing() {
+    let mut config = compaction_config();
+    config.compaction.interval = std::time::Duration::from_millis(5);
+    config.compaction.small_pack_count_trigger = 4;
+    let h = harness_with(config);
+    let fs = Arc::new(PauseFs {
+        inner: unsynced_fs(),
+        point: "compaction.pack_synced",
+        armed: std::sync::atomic::AtomicBool::new(true),
+        state: Default::default(),
+        changed: Default::default(),
+    });
+    let shard = Arc::new(h.open(fs.clone()));
+    // Four small Packs of live Puts that do not compress, about 3.6 KiB each: the background
+    // run merging them splits its output at the third, and holds there, a Pack left to read.
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut noise = || -> String {
+        (0..900)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                format!("{:02x}", x as u8)
+            })
+            .collect()
+    };
+    for i in 0..4 {
+        let puts = (0..2).map(|j| put(&key(2 * i + j), noise().as_bytes()));
+        append(&shard, &format!("op-{i}"), puts.collect()).unwrap();
+        age_seal(&h, &shard);
+    }
+    flush_for_compaction(&shard, &h.config);
+    fs.wait_reached();
+    let (before, packs) = (gets(&shard), ids(&shard.packs()));
+    let closing = Arc::downgrade(&shard);
+    let closed = std::thread::spawn(move || drop(shard));
+    eventually("the close begins", || closing.strong_count() == 0);
+    // The close stops the run first thing: let the run go on once it has.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    fs.release();
+    join_within(closed, "the close");
+    let shard = h.open(unsynced_fs());
+    assert_eq!(ids(&shard.packs()), packs);
+    assert_eq!(gets(&shard), before);
+    assert_gapless(&shard.packs(), shard.committed_seq());
+}
+
 #[test]
 fn compacted_inputs_leave_the_read_caches_so_gc_leaves_no_handle_on_their_deleted_files() {
     let h = harness_with(compaction_config());

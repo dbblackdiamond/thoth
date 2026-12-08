@@ -5,12 +5,14 @@ use axum::Router;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::telemetry::Telemetry;
 use thoth_server::config::Config;
 use thoth_server::coordinator::{Coordinator, SHARD_OPEN};
 use thoth_server::http;
+use thoth_server::transport::{Faults, InMemoryNetwork};
 use tower::ServiceExt;
 
 /// This test binary's global metrics recorder, installed on first use, so what any thread
@@ -36,6 +38,30 @@ pub fn shard_open(telemetry: &Telemetry, collection: &str, shard_id: u32) -> Opt
     telemetry.snapshot().gauge(SHARD_OPEN, &labels)
 }
 
+/// Nothing of the Collection `id`, of `shards` Shards, is left: no files, no keyspaces in the
+/// Engine's Database. The Engine must be closed.
+pub fn nothing_left(dir: &Path, id: uuid::Uuid, shards: u32, what: &str) {
+    let files = dir.join("collections").join(id.to_string());
+    assert!(!files.exists(), "{what}: {} is left", files.display());
+    let db = fjall::Database::builder(dir.join("directories"))
+        .open()
+        .unwrap();
+    for shard_id in 1..=shards {
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: id.as_u128(),
+            shard_id,
+        };
+        for directory in ["ops", "pk", "vis"] {
+            let name = identity.keyspace_name(directory);
+            assert!(
+                !db.keyspace_exists(&name),
+                "{what}: keyspace {name} is left"
+            );
+        }
+    }
+}
+
 /// The key [`config`] writes to its management key file, and [`call`] sends.
 pub const MANAGEMENT_KEY: &str = "management-key-for-tests";
 /// The key [`config`] writes to its document-and-search key file.
@@ -55,6 +81,12 @@ pub fn config(dir: &Path) -> Config {
     config.server.admin_bind.set_port(0);
     config.server.max_collections_per_tenant = 2;
     config.server.max_shards_per_collection = 4;
+    // The search suite's `*_by_key` binaries run it again with the rounds by DocKey.
+    config.server.search_rounds_by_key = env!("CARGO_CRATE_NAME").ends_with("_by_key");
+    // `THOTH_TEST_SHARD_TRANSPORT=1 cargo test -p thoth-server --tests` runs the whole suite
+    // again with every shard op a message through the in-memory transport.
+    config.server.shard_ops_through_transport =
+        std::env::var_os("THOTH_TEST_SHARD_TRANSPORT").is_some();
     config.validate().unwrap();
     config
 }
@@ -84,11 +116,40 @@ pub fn articles(shards: u32) -> Value {
 
 pub const COLLECTIONS: &str = "/v1/tenants/default/collections";
 
-/// A Coordinator on the real filesystem and its API router.
+/// A Coordinator on the real filesystem and its API router. In a `*_spread` binary, which runs
+/// a search suite again, the first of three Nodes of one cluster in this process, the others
+/// over directories of their own: a Collection created through it is spread over the three, its
+/// searches go between Nodes, and the router keeps the other Nodes up while a clone of it lives.
 pub fn open(config: &Config) -> (Arc<Coordinator>, Router) {
-    let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), config).unwrap());
-    let router = http::router(Arc::clone(&coordinator));
-    (coordinator, router)
+    if !env!("CARGO_CRATE_NAME").ends_with("_spread") {
+        let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), config).unwrap());
+        let router = http::router(Arc::clone(&coordinator));
+        return (coordinator, router);
+    }
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<tempfile::TempDir> = (1..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let up = |dir: &Path| {
+        let mut config = config.clone();
+        config.server.data_dir = dir.to_owned();
+        config.server.cluster_key_file = dir.join("cluster.key");
+        std::fs::write(&config.server.cluster_key_file, "cluster-key-for-tests").unwrap();
+        Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(&network)).unwrap()
+    };
+    let at = std::iter::once(config.server.data_dir.as_path());
+    let nodes: Vec<_> = at.chain(dirs.iter().map(|d| d.path())).map(up).collect();
+    let leader = nodes[0].node_id().to_string();
+    for node in &nodes[1..] {
+        runtime().block_on(node.join(leader.clone())).unwrap();
+    }
+    let start = Instant::now();
+    while nodes.iter().any(|n| n.catalog() != nodes[0].catalog()) {
+        assert!(start.elapsed() < Duration::from_secs(120), "the Nodes join");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Dropped in order: the Nodes, then their directories.
+    let others = Arc::new((nodes[1..].to_vec(), dirs));
+    let router = http::router(Arc::clone(&nodes[0])).layer(axum::Extension(others));
+    (Arc::clone(&nodes[0]), router)
 }
 
 /// The path of the document `pk` (already percent-encoded) of `articles`.
@@ -136,7 +197,9 @@ pub async fn call(router: &Router, method: &str, path: &str, body: &str) -> (Sta
     call_with(router, method, path, &[], body).await
 }
 
-/// [`call`] with request headers.
+/// [`call`] with request headers. A Collection create answered 504 is sent again, as a client
+/// does, for at most 120 s: a create is idempotent by its declaration, and on a loaded machine
+/// opening its Shards outlasts the request deadline (thoth-ng-y5g3). [`send`] sends once.
 pub async fn call_with(
     router: &Router,
     method: &str,
@@ -144,8 +207,15 @@ pub async fn call_with(
     headers: &[(&str, &str)],
     body: &str,
 ) -> (StatusCode, Value) {
-    let (status, _, body) = send(router, method, path, headers, body).await;
-    (status, body)
+    let start = std::time::Instant::now();
+    loop {
+        let (status, _, answer) = send(router, method, path, headers, body).await;
+        let create = method == "POST" && path == COLLECTIONS;
+        let late = status == StatusCode::GATEWAY_TIMEOUT;
+        if !(create && late) || start.elapsed() > std::time::Duration::from_secs(120) {
+            return (status, answer);
+        }
+    }
 }
 
 /// [`call_with`] sending `key` as `Authorization: Bearer <key>`, or no key.
@@ -172,8 +242,42 @@ pub async fn send(
     send_as(router, Some(MANAGEMENT_KEY), method, path, headers, body).await
 }
 
-/// [`send`] sending `key`, or no key.
+/// How long [`send_as`] goes on sending a request the Server holds back.
+const BACKPRESSURE_DEADLINE: Duration = Duration::from_secs(120);
+
+/// [`send`] sending `key`, or no key. A write answered 429 `backpressure` is sent again as it
+/// was, under the same Op-Id, after the `Retry-After` it names, as a client must (API design
+/// section 10), for at most [`BACKPRESSURE_DEADLINE`] in all: under CPU load one Segment build
+/// can outlast `search.freshness_resume`, and the Ingest throttle then holds back a test's next
+/// small writes (thoth-ng-161p). [`send_once_as`] sends once.
+/// shortcut: a write without an Op-Id goes again under a new Op id from the Server, so a
+/// batch's parts that committed are appended again; send an Op-Id where that matters.
 pub async fn send_as(
+    router: &Router,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, HeaderMap, Value) {
+    let deadline = Instant::now() + BACKPRESSURE_DEADLINE;
+    loop {
+        let answer = send_once_as(router, key, method, path, headers, body).await;
+        let (status, headers, body) = &answer;
+        if *status != StatusCode::TOO_MANY_REQUESTS || body["error"]["code"] != "backpressure" {
+            return answer;
+        }
+        let secs = headers["retry-after"].to_str().unwrap().parse().unwrap();
+        let after = Duration::from_secs(secs);
+        if Instant::now() + after > deadline {
+            return answer;
+        }
+        tokio::time::sleep(after).await;
+    }
+}
+
+/// [`send_as`] without sending again: what a test of backpressure itself sees.
+pub async fn send_once_as(
     router: &Router,
     key: Option<&str>,
     method: &str,

@@ -38,7 +38,8 @@ Parsing rules:
   (`1.5Gi`; not `0.1Ki`). Decimal units (`16G`, `16GB`, `500M`) are an error: they would read as
   powers of 1000, about 7% short of what was meant at G. Units are case-sensitive (`16gi` is an
   error). The tables below give the defaults in bytes.
-- **No environment variable overrides a value.**
+- **No environment variable overrides a value.** The one the Server reads, `THOTH_LOG`, sets
+  the log level (below).
 - The whole config is validated at start. The first failing check stops the Server with exit
   code 2 and a line such as
   `thoth-server: <path>: invalid config value for log.seal_age: must be below search.freshness_resume: ...`.
@@ -77,6 +78,33 @@ The Docker image ships `docker/thoth-server.yaml`: `engine: {}`, both listeners 
 (a container's loopback is unreachable from the host), and paths inside the container. To change
 it, see `docs/docker.md`, "Your own config". Write only the fields you change, so a later retune
 of the defaults still reaches you.
+
+### The log level: `THOTH_LOG`
+
+The Server logs JSON lines on stdout at INFO and above. The environment variable `THOTH_LOG`,
+the one the Server reads and not a config value, names other levels: comma-separated directives,
+each a level (`error`, `warn`, `info`, `debug`, `trace` or `off`) for every target, or
+`target=level` for the targets under one Rust module path. The most specific directive wins.
+thoth-bench's `THOTH_LOG` takes the same directives.
+
+```bash
+THOTH_LOG=debug thoth-server /etc/thoth/thoth-server.yaml
+THOTH_LOG=info,thoth_server::shard_service=debug thoth-server ...  # each call to another Node
+```
+
+A directive that does not parse stops the start with exit code 2 and a line such as
+`thoth-server: THOTH_LOG=thoth_server=loud: error parsing level filter: ...`.
+
+What DEBUG adds for the calls between Nodes: a line for each shard op one Node sends another
+when it ends (`a shard op sent to another Node ended`: the Node's cluster address, the op, how
+long it took, and whether it was answered, failed, or dropped by its caller first, as at the
+request deadline), in the request's span, and a line for each call that fails in the transport,
+with why (`a call to another Node failed`). A search round's call, a get's or a Delete job
+read's that another Node takes and does not answer by nine tenths of the request deadline from
+the request's start is logged at WARN, with the op and the wait; so is a write's call another
+Node does not answer before the write gives it up, at the request deadline, with the op, the
+Collection and the Shard: its outcome is unknown (`docs/clustering-design.md` sections 6.1 and
+6.2). DEBUG is verbose: name the targets you need.
 
 ## 2. Reading the tables
 
@@ -218,13 +246,21 @@ Engine-wide, shared by all Shards.
 |---|---|---|
 | `cores` | `0` | Cores the caps below derive from. `0` is the cores the process may use (`std::thread::available_parallelism`). |
 | `max_indexing_cores` | `0` | Threads every Shard's derived worker builds Segments on, together. `0` is 50% of `cores`, at least 1. |
-| `max_searching_cores` | `0` | Searches the Engine runs at once; more wait their turn. `0` is 30% of `cores`, at least 1. |
+| `max_searching_cores` | `0` | Searches the Engine runs at once; more wait their turn. `0` is 50% of `cores`, at least 2. |
 | `rerank_readers` | `0` | Rerank reader threads the Engine starts, shared by every search. `0` is 70% of `cores`, at least 1. |
 | `background_nice` | `0` | **Experiment.** Nice value (0 to 19) of the background build threads. `0` leaves them at the process's priority. |
 
-- **Derived values.** The shares round down, then take at least 1: on 12 cores the caps are 6
-  indexing, 3 searching and 8 rerank readers; on 16 cores 8, 4 and 11; on 32 cores 16, 9 and
-  22. A non-zero value is used as is. The 50/30 split came from the thoth-ng-i2l A/B at 3M.
+- **Derived values.** The shares round down, then take at least 1, and the searching cores at
+  least 2: on 4 cores the caps are 2 indexing, 2 searching and 2 rerank readers; on 12 cores 6,
+  6 and 8; on 16 cores 8, 8 and 11; on 32 cores 16, 16 and 22. A non-zero value is used as is.
+  The indexing 50% came from the thoth-ng-i2l A/B at 3M.
+- **Why searching is 50%, at least 2** (thoth-ng-bpwv, 2026-12-08). It was 30%, at least 1,
+  from the thoth-ng-i2l/8kw A/B at 3M, whose 2 searcher threads never queued for a turn. On 4
+  cores that is one search at a time, which held a Node to about 2.1-2.6 of its cores. There 2
+  turns answered 3.9x the searches at a moderate load during ingest, p99 down from 60 s to 3 s,
+  and raised the search-only ceiling 40-54%; on 12 cores 6 turns answered 58% more searches
+  during ingest. Ingest stayed within run-to-run noise. The cost: when ingest and searches both
+  saturate a Node, it answers more searches and ingests a little less.
 - **`cores: 0` follows the container.** On Linux `available_parallelism` honours the CPU
   affinity and the cgroup CPU quota, so `docker run --cpus 4` gives 4. Set `cores` when the
   process should size itself to less than it can see, for example beside another service.
@@ -235,9 +271,9 @@ Engine-wide, shared by all Shards.
   (`thoth_cores_in_use{work="searching"}` shows them in use), one turn whatever its Shards:
   the Server runs a Collection's Shard searches inside it, on the search's thread and the free
   rerank readers, so a search of N Shards no longer waits for N turns (thoth-ng-eili), and
-  deals their clause work from one pool rather than a Shard at a time (thoth-ng-s2ev.4). The 20% left of `cores` is room
-  beside the Shards' own threads, not a bound. The Server's search cap derives from this value
-  (section 16).
+  deals their clause work from one pool rather than a Shard at a time (thoth-ng-s2ev.4). With
+  the indexing 50% the default overcommits `cores` on purpose, beside the Shards' own threads:
+  it is a share, not a bound. The Server's search cap derives from this value (section 16).
 - **`rerank_readers`** read a vector search's candidates, score its probed lists and run a text
   clause's shares, a hybrid search runs one of its two clauses on them, and a search of several
   Shards deals them every Shard's work: each Shard's setup, then all its Shards' text ranges
@@ -354,7 +390,11 @@ The IVF/PQ index (ADR-0012), its Codebooks (ADR-0015) and how searches probe it 
   installs one shared version when none is installed, one was lost, the list-count schedule
   wants more lists, or new vectors drifted. `0s` leaves training to the caller
   (`VectorIndex::maintain`, or `train` and `install`): for embedders and tests; in the Server
-  no Codebook would ever be trained.
+  no Codebook would ever be trained. In the Server, the Node that trains a Collection's
+  Codebooks looks this often, and asks each Replica what it holds again after this interval
+  when the last ask found something new, twice as long for each ask in a row that found the
+  same, up to 64 times it: an idle Collection costs one call per Replica and vector definition
+  every 64 intervals (clustering design section 7.3).
 - `drift_retrain_ratio` must be above 1. The error is measured to the vector's list centroid or
   to its decoded code. Lower retrains sooner, at the cost of more training.
 - `drift_min_vectors` must be > 0. No ratio is reported below it, and the estimate halves its
@@ -486,6 +526,7 @@ The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
 |---|---|---|
 | `data_dir` | none: **required** | The one data directory the process owns. |
 | `api_bind` | `127.0.0.1:8080` | Address of the API listener. |
+| `api_address` | the address `api_bind` binds | Where clients reach this Node's API, `host:port`, as the cluster records it and `GET /cluster/nodes` lists it (`docs/api-layer-design.md` section 6.10). Recorded as `cluster_address` is. In Kubernetes, each pod's stable name (`docs/kubernetes.md`). |
 | `admin_bind` | `127.0.0.1:8081` | Address of the admin listener (`/livez`, `/readyz`, `/stats`, `/metrics`). |
 | `tenant.name` | `default` | The one Tenant v1 serves: the `{tenant}` in every API path. |
 | `tenant.id` | `1` | That Tenant's id, stored with its Collections in the Catalog. |
@@ -496,11 +537,17 @@ The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
 | `max_batch_documents` | `10000` | Most documents in a batch request. |
 | `management_key_file` | none: **required** | The management keys, one per line, read at start. A management key may create, alter and drop Collections and is accepted on every call. |
 | `document_key_file` | none: **required** | The document-and-search keys, one per line, read at start. May be empty. Accepted on every call except creating, altering and dropping a Collection. |
+| `cluster_key_file` | none | The cluster key, the file's one line, the same file on every Node, read at start; every call between Nodes carries it. Without it the Server is a cluster of one that no Node reaches: it binds no cluster listener, joins no cluster and lets no Node join its own (`docs/clustering-design.md` section 4). |
+| `cluster_bind` | `127.0.0.1:8082` | Address of the cluster listener, bound only with a cluster key. |
+| `cluster_address` | the address `cluster_bind` binds | Where the other Nodes reach this one, `host:port`, as the cluster records it; a host name is resolved when a connection is made. Required when `cluster_bind` binds every interface. A Node started with another one is recorded at it through the Leader (section 13 there, Joining). In Kubernetes, each pod's stable name (`docs/kubernetes.md`). |
 | `request_deadline` | `30s` | A call still running past it is answered 504; a write's outcome is then unknown. |
 | `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
 | `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
-| `max_searches_in_flight` | `0` | Searches in flight; one more is refused at once with 429 `overloaded`. `0` is 4 x the Engine's searching cores. |
+| `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more is refused at once with 429 `overloaded`. `0` is `searches_per_search_turn` x the Engine's searching cores x the Nodes in the cluster, as this Node's Catalog lists them (1 on a single Server); it follows the cluster as Nodes join and leave. Reported as `thoth_api_max_searches_in_flight`. |
+| `searches_per_search_turn` | `4` | Places in the default search cap per Engine search turn (`cpu.max_searching_cores`) and per Node. Read only when `max_searches_in_flight` is `0`. |
+| `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source, takes no step and does not wait, caught up, until it can lead for this long is cancelled by the Leader (`docs/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
+| `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
 
 Constraints:
 
@@ -508,10 +555,15 @@ Constraints:
   must be readable at start.
 - `tenant.name` must be 1 to 63 lowercase letters, digits, `-` or `_`.
 - `max_shards_per_collection` must be > 0.
+- `searches_per_search_turn` must be > 0.
 - `max_batch_documents` must be at most 10000, the engine's limit of a Batch.
 - `request_deadline` must be > 0, and `ingest_wait` must be shorter than it (otherwise a held
   write would be answered 504 before it could get its 429).
+- `move_stall_timeout` must be > 0.
 - `request_bytes` must be at least the larger of `max_document_bytes` and `max_batch_bytes`.
+- `cluster_address` is required when `cluster_bind` binds every interface (`0.0.0.0`), and must
+  be `host:port` with a port above 0, as must `api_address` when set. A cluster key file that is
+  set must hold a key.
 
 When to change them:
 
@@ -521,14 +573,34 @@ When to change them:
 - **`max_shards_per_collection`**: 32 is the largest count measured, not a recommendation. On
   one machine more Shards cost search throughput and buy no ingest (`docs/api-layer-design.md`,
   section 12.1).
-- **`max_searches_in_flight`**: the default is 4 x `cpu.max_searching_cores`, as derived in
-  section 9 (12 on 12 cores, 16 on 16): one search holds one turn however many Shards its
-  Collection has, so the cap counts searches, not Shard searches. Past the cap a search does not queue, so clients see
-  429 rather than growing latency. Raise it if a bursty client gets 429s while the CPU has room;
-  lower it to keep tail latency down. `docs/docker.md` shows 64 as an example.
+- **`max_searches_in_flight`**: on a single Server the default is 4 x
+  `cpu.max_searching_cores`, as derived in section 9 (8 on 4 cores, 24 on 12, 32 on 16): one search
+  holds one turn however many Shards its Collection has, so the cap counts searches, not Shard
+  searches. In a cluster of N Nodes the default is N times that (thoth-ng-yyyx.73): a search
+  spread over the Nodes holds a place on every Node it reaches, each call about 1/N of its
+  work, and the cluster serves about N times one Node's searches, so at the same CPU a Node
+  holds about N times the places of a single Server, and a cap sized for one Node would refuse
+  429 at about 1/N of its CPU, whatever the cores per Node. Each Node reads its Catalog's Node
+  count as it takes each place: when a Node leaves, the places already held are kept and only
+  new ones are refused until the count is under the new cap. Past the cap a search does not
+  queue, so clients see 429 rather than growing latency. Raise it if a bursty client gets 429s
+  while the CPU has room; lower it to keep tail latency down. A value set here is the cap
+  whatever the Nodes. `docs/docker.md` shows 64 as an example.
+- **`searches_per_search_turn`**: the 4 of the default above, the places a Node gives each of
+  its search turns; it scales the default cap on a single Server and on every Node of a
+  cluster alike. It exists because the right number may depend on the cores per Node: a
+  measurement may show that more than 4 places per turn keep the CPU busy without 429s. Change
+  it rather than set `max_searches_in_flight`, which then stops following the Nodes.
 - **`request_deadline`**: raise it for large batch writes or deep searches on a slow host.
 - **`ingest_wait`**: the default absorbs a brief pause without the client seeing it. `0s` makes
   every throttled write fail fast. The 429 carries a `Retry-After`.
+- **`move_bytes_per_second`**: a Move's copy takes about the Shard's files over this, and its
+  catch-up the log written meanwhile over this less the Shard's write rate. At 10M documents
+  (29 GB of files) the default copies in about 7 minutes, where unpaced the copy took 1.6
+  minutes and doubled the source's search p99 (`docs/clustering-design.md` section 8). Lower it
+  if the source's searches slow during a Move; raise it, or set `0`, when a Move must end fast,
+  as when emptying a Node. The export's hash, which reads every file of the Shard once before
+  the copy, is not paced.
 - **`request_bytes`**: a request holds its share until it is answered, so while its Batches
   commit its bytes count here and in `memory.ingest_bytes`. Lower it on a small host; raise it
   for many concurrent large batch writes.
@@ -564,11 +636,12 @@ retained memory (the default leaves 128 MiB of headroom for it) and thread stack
   `pack.block_codec`, plus one block read.
 
 **The CPU shares and the Server's search cap.** `cpu.cores` feeds `max_indexing_cores` (50%),
-`max_searching_cores` (30%) and `rerank_readers` (70%) when those are 0, and
-`server.max_searches_in_flight` (when 0) is 4 x the searching cores. So with every one at 0,
-setting `cpu.cores: 8` gives 4 indexing cores, 2 searching cores, 5 rerank readers and a Server
-cap of 8 searches. Setting `max_searching_cores` directly also moves the Server cap; setting
-`rerank_readers` does not.
+`max_searching_cores` (50%, at least 2) and `rerank_readers` (70%) when those are 0, and
+`server.max_searches_in_flight` (when 0) is `server.searches_per_search_turn` (4) x the
+searching cores x the Nodes in the cluster. So with every one at 0, setting `cpu.cores: 8` gives
+4 indexing cores, 4 searching cores, 5 rerank readers and a Server cap of 16 searches, 48 on
+each Node of a cluster of 3. Setting `max_searching_cores` directly also moves the Server cap;
+setting `rerank_readers` does not.
 
 **Time ordering.** `log.maintenance_interval` <= `log.seal_age` < `search.freshness_resume` <
 `search.freshness_target`. Raising `seal_age` past 10 s needs `freshness_resume` (and maybe

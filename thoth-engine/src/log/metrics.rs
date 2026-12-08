@@ -55,6 +55,12 @@ pub mod names {
     pub const COMPACTION_HORIZON_LAG: &str = "thoth_compaction_horizon_lag_seqs";
     /// Delete jobs submitted and not completed (gauge, per `shard`).
     pub const DELETE_JOBS_PENDING: &str = "thoth_delete_jobs_pending";
+    /// Now minus the time the oldest retention pin was taken, seconds; 0 without one (gauge,
+    /// per `shard`): a Move that stopped shows here before the disk does.
+    pub const RETENTION_PIN_AGE: &str = "thoth_retention_pin_age_seconds";
+    /// The Packed Seqs past the lowest retention pin's Seq, which compaction may not take while
+    /// it is held (CL9); 0 without one (gauge, per `shard`).
+    pub const RETENTION_PIN_HELD_BACK: &str = "thoth_retention_pin_held_back_seqs";
     /// Failed steps of the Shard's background visibility worker, the last one included when an
     /// error only a reopened Shard clears stops it (counter, per `shard`).
     pub const VISIBILITY_FAILURES: &str = "thoth_visibility_failures_total";
@@ -112,9 +118,10 @@ pub(crate) struct LogMetrics {
     pub ops_swept: Counter,
     pub pk_seq: Gauge,
     pub pk_lag: Gauge,
-    /// [`names::VISIBILITY_LAG`], [`names::COMPACTION_HORIZON_LAG`] and
-    /// [`names::DELETE_JOBS_PENDING`], set through `Shared`.
-    pub visibility_lag: [Gauge; 3],
+    /// [`names::VISIBILITY_LAG`], [`names::COMPACTION_HORIZON_LAG`],
+    /// [`names::DELETE_JOBS_PENDING`], [`names::RETENTION_PIN_AGE`] and
+    /// [`names::RETENTION_PIN_HELD_BACK`], set through `Shared`.
+    pub visibility_lag: [Gauge; 5],
     pub pk_stall_seconds: Gauge,
     pub pk_frozen_peak: Gauge,
     pub memtable_pool: Gauge,
@@ -130,7 +137,7 @@ pub(crate) struct LogMetrics {
 
 impl LogMetrics {
     /// The gauges labeled with this Shard, which its close zeroes.
-    pub fn shard_gauges(&self) -> [Gauge; 13] {
+    pub fn shard_gauges(&self) -> [Gauge; 15] {
         [
             self.active_bytes.clone(),
             self.seal_peak.clone(),
@@ -140,6 +147,8 @@ impl LogMetrics {
             self.visibility_lag[0].clone(),
             self.visibility_lag[1].clone(),
             self.visibility_lag[2].clone(),
+            self.visibility_lag[3].clone(),
+            self.visibility_lag[4].clone(),
             self.throttle[0].clone(),
             self.throttle[1].clone(),
             self.throttle[2].clone(),
@@ -170,6 +179,8 @@ impl LogMetrics {
                 metrics::gauge!(VISIBILITY_LAG, "shard" => shard.clone()),
                 metrics::gauge!(COMPACTION_HORIZON_LAG, "shard" => shard.clone()),
                 metrics::gauge!(DELETE_JOBS_PENDING, "shard" => shard.clone()),
+                metrics::gauge!(RETENTION_PIN_AGE, "shard" => shard.clone()),
+                metrics::gauge!(RETENTION_PIN_HELD_BACK, "shard" => shard.clone()),
             ],
             pk_stall_seconds: metrics::gauge!(PK_STALL_SECONDS),
             pk_frozen_peak: metrics::gauge!(PK_FROZEN_MEMTABLES_PEAK),
