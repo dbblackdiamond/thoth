@@ -73,6 +73,12 @@ pub struct Catalog {
     /// asks to join again; it comes back only on an empty data directory, as a new Node.
     #[serde(default)]
     pub removed: BTreeSet<Uuid>,
+    /// The pairs of releases between whose Nodes a Move is allowed, each in sorted order, so a
+    /// pair is unordered ([`Change::AllowMovesBetween`]): a later release allows a pair once it
+    /// knows its Moves with the other release are safe. Empty, Nodes of different releases
+    /// never move a Shard between them (clustering design section 13.5).
+    #[serde(default)]
+    pub moves_between: BTreeSet<[String; 2]>,
     pub collections: Vec<Collection>,
 }
 
@@ -93,6 +99,7 @@ impl Default for Catalog {
             nodes: BTreeMap::new(),
             voter_count: VOTER_COUNT,
             removed: BTreeSet::new(),
+            moves_between: BTreeSet::new(),
             collections: Vec::new(),
         }
     }
@@ -192,8 +199,8 @@ pub enum Change {
     /// Node `destination` (clustering design section 8): the destination joins the Shard's
     /// Placement, catching up, and the Shard lists the Move, its id the version this change
     /// makes. Refused for a destination out of the cluster, draining or holding a Replica of the
-    /// Shard, for a Shard with no Primary Replica or moving already, and when the source and the
-    /// destination do not record the same release (clustering design section 13.5).
+    /// Shard, for a Shard with no Primary Replica or moving already, and between Nodes whose
+    /// releases do not allow it ([`Catalog::refuses_move`], clustering design section 13.5).
     StartMove {
         id: Uuid,
         shard: u32,
@@ -244,6 +251,11 @@ pub enum Change {
     /// document the Shard held is gone. Refused for a Node not in the cluster, draining or placed
     /// already, and for a Shard with a Move listed.
     ResetShard { id: Uuid, shard: u32, node: Uuid },
+    /// Moves are allowed between Nodes of the two `releases` ([`Catalog::moves_between`]),
+    /// proposed by a later release that knows its Moves with the other are safe (clustering
+    /// design section 13.5). An allowance held already makes no version. Refused for a release
+    /// that is empty, or the same twice.
+    AllowMovesBetween { releases: [String; 2] },
 }
 
 /// openraft logs a change by it.
@@ -288,6 +300,9 @@ impl Display for Change {
             }
             Change::ResetShard { id, shard, node } => {
                 write!(f, "{id} Shard {shard} reset onto {node}")
+            }
+            Change::AllowMovesBetween { releases: [a, b] } => {
+                write!(f, "Moves allowed between releases {a} and {b}")
             }
         }
     }
@@ -742,9 +757,13 @@ impl Catalog {
                 destination,
             } => {
                 let state = self.nodes.get(&destination).map(|n| n.state);
-                let releases: BTreeMap<Uuid, Option<String>> = (self.nodes.iter())
-                    .map(|(n, r)| (*n, r.addr.release.clone()))
-                    .collect();
+                // A Move copies files, keyspaces and log records its destination's release may
+                // not read; checked when applied, so every Node of a release refuses it alike.
+                let primary = (self.collections.iter())
+                    .find(|c| c.id == id && c.state == CollectionState::Active)
+                    .and_then(|c| c.shards.iter().find(|s| s.shard_id == shard))
+                    .and_then(|s| s.primary_replica);
+                let refused = primary.and_then(|source| self.refuses_move(source, destination));
                 let c = self.find(id, CollectionState::Active)?;
                 let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
                     .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
@@ -766,19 +785,8 @@ impl Catalog {
                     }
                     (_, Some(source), _) => source,
                 };
-                // A Move copies files, keyspaces and log records its destination's release may
-                // not read; checked when applied, so every Node of a release refuses it alike.
-                let release = |n: &Uuid| releases.get(n).cloned().flatten();
-                let (from, to) = (release(&source), release(&destination));
-                if from.is_none() || from != to {
-                    let runs = |r: Option<String>| {
-                        r.map_or("a release not recorded".into(), |r| format!("release {r}"))
-                    };
-                    return Err(format!(
-                        "Node {source} runs {} and Node {destination} {}: a Move between Nodes of different releases is refused; move {named} before or after the upgrade",
-                        runs(from),
-                        runs(to)
-                    ));
+                if let Some(why) = refused {
+                    return Err(format!("{why}; move {named} before or after the upgrade"));
                 }
                 s.placement.insert(destination);
                 s.moving = Some(Move {
@@ -909,9 +917,45 @@ impl Catalog {
                 s.reset = Some(version);
                 c.version = version;
             }
+            Change::AllowMovesBetween { mut releases } => {
+                releases.sort();
+                let [a, b] = &releases;
+                if a.is_empty() || a == b {
+                    return Err(format!(
+                        "Moves are allowed between two releases, not `{a}` and `{b}`"
+                    ));
+                }
+                if !self.moves_between.insert(releases) {
+                    return Ok(self.version);
+                }
+            }
         }
         self.version = version;
         Ok(version)
+    }
+
+    /// Why a Move between the Nodes `source` and `destination` is refused, if it is: either
+    /// records no release, or they record different releases whose pair
+    /// [`Catalog::moves_between`] does not hold. Read by a Move's start when applied, and by its
+    /// source before it fences for the hand-over (clustering design sections 8 and 13.5).
+    pub fn refuses_move(&self, source: Uuid, destination: Uuid) -> Option<String> {
+        let release = |n: &Uuid| self.nodes.get(n).and_then(|r| r.addr.release.clone());
+        let (from, to) = (release(&source), release(&destination));
+        if let (Some(a), Some(b)) = (&from, &to) {
+            let mut pair = [a.clone(), b.clone()];
+            pair.sort();
+            if a == b || self.moves_between.contains(&pair) {
+                return None;
+            }
+        }
+        let runs = |r: Option<String>| {
+            r.map_or("a release not recorded".into(), |r| format!("release {r}"))
+        };
+        Some(format!(
+            "Node {source} runs {} and Node {destination} {}: a Move between Nodes of different releases is refused",
+            runs(from),
+            runs(to)
+        ))
     }
 
     /// The Node that trains `c`'s Codebooks: the one holding the Primary Replica of its
@@ -1779,6 +1823,14 @@ impl CatalogStore {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         Ok(())
+    }
+
+    /// Allows Moves between Nodes of the two `releases` (clustering design section 13.5): one
+    /// Catalog change, passed to the Leader as any other, which an allowance held already
+    /// leaves as it is. No call of this release makes it: a later release does, once it knows
+    /// its Moves with the other release are safe. Blocking.
+    pub fn allow_moves_between(&self, releases: [String; 2]) -> Result<u64, CatalogError> {
+        self.commit(Change::AllowMovesBetween { releases })
     }
 
     /// Takes the Node `node` out of the cluster (clustering design section 13): the Leader
