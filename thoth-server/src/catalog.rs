@@ -2617,6 +2617,52 @@ mod tests {
     }
 
     #[test]
+    fn a_move_between_nodes_of_different_releases_is_refused_changing_nothing() {
+        let node = NodeRecord {
+            addr: released(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let ids: Vec<Uuid> = (1..=2).map(Uuid::from_u128).collect();
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        catalog.apply(creating(collection("a"))).unwrap();
+        let (a, s) = (&catalog.collections[0], &catalog.collections[0].shards[0]);
+        let source = s.primary_replica.unwrap();
+        let destination = *ids.iter().find(|id| **id != source).unwrap();
+        let start = Change::StartMove {
+            id: a.id,
+            shard: s.shard_id,
+            destination,
+        };
+        // The destination of a later release, of none recorded, or the source of none.
+        for (at, release, named) in [
+            (destination, Some("99.0.0"), "release 99.0.0"),
+            (destination, None, "a release not recorded"),
+            (source, None, "a release not recorded"),
+        ] {
+            let mut mixed = catalog.clone();
+            mixed.nodes.get_mut(&at).unwrap().addr.release = release.map(str::to_owned);
+            let unchanged = mixed.clone();
+            let refused = mixed.apply(start.clone()).unwrap_err();
+            assert!(refused.contains("different releases"), "{refused}");
+            let both = refused.contains(named) && refused.contains(&format!("release {RELEASE}"));
+            assert!(both, "{refused}");
+            assert_eq!(mixed, unchanged);
+        }
+        // Of the same release: started.
+        let version = catalog.apply(start).unwrap();
+        let moving = catalog.collections[0].shards[0].moving.as_ref();
+        assert_eq!(
+            moving.map(|m| (m.id, m.destination)),
+            Some((version, destination))
+        );
+    }
+
+    #[test]
     fn a_move_is_started_bootstrapped_handed_over_and_retired_by_one_change_each_or_refused_changing_nothing(
     ) {
         let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
