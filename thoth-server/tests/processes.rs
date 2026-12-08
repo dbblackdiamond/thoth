@@ -291,6 +291,7 @@ fn a_call_without_the_cluster_key_is_refused_and_one_with_an_unknown_field_is_an
             api: None,
             api_address: None,
             cluster: Some("127.0.0.1:1".into()),
+            release: None,
         },
         add: false,
         forwarded: false,

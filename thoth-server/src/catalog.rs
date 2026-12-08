@@ -110,7 +110,16 @@ pub struct NodeAddr {
     /// Where the other Nodes reach it: its name on the network between Nodes.
     #[serde(default)]
     pub cluster: Option<String>,
+    /// The release it runs, `thoth-server`'s version, recorded as its addresses are: when it
+    /// starts its cluster or joins one, and at a start that finds it changed, as on an upgrade.
+    /// A later release reads it before it sends what an earlier one cannot read (clustering
+    /// design section 13.5). `None` for a Node recorded before it.
+    #[serde(default)]
+    pub release: Option<String>,
 }
+
+/// The release this Node runs, as [`NodeAddr::release`] records it.
+pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
 /// A Node as the Catalog records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,9 +445,10 @@ impl ShardRange {
 }
 
 /// A declared field: a text definition, a filter definition, both, a vector definition, a
-/// multi-vector definition, or none (stored, not indexed).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+/// multi-vector definition, or none (stored, not indexed). As each declaration here, read from
+/// a client's JSON a member it does not know is refused, and from CBOR, the Catalog's, skipped
+/// (`AnalyzerConfig`, clustering design section 13.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct FieldDecl {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<AnalyzerConfig>,
@@ -450,21 +460,92 @@ pub struct FieldDecl {
     pub multi_vector: Option<MultiVectorDecl>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl<'de> Deserialize<'de> for FieldDecl {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "FieldDecl",
+            deny_unknown_fields,
+            default = "FieldDecl::default"
+        )]
+        struct Strict {
+            text: Option<AnalyzerConfig>,
+            filter: bool,
+            vector: Option<VectorDecl>,
+            multi_vector: Option<MultiVectorDecl>,
+        }
+        #[derive(Deserialize)]
+        #[serde(remote = "FieldDecl", default = "FieldDecl::default")]
+        struct Lenient {
+            text: Option<AnalyzerConfig>,
+            filter: bool,
+            vector: Option<VectorDecl>,
+            multi_vector: Option<MultiVectorDecl>,
+        }
+        match d.is_human_readable() {
+            true => Strict::deserialize(d),
+            false => Lenient::deserialize(d),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct VectorDecl {
     pub dims: u32,
     pub metric: Metric,
 }
 
+impl<'de> Deserialize<'de> for VectorDecl {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "VectorDecl", deny_unknown_fields)]
+        struct Strict {
+            dims: u32,
+            metric: Metric,
+        }
+        #[derive(Deserialize)]
+        #[serde(remote = "VectorDecl")]
+        struct Lenient {
+            dims: u32,
+            metric: Metric,
+        }
+        match d.is_human_readable() {
+            true => Strict::deserialize(d),
+            false => Lenient::deserialize(d),
+        }
+    }
+}
+
 /// Token vectors (ADR-0013): each document holds 1 to `max_vectors` rows of `dims` values.
 /// No first-stage index: a search's rescore reads them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct MultiVectorDecl {
     pub dims: u32,
     pub metric: Metric,
     pub max_vectors: u32,
+}
+
+impl<'de> Deserialize<'de> for MultiVectorDecl {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "MultiVectorDecl", deny_unknown_fields)]
+        struct Strict {
+            dims: u32,
+            metric: Metric,
+            max_vectors: u32,
+        }
+        #[derive(Deserialize)]
+        #[serde(remote = "MultiVectorDecl")]
+        struct Lenient {
+            dims: u32,
+            metric: Metric,
+            max_vectors: u32,
+        }
+        match d.is_human_readable() {
+            true => Strict::deserialize(d),
+            false => Lenient::deserialize(d),
+        }
+    }
 }
 
 /// `thoth_format::Metric` by name.
@@ -1831,6 +1912,7 @@ mod tests {
             api: Some(SocketAddr::from(([127, 0, 0, 1], 8080))),
             api_address: None,
             cluster: None,
+            release: None,
         };
         CatalogStore::open(fs, dir, addr, Cluster::default())
     }
@@ -1968,6 +2050,7 @@ mod tests {
             api,
             api_address: None,
             cluster,
+            release: None,
         };
         assert_eq!(read, expected);
     }
@@ -2921,6 +3004,7 @@ mod tests {
                 api,
                 api_address: None,
                 cluster: Some(id.to_string()),
+                release: None,
             },
             state: NodeState::Active,
             voter: true,
@@ -2955,6 +3039,7 @@ mod tests {
                 api: None,
                 api_address: None,
                 cluster: cluster.map(str::to_owned),
+                release: None,
             };
             CatalogStore::open(Arc::new(RealFs), dir.path(), addr, Cluster::default()).unwrap()
         };

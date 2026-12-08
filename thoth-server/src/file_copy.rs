@@ -897,6 +897,7 @@ mod tests {
             api: None,
             api_address: None,
             cluster: Some("a".into()),
+            release: None,
         };
         let fs: Arc<dyn Fs> = Arc::new(RealFs);
         let node = dir.path().join("node");
