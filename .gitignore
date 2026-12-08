@@ -18,6 +18,8 @@
 *.svg
 *.gz
 *.maps
+# the logo is meant to be committed
+!images/*.svg
 # proptest regression seeds are meant to be committed
 !**/proptest-regressions/**/*.txt
 # Local, not source: benchmark results, agent worktrees, Python caches, repo bundle
