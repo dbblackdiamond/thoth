@@ -6,9 +6,10 @@ on the same 16-vCPU, 64 GB Server class.
 
 ## What to expect
 
-- **Time to searchable.** The 1M smoke ingests took 22–41 seconds from the first write to
-  fully searchable. The 10M runs took about 10–12 minutes and the 40M runs about 28–42
-  minutes. Four Shards shortened the 40M load by about 14 minutes.
+- **Time to searchable.** From the start of ingest until all documents were searchable,
+  the 1M smoke runs took 22–41 seconds, the 10M runs took 10.3–11.6 minutes, and the 40M
+  runs took 28.5–42.3 minutes. Four Shards shortened the total time at 40M by about
+  14 minutes.
 - **Search under load.** At 100 hybrid users, both shard layouts kept up at 10M and 40M.
   At 200 users, both kept up at 10M, while 40M served 119–132 searches/s with p99 latency
   above 5 seconds. BM25 and vector search still served about 200/s at 40M.
@@ -40,24 +41,12 @@ At 10M, the p99 time to acknowledge a 2,000-document batch was 7.5 seconds on on
 and 5.3 seconds on four. At 40M, it was 4.85 and 3.13 seconds, respectively.
 
 Indexing lag is the age of a Shard's oldest acknowledged write that is still waiting to
-become searchable. Above the 30-second freshness target, the ingest throttle limits
-admission based on the indexing rate and returns 429s for the client to retry. Lag
-peaked at about 120–144 seconds across the 10M ingests. The 40M ingest-only peaks were
+become searchable. When lag exceeds the configurable `search.freshness_target` (30 seconds
+by default), the ingest throttle limits admission based on the indexing rate and returns
+429s for the client to retry. See the [search settings](configuration.md#13-search).
+
+Lag peaked at about 120–144 seconds across the 10M ingests. The 40M ingest-only peaks were
 62 seconds on one Shard and 126 seconds on four Shards, based on five-second samples.
-
-### Indexing core limits at 4M
-
-The 4M tests changed `max_indexing_cores`, which caps the threads that build indexes.
-The cells show acknowledgement time plus indexing time after the final acknowledgement.
-
-| Indexing core limit | 1 Shard | 1 Shard total | 4 Shards | 4 Shards total |
-|---:|---:|---:|---:|---:|
-| 4 | 60.6 + 86.1 s | 147 s | 84.9 + 89.5 s | 174 s |
-| 8 | 91.8 + 78.2 s | 170 s | 104.6 + 62.0 s | 167 s |
-| 12 | 116.5 + 38.3 s | 155 s | 101.3 + 54.8 s | 156 s |
-
-Increasing the limit moved more indexing work into the acknowledgement period. Total
-time to searchable stayed within 147–174 seconds across the tested settings.
 
 ## Search under load
 
@@ -78,6 +67,13 @@ time spent waiting on retries. The 1M runs used the API smoke workload and the r
 | 400 | 400/s, 3.0 / 11.9 ms | 343.9/s, 132 ms / 4.12 s | 400/s, 4.6 / 16.4 ms | 296.5/s, 168 ms / 5.29 s |
 | 800 | 799/s, 6.6 / 25.5 ms | 343.9/s, 223 ms / 14.23 s | 787/s, 45 / 1,134 ms | 298.7/s, 273 ms / 16.22 s |
 
+At 200 users, the 40M runs decoded about 8,000–9,800 postings blocks per search and
+used about 39–48 ms of Server CPU per search. The 10M sweeps used 14–20 ms. The 40M disk
+averaged about 0.6 MB/s of reads and was busy less than 1% of the time. The counters
+point to CPU work traversing and decoding cached postings and scoring documents as
+the main cost at this load. At 400 users, both layouts used about 15 of 16 cores and
+started returning 429s. Retry waits contributed to the p99 reaching 4.1–5.3 seconds.
+
 ### Vector search
 
 The default probe width is `nprobe=128`.
@@ -90,6 +86,17 @@ The default probe width is `nprobe=128`.
 | 200 | 200/s, 5.9 / 11.9 ms | 199.8/s, 19.9 / 36.1 ms | 200/s, 8.1 / 14.6 ms | 199.7/s, 44.0 / 70.3 ms |
 | 400 | 400/s, 11.6 / 20.8 ms | 219.8/s, 227 ms / 9.22 s | 400/s, 28.1 / 47.0 ms | 204.1/s, 318 ms / 10.25 s |
 | 800 | 464/s, 109 ms / 8.3 s | 217.9/s, 1.21 / 22.26 s | 402/s, 169 ms / 11.1 s | 201.7/s, 1.16 / 24.38 s |
+
+At 200 users, each search at 40M scored about 2.7 million compressed vector codes in
+the selected IVF lists and reranked 320 candidates. It used 67–71 ms of Server CPU per
+search, compared with 22–37 ms across the 10M sweeps. At 100 users, increasing `nprobe`
+from 128 to 256 almost doubled the codes scored and raised p99 from 29–44 ms to
+123–145 ms. Reranking stayed at about 320 candidates and disk reads stayed below
+2 MB/s, which points to list scanning as the main source of the extra CPU work.
+
+Disk reads fell from 21–33 MB/s at 25 users to 3.2–8.5 MB/s at 200 users. At 400 users,
+the disk was busy less than 1% of the time, the Server used about 15 cores, and 429
+retries contributed to p99 reaching 9.2–10.3 seconds.
 
 ### Hybrid search
 
@@ -145,9 +152,8 @@ time per search in parentheses.
 | 512 | 9.3 / 17.6 ms (66 ms) | 620 ms / 8.84 s (258.0 ms) | 12.8 / 22.7 ms (86 ms) | 820 ms / 11.91 s (271.7 ms) |
 
 Increasing `nprobe` from 128 to 256 raised recall by about 1.6 percentage points at 10M
-and 1.3–1.4 points at 40M. At 40M, CPU time per search nearly doubled and p99 rose above
-120 ms. The 512-probe run at 40M served 56–60 searches/s at 100 users. Applications can
-set `vector.nprobe` per request up to `max_nprobe`.
+and 1.3–1.4 points at 40M. The 512-probe run at 40M served 56–60 searches/s at 100
+users. Applications can set `vector.nprobe` per request up to `max_nprobe`.
 
 ## Deployment profiles
 
