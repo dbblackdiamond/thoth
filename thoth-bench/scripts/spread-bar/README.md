@@ -83,7 +83,9 @@ refuses to start: recall could not be measured.
 
 **3. Run**, on the client, detached. `RATES` are the fixed rates of the latency table, under one
 Node's ceiling; the sweep then rises from `SWEEP_FROM` until p99 passes `SWEEP_P99_MS` or a search
-is refused, for each setup.
+is refused, then halves the gap between the last rate that held and the lowest that broke until
+it is 5% of the rate held or less (`SWEEP_BISECT`), for each setup: the two setups' saturation
+compares finer than a x1.4 step.
 
 ```bash
 ssh $C "cd /root/thoth-ng && HOSTS='root@$P1 root@$P2 root@$P3 root@$P4' \

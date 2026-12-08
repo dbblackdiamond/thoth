@@ -257,7 +257,10 @@ def render(r):
             "",
             f"The sweep: from {p['SWEEP_FROM']}/s, x{p['SWEEP_STEP']} each {p['SWEEP_DURATION']} run, until a "
             f"run breaks: p99 over {p['SWEEP_P99_MS']} ms, a search refused (429) or failed, or under 90% of "
-            "the rate answered. Saturation: the most answered a second by a run that holds, the fixed rates "
+            "the rate answered"
+            + (f"; then the gap between the last rate held and the lowest broken halved until it is "
+               f"{float(p['SWEEP_BISECT']):.0%} of the rate held or less" if float(p.get("SWEEP_BISECT", 0)) else "")
+            + ". Saturation: the most answered a second by a run that holds, the fixed rates "
             f"included. Cores used: each Node's (node1/node2/...), and the client's ({p['CLIENT_CORES']} "
             f"cores; {p.get('CLIENT_CPU', 'host')}).",
             "",
@@ -360,7 +363,7 @@ def self_check():
         (d / "params.env").write_text(
             (d / "params.env").read_text().replace("TASKSET=no\n", "")
             + "HOSTS=h1 h2 h3 h4\nPINNED=no no no no\nMOVE_BPS=\nCLIENT_CORES=4\nSWEEP_P99_MS=20\n"
-            "SWEEP_FROM=20\nSWEEP_STEP=2\nSWEEP_DURATION=10s\n")
+            "SWEEP_FROM=20\nSWEEP_STEP=2\nSWEEP_BISECT=0.05\nSWEEP_DURATION=10s\n")
         (d / "rtt.txt").write_text("client node1 0.1 0.2 0.3\nnode1 node2 0.1 0.4 0.5\nnode1 node3 - - -\n")
         (d / "moves.tsv").write_text("shard\tnode\tseconds\tkib\n2\t2\t10.0\t1048576\n")
         (d / "times.txt").write_text("ingest 100\nmoves 10\n")
@@ -369,7 +372,8 @@ def self_check():
             s = d / name
             (s / "ingest.json").write_text((s / "api.json").read_text())
             cpu, client = (s / "cpu.txt").read_text(), "hybrid-10-start 20 1.0\nhybrid-10-end 30 2.0\n"
-            for rate, answered, p99 in ((20, 20, 9), (40, *sat[name])):
+            # One Node's sweep bisected: 30/s, between 20 (held) and 40 (broke), held.
+            for rate, answered, p99 in ((20, 20, 9), (40, *sat[name])) + (((30, 29, 9),) if name == "one" else ()):
                 cpu += f"sweep-hybrid-{rate}-start 60 {' '.join(['0'] * 4 if name == 'spread' else ['0'])}\n"
                 cpu += f"sweep-hybrid-{rate}-end 70 {' '.join(['1'] * 4 if name == 'spread' else ['2'])}\n"
                 client += f"sweep-hybrid-{rate}-start 60 0\nsweep-hybrid-{rate}-end 70 5\n"
@@ -383,13 +387,14 @@ def self_check():
         assert r["one"]["phases"]["hybrid-10"]["client_cores"] == 0.1, r["one"]["phases"]
         assert r["spread"]["sweep"]["hybrid"][1]["node_cores"] == [0.1] * 4, r["spread"]["sweep"]
         assert r["one"]["saturation"]["hybrid"] == {
-            "per_s": 20, "broke_at": 40, "why": "25.0 answered a second, under 90% of 40"}, r["one"]
+            "per_s": 29, "broke_at": 40, "why": "25.0 answered a second, under 90% of 40"}, r["one"]
         assert r["spread"]["saturation"]["hybrid"]["why"] == "p99 30.0 ms over 20", r["spread"]
         text = render(r)
         assert "on 4 hosts (thoth-ng-yyyx.66)" in text and "client to node1 0.2; between Nodes 0.400 to 0.400" in text, text
         assert "Shard 2 to node2 in 10.0 s (1.00 GiB, 102 MiB/s)" in text, text
         assert "built (waits): one stale_indexes 5 s, codebook 3 s, settle 20 s;" in text, text
-        assert "| hybrid | 20.0 | 20.0 | 1.00 | 40/s (25.0 answered" in text, text
+        assert "| hybrid | 29.0 | 20.0 | 0.69 | 40/s (25.0 answered" in text, text
+        assert "halved until it is 5% of the rate held or less" in text, text
         assert "| hybrid | spread | 40 | 40.0 | 5.00 | 30.00 | 0 / 0 |" in text, text
         assert "0.10/0.10/0.10/0.10 | 0.50 |" in text, text
         assert "- more searches a second spread: hybrid no" in text and "hybrid at every rate" in text, text
