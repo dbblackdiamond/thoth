@@ -3,7 +3,7 @@
 Gate harness for the thoth storage engine.
 
 Every flag, workload field, example, environment variable and script, with its default:
-`docs/thoth-bench-options.md`.
+`docs/performance/thoth-bench-options.md`.
 
 ## ingest-get (first gate: ingest + exact point reads)
 
@@ -485,7 +485,7 @@ runs (`DELETE /v1/tenants/<tenant>/collections/bench`).
 
 `config/api-cohere.yaml` is the 1M-document run on Cohere's Wikipedia embeddings,
 `config/api-msmarco.yaml` the same on MS MARCO v2 with mxbai embeddings (set made by
-`scripts/msmarco-api-set.py`; runbook with `/stats`: `docs/benchmark-msmarco-api.md`). A test runs
+`scripts/msmarco-api-set.py`; runbook with `/stats`: `docs/performance/benchmark-msmarco-api.md`). A test runs
 the workload at small N on every `cargo test` (`tests/api.rs`): 300 documents of 16
 dimensions on two Shards, both vector forms, recall 1.
 
@@ -495,4 +495,4 @@ X users against a Server that already holds `bench`, each at most one search a s
 e.g. `cargo run -p thoth-bench --release --bin search-load -- --url http://host:port
 --key-file management.keys --set <set dir> --mode hybrid --users 8 --duration 60s`. The flags,
 the pacing, the counting rules (429 waited out and resent, the deadline) and a sweep loop are
-in section 11 of `docs/benchmark-msmarco-api.md`.
+in section 11 of `docs/performance/benchmark-msmarco-api.md`.

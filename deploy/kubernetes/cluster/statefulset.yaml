@@ -8,7 +8,7 @@ spec:
   replicas: 3
   # All pods start and stop at once. OrderedReady would hold a pod's start until the pods before
   # it are ready, so one broken pod would keep the others from restarting. Scale down one ordinal
-  # at a time all the same (docs/kubernetes.md, "Scale a cluster down").
+  # at a time all the same (docs/operations/kubernetes.md, "Scale a cluster down").
   podManagementPolicy: Parallel
   template:
     metadata:
@@ -18,7 +18,7 @@ spec:
       # Each pod on its own Kubernetes node where the scheduler can: a node lost takes every
       # Node on it, and two voters of three leave no majority. Preferred, not required, so a
       # cluster of fewer nodes than pods still schedules them all, sharing a node, each pod sized
-      # for its own work. Required: docs/kubernetes.md, "Spread over Kubernetes nodes".
+      # for its own work. Required: docs/operations/kubernetes.md, "Spread over Kubernetes nodes".
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:

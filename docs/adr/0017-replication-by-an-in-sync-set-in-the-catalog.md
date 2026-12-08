@@ -3,7 +3,7 @@ status: accepted
 ---
 # A Shard is replicated by an In-sync set kept in the Catalog, not by a Raft group of its own
 
-A Shard's Primary Replica ships its Canonical log to its Secondary Replicas and acknowledges a Batch once every Replica of the Shard's In-sync set holds it durably. The In-sync set is part of the Catalog. Only a Catalog change removes a failed Replica from it or names another Primary Replica, and each change of Primary Replica raises the Shard's Primary term, under which the Replicas refuse the old one (`docs/clustering-design.md` section 9, the scheme of PacificA and of Kafka's in-sync replicas). The Canonical log stays the only log of a Shard.
+A Shard's Primary Replica ships its Canonical log to its Secondary Replicas and acknowledges a Batch once every Replica of the Shard's In-sync set holds it durably. The In-sync set is part of the Catalog. Only a Catalog change removes a failed Replica from it or names another Primary Replica, and each change of Primary Replica raises the Shard's Primary term, under which the Replicas refuse the old one (`docs/design/clustering-design.md` section 9, the scheme of PacificA and of Kafka's in-sync replicas). The Canonical log stays the only log of a Shard.
 
 ## Considered Options
 

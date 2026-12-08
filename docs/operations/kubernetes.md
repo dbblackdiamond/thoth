@@ -1,7 +1,7 @@
 # thoth-server in Kubernetes
 
 Kustomize manifests for the thoth Server (the API and the engine in one process), from the
-published image `dbblackdiamond/thoth` (`docs/docker.md`).
+published image `dbblackdiamond/thoth` (`docs/operations/docker.md`).
 
 ```text
 deploy/kubernetes/
@@ -48,7 +48,7 @@ replica and its own PersistentVolumeClaim (`data-thoth-0`), not a Deployment:
 ## Deploy
 
 The image runs on **linux/amd64 and linux/arm64 nodes** from `3b1af0c` (v0.0.1) on. (Of the
-older tags, `1dd45be` is amd64 only and `635b173` arm64 only; see `docs/docker.md`.)
+older tags, `1dd45be` is amd64 only and `635b173` arm64 only; see `docs/operations/docker.md`.)
 
 1. **Make the keys** (once). A key is any string on a line; the document key file may be empty.
 
@@ -93,7 +93,7 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
   Set a CPU limit, or the engine sizes itself for the whole node.
 - **Memory.** The engine's pools are capped at `memory.engine_budget_bytes` and the request
   bodies at `server.request_bytes` (256 MiB). The rest of the limit is page cache for the data,
-  which search benefits from once the data outgrows it (`docs/workload-sensitivities.md`).
+  which search benefits from once the data outgrows it (`docs/performance/workload-sensitivities.md`).
   The budget is a cap, not a target: a larger one measured nothing for ingest or text search, as
   it only moves bytes out of the page cache. The one pool worth growing with the pod is
   `memory.ann_resident_bytes`, the IVF lists kept in memory (~84 B per vector entry): with every
@@ -105,7 +105,7 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
   StorageClass on local or low-latency SSDs: ingest waits on fsync latency, and search on random
   reads once the data no longer fits in memory. Set `storageClassName` in the volume claim to
   choose one. Which class on AWS, GCP and DigitalOcean, and how to measure it:
-  `docs/kubernetes-storage.md`.
+  `docs/operations/kubernetes-storage.md`.
 - **The small overlay** sets 250m CPU requested and 1 CPU limit, 768 MiB, a 1 GiB volume, and an
   engine budget of 512 MiB (the `gate-512m` pools) with a 64 MiB request budget. At 1 CPU the
   engine runs 1 indexing core, 2 searching cores and 1 rerank reader, and takes 8 searches at once.
@@ -115,7 +115,7 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
 
 - **The config.** Edit `base/thoth-server.yaml` (or, in your own overlay, replace it as `small/`
   does), then `kubectl apply -k`. The ConfigMap gets a new name and the pod restarts with it.
-  What each option does: `docs/configuration.md`.
+  What each option does: `docs/operations/configuration.md`.
 - **The keys.** Edit the files under `base/keys/`, then apply. The Secret gets a new name and the
   pod restarts, since the Server reads its keys only at start.
 - **The image.** Change `newTag`, or run
@@ -123,7 +123,7 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
   apply. A short outage, as above. From v0.0.1 (`3b1af0c`) to v0.0.2 the change is one way:
   v0.0.2 converts the data directory at its first start, and v0.0.1 started on it afterwards
   finds no Collection, though the Shards' data is still on the volume. If you may need to go
-  back, keep a copy of `data-thoth-0` first, a VolumeSnapshot (`docs/kubernetes-storage.md`
+  back, keep a copy of `data-thoth-0` first, a VolumeSnapshot (`docs/operations/kubernetes-storage.md`
   section 9) or a copy of its files; going back means restoring that copy, not setting the old
   tag again.
 - **Your own sizes.** Copy `small/` as a starting point: it shows how to replace the config and
@@ -141,7 +141,7 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
 ## A cluster of several Nodes
 
 The `cluster/` overlay runs the StatefulSet as a cluster: three pods, each a Node with its own
-volume, that form one cluster by themselves (`docs/clustering-design.md` sections 4 and 13).
+volume, that form one cluster by themselves (`docs/design/clustering-design.md` sections 4 and 13).
 
 **No high availability.** This stage keeps one copy of each Shard, on one Node. While a Node is
 down, restarting or lost, its Shards answer 503 `shard_unavailable`, and every Collection with a
@@ -151,7 +151,7 @@ make room for new Collections; the Shards placed before stay where they are unti
 
 **The image.** The overlay needs an image with clustering: v0.0.2 (`ddee55c`, the base's pin) or
 later. v0.0.1 (`3b1af0c`) has none: its Server refuses `cluster_key_file` as an unknown field and
-exits 2. To run another build, push it (`docs/docker.md`, Build and publish) and run
+exits 2. To run another build, push it (`docs/operations/docker.md`, Build and publish) and run
 `kustomize edit set image dbblackdiamond/thoth=dbblackdiamond/thoth:<tag>` in `cluster/`.
 
 What the overlay changes:
@@ -205,7 +205,7 @@ kubectl apply -k deploy/kubernetes/cluster --context <cluster>
 ```
 
 **The cluster's admin calls** go to the admin port of any pod but where said otherwise; those that
-change the cluster take the management key (`docs/clustering-design.md` section 13 lists them):
+change the cluster take the management key (`docs/design/clustering-design.md` section 13 lists them):
 
 ```bash
 kubectl -n thoth port-forward pod/thoth-0 8081:8081 --context <cluster> &
@@ -244,7 +244,7 @@ name to finish the join.
   three. One voter of three down leaves a majority; two leave none, and the Catalog cannot change
   (no create, alter, drop, Move, join or removal) until one returns, while the Shards of the Nodes
   up take writes, gets and searches. `PUT /cluster/voter-count` sets 1, 3 or 5
-  (`docs/clustering-design.md` section 13, Voters).
+  (`docs/design/clustering-design.md` section 13, Voters).
 - **A restart** on the pod's volume rejoins by itself: the Server waits up to 30 seconds for the
   Leader to send it what it missed, then starts on the Catalog it holds. Every pod at once, as
   after an outage, comes back the same way: they start together and elect a Leader.
@@ -256,7 +256,7 @@ name to finish the join.
   `DELETE /cluster/moves/{id}`) before a new image upgrades a Node in one. A Move between Nodes of
   different releases is refused (409 `move_refused`), or, under way when a Node in it restarts
   on the new release, waits at its hand-over, listed `waiting` with both releases, its source
-  taking the writes, unless the later release allows the pair (`docs/clustering-design.md`
+  taking the writes, unless the later release allows the pair (`docs/design/clustering-design.md`
   section 13.5). It hands over once both Nodes run the new image. Move Shards before or after
   the upgrade.
 - **Keep the stable names.** The cluster records each Node at its pod's name. One Node back at a
@@ -299,7 +299,7 @@ kubectl -n thoth scale statefulset/thoth --replicas=4 --context <cluster>
 
 The new pod starts on an empty volume and joins, as a non-voter while three Nodes vote. It holds
 nothing: a create places new Shards on it, and the Shards placed before stay where they are. Move
-some onto it, one Move per Shard (`docs/clustering-design.md` section 13.2, Spreading Shards onto
+some onto it, one Move per Shard (`docs/design/clustering-design.md` section 13.2, Spreading Shards onto
 a new Node). A pod of an ordinal that ran before starts on that ordinal's volume claim if it was
 kept: delete the claim first (Scale a cluster down, step 6).
 
@@ -308,7 +308,7 @@ kept: delete the claim first (Scale a cluster down, step 6).
 - **One site.** The Catalog's Raft group sends a heartbeat every 500 ms and waits 375 ms for an
   append's answer, which includes the follower's disk syncs; a Node is counted down after 3
   seconds without an answer, and an election follows 1.5 to 3 seconds without a heartbeat
-  (`docs/clustering-design.md` section 5.2). These are constants, set for the Nodes of one site,
+  (`docs/design/clustering-design.md` section 5.2). These are constants, set for the Nodes of one site,
   a round trip under a millisecond (section 8.2 there): keep a cluster in one region, not across
   several.
 - **Bandwidth.** A Move copies the Shard's files between Nodes, about 3 KB per document
@@ -321,7 +321,7 @@ kept: delete the claim first (Scale a cluster down, step 6).
 - **Clocks.** Nothing in this stage compares clocks between Nodes: each Raft timeout and a Move's
   stall timeout run on one Node's monotonic clock. Keep the hosts' clocks synchronised all the
   same (NTP, as for any Kubernetes node): the logs and a Move's `appended_at`
-  (`docs/clustering-design.md` section 13.3) carry each Node's own time, and the exact gets of
+  (`docs/design/clustering-design.md` section 13.3) carry each Node's own time, and the exact gets of
   replication, a later stage, will bound the drift between Nodes as a requirement.
 
 ### A Node lost for good
@@ -335,11 +335,11 @@ When a pod's volume is gone for good (its disk, or its claim deleted):
 - **If the voters left are a majority** (one lost of three), the cluster has a Leader. The lost
   Node is removed (`POST /cluster/nodes/{id}/drain`, then `DELETE /cluster/nodes/{id}`) once no
   Placement names it: reset each of its Shards, empty, onto another Node
-  (`docs/clustering-design.md` section 13.4), or drop its Collection, whose drop the Leader
+  (`docs/design/clustering-design.md` section 13.4), or drop its Collection, whose drop the Leader
   reports for the lost Node once the new pod at its name answers as another Node
   (`thoth-ng-yyyx.84`). Once the Node is removed, the new pod joins by itself, as a new Node.
 - **If they are not** (two of three lost), recover the cluster first, as
-  `docs/clustering-design.md` section 13.1 says step by step, with what each refusal means. A
+  `docs/design/clustering-design.md` section 13.1 says step by step, with what each refusal means. A
   Node to be named lost must be stopped, or unreachable at its address, before the call: its pod
   deleted, or running on an empty volume (a new Node there, which the call takes as lost). A pod
   that runs on the lost Node's volume is not lost. The recovered cluster no longer lists the lost
@@ -357,7 +357,7 @@ When a pod's volume is gone for good (its disk, or its claim deleted):
 Scaling the StatefulSet down stops the pods of the highest ordinals first and keeps their volume
 claims. Each pod is a Node holding Shards, and a Shard has one copy: never scale down before the
 Node it stops holds nothing. For each Node, the highest ordinal first, one at a time (the
-cluster's admin calls, above; `docs/clustering-design.md` section 13.2 has the steps in full):
+cluster's admin calls, above; `docs/design/clustering-design.md` section 13.2 has the steps in full):
 
 1. **Find its id**: `GET /cluster/nodes`, the Node at the pod's cluster address.
 2. **Mark it draining**: `POST /cluster/nodes/{id}/drain`. Nothing new is placed on it.

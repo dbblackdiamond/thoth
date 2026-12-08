@@ -5,10 +5,10 @@ Every option of the thoth engine (`EngineConfig`) and of the thoth Server (`Serv
 is the source of truth: `thoth-engine/src/config.rs` and `thoth-server/src/config.rs`. If this
 page and the code disagree, the code wins.
 
-Related pages: `docs/docker.md` (running the image with your own config),
-`docs/api-layer-design.md` (the Server's behaviour: sections 4.2, 6.9 and 12),
-`docs/workload-sensitivities.md` (what each workload is bound by) and
-`docs/thoth-bench-options.md` (thoth-bench's own options). Domain terms are used as
+Related pages: `docs/operations/docker.md` (running the image with your own config),
+`docs/design/api-layer-design.md` (the Server's behaviour: sections 4.2, 6.9 and 12),
+`docs/performance/workload-sensitivities.md` (what each workload is bound by) and
+`docs/performance/thoth-bench-options.md` (thoth-bench's own options). Domain terms are used as
 `GLOSSARY.md` defines them.
 
 ## 1. The config file
@@ -76,7 +76,7 @@ document key file may be empty.
 
 The Docker image ships `docker/thoth-server.yaml`: `engine: {}`, both listeners on `0.0.0.0`
 (a container's loopback is unreachable from the host), and paths inside the container. To change
-it, see `docs/docker.md`, "Your own config". Write only the fields you change, so a later retune
+it, see `docs/operations/docker.md`, "Your own config". Write only the fields you change, so a later retune
 of the defaults still reaches you.
 
 ### The log level: `THOTH_LOG`
@@ -103,7 +103,7 @@ with why (`a call to another Node failed`). A search round's call, a get's or a 
 read's that another Node takes and does not answer by nine tenths of the request deadline from
 the request's start is logged at WARN, with the op and the wait; so is a write's call another
 Node does not answer before the write gives it up, at the request deadline, with the op, the
-Collection and the Shard: its outcome is unknown (`docs/clustering-design.md` sections 6.1 and
+Collection and the Shard: its outcome is unknown (`docs/design/clustering-design.md` sections 6.1 and
 6.2). DEBUG is verbose: name the targets you need.
 
 ## 2. Reading the tables
@@ -520,13 +520,13 @@ When to change them:
 
 ## 16. `server`: the Server
 
-The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
+The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 12).
 
 | Option | Default | What it does |
 |---|---|---|
 | `data_dir` | none: **required** | The one data directory the process owns. |
 | `api_bind` | `127.0.0.1:8080` | Address of the API listener. |
-| `api_address` | the address `api_bind` binds | Where clients reach this Node's API, `host:port`, as the cluster records it and `GET /cluster/nodes` lists it (`docs/api-layer-design.md` section 6.10). Recorded as `cluster_address` is. In Kubernetes, each pod's stable name (`docs/kubernetes.md`). |
+| `api_address` | the address `api_bind` binds | Where clients reach this Node's API, `host:port`, as the cluster records it and `GET /cluster/nodes` lists it (`docs/design/api-layer-design.md` section 6.10). Recorded as `cluster_address` is. In Kubernetes, each pod's stable name (`docs/operations/kubernetes.md`). |
 | `admin_bind` | `127.0.0.1:8081` | Address of the admin listener (`/livez`, `/readyz`, `/stats`, `/metrics`). |
 | `tenant.name` | `default` | The one Tenant v1 serves: the `{tenant}` in every API path. |
 | `tenant.id` | `1` | That Tenant's id, stored with its Collections in the Catalog. |
@@ -537,17 +537,17 @@ The Server's own settings (`docs/api-layer-design.md`, sections 4.2 and 12).
 | `max_batch_documents` | `10000` | Most documents in a batch request. |
 | `management_key_file` | none: **required** | The management keys, one per line, read at start. A management key may create, alter and drop Collections and is accepted on every call. |
 | `document_key_file` | none: **required** | The document-and-search keys, one per line, read at start. May be empty. Accepted on every call except creating, altering and dropping a Collection. |
-| `cluster_key_file` | none | The cluster key, the file's one line, the same file on every Node, read at start; every call between Nodes carries it. Without it the Server is a cluster of one that no Node reaches: it binds no cluster listener, joins no cluster and lets no Node join its own (`docs/clustering-design.md` section 4). |
+| `cluster_key_file` | none | The cluster key, the file's one line, the same file on every Node, read at start; every call between Nodes carries it. Without it the Server is a cluster of one that no Node reaches: it binds no cluster listener, joins no cluster and lets no Node join its own (`docs/design/clustering-design.md` section 4). |
 | `cluster_bind` | `127.0.0.1:8082` | Address of the cluster listener, bound only with a cluster key. |
-| `cluster_address` | the address `cluster_bind` binds | Where the other Nodes reach this one, `host:port`, as the cluster records it; a host name is resolved when a connection is made. Required when `cluster_bind` binds every interface. A Node started with another one is recorded at it through the Leader (section 13 there, Joining). In Kubernetes, each pod's stable name (`docs/kubernetes.md`). |
+| `cluster_address` | the address `cluster_bind` binds | Where the other Nodes reach this one, `host:port`, as the cluster records it; a host name is resolved when a connection is made. Required when `cluster_bind` binds every interface. A Node started with another one is recorded at it through the Leader (section 13 there, Joining). In Kubernetes, each pod's stable name (`docs/operations/kubernetes.md`). |
 | `request_deadline` | `30s` | A call still running past it is answered 504; a write's outcome is then unknown. |
 | `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
 | `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
 | `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more is refused at once with 429 `overloaded`. `0` is `searches_per_search_turn` x the Engine's searching cores x the Nodes in the cluster, as this Node's Catalog lists them (1 on a single Server); it follows the cluster as Nodes join and leave. Reported as `thoth_api_max_searches_in_flight`. |
 | `searches_per_search_turn` | `4` | Places in the default search cap per Engine search turn (`cpu.max_searching_cores`) and per Node. Read only when `max_searches_in_flight` is `0`. |
-| `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source, takes no step and does not wait, caught up, until it can lead for this long is cancelled by the Leader (`docs/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
-| `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
+| `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source, takes no step and does not wait, caught up, until it can lead for this long is cancelled by the Leader (`docs/design/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
+| `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/design/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
 
 Constraints:
 
@@ -568,10 +568,10 @@ Constraints:
 When to change them:
 
 - **`api_bind`, `admin_bind`**: loopback by default; exposing either is an explicit change. In
-  Docker both are `0.0.0.0` and `-p` decides what the host exposes (`docs/docker.md`). The admin
+  Docker both are `0.0.0.0` and `-p` decides what the host exposes (`docs/operations/docker.md`). The admin
   port has no key, but its routes only read.
 - **`max_shards_per_collection`**: 32 is the largest count measured, not a recommendation. On
-  one machine more Shards cost search throughput and buy no ingest (`docs/api-layer-design.md`,
+  one machine more Shards cost search throughput and buy no ingest (`docs/design/api-layer-design.md`,
   section 12.1).
 - **`max_searches_in_flight`**: on a single Server the default is 4 x
   `cpu.max_searching_cores`, as derived in section 9 (8 on 4 cores, 24 on 12, 32 on 16): one search
@@ -585,7 +585,7 @@ When to change them:
   new ones are refused until the count is under the new cap. Past the cap a search does not
   queue, so clients see 429 rather than growing latency. Raise it if a bursty client gets 429s
   while the CPU has room; lower it to keep tail latency down. A value set here is the cap
-  whatever the Nodes. `docs/docker.md` shows 64 as an example.
+  whatever the Nodes. `docs/operations/docker.md` shows 64 as an example.
 - **`searches_per_search_turn`**: the 4 of the default above, the places a Node gives each of
   its search turns; it scales the default cap on a single Server and on every Node of a
   cluster alike. It exists because the right number may depend on the cores per Node: a
@@ -597,7 +597,7 @@ When to change them:
 - **`move_bytes_per_second`**: a Move's copy takes about the Shard's files over this, and its
   catch-up the log written meanwhile over this less the Shard's write rate. At 10M documents
   (29 GB of files) the default copies in about 7 minutes, where unpaced the copy took 1.6
-  minutes and doubled the source's search p99 (`docs/clustering-design.md` section 8). Lower it
+  minutes and doubled the source's search p99 (`docs/design/clustering-design.md` section 8). Lower it
   if the source's searches slow during a Move; raise it, or set `0`, when a Move must end fast,
   as when emptying a Node. The export's hash, which reads every file of the Shard once before
   the copy, is not paced.

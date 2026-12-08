@@ -1,4 +1,4 @@
-# Run by each pod's `join` container (statefulset.yaml; docs/kubernetes.md, "How a pod joins").
+# Run by each pod's `join` container (statefulset.yaml; docs/operations/kubernetes.md, "How a pod joins").
 # Once this pod's Server has started, it makes the Node a member of the cluster. A new Server's
 # Catalog is at version 0; a join, a create or any other change moves it on.
 # - A Node past version 0 does nothing: a member restarted on its volume rejoins by itself,

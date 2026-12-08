@@ -2,7 +2,7 @@
 # /etc/thoth/config/. kustomization.yaml generates the ConfigMap from this file, so an edit gives
 # it a new name and `kubectl apply -k` restarts the pod with it (the Server reads it only at start).
 # Write only what you change: everything else takes the engine's tuned defaults
-# (docs/configuration.md), and a later retune of them still reaches you.
+# (docs/operations/configuration.md), and a later retune of them still reaches you.
 #
 # Sized for the StatefulSet's 8 CPUs and 8 GiB:
 # - CPU needs nothing here. With cpu.cores 0 the engine counts the CPUs the pod's limit allows and
@@ -12,7 +12,7 @@
 #   budget measured nothing for ingest or text search (it only moves bytes out of the page cache),
 #   with one exception, raised here: resident IVF lists. With every list of a 10M collection
 #   resident, vector p50 fell 23% and searches/s rose 11-13% (thoth-ng-1n3k;
-#   docs/workload-sensitivities.md, "Memory: engine budget").
+#   docs/performance/workload-sensitivities.md, "Memory: engine budget").
 engine:
   memory:
     # The default 1.5 GiB plus 768 MiB for the lists below. With the block cache below, the
@@ -25,7 +25,7 @@ engine:
     ann_resident_bytes: 1Gi
     # The default 192 MiB missed 94% of lookups at 10M documents. Given to the page cache, 128
     # MiB of it cut hybrid p99 at 150 users from 44 to 38 ms, and raised the most searches/s
-    # from 152 to 168 (thoth-ng-qdob, docs/performance.md).
+    # from 152 to 168 (thoth-ng-qdob, docs/performance/performance.md).
     block_cache_bytes: 64Mi
 server:
   # The PersistentVolumeClaim `data` (statefulset.yaml).

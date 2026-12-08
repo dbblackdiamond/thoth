@@ -136,7 +136,7 @@ Destroy the droplet only after `copy verified` and `ps -eo args | grep -c '[b]as
 
 ## 8. The MS MARCO API set from Spaces
 
-The API benchmarks (`thoth-bench --workload api`, `search-load`; `docs/benchmark-msmarco-api.md`)
+The API benchmarks (`thoth-bench --workload api`, `search-load`; `docs/performance/benchmark-msmarco-api.md`)
 read the 10M MS MARCO API set. A copy lives in the private Spaces bucket `thoth-datasets` (sfo3),
 under `msmarco-api-set/`, uploaded on 2026-11-26:
 

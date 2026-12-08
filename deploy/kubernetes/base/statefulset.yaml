@@ -1,4 +1,4 @@
-# The thoth Server: the API and the engine in one process (docs/architecture.md).
+# The thoth Server: the API and the engine in one process (docs/design/architecture.md).
 #
 # A StatefulSet of exactly one replica, not a Deployment: one process owns one data directory, and
 # v1 has no replication, so a second replica would be a second, unrelated Server. A Deployment's
@@ -71,7 +71,7 @@ spec:
           # Memory: the engine's pools are capped at memory.engine_budget_bytes (2.25 GiB in
           # thoth-server.yaml, for 1 GiB of resident IVF lists), the request bodies at
           # server.request_bytes (256 MiB); the rest of the limit is page cache for the data,
-          # which search reads benefit from (docs/workload-sensitivities.md).
+          # which search reads benefit from (docs/performance/workload-sensitivities.md).
           resources:
             requests:
               cpu: "8"

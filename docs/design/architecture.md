@@ -7,8 +7,8 @@ lives in the ADRs and design documents it links to, and the code is the source o
 page and the code disagree, the code wins.
 
 Related pages: `Hybrid_Search_Engine_Storage_Document_Design_v0_3.md` (the storage design),
-`docs/api-layer-design.md` (the Server), `docs/adr/` (decisions 0001 to 0015),
-`docs/configuration.md` (every option), `docs/workload-sensitivities.md` (what bounds each
+`docs/design/api-layer-design.md` (the Server), `docs/adr/` (decisions 0001 to 0015),
+`docs/operations/configuration.md` (every option), `docs/performance/workload-sensitivities.md` (what bounds each
 workload), `docs/vector-search-primer.md` (IVF and PQ in plain terms) and `INVARIANTS.md` (the
 rules each subsystem keeps; grep it by section). Domain terms are used as `GLOSSARY.md` defines
 them.
@@ -78,7 +78,7 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
 
 `thoth-server/src/lib.rs` lists the modules: `admin`, `http`, `coordinator`, `codec`, `filter`,
 `shard_ops`, `shard_service`, `file_copy`, `transport`, `raft`, `stats`, `host`, `catalog`, `config`. The behaviour of every call is specified in
-`docs/api-layer-design.md`; `thoth-server/openapi.yaml` is the HTTP contract.
+`docs/design/api-layer-design.md`; `thoth-server/openapi.yaml` is the HTTP contract.
 
 ### 2.1 Process, start and stop
 
@@ -380,7 +380,7 @@ changed it.
 
 ### 2.7 Limits and budgets
 
-Every refusal here is immediate and appends nothing. Options are in `docs/configuration.md`,
+Every refusal here is immediate and appends nothing. Options are in `docs/operations/configuration.md`,
 section 16.
 
 | Guard | Where | Answer |
@@ -737,7 +737,7 @@ ADR-0006. INVARIANTS: "Visibility generations and Delete jobs".
 ### 3.14 Memory pools and the budget
 
 `thoth-engine/src/config.rs` (`MemoryConfig`, `Pool`), `telemetry.rs`. INVARIANTS:
-"Configuration and memory". Options: `docs/configuration.md`, section 15.
+"Configuration and memory". Options: `docs/operations/configuration.md`, section 15.
 
 Fifteen pools (`Pool::ALL`), all Engine-wide. Configuration validation refuses a configuration
 whose pools sum past `memory.engine_budget_bytes`. Each reports `thoth_pool_bytes{pool}` and
@@ -762,7 +762,7 @@ the engine budget, and pins glibc's mmap and trim thresholds (`start_malloc_trim
 
 ### 3.15 CPU pools
 
-`thoth-engine/src/cores.rs`, `readers.rs`. Options: `docs/configuration.md`, section 9.
+`thoth-engine/src/cores.rs`, `readers.rs`. Options: `docs/operations/configuration.md`, section 9.
 
 | Pool | Type | Default size | Used by |
 |---|---|---|---|
@@ -785,7 +785,7 @@ field dictionaries and drop task use the same seam; its config and key files are
 `std::fs`, and fjall does its own I/O under `directories/`. The Server wraps `RealFs` in
 `CountingFs` (`fs/counting.rs`), which counts reads and appends by file kind and thread group
 into `thoth_fs_read_bytes_total`, `thoth_fs_reads_total` and `thoth_fs_written_bytes_total`
-(`docs/api-layer-design.md` section 13); the soak keeps its own counting `Fs` and shares the
+(`docs/design/api-layer-design.md` section 13); the soak keeps its own counting `Fs` and shares the
 file kinds.
 
 ### 3.17 Telemetry
@@ -968,7 +968,7 @@ all completed. Completion is per Shard, not atomic across Shards.
 | k-means threads (unnamed) | scoped, during a training | trainer | |
 
 Shard threads are named by `shard_id` only, so Shard 1 of two Collections both run a
-`thoth-log-1`. `docs/api-layer-design.md`, section 12.1, measured 5 threads per Shard plus about
+`thoth-log-1`. `docs/design/api-layer-design.md`, section 12.1, measured 5 threads per Shard plus about
 25 for the Server.
 
 ### 5.2 Synchronisation and publication
@@ -1092,7 +1092,7 @@ Differences between the design documents and `main`; the code is what runs.
 - **Identifiers.** The design's `segment_id` names a canonical file; in the code canonical files
   are Packs (`pack_id`) and a Segment is the index unit, as `GLOSSARY.md` defines.
 
-**API layer design (`docs/api-layer-design.md`)**
+**API layer design (`docs/design/api-layer-design.md`)**
 
 - Section 4.1 says two processes on one data directory are refused by the engine's own open
   checks. No thoth code takes a lock: the refusal is fjall's lock file in `directories/`.

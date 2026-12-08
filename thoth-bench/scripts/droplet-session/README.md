@@ -16,7 +16,7 @@ can sleep.
 | `ingest.sh` | client | One `thoth-bench --workload api` run: ingest, time until searchable, recall@10 (per nprobe with `recall_nprobes`), optionally the search mix. Writes its `bench.yaml`. |
 | `sweep.sh` | client | `search-load` at each user count: mode `bm25`, `vector` or `hybrid`, warmup, duration, optional `--nprobe`. |
 | `session.sh` | client | The orchestrator: blocks A-K, resumable, one log line per step, the bench lock per step. |
-| `analyze.py` | anywhere | The tables for docs/performance.md from a results dir, or every measure of one step. `python3 -I`. |
+| `analyze.py` | anywhere | The tables for docs/performance/performance.md from a results dir, or every measure of one step. `python3 -I`. |
 | `selftest.sh` | Linux | The checks that need no Server, with stubs: property quoting over ssh, the resume logic, arguments, the derived configs. |
 
 The engine configs (`server-setup.sh` writes them into `/etc/thoth/`, each derived from a shipped
@@ -69,7 +69,7 @@ g-16vcpu-64gb (lscpu should say Xeon Platinum 8358, as in session 2), the client
 them. The Server's VPC address: on it, `ip -4 -br addr show eth1`, or
 `curl -s http://169.254.169.254/metadata/v1/interfaces/private/0/ipv4/address`.
 
-**The Server** (`docs/droplet-baseline.md` sections 1 and 2 for the clone and `baseline-setup.sh`):
+**The Server** (`docs/performance/droplet-baseline.md` sections 1 and 2 for the clone and `baseline-setup.sh`):
 
 ```bash
 git clone -b main https://github.com/dbblackdiamond/thoth.git /root/thoth-ng
@@ -87,7 +87,7 @@ ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519      # for the Server; then, fr
 #   ssh $C cat .ssh/id_ed25519.pub | ssh $S 'cat >> .ssh/authorized_keys'
 ```
 
-The data set into `/root/msmarco-api-set`: `docs/droplet-baseline.md` section 8, with `$D`
+The data set into `/root/msmarco-api-set`: `docs/performance/droplet-baseline.md` section 8, with `$D`
 the client. The 10M truth file comes with it from Spaces; the bench finds it by its size.
 
 **Launch** on the client:
@@ -110,7 +110,7 @@ SERVER=<server private IP> SRV_SSH=root@<server private IP> \
 | `NPROBES` | `32,64,128,256,512` | Recall@10 per value (A, B) and D's steps. |
 | `E4G_PROPS` | `MemoryMax=6G CPUQuota=400%` | The `4g` arm's limits: its 4 GiB budget plus request bytes and allocator headroom. |
 | `SKIP_LIMITS` | empty | Unit properties to drop, e.g. `CPUQuota`; the arm runs without it. |
-| `BIG` | `10M` | The size of the full-size ingests (B and H), e.g. `40M` (`docs/benchmark-runbook-40m.md`). The set needs that many rows and its truth file. |
+| `BIG` | `10M` | The size of the full-size ingests (B and H), e.g. `40M` (`docs/performance/benchmark-runbook-40m.md`). The set needs that many rows and its truth file. |
 | `SIZE`, `SHORT` | | The dry run, below. |
 
 **Watch:** `ssh $C tail /root/session3/session.log` (one line per step: name, exit, seconds, the
@@ -133,7 +133,7 @@ cd ~/thoth-combined/droplet-session3/results && md5sum -c --quiet ../MD5SUMS && 
 ```
 
 On the Mac, `md5 -r` in place of `md5sum` and compare the sorted lists as in
-`docs/droplet-baseline.md` section 7. Destroy the droplets only after `copy verified`.
+`docs/performance/droplet-baseline.md` section 7. Destroy the droplets only after `copy verified`.
 
 ## Analysis
 

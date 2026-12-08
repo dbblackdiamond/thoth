@@ -2,7 +2,7 @@
 # address the other Nodes reach it at. Its name resolves from the pod's start, not from its
 # readiness: a pod is ready only once joined, and the Leader reaches it at that name to send it
 # the Catalog. A pod that is gone stops resolving, and a stopped Server's port refuses, which a
-# recovery takes as lost (docs/clustering-design.md section 13.1): no Node's address is ever a
+# recovery takes as lost (docs/design/clustering-design.md section 13.1): no Node's address is ever a
 # proxy or a Service's IP (thoth-join is for joins only).
 apiVersion: v1
 kind: Service

@@ -1,4 +1,4 @@
-# Points the thoth volume claim at a StorageClass (docs/kubernetes-storage.md, "Choose the class in
+# Points the thoth volume claim at a StorageClass (docs/operations/kubernetes-storage.md, "Choose the class in
 # an overlay"). Here the small overlay on DigitalOcean's existing do-block-storage-xfs-retain; for
 # your own, change `resources` (../../base or your overlay) and `value` (thoth-gp3,
 # thoth-hyperdisk-balanced, thoth-pd-ssd, ...), and apply the StorageClass first, on its own.

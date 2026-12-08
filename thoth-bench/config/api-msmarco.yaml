@@ -9,7 +9,7 @@
 # <dir> 1000000`), else gt-ip-k10-<count>.ibin; at most 100,000 documents are judged in-run.
 # The nested corpus holds 9,966,682 passages: 1M and 4M are nre.10's sizes, and docs: 9966682
 # is the full set (gt-ip-k10-9966682.ibin).
-# Runbook: docs/benchmark-msmarco-api.md. Omitted fields take the defaults (README.md).
+# Runbook: docs/performance/benchmark-msmarco-api.md. Omitted fields take the defaults (README.md).
 dataset_dir: /path/to/msmarco-api-set
 docs: 1000000
 dims: 1024

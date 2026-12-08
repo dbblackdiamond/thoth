@@ -1,4 +1,4 @@
-# A cluster of several Nodes (docs/kubernetes.md, "A cluster of several Nodes"): the base's
+# A cluster of several Nodes (docs/operations/kubernetes.md, "A cluster of several Nodes"): the base's
 # StatefulSet at 3 replicas, each pod a Node with its own volume, which join pod 0's cluster by
 # themselves. Make the base's two key files and this overlay's cluster key first (keys/ is not
 # committed in either), then:

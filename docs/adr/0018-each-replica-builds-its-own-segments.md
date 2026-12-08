@@ -3,7 +3,7 @@ status: accepted
 ---
 # Each Replica builds its own Segments; nothing derived is shipped between Replicas
 
-The Replicas of a Shard exchange the Canonical log and nothing else. Each one builds its Rowsets, Segments, vector lists and kill sets from its own copy of the log, and runs its own compaction and merges (`docs/clustering-design.md` section 9.5). Replicas therefore agree on Seqs and DocKeys and differ in Packs, Segments and ordinals. A Move is the one exception, and only at its start: the new Replica begins from a copy of the files and diverges from there.
+The Replicas of a Shard exchange the Canonical log and nothing else. Each one builds its Rowsets, Segments, vector lists and kill sets from its own copy of the log, and runs its own compaction and merges (`docs/design/clustering-design.md` section 9.5). Replicas therefore agree on Seqs and DocKeys and differ in Packs, Segments and ordinals. A Move is the one exception, and only at its start: the new Replica begins from a copy of the files and diverges from there.
 
 ## Considered Options
 

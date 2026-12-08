@@ -1,5 +1,5 @@
 # thoth-server, the API Server with its engine in the same process (thoth-ng-dfvs). From the repo
-# root: docker build -t thoth . Running it (config, keys, data, ports): docs/docker.md.
+# root: docker build -t thoth . Running it (config, keys, data, ports): docs/operations/docker.md.
 FROM rust:1.100.0-bookworm AS build
 WORKDIR /src
 COPY . .

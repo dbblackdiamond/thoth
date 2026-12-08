@@ -78,7 +78,7 @@ Setting `page_size=10` makes the Server rank the same `top_k` window and
 fetch only the first page. The 25-user comparisons kept the default probe
 width. The release Server handled pagination, and the load generator was
 extended to send `page_size`. Each search measured one page.
-See the [search API](api-layer-design.md#67-search).
+See the [search API](../design/api-layer-design.md#67-search).
 
 | `top_k` | BM25 | Vector | Hybrid |
 | ---: | --- | --- | --- |

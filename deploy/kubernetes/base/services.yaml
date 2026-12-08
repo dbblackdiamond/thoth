@@ -13,7 +13,7 @@ spec:
       port: 8080
       targetPort: api
 ---
-# thoth-admin: /livez, /readyz, /stats and /metrics, with no key (docs/api-layer-design.md 4.1).
+# thoth-admin: /livez, /readyz, /stats and /metrics, with no key (docs/design/api-layer-design.md 4.1).
 # Keep it ClusterIP: for Prometheus and operators inside the cluster, never exposed outside.
 apiVersion: v1
 kind: Service

@@ -1,5 +1,5 @@
 # thoth's data volume on GKE: Hyperdisk Balanced with IOPS and throughput provisioned
-# (docs/kubernetes-storage.md, "GCP"). For node pools of a series that takes Hyperdisk Balanced
+# (docs/operations/kubernetes-storage.md, "GCP"). For node pools of a series that takes Hyperdisk Balanced
 # (C3, C3D, C4, C4A, C4D, N4, N4D, ...); N4 and C4 take no Persistent Disk at all. On N2 or E2
 # nodes use gcp-pd-ssd.yaml instead. Needs GKE 1.26 or later.
 #
