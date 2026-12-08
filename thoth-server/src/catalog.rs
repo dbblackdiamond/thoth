@@ -17,7 +17,7 @@
 //! synced. A data directory of before, whose catalog was `catalog-{version:06}` files, is
 //! converted at its first start ([`convert`]). When no majority of voters can return, a
 //! recovery makes one surviving Node the only voter (`recover.rs`).
-mod join;
+pub(crate) mod join;
 mod recover;
 
 pub use recover::{Recovery, Unavailable};
@@ -2055,6 +2055,47 @@ mod tests {
         assert_eq!(read, expected);
     }
 
+    #[test]
+    fn a_declaration_refuses_a_member_it_does_not_know_from_json_and_skips_it_from_cbor() {
+        // A client's: refused, at every level, as every request body member it does not know.
+        for json in [
+            r#"{"txt": {}}"#,
+            r#"{"text": {"folding": true}}"#,
+            r#"{"vector": {"dims": 4, "metric": "cosine", "nlist": 8}}"#,
+            r#"{"multi_vector": {"dims": 2, "metric": "l2", "max_vectors": 4, "pool": 1}}"#,
+        ] {
+            let refused = serde_json::from_str::<FieldDecl>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("unknown field"), "{json}: {refused}");
+        }
+        // The Catalog's, as a later release's change or snapshot carries it: skipped.
+        let later = r#"{"sparse": {}, "text": {"stemmer": null, "folding": true},
+            "vector": {"dims": 4, "metric": "cosine", "nlist": 8},
+            "multi_vector": {"dims": 2, "metric": "l2", "max_vectors": 4, "pool": 1}}"#;
+        let later: ciborium::Value = serde_json::from_str(later).unwrap();
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&later, &mut cbor).unwrap();
+        let read: FieldDecl = ciborium::from_reader(cbor.as_slice()).unwrap();
+        let expected = FieldDecl {
+            text: Some(AnalyzerConfig {
+                stemmer: None,
+                ..Default::default()
+            }),
+            filter: false,
+            vector: Some(VectorDecl {
+                dims: 4,
+                metric: Metric::Cosine,
+            }),
+            multi_vector: Some(MultiVectorDecl {
+                dims: 2,
+                metric: Metric::L2,
+                max_vectors: 4,
+            }),
+        };
+        assert_eq!(read, expected);
+    }
+
     fn declared(names: &[&str]) -> BTreeMap<String, FieldDecl> {
         (names.iter())
             .map(|n| (n.to_string(), FieldDecl::default()))
@@ -3032,33 +3073,41 @@ mod tests {
     }
 
     #[test]
-    fn a_cluster_of_one_records_its_changed_cluster_address_at_start() {
+    fn a_cluster_of_one_records_its_changed_cluster_address_and_release_at_start() {
         let dir = tempfile::tempdir().unwrap();
-        let open_at = |cluster: Option<&str>| {
+        let open_at = |cluster: Option<&str>, release: &str| {
             let addr = NodeAddr {
                 api: None,
                 api_address: None,
                 cluster: cluster.map(str::to_owned),
-                release: None,
+                release: Some(release.into()),
             };
             CatalogStore::open(Arc::new(RealFs), dir.path(), addr, Cluster::default()).unwrap()
         };
         let at = |store: &CatalogStore| {
             let catalog = store.snapshot();
             let node = catalog.nodes.values().next().unwrap();
-            (node.addr.cluster.clone().unwrap(), catalog.version)
+            let release = node.addr.release.clone().unwrap();
+            (node.addr.cluster.clone().unwrap(), release, catalog.version)
         };
+        let release = |r: &str| r.to_string();
         // Started without a cluster key, then given one: its id, then its address.
-        let store = open_at(None);
-        let (id, version) = at(&store);
+        let store = open_at(None, RELEASE);
+        let (id, recorded, version) = at(&store);
+        assert_eq!(recorded, RELEASE);
         drop(store);
-        let store = open_at(Some("10.0.0.1:8082"));
-        assert_eq!(at(&store), ("10.0.0.1:8082".into(), version + 1));
+        let store = open_at(Some("10.0.0.1:8082"), RELEASE);
+        let address = "10.0.0.1:8082".to_string();
+        assert_eq!(at(&store), (address.clone(), release(RELEASE), version + 1));
         drop(store);
-        // The same address again changes nothing.
-        let store = open_at(Some("10.0.0.1:8082"));
-        assert_eq!(at(&store), ("10.0.0.1:8082".into(), version + 1));
+        // The same address and release again change nothing.
+        let store = open_at(Some("10.0.0.1:8082"), RELEASE);
+        assert_eq!(at(&store), (address.clone(), release(RELEASE), version + 1));
         assert_ne!(id, "10.0.0.1:8082");
+        drop(store);
+        // Restarted on another release, as an upgrade does: recorded at it, one version.
+        let store = open_at(Some("10.0.0.1:8082"), "99.0.0");
+        assert_eq!(at(&store), (address, release("99.0.0"), version + 2));
     }
 
     #[test]

@@ -29,12 +29,12 @@ pub(super) const JOIN: &str = "join";
 
 /// A join under way, as `join` holds it until the Node holds the cluster's Catalog.
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct Joining {
+pub(crate) struct Joining {
     /// The cluster address of the Node the join named.
-    address: String,
+    pub(crate) address: String,
     /// Whether the Node's own Raft state is dropped, so what its data directory holds now is
     /// the cluster's.
-    dropped: bool,
+    pub(crate) dropped: bool,
 }
 
 fn refused(why: &str) -> CatalogError {

@@ -19,6 +19,8 @@
 pub mod admin;
 pub mod catalog;
 pub mod codec;
+#[cfg(test)]
+mod compat;
 pub mod config;
 pub mod coordinator;
 pub mod file_copy;
