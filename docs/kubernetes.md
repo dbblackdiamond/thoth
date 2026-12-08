@@ -60,7 +60,9 @@ older tags, `1dd45be` is amd64 only and `635b173` arm64 only; see `docs/docker.m
    ```
 
 2. **Pick the image tag** in `base/kustomization.yaml` (`images:`, `newTag`): a published
-   tag, the main commit it was built from. The default is `ddee55c`, v0.0.2.
+   tag, the main commit it was built from. The default is `ddee55c`, v0.0.2. Moving a Server of
+   v0.0.1 to it is one way: copy its volume first if you may need to go back (Change it, The
+   image).
 
 3. **Apply**, naming the cluster explicitly:
 
@@ -118,7 +120,12 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
   pod restarts, since the Server reads its keys only at start.
 - **The image.** Change `newTag`, or run
   `kustomize edit set image dbblackdiamond/thoth=dbblackdiamond/thoth:<tag>` in `base/`, then
-  apply. A short outage, as above.
+  apply. A short outage, as above. From v0.0.1 (`3b1af0c`) to v0.0.2 the change is one way:
+  v0.0.2 converts the data directory at its first start, and v0.0.1 started on it afterwards
+  finds no Collection, though the Shards' data is still on the volume. If you may need to go
+  back, keep a copy of `data-thoth-0` first, a VolumeSnapshot (`docs/kubernetes-storage.md`
+  section 9) or a copy of its files; going back means restoring that copy, not setting the old
+  tag again.
 - **Your own sizes.** Copy `small/` as a starting point: it shows how to replace the config and
   patch the resources and the volume size. The volume size is fixed when the claim is made; to
   grow an existing one, edit the PersistentVolumeClaim if its StorageClass allows expansion.
@@ -188,7 +195,9 @@ its Shards' part to the Nodes holding them.
 **From a Server of the base**, keeping its data: `podManagementPolicy` cannot change on a
 StatefulSet that exists. Delete the StatefulSet alone, which keeps its volume claim, then apply the
 overlay: pod 0 starts on its data directory as the first Node, holding every Shard of its
-Collections, and the new pods join it. Spread the Shards with Moves (Scale up, below).
+Collections, and the new pods join it. Spread the Shards with Moves (Scale up, below). A Server of
+v0.0.1 is upgraded one way at that start: copy its volume first if you may need to go back
+(Change it, The image).
 
 ```bash
 kubectl -n thoth delete statefulset thoth --context <cluster>
