@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="images/thoth_logo.svg" alt="thoth logo" width="200">
+</p>
+
 # thoth
 
 thoth is a hybrid search server written in Rust. You store JSON documents in a Collection and
