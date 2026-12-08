@@ -344,6 +344,7 @@ fn catalog() -> Catalog {
         ]),
         voter_count: 3,
         removed: BTreeSet::from([node(5)]),
+        moves_between: BTreeSet::from([["0.0.2".into(), "0.0.3".into()]]),
         collections: vec![collection(), dropping()],
     }
 }
@@ -430,6 +431,9 @@ fn changes() -> Vec<Change> {
             id,
             shard: 1,
             node: n2,
+        },
+        Change::AllowMovesBetween {
+            releases: ["0.0.2".into(), "0.0.3".into()],
         },
     ]
 }
@@ -1257,6 +1261,16 @@ fn a_later_release_s_messages_and_files_with_fields_this_one_does_not_know_still
             "Change/change/Create/collection/fields/body/text",
             "Change/change/Create/collection/fields/image/vector",
         ],
+    );
+    // A variant of named fields, so a later release may add one, as to this allowance.
+    let allow = Message::Change {
+        from: id(2),
+        change: changes().pop().unwrap(),
+    };
+    tolerates(
+        "an allowance of Moves",
+        &allow,
+        &["Change/change/AllowMovesBetween"],
     );
     tolerates("an unseat", unseat, &["Unseat", "Unseat/unseat"]);
     tolerates("a promise", promise, &["Promise", "Promise/ask"]);

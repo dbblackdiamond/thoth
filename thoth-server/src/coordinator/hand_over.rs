@@ -3,8 +3,10 @@
 //! Once its Replica is open, holds the source's log to within a part of its end, or as close as
 //! the catch-up comes (`catch_up.rs`), and can lead, serving every definition active for the
 //! Collection with the Codebook versions the Catalog names ([`cannot_lead`]), the destination
-//! asks the source to hand over ([`ShardRequest::HandOver`]). The source makes its Replica a
-//! Secondary Replica under the next Primary term, durably: its writer commits the Batches
+//! asks the source to hand over ([`ShardRequest::HandOver`]). The source refuses while its
+//! Catalog records the two Nodes at releases it does not allow a Move between: the Move waits at
+//! its catch-up, the source taking the Shard's writes ([`waits_for_release`]). Otherwise it
+//! makes its Replica a Secondary Replica under the next Primary term, durably: its writer commits the Batches
 //! queued before and none after (CL7), and from then on it serves no write or get routed under
 //! the Primary term before ([`fenced`]), whatever its Catalog says. It answers the last Seq it committed. The
 //! destination ships the tail of the source's log through that Seq, checks its log holds it,
@@ -70,21 +72,35 @@ pub(super) fn cannot_lead(c: &Collection, replica: &ShardHost) -> Option<String>
     })
 }
 
+/// Why Move `m` of `catalog` does not hand over, if its Nodes' releases refuse it
+/// ([`Catalog::refuses_move`]): it waits at its catch-up, the source taking the Shard's writes,
+/// until both record one release or the Catalog allows their pair (clustering design section
+/// 8). Its source checks it, against its Catalog, before it fences.
+fn waits_for_release(catalog: &Catalog, m: &Move) -> Option<String> {
+    let why = catalog.refuses_move(m.source, m.destination)?;
+    Some(format!(
+        "{why}; its hand-over waits for both to run one release, or for Moves between the two to be allowed"
+    ))
+}
+
 /// How long the Placement listing waits for a Move's destination to say why it waits to lead.
 const WAITING_ASK: Duration = Duration::from_secs(1);
 
 impl Coordinator {
     /// Why this Node's Replica of `identity`, the destination of Move `move_id` at its catch-up,
-    /// cannot lead yet ([`cannot_lead`]); none while it can, is not open, or this Node's Catalog
-    /// lists no such Move. Answered with the Move's progress (`thoth-ng-yyyx.108`).
+    /// cannot lead yet ([`cannot_lead`]), or why the Move's releases keep it from handing over
+    /// ([`waits_for_release`]); none while it can, is not open, or this Node's Catalog lists no
+    /// such Move. Answered with the Move's progress (`thoth-ng-yyyx.108`).
     pub(super) fn waits_to_lead(&self, identity: ShardIdentity, move_id: u64) -> Option<String> {
         let catalog = self.catalog.snapshot();
         let id = Uuid::from_u128(identity.collection_id);
         let listed = listed_to(&catalog, (id, identity.shard_id, move_id), self.node_id());
-        let Some((c, _, MoveStep::CatchUp)) = listed else {
+        let Some((c, at, MoveStep::CatchUp)) = listed else {
             return None;
         };
+        let m = c.shards[at].moving.as_ref()?;
         cannot_lead(c, &*self.service.shard(identity).ok()?)
+            .or_else(|| waits_for_release(&catalog, m))
     }
 
     /// Why the destination of each Move at its catch-up in `catalog` cannot lead yet, by the
@@ -177,10 +193,11 @@ impl Coordinator {
     /// Catalog still lists the Move at its catch-up: an abort applied before is not raced, and one
     /// applied after refuses the change, the Replica promoted being removed here unnamed. `None`
     /// to look at the Catalog again at once; why the hand-over waits while the Replica here is not
-    /// open or cannot lead, a look at one that cannot lead raising the Move's progress
-    /// (`thoth-ng-yyyx.64`): the Leader abandons a destination stuck, not one that builds. The
-    /// fence answered, the tail appended and the promotion each raise it too, an empty tail
-    /// appending nothing (`thoth-ng-yyyx.107`).
+    /// open or cannot lead, or the source refuses to fence for the Move's releases
+    /// ([`waits_for_release`]), a look at one that cannot lead, or refused so, raising the Move's
+    /// progress (`thoth-ng-yyyx.64`): the Leader abandons a destination stuck, not one that
+    /// builds or waits for a release. The fence answered, the tail appended and the promotion
+    /// each raise it too, an empty tail appending nothing (`thoth-ng-yyyx.107`).
     fn take_over(
         &self,
         catalog: &Catalog,
@@ -212,7 +229,14 @@ impl Coordinator {
             .block_on(async { tokio::time::timeout(wait, client.hand_over(identity, m.id)).await });
         let through =
             through.map_err(|_| format!("no hand-over from the source within {wait:?}"))?;
-        let through = through.map_err(|e| format!("the source's hand-over: {e}"))?;
+        let through = match through {
+            // Its Nodes' releases refuse it (`waits_for_release`): the source did not fence.
+            Err(ApiError::MoveRefused(why)) => {
+                self.progressed(m.id);
+                return Ok(Some(why));
+            }
+            through => through.map_err(|e| format!("the source's hand-over: {e}"))?,
+        };
         // From here the Shard's writes and gets wait: for the tail and one Catalog change.
         let fenced = Instant::now();
         // Each step is progress, as an empty tail appends none (`thoth-ng-yyyx.107`).
@@ -259,8 +283,10 @@ impl Coordinator {
     /// ([`ShardRequest::HandOver`]): its Replica becomes a Secondary Replica under the next
     /// Primary term, durably, so it serves no write or get routed under the one before, from any
     /// Catalog ([`fenced`]); the last Seq its writer committed. Refused naming this Node's Catalog
-    /// version unless it lists the Move from here at its catch-up. The same call again answers
-    /// alike. Blocking.
+    /// version unless it lists the Move from here at its catch-up; and, not fenced yet,
+    /// [`ApiError::MoveRefused`] while the Move's releases refuse it ([`waits_for_release`]), so
+    /// the Replica goes on taking the Shard's writes. The same call again answers alike.
+    /// Blocking.
     ///
     /// [`ShardRequest::HandOver`]: crate::shard_service::ShardRequest::HandOver
     /// [`fenced`]: super::fenced
@@ -279,8 +305,14 @@ impl Coordinator {
         let here = self.node_id();
         let listed = (s.moving.as_ref())
             .filter(|m| m.id == move_id && m.source == here && m.step == MoveStep::CatchUp);
-        listed.ok_or_else(misrouted)?;
+        let m = listed.ok_or_else(misrouted)?;
         let host = self.service.shard(identity)?;
+        // Fenced already, it only finishes: the Shard's writes wait on it.
+        if !super::fenced(&host, s.primary_term) {
+            if let Some(why) = waits_for_release(&catalog, m) {
+                return Err(ApiError::MoveRefused(why));
+            }
+        }
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: s.primary_term + 1,
