@@ -1,5 +1,5 @@
 # thoth EngineConfig at its defaults. Omitted fields take these values; unknown fields are errors.
-# Sizes are bytes or binary units ("16Ki", "256Mi", "1.5Gi"; docs/configuration.md); durations are humantime ("10s", "24h").
+# Sizes are bytes or binary units ("16Ki", "256Mi", "1.5Gi"; docs/operations/configuration.md); durations are humantime ("10s", "24h").
 log:
   seal_size_bytes: 256Mi              # seal the active log into a Pack...
   seal_age: 5s                        # ...or after 5 s: indexing lag cannot fall below it

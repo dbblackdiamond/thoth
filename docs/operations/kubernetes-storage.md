@@ -1,7 +1,7 @@
 # thoth's data volume in Kubernetes: choosing the StorageClass
 
 How to choose and tune the StorageClass behind the thoth Server's data volume on AWS (EKS), GCP
-(GKE) and DigitalOcean (DOKS). It builds on `docs/kubernetes.md`: the StatefulSet `thoth` of one
+(GKE) and DigitalOcean (DOKS). It builds on `docs/operations/kubernetes.md`: the StatefulSet `thoth` of one
 replica, whose `volumeClaimTemplates` entry `data` becomes the claim `data-thoth-0`, mounted at
 `/var/lib/thoth/data`. The base names no StorageClass, so the claim gets the cluster's default.
 
@@ -17,7 +17,7 @@ deploy/kubernetes/storage/
 On DigitalOcean no new class is needed: use the cluster's `do-block-storage-xfs-retain`.
 
 **Read this first.** thoth has been measured only on local NVMe (plexsrv, everest, the
-DigitalOcean droplets; `docs/workload-sensitivities.md`) and on a Mac SSD. It has **not** been
+DigitalOcean droplets; `docs/performance/workload-sensitivities.md`) and on a Mac SSD. It has **not** been
 measured on network block storage: EBS, Persistent Disk, Hyperdisk or DigitalOcean Volumes. What
 this document expects there comes from the providers' documented limits and latencies, not from
 a thoth run. Measure the class you pick (section 10) before you rely on it.
@@ -50,7 +50,7 @@ citation names the code or ADR). The measured runs are on local NVMe.
   the limit. The sync's latency is exported as the histogram `thoth_log_sync_seconds` on
   `/metrics`.
 - **M.** On Linux NVMe fdatasync took 1.7 to 2 ms and burst ingest was CPU-bound, at 34-38k
-  docs/s whatever the Shard count (thoth-ng-5bq; `docs/workload-sensitivities.md`, "Burst
+  docs/s whatever the Shard count (thoth-ng-5bq; `docs/performance/workload-sensitivities.md`, "Burst
   ingest").
 - **M.** Where the flush is slow it binds: macOS F_FULLFSYNC costs 4.1 ms alone and 16 ms each at
   8 at once, and the drive's flush rate capped multi-Shard ingest (11.5k docs/s at 8 Shards)
@@ -64,12 +64,12 @@ citation names the code or ADR). The measured runs are on local NVMe.
 
 - **D.** A seal appends a footer and a `.dir` to the rotated log and renames it into a Pack
   (`log/sealer.rs`, `log/pack.rs`, ADR-0008): at most 256 MiB or 5 s of log per Shard
-  (`log.seal_size_bytes`, `log.seal_age`; `docs/configuration.md` section 3). Segment builds and
+  (`log.seal_size_bytes`, `log.seal_age`; `docs/operations/configuration.md` section 3). Segment builds and
   merges write Rowsets, Projection chunks and index files, then sync them (`derived/`). Every
   manifest publish writes and syncs a `MANIFEST-*`, renames `CURRENT` and syncs the directory
-  (`manifest.rs`; `docs/architecture.md` 3.5). Compaction rewrites Packs
+  (`manifest.rs`; `docs/design/architecture.md` 3.5). Compaction rewrites Packs
   (`log/compaction.rs`, 3.6). Every file is staged, synced, renamed and its directory synced
-  before a manifest names it (`docs/architecture.md` section 6).
+  before a manifest names it (`docs/design/architecture.md` section 6).
 - **D.** Appended files start writeback every 8 MiB (`sync_file_range`, as RocksDB's
   `bytes_per_sync`), so a file's final sync flushes at most ~2 chunks
   (`fs/real.rs`, `WRITE_BEHIND_CHUNK`, thoth-ng-hmyj). These writes are large and sequential.
@@ -99,8 +99,8 @@ citation names the code or ADR). The measured runs are on local NVMe.
 ### Capacity
 
 - **M.** About 2.9 KB per document on the MS MARCO API set (29 GB at 9.97M;
-  `docs/benchmark-msmarco-api.md` section 11) and about 6.5 KB on the soak's documents (130 GB
-  at 20M, thoth-ng-cw3p). A 40M soak asked for 305 GiB free (`docs/droplet-baseline.md`).
+  `docs/performance/benchmark-msmarco-api.md` section 11) and about 6.5 KB on the soak's documents (130 GB
+  at 20M, thoth-ng-cw3p). A 40M soak asked for 305 GiB free (`docs/performance/droplet-baseline.md`).
 
 ### What matters, in order
 
@@ -116,8 +116,8 @@ citation names the code or ADR). The measured runs are on local NVMe.
 
 **Memory is often the better buy.** Search reads go through the page cache, and the pod's memory
 limit beyond the engine budget (2.25 GiB in the base) and the request budget (256 MiB) is that cache
-(`docs/kubernetes.md`, "Sizing"). Data that fits in it makes the volume's read IOPS irrelevant to
-search; ingest needs no more memory than the default (`docs/workload-sensitivities.md`, "Memory
+(`docs/operations/kubernetes.md`, "Sizing"). Data that fits in it makes the volume's read IOPS irrelevant to
+search; ingest needs no more memory than the default (`docs/performance/workload-sensitivities.md`, "Memory
 and ingest"). Buy IOPS when the data cannot fit in memory you can afford.
 
 ## 2. AWS (EKS)
@@ -369,7 +369,7 @@ Retain. Since nothing on the volume can be tuned, there is no other class to mak
 - DigitalOcean's own `-xfs` classes already exist, which keeps the three providers alike.
 
 ext4 is a fine choice too: thoth's DigitalOcean test ran on the ext4 `do-block-storage`
-(`docs/kubernetes.md`, "Tested").
+(`docs/operations/kubernetes.md`, "Tested").
 
 **Mount options.**
 
@@ -433,12 +433,12 @@ from the providers' limits, not thoth measurements: measure (section 10), then w
   with `small/`).
 - **(b) Ingest-heavy.** The same class, on dedicated-CPU nodes: the volume gets 10,000 IOPS and
   450 MB/s instead of 7,500 and 300, and sustained ingest wants dedicated cores anyway
-  (`docs/workload-sensitivities.md`, "Sustained ingest").
+  (`docs/performance/workload-sensitivities.md`, "Sustained ingest").
 - **(c) Search-heavy, data larger than memory.** Memory: Memory-Optimized nodes and a higher pod
   memory limit. The volume cannot be tuned, a larger one is not documented to be faster, and one
   data directory cannot be striped across volumes. If the data cannot fit in memory and search
   latency matters, DOKS is the weakest of the three for thoth today; the droplets thoth was
-  measured on used local NVMe outside Kubernetes (`docs/droplet-baseline.md`).
+  measured on used local NVMe outside Kubernetes (`docs/performance/droplet-baseline.md`).
 
 ## 7. Local NVMe
 
@@ -511,7 +511,7 @@ Each driver snapshots through a `VolumeSnapshotClass` (`snapshot.storage.k8s.io/
 A snapshot of a running thoth volume is crash-consistent: it holds what a power cut at that
 instant would leave. thoth is built to recover from exactly that. On open it scans the active
 log's committed prefix, cuts an incomplete trailing Batch, reconciles the Packs with the manifest
-and re-seals a leftover `sealing.log` (`docs/architecture.md` 3.2). Everything under
+and re-seals a leftover `sealing.log` (`docs/design/architecture.md` 3.2). Everything under
 `directories/` (fjall's PK and Operation directories) is derived and rebuilt from the log
 (INVARIANTS S1, L6). The crash tests cut power at every filesystem operation and keep random
 unsynced bytes, and recover the committed prefix (INVARIANTS L7). What that means for a restore:

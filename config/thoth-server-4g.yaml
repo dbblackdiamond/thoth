@@ -1,5 +1,5 @@
 # The image's default config (thoth-ng-dfvs). Mount your own over /etc/thoth/thoth-server.yaml
-# to change any of it (docs/docker.md).
+# to change any of it (docs/operations/docker.md).
 # `engine: {}` runs the engine's tuned defaults, the values thoth-bench/config/default.yaml lists
 # (a test keeps the two equal). Write only what you change, so a later retune still reaches you.
 engine:

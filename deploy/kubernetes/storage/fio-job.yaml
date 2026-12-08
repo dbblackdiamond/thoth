@@ -1,4 +1,4 @@
-# Measures a StorageClass the way thoth uses its volume (docs/kubernetes-storage.md, "How to
+# Measures a StorageClass the way thoth uses its volume (docs/operations/kubernetes-storage.md, "How to
 # measure a volume"): fdatasync latency of small appends (ingest), random reads of 4 and 64 KiB
 # at queue depth 1 and 16 (search past the page cache), and large sequential writes (seals,
 # builds, compaction). Set the StorageClass and the size below, then:

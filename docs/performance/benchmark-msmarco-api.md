@@ -7,7 +7,7 @@ admin endpoint `GET /stats` while the run goes. Every command below was run as w
 shown are from that smoke run. They are not benchmark numbers: other test runs shared the
 machine at the time. Section 10 is the same procedure on the project's hosts at 1M and 4M
 documents (Server on plexsrv, bench on everest, 2026-11-23): those are the reference numbers.
-The 10M results of this procedure on a 16 vCPU droplet are in `docs/performance.md`.
+The 10M results of this procedure on a 16 vCPU droplet are in `docs/performance/performance.md`.
 
 ## 0. What it measures, and what it does not
 
@@ -408,7 +408,7 @@ curl -s "$ADMIN/stats" | jq .
 - Everything resets when the Server restarts. Until the Coordinator is open, `/stats` answers
   503 `{"starting": true}`.
 
-Design: `docs/api-layer-design.md` section 6.9.
+Design: `docs/design/api-layer-design.md` section 6.9.
 
 **Live view.** Print one line every 2 s (stop it with Ctrl-C):
 
@@ -520,7 +520,7 @@ thoth_api_documents_ingested_total 200000
 Which files a search reads, and how much, is on `/metrics` too:
 `thoth_fs_read_bytes_total{kind,group}` and `thoth_fs_reads_total{kind,group}`, logical reads
 (page-cache hits count) by file kind and thread group, `group="search"` for a search's reads
-wherever they run (`docs/api-layer-design.md` section 13):
+wherever they run (`docs/design/api-layer-design.md` section 13):
 
 ```bash
 curl -s "$ADMIN/metrics" | grep 'thoth_fs_read_bytes_total{group="search"'
@@ -769,7 +769,7 @@ The table gives p50 / p99 in ms, with the Server's CPU over the timed minute in 
   `server.max_searches_in_flight`, by default 4 × `engine.cpu.max_searching_cores`, which was
   30% of the cores the Server sees when these ran (16 searches on a 16-CPU Docker VM; 50%, at
   least 2, since thoth-ng-bpwv: 32 there). Both are set in the
-  Server's config (docs/docker.md, "Your own config"), not in search-load. Raising only the
+  Server's config (docs/operations/docker.md, "Your own config"), not in search-load. Raising only the
   first makes searches wait for a core instead of being refused.
 - **Success rate:** 93.3% to 99.6% of requests were successful. The rest were still waiting out
   a 429 at the deadline (`deadline`). There was no other status, no timeout and no transport

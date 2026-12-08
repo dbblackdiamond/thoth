@@ -25,8 +25,8 @@ use a narrower probe while retaining the same quality overall. [Vector results](
    Sweep `nprobe` for each codebook to compare at matched recall. The earlier 10M
    Cohere experiment favored 2,048 lists at equal recall and scan count, so measure
    whether the larger codebook cuts the work on MS MARCO at 40M. Record training time,
-   Segment rebuild cost, and settled disk usage alongside search results. [Vector configuration](configuration.md#12-vector-the-ivfpq-vector-index),
-   [IVF design and measurements](adr/0011-prototype-bounded-ivf-and-diskann-then-integrate-one.md)
+   Segment rebuild cost, and settled disk usage alongside search results. [Vector configuration](../operations/configuration.md#12-vector-the-ivfpq-vector-index),
+   [IVF design and measurements](../adr/0011-prototype-bounded-ivf-and-diskann-then-integrate-one.md)
 
 Use the fixed-width 128-probe run as the recall reference. Compare recall@10 across
 queries, codes scored per query, CPU time per search, and p99 at the same offered
@@ -40,7 +40,7 @@ Disk reads averaged about 0.6 MB/s. The engine already uses impact tiers and Max
 to prune candidates. Earlier experiments with tighter block bounds changed the
 decoded fraction only slightly. This makes the cost of decoding the blocks that
 remain a candidate for optimization. [40M BM25 results](performance.md#bm25),
-[Impact tiers and MaxScore](adr/0014-impact-tiered-postings-scored-by-maxscore.md)
+[Impact tiers and MaxScore](../adr/0014-impact-tiered-postings-scored-by-maxscore.md)
 
 Prototype SIMD decoding for the existing variable-byte postings format. Keep the
 block layout and validation checks, and compare the decoder on real postings blocks
@@ -64,7 +64,7 @@ Use the engine's per-kind read counters to attribute bytes to postings, IVF list
 and rerank Pack data. Record physical disk reads and I/O pressure alongside them.
 Within a fixed CPU and memory limit, vary the split between resident ANN lists,
 the engine's block cache, and memory left for the OS page cache. Select allocations
-to test based on which reads account for the most I/O. [Memory configuration](configuration.md),
+to test based on which reads account for the most I/O. [Memory configuration](../operations/configuration.md),
 [Search and page cache measurements](workload-sensitivities.md#memory-page-cache-and-the-drive-behind-it)
 
 Compare cold and warm runs at the same offered loads. Look for lower physical reads

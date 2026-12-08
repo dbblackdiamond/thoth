@@ -47,7 +47,7 @@ and 5.3 seconds on four. At 40M, it was 4.85 and 3.13 seconds, respectively.
 Indexing lag is the age of a Shard's oldest acknowledged write that is still waiting to
 become searchable. When lag exceeds the configurable `search.freshness_target` (30 seconds
 by default), the ingest throttle limits admission based on the indexing rate and returns
-429s for the client to retry. See the [search settings](configuration.md#13-search).
+429s for the client to retry. See the [search settings](../operations/configuration.md#13-search).
 
 Lag peaked at about 120–144 seconds across the 10M ingests. The 40M ingest-only peaks were
 62 seconds on one Shard and 126 seconds on four Shards, based on five-second samples.
@@ -144,7 +144,7 @@ vector and 87.5 ms for hybrid. [Full `top_k` benchmark and controls](benchmark-t
 The probe width `nprobe` sets the number of IVF lists searched. Recall@10 compares the
 Server's results with the exact inner-product top 10 for all 3,903 dev queries. The two
 1M columns use the prefixes from their respective benchmark datasets.
-See the [vector search primer](vector-search-primer.md).
+See the [vector search primer](../vector-search-primer.md).
 
 | `nprobe` | 1M, session 3 | 1M, session 4 | 1 Shard, 10M | 1 Shard, 40M | 4 Shards, 10M | 4 Shards, 40M |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

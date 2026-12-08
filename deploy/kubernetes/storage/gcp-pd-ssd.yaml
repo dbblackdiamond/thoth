@@ -1,5 +1,5 @@
 # thoth's data volume on GKE node pools that take Persistent Disk (N2, N2D, E2, C3, ...): pd-ssd
-# (docs/kubernetes-storage.md, "GCP"). GKE's own premium-rwo is pd-ssd too, but ext4 and Delete.
+# (docs/operations/kubernetes-storage.md, "GCP"). GKE's own premium-rwo is pd-ssd too, but ext4 and Delete.
 #
 #   kubectl apply -f deploy/kubernetes/storage/gcp-pd-ssd.yaml --context <cluster>
 #

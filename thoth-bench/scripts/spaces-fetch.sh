@@ -2,7 +2,7 @@
 # Fetches presigned Spaces objects into a directory: reads "object url" lines on stdin (from
 # spaces-presign.sh). A .zst object streams through zstd, so no compressed copy lands on disk;
 # any other is copied as is. Then checks the SHA256SUMS among them, which lists the
-# uncompressed files (docs/droplet-baseline.md, section 8). Needs curl and zstd.
+# uncompressed files (docs/performance/droplet-baseline.md, section 8). Needs curl and zstd.
 #
 # With PREFIX_DOCS=N, the set's first N documents (thoth-ng-yyyx.66.1): base.fbin keeps its
 # first N rows, its header's count set to N, and corpus.jsonl its first N lines; each download

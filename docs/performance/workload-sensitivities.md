@@ -16,9 +16,9 @@ Every claim carries its basis:
 Most numbers come from soaks at earlier commits than `main`. The code has changed since (text
 search in parallel, cheaper PQ scoring, adaptive probing, rerank readers at 70% of the cores),
 so the magnitudes are dated. The directions have held from one change to the next. For
-current magnitudes, measured at 10M on one host and one commit, see `docs/performance.md`. For
-the options named here see `docs/configuration.md`; for the bench flags,
-`docs/thoth-bench-options.md`.
+current magnitudes, measured at 10M on one host and one commit, see `docs/performance/performance.md`. For
+the options named here see `docs/operations/configuration.md`; for the bench flags,
+`docs/performance/thoth-bench-options.md`.
 
 ## Hosts
 
@@ -27,17 +27,17 @@ the options named here see `docs/configuration.md`; for the bench flags,
 | plexsrv | i7-8086K, 6 cores / 12 threads (the "12 cores" of the benchmark docs) | 31 GB | WD NVMe (WDS500G2X0C) | Server for the reference API runs; most soaks |
 | everest | i7-10750H laptop, 6 cores / 12 threads, throttles under heat | 31 GB | Samsung 970 EVO Plus NVMe | bench client; correctness and A/B soaks. About half plexsrv's speed |
 | DigitalOcean droplets #2 to #4 | Xeon Platinum 8358, 16 vCPU (~2.6 GHz; the guest sees one thread per core, but the vCPUs are probably hyperthreads, see "Search, CPU") | 128 GiB | local NVMe | 10M, 20M, 40M soaks (thoth-ng-cw3p, thoth-ng-o1qu) |
-| DigitalOcean g-16vcpu-64gb, droplet sessions 2 and 3 | Xeon Platinum 8358, 16 vCPU, as above | 64 GB | the droplet's own disk | API runs at 1M to 10M (`docs/performance.md`), bench on a 4 vCPU droplet over the private network |
+| DigitalOcean g-16vcpu-64gb, droplet sessions 2 and 3 | Xeon Platinum 8358, 16 vCPU, as above | 64 GB | the droplet's own disk | API runs at 1M to 10M (`docs/performance/performance.md`), bench on a 4 vCPU droplet over the private network |
 | Mac | M3 Max, 16 cores | 128 GiB | internal SSD | Shard sweeps (macOS fsync), Docker image checks |
 
 Comparisons across hosts are weak, even between hosts of one type: two g-16vcpu-64gb droplets
 with the same CPU model, binary and config ingested the same 4M documents at 19,500 and 33,100
-docs/s (droplet sessions 2 and 3, `docs/performance.md` "Changes since session 2"). Several
+docs/s (droplet sessions 2 and 3, `docs/performance/performance.md` "Changes since session 2"). Several
 readings below compare plexsrv, everest and the droplets; each says so.
 
 Three kinds of run feed this document:
 
-- **The API runs** (`docs/benchmark-msmarco-api.md` sections 10 and 11): the Server alone on
+- **The API runs** (`docs/performance/benchmark-msmarco-api.md` sections 10 and 11): the Server alone on
   plexsrv, the bench on everest over wired GbE, MS MARCO v2 passages (text ~270 bytes, a
   1024-dim vector sent as base64 of f16), engine defaults. Ingest and search run in separate
   phases, never together.
@@ -46,7 +46,7 @@ Three kinds of run feed this document:
   ingest, 4 get and 2 search threads), generated or Cohere documents of ~1 KB payload plus one
   1024-dim vector, a quarter of Batches rewritten and some deleted. The soak's ingest rate is
   therefore the rate under mixed load, not ingest alone.
-- **Droplet session 3** (`docs/performance.md`, 2026-11-29, commit `b2f3a62`): the API runs
+- **Droplet session 3** (`docs/performance/performance.md`, 2026-11-29, commit `b2f3a62`): the API runs
   again, the Server alone on a 16 vCPU droplet and the bench on a second droplet, at 1M, 4M and
   9.97M documents, `config/thoth-server-16g.yaml` unless stated. Ingest and search ran
   separately except in block H. Cited as "session 3" with the block's letter.
@@ -197,10 +197,10 @@ below).
   device's flush rate capped multi-Shard ingest until syncs were coalesced (thoth-ng-1cb).
 - **D, capacity rather than speed:** the API set needs about 2.9 KB per document on disk
   (29 GB at 9.97M, section 11). The soak's documents need about 6.5 KB (130 GB at 20M,
-  thoth-ng-cw3p). The droplet guide (`docs/droplet-baseline.md`) asks for 305 GiB free for a
+  thoth-ng-cw3p). The droplet guide (`docs/performance/droplet-baseline.md`) asks for 305 GiB free for a
   40M soak.
 - **N:** SATA SSDs, spinning disks and network block volumes with IOPS caps have not been tried.
-  `docs/droplet-baseline.md` warns against network volumes for the latency gates. That warning
+  `docs/performance/droplet-baseline.md` warns against network volumes for the latency gates. That warning
   is inferred, not measured.
 
 ## Indexing after ingest
@@ -319,7 +319,7 @@ applies. In addition:
   29 to 42 (thoth-ng-o1qu notes, M8 vs M8C8). The 70% readers default comes from these runs.
 - **M, the admission cap follows the cores:** in a container limited to 4 CPUs (everest,
   2026-11-24), 8 closed-loop search clients got 429s that the 12-thread host did not
-  (`docs/docker.md`). That is the cap: the default then, 30% of 4, was 1 searching core, so 4
+  (`docs/operations/docker.md`). That is the cap: the default then, 30% of 4, was 1 searching core, so 4
   searches in flight (2 and 8 since thoth-ng-bpwv). It is not a capacity measurement.
 - **M, CPU per search grows with N:** on the droplet, vector CPU per clause went from 121 ms at
   20M to 232 ms at 40M, and text from 26 to 51 ms (thoth-ng-o1qu, 2026-11-17, before
@@ -393,7 +393,7 @@ applies. In addition:
 
 - **D:** a search request is small (a 1024-dim query vector is ~2.7 KB of base64). Hits carry
   their payload fields and no vectors unless `return_vectors` names them
-  (`docs/api-layer-design.md`). At 730 searches/s with a few KB per answer that is a few MB/s.
+  (`docs/design/api-layer-design.md`). At 730 searches/s with a few KB per answer that is a few MB/s.
   The RTT (0.6 ms on the LAN) adds to latency, not to throughput.
 - **M, the client side:** past a few hundred users the bench host's open-file limit and CPU
   become the limit (section 11). A saturated client measures itself. In session 3, where each
@@ -474,20 +474,20 @@ Linux with NVMe. It holds where fsync is slow.
 
 | | Ingest-heavy | Search-heavy |
 |---|---|---|
-| CPU | Fast cores before many cores: sustained ingest follows one Pack build's latency. About 5 cores for indexing, plus what searches need. | Cores: throughput ≈ cores busy ÷ CPU per search. At 10M on 16 vCPU (`b2f3a62`): ~14 / 26 / 40 ms for bm25 / vector / hybrid on 1 Shard, ~18 / 35 / 53 ms on 4. Use the 16-vCPU figures for smaller hosts too (`docs/performance.md`, "CPU scaling and sizing"). CPU per search grows with the Collection, and 1 Shard per host costs less than 4. |
+| CPU | Fast cores before many cores: sustained ingest follows one Pack build's latency. About 5 cores for indexing, plus what searches need. | Cores: throughput ≈ cores busy ÷ CPU per search. At 10M on 16 vCPU (`b2f3a62`): ~14 / 26 / 40 ms for bm25 / vector / hybrid on 1 Shard, ~18 / 35 / 53 ms on 4. Use the 16-vCPU figures for smaller hosts too (`docs/performance/performance.md`, "CPU scaling and sizing"). CPU per search grows with the Collection, and 1 Shard per host costs less than 4. |
 | RAM | The default 1.5 GiB engine budget is enough. Leave the rest to the OS. | Enough for the data, or at least for what search reads: text index, IVF lists, and the Packs rerank reads at random. Raise `memory.ann_resident_bytes` until every list is resident (~84 B per entry). Under a memory limit, keep the block cache small (64 MiB in the pod config). |
 | Drive | Local NVMe for low fdatasync latency. Size it for capacity: ~3 KB per document on the API set, ~6.5 KB on the soak's. | Local NVMe matters once the data outgrows RAM (random 4-64 KiB reads). |
 | Network | At burst rates the API carries ~3.1 KB per document. GbE likely capped plexsrv at ~36k docs/s; over a faster network the droplets reached 70k. | Small requests and answers; LAN latency adds per request. |
 
 ### Which knob moves which limit
 
-Details and defaults: `docs/configuration.md`.
+Details and defaults: `docs/operations/configuration.md`.
 
 | Knob | Moves | Evidence |
 |---|---|---|
-| `cpu.cores` (or `--cpus` in Docker) | Every CPU cap and the search admission cap derive from it | D: `config.rs`; M: `docs/docker.md` |
+| `cpu.cores` (or `--cpus` in Docker) | Every CPU cap and the search admission cap derive from it | D: `config.rs`; M: `docs/operations/docker.md` |
 | `cpu.max_indexing_cores` (50%) | Build parallelism. Binds on ~12-thread hosts; idle cores beyond do not raise ingest (4, 8 and 12 on 16 vCPU: the same time until searchable) | M: thoth-ng-weod, session 3 G |
-| `cpu.max_searching_cores` (50%, at least 2) | Searches run at once, and through 4× it `server.max_searches_in_flight`, the 429 point. At 1 turn on 4 cores it capped search at 2.1-2.6 cores busy; may cap vector search before the CPU does on more cores (N) | M: section 11, `docs/docker.md`, thoth-ng-bpwv |
+| `cpu.max_searching_cores` (50%, at least 2) | Searches run at once, and through 4× it `server.max_searches_in_flight`, the 429 point. At 1 turn on 4 cores it capped search at 2.1-2.6 cores busy; may cap vector search before the CPU does on more cores (N) | M: section 11, `docs/operations/docker.md`, thoth-ng-bpwv |
 | `server.max_searches_in_flight` | Refuse (429) or queue past the cap: raising it makes searches wait for a core | D: section 11 |
 | `cpu.rerank_readers` (70%) | Per-search fan-out of vector probes, rerank and text shares: latency at the same CPU | M: thoth-ng-1n3k, o1qu M8C8 |
 | `cpu.background_nice` (0) | Trades ingest (-35%) for search throughput under a closed loop. No latency gain measured | M: thoth-ng-o1qu.3 |
@@ -497,7 +497,7 @@ Details and defaults: `docs/configuration.md`.
 | `vector.nprobe`, `vector.rerank_factor` | CPU per vector search against recall (128 → 256 at 10M: +1.6 points of recall for 50-55% more CPU) | M: thoth-ng-1yy, session 3 D |
 | `vector.rerank_cache_fraction` | Keeps large-`top_k` reranks from flushing the block cache | M: thoth-ng-8x1c |
 | `search.freshness_target`, `search.freshness_resume` | How long a burst runs at log speed before the throttle, and the lag held. Not the sustained rate | D: ADR-0007 |
-| `server.ingest_wait` (1 s) | How long a throttled write waits before 429 | D: `docs/api-layer-design.md` |
+| `server.ingest_wait` (1 s) | How long a throttled write waits before 429 | D: `docs/design/api-layer-design.md` |
 | Shards per Collection | Engine-only ingest was flat across 1 to 8 Shards on Linux (CPU-bound). Through the API at 10M, 4 Shards ingested 12% faster than 1 and cost 25-35% more CPU per search | M: thoth-ng-5bq, session 3 B and C |
 
 ## Open questions

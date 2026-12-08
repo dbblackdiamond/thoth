@@ -1,5 +1,5 @@
 # thoth's data volume on EKS: EBS gp3 with IOPS and throughput provisioned above the included
-# 3,000 IOPS and 125 MiB/s (docs/kubernetes-storage.md, "AWS"). Needs the EBS CSI driver (the
+# 3,000 IOPS and 125 MiB/s (docs/operations/kubernetes-storage.md, "AWS"). Needs the EBS CSI driver (the
 # EKS add-on); on EKS Auto Mode the provisioner is ebs.csi.eks.amazonaws.com instead.
 #
 #   kubectl apply -f deploy/kubernetes/storage/aws-gp3.yaml --context <cluster>
@@ -19,7 +19,7 @@ parameters:
   # compaction writing beside the log's fdatasyncs, and for search reads once the data outgrows
   # the page cache. gp3 allows at most 500 IOPS per GiB, so this class needs a claim of 12 GiB or
   # more. Past ~12,000 IOPS / 312 MB/s an m6i/m7i.2xlarge caps the volume anyway (its EBS
-  # baseline); raise both with the instance, or buy memory first (docs/workload-sensitivities.md).
+  # baseline); raise both with the instance, or buy memory first (docs/performance/workload-sensitivities.md).
   iops: "6000"
   throughput: "250"
   # xfs: no blocks reserved for root (ext4 keeps 5% that the thoth user, uid 10001, cannot use).

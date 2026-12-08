@@ -1,4 +1,4 @@
-//! A Move's bootstrap copy of a Shard (docs/clustering-design.md section 8.1): the export that
+//! A Move's bootstrap copy of a Shard (docs/design/clustering-design.md section 8.1): the export that
 //! lines the source's `ops`, `pk` and `vis` keyspaces up with a pinned Manifest, and the import
 //! that loads them, the Manifest and the log frames past it into another Engine, where they
 //! open as the same Shard.

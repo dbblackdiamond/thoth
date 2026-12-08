@@ -1,4 +1,4 @@
-# The thoth Server's API contract, written by hand (docs/api-layer-design.md, section 5).
+# The thoth Server's API contract, written by hand (docs/design/api-layer-design.md, section 5).
 # The HTTP tests check every response against this file (tests/common/mod.rs): the operation
 # and the status must be declared here and the body must fit the declared schema.
 openapi: 3.0.3

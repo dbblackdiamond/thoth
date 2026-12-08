@@ -56,7 +56,7 @@ rewrite "$REPO/config/thoth-server-4g.yaml" > "$ETC/4g.yaml"
 rewrite "$REPO/deploy/kubernetes/base/thoth-server.yaml" > "$ETC/k8s.yaml"
 for k in 0 8 12; do variant "c16-idx$k" c16 "s/max_indexing_cores: 4 /max_indexing_cores: $k /"; done
 # Block F: cpu.cores N with searching cores at c16's share (12 of 16, 3/4); indexing and rerank
-# readers derive from cores (docs/configuration.md section 9).
+# readers derive from cores (docs/operations/configuration.md section 9).
 for n in 4 8; do
   variant "c16-cores$n" c16 "s/^    cores: 0 /    cores: $n /" "s/max_searching_cores: 12 /max_searching_cores: $((n * 3 / 4)) /"
 done

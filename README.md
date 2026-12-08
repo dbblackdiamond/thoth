@@ -48,8 +48,8 @@ docker run -d --name thoth --user "$(id -u):$(id -g)" \
   dbblackdiamond/thoth:latest
 ```
 
-More in `docs/docker.md`, including compose and your own config. For Kubernetes, see
-`docs/kubernetes.md` and `deploy/kubernetes/`.
+More in `docs/operations/docker.md`, including compose and your own config. For Kubernetes, see
+`docs/operations/kubernetes.md` and `deploy/kubernetes/`.
 
 ### From source
 
@@ -69,7 +69,7 @@ target/release/thoth-server ~/thoth/thoth-server.yaml
 ```
 
 By default the Server listens on loopback only: the API on `127.0.0.1:8080` and the admin port
-on `127.0.0.1:8081`. Every engine setting has a default. `docs/configuration.md` lists them all;
+on `127.0.0.1:8081`. Every engine setting has a default. `docs/operations/configuration.md` lists them all;
 `config/` has example configs for 4 GiB and 16 GiB hosts.
 
 ## Using the API
@@ -117,7 +117,7 @@ curl -s -X POST "$API/collections/articles/search" -H "authorization: Bearer $KE
 
 A stored document is searchable once its Shard has indexed it, usually within seconds. Each
 search answer's `freshness` gives every Shard's `indexed_seq` and `committed_seq`. Get, delete,
-Delete jobs, pagination, rescoring and every error are in `docs/api-layer-design.md`, section 6.
+Delete jobs, pagination, rescoring and every error are in `docs/design/api-layer-design.md`, section 6.
 
 The admin port takes no key. It serves `GET /livez`, `/readyz`, `/stats` (uptime, documents
 ingested, ingest and search rates) and `/metrics` (Prometheus).
@@ -137,20 +137,20 @@ ingested, ingest and search rates) and `/metrics` (Prometheus).
 
 ## Documentation
 
-- `docs/architecture.md`: the components, what each one owns, and how a request flows through
+- `docs/design/architecture.md`: the components, what each one owns, and how a request flows through
   them. Start here.
 - `Hybrid_Search_Engine_Storage_Document_Design_v0_3.md`: the storage design.
-- `docs/api-layer-design.md`: the HTTP API, its contract, errors, limits and security.
-- `docs/configuration.md`: every configuration option, its default and when to change it.
+- `docs/design/api-layer-design.md`: the HTTP API, its contract, errors, limits and security.
+- `docs/operations/configuration.md`: every configuration option, its default and when to change it.
 - `docs/vector-search-primer.md`: IVF and PQ in plain terms.
-- `docs/performance.md`: what one Server does with 10M documents on a 16 vCPU host, measured:
+- `docs/performance/performance.md`: what one Server does with 10M documents on a 16 vCPU host, measured:
   ingest, search latency and throughput, recall, deployment profiles and sizing; and a
   cluster of 4 Nodes against one.
-- `docs/workload-sensitivities.md`: what bounds each workload.
-- `docs/benchmark-msmarco-api.md`, `docs/thoth-bench-options.md`, `docs/droplet-baseline.md`:
+- `docs/performance/workload-sensitivities.md`: what bounds each workload.
+- `docs/performance/benchmark-msmarco-api.md`, `docs/performance/thoth-bench-options.md`, `docs/performance/droplet-baseline.md`:
   running the benchmarks.
-- `docs/docker.md`, `docs/kubernetes.md`, `docs/kubernetes-storage.md`: deployment.
-- `docs/clustering-design.md`: the clustering design. Stages 1a and 1b (a cluster, Moves) are
+- `docs/operations/docker.md`, `docs/operations/kubernetes.md`, `docs/operations/kubernetes-storage.md`: deployment.
+- `docs/design/clustering-design.md`: the clustering design. Stages 1a and 1b (a cluster, Moves) are
   built; stage 2 (replication) is not.
 - `docs/adr/`: the architecture decision records.
 - `GLOSSARY.md`: the domain terms, used as defined there. `INVARIANTS.md`: the rules each

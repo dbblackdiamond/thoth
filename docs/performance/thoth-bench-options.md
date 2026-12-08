@@ -7,10 +7,10 @@ below is the code's (`Default` impls and the argument parsers, 2026-11-25).
 This is a reference. For procedures and results, read:
 
 - `thoth-bench/README.md`: what each workload does, what it checks, and its CSV columns.
-- `docs/benchmark-msmarco-api.md`: the runbook for the `api` workload and `search-load`
+- `docs/performance/benchmark-msmarco-api.md`: the runbook for the `api` workload and `search-load`
   against a Server on its own machine (sections 4, 5, 7 and 11).
-- `docs/configuration.md`: every engine and Server option.
-- `docs/workload-sensitivities.md`: which settings move which numbers.
+- `docs/operations/configuration.md`: every engine and Server option.
+- `docs/performance/workload-sensitivities.md`: which settings move which numbers.
 
 Contents:
 
@@ -143,7 +143,7 @@ All three workload configs share these rules:
 - Unknown fields are errors, at every level.
 - Durations are humantime strings: `500ms`, `30s`, `10m`, `1h`.
 - `payload_bytes` and `rss_slack_bytes` take bytes or a binary unit (`1Ki`, `64Mi`), as the engine
-  config does (`docs/configuration.md`, section 1).
+  config does (`docs/operations/configuration.md`, section 1).
 - A config that fails validation stops the run before it starts, with exit 1.
 
 ### ingest-get
@@ -260,7 +260,7 @@ write):
 A thoth Server driven over HTTP: create the Collection `bench`, ingest closed loop then open
 loop, wait until searchable, search closed loop then open loop, then measure vector recall@10.
 `ApiConfig` in `thoth-bench/src/api.rs`. The phases and the report:
-`thoth-bench/README.md`, "api", and `docs/benchmark-msmarco-api.md`, sections 4 to 6.
+`thoth-bench/README.md`, "api", and `docs/performance/benchmark-msmarco-api.md`, sections 4 to 6.
 
 Top level:
 
@@ -354,10 +354,10 @@ Gotchas:
   about half a minute at the default width; more at a wider probe).
 - The bench creates `bench` and needs the answer 201. If `bench` exists (or is still being
   dropped), the Server answers 409 and the run fails. Drop it between runs
-  (`docs/benchmark-msmarco-api.md`, section 8).
+  (`docs/performance/benchmark-msmarco-api.md`, section 8).
 - With `server.url`, the remote Server's own config applies. Its `max_shards_per_collection`
   must be at least `shards`, and `batch_docs` documents must fit its `max_batch_documents` and
-  `max_batch_bytes` (`docs/configuration.md`). A 429 on ingest is retried with the same Op id
+  `max_batch_bytes` (`docs/operations/configuration.md`). A 429 on ingest is retried with the same Op id
   after `Retry-After`; on search it is counted and not retried. Any other refusal fails the run.
 - Without `server.url`, the in-process Server uses `--config` as its engine config, the Server
   defaults otherwise, loopback on free ports, `max_shards_per_collection` = `shards`, and key
@@ -371,7 +371,7 @@ Gotchas:
 config. `thoth-bench/config/default.yaml` lists every field at its default with a comment.
 Every field is optional and unknown fields are errors. The config is validated on load: an
 invalid value exits 1 and names the field (e.g. `search.rrf_k`). Every engine option is
-documented in `docs/configuration.md`; this section only says which ones a benchmark depends on
+documented in `docs/operations/configuration.md`; this section only says which ones a benchmark depends on
 most.
 
 | Setting | Why it matters for a benchmark |
@@ -422,7 +422,7 @@ the rest.
 `thoth-bench/src/bin/search-load.rs` and `thoth-bench/src/search_load.rs`. It only searches:
 `--users` users search a running Server's Collection for `--duration`, and it prints a summary
 of the latency they saw. It reads no engine config. One concurrency level per run; a sweep is a
-shell loop (`docs/benchmark-msmarco-api.md`, section 11).
+shell loop (`docs/performance/benchmark-msmarco-api.md`, section 11).
 
 ```text
 search-load --url <http://host:port> --key-file <file> --set <dir> --mode bm25|vector|hybrid
@@ -471,7 +471,7 @@ Before the timed period, one search (query 0) must be answered 200. A wrong key,
 dimension count fails there with the Server's message.
 
 The summary goes to stdout; `--json` writes the same fields as numbers. Its fields are in
-`docs/benchmark-msmarco-api.md`, section 11.
+`docs/performance/benchmark-msmarco-api.md`, section 11.
 
 Exit codes:
 
@@ -488,7 +488,7 @@ Exit codes:
 - At hundreds of users, raise `ulimit -n` above the user count on both hosts: the client holds
   one connection per search in flight.
 - The number of searches the Server holds at once is its `server.max_searches_in_flight`
-  (`docs/configuration.md`): past it, the 429 waits dominate p90 and p99. Read `answers_429`
+  (`docs/operations/configuration.md`): past it, the 429 waits dominate p90 and p99. Read `answers_429`
   before reading p99 as search time.
 
 ## Examples
@@ -818,7 +818,7 @@ first `size` rows to each query by inner product, as `<dir>/gt-ip-k10-<label>.ib
 `<n>M` for whole millions, else the plain count (`vectors::truth_file`). The `api` workload reads
 the file for exactly the documents it stored, so `9966682` judges a full MS MARCO API ingest
 (thoth-ng-aywd.2). `ann_sweep` and `ivf_recall` read only the `<n>M` names
-(`docs/benchmark-msmarco-api.md`, section 2).
+(`docs/performance/benchmark-msmarco-api.md`, section 2).
 
 `cargo run --release -p thoth-bench --example vector_truth -- <dir> [size,..]`
 
@@ -882,7 +882,7 @@ under `-I`.
 |---|---|---|
 | `run-gate.sh` | `thoth-bench/scripts/run-gate.sh OUT [DOCS] [SWEEP_DOCS]`, from the repo root | The soak gate. Builds release, then runs each engine budget (`gate-512m`, `default`, `gate-4g`, `gate-16g`) at `DOCS` (default 20,000,000) on one Shard, then the Shard sweep (1, 2, 4, 8 Shards of one Engine, `default.yaml`) at `SWEEP_DOCS` (default 5,000,000), `settle_timeout: 1h`. Leaves `<name>.yaml`, `.csv`, `.svg`, `.log` and `.disk` per run in `OUT`. |
 | `soak-profile.sh` | `thoth-bench/scripts/soak-profile.sh OUT [DOCS] [EXTRA.yaml]`, from the repo root | One soak (default 10,000,000 documents, `settle_timeout: 2h`, plus `EXTRA.yaml`'s lines) with what is needed to compare machines. Builds with frame pointers and line tables (and `x86-64-v3` on x86_64). Records `machine.txt`, iostat every 5 s, `footprint.csv` (bytes by file kind every 30 s), and two 30 s perf profiles with thread states (mid-ingest at DOCS/3, and settle). Leaves `OUT.tgz`. Env: `CONFIG`, `DATA`, `KEEP_DATA`. perf needs `kernel.perf_event_paranoid <= 1`. `OUT` must be on the disk under test, not tmpfs. |
-| `baseline.sh` | `thoth-bench/scripts/baseline.sh DOCS RESULTS DATA [PROFILE]`, from anywhere in a clone | One baseline soak through `soak-profile.sh` with `linger: 15m`. Adds a perf of the gate window (30 s at 7/8 of the documents), fds and threads every 10 s, 1 s iostat and a `/proc` sampler. `DOCS`: a count or `NM`. `RESULTS`: must not exist. `DATA`: missing or empty, deleted at the end. `PROFILE`: `balanced`, `write` or `read`, which uses `config/droplet-32g-PROFILE.yaml` with `soak-balanced.yaml`, `soak-write-heavy.yaml` or `soak-read-heavy.yaml`. Refuses to run (exit 2) under 20,000 open files or with under 8 KB free per document. Ends by running `soak-tools/gw.py` and `post.py` with `python3 -I` from `/`. Env: `CONFIG`, `WORKLOAD`. Run one at a time under `flock -x /tmp/thoth-bench.lock`. See `docs/droplet-baseline.md`. |
+| `baseline.sh` | `thoth-bench/scripts/baseline.sh DOCS RESULTS DATA [PROFILE]`, from anywhere in a clone | One baseline soak through `soak-profile.sh` with `linger: 15m`. Adds a perf of the gate window (30 s at 7/8 of the documents), fds and threads every 10 s, 1 s iostat and a `/proc` sampler. `DOCS`: a count or `NM`. `RESULTS`: must not exist. `DATA`: missing or empty, deleted at the end. `PROFILE`: `balanced`, `write` or `read`, which uses `config/droplet-32g-PROFILE.yaml` with `soak-balanced.yaml`, `soak-write-heavy.yaml` or `soak-read-heavy.yaml`. Refuses to run (exit 2) under 20,000 open files or with under 8 KB free per document. Ends by running `soak-tools/gw.py` and `post.py` with `python3 -I` from `/`. Env: `CONFIG`, `WORKLOAD`. Run one at a time under `flock -x /tmp/thoth-bench.lock`. See `docs/performance/droplet-baseline.md`. |
 | `baseline-queue.sh` | `thoth-bench/scripts/baseline-queue.sh RESULTS DATA RUN...` | Runs `baseline.sh` once per `RUN` (`DOCS` or `DOCS:PROFILE`), in turn, each under the bench lock. A failed run does not stop the queue. Writes `RESULTS/queue.log` and `RESULTS/NAME{,.tgz,.log}`, where `NAME` is `PROFILE` or `default`, then `-docs-HOST-SHA`. |
 | `baseline-setup.sh` | `thoth-bench/scripts/baseline-setup.sh`, as a user with sudo | Prepares a fresh Ubuntu host: build-essential, pkg-config, git, sysstat, python3, perf for the running kernel, Rust (rustup), and `kernel.perf_event_paranoid=1`. |
 
@@ -897,7 +897,7 @@ under `-I`.
 | Script | Usage | Purpose |
 |---|---|---|
 | `fetch-cohere-wiki.py` | `<venv>/bin/python -I fetch-cohere-wiki.py OUT [ROWS] [LANGS] [MAX_FILES]`, and `... OUT text [WORKERS]` | Downloads Cohere's Wikipedia 2023-11 embed-multilingual-v3 (1024 dims) into `OUT`: `base.fbin` (the first `ROWS`, default 10,000,000), `queries.fbin` (1,000 rows from held-out file 100), and `progress.txt`, so a rerun resumes. `LANGS` defaults to `en`, comma-separated. `MAX_FILES` bounds one run. `text` mode writes `corpus.jsonl` and `queries.jsonl` (`WORKERS` default 4). Needs `pyarrow` and `numpy`, and `huggingface_hub` for `text`. 10M rows take 41 GB. |
-| `msmarco-api-set.py` | `python3 -I msmarco-api-set.py CORPUS_DIR MXBAI_DIR OUT_DIR --docs N [--queries dev\|2021\|2022]`, and `--self-check` | Turns an nre.10 corpus into a set for the `api` workload and `search-load`: `base.fbin` (the first N rows), `queries.fbin`, `corpus.jsonl`, `queries.jsonl`. `--docs` accepts `1e6`. `--queries` defaults to `dev`. `OUT_DIR` must be new or empty and outside both inputs. Needs `numpy`. See `docs/benchmark-msmarco-api.md`, section 2. |
+| `msmarco-api-set.py` | `python3 -I msmarco-api-set.py CORPUS_DIR MXBAI_DIR OUT_DIR --docs N [--queries dev\|2021\|2022]`, and `--self-check` | Turns an nre.10 corpus into a set for the `api` workload and `search-load`: `base.fbin` (the first N rows), `queries.fbin`, `corpus.jsonl`, `queries.jsonl`. `--docs` accepts `1e6`. `--queries` defaults to `dev`. `OUT_DIR` must be new or empty and outside both inputs. Needs `numpy`. See `docs/performance/benchmark-msmarco-api.md`, section 2. |
 | `msmarco-v2-prep.py` | `python3 -I msmarco-v2-prep.py <msmarco-v2-dir> <out-dir> [prefix_docs]` | Inputs of the `text_queries` example: `judged.tsv` (every passage judged in dev, DL21, DL22) and `prefix.tsv` (the first `prefix_docs`, default 10,000,000, of the other passages). Needs the `pigz` binary; standard library otherwise. |
 | `msmarco-v2-mxbai.py` | `python -I msmarco-v2-mxbai.py MSMARCO_DIR OUT_DIR [--docs N \| --all] [--shards A-B] [--queries-only]` | mxbai-embed-large-v1 embeddings of MS MARCO v2 passages and queries: per shard `emb_SS.f16`, `pids_SS.txt` and `shard_SS.json`, and `queries_{dev,2021,2022}.{f16,tsv}`. `--docs` defaults to the whole ColBERTv2 selection (e.g. `10e6`); `--all` takes every passage. `--shards` defaults to `0-69`. Needs a CUDA GPU, `torch`, `transformers`, `numpy` and `pigz`. Env: `TOKEN_BUDGET`. |
 

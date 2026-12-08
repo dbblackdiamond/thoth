@@ -1,4 +1,4 @@
-# thoth-server from the published image (docs/docker.md). Once per host, from this directory:
+# thoth-server from the published image (docs/operations/docker.md). Once per host, from this directory:
 #
 #   mkdir -p ~/thoth/keys ~/thoth/data
 #   ( umask 077; openssl rand -hex 32 > ~/thoth/keys/management.keys; : > ~/thoth/keys/document.keys )

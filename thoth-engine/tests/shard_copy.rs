@@ -1,4 +1,4 @@
-//! A Move's bootstrap copy of a Shard (docs/clustering-design.md section 8.1): `Shard::export`
+//! A Move's bootstrap copy of a Shard (docs/design/clustering-design.md section 8.1): `Shard::export`
 //! pins the Manifest and snapshots the `ops`, `pk` and `vis` keyspaces under the visibility
 //! turn; `Engine::import_shard` loads them, the Manifest's files and the Canonical log's frames
 //! past them into another Engine, where they open as the same Shard. The cross-Node copy of the

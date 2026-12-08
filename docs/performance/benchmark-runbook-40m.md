@@ -1,7 +1,7 @@
 # Runbook: the droplet benchmarks at 40M documents
 
 Droplet session 3 measured one thoth Server with 10M MS MARCO documents on a 16 vCPU droplet
-(`docs/performance.md`). This runbook repeats it at 40M. It is written for an agent that runs
+(`docs/performance/performance.md`). This runbook repeats it at 40M. It is written for an agent that runs
 it end to end, with the owner creating and destroying the droplets.
 
 Four stages:
@@ -94,7 +94,7 @@ expect a few hours, most of it reading at the share's ~105 MB/s.
 
 ### 1.3 Convert to the API set (plexsrv)
 
-`docs/benchmark-msmarco-api.md`, "Conversion", describes the script and its checks.
+`docs/performance/benchmark-msmarco-api.md`, "Conversion", describes the script and its checks.
 
 ```bash
 D=~/datasets/msmarco-v2
@@ -110,7 +110,7 @@ python3 -I ~/source/thoth-40m/thoth-bench/scripts/msmarco-api-set.py \
 
 Recall@10 needs the exact top 10 of every dev query over exactly the documents stored:
 `gt-ip-k10-1M.ibin` for the 1M smoke ingest and `gt-ip-k10-40M.ibin` for the 40M ingests
-(`docs/benchmark-msmarco-api.md`, "Truth files").
+(`docs/performance/benchmark-msmarco-api.md`, "Truth files").
 
 ```bash
 cd ~/source/thoth-40m
@@ -127,7 +127,7 @@ is 156,128 bytes.
 ### 1.5 Upload to Spaces (everest)
 
 everest reads the same share and holds the key. Upload under a new prefix,
-`msmarco-api-set-40m/`, next to the 10M set (`docs/droplet-baseline.md`, section 8). `KEY` is
+`msmarco-api-set-40m/`, next to the 10M set (`docs/performance/droplet-baseline.md`, section 8). `KEY` is
 the Spaces key file on everest (ask the owner for its path); the credentials come from it
 alone, as in `thoth-bench/scripts/spaces-presign.sh`.
 
@@ -274,7 +274,7 @@ rsync -a $C:/root/session4/ ~/thoth-combined/droplet-session4/
 cd ~/thoth-combined/droplet-session4/results && md5sum -c --quiet ../MD5SUMS && echo copy verified
 ```
 
-On a Mac, use `md5 -r` and compare sorted lists (`docs/droplet-baseline.md`, section 7). Tell
+On a Mac, use `md5 -r` and compare sorted lists (`docs/performance/droplet-baseline.md`, section 7). Tell
 the owner `copy verified`: they destroy the droplets.
 
 ### Analyse
@@ -284,9 +284,9 @@ python3 -I thoth-bench/scripts/droplet-session/analyze.py ~/thoth-combined/dropl
 python3 -I thoth-bench/scripts/droplet-session/analyze.py ~/thoth-combined/droplet-session4/results/C-hybrid-4s
 ```
 
-The first prints every table of `docs/performance.md` for this session. The second prints
+The first prints every table of `docs/performance/performance.md` for this session. The second prints
 every measure of one step. Hand the owner the tables, set beside the 10M ones in
-`docs/performance.md`, and any step that did not exit 0.
+`docs/performance/performance.md`, and any step that did not exit 0.
 
 ## What differs from session 3
 

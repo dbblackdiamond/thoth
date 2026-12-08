@@ -1,4 +1,4 @@
-# The thoth Server in Kubernetes (docs/kubernetes.md). Make the two key files first (keys/ is not
+# The thoth Server in Kubernetes (docs/operations/kubernetes.md). Make the two key files first (keys/ is not
 # committed), then:
 #
 #   kubectl apply -k deploy/kubernetes/base --context <your cluster>
@@ -24,6 +24,6 @@ secretGenerator:
       - keys/management.keys
       - keys/document.keys
 images:
-  # Pin a published tag: the main commit it was built from (docs/docker.md). ddee55c is v0.0.2.
+  # Pin a published tag: the main commit it was built from (docs/operations/docker.md). ddee55c is v0.0.2.
   - name: dbblackdiamond/thoth
     newTag: ddee55c

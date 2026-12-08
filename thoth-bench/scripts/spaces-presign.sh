@@ -1,6 +1,6 @@
 #!/bin/bash
 # Prints "object url" for every object under a Spaces prefix, each URL presigned for reading,
-# for spaces-fetch.sh on a droplet (docs/droplet-baseline.md, section 8): the key stays on the
+# for spaces-fetch.sh on a droplet (docs/performance/droplet-baseline.md, section 8): the key stays on the
 # host that runs this. Needs the aws CLI v2.
 #
 # Usage: spaces-presign.sh <key file> [s3://bucket/prefix] [endpoint] [expires, s]

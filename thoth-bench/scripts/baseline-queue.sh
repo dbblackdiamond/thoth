@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs baseline.sh once per RUN, one after another, each under the bench lock; a failed run
 # does not stop the queue. Logs each run's start and its real exit code to RESULTS/queue.log
-# and its output to RESULTS/NAME.log. Launch detached (see docs/droplet-baseline.md).
+# and its output to RESULTS/NAME.log. Launch detached (see docs/performance/droplet-baseline.md).
 #
 # Usage, from anywhere in a clone: thoth-bench/scripts/baseline-queue.sh RESULTS DATA RUN...
 #   RUN: DOCS or DOCS:PROFILE, e.g. 20M 40M:balanced 40M:write (PROFILE as in baseline.sh).

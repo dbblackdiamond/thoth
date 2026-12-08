@@ -1,6 +1,6 @@
 # spread-bar
 
-The spread-search bar (`docs/clustering-design.md`, sections 2 and 6.2): the same Collection of N
+The spread-search bar (`docs/design/clustering-design.md`, sections 2 and 6.2): the same Collection of N
 Shards on one Node, then spread one Shard per Node over N Nodes, compared on recall, latency, CPU
 per search and searches a second.
 
@@ -65,7 +65,7 @@ address only (a Cloud Firewall, if one is attached, must allow them).
 
 **2. The set: the first 4M documents, then the truth.** `spaces-fetch.sh` with `PREFIX_DOCS`
 streams `base.fbin` and `corpus.jsonl` and stops each download at 4M rows, so only about a
-tenth of the 40M set crosses (`docs/benchmark-runbook-40m.md`, stage 3, for `KEY` and the
+tenth of the 40M set crosses (`docs/performance/benchmark-runbook-40m.md`, stage 3, for `KEY` and the
 presigning on everest). `SHA256SUMS` lists the whole files, so only the files fetched whole are
 checked; `PREFIX_SUMS=<file>` checks the cut ones too: `msmarco-4m.sha256`, beside this README,
 lists the four files of the 4M set as made on plexsrv (`thoth-ng-yyyx.66.2`).
@@ -79,7 +79,7 @@ scp <the 4M truth file>/gt-ip-k10-4M.ibin $C:/root/msmarco-4m/
 
 **Check:** `base.fbin` is 16,384,000,008 bytes, `corpus.jsonl` 4,000,000 lines, the four files
 `OK`, and `gt-ip-k10-4M.ibin` 156,128 bytes, sha256 `9af5928e...42157e` (the exact top 10 of
-each dev query over the first 4M rows: `vector_truth`, `docs/benchmark-msmarco-api.md`, "Truth files"). Without it `run.sh`
+each dev query over the first 4M rows: `vector_truth`, `docs/performance/benchmark-msmarco-api.md`, "Truth files"). Without it `run.sh`
 refuses to start: recall could not be measured.
 
 **3. Run**, on the client, detached. `RATES` are the fixed rates of the latency table, under one
