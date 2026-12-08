@@ -170,10 +170,10 @@ pub struct LogStore {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Log {
-    vote: Option<Vote>,
-    purged: Option<LogId>,
-    entries: BTreeMap<u64, Entry>,
+pub(crate) struct Log {
+    pub(crate) vote: Option<Vote>,
+    pub(crate) purged: Option<LogId>,
+    pub(crate) entries: BTreeMap<u64, Entry>,
 }
 
 impl LogStore {
@@ -733,7 +733,7 @@ async fn promise(
 
 /// A Raft message, as the transport carries it: CBOR, as every message between Nodes.
 #[derive(Serialize, Deserialize)]
-enum Message {
+pub(crate) enum Message {
     /// Raft's own messages, each after the id of the Node it is for, which the Node at that
     /// address refuses unless it is that Node ([`for_this_node`]).
     Append(NodeId, AppendEntriesRequest<Types>),

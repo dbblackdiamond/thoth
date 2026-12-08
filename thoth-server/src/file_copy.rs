@@ -120,19 +120,19 @@ impl Offers {
 /// A request for a chunk of an offered file. An enum, so that none of the other messages the
 /// Node's handler serves (Raft's, joins) decodes as one: their variants have other names.
 #[derive(Debug, Serialize, Deserialize)]
-enum FileRequest {
+pub(crate) enum FileRequest {
     /// The chunk of the file offered as `name` from `offset`.
     FileRead { name: String, offset: u64 },
 }
 
 /// The answer to a [`FileRequest::FileRead`].
 #[derive(Serialize, Deserialize)]
-struct Chunk {
+pub(crate) struct Chunk {
     /// The whole file's.
-    len: u64,
+    pub(crate) len: u64,
     /// Up to [`CHUNK_BYTES`] from the offset, as a CBOR byte string: a `Vec<u8>` would go as
     /// an array of integers.
-    bytes: Value,
+    pub(crate) bytes: Value,
 }
 
 /// Why a copy failed. Nothing of the file is at its place, and a file there before is as it was.

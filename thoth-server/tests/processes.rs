@@ -333,6 +333,9 @@ fn a_server_restarted_on_another_port_is_listed_at_its_new_address() {
     let a = ready(spawn(a.stop(), CLUSTER_KEY));
     let listing = a.nodes();
     assert_eq!(listing["nodes"][0]["cluster"], a.cluster, "{listing}");
+    // Listed at the release it runs, the same: no change for it.
+    let release = env!("CARGO_PKG_VERSION");
+    assert_eq!(listing["nodes"][0]["release"], release, "{listing}");
     // A cluster of one records its new address, a Catalog change.
     let changed = u64::from(a.cluster != before);
     assert_eq!(listing["version"], version + changed, "{listing}");

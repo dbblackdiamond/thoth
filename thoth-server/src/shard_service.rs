@@ -473,7 +473,7 @@ impl ShardResponse {
 /// other messages a Node serves (Raft's, joins, file reads) decodes as one, their variants
 /// having other names. Sent over a borrowed request, received as an owned one.
 #[derive(Serialize, Deserialize)]
-enum Call<R> {
+pub(crate) enum Call<R> {
     ShardOp(R),
 }
 

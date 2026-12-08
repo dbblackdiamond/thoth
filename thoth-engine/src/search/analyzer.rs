@@ -349,6 +349,27 @@ mod tests {
     }
 
     #[test]
+    fn a_member_it_does_not_know_is_refused_from_yaml_or_json_and_skipped_from_cbor() {
+        let refused = serde_yaml_ng::from_str::<AnalyzerConfig>("stemmer: null\nfolding: true");
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("unknown field `folding`"), "{refused}");
+        // As a later release's manifest, Catalog or message carries it: skipped, and a member
+        // it lacks takes its default.
+        let later = ciborium::Value::Map(vec![
+            ("stemmer".into(), ciborium::Value::Null),
+            ("folding".into(), true.into()),
+        ]);
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&later, &mut cbor).unwrap();
+        let read: AnalyzerConfig = ciborium::from_reader(cbor.as_slice()).unwrap();
+        let expected = AnalyzerConfig {
+            stemmer: None,
+            ..Default::default()
+        };
+        assert_eq!(read, expected);
+    }
+
+    #[test]
     fn overlong_tokens_are_dropped_and_frequencies_count_every_occurrence() {
         let long = "x".repeat(MAX_TERM_BYTES + 1);
         let a = Analyzer::new(&AnalyzerConfig::default());
