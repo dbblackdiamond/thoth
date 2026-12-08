@@ -78,6 +78,9 @@ MEM_SCALE=${MEM_SCALE:-1}                    # each spread Node's read caches, x
 # before yyyx.73 the default, then 4 x the turns, refused 429s spread at 100/s. Above the cap,
 # a search waits for an engine turn instead, as latency.
 IN_FLIGHT=${IN_FLIGHT:-64}
+# Every Node's engine.cpu.max_searching_cores, the searches its Engine runs at once; 0: the
+# Engine's 30% of its cores, at least 1 (1 on 4 cores, so one search at a time: thoth-ng-yyyx.66).
+SEARCH_TURNS=${SEARCH_TURNS:-0}
 SETTLE_CORES=${SETTLE_CORES:-0.1}            # idle: the Servers together use less, over 10 s
 SETTLE_MAX=${SETTLE_MAX:-1200}               # seconds to wait for it, then go on (noted)
 INGEST_CLIENTS=${INGEST_CLIENTS:-8}
@@ -135,9 +138,9 @@ W= STARTED= T0=$SECONDS
 
 srv() {
   if [ -n "$SRV_SSH" ]; then
-    ssh -o BatchMode=yes "$SRV_SSH" "$SRV_SCRIPT $W $*"
+    ssh -o BatchMode=yes "$SRV_SSH" "SEARCH_TURNS=$SEARCH_TURNS $SRV_SCRIPT $W $*"
   else
-    "$SRV_SCRIPT" "$W" "$@"
+    SEARCH_TURNS=$SEARCH_TURNS "$SRV_SCRIPT" "$W" "$@"
   fi
 }
 # HOSTS mode: command string $2 on Node $1's host (0 is Node 1), stdin passed on.
@@ -350,6 +353,7 @@ MODES=$MODES
 DURATION=$DURATION
 MEM_SCALE=$MEM_SCALE
 IN_FLIGHT=$IN_FLIGHT
+SEARCH_TURNS=$SEARCH_TURNS
 SRV_SSH=$SRV_SSH
 SRV_HOST=$SRV_HOST
 PROFILE_S=$PROFILE_S
@@ -488,7 +492,7 @@ run_hosts() {
   for i in "${!HOST[@]}"; do
     log "node$((i + 1)): starting on ${HOST[i]}, ${URL[i]}, cores ${CORESET[i]}"
     STARTED="$STARTED $i"
-    on "$i" "$SRV_SCRIPT $SRV_DIR/n$((i + 1)) node $((i + 1)) $SRV_BIN ${ADDR[i]} $((PORT + 10 * i)) $MEM_SCALE $IN_FLIGHT ${MOVE_BPS:--} ${CORESET[i]}" \
+    on "$i" "SEARCH_TURNS=$SEARCH_TURNS $SRV_SCRIPT $SRV_DIR/n$((i + 1)) node $((i + 1)) $SRV_BIN ${ADDR[i]} $((PORT + 10 * i)) $MEM_SCALE $IN_FLIGHT ${MOVE_BPS:--} ${CORESET[i]}" \
       <<< "$mkey $ckey" > /dev/null || { log "node$((i + 1)): did not start"; exit 1; }
   done
   mark start

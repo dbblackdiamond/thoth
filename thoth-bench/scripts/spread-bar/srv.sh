@@ -62,6 +62,7 @@ launch() {
 engine:
   cpu:
     cores: $n
+    max_searching_cores: ${SEARCH_TURNS:-0}
   memory:
     engine_budget_bytes: $((1536 + 832 * (MEM_X - 1)))Mi
     block_cache_bytes: $((192 * MEM_X))Mi

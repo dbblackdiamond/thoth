@@ -27,6 +27,13 @@ def params(d):
     return dict(line.split("=", 1) for line in lines if "=" in line)
 
 
+def search_turns(p, spec):
+    """A Node's engine search turns and why: SEARCH_TURNS, else the Engine's 30% of its cores."""
+    if int(p.get("SEARCH_TURNS", "0")):
+        return f"{p['SEARCH_TURNS']} (SEARCH_TURNS)"
+    return f"{max(1, cores(spec) * 3 // 10)} (30% of cores, at least 1)"
+
+
 def cores(spec):
     """Cores in a taskset list, e.g. 0-2,5 is 4."""
     n = 0
@@ -177,7 +184,7 @@ def render(r):
                 "(the same Segments and Codebook, moved: the difference is the rounds')" if hosts else
                 "(each setup builds its own Segments and Codebook, so the ANN's approximation differs)"))
     idle = lambda s: f"{f(s['idle_cores_before'], 3)} before / {f(s['idle_cores_after'], 3)} after"
-    turns = lambda spec: max(1, cores(spec) * 3 // 10)  # cpu.max_searching_cores at 0
+    turns = lambda spec: search_turns(p, spec)
     if hosts:
         rtt = r["rtt_ms"]
         to = ", ".join(f"{x['to']} {x['avg']}" for x in rtt if x["from"] == "client")
@@ -192,8 +199,8 @@ def render(r):
             f"- {one['docs']:,} documents of `{p['SET']}` ({p['DIMS']} dims), {n} Shards, commit {p['COMMIT']}",
             f"- {n} hosts, one Node each: cores per Node {p['SPREAD_CORES']}, pinned {p['PINNED']}; one Shard "
             f"per Node spread: {'yes' if r['one_shard_per_node'] else 'NO'}; every Node: read caches "
-            f"{p['MEM_SCALE']}x the engine defaults, engine search turns {turns(p['ONE_CORES'])} "
-            f"(30% of cores, at least 1), max_searches_in_flight {p['IN_FLIGHT']}; Moves at "
+            f"{p['MEM_SCALE']}x the engine defaults, engine search turns {turns(p['ONE_CORES'])}, "
+            f"max_searches_in_flight {p['IN_FLIGHT']}; Moves at "
             f"{p['MOVE_BPS'] or 'the Server default, 64Mi'} bytes a second",
             f"- client: {p['CLIENT_CORES']} cores, load generator {p['LOAD_CORES'] or 'not pinned'}; RTT ms "
             f"(ping avg): client to {to}; between Nodes "
@@ -215,7 +222,7 @@ def render(r):
             f"- one Node: cores {p['ONE_CORES']}; {n} Nodes: cores {p['SPREAD_CORES']} (one Shard per Node: "
             f"{'yes' if r['one_shard_per_node'] else 'NO'}); pinned with taskset: {p['TASKSET']}",
             f"- read caches: each of the {n} Nodes {p['MEM_SCALE']}x the engine defaults, the one Node "
-            f"{int(p['MEM_SCALE']) * n}x; engine search turns (30% of cores, at least 1): one Node "
+            f"{int(p['MEM_SCALE']) * n}x; engine search turns: one Node "
             f"{turns(p['ONE_CORES'])}, each spread Node {turns(p['SPREAD_CORES'].split()[0])}; "
             f"max_searches_in_flight {p['IN_FLIGHT']} (0: 4 x the turns x the Nodes) on every Node; "
             f"load generator: {p['LOAD_CORES'] or 'not pinned'}"
@@ -356,7 +363,8 @@ def self_check():
         text = render(r)
         assert "| hybrid | 10 | 5.00 | 5.00 | 9.00 | 9.00 | 9.00 | 12.50 | 0.39 |" in text, text
         assert "- equal" in text
-        assert "search turns (30% of cores, at least 1): one Node 1, each spread Node 1" in text, text
+        assert "search turns: one Node 1 (30% of cores, at least 1), each spread Node 1 (30%" in text, text
+        assert search_turns({"SEARCH_TURNS": "4"}, "0-3") == "4 (SEARCH_TURNS)"
         assert "saturation" not in text, text
 
         # The HOSTS mode: the one setup's ingest.json, the client's CPU, a sweep, RTTs and Moves.
