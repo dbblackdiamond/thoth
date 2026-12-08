@@ -246,13 +246,21 @@ Engine-wide, shared by all Shards.
 |---|---|---|
 | `cores` | `0` | Cores the caps below derive from. `0` is the cores the process may use (`std::thread::available_parallelism`). |
 | `max_indexing_cores` | `0` | Threads every Shard's derived worker builds Segments on, together. `0` is 50% of `cores`, at least 1. |
-| `max_searching_cores` | `0` | Searches the Engine runs at once; more wait their turn. `0` is 30% of `cores`, at least 1. |
+| `max_searching_cores` | `0` | Searches the Engine runs at once; more wait their turn. `0` is 50% of `cores`, at least 2. |
 | `rerank_readers` | `0` | Rerank reader threads the Engine starts, shared by every search. `0` is 70% of `cores`, at least 1. |
 | `background_nice` | `0` | **Experiment.** Nice value (0 to 19) of the background build threads. `0` leaves them at the process's priority. |
 
-- **Derived values.** The shares round down, then take at least 1: on 12 cores the caps are 6
-  indexing, 3 searching and 8 rerank readers; on 16 cores 8, 4 and 11; on 32 cores 16, 9 and
-  22. A non-zero value is used as is. The 50/30 split came from the thoth-ng-i2l A/B at 3M.
+- **Derived values.** The shares round down, then take at least 1, and the searching cores at
+  least 2: on 4 cores the caps are 2 indexing, 2 searching and 2 rerank readers; on 12 cores 6,
+  6 and 8; on 16 cores 8, 8 and 11; on 32 cores 16, 16 and 22. A non-zero value is used as is.
+  The indexing 50% came from the thoth-ng-i2l A/B at 3M.
+- **Why searching is 50%, at least 2** (thoth-ng-bpwv, 2026-12-08). It was 30%, at least 1,
+  from the thoth-ng-i2l/8kw A/B at 3M, whose 2 searcher threads never queued for a turn. On 4
+  cores that is one search at a time, which held a Node to about 2.1-2.6 of its cores. There 2
+  turns answered 3.9x the searches at a moderate load during ingest, p99 down from 60 s to 3 s,
+  and raised the search-only ceiling 40-54%; on 12 cores 6 turns answered 58% more searches
+  during ingest. Ingest stayed within run-to-run noise. The cost: when ingest and searches both
+  saturate a Node, it answers more searches and ingests a little less.
 - **`cores: 0` follows the container.** On Linux `available_parallelism` honours the CPU
   affinity and the cgroup CPU quota, so `docker run --cpus 4` gives 4. Set `cores` when the
   process should size itself to less than it can see, for example beside another service.
@@ -263,9 +271,9 @@ Engine-wide, shared by all Shards.
   (`thoth_cores_in_use{work="searching"}` shows them in use), one turn whatever its Shards:
   the Server runs a Collection's Shard searches inside it, on the search's thread and the free
   rerank readers, so a search of N Shards no longer waits for N turns (thoth-ng-eili), and
-  deals their clause work from one pool rather than a Shard at a time (thoth-ng-s2ev.4). The 20% left of `cores` is room
-  beside the Shards' own threads, not a bound. The Server's search cap derives from this value
-  (section 16).
+  deals their clause work from one pool rather than a Shard at a time (thoth-ng-s2ev.4). With
+  the indexing 50% the default overcommits `cores` on purpose, beside the Shards' own threads:
+  it is a share, not a bound. The Server's search cap derives from this value (section 16).
 - **`rerank_readers`** read a vector search's candidates, score its probed lists and run a text
   clause's shares, a hybrid search runs one of its two clauses on them, and a search of several
   Shards deals them every Shard's work: each Shard's setup, then all its Shards' text ranges
@@ -566,7 +574,7 @@ When to change them:
   one machine more Shards cost search throughput and buy no ingest (`docs/api-layer-design.md`,
   section 12.1).
 - **`max_searches_in_flight`**: on a single Server the default is 4 x
-  `cpu.max_searching_cores`, as derived in section 9 (12 on 12 cores, 16 on 16): one search
+  `cpu.max_searching_cores`, as derived in section 9 (8 on 4 cores, 24 on 12, 32 on 16): one search
   holds one turn however many Shards its Collection has, so the cap counts searches, not Shard
   searches. In a cluster of N Nodes the default is N times that (thoth-ng-yyyx.73): a search
   spread over the Nodes holds a place on every Node it reaches, each call about 1/N of its
@@ -628,10 +636,10 @@ retained memory (the default leaves 128 MiB of headroom for it) and thread stack
   `pack.block_codec`, plus one block read.
 
 **The CPU shares and the Server's search cap.** `cpu.cores` feeds `max_indexing_cores` (50%),
-`max_searching_cores` (30%) and `rerank_readers` (70%) when those are 0, and
+`max_searching_cores` (50%, at least 2) and `rerank_readers` (70%) when those are 0, and
 `server.max_searches_in_flight` (when 0) is `server.searches_per_search_turn` (4) x the
 searching cores x the Nodes in the cluster. So with every one at 0, setting `cpu.cores: 8` gives
-4 indexing cores, 2 searching cores, 5 rerank readers and a Server cap of 8 searches, 24 on
+4 indexing cores, 4 searching cores, 5 rerank readers and a Server cap of 16 searches, 48 on
 each Node of a cluster of 3. Setting `max_searching_cores` directly also moves the Server cap;
 setting `rerank_readers` does not.
 

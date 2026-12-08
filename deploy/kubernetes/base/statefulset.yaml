@@ -65,8 +65,9 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 6
           # The CPU limit sizes the engine: it counts the CPUs the cgroup allows and derives its
-          # indexing (50%), searching (30%) and rerank (70%) threads, and the Server's search cap
-          # (4 x the searching cores: 429 past it), from them. 8 CPUs: 4 / 2 / 5, 8 searches.
+          # indexing (50%), searching (50%, at least 2) and rerank (70%) threads, and the Server's
+          # search cap (4 x the searching cores: 429 past it), from them. 8 CPUs: 4 / 4 / 5, 16
+          # searches.
           # Memory: the engine's pools are capped at memory.engine_budget_bytes (2.25 GiB in
           # thoth-server.yaml, for 1 GiB of resident IVF lists), the request bodies at
           # server.request_bytes (256 MiB); the rest of the limit is page cache for the data,

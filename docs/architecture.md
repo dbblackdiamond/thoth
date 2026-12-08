@@ -767,7 +767,7 @@ the engine budget, and pins glibc's mmap and trim thresholds (`start_malloc_trim
 | Pool | Type | Default size | Used by |
 |---|---|---|---|
 | Indexing cores | `Cores` (counted, no threads) | 50% of `cpu.cores` | each Deriver step and the build threads it starts |
-| Searching cores | `Cores`; a search holds one `Turn`, whatever its Shards (`Engine::search_each`) | 30% of `cpu.cores` | `Searcher` runs (`SearchView::turn`); excess searches wait |
+| Searching cores | `Cores`; a search holds one `Turn`, whatever its Shards (`Engine::search_each`) | 50% of `cpu.cores`, at least 2 | `Searcher` runs (`SearchView::turn`); excess searches wait |
 | Rerank readers | `Readers`, threads `thoth-rerank-{i}` | 70% of `cpu.cores` | vector rerank reads, list scoring, text clause shares, the second clause of a hybrid search, a multi-Shard search's Shard searches (`Readers::map`) |
 
 `cpu.cores` of 0 is `std::thread::available_parallelism`. `cpu.background_nice` lowers the

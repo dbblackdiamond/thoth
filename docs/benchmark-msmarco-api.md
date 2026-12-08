@@ -766,8 +766,9 @@ The table gives p50 / p99 in ms, with the Server's CPU over the timed minute in 
 - **Past a ceiling the Server answers 429 rather than queueing.** Throughput stays at the
   ceiling. Each 429 waited out adds a second to that search, which is why p90 and p99 jump in
   whole seconds. Read `answers_429` before reading p99 as search time. The cap is the Server's
-  `server.max_searches_in_flight`, by default 4 × `engine.cpu.max_searching_cores`, which is
-  30% of the cores the Server sees (16 searches on a 16-CPU Docker VM). Both are set in the
+  `server.max_searches_in_flight`, by default 4 × `engine.cpu.max_searching_cores`, which was
+  30% of the cores the Server sees when these ran (16 searches on a 16-CPU Docker VM; 50%, at
+  least 2, since thoth-ng-bpwv: 32 there). Both are set in the
   Server's config (docs/docker.md, "Your own config"), not in search-load. Raising only the
   first makes searches wait for a core instead of being refused.
 - **Success rate:** 93.3% to 99.6% of requests were successful. The rest were still waiting out
