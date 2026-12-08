@@ -54,7 +54,8 @@ Lag peaked at about 120–144 seconds across the 10M ingests. The 40M ingest-onl
 
 ## Search under load
 
-The 10M and 40M sweeps use settled Collections and keep the page cache between steps.
+The 10M and 40M corpus-size sweeps use `top_k=10` on settled Collections and keep the
+page cache between steps.
 Each cell gives successful searches per second and p50 / p99 latency (median and 99th
 percentile). Every user sends one request at a time, with at least a second between sends.
 At saturation, retries and slow responses reduce the completed rate. Latency includes
@@ -128,6 +129,15 @@ for hybrid. At 200 hybrid users, the 40M runs used about 14.5 Server CPU cores. 
 CPU per search divides Server CPU time by completed searches. Four Shards probe and
 score their own Segments. The higher CPU cost per search in these runs leaves one Shard
 more headroom for search traffic on the same Server.
+
+### Effect of `top_k`
+
+In a separate `v0.0.1` sweep on one 10M Shard, BM25 sustained about 25 searches/s
+through `top_k=1000`, with p99 rising from 8.2 to 30.8 ms. At 25 paced users,
+vector and hybrid sustained about 25 searches/s through `top_k=200`. At 400,
+the next tested value, both dropped to about 18 searches/s and p99 reached
+1.47 seconds as searches queued. At five users, p99 at 400 was 80.3 ms for
+vector and 87.5 ms for hybrid. [Full `top_k` benchmark and controls](benchmark-top-k.md)
 
 ## Recall against nprobe
 
@@ -276,7 +286,8 @@ loaded into both a one-Shard and a four-Shard Collection, and the search tests t
 one Collection at a time.
 
 Documents use passage text and a 1,024-dimensional unit-normalized vector from
-`mxbai-embed-large-v1`. Search uses random MS MARCO dev queries with `top_k=10`.
+`mxbai-embed-large-v1`. The corpus-size sweeps use random MS MARCO dev queries
+with `top_k=10`.
 Each search level has 20 seconds of warmup followed by 90 seconds of measurement.
 The API ingest runs also include a mixed search test with a filtered component.
 The load sweeps cover BM25, vector, and hybrid search. The recall measurement is
@@ -304,7 +315,7 @@ Shards. Every Node runs 4 searches at a time (`engine.cpu.max_searching_cores: 4
   one. Sent through one Node, they ingested 2.0 times as fast: that Node's CPU routes every
   batch.
 - **No high availability yet.** Each Shard has one copy: while a Node is down, its Shards
-  answer 503 (`docs/kubernetes.md`, "A cluster of several Nodes").
+  answer 503 (`docs/operations/kubernetes.md`, "A cluster of several Nodes").
 
 ### Searches across Nodes
 
