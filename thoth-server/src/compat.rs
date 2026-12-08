@@ -6,9 +6,9 @@
 //! its new fields at their defaults: so it proves it still reads what a Node of v0.0.2 sends and
 //! leaves behind. It adds a directory of its own for its own encodings.
 //!
-//! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` writes the files from the
-//! values instead of reading them: only before v0.0.2 ships, never once a Node of it may run.
-//! The workspace version stays 0.0.2 until the next release, so nothing here can tell.
+//! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
+//! values until v0.0.2 shipped. It now fails, writing nothing: a released version's fixtures are
+//! frozen, and a new release writes a directory of its own.
 use crate::catalog::join::Joining;
 use crate::catalog::*;
 use crate::coordinator::ApiError;
@@ -75,9 +75,16 @@ fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURES)
 }
 
-/// Whether to write the fixtures rather than read them.
+/// Whether to write the fixtures rather than read them: never, since v0.0.2 is released.
 fn writing() -> bool {
-    std::env::var_os("THOTH_WRITE_FIXTURES").is_some_and(|v| v == "1")
+    let asked = std::env::var_os("THOTH_WRITE_FIXTURES").is_some_and(|v| v == "1");
+    // v0.0.2 shipped (tag v0.0.2): a Node of it may run, so the files it reads back are frozen.
+    assert!(
+        !asked,
+        "THOTH_WRITE_FIXTURES refused: {FIXTURES} holds v0.0.2's fixtures, released and frozen; \
+         a new release adds a directory of its own (clustering design section 13.5)"
+    );
+    asked
 }
 
 fn value(v: &impl Serialize) -> Value {
