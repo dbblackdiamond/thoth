@@ -544,7 +544,7 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
 | `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
-| `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more is refused at once with 429 `overloaded`. `0` is `searches_per_search_turn` x the Engine's searching cores x the Nodes in the cluster, as this Node's Catalog lists them (1 on a single Server); it follows the cluster as Nodes join and leave. Reported as `thoth_api_max_searches_in_flight`. |
+| `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more search sent to this Node is refused at once with 429 `overloaded`. A round another Node sends is never refused for want of a place: it takes one while under twice the cap, and otherwise waits for one, up to `request_deadline`. `0` is `searches_per_search_turn` x the Engine's searching cores x the Nodes in the cluster, as this Node's Catalog lists them (1 on a single Server); it follows the cluster as Nodes join and leave. Reported as `thoth_api_max_searches_in_flight`. |
 | `searches_per_search_turn` | `4` | Places in the default search cap per Engine search turn (`cpu.max_searching_cores`) and per Node. Read only when `max_searches_in_flight` is `0`. |
 | `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source, takes no step and does not wait, caught up, until it can lead for this long is cancelled by the Leader (`docs/design/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
 | `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/design/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
@@ -583,7 +583,9 @@ When to change them:
   429 at about 1/N of its CPU, whatever the cores per Node. Each Node reads its Catalog's Node
   count as it takes each place: when a Node leaves, the places already held are kept and only
   new ones are refused until the count is under the new cap. Past the cap a search does not
-  queue, so clients see 429 rather than growing latency. Raise it if a bursty client gets 429s
+  queue, so clients see 429 rather than growing latency. In a cluster only the Node a search is
+  sent to refuses it: the rounds of searches other Nodes admitted take the places from the cap to
+  twice the cap, then wait for one, so a Node may hold up to twice this many (thoth-ng-yyyx.136). Raise it if a bursty client gets 429s
   while the CPU has room; lower it to keep tail latency down. A value set here is the cap
   whatever the Nodes. `docs/operations/docker.md` shows 64 as an example.
 - **`searches_per_search_turn`**: the 4 of the default above, the places a Node gives each of
