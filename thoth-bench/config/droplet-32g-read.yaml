@@ -1,7 +1,7 @@
 # 32 GiB engine budget for the 128 GiB droplet, read-heavy profile (workload soak-read-heavy.yaml):
 # droplet-32g-balanced.yaml with twice the query and filter pools, and searches allowed on half the
-# droplet's 16 vCPUs (default 30%: 4), paid for from the block cache. Omitted fields take
-# default.yaml's. Pools sum to 30,592 MiB.
+# droplet's 16 vCPUs (the default then was 30%: 4; since thoth-ng-bpwv it is 50%: 8 too), paid for
+# from the block cache. Omitted fields take default.yaml's. Pools sum to 30,592 MiB.
 cpu:
   max_searching_cores: 8              # searches at once
 memory:

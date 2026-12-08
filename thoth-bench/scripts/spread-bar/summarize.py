@@ -28,10 +28,10 @@ def params(d):
 
 
 def search_turns(p, spec):
-    """A Node's engine search turns and why: SEARCH_TURNS, else the Engine's 30% of its cores."""
+    """A Node's engine search turns and why: SEARCH_TURNS, else the Engine's 50% of its cores."""
     if int(p.get("SEARCH_TURNS", "0")):
         return f"{p['SEARCH_TURNS']} (SEARCH_TURNS)"
-    return f"{max(1, cores(spec) * 3 // 10)} (30% of cores, at least 1)"
+    return f"{max(2, cores(spec) // 2)} (50% of cores, at least 2)"
 
 
 def cores(spec):
@@ -363,7 +363,8 @@ def self_check():
         text = render(r)
         assert "| hybrid | 10 | 5.00 | 5.00 | 9.00 | 9.00 | 9.00 | 12.50 | 0.39 |" in text, text
         assert "- equal" in text
-        assert "search turns: one Node 1 (30% of cores, at least 1), each spread Node 1 (30%" in text, text
+        assert "search turns: one Node 2 (50% of cores, at least 2), each spread Node 2 (50%" in text, text
+        assert search_turns({}, "0-11") == "6 (50% of cores, at least 2)"
         assert search_turns({"SEARCH_TURNS": "4"}, "0-3") == "4 (SEARCH_TURNS)"
         assert "saturation" not in text, text
 
