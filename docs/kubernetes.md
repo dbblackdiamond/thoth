@@ -60,7 +60,7 @@ older tags, `1dd45be` is amd64 only and `635b173` arm64 only; see `docs/docker.m
    ```
 
 2. **Pick the image tag** in `base/kustomization.yaml` (`images:`, `newTag`): a published
-   tag, the main commit it was built from. The default is `3b1af0c`, v0.0.1.
+   tag, the main commit it was built from. The default is `ddee55c`, v0.0.2.
 
 3. **Apply**, naming the cluster explicitly:
 
@@ -142,9 +142,9 @@ Shard there is unsearchable: a search answers whole or not at all. The other Sha
 gets go on. A Node lost for good, its volume gone, takes its Shards' documents with it. More Nodes
 make room for new Collections; the Shards placed before stay where they are until moved.
 
-**The image.** The overlay needs an image with clustering. v0.0.1 (`3b1af0c`, the base's pin) has
-none: its Server refuses `cluster_key_file` as an unknown field and exits 2. Until a release carries
-clustering, build and push an image yourself (`docs/docker.md`, Build and publish) and run
+**The image.** The overlay needs an image with clustering: v0.0.2 (`ddee55c`, the base's pin) or
+later. v0.0.1 (`3b1af0c`) has none: its Server refuses `cluster_key_file` as an unknown field and
+exits 2. To run another build, push it (`docs/docker.md`, Build and publish) and run
 `kustomize edit set image dbblackdiamond/thoth=dbblackdiamond/thoth:<tag>` in `cluster/`.
 
 What the overlay changes:

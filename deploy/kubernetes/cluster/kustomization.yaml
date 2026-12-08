@@ -6,7 +6,7 @@
 #   kubectl apply -k deploy/kubernetes/cluster --context <your cluster>
 #
 # For a new StatefulSet only: podManagementPolicy cannot change on one that exists.
-# The image is the base's pin; it must carry clustering, which v0.0.1 (3b1af0c) does not.
+# The image is the base's pin, v0.0.2 (ddee55c): v0.0.1 (3b1af0c) has no clustering.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: thoth
@@ -32,3 +32,15 @@ secretGenerator:
 patches:
   - path: statefulset.yaml
   - path: services.yaml
+replacements:
+  # The join container runs the thoth container's image, so the base's pin sets both.
+  - source:
+      kind: StatefulSet
+      name: thoth
+      fieldPath: spec.template.spec.containers.[name=thoth].image
+    targets:
+      - select:
+          kind: StatefulSet
+          name: thoth
+        fieldPaths:
+          - spec.template.spec.containers.[name=join].image

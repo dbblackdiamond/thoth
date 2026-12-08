@@ -5,9 +5,9 @@ search them by BM25 text, by nearest-neighbour vectors, by filters, or by text a
 together, fused by reciprocal rank fusion (RRF). The storage and search engine is thoth's own:
 a durable log, with every index derived from it in the background.
 
-**Status:** a single-process Server, API v1, one Tenant. Soak benchmarks run to 40M documents,
-and the HTTP API is benchmarked at 10M (MS MARCO passages with 1024-dimension embeddings).
-Clustering is designed (`docs/clustering-design.md`) but not built.
+**Status:** v0.0.2, API v1, one Tenant. A Server runs alone or as one Node of a cluster, with one
+copy of each Shard: replication is not built yet. Soak benchmarks run to 40M documents, and the
+HTTP API is benchmarked at 10M (MS MARCO passages with 1024-dimension embeddings).
 
 ## What it does
 
@@ -27,6 +27,9 @@ Clustering is designed (`docs/clustering-design.md`) but not built.
   reports how far each Shard has indexed.
 - **Limits:** one memory budget split into pools, and caps on indexing and searching cores.
   Overload is answered with 429 and `Retry-After`.
+- **Clustering:** several Nodes form one cluster, its Catalog kept by Raft. A Collection's Shards
+  are placed across the Nodes and searched across them, and an operator moves Shards between
+  Nodes online and drains a Node. One copy per Shard: while a Node is down its Shards answer 503.
 - **Operations:** Prometheus metrics, `/stats`, liveness and readiness probes, a Docker image
   and Kubernetes manifests.
 
@@ -129,7 +132,7 @@ ingested, ingest and search rates) and `/metrics` (Prometheus).
 | `thoth-bench/` | Benchmarks and soak gates (`thoth-bench`, `search-load`), and their configs and scripts. |
 | `config/` | Example Server configs. |
 | `docker/`, `Dockerfile` | The image, and a compose file. |
-| `deploy/kubernetes/` | Kustomize manifests: a one-replica StatefulSet, and a small overlay. |
+| `deploy/kubernetes/` | Kustomize manifests: a one-replica StatefulSet, a small overlay, and a cluster overlay of three Nodes. |
 | `docs/` | Design documents, references and ADRs. |
 
 ## Documentation
@@ -146,7 +149,8 @@ ingested, ingest and search rates) and `/metrics` (Prometheus).
 - `docs/benchmark-msmarco-api.md`, `docs/thoth-bench-options.md`, `docs/droplet-baseline.md`:
   running the benchmarks.
 - `docs/docker.md`, `docs/kubernetes.md`, `docs/kubernetes-storage.md`: deployment.
-- `docs/clustering-design.md`: the clustering design (not built).
+- `docs/clustering-design.md`: the clustering design. Stages 1a and 1b (a cluster, Moves) are
+  built; stage 2 (replication) is not.
 - `docs/adr/`: the architecture decision records.
 - `GLOSSARY.md`: the domain terms, used as defined there. `INVARIANTS.md`: the rules each
   subsystem keeps.
