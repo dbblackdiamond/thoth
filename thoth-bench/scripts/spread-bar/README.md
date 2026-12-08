@@ -67,30 +67,34 @@ address only (a Cloud Firewall, if one is attached, must allow them).
 streams `base.fbin` and `corpus.jsonl` and stops each download at 4M rows, so only about a
 tenth of the 40M set crosses (`docs/benchmark-runbook-40m.md`, stage 3, for `KEY` and the
 presigning on everest). `SHA256SUMS` lists the whole files, so only the files fetched whole are
-checked; `PREFIX_SUMS=<file>` checks the cut ones too.
+checked; `PREFIX_SUMS=<file>` checks the cut ones too: `msmarco-4m.sha256`, beside this README,
+lists the four files of the 4M set as made on plexsrv (`thoth-ng-yyyx.66.2`).
 
 ```bash
-scp thoth-bench/scripts/spaces-fetch.sh $C:/root/
+scp thoth-bench/scripts/spaces-fetch.sh thoth-bench/scripts/spread-bar/msmarco-4m.sha256 $C:/root/
 ssh everest "bash -s -- $KEY s3://thoth-datasets/msmarco-api-set-40m" < thoth-bench/scripts/spaces-presign.sh \
-  | ssh $C 'PREFIX_DOCS=4000000 bash /root/spaces-fetch.sh /root/msmarco-4m'
+  | ssh $C 'PREFIX_DOCS=4000000 PREFIX_SUMS=/root/msmarco-4m.sha256 bash /root/spaces-fetch.sh /root/msmarco-4m'
 scp <the 4M truth file>/gt-ip-k10-4M.ibin $C:/root/msmarco-4m/
 ```
 
-**Check:** `base.fbin` is 16,384,000,008 bytes, `corpus.jsonl` 4,000,000 lines, the other files
-`OK`, and `gt-ip-k10-4M.ibin` 156,128 bytes (the exact top 10 of each dev query over the first
-4M rows: `vector_truth`, `docs/benchmark-msmarco-api.md`, "Truth files"). Without it `run.sh`
+**Check:** `base.fbin` is 16,384,000,008 bytes, `corpus.jsonl` 4,000,000 lines, the four files
+`OK`, and `gt-ip-k10-4M.ibin` 156,128 bytes, sha256 `9af5928e...42157e` (the exact top 10 of
+each dev query over the first 4M rows: `vector_truth`, `docs/benchmark-msmarco-api.md`, "Truth files"). Without it `run.sh`
 refuses to start: recall could not be measured.
 
 **3. Run**, on the client, detached. `RATES` are the fixed rates of the latency table, under one
 Node's ceiling; the sweep then rises from `SWEEP_FROM` until p99 passes `SWEEP_P99_MS` or a search
 is refused, then halves the gap between the last rate that held and the lowest that broke until
 it is 5% of the rate held or less (`SWEEP_BISECT`), for each setup: the two setups' saturation
-compares finer than a x1.4 step.
+compares finer than a x1.4 step. `SEARCH_TURNS=4` runs 4 searches at a time on each Node's 4
+cores, in both setups: one Node at its best, which the bar compares spreading with (on 4 cores,
+4 turns held 1989/498/421 bm25/vector/hybrid searches a second where the default 2 held
+1621/460/383, `thoth-ng-bpwv`).
 
 ```bash
 ssh $C "cd /root/thoth-ng && HOSTS='root@$P1 root@$P2 root@$P3 root@$P4' \
   SRV_DIR=/root/spread-bar SRV_BIN=/root/thoth-server SRV_SCRIPT=/root/srv.sh \
-  RATES='20 50 100' SWEEP_FROM=100 SWEEP_STEP=1.4 \
+  RATES='20 50 100' SWEEP_FROM=100 SWEEP_STEP=1.4 SEARCH_TURNS=4 \
   setsid nohup bash thoth-bench/scripts/spread-bar/run.sh target/release /root/msmarco-4m /root/y66 4000000 \
   > /root/y66.out 2>&1 < /dev/null &"
 ```
