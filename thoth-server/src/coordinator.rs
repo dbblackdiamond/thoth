@@ -528,6 +528,7 @@ impl Coordinator {
             api: Some(config.server.api_bind),
             api_address: Some(config.server.api_address.clone()).filter(|a| !a.is_empty()),
             cluster: address.clone(),
+            release: Some(crate::catalog::RELEASE.into()),
         };
         let kept = cluster.clone();
         let catalog = Arc::new(CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?);

@@ -654,6 +654,7 @@ fn a_node_restarted_at_another_address_is_recorded_there_never_at_another_node_s
         api: None,
         api_address: None,
         cluster: Some(cluster.into()),
+        release: None,
     };
     let join = Join {
         id: b_id.as_u128(),
@@ -699,6 +700,7 @@ fn a_new_node_at_the_cluster_address_of_a_listed_node_is_refused_until_that_node
         api: None,
         api_address: None,
         cluster: Some(b_address.clone()),
+        release: None,
     };
     let join = |id: Uuid, add| Join {
         id: id.as_u128(),
