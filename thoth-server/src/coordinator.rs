@@ -350,6 +350,8 @@ pub struct Coordinator {
     /// The places held in the search cap, [`Coordinator::search_cap`]: without a cap a burst
     /// parks a blocking thread per waiting search and Shard.
     searches: AtomicUsize,
+    /// Told each time a place in the search cap is given back, for a round waiting for one.
+    search_freed: tokio::sync::Notify,
     /// `searches_per_search_turn` x the Engine's search turns: the default search cap's
     /// places for each Node of the cluster.
     searches_per_node: usize,
@@ -558,6 +560,7 @@ impl Coordinator {
         });
         let coordinator = Self {
             searches: AtomicUsize::new(0),
+            search_freed: tokio::sync::Notify::new(),
             searches_per_node,
             server: config.server.clone(),
             engine_config: config.engine.clone(),

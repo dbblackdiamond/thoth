@@ -2179,8 +2179,8 @@ fn one_search(config: &mut Config) {
 }
 
 /// The `Search` rounds a Node is sent from now on: each served as it comes or, while `held`,
-/// kept once the Node has given it its place in its search cap; how many hold a place now, and
-/// how many the Node refused.
+/// kept once the Node has given it its place in its search cap or while it waits for one; how
+/// many are kept so now, and how many the Node refused.
 struct Rounds {
     held: watch::Sender<bool>,
     holding: AtomicUsize,
@@ -2236,12 +2236,12 @@ async fn refused(node: &Node, request: &Value) {
 }
 
 #[test]
-fn a_search_round_takes_a_place_in_the_cap_of_the_node_it_is_sent_to_and_one_past_it_is_refused_at_once(
+fn a_search_round_takes_a_place_in_the_cap_of_the_node_it_is_sent_to_past_it_one_of_the_rounds_and_past_those_waits(
 ) {
     let network = InMemoryNetwork::new(0, Faults::default());
-    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), one_search);
-    created(&nodes[0], &articles(3).to_string());
+    created(&nodes[0], &articles(4).to_string());
     let catalog = same(&nodes);
     // A Shard on each Node: a search through any Node sends each other Node a round.
     let c = catalog.collection(1, "articles").unwrap();
@@ -2255,38 +2255,53 @@ fn a_search_round_takes_a_place_in_the_cap_of_the_node_it_is_sent_to_and_one_pas
     indexed(&nodes, "articles", 30);
 
     let counted: Vec<_> = nodes.iter().map(|n| rounds(&network, n)).collect();
-    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let (a, b, c, d) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
     let text = json!({ "text": { "query": "search" }, "top_k": 30 });
     counted[1].held.send_replace(true);
     runtime().block_on(async {
-        // A search through A holds A's place, and its round at B holds B's, kept there.
-        let (api, path, body) = (a.api.clone(), search_path("articles"), text.to_string());
-        let first = tokio::spawn(async move { call(&api, "POST", &path, &body).await });
         let start = Instant::now();
-        while counted[1].holding.load(Ordering::SeqCst) == 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(60),
-                "B holds A's round"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let at_b = |n: usize| {
+            let counted = Arc::clone(&counted[1]);
+            async move {
+                while counted.holding.load(Ordering::SeqCst) < n {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(60),
+                        "B holds {n} rounds"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let search = |node: &Node| {
+            let (api, path, body) = (node.api.clone(), search_path("articles"), text.to_string());
+            tokio::spawn(async move { call(&api, "POST", &path, &body).await })
+        };
+        // A search through A holds A's place, and its round at B holds B's, kept there.
+        let first = search(a);
+        at_b(1).await;
         // B's place is the round's: B's own search is refused at once.
         refused(b, &text).await;
-        // C takes its own place; A refuses C's round, its place its own search's, and B its,
-        // its place A's round's: C answers 429 at once, without waiting for either.
-        refused(c, &text).await;
-        let refusals = |n: usize| counted[n].refused.load(Ordering::SeqCst);
-        assert_eq!((refusals(0), refusals(1), refusals(2)), (1, 1, 0));
-        // A's own place is its search's.
-        refused(a, &text).await;
-        // Each Node held one place throughout, and nothing waited for one: A's search is
-        // still held.
-        assert_eq!(counted[1].holding.load(Ordering::SeqCst), 1);
-        assert!(!first.is_finished());
+        // C's round at B takes a place past B's cap, one of the rounds' (as its round at A,
+        // past A's search), kept there; D's round at B, past twice the cap, waits for one.
+        let second = search(c);
+        at_b(2).await;
+        let third = search(d);
+        at_b(3).await;
+        let refusals: Vec<_> = (counted.iter())
+            .map(|c| c.refused.load(Ordering::SeqCst))
+            .collect();
+        assert_eq!(refusals, [0, 0, 0, 0]);
+        // Each Node's own place is its search's: one more through it is refused at once.
+        for node in [a, c, d] {
+            refused(node, &text).await;
+        }
+        assert!(!first.is_finished() && !second.is_finished() && !third.is_finished());
         counted[1].held.send_replace(false);
-        let (status, found) = first.await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{found}");
-        assert_eq!(pks(&found).len(), 30);
+        for search in [first, second, third] {
+            let (status, found) = search.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(pks(&found).len(), 30);
+        }
     });
     // Every place given back: a search through each Node answers.
     for node in &nodes {
@@ -2294,8 +2309,72 @@ fn a_search_round_takes_a_place_in_the_cap_of_the_node_it_is_sent_to_and_one_pas
     }
 }
 
+/// thoth-ng-yyyx.136: a search the Node that took it admitted is not thrown away, 429, because
+/// one Node it reaches is at its cap for a moment while the cluster has room.
 #[test]
-fn two_nodes_saturating_each_other_answer_429_at_once_and_local_shards_take_one_place() {
+fn a_search_admitted_by_the_node_that_took_it_is_not_refused_by_another_node_at_its_cap() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), one_search);
+    created(&nodes[0], &articles(3).to_string());
+    let body = batch(0..30).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[1].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 30);
+
+    // B keeps the first `Search` round it is sent, once it has taken its place, until released.
+    let (release, holding) = (watch::channel(false).0, Arc::new(AtomicBool::new(false)));
+    let (armed, b) = (Arc::new(AtomicBool::new(true)), &nodes[1]);
+    let (released, kept) = (release.clone(), Arc::clone(&holding));
+    network.wrap(&b.coordinator.node_id().to_string(), move |inner| {
+        Arc::new(
+            move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                let first = shard_op(&request).as_deref() == Some("Search")
+                    && armed.swap(false, Ordering::SeqCst);
+                let (mut answer, mut released) = (inner(request), released.subscribe());
+                let kept = Arc::clone(&kept);
+                Box::pin(async move {
+                    if !first {
+                        return answer.await;
+                    }
+                    if let Poll::Ready(answer) = futures_util::poll!(&mut answer) {
+                        return answer;
+                    }
+                    kept.store(true, Ordering::SeqCst);
+                    released.wait_for(|r| *r).await.unwrap();
+                    answer.await
+                })
+            },
+        ) as Handler
+    });
+    let (a, c) = (&nodes[0], &nodes[2]);
+    let text = json!({ "text": { "query": "search" }, "top_k": 30 });
+    runtime().block_on(async {
+        // A search through C: its round at B holds B's one place, kept there.
+        let (api, path, body) = (c.api.clone(), search_path("articles"), text.to_string());
+        let first = tokio::spawn(async move { call(&api, "POST", &path, &body).await });
+        let start = Instant::now();
+        while !holding.load(Ordering::SeqCst) {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "B holds C's round"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A has room and admits its search: B, at its cap, serves its round all the same.
+        let (status, found) =
+            call(&a.api, "POST", &search_path("articles"), &text.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(pks(&found).len(), 30);
+        release.send_replace(true);
+        let (status, found) = first.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(pks(&found).len(), 30);
+    });
+}
+
+#[test]
+fn two_nodes_at_their_caps_each_serve_the_other_s_round_and_local_shards_take_one_place() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
     let deadline = Duration::from_secs(30);
@@ -2329,9 +2408,20 @@ fn two_nodes_saturating_each_other_answer_429_at_once_and_local_shards_take_one_
     }
     let text = json!({ "text": { "query": "search" }, "top_k": 20 });
     runtime().block_on(async {
+        // Each round takes the place past the cap that only rounds take: neither Node waits for
+        // the other, and both answer well before the deadline.
         let start = Instant::now();
-        tokio::join!(refused(&nodes[0], &text), refused(&nodes[1], &text));
-        assert!(start.elapsed() < deadline);
+        let path = search_path("articles");
+        let (body, on) = (text.to_string(), |n: usize| &nodes[n].api);
+        let (one, two) = tokio::join!(
+            call(on(0), "POST", &path, &body),
+            call(on(1), "POST", &path, &body)
+        );
+        for (status, found) in [one, two] {
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(pks(&found).len(), 20);
+        }
+        assert!(start.elapsed() < deadline / 2);
     });
     for node in &nodes {
         assert_eq!(pks(&searched(node, "articles", &text)).len(), 20);

@@ -414,30 +414,52 @@ fn documents_of(
 }
 
 /// A place held in the search cap, given back when dropped.
-pub(super) struct Slot<'a>(&'a AtomicUsize);
+pub(super) struct Slot<'a>(&'a AtomicUsize, &'a tokio::sync::Notify);
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+        self.1.notify_one();
     }
 }
 
 impl Coordinator {
     /// A place in this Node's cap of searches in flight, `max_searches_in_flight`, counted in
     /// `thoth_api_searches_in_flight` while held: one per search it coordinates and one per
-    /// search round another Node sends it (clustering design section 6.2). Refused at once when
-    /// none is free, never waited for: two Nodes each waiting for the other's would deadlock.
-    /// The cap is read as each place is taken, so places held past a lowered cap are kept and
-    /// only new ones refused until enough are given back.
+    /// search round another Node sends it (clustering design section 6.2). A search this Node
+    /// coordinates takes one while the places held are under the cap, and is refused at once
+    /// otherwise. The cap is read as each place is taken, so places held past a lowered cap are
+    /// kept and only new ones refused until enough are given back.
     pub(super) fn search_slot(&self) -> Result<(Slot<'_>, Held), ApiError> {
-        let cap = self.search_cap();
-        let take = |held: usize| (held < cap).then_some(held + 1);
+        self.take_slot(self.search_cap())
+            .ok_or(ApiError::TooManySearches)
+    }
+
+    /// A place for a round of a search another Node admitted: taken while the places held are
+    /// under twice the cap, otherwise waited for, up to the request deadline, then refused
+    /// (thoth-ng-yyyx.136). The places past the cap are the rounds' alone, so the searches
+    /// Nodes coordinate, which wait for their rounds elsewhere, never hold every place a round
+    /// waits for, and rounds wait for nothing but other rounds: no two Nodes wait on each other.
+    pub(super) async fn round_slot(&self) -> Result<(Slot<'_>, Held), ApiError> {
+        let until = tokio::time::Instant::now() + self.server.request_deadline;
+        loop {
+            if let Some(slot) = self.take_slot(2 * self.search_cap()) {
+                return Ok(slot);
+            }
+            let freed = tokio::time::timeout_at(until, self.search_freed.notified());
+            freed.await.map_err(|_| ApiError::TooManySearches)?;
+        }
+    }
+
+    /// A place, if fewer than `limit` are held.
+    fn take_slot(&self, limit: usize) -> Option<(Slot<'_>, Held)> {
+        let take = |held: usize| (held < limit).then_some(held + 1);
         let taken = self
             .searches
             .try_update(Ordering::Relaxed, Ordering::Relaxed, take);
-        taken.map_err(|_| ApiError::TooManySearches)?;
+        taken.ok()?;
         let held = Held::new(metrics::gauge!(SEARCHES_IN_FLIGHT), 1.0);
-        Ok((Slot(&self.searches), held))
+        Some((Slot(&self.searches, &self.search_freed), held))
     }
 
     /// The search cap in force, reported as `thoth_api_max_searches_in_flight`:
@@ -1009,6 +1031,11 @@ mod tests {
     /// A Coordinator searching by key, whose Packs seal, and whose Segments are built from them,
     /// within a moment.
     fn open(dir: &Path) -> Arc<Coordinator> {
+        tuned(dir, |_| {})
+    }
+
+    /// [`open`], its configuration changed by `tune`.
+    fn tuned(dir: &Path, tune: fn(&mut Config)) -> Arc<Coordinator> {
         let mut config = Config::default();
         config.server.data_dir = dir.to_owned();
         // The test calls the coordinator directly, so no key is ever presented.
@@ -1022,12 +1049,49 @@ mod tests {
         config.engine.log.seal_age = Duration::from_millis(100);
         config.engine.log.maintenance_interval = Duration::from_millis(50);
         config.server.search_rounds_by_key = true;
+        tune(&mut config);
         config.validate().unwrap();
         Arc::new(Coordinator::open(Arc::new(RealFs), &config).unwrap())
     }
 
     fn from<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// thoth-ng-yyyx.136: a round past twice the cap waits for a place given back, and waits
+    /// no longer than the request deadline, refused then; a search this Node coordinates is
+    /// refused at once past the cap.
+    #[test]
+    fn a_round_waits_for_a_place_up_to_the_request_deadline_and_a_search_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = tuned(dir.path(), |config| {
+            config.server.max_searches_in_flight = 1;
+            config.server.request_deadline = Duration::from_millis(300);
+            config.server.ingest_wait = Duration::from_millis(100);
+        });
+        rt.block_on(async {
+            let first = c.round_slot().await.unwrap();
+            assert_eq!(c.search_slot().err(), Some(ApiError::TooManySearches));
+            let second = c.round_slot().await.unwrap();
+            // Past twice the cap: refused at the request deadline, not before.
+            let start = Instant::now();
+            assert_eq!(c.round_slot().await.err(), Some(ApiError::TooManySearches));
+            assert!(start.elapsed() >= Duration::from_millis(300));
+            // Given a place back while it waits, it takes it.
+            let waiting = c.round_slot();
+            let give_back = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(first);
+            };
+            let (third, ()) = tokio::join!(waiting, give_back);
+            assert!(third.is_ok());
+            drop((second, third));
+            assert!(c.search_slot().is_ok());
+        });
     }
 
     /// Over HTTP nothing runs between two rounds of one search, so the rounds are driven here
