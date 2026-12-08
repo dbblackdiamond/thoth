@@ -181,6 +181,8 @@ of a main commit (`git archive <commit> | tar -x -C <dir>` gives one).
 
   `--provenance=false --sbom=false` publishes the image without build-metadata attestations.
   A release adds its version to the `imagetools create` tags (`-t dbblackdiamond/thoth:0.0.1`).
+  The first commit after a release's tag bumps the workspace version to the next `-dev` one
+  (`0.0.3-dev` after `0.0.2`), so no later build says it is that release (clustering design 13.5).
 
 - **On an x86 host** (everest builds natively, and it is logged in to Docker Hub), the plain
   build gives an amd64-only image:
