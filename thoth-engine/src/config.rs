@@ -282,8 +282,11 @@ pub struct CpuConfig {
     /// built at once, and each definition built on its own thread beside it. Zero is 50% of
     /// `cores`, at least one. A Shard's worker always builds on its own thread.
     pub max_indexing_cores: u32,
-    /// Searches the Engine runs at once; more wait their turn. Zero is 30% of `cores`, at least
-    /// one. The 20% left is room, beside the Shards' own threads, not a bound.
+    /// Searches the Engine runs at once; more wait their turn. Zero is 50% of `cores`, rounded
+    /// down, at least two: 2 on 4 cores, 6 on 12. With the indexing half it is overcommitted on
+    /// purpose, beside the Shards' own threads, not a bound. It was 30%, at least one, until
+    /// thoth-ng-bpwv: one turn held a 4-core Node to about 2.1-2.6 cores, and more turns answered
+    /// 3.9x (4 cores) and 1.6x (12) the searches during ingest, with ingest within noise.
     pub max_searching_cores: u32,
     /// Rerank readers the Engine starts: threads every search shares its vector candidates'
     /// reads, its probed lists' scoring and its text clause's shares with, and a hybrid search
@@ -312,21 +315,22 @@ impl CpuConfig {
     }
 
     pub fn indexing_cores(&self) -> u32 {
-        self.or_share(self.max_indexing_cores, 5)
+        self.or_share(self.max_indexing_cores, 5, 1)
     }
 
     pub fn searching_cores(&self) -> u32 {
-        self.or_share(self.max_searching_cores, 3)
+        self.or_share(self.max_searching_cores, 5, 2)
     }
 
     pub fn rerank_readers(&self) -> u32 {
-        self.or_share(self.rerank_readers, 7)
+        self.or_share(self.rerank_readers, 7, 1)
     }
 
-    /// `cap`, or `tenths` of the cores when it is zero (thoth-ng-i2l: 50/30 from the 3M A/B).
-    fn or_share(&self, cap: u32, tenths: u32) -> u32 {
+    /// `cap`, or `tenths` of the cores, rounded down and at least `floor`, when it is zero
+    /// (indexing 50% from thoth-ng-i2l's 3M A/B; searching 50%, at least 2, thoth-ng-bpwv).
+    fn or_share(&self, cap: u32, tenths: u32, floor: u32) -> u32 {
         match cap {
-            0 => (self.cores() * tenths / 10).max(1),
+            0 => (self.cores() * tenths / 10).max(floor),
             n => n,
         }
     }
@@ -1169,7 +1173,7 @@ mod tests {
     use super::CpuConfig;
 
     #[test]
-    fn the_core_caps_default_to_half_three_tenths_and_seven_tenths_of_the_cores_unless_set() {
+    fn the_core_caps_default_to_half_half_and_seven_tenths_of_the_cores_unless_set() {
         let caps = |cores, indexing, searching, readers| {
             let c = CpuConfig {
                 cores,
@@ -1180,20 +1184,43 @@ mod tests {
             };
             (c.indexing_cores(), c.searching_cores(), c.rerank_readers())
         };
-        assert_eq!(caps(12, 0, 0, 0), (6, 3, 8));
-        assert_eq!(caps(16, 0, 0, 0), (8, 4, 11));
-        assert_eq!(caps(32, 0, 0, 0), (16, 9, 22));
-        assert_eq!(caps(1, 0, 0, 0), (1, 1, 1));
+        assert_eq!(caps(12, 0, 0, 0), (6, 6, 8));
+        assert_eq!(caps(16, 0, 0, 0), (8, 8, 11));
+        assert_eq!(caps(32, 0, 0, 0), (16, 16, 22));
+        assert_eq!(caps(1, 0, 0, 0), (1, 2, 1));
         assert_eq!(
             caps(12, 3, 9, 0),
             (3, 9, 8),
             "readers apart from the searching cores"
         );
-        assert_eq!(caps(12, 0, 0, 2), (6, 3, 2));
+        assert_eq!(caps(12, 0, 0, 2), (6, 6, 2));
         let machine = CpuConfig::default();
         assert_eq!(
             machine.cores(),
             std::thread::available_parallelism().unwrap().get() as u32
         );
+    }
+
+    #[test]
+    fn search_turns_default_to_half_the_cores_rounded_down_at_least_two_unless_set() {
+        let turns = |cores, set| {
+            CpuConfig {
+                cores,
+                max_searching_cores: set,
+                ..CpuConfig::default()
+            }
+            .searching_cores()
+        };
+        let derived: Vec<u32> = [1, 2, 3, 4, 5, 8, 12, 16, 32]
+            .into_iter()
+            .map(|cores| turns(cores, 0))
+            .collect();
+        assert_eq!(derived, [2, 2, 2, 2, 2, 4, 6, 8, 16]);
+        assert_eq!(
+            turns(4, 1),
+            1,
+            "a value set is used as is, under the floor too"
+        );
+        assert_eq!(turns(12, 9), 9);
     }
 }
