@@ -23,7 +23,8 @@ impl Coordinator {
     /// `destination`, and returns once its source holds it: its retention pin taken. The same Move listed already is answered as the call that started
     /// it, so the call can be repeated. 404 for a Collection, a Shard or a Node this Node's
     /// Catalog does not list; [`ApiError::MoveRefused`] for a draining destination, one holding
-    /// a Replica of the Shard, and a Shard moving elsewhere already; 503 when no Leader commits
+    /// a Replica of the Shard, one that does not record the source's release, and a Shard
+    /// moving elsewhere already; 503 when no Leader commits
     /// the change, or the source does not report it within nine tenths of the request deadline,
     /// the Move started.
     pub async fn start_move(
