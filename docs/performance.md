@@ -1,8 +1,9 @@
-# Single-node performance
+# Performance
 
 These benchmarks show how long it takes to load MS MARCO v2 documents into one `thoth`
 Server and how much search traffic it can serve. The tests used 1M, 10M, and 40M documents
-on the same 16-vCPU, 64 GB Server class.
+on the same 16-vCPU, 64 GB Server class. The last section measures a cluster of 4 Nodes
+against one Node (A cluster of 4 Nodes).
 
 ## What to expect
 
@@ -16,6 +17,9 @@ on the same 16-vCPU, 64 GB Server class.
 - **Shard count and memory.** One Shard used less CPU per search in both full-size runs.
   At 40M, the 8 GiB profile delivered about 45 hybrid searches/s at 100 users, compared
   with 100/s on the 64 GB host.
+- **A cluster.** On four Nodes of 4 vCPUs, a 4-Shard Collection spread one Shard per Node
+  served 2.25–3.5 times one Node's searches/s at half its p99 or less, and ingested 3.0 times
+  as fast with clients connected to every Node.
 
 ## Ingest
 
@@ -284,3 +288,80 @@ differences can reflect the sample or host. The 40M session completed all 33 ste
 and the copied results matched the 440-file manifest. For how to reproduce the runs,
 see the [40M benchmark runbook](benchmark-runbook-40m.md) and
 [Workload sensitivities](workload-sensitivities.md).
+
+## A cluster of 4 Nodes
+
+v0.0.2 (`8f1cae5`) was measured on four Nodes, each a DigitalOcean droplet with 4 dedicated
+vCPUs, 16 GB of RAM and local SSD, and a 4-vCPU client, all on one private network (round
+trip 0.22–0.31 ms). The Collection holds the first 4M passages of the session 4 set in four
+Shards. Every Node runs 4 searches at a time (`engine.cpu.max_searching_cores: 4`) and admits
+64 (`server.max_searches_in_flight`).
+
+- **Searches.** Spread one Shard per Node, the Collection served 2.25–3.5 times the searches
+  per second of the same Collection on one Node, at half its p99 latency or less, with the
+  same recall.
+- **Ingest.** With clients connected to every Node, four Nodes ingested 3.0 times as fast as
+  one. Sent through one Node, they ingested 2.0 times as fast: that Node's CPU routes every
+  batch.
+- **No high availability yet.** Each Shard has one copy: while a Node is down, its Shards
+  answer 503 (`docs/kubernetes.md`, "A cluster of several Nodes").
+
+### Searches across Nodes
+
+The search comparison uses one ingest. The Collection is loaded and measured on one Node
+holding all four Shards. Then three Nodes join, Shards 2–4 move to them, one per Node, and
+the same Segments and Codebook are measured again. Each Move copied 2.83 GiB in 47 seconds,
+at the default pace of 64 MiB/s. Searches go to Node 1 in the one-Node setup, and to every
+Node in turn when spread.
+
+Saturation is the most searches per second answered by a 30-second run whose p99 stayed
+under 100 ms with no search refused. The sweep rises 1.4 times per run, then narrows the
+gap between the last rate that held and the first that broke to 5%. The p99 columns come
+from 60-second runs at a fixed 100 searches/s.
+
+| Search | 1 Node, searches/s | 4 Nodes, searches/s | 4 Nodes / 1 Node | p99 at 100/s, 1 Node | p99 at 100/s, 4 Nodes |
+|---|---:|---:|---:|---:|---:|
+| BM25 | 537 | 1,210 | 2.25 | 11.6 ms | 5.2 ms |
+| Vector | 168 | 590 | 3.52 | 18.7 ms | 6.6 ms |
+| Hybrid | 125 | 422 | 3.38 | 34.9 ms | 10.7 ms |
+
+Recall@10 was 0.9741 in both setups, over 3,903 dev queries. Spread over four Nodes, each
+search's Shard work runs on four hosts at once, so p99 was 0.31–0.57 of one Node's at 20,
+50 and 100 searches/s. Each Node a search reaches adds Server CPU: about 1.5 ms for BM25
+and 0.7–1.2 ms for vector and hybrid search. That is a large share of a 6.5 ms BM25 search
+and a small one of a 22–27 ms vector or hybrid search, so BM25 gains least from spreading.
+The CPU per search measured in each setup predicts all three ratios within 5%.
+
+One of the four droplets had a different CPU (Xeon Platinum 8358, the others Gold 6548N)
+and used the most CPU per search; the one-Node setup ran on a 6548N. Past saturation, the
+spread setup answered about half its ceiling, for example 203 hybrid searches/s with 538/s
+sent, where one Node kept answering at its own. This is a known issue in v0.0.2: keep a
+cluster's search load under its ceiling.
+
+### Ingest across Nodes
+
+For these runs the four Nodes form one cluster before the Collection is created, so its
+four Shards are placed one per Node from the start. Clients send batches of 100 documents
+in a closed loop. The one-Node runs hold all four Shards on one Node. The balancer is
+HAProxy in TCP mode on the client, sending each new connection to the next Node, as a
+Kubernetes Service spreads connections.
+
+| Setup | Clients | Docs/s | 4 Nodes / 1 Node | Batch p50 / p99 | 429 retries | Server cores per Node |
+|---|---:|---:|---:|---|---:|---|
+| 1 Node | 8 | 13,034 | | 25 / 369 ms | 29 | not sampled |
+| 1 Node | 16 | 13,314 | | 36 / 815 ms | 177 | 3.4 |
+| 4 Nodes, all through Node 1 | 8 | 26,921 | 2.02 | 28 / 86 ms | 0 | 3.7 on Node 1, 1.6–2.2 on the others |
+| 4 Nodes, through the balancer | 8 | 31,696 | 2.38 | 22 / 100 ms | 0 | 2.7–3.4 |
+| 4 Nodes, through the balancer | 16 | 40,003 | 3.00 | 30 / 255 ms | 8 | 2.7–3.5 |
+
+The ratios compare with one Node at 16 clients. One Node's ingest is held back by its
+backpressure on indexing lag: at 16 clients it answered 177 batches with 429 and stayed at
+the rate it held with 8. Through one Node, that Node spends its CPU taking every batch and
+forwarding the other Shards' parts. With 8 clients through the balancer, the clients are
+the bound: 8 batches in flight at about 22 ms each. Each run's documents were searchable 7
+to 14 seconds after the last acknowledgement, and recall@10 was 0.972–0.978 (each run
+trains its own Codebook).
+
+The client, a DigitalOcean CPU-Optimized droplet with 4 vCPUs and 8 GB, used at most 0.8 of
+a core. The searches ran `thoth-bench/scripts/spread-bar/run.sh`, whose README ("Droplets")
+gives the steps. Each step ran once.

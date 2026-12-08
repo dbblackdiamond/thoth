@@ -144,7 +144,8 @@ ingested, ingest and search rates) and `/metrics` (Prometheus).
 - `docs/configuration.md`: every configuration option, its default and when to change it.
 - `docs/vector-search-primer.md`: IVF and PQ in plain terms.
 - `docs/performance.md`: what one Server does with 10M documents on a 16 vCPU host, measured:
-  ingest, search latency and throughput, recall, deployment profiles and sizing.
+  ingest, search latency and throughput, recall, deployment profiles and sizing; and a
+  cluster of 4 Nodes against one.
 - `docs/workload-sensitivities.md`: what bounds each workload.
 - `docs/benchmark-msmarco-api.md`, `docs/thoth-bench-options.md`, `docs/droplet-baseline.md`:
   running the benchmarks.
