@@ -30,7 +30,10 @@
 # run per rate (users = rate, one search a second each), then the saturation sweep (unless
 # SWEEP_P99_MS is 0): SWEEP_FROM searches a second, then SWEEP_STEP times more each run, until a
 # run breaks (summarize.py's `--holds`: p99 over SWEEP_P99_MS ms, a search refused or failed,
-# or under 90% of the rate answered) or the rate passes SWEEP_MAX. Around each run, each Node's
+# or under 90% of the rate answered) or the rate passes SWEEP_MAX; once a run broke, the gap
+# between the last rate that held and the lowest that broke is halved, a run at its middle,
+# until it is SWEEP_BISECT of the rate held or less (5%: three runs after a x1.4 step), so the
+# setups' saturation compares finer than a step. Around each run, each Node's
 # utime + stime (cpu.txt) and the client's CPU (client.txt: the host's busy time on Linux, the
 # run's processes' on macOS); 10 s idle at the end (the lower idle rate is subtracted later).
 #
@@ -82,6 +85,7 @@ SWEEP_P99_MS=${SWEEP_P99_MS:-100}            # a sweep run breaks above this p99
 SWEEP_FROM=${SWEEP_FROM:-$((2 * ${RATES##* }))}  # the sweep's first rate: twice the last of RATES
 SWEEP_STEP=${SWEEP_STEP:-1.5}                # each sweep run's rate over the one before
 SWEEP_MAX=${SWEEP_MAX:-10000}                # the sweep stops past it, broken or not
+SWEEP_BISECT=${SWEEP_BISECT:-0.05}           # once broken, halve the gap held..broke down to this share; 0: none
 SWEEP_DURATION=${SWEEP_DURATION:-30s}
 SRV_SSH=${SRV_SSH:-}                         # ssh destination of the Servers' host; empty: this host
 PROFILE_S=${PROFILE_S:-}                     # seconds of Time Profiler per kind (macOS); empty: none
@@ -290,17 +294,32 @@ measure() {
       load "$D" "$urls" "$mode" "$rate" "$DURATION" "$mode-$rate" \
         || { log "$name: $mode at $rate/s failed: $(tail -1 "$D/$mode-$rate.txt")"; exit 1; }
     done
-    rate=$SWEEP_FROM
+    # Up by SWEEP_STEP until a run breaks, then halving the gap between the last rate that held
+    # (at first the last of RATES) and the lowest that broke, while it is over SWEEP_BISECT of
+    # the rate held: the bar compares the two setups' saturation finer than a step.
+    rate=$SWEEP_FROM held=${RATES##* } broke=
     while [ "$SWEEP_P99_MS" != 0 ] && [ "$rate" -le "$SWEEP_MAX" ]; do
       log "$name: $mode sweep at $rate/s for $SWEEP_DURATION"
       if ! load "$D" "$urls" "$mode" "$rate" "$SWEEP_DURATION" "sweep-$mode-$rate"; then
         why="search-load failed: $(tail -1 "$D/sweep-$mode-$rate.txt")"
       elif why=$(python3 -I "$HERE/summarize.py" --holds "$D/sweep-$mode-$rate.json" "$rate" "$SWEEP_P99_MS"); then
-        rate=$(awk -v r="$rate" -v s="$SWEEP_STEP" 'BEGIN { n = int(r * s + 0.5); print (n > r ? n : r + 1) }')
-        continue
+        why=
+      else
+        why=${why:-summarize.py --holds failed}
       fi
-      log "$name: $mode sweep broke at $rate/s: $why"
-      break
+      if [ -n "$why" ]; then
+        log "$name: $mode sweep broke at $rate/s: $why"
+        broke=$rate
+      else
+        held=$rate
+      fi
+      if [ -z "$broke" ]; then
+        rate=$(awk -v r="$rate" -v s="$SWEEP_STEP" 'BEGIN { n = int(r * s + 0.5); print (n > r ? n : r + 1) }')
+      else
+        rate=$(awk -v h="$held" -v b="$broke" -v f="$SWEEP_BISECT" \
+          'BEGIN { print (f == 0 || b - h <= 1 || b - h <= f * h) ? 0 : int((h + b) / 2) }')
+        [ "$rate" != 0 ] || break
+      fi
     done
     if [ -n "$PROFILE_S" ]; then
       log "$name: $mode, profiled for $PROFILE_S s at $FIRST_RATE/s"
@@ -337,6 +356,7 @@ PROFILE_S=$PROFILE_S
 SWEEP_P99_MS=$SWEEP_P99_MS
 SWEEP_FROM=$SWEEP_FROM
 SWEEP_STEP=$SWEEP_STEP
+SWEEP_BISECT=$SWEEP_BISECT
 SWEEP_DURATION=$SWEEP_DURATION
 CLIENT_CORES=$(getconf _NPROCESSORS_ONLN)
 CLIENT_CPU=$([ -r /proc/stat ] && echo host || echo processes)
