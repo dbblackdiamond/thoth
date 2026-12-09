@@ -170,12 +170,15 @@ pub enum KeyClass {
 }
 
 /// Why the Server stops serving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
     /// SIGTERM: a clean stop.
     Terminated,
     /// A Shard failed at run time and must be reopened, which the Server does not do in place.
     ShardFailed,
+    /// The Node cannot follow its Catalog any more, and why: its Leader sends it an entry its
+    /// release cannot read ([`CatalogStore::cannot_follow`]).
+    CannotFollow(String),
 }
 
 /// A call's refusal; the HTTP layer maps each to its status and code. A shard op's crosses
@@ -635,7 +638,8 @@ impl Coordinator {
     /// its own ([`Coordinator::drops`], [`Coordinator::bootstraps`]); and while a
     /// definition its Replicas are building is not active for its Collection, every
     /// [`REPORT_EVERY`] too, to report it once built. It starts the Codebook thread too, which
-    /// it wakes after each change applied (`coordinator::codebooks`). A Server whose Node is
+    /// it wakes after each change applied (`coordinator::codebooks`). It stops the Server once
+    /// the Node cannot follow its Catalog ([`CatalogStore::cannot_follow`]). A Server whose Node is
     /// alone for good ([`Coordinator::open`]) starts it once in an `Arc`.
     pub fn follow(self: &Arc<Self>) {
         let Some(applied) = self.catalog.watch_applied() else {
@@ -661,6 +665,14 @@ impl Coordinator {
                     let reconciled = {
                         let Some(this) = this.upgrade() else { return };
                         if this.stopping().is_some() {
+                            return;
+                        }
+                        if let Some(why) = this.catalog.cannot_follow() {
+                            tracing::error!(
+                                why,
+                                "the Node cannot follow its Catalog: the Server stops"
+                            );
+                            this.stop(Stop::CannotFollow(why));
                             return;
                         }
                         let change = match this.changes.try_lock() {
@@ -1031,9 +1043,9 @@ impl Coordinator {
 
     /// Stops serving: readiness fails from now on and [`Coordinator::stopped`] resolves.
     pub fn stop(&self, why: Stop) {
-        // A failure outranks a clean stop: the exit status must say a Shard failed.
+        // A failure outranks a clean stop: the exit status must say what failed.
         self.stop.send_modify(|stop| {
-            if *stop != Some(Stop::ShardFailed) {
+            if matches!(stop, None | Some(Stop::Terminated)) {
                 *stop = Some(why);
             }
         });
@@ -1041,7 +1053,7 @@ impl Coordinator {
 
     /// Why the Server stops, once it does.
     pub fn stopping(&self) -> Option<Stop> {
-        *self.stop.borrow()
+        self.stop.borrow().clone()
     }
 
     /// Resolves once [`Coordinator::stop`] is called.

@@ -146,9 +146,48 @@ pub(crate) fn load<T: DeserializeOwned>(
     if crc != crc32c::crc32c(body).to_le_bytes() {
         return Err(corrupt());
     }
-    ciborium::from_reader(body)
-        .map(Some)
-        .map_err(io::Error::other)
+    ciborium::from_reader(body).map(Some).map_err(|e| {
+        if !later(&e) {
+            return io::Error::other(e);
+        }
+        // A log names the first entry it cannot read.
+        #[derive(Deserialize)]
+        struct Entries {
+            entries: BTreeMap<u64, ciborium::Value>,
+        }
+        let entries = ciborium::from_reader::<Entries, _>(body).ok();
+        let index = entries.and_then(|l| unreadable(l.entries.values()));
+        let what = index.map_or(name.to_owned(), |i| format!("{name} entry {i}"));
+        io::Error::new(io::ErrorKind::InvalidData, written_later(&what))
+    })
+}
+
+/// Whether `e`, an error decoding what a Node holds or is sent, is a variant this release does
+/// not know, as a later release writes (clustering design section 13.5); not a corrupt one.
+fn later(e: &impl Display) -> bool {
+    // serde's own words for it, whatever the format.
+    e.to_string().contains("unknown variant")
+}
+
+/// The index of the first of `entries` that holds a variant this release does not know.
+fn unreadable<'a>(entries: impl IntoIterator<Item = &'a ciborium::Value>) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Indexed {
+        log_id: LogId,
+    }
+    let mut entries = entries.into_iter();
+    let entry = entries.find(|e| e.deserialized::<Entry>().is_err_and(|e| later(&e)))?;
+    Some(entry.deserialized::<Indexed>().ok()?.log_id.index())
+}
+
+/// Why this Node cannot go on with `what`, which a later release wrote: one it does not start
+/// on, or stops on while running ([`cannot_follow`]).
+fn written_later(what: &str) -> String {
+    format!(
+        "{what} was written by a release later than {RELEASE}, which cannot read it: start this \
+         Node on that release again (going back is restoring the data directory copied before \
+         the upgrade)"
+    )
 }
 
 /// One Node's Raft log: in memory, and written whole to `raft-log` at each change. A Catalog
@@ -955,20 +994,31 @@ pub async fn reconciled(transport: &dyn Transport, to: &str, version: u64) -> Re
 /// changes, and their [`Join`]s, passed on to the Leader through `transport`, each answered
 /// against the Catalog `applied` holds, a recovery's ask for a promise against it and `log`
 /// too, and the Catalog version it has reconciled to, from `reconciled`. Each arrives through
-/// the network, which refused it unless it held this Node's cluster key.
+/// the network, which refused it unless it held this Node's cluster key. An append from its
+/// Leader that this release cannot read is told to `stop` ([`cannot_follow`]).
 pub fn handler(
     raft: Raft,
     transport: Arc<dyn Transport>,
     log: LogStore,
     applied: Arc<Mutex<Applied>>,
     reconciled: watch::Receiver<u64>,
+    stop: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Handler {
     let promising = Arc::new(tokio::sync::Mutex::new(()));
     Arc::new(move |request: Vec<u8>| {
         let (raft, transport, log) = (raft.clone(), Arc::clone(&transport), log.clone());
         let (applied, reconciled) = (Arc::clone(&applied), reconciled.clone());
-        let promising = Arc::clone(&promising);
+        let (promising, stop) = (Arc::clone(&promising), Arc::clone(&stop));
         Box::pin(async move {
+            let message = match ciborium::from_reader::<Message, _>(request.as_slice()) {
+                Ok(message) => message,
+                Err(e) => {
+                    if let Some(why) = cannot_follow(&raft, &request) {
+                        stop(why);
+                    }
+                    return cbor(&Err::<(), _>(e.to_string()));
+                }
+            };
             serve(
                 &raft,
                 &*transport,
@@ -976,11 +1026,36 @@ pub fn handler(
                 &applied,
                 &promising,
                 reconciled,
-                &request,
+                message,
             )
             .await
         })
     })
+}
+
+/// Why this Node cannot follow its Raft group any more, if `request`, which it cannot read, is an
+/// append for it from the Leader it follows, in that Leader's term, holding an entry of a variant
+/// this release does not know, as a later release writes: its log stops before that entry, and
+/// its Catalog with it, a raise of the cluster level above its release included (clustering
+/// design section 13.5). Anything else it cannot read gets an error and stops nothing, as it may
+/// come from outside the group: from a Node lost or removed, of another term, or sent for
+/// another Node at this one's address ([`of_this_recovery`], [`for_this_node`]).
+fn cannot_follow(raft: &Raft, request: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    enum Read {
+        Append(NodeId, Appended),
+    }
+    #[derive(Deserialize)]
+    struct Appended {
+        vote: Vote,
+        entries: Vec<ciborium::Value>,
+    }
+    let Read::Append(to, append) = ciborium::from_reader(request).ok()?;
+    let metrics = raft.metrics();
+    let m = metrics.borrow_watched();
+    let followed = to == m.id && m.vote.is_committed() && append.vote == m.vote;
+    let index = unreadable(&append.entries).filter(|_| followed)?;
+    Some(written_later(&format!("{LOG} entry {index}")))
 }
 
 /// The answer to `join`: a member already, or added as a non-voter by the Leader, this Node or
@@ -1556,15 +1631,11 @@ async fn serve(
     applied: &Mutex<Applied>,
     promising: &tokio::sync::Mutex<()>,
     mut reconciled: watch::Receiver<u64>,
-    request: &[u8],
+    message: Message,
 ) -> Vec<u8> {
     fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
         cbor(&answer.map_err(|e| e.to_string()))
     }
-    let message = match ciborium::from_reader::<Message, _>(request) {
-        Ok(message) => message,
-        Err(e) => return answer::<()>(Err(e)),
-    };
     let (me, term) = {
         let metrics = raft.metrics();
         let m = metrics.borrow_watched();
