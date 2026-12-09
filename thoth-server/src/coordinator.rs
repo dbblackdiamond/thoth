@@ -300,6 +300,9 @@ struct MoveClaim {
     /// This Node's clock, in ms since the Unix epoch, when it last appended a part of the
     /// source's log, or ended the copy: none until then, since its start included.
     appended_at_ms: Option<u64>,
+    /// Why the Move waits here for its Nodes' releases, as its source refused it last or this
+    /// Node's own record says (clustering design section 13.5); none once it goes on.
+    waiting: Option<String>,
     /// What the Move reads from its source, paced (`server.move_bytes_per_second`), its bytes
     /// counted as progress too.
     pace: Arc<crate::file_copy::Pace>,
@@ -530,7 +533,14 @@ impl Coordinator {
             api: Some(config.server.api_bind),
             api_address: Some(config.server.api_address.clone()).filter(|a| !a.is_empty()),
             cluster: address.clone(),
-            release: Some(crate::catalog::RELEASE.into()),
+            release: Some(
+                config
+                    .server
+                    .release
+                    .as_deref()
+                    .unwrap_or(crate::catalog::RELEASE)
+                    .into(),
+            ),
         };
         let kept = cluster.clone();
         let catalog = Arc::new(CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?);
@@ -1057,6 +1067,12 @@ impl Coordinator {
     /// The `server:` settings, for the limits the HTTP layer applies.
     pub fn settings(&self) -> &ServerConfig {
         &self.server
+    }
+
+    /// The release this Node runs, as it records it at its start: `thoth-server`'s version
+    /// ([`crate::catalog::RELEASE`]), or the one a test opens it as (`server.release`).
+    fn release(&self) -> &str {
+        (self.server.release.as_deref()).unwrap_or(crate::catalog::RELEASE)
     }
 
     /// Brings one Collection into line with its catalog entry: writes its field dictionary's

@@ -127,6 +127,12 @@ pub struct ServerConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub shard_ops_through_transport: bool,
+    /// Tests only, never read from the file: the release this Node runs, in place of
+    /// `thoth-server`'s version (`catalog::RELEASE`), so that a test runs Nodes of two releases.
+    /// Only the Node's record in the Catalog and its Moves read it (clustering design 13.5).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub release: Option<String>,
 }
 
 /// The one Tenant v1 serves.
@@ -165,6 +171,7 @@ impl Default for ServerConfig {
             move_bytes_per_second: 64 << 20,
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
+            release: None,
         }
     }
 }
