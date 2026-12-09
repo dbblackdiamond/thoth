@@ -391,6 +391,9 @@ mod tests {
         pace: AtomicU64,
         /// The Node that opens tapped runs this release, if set (`server.release`).
         release: Mutex<Option<String>>,
+        /// The other Node of [`moving`], the Move's source, holds a call routed again this many
+        /// milliseconds, if set (`server.ingest_wait`).
+        source_ingest_wait: AtomicU64,
     }
 
     /// A Node's side of the network, its calls to the others through a [`Tap`].
@@ -798,7 +801,12 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let a = open_as(fs_a, dirs[0].path(), network, NEVER);
+        let mut config = config(dirs[0].path());
+        config.server.move_stall_timeout = NEVER;
+        if let ms @ 1.. = tap.source_ingest_wait.load(Ordering::SeqCst) {
+            config.server.ingest_wait = Duration::from_millis(ms);
+        }
+        let a = Coordinator::open_on(fs_a, &config, Arc::clone(network)).unwrap();
         let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
         let decl = serde_json::from_value(decl).unwrap();
         rt.block_on(a.create_collection("default", decl)).unwrap();
@@ -1226,9 +1234,11 @@ mod tests {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
         let tap = Arc::new(Tap::default());
-        // A's answer to the hand-over reaches B 3 s late: meanwhile A serves the Shard no more,
-        // and no Catalog names B.
-        tap.hand_over_late.store(3_000, Ordering::SeqCst);
+        // A's answer to the hand-over reaches B 6 s late: meanwhile A serves the Shard no more,
+        // and no Catalog names B. A holds a search B refuses 3 s, not 1 s, while B's Catalog
+        // catches up with A's, the Leader's: longer than a loaded machine leaves B behind.
+        tap.hand_over_late.store(6_000, Ordering::SeqCst);
+        tap.source_ingest_wait.store(3_000, Ordering::SeqCst);
         let moving = moving(
             &dirs,
             &network,
@@ -1316,7 +1326,7 @@ mod tests {
             "{refused:?}"
         );
         // Through either Node, a write or a get waits for the hand-over and succeeds, though
-        // the hand-over outlasts A's ingest wait, 1 s: it is held while the Catalog lists the
+        // the hand-over outlasts A's ingest wait, 3 s: it is held while the Catalog lists the
         // Move at its catch-up (thoth-ng-yyyx.69).
         let (api_a, api_b) = (routers(&a).0, routers(&b).0);
         let timed = |f| async move {
@@ -3004,9 +3014,11 @@ mod tests {
         let tap = Arc::new(Tap::default());
         let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
         let Moving { rt, a, b, c, .. } = moving(&dirs, &network, fs, &tap, NEVER);
-        // A, the Leader, restarts abandoning a Move that makes no progress for 1 s, and taking a
-        // second Collection.
-        let stall = Duration::from_secs(1);
+        // A, the Leader, restarts abandoning a Move that makes no progress for 5 s, and taking a
+        // second Collection. The stall clock runs from the Move's start, before B has claimed
+        // it, and the test can raise B's progress only from then on: a loaded B claims it past
+        // 1 s (thoth-ng-yyyx.139).
+        let stall = Duration::from_secs(5);
         stop(a);
         let mut config = config(dirs[0].path());
         config.server.move_stall_timeout = stall;
@@ -3099,8 +3111,8 @@ mod tests {
             assert_eq!(listed["waiting"], json!(why), "{listed}");
         }
         // Once B builds the definition, it hands over: B alone holds the Shard. The test raises
-        // B's progress again, so that a step of the hand-over slower than 1 s on a loaded host
-        // is not abandoned.
+        // B's progress again, so that a step of the hand-over slower than the stall timeout on a
+        // loaded host is not abandoned.
         raising.store(true, Ordering::SeqCst);
         drop(builds);
         let only_b = BTreeSet::from([b.node_id()]);
@@ -3395,8 +3407,8 @@ mod tests {
         let tap = Arc::new(Tap::default());
         let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
         let Moving { rt, a, b, c, .. } = moving(&dirs, &network, fs, &tap, NEVER);
-        // A, the Leader, restarts abandoning a Move that makes no progress for 2 s.
-        let stall = Duration::from_secs(2);
+        // A, the Leader, restarts abandoning a Move that makes no progress for 5 s.
+        let stall = Duration::from_secs(5);
         stop(a);
         let a = open_as(Arc::new(RealFs), dirs[0].path(), &network, stall);
         eventually("A leads", || a.catalog.leader() == Some(a.node_id()));
@@ -3420,9 +3432,12 @@ mod tests {
             phase(&a, &c, 0) == "catch_up" && b.seq_held(identity) == a.seq_held(identity)
         });
 
-        // A answers the hand-over 1.4 s late; then B's promotion waits 1.4 s on a reconcile.
-        // Each step is shorter than the stall timeout, the hand-over longer.
-        let step = stall * 7 / 10;
+        // A answers the hand-over 3 s late; then B's promotion waits 3 s on a reconcile. Each
+        // step is shorter than the stall timeout, the hand-over longer. Each step's margin, 2 s,
+        // takes the fence, the promotion's Catalog write and the Leader's look at the progress,
+        // which a loaded machine slows past the 0.6 s of a 1.4 s step against 2 s
+        // (thoth-ng-yyyx.139).
+        let step = stall * 6 / 10;
         tap.hand_over_late
             .store(step.as_millis() as u64, Ordering::SeqCst);
         let reconcile = lock(&b.changes);

@@ -305,6 +305,17 @@ fn a_voter_that_stops_keeps_its_seat_until_an_operator_gives_it_to_a_node_that_i
     });
 }
 
+/// `listing` without whether the Leader counts each Node down: what the Catalog records. The
+/// Leader is asked at each listing, which shows `null` when it does not answer within a second,
+/// as a loaded Leader may not just after the seats change (thoth-ng-yyyx.139).
+fn recorded(listing: &Value) -> Value {
+    let mut recorded = listing.clone();
+    for node in recorded["nodes"].as_array_mut().unwrap() {
+        node.as_object_mut().unwrap().remove("down");
+    }
+    recorded
+}
+
 /// Asks `node`, with `key`, to set the voter count, `body` being the call's body.
 async fn voter_count(node: &Node, key: Option<&str>, body: &str) -> (StatusCode, Value) {
     call_as(&node.admin, key, "PUT", "/cluster/voter-count", &[], body).await
@@ -342,7 +353,7 @@ fn the_voter_count_takes_a_management_key_and_is_one_three_or_five() {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
             assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
         }
-        assert_eq!(nodes(&b).await, listing);
+        assert_eq!(recorded(&nodes(&b).await), recorded(&listing));
 
         // Through a Node that does not lead, 1: the Leader, A, keeps its seat. Two versions:
         // the count, then the seats.
@@ -352,7 +363,10 @@ fn the_voter_count_takes_a_management_key_and_is_one_three_or_five() {
         assert_eq!(set_one["voter_count"], 1, "{set_one}");
         assert_eq!(voter_ids(&set_one), [a_id], "{set_one}");
         assert_eq!(set_one["version"], version + 2, "{set_one}");
-        assert_eq!(seated(&[&a, &b, &c], 1).await, set_one);
+        assert_eq!(
+            recorded(&seated(&[&a, &b, &c], 1).await),
+            recorded(&set_one)
+        );
         // 5, of three Nodes: the three vote, the largest odd number they allow.
         let (status, set_five) = voter_count(&c, Some(MANAGEMENT_KEY), &set(5)).await;
         assert_eq!(status, StatusCode::OK, "{set_five}");
@@ -363,7 +377,10 @@ fn the_voter_count_takes_a_management_key_and_is_one_three_or_five() {
         assert_eq!(set_five["version"], version + 4, "{set_five}");
         // The count it is already changes nothing.
         let (status, again) = voter_count(&a, Some(MANAGEMENT_KEY), &set(5)).await;
-        assert_eq!((status, &again), (StatusCode::OK, &set_five));
+        assert_eq!(
+            (status, recorded(&again)),
+            (StatusCode::OK, recorded(&set_five))
+        );
     });
 }
 
