@@ -499,6 +499,36 @@ fn changes_0_0_3() -> Vec<Change> {
     }]
 }
 
+/// Never called: it compiles only while it names every `Change`. A new variant fails to compile
+/// here: add a value of it to the changes of the release that adds it ([`changes_0_0_3`] until
+/// 0.0.3 ships), then name it below that release's line.
+#[allow(dead_code)]
+fn every_change_has_a_fixture(change: &Change) {
+    match change {
+        // In [`changes`], v0.0.2's, frozen.
+        Change::Create { .. }
+        | Change::Alter { .. }
+        | Change::Drop(_)
+        | Change::Remove(_)
+        | Change::Dropped { .. }
+        | Change::FieldDictionary { .. }
+        | Change::VoterCount(_)
+        | Change::Drain { .. }
+        | Change::IndexesActive { .. }
+        | Change::StartMove { .. }
+        | Change::Codebook { .. }
+        | Change::MoveBootstrapped { .. }
+        | Change::MoveHandedOver { .. }
+        | Change::MoveRetired { .. }
+        | Change::AbortMove { .. }
+        | Change::PromoteMove { .. }
+        | Change::ResetShard { .. }
+        | Change::AllowMovesBetween { .. } => {}
+        // In [`changes_0_0_3`].
+        Change::RaiseLevel { .. } => {}
+    }
+}
+
 /// A `raft-log` holding each of [`changes_0_0_3`].
 fn log_0_0_3() -> Log {
     let entry = |(i, change)| EntryOf::<Types> {
