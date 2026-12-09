@@ -246,7 +246,7 @@ The state of a Node an operator call marked so that no create places a Shard on 
 _Avoid_: Cordoned, decommissioning, evacuating
 
 **Cluster level**:
-The earliest release every Node of a cluster runs, as the Catalog records it: a release's `major.minor.patch`, so a build made before a version's tag is of that version's level. The Leader raises it by itself, by one Catalog change, once every Node is recorded at that release or a later one, and it never goes down. What an earlier release cannot read is used only at or above the level of the release that adds it; once a level is set, a Node of an earlier release neither joins nor is recorded at its start.
+The earliest release every Node of a cluster runs, as the Catalog records it: a release's `major.minor.patch`, so a build made before a version's tag is of that version's level. The Leader raises it by itself, by one Catalog change, once every Node is recorded at that release or a later one, and it never goes down; with `server.raise_cluster_level: manual` an operator's call raises it instead, holding it to keep going back possible. What an earlier release cannot read is used only at or above the level of the release that adds it; once a level is set, a Node of an earlier release neither joins nor is recorded at its start.
 _Avoid_: Cluster version (the Catalog has a version), protocol version, feature flag, compatibility mode
 
 **Cluster listener**:

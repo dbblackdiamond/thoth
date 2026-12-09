@@ -540,6 +540,7 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `cluster_key_file` | none | The cluster key, the file's one line, the same file on every Node, read at start; every call between Nodes carries it. Without it the Server is a cluster of one that no Node reaches: it binds no cluster listener, joins no cluster and lets no Node join its own (`docs/design/clustering-design.md` section 4). |
 | `cluster_bind` | `127.0.0.1:8082` | Address of the cluster listener, bound only with a cluster key. |
 | `cluster_address` | the address `cluster_bind` binds | Where the other Nodes reach this one, `host:port`, as the cluster records it; a host name is resolved when a connection is made. Required when `cluster_bind` binds every interface. A Node started with another one is recorded at it through the Leader (section 13 there, Joining). In Kubernetes, each pod's stable name (`docs/operations/kubernetes.md`). |
+| `raise_cluster_level` | `auto` | Who raises the cluster level, the earliest release every Node runs (`docs/design/clustering-design.md` section 13.5): `auto`, the Leader, by itself, once every Node is recorded at the new release; `manual`, only an operator, with `POST /cluster/level` (`docs/design/api-layer-design.md` section 6.10), and a new Server then starts with no level and does not wait for one. Until the level is raised the Nodes can go back to the earlier release: `manual` holds that window open through an upgrade. **Set the same value on every Node**: any Node may lead, and one of `auto` that leads raises the level. |
 | `request_deadline` | `30s` | A call still running past it is answered 504; a write's outcome is then unknown. |
 | `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
@@ -564,6 +565,7 @@ Constraints:
 - `cluster_address` is required when `cluster_bind` binds every interface (`0.0.0.0`), and must
   be `host:port` with a port above 0, as must `api_address` when set. A cluster key file that is
   set must hold a key.
+- `raise_cluster_level` must be `auto` or `manual`.
 
 When to change them:
 
@@ -609,6 +611,14 @@ When to change them:
 - **`max_document_bytes`, `max_batch_bytes`, `max_batch_documents`**: request size limits; a
   larger body is refused with 413. Other requests' bodies are capped at 2 MiB, not
   configurable.
+- **`raise_cluster_level`**: set `manual` on every Node before an upgrade you may want to undo
+  without restoring volumes, as from v0.0.2 to 0.0.3, whose first raise v0.0.2 cannot read:
+  even a single Server raises the level at its first start on the new release. v0.0.2 refuses
+  the setting as an unknown field, and exits: set it in the change that sets the new release,
+  and take it out in the one that sets v0.0.2 back. Once the new release is checked on every
+  Node, and `GET /cluster/nodes` lists `level_due`, finish with `POST /cluster/level`; then set
+  `auto` back, or keep `manual` and make the call after each upgrade. Stage 2's features wait
+  for the raise (`docs/operations/kubernetes.md`, Going back after an upgrade).
 - **`tenant`**: v1 serves one Tenant. Each Collection records the Tenant id it was created
   with; what changing `tenant.id` on an existing `data_dir` does is not documented in the code.
 

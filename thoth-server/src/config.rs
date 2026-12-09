@@ -18,6 +18,7 @@
 //!   cluster_key_file: /etc/thoth/cluster.key     # optional: none, and the Node joins nothing
 //!   cluster_bind: 127.0.0.1:8082                 # bound only with a cluster key
 //!   cluster_address: thoth-0.thoth:8082          # by default, the address cluster_bind binds
+//!   raise_cluster_level: auto                    # or manual: POST /cluster/level raises it
 //!   request_deadline: 30s
 //!   max_batch_bytes: 16777216
 //!   max_batch_documents: 10000
@@ -82,6 +83,10 @@ pub struct ServerConfig {
     /// interface. A Node started with another one has the Leader record it, through any Node it
     /// knows, before it waits for what it missed (clustering design section 13, Joining).
     pub cluster_address: String,
+    /// Who raises the cluster level (clustering design section 13.5): the Leader, by itself, or
+    /// only an operator, with `POST /cluster/level`, to keep a window for going back after an
+    /// upgrade. The same on every Node, as any Node may lead.
+    pub raise_cluster_level: RaiseClusterLevel,
     /// A call still running past it is answered 504; a write's outcome is then unknown.
     #[serde(with = "humantime_serde")]
     pub request_deadline: Duration,
@@ -135,6 +140,18 @@ pub struct ServerConfig {
     pub release: Option<String>,
 }
 
+/// `server.raise_cluster_level`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RaiseClusterLevel {
+    /// The Leader raises it once it is due (`Catalog::level_due`), and a Server that leads at
+    /// its start waits for that.
+    #[default]
+    Auto,
+    /// No Leader raises it by itself, and a new Server does not wait for it at its start.
+    Manual,
+}
+
 /// The one Tenant v1 serves.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -159,6 +176,7 @@ impl Default for ServerConfig {
             cluster_key_file: PathBuf::new(),
             cluster_bind: SocketAddr::from(([127, 0, 0, 1], 8082)),
             cluster_address: String::new(),
+            raise_cluster_level: RaiseClusterLevel::Auto,
             request_deadline: Duration::from_secs(30),
             max_batch_bytes: 16 << 20,
             max_batch_documents: MAX_BATCH_RECORDS,
@@ -323,6 +341,7 @@ mod tests {
         assert_eq!(c.server.move_bytes_per_second, 64 << 20);
         assert_eq!(c.server.max_searches_in_flight, 0);
         assert_eq!(c.server.searches_per_search_turn, 4);
+        assert_eq!(c.server.raise_cluster_level, RaiseClusterLevel::Auto);
         assert_eq!(c.engine, EngineConfig::default());
     }
 
@@ -388,6 +407,8 @@ mod tests {
             "server:\n  data_dir: d\n  cluster_address: thoth-0:0\n",
             "server:\n  data_dir: d\n  api_address: thoth-0\n",
             "server:\n  data_dir: d\n  api_address: :8080\n",
+            "server:\n  data_dir: d\n  raise_cluster_level: never\n",
+            "server:\n  data_dir: d\n  raise_cluster_level: Manual\n",
         ] {
             assert!(Config::from_yaml(&format!("{bad}{KEYS}")).is_err(), "{bad}");
         }
@@ -414,5 +435,20 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c.server.api_address, "thoth-0.thoth:8080");
+        for (set, raise) in [
+            ("auto", RaiseClusterLevel::Auto),
+            ("manual", RaiseClusterLevel::Manual),
+        ] {
+            let yaml = format!("server:\n  data_dir: d\n  raise_cluster_level: {set}\n{KEYS}");
+            assert_eq!(
+                Config::from_yaml(&yaml).unwrap().server.raise_cluster_level,
+                raise
+            );
+        }
+        let err = Config::from_yaml(&format!(
+            "server:\n  data_dir: d\n  raise_cluster_level: never\n{KEYS}"
+        ));
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("auto") && err.contains("manual"), "{err}");
     }
 }
