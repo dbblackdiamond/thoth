@@ -271,8 +271,9 @@ changed it.
   (`Catalog::refuses_release`), and `CatalogStore::open` fails a Node's start with
   `CatalogError::ReleaseRefused` while its Catalog holds a level above its release: the one its
   data directory holds (`raft::held`), before its Raft group runs, then the one it applied once
-  caught up. `Catalog::at_least` is the check that comes before anything an earlier release
-  cannot read is proposed, set or sent.
+  caught up; a running Node that applies one stops (`Coordinator::follow`,
+  `Stop::ReleaseRefused`). `Catalog::at_least` is the check that comes before anything an
+  earlier release cannot read is proposed, set or sent.
 - **On disk:** `data_dir/node-id` (the Node's UUIDv7, made at its first start),
   `data_dir/raft-log` (the vote and the log) and `data_dir/raft-snapshot` (the applied Catalog,
   every 100 changes), each written whole behind its CRC-32C to `.tmp`, synced, renamed,

@@ -179,6 +179,9 @@ pub enum Stop {
     /// The Node cannot follow its Catalog any more, and why: its Leader sends it an entry its
     /// release cannot read ([`CatalogStore::cannot_follow`]).
     CannotFollow(String),
+    /// The Node applied a cluster level above the release it runs, why
+    /// ([`crate::catalog::Catalog::refuses_release`]): it stops as its start would refuse it.
+    ReleaseRefused(String),
 }
 
 /// A call's refusal; the HTTP layer maps each to its status and code. A shard op's crosses
@@ -673,6 +676,18 @@ impl Coordinator {
                                 "the Node cannot follow its Catalog: the Server stops"
                             );
                             this.stop(Stop::CannotFollow(why));
+                            return;
+                        }
+                        // The check of its start (`CatalogStore::open`), on each Catalog it applies:
+                        // a stale record of its release let the level rise above it.
+                        let catalog = this.catalog();
+                        let release = Some(this.release());
+                        if let Some(why) = catalog.refuses_release(this.node_id(), release) {
+                            tracing::error!(
+                                why,
+                                "the Node runs a release below the cluster level: the Server stops"
+                            );
+                            this.stop(Stop::ReleaseRefused(why));
                             return;
                         }
                         let change = match this.changes.try_lock() {

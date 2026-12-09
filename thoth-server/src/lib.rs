@@ -240,6 +240,10 @@ impl Server {
         match coordinator.stopping() {
             Some(Stop::ShardFailed) => Err(ServerError::ShardFailed),
             Some(Stop::CannotFollow(why)) => Err(ServerError::CannotFollow(why)),
+            // As its start refuses it, so its exit says the same.
+            Some(Stop::ReleaseRefused(why)) => {
+                Err(StartError::Catalog(catalog::CatalogError::ReleaseRefused(why)).into())
+            }
             _ => served,
         }
     }
