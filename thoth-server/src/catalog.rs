@@ -3549,8 +3549,8 @@ mod tests {
 
     #[test]
     fn a_cluster_of_one_records_its_changed_cluster_address_and_release_at_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let open_at = |cluster: Option<&str>, release: &str| {
+        let dirs = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
+        let open_in = |dir: &tempfile::TempDir, cluster: Option<&str>, release: &str| {
             let addr = NodeAddr {
                 api: None,
                 api_address: None,
@@ -3559,6 +3559,7 @@ mod tests {
             };
             CatalogStore::open(Arc::new(RealFs), dir.path(), addr, Cluster::default()).unwrap()
         };
+        let open_at = |cluster: Option<&str>, release: &str| open_in(&dirs[0], cluster, release);
         let at = |store: &CatalogStore| {
             let catalog = store.snapshot();
             let node = catalog.nodes.values().next().unwrap();
@@ -3566,23 +3567,44 @@ mod tests {
             (node.addr.cluster.clone().unwrap(), release, catalog.version)
         };
         let release = |r: &str| r.to_string();
-        // Started without a cluster key, then given one: its id, then its address.
+        // Started without a cluster key, then given one: its id, then its address. A new
+        // Server's Catalog, alone and holding nothing else, records it at version 0
+        // (thoth-ng-yyyx.138: `join.sh` tells a new Server by it).
         let store = open_at(None, RELEASE);
         let (id, recorded, version) = at(&store);
-        assert_eq!(recorded, RELEASE);
+        assert_eq!((recorded.as_str(), version), (RELEASE, 0));
         drop(store);
         let store = open_at(Some("10.0.0.1:8082"), RELEASE);
         let address = "10.0.0.1:8082".to_string();
-        assert_eq!(at(&store), (address.clone(), release(RELEASE), version + 1));
+        assert_eq!(at(&store), (address.clone(), release(RELEASE), 0));
         drop(store);
         // The same address and release again change nothing.
         let store = open_at(Some("10.0.0.1:8082"), RELEASE);
-        assert_eq!(at(&store), (address.clone(), release(RELEASE), version + 1));
+        assert_eq!(at(&store), (address.clone(), release(RELEASE), 0));
         assert_ne!(id, "10.0.0.1:8082");
         drop(store);
-        // Restarted on another release, as an upgrade does: recorded at it, one version.
+        // Restarted on another release, as an upgrade before its join ran: recorded at it, and
+        // still at version 0.
         let store = open_at(Some("10.0.0.1:8082"), "99.0.0");
-        assert_eq!(at(&store), (address, release("99.0.0"), version + 2));
+        assert_eq!(at(&store), (address, release("99.0.0"), 0));
+        // Past version 0, as after a create: another address and release are one version.
+        assert_eq!(create(&store, "a").unwrap(), 1);
+        drop(store);
+        let store = open_at(Some("10.0.0.2:8082"), "99.0.1");
+        let moved = ("10.0.0.2:8082".to_string(), release("99.0.1"), 2);
+        assert_eq!(at(&store), moved);
+        // A new Server of v0.0.2 upgraded before its join ran: still at version 0, its level
+        // raised there too.
+        drop(open_in(&dirs[1], Some("10.0.0.3:8082"), "0.0.2"));
+        let store = open_in(&dirs[1], Some("10.0.0.3:8082"), RELEASE);
+        let upgraded = ("10.0.0.3:8082".to_string(), release(RELEASE), 0);
+        assert_eq!(at(&store), upgraded);
+        assert_eq!(store.snapshot().level, Level::of(RELEASE));
+        // A record v0.0.2 wrote at version 0 is one version, as there: a Node that replays its
+        // log counts it as the Nodes of v0.0.2 do.
+        drop(open_in(&dirs[2], None, "0.0.2"));
+        let store = open_in(&dirs[2], Some("10.0.0.4:8082"), "0.0.2");
+        assert_eq!(at(&store), ("10.0.0.4:8082".into(), release("0.0.2"), 1));
     }
 
     #[test]

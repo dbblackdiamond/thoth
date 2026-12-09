@@ -219,7 +219,8 @@ curl -s -X POST -H "authorization: Bearer $KEY" 127.0.0.1:8081/cluster/nodes/<id
 
 The `join` container runs `cluster/join.sh` once its pod's Server has started. A new Server's
 Catalog is at version 0, its cluster level set already, and a join, a create or any other change
-moves it on:
+moves it on. Its own new address or release does not: a pod upgraded before its join ran is
+still at version 0, and joins.
 
 - **A Node past version 0** does nothing: a member restarted on its volume rejoins by itself,
   whichever pods are up, and a Server of the base keeps its Collections as the first Node.

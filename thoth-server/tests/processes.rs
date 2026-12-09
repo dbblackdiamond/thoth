@@ -329,7 +329,7 @@ fn a_call_without_the_cluster_key_is_refused_and_one_with_an_unknown_field_is_an
 #[test]
 fn a_server_restarted_on_another_port_is_listed_at_its_new_address() {
     let [a] = start([CLUSTER_KEY]);
-    let (before, version) = (a.cluster.clone(), a.nodes()["version"].as_u64().unwrap());
+    let version = a.nodes()["version"].as_u64().unwrap();
     // Its cluster listener binds port 0 again: almost surely another port.
     let a = ready(spawn(a.stop(), CLUSTER_KEY));
     let listing = a.nodes();
@@ -337,9 +337,8 @@ fn a_server_restarted_on_another_port_is_listed_at_its_new_address() {
     // Listed at the release it runs, the same: no change for it.
     let release = env!("CARGO_PKG_VERSION");
     assert_eq!(listing["nodes"][0]["release"], release, "{listing}");
-    // A cluster of one records its new address, a Catalog change.
-    let changed = u64::from(a.cluster != before);
-    assert_eq!(listing["version"], version + changed, "{listing}");
+    // A new Server records its new address at version 0 (thoth-ng-yyyx.138).
+    assert_eq!((version, &listing["version"]), (0, &json!(0)), "{listing}");
     a.stop();
 }
 
