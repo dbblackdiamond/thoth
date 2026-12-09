@@ -1782,6 +1782,107 @@ fn a_node_whose_leader_sends_it_an_entry_its_release_cannot_read_stops_and_says_
     assert_eq!(b.coordinator.stopping(), Some(Stop::CannotFollow(why)));
 }
 
+/// A cluster of v0.0.2, with no level, of A, its only voter, and B, restarted on this release and
+/// recorded there; both stopped. Their data directories, and A's and B's cluster addresses.
+fn b_upgraded(network: &Arc<InMemoryNetwork>) -> ([tempfile::TempDir; 2], String, String) {
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let a = store_of(dirs[0].path(), network, "0.0.2");
+    let b = store_of(dirs[1].path(), network, "0.0.2");
+    let (a_address, b_address) = (address(&a), address(&b));
+    b.join(&a_address).unwrap();
+    drop(b);
+    let b = store_of(dirs[1].path(), network, RELEASE);
+    let b_id: Uuid = b_address.parse().unwrap();
+    once(&[&a, &b], |c| {
+        c.nodes[&b_id].addr.release.as_deref() == Some(RELEASE)
+    });
+    (dirs, a_address, b_address)
+}
+
+/// The tests' cluster key, on `network`.
+fn keyed(network: &Arc<InMemoryNetwork>) -> Cluster {
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    Cluster {
+        network: network.keyed(key),
+        key,
+        offers: Arc::default(),
+    }
+}
+
+/// [`b_upgraded`]: B goes back to v0.0.2, at its address or, `moved`, at another, while no
+/// Leader answers its start record, and starts, recorded still at this release. A, the last Node
+/// of the upgrade, restarts on this release cut off from B, finds every Node recorded at it, and
+/// raises the cluster level. Once they reach each other, B stops, as its start would refuse it:
+/// the Server's stop, naming its release and the level.
+fn goes_back_while_no_leader_answers(moved: bool) {
+    let network = network();
+    let (dirs, a_address, b_address) = b_upgraded(&network);
+    let b_id: Uuid = b_address.parse().unwrap();
+    let b_at = if moved { "b-moved".into() } else { b_address };
+    network.partition(&a_address, &b_at);
+    let mut config = config(dirs[1].path());
+    config.server.release = Some("0.0.2".into());
+    let (fs, cluster) = (Arc::new(RealFs), keyed(&network));
+    let b = Coordinator::open_in(fs, &config, cluster, Some(b_at.clone())).unwrap();
+    assert_eq!(b.catalog().level, None);
+    let a = store_of(dirs[0].path(), &network, RELEASE);
+    let level = a.snapshot().level.unwrap();
+    assert_eq!(b.stopping(), None);
+    network.heal();
+    let why = format!(
+        "Node {b_id} runs release 0.0.2, earlier than {level}, the cluster level: start it on \
+         release {level} or a later one"
+    );
+    let start = Instant::now();
+    while b.stopping().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:#?}",
+            b.catalog()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(b.stopping(), Some(Stop::ReleaseRefused(why)));
+    // The Leader reaches B where it runs.
+    let at = a.snapshot().nodes[&b_id].addr.cluster.clone();
+    assert_eq!(at, Some(b_at));
+}
+
+#[test]
+fn a_node_gone_back_while_no_leader_answered_its_start_stops_once_it_applies_a_level_above_it() {
+    goes_back_while_no_leader_answers(false);
+}
+
+#[test]
+fn a_node_gone_back_at_a_new_address_while_no_leader_answered_its_start_asks_on_is_reached_and_stops(
+) {
+    goes_back_while_no_leader_answers(true);
+}
+
+#[test]
+fn a_member_at_a_new_address_whose_start_record_is_refused_for_its_release_is_reached_and_does_not_start(
+) {
+    let network = network();
+    let (dirs, _, b_address) = b_upgraded(&network);
+    let b_id: Uuid = b_address.parse().unwrap();
+    // A restarts on this release, and raises the level, which B, down, does not hold.
+    let a = store_of(dirs[0].path(), &network, RELEASE);
+    let level = a.snapshot().level.unwrap();
+    // B restarts on an earlier release at a new address. The Leader refuses its record for its
+    // release; it asks to be recorded at its new address alone, is reached there, catches up on
+    // the level, and does not start.
+    let addr = NodeAddr {
+        cluster: Some("b-moved".into()),
+        release: Some("0.0.2".into()),
+        ..Default::default()
+    };
+    let started = CatalogStore::open(Arc::new(RealFs), dirs[1].path(), addr, keyed(&network));
+    let refused = refused_below(&started, b_id, "0.0.2", level);
+    assert!(refused, "{:?}", started.as_ref().err());
+    let at = a.snapshot().nodes[&b_id].addr.cluster.clone();
+    assert_eq!(at.as_deref(), Some("b-moved"));
+}
+
 #[test]
 fn the_node_listing_shows_the_cluster_level() {
     let network = network();

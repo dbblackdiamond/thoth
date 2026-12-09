@@ -1872,21 +1872,20 @@ impl CatalogStore {
     /// Has the Leader record this Node at its addresses and release when its membership holds
     /// others, as after a restart on a new port or an upgrade: a [`raft::Join`] of a member, one
     /// Catalog change, asked of this Node, which records it if it leads or passes it to the
-    /// Leader it knows, then of each Node its membership lists, until one answers or `deadline`.
-    /// Not recorded (no Leader answers, another Node holds the address, or the release is
-    /// earlier than the cluster level, [`Catalog::refuses_release`]), they stay as they were:
-    /// the Node logs the refusal and goes on. A release refused fails the start once the Node
-    /// has caught up, its Catalog then holding the level ([`CatalogStore::open`]); nothing else
-    /// does.
+    /// Leader it knows, then of each Node its membership lists, until one answers. The start
+    /// waits for that until `deadline`; past it, the Node starts and goes on asking until one
+    /// answers, so that a Leader elected later records it. Refused (another Node holds the
+    /// address, or the release is earlier than the cluster level, [`Catalog::refuses_release`]),
+    /// the Node asks to be recorded at its addresses alone, at the release recorded for it: so
+    /// the Leader reaches it at a new address, and it applies the level that refused it, which
+    /// fails its start once it has caught up ([`CatalogStore::open`]), or, past its start, stops
+    /// it (`Coordinator::follow`). Refused again, they stay as they were, and the Node goes on.
     async fn record_address(&self, raft: &Raft, deadline: tokio::time::Instant) {
         let (id, addr) = (self.local.id.as_u128(), &self.local.addr);
         let membership = raft.metrics().borrow_watched().membership_config.clone();
-        if membership
-            .get_node(&id)
-            .is_none_or(|recorded| recorded == addr)
-        {
+        let Some(recorded) = membership.get_node(&id).filter(|r| *r != addr) else {
             return;
-        }
+        };
         let others: Vec<String> = (membership.nodes())
             .filter(|(n, _)| **n != id)
             .filter_map(|(_, a)| a.cluster.clone())
@@ -1897,30 +1896,55 @@ impl CatalogStore {
             add: true,
             forwarded: false,
         };
-        let (transport, applied) = (self.transport(), Arc::clone(&lock(&self.group).applied));
-        let asked = async {
+        let release = recorded.release.clone();
+        let addressed = raft::Join {
+            addr: NodeAddr {
+                release,
+                ..addr.clone()
+            },
+            ..ask.clone()
+        };
+        let (raft, transport) = (raft.clone(), self.transport());
+        let applied = Arc::clone(&lock(&self.group).applied);
+        let cluster = addr.cluster.clone().unwrap_or_default();
+        let asked = async move {
+            let mut join = &ask;
             loop {
-                let mut answer = raft::join(raft, &*transport, &applied, ask.clone()).await;
+                let mut answer = raft::join(&raft, &*transport, &applied, join.clone()).await;
                 for to in &others {
                     if !matches!(answer, raft::JoinAnswer::Retry(_)) {
                         break;
                     }
-                    answer = raft::ask(&*transport, to, &ask).await;
+                    answer = raft::ask(&*transport, to, join).await;
                 }
                 match answer {
                     raft::JoinAnswer::Member => return Ok(()),
+                    raft::JoinAnswer::Refused(why) if join.addr != addressed.addr => {
+                        tracing::warn!(why, "the Node's record is refused: it asks to be recorded at its addresses alone");
+                        join = &addressed;
+                    }
                     raft::JoinAnswer::Refused(why) => return Err(why),
                     _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
                 }
             }
         };
-        let cluster = addr.cluster.as_deref().unwrap_or_default();
-        match tokio::time::timeout_at(deadline, asked).await {
-            Ok(Ok(())) => tracing::info!(cluster, "the Node's new cluster address is recorded"),
-            Ok(Err(why)) => {
+        let told = move |recorded: Result<(), String>| match recorded {
+            Ok(()) => tracing::info!(cluster, "the Node's new cluster address is recorded"),
+            Err(why) => {
                 tracing::warn!(cluster, why, "the Node's new address or release is refused")
             }
-            Err(_) => tracing::warn!(cluster, "no Leader recorded the Node's new address"),
+        };
+        let mut asked = Box::pin(asked);
+        match tokio::time::timeout_at(deadline, &mut asked).await {
+            Ok(recorded) => told(recorded),
+            Err(_) => {
+                let cluster = addr.cluster.as_deref().unwrap_or_default();
+                tracing::warn!(
+                    cluster,
+                    "no Leader recorded the Node's new address yet: it asks on"
+                );
+                tokio::spawn(async move { told(asked.await) });
+            }
         }
     }
 

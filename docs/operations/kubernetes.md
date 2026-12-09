@@ -270,7 +270,8 @@ name to finish the join.
   is recorded on the new release, the Leader raises the level by itself (not with
   `raise_cluster_level: manual`, next), and the new release may
   then write what the earlier one cannot read. Do not set the image back after that. A pod of
-  0.0.3 or a later release set back below the level does not start: its Server exits non-zero,
+  0.0.3 or a later release set back below the level does not start, nor runs on once it
+  applies the level, as one set back while the last pod restarted: its Server exits non-zero,
   its last log line naming its release and the level (`... runs release 0.0.3, earlier than
   0.0.4, the cluster level: start it on release 0.0.4 or a later one ...`), and the pod
   crash-loops until its image is set to the level's release or a later one. A pod of v0.0.2,
