@@ -18,12 +18,13 @@ use crate::transport::{self, Handler, Transport};
 use futures_util::TryStreamExt;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{
-    ForwardReason, ForwardToLeader, RPCError, ReplicationClosed, StreamingError, Unreachable,
+    ClientWriteError, Fatal, ForwardReason, ForwardToLeader, PreconditionFailed, RPCError,
+    RaftError, ReplicationClosed, StreamingError, Unreachable,
 };
 use openraft::network::RPCOption;
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
-    VoteResponse,
+    VoteResponse, WriteOption, WriteResponse,
 };
 use openraft::storage::{EntryResponder, IOFlushed, LogState, RaftStateMachine, Snapshot};
 use openraft::type_config::alias::{
@@ -790,9 +791,9 @@ pub(crate) enum Message {
     /// Boxed: it carries the whole Catalog.
     Snapshot(NodeId, Box<(Vote, SnapshotMetaOf<Types>, Applied)>),
     Join(Join),
-    /// A Catalog change, from the Node `from`, which is not the Leader. Each message that asks
-    /// the Leader to change something names its sender, which it refuses unless a member
-    /// ([`of_a_member`]).
+    /// A Catalog change, from the Node `from`, which is not the Leader; a raise of the cluster
+    /// level is the Leader's own ([`write`]). Each message that asks the Leader to change
+    /// something names its sender, which it refuses unless a member ([`of_a_member`]).
     Change {
         from: NodeId,
         change: Change,
@@ -1196,20 +1197,103 @@ pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>, raises: bool)
 /// One step of [`seat_voters`] on the Leader: it raises the cluster level once its applied
 /// Catalog says one is due ([`Catalog::level_due`]): every Node records a release at or above
 /// it, the Leader's own included, so every Node reads the change, which is new in the release
-/// that adds the level (clustering design section 13.5). Whether it is still due is checked
-/// again when the change is applied, alike on every Node. A step that fails is tried again at
-/// the next change of the metrics.
+/// that adds the level (clustering design section 13.5). Proposed only while the log ends at
+/// the entry that Catalog was read at ([`write_at`]). Whether it is still due is checked again
+/// when the change is applied, alike on every Node. A step that fails, as one that finds the
+/// log moved on, is tried again at the next change of the metrics: the entry it found, applied.
 async fn raise_level(raft: &Raft, applied: &Mutex<Applied>) {
-    let Some(level) = lock(applied).catalog.level_due(RELEASE) else {
+    let (level, last) = {
+        let applied = lock(applied);
+        (applied.catalog.level_due(RELEASE), applied.last)
+    };
+    // A Catalog read at no entry holds no Node, so has no level due.
+    let (Some(level), Some(last)) = (level, last) else {
         return;
     };
-    match raft.client_write(Change::RaiseLevel { level }).await {
-        Ok(written) => match written.data {
+    match write_at(raft, Change::RaiseLevel { level }, last).await {
+        Ok(written) => match written.response {
             Ok(_) => tracing::info!(%level, "the cluster level is raised"),
             Err(why) => tracing::debug!(why, "the cluster level is not raised"),
         },
         Err(e) => tracing::debug!(error = %e, "the cluster level is not raised yet"),
     }
+}
+
+/// Proposes `change` only while the log ends at `last`, the entry the Catalog it was decided on
+/// was read at, as a join is ([`join`]): a raise of the cluster level must not follow a join
+/// appended since and not applied yet, which may record a Node of an earlier release, then sent
+/// a change it cannot read. A log that moved on fails it with
+/// [`ClientWriteError::PreconditionFailed`], appending nothing.
+async fn write_at(
+    raft: &Raft,
+    change: Change,
+    last: LogId,
+) -> Result<WriteResponse<Types>, WriteError> {
+    let fatal = |e: Fatal<Types>| -> WriteError { Box::new(RaftError::Fatal(e)) };
+    let option = WriteOption::expect_last_log_id(last);
+    let mut written = (raft.client_write_many([change], option).await).map_err(fatal)?;
+    let written = written.try_next().await.map_err(fatal)?;
+    let written = written.ok_or_else(|| fatal(Fatal::Stopped))?;
+    written.map_err(|e| Box::new(RaftError::APIError(e)))
+}
+
+/// openraft's error for a write, boxed, as it is large.
+pub(crate) type WriteError = Box<RaftError<Types, ClientWriteError<Types>>>;
+
+/// The raise of the cluster level an operator asks of this Node, as the Leader
+/// (`POST /cluster/level`): to the level due as its applied Catalog reads it at the release it
+/// runs ([`Catalog::level_to_raise`]), whichever Node was asked and whatever level it read, so
+/// never above the Leader's release; proposed as the Leader's own raise is ([`write_at`]), and
+/// while the log has moved on, asked again once the Catalog reads it. The index of the entry
+/// the answer stands at, and what it came to: the raise applied, or, none being due, the
+/// Catalog as read, or its refusal naming a Node of an earlier release.
+async fn raise(raft: &Raft, applied: &Mutex<Applied>) -> Result<(u64, Outcome), WriteError> {
+    loop {
+        let (catalog, last) = {
+            let applied = lock(applied);
+            (Arc::clone(&applied.catalog), applied.last)
+        };
+        let at = last.index().unwrap_or_default();
+        let level = match catalog.level_to_raise(RELEASE) {
+            Ok(level) => level,
+            Err(why) => return Ok((at, Err(why))),
+        };
+        // A Catalog read at no entry holds no Node, so has no level due.
+        let (Some(level), Some(last)) = (level, last) else {
+            return Ok((at, Ok(catalog.version)));
+        };
+        let e = match write_at(raft, Change::RaiseLevel { level }, last).await {
+            Ok(written) => return Ok((written.log_id.index(), written.response)),
+            Err(e) => e,
+        };
+        let RaftError::APIError(ClientWriteError::PreconditionFailed(
+            PreconditionFailed::LastLogIdMismatch { actual, .. },
+        )) = &*e
+        else {
+            return Err(e);
+        };
+        // As long as a commit waits: the Node asked waits no longer.
+        let wait = raft.wait(Some(crate::catalog::WAIT));
+        let read = wait.applied_index_at_least(actual.index(), "the log applied");
+        if read.await.is_err() {
+            return Err(e);
+        }
+    }
+}
+
+/// Writes `change` on this Node, if it leads: the index of its entry and what applying it came
+/// to. A raise of the cluster level is the Leader's own ([`raise`]), whatever level the Node
+/// that asked for it read.
+pub(crate) async fn write(
+    raft: &Raft,
+    applied: &Mutex<Applied>,
+    change: Change,
+) -> Result<(u64, Outcome), WriteError> {
+    if let Change::RaiseLevel { .. } = change {
+        return raise(raft, applied).await;
+    }
+    let written = raft.client_write(change).await?;
+    Ok((written.log_id.index(), written.data))
 }
 
 /// One step of [`seat_voters`] on the Leader `leader`. A step that fails is tried again at the
@@ -1668,8 +1752,7 @@ async fn serve(
             if let Err(why) = of_a_member(&raft.metrics().borrow_watched(), from) {
                 return answer::<()>(Err(why));
             }
-            let written = raft.client_write(change).await;
-            answer(written.map(|written| (written.log_id.index(), written.data)))
+            answer(write(raft, applied, change).await)
         }
         Message::Unseat { from, unseat: u } => {
             answer(Ok::<_, String>(unseat(raft, applied, from, u, false).await))

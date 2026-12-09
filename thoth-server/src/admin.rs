@@ -378,9 +378,10 @@ async fn voter_count(
 }
 
 /// `POST /cluster/level`, with a management key: the cluster level is raised to the level
-/// due, as the listing's `level_due` gives it, whoever raises it by itself
-/// (`server.raise_cluster_level`). Answers the Nodes once this Node's Catalog shows it, or at
-/// once when none is due; 409 `level_refused` while a Node records an earlier release or none.
+/// due as the Leader reads it, never above its release (the listing's `level_due` is this
+/// Node's reading), whoever raises it by itself (`server.raise_cluster_level`). Answers the
+/// Nodes once this Node's Catalog shows it, or at once when none is due; 409 `level_refused`
+/// while a Node records an earlier release or none.
 async fn raise_level(State(started): State<Started>, headers: HeaderMap) -> Response {
     let Some(coordinator) = started.get() else {
         return starting();

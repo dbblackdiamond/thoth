@@ -261,10 +261,12 @@ changed it.
 - **The cluster level** (`Catalog::level`, a `Level`: a release's `major.minor.patch`): the
   earliest release every Node runs (`docs/design/clustering-design.md` section 13.5). On the
   Leader, `seat_voters` also proposes `Change::RaiseLevel` once `Catalog::level_due` says every
-  Node's recorded release (`NodeAddr::release`) is at or above it; a Node that starts its
+  Node's recorded release (`NodeAddr::release`) is at or above it, only while its log ends at the
+  entry it read its Catalog at (`raft::write_at`), as `raft::join` proposes a join; a Node that starts its
   cluster raises its own at version 0, which makes no version. With
   `server.raise_cluster_level: manual` neither does: an operator raises it with `POST
-  /cluster/level` (`CatalogStore::raise_level`), and `GET /cluster/nodes` lists `level_due`. Once a level is set,
+  /cluster/level` (`CatalogStore::raise_level`), which the Leader makes as its own, at its own
+  release (`raft::raise`), and `GET /cluster/nodes` lists `level_due`. Once a level is set,
   `raft::join` refuses a new Node, and a member's record at its start, of an earlier release
   (`Catalog::refuses_release`), and `CatalogStore::open` fails a Node's start with
   `CatalogError::ReleaseRefused` while its Catalog holds a level above its release: the one its

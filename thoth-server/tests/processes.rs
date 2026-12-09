@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, RealFs};
-use thoth_server::catalog::{CatalogStore, Change, Cluster, Level, NodeAddr};
+use thoth_server::catalog::{CatalogStore, Cluster, Level, NodeAddr};
 use thoth_server::file_copy::{self, fetch, CopyError, Offers};
 use thoth_server::raft::{Join, JoinAnswer};
 use thoth_server::transport::http2::Http2;
@@ -345,18 +345,22 @@ fn a_server_restarted_on_another_port_is_listed_at_its_new_address() {
 #[test]
 fn a_server_whose_catalog_holds_a_cluster_level_above_its_release_exits_saying_why() {
     // A data directory whose Catalog holds the cluster level 99.0.0, as a Node of that release
-    // leaves it: its Catalog, opened here as that release, raised to it.
+    // leaves it: a catalog file holding it, which its Node, opened here as that release,
+    // converts. No raise makes it: the Leader raises no level above the release it runs, this
+    // one.
     let dir = tempfile::tempdir().unwrap();
+    let level = Level(99, 0, 0);
+    let json = json!({ "version": 1, "collections": [], "level": level }).to_string();
+    let mut bytes = format!("{:08x}\n", crc32c::crc32c(json.as_bytes())).into_bytes();
+    bytes.extend_from_slice(json.as_bytes());
+    std::fs::write(dir.path().join("catalog-000001"), bytes).unwrap();
     let addr = NodeAddr {
         release: Some("99.0.0".into()),
         ..Default::default()
     };
     let store = CatalogStore::open(Arc::new(RealFs), dir.path(), addr, Cluster::default());
     let store = store.unwrap();
-    let raise = Change::RaiseLevel {
-        level: Level(99, 0, 0),
-    };
-    store.commit(raise).unwrap();
+    assert_eq!(store.snapshot().level, Some(level));
     let id = store.id();
     drop(store);
     // This release does not start on it: it exits non-zero, its last line naming its release,
