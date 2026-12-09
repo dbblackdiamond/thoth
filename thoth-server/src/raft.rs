@@ -13,7 +13,7 @@ mod runtime;
 
 pub use runtime::Runtime;
 
-use crate::catalog::{Catalog, Change, NodeAddr, NodeRecord, NodeState, Outcome, RELEASE};
+use crate::catalog::{Catalog, Change, Level, NodeAddr, NodeRecord, NodeState, Outcome, RELEASE};
 use crate::transport::{self, Handler, Transport};
 use futures_util::TryStreamExt;
 use openraft::async_runtime::WatchReceiver;
@@ -279,7 +279,10 @@ impl Applied {
             // a promotion's joint entry is its one version, and the entry that ends the joint
             // membership changes nothing. A Node keeps its state, which is the Catalog's (a
             // draining mark), and one that leaves the membership is recorded `removed`; a drop
-            // that only Nodes leaving held back is finished, as their report would.
+            // that only Nodes leaving held back is finished, as their report would. A Node of
+            // 0.0.3 or later that records its own new address or release at version 0, so alone
+            // and holding nothing else, makes no version either: an upgrade before its join ran
+            // leaves it at 0, by which `deploy/kubernetes/cluster/join.sh` tells a new Server.
             EntryPayload::Membership(m) => {
                 let voters: BTreeSet<NodeId> = m.voter_ids().collect();
                 let next = catalog.version + u64::from(!catalog.nodes.is_empty());
@@ -301,7 +304,13 @@ impl Applied {
                 };
                 let nodes: BTreeMap<Uuid, NodeRecord> = m.nodes().map(record).collect();
                 let first = catalog.nodes.is_empty();
-                if !first && catalog.nodes != nodes {
+                // Alone, the Node writes its own record, at its own release: a record v0.0.2
+                // wrote still counts, as on the Nodes of v0.0.2 that replayed it.
+                let ruled = |n: &NodeRecord| n.addr.release.as_deref().and_then(Level::of);
+                let alone = catalog.version == 0
+                    && catalog.nodes.keys().eq(nodes.keys())
+                    && nodes.values().all(|n| ruled(n) >= Some(Level::FIRST));
+                if !first && !alone && catalog.nodes != nodes {
                     catalog.version += 1;
                 }
                 let left = catalog.nodes.keys().filter(|id| !nodes.contains_key(id));
