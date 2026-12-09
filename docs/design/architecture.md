@@ -121,7 +121,7 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   for 429 and some 503s, a `Retry-After` header (`retry_after`).
 - **Admin port** (`server.admin_bind`, `admin.rs`): `/livez`, `/readyz`, `/stats` (`ApiStats`,
   `stats.rs`), `/metrics` (the `Telemetry` snapshot as Prometheus text) and `GET
-  /cluster/nodes` (the Catalog's Nodes, and which the Leader counts down), read-only and
+  /cluster/nodes` (the Catalog's Nodes and cluster level, and which the Leader counts down), read-only and
   without a key; `POST /cluster/join` (`Coordinator::join`), `POST
   /cluster/nodes/{id}/unseat` (`Coordinator::unseat`) and `POST /cluster/recover`
   (`Coordinator::recover`, `catalog/recover.rs`: one surviving Node made the only voter), with a
@@ -258,6 +258,14 @@ changed it.
   `change_membership_if`, retaining the Node that lost its vote as a non-voter. Any Node asks
   the Leader for the Nodes it counts down (`CatalogStore::down`) for the Node listing; the
   Leader's `thoth_cluster_voters_down` is set at each scrape.
+- **The cluster level** (`Catalog::level`, a `Level`: a release's `major.minor.patch`): the
+  earliest release every Node runs (`docs/design/clustering-design.md` section 13.5). On the
+  Leader, `seat_voters` also proposes `Change::RaiseLevel` once `Catalog::level_due` says every
+  Node's recorded release (`NodeAddr::release`) is at or above it; a Node that starts its
+  cluster raises its own at version 0, which makes no version. Once a level is set,
+  `raft::join` refuses a new Node, and a member's record at its start, of an earlier release
+  (`Catalog::refuses_release`). `Catalog::at_least` is the check that comes before anything an
+  earlier release cannot read is proposed, set or sent.
 - **On disk:** `data_dir/node-id` (the Node's UUIDv7, made at its first start),
   `data_dir/raft-log` (the vote and the log) and `data_dir/raft-snapshot` (the applied Catalog,
   every 100 changes), each written whole behind its CRC-32C to `.tmp`, synced, renamed,

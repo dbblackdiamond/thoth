@@ -245,6 +245,10 @@ _Avoid_: Learner, observer
 The state of a Node an operator call marked so that no create places a Shard on it; the same call takes the mark away. A Node is removed from the cluster only while draining and named by no Placement, and once removed it is refused if it asks to join again: it comes back only on an empty data directory, as a new Node.
 _Avoid_: Cordoned, decommissioning, evacuating
 
+**Cluster level**:
+The earliest release every Node of a cluster runs, as the Catalog records it: a release's `major.minor.patch`, so a build made before a version's tag is of that version's level. The Leader raises it by itself, by one Catalog change, once every Node is recorded at that release or a later one, and it never goes down. What an earlier release cannot read is used only at or above the level of the release that adds it; once a level is set, a Node of an earlier release neither joins nor is recorded at its start.
+_Avoid_: Cluster version (the Catalog has a version), protocol version, feature flag, compatibility mode
+
 **Cluster listener**:
 A Node's third listener, for the other Nodes only: every call between Nodes goes to it, and carries the cluster key, the one secret every Node of a cluster holds. A Node is reached there at its cluster address.
 _Avoid_: Peer port, internal API, RPC server
