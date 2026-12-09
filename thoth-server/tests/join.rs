@@ -19,7 +19,7 @@ use thoth_server::catalog::{
     shard_ranges, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
     CollectionState, Level, NodeAddr, RELEASE,
 };
-use thoth_server::config::Config;
+use thoth_server::config::{Config, RaiseClusterLevel};
 use thoth_server::coordinator::Coordinator;
 use thoth_server::raft::{ask, Join, JoinAnswer};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
@@ -1567,5 +1567,131 @@ fn the_node_listing_shows_the_cluster_level() {
         assert_eq!(listing["version"], 0, "{listing}");
         assert_eq!(listing["nodes"][0]["release"], RELEASE, "{listing}");
         assert!(listing["nodes"][0]["cluster"].is_string(), "{listing}");
+        // Raised already, nothing is due: the operator's call changes nothing.
+        assert_eq!(listing["level_due"], Value::Null, "{listing}");
+        let (status, again) = raise_level(&a, Some(MANAGEMENT_KEY)).await;
+        assert_eq!((status, &again), (StatusCode::OK, &listing));
+    });
+}
+
+// Holding the cluster level for a window to go back after an upgrade:
+// `server.raise_cluster_level: manual`, and `POST /cluster/level` (clustering design 13.5).
+
+/// [`node`], the cluster level raised at an operator's call only.
+fn manual(dir: &Path, network: &Arc<InMemoryNetwork>) -> Node {
+    let mut config = config(dir);
+    config.server.raise_cluster_level = RaiseClusterLevel::Manual;
+    node_with(config, network, Some(CLUSTER_KEY))
+}
+
+/// Asks `node`, with `key`, to raise the cluster level.
+async fn raise_level(node: &Node, key: Option<&str>) -> (StatusCode, Value) {
+    call_as(&node.admin, key, "POST", "/cluster/level", &[], "").await
+}
+
+/// The version, the level and the level due a Node listing shows.
+fn levels(listing: &Value) -> (Value, Value, Value) {
+    let field = |name: &str| listing[name].clone();
+    (field("version"), field("level"), field("level_due"))
+}
+
+#[test]
+fn held_for_an_operator_the_cluster_level_is_raised_by_its_call_alone_one_version_through_any_node()
+{
+    let network = network();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let level = json!(Level::of(RELEASE).unwrap().to_string());
+    // A new Server leads at once and raises nothing: its start waits for no raise, and its
+    // Catalog stays at version 0, by which join.sh tells it.
+    let start = Instant::now();
+    let a = manual(dirs[0].path(), &network);
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        start.elapsed()
+    );
+    let b = manual(dirs[1].path(), &network);
+    runtime().block_on(async {
+        let listing = nodes(&a).await;
+        assert_eq!(levels(&listing), (json!(0), Value::Null, level.clone()));
+        let (_, a_address) = alone(&a).await;
+        let (status, body) = join(&b, Some(MANAGEMENT_KEY), &a_address).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Every Node runs this release, and no Leader raises the level by itself.
+        let listing = seated(&[&a, &b], 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(seated(&[&a, &b], 1).await, listing);
+        let version = listing["version"].as_u64().unwrap();
+        assert_eq!(
+            levels(&listing),
+            (json!(version), Value::Null, level.clone())
+        );
+        // The call takes a management key.
+        assert_eq!(raise_level(&b, None).await.0, StatusCode::UNAUTHORIZED);
+        let (status, body) = raise_level(&b, Some(DOCUMENT_KEY)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(nodes(&a).await, listing);
+        // Made on B, which does not lead: the level due, one version.
+        let (status, raised) = raise_level(&b, Some(MANAGEMENT_KEY)).await;
+        assert_eq!(status, StatusCode::OK, "{raised}");
+        assert_eq!(levels(&raised), (json!(version + 1), level, Value::Null));
+        assert_eq!(seated(&[&a, &b], 1).await, raised);
+        // Again, on either Node: nothing is due, and nothing changes.
+        for n in [&a, &b] {
+            let (status, again) = raise_level(n, Some(MANAGEMENT_KEY)).await;
+            assert_eq!((status, &again), (StatusCode::OK, &raised));
+        }
+    });
+}
+
+#[test]
+fn held_for_an_operator_the_raise_is_refused_naming_a_node_of_an_earlier_release_or_none_changing_nothing(
+) {
+    let network = network();
+    let dirs = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
+    let a = manual(dirs[0].path(), &network);
+    let level = Level::of(RELEASE).unwrap();
+    let (_, a_address) = runtime().block_on(alone(&a));
+    let refused = |id: &str, runs: &str| {
+        format!("Node {id} runs {runs}, earlier than {level}: the cluster level is not raised to {level}")
+    };
+    // Asked of A, the call is refused, 409, naming the Node `id`, and nothing changes.
+    let refuses = |id: &str, runs: &str| {
+        runtime().block_on(async {
+            let before = levels(&nodes(&a).await);
+            assert_eq!(before.2, Value::Null, "nothing is due");
+            let (status, body) = raise_level(&a, Some(MANAGEMENT_KEY)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "level_refused", "{body}");
+            assert_eq!(body["error"]["message"], refused(id, runs), "{body}");
+            assert_eq!(levels(&nodes(&a).await), before);
+        })
+    };
+    // B runs v0.0.2, which does not read the raise.
+    let b = store_of(dirs[1].path(), &network, "0.0.2");
+    let b_address = address(&b);
+    b.join(&a_address).unwrap();
+    refuses(&b_address, "release 0.0.2");
+    // B upgraded, as its start on this release records it; C, recorded with no release, joins.
+    let b_id = b_address.parse().unwrap();
+    let upgraded = record_release(&network, &a_address, (b_id, &b_address), RELEASE);
+    assert_eq!(upgraded, JoinAnswer::Member);
+    let c = store(Arc::new(RealFs), dirs[2].path(), &network);
+    let c_address = address(&c);
+    c.join(&a_address).unwrap();
+    refuses(&c_address, "a release not recorded");
+    // C upgraded too: the level is due, and the call raises it, one version.
+    let c_id = c_address.parse().unwrap();
+    let upgraded = record_release(&network, &a_address, (c_id, &c_address), RELEASE);
+    assert_eq!(upgraded, JoinAnswer::Member);
+    let recorded = once(&[&b, &c], |catalog| catalog.level_due(RELEASE).is_some());
+    runtime().block_on(async {
+        let (status, raised) = raise_level(&a, Some(MANAGEMENT_KEY)).await;
+        assert_eq!(status, StatusCode::OK, "{raised}");
+        let version = json!(recorded.version + 1);
+        assert_eq!(
+            levels(&raised),
+            (version, json!(level.to_string()), Value::Null)
+        );
     });
 }

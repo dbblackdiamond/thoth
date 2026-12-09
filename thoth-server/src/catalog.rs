@@ -22,6 +22,7 @@ mod recover;
 
 pub use recover::{Recovery, Unavailable};
 
+use crate::config::RaiseClusterLevel;
 use crate::file_copy::{self, Offers};
 use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};
 use crate::transport::{self, Faults, InMemoryNetwork};
@@ -303,12 +304,14 @@ pub enum Change {
     /// that is empty, or the same twice.
     AllowMovesBetween { releases: [String; 2] },
     /// Raises the cluster level to `level` ([`Catalog::level`]), proposed by the Leader, by
-    /// itself, once every Node records a release at or above it ([`Catalog::level_due`]): new in
-    /// 0.0.3, so never proposed while a Node of an earlier release would have to read it. A
-    /// level at or below the one held makes no version, so the level never goes down. Refused,
-    /// changing nothing, while a Node records an earlier release, or none: one recorded since
-    /// the Leader read its Catalog. The one a Node makes as it starts its cluster, at version 0,
-    /// makes no version either: a new Server's Catalog stays at version 0.
+    /// itself unless `server.raise_cluster_level` is `manual`, or at an operator's call
+    /// (`POST /cluster/level`), once every Node records a release at or above it
+    /// ([`Catalog::level_due`]): new in 0.0.3, so never proposed while a Node of an earlier
+    /// release would have to read it. A level at or below the one held makes no version, so
+    /// the level never goes down. Refused, changing nothing, while a Node records an earlier
+    /// release, or none: one recorded since the Leader read its Catalog. The one a Node makes
+    /// as it starts its cluster, at version 0, makes no version either: a new Server's Catalog
+    /// stays at version 0.
     RaiseLevel { level: Level },
 }
 
@@ -988,10 +991,7 @@ impl Catalog {
                 if Some(level) <= self.level {
                     return Ok(self.version);
                 }
-                let mut nodes = self.nodes.iter();
-                if let Some(why) =
-                    nodes.find_map(|(id, n)| earlier(*id, n.addr.release.as_deref(), level))
-                {
+                if let Some(why) = self.behind(level) {
                     return Err(format!("{why}: the cluster level is not raised to {level}"));
                 }
                 self.level = Some(level);
@@ -1012,7 +1012,8 @@ impl Catalog {
     /// (a new variant of a [`Change`], of a message or of a shard op, a new record kind, a field
     /// whose loss changes what a Node does) is proposed, set or sent only where this holds for
     /// the release that adds it. A Catalog a Node holds may be behind the cluster's, and the
-    /// level only rises: where it holds here, it holds in the cluster.
+    /// level only rises: where it holds here, it holds in the cluster. A call refused where it
+    /// does not hold says so with [`Catalog::refuses_below_level`].
     pub fn at_least(&self, level: Level) -> bool {
         self.level >= Some(level)
     }
@@ -1026,6 +1027,50 @@ impl Catalog {
         let earliest = self.nodes.values().map(recorded).min()??;
         let due = earliest.min(Level::of(release)?);
         (due >= Level::FIRST && Some(due) > self.level).then_some(due)
+    }
+
+    /// The level an operator's raise makes on a Node running `release` (`POST /cluster/level`):
+    /// the level due ([`Catalog::level_due`]), or none when the level held is at `release`'s
+    /// already. Refused, before anything is proposed, while no level is due as a Node records a
+    /// release earlier than `release`, or none: that Node may not read the change.
+    pub fn level_to_raise(&self, release: &str) -> Result<Option<Level>, String> {
+        if let Some(due) = self.level_due(release) {
+            return Ok(Some(due));
+        }
+        let Some(own) = Level::of(release).filter(|own| Some(*own) > self.level) else {
+            return Ok(None);
+        };
+        match self.behind(own) {
+            Some(why) => Err(format!("{why}: the cluster level is not raised to {own}")),
+            None => Ok(None),
+        }
+    }
+
+    /// The refusal of `what`, which the release `level` adds, while the cluster level is below
+    /// it ([`Catalog::at_least`] false), saying what lifts it: the Node that runs an earlier
+    /// release, to upgrade; or, every Node running `level` or a later one, the operator's raise,
+    /// which `server.raise_cluster_level: manual` waits for. None at or above `level`. Stage 2's
+    /// refusals give it, one text for each (clustering design section 13.5).
+    pub fn refuses_below_level(&self, level: Level, what: &str) -> Option<String> {
+        if self.at_least(level) {
+            return None;
+        }
+        let held = self.level.map_or("not set".into(), |l| l.to_string());
+        Some(match self.behind(level) {
+            Some(why) => format!(
+                "the cluster level is {held}: {why}: start it on release {level} or a later one to use {what}"
+            ),
+            None => format!(
+                "the cluster level is {held}: every Node runs release {level} or a later one: raise it with POST /cluster/level to use {what}"
+            ),
+        })
+    }
+
+    /// That a Node runs a release earlier than `level`, the first by id, if one does
+    /// ([`earlier`]).
+    fn behind(&self, level: Level) -> Option<String> {
+        let mut nodes = self.nodes.iter();
+        nodes.find_map(|(id, n)| earlier(*id, n.addr.release.as_deref(), level))
     }
 
     /// Why the Node `node`, running `release`, neither joins the cluster nor is recorded at its
@@ -1592,6 +1637,8 @@ struct Local {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
     cluster: Cluster,
+    /// Whether it raises the cluster level by itself when it leads (`server.raise_cluster_level`).
+    raise: RaiseClusterLevel,
     /// Raft's tasks run on a runtime of their own, so a change is committed from blocking code
     /// whatever runtime its caller runs on, or none.
     runtime: Option<tokio::runtime::Runtime>,
@@ -1633,7 +1680,8 @@ impl Local {
         );
         let raft = self.block_on(Runtime::scope(seed, raft));
         let raft = raft.map_err(raft_error)?;
-        let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied));
+        let raises = self.raise == RaiseClusterLevel::Auto;
+        let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied), raises);
         let runtime = self.runtime.as_ref().expect("taken only on drop");
         runtime.spawn(Runtime::scope(seed, seat));
         runtime.spawn(Runtime::scope(seed, raft::step_down(raft.clone())));
@@ -1669,8 +1717,21 @@ impl CatalogStore {
     pub fn open(
         fs: Arc<dyn Fs>,
         dir: &Path,
+        addr: NodeAddr,
+        cluster: Cluster,
+    ) -> Result<Self, CatalogError> {
+        Self::open_raising(fs, dir, addr, cluster, RaiseClusterLevel::Auto)
+    }
+
+    /// [`CatalogStore::open`], the Node raising the cluster level as `raise` says
+    /// (`server.raise_cluster_level`): by itself when it leads, or, `Manual`, only at an
+    /// operator's call ([`CatalogStore::raise_level`]), and then its start waits for no raise.
+    pub fn open_raising(
+        fs: Arc<dyn Fs>,
+        dir: &Path,
         mut addr: NodeAddr,
         cluster: Cluster,
+        raise: RaiseClusterLevel,
     ) -> Result<Self, CatalogError> {
         fs.create_dir_all(dir)?;
         let names = fs.list(dir)?;
@@ -1689,6 +1750,7 @@ impl CatalogStore {
             fs,
             dir: dir.to_owned(),
             cluster,
+            raise,
             runtime: Some(runtime),
             applied,
             reconciled: tokio::sync::watch::Sender::new(0),
@@ -1754,7 +1816,9 @@ impl CatalogStore {
             }
             // A Node that leads, as a cluster of one does at once, starts at the cluster level
             // it raises (`raft::seat_voters`): before any other change, so that a new Server's
-            // Catalog is at version 0 with its level set.
+            // Catalog is at version 0 with its level set. Held for an operator's raise
+            // (`server.raise_cluster_level: manual`), there is none to wait for.
+            let auto = self.local.raise == RaiseClusterLevel::Auto;
             let due = || {
                 let leads = {
                     let metrics = raft.metrics();
@@ -1763,7 +1827,7 @@ impl CatalogStore {
                 };
                 leads && self.snapshot().level_due(RELEASE).is_some()
             };
-            while due() && tokio::time::Instant::now() < deadline {
+            while auto && due() && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             Ok(())
@@ -1963,6 +2027,20 @@ impl CatalogStore {
     /// its Moves with the other release are safe. Blocking.
     pub fn allow_moves_between(&self, releases: [String; 2]) -> Result<u64, CatalogError> {
         self.commit(Change::AllowMovesBetween { releases })
+    }
+
+    /// Raises the cluster level as an operator asks (clustering design section 13.5): to the
+    /// level due as this Node's Catalog reads it ([`Catalog::level_to_raise`]), one Catalog change
+    /// passed to the Leader as any other, which a level held already leaves as it is; nothing
+    /// when none is due. Refused, changing nothing, while a Node records an earlier release or
+    /// none. Whether the Nodes raise it by themselves (`server.raise_cluster_level`) does not
+    /// matter. Blocking.
+    pub fn raise_level(&self) -> Result<(), CatalogError> {
+        let level = self.snapshot().level_to_raise(RELEASE);
+        match level.map_err(CatalogError::Refused)? {
+            Some(level) => self.commit(Change::RaiseLevel { level }).map(drop),
+            None => Ok(()),
+        }
     }
 
     /// Takes the Node `node` out of the cluster (clustering design section 13): the Leader
@@ -3063,6 +3141,84 @@ mod tests {
         for release in ["0.0.3", "0.0.3-dev", "0.0.4-dev", "1.0.0"] {
             assert_eq!(catalog.refuses_release(node, Some(release)), None);
         }
+    }
+
+    #[test]
+    fn an_operator_s_raise_is_to_the_level_due_none_at_the_level_held_and_refused_naming_a_node_behind(
+    ) {
+        let second = Uuid::from_u128(2);
+        let raise = |releases: &[Option<&str>], held, release| {
+            let mut catalog = recording(releases);
+            catalog.level = held;
+            catalog.level_to_raise(release)
+        };
+        let (third, fourth) = (Level(0, 0, 3), Level(0, 0, 4));
+        // The level due, as the Leader would raise it, a partial raise included.
+        let upgraded = [Some("0.0.3"), Some("0.0.3-dev")];
+        assert_eq!(raise(&upgraded, None, "0.0.3"), Ok(Some(third)));
+        let mixed = [Some("0.0.4"), Some("0.0.3")];
+        assert_eq!(raise(&mixed, None, "0.0.4"), Ok(Some(third)));
+        // Nothing at the level held, at or above this Node's release.
+        assert_eq!(raise(&upgraded, Some(third), "0.0.3"), Ok(None));
+        assert_eq!(raise(&mixed, Some(third), "0.0.3"), Ok(None));
+        assert_eq!(raise(&mixed, Some(fourth), "0.0.4"), Ok(None));
+        // Refused before anything is proposed while a Node records an earlier release than this
+        // Node's, or none: it may not read the change.
+        for (releases, held, release, named) in [
+            (
+                &[Some("0.0.3"), Some("0.0.2")],
+                None,
+                "0.0.3",
+                "release 0.0.2",
+            ),
+            (
+                &[Some("0.0.3"), None],
+                None,
+                "0.0.3",
+                "a release not recorded",
+            ),
+            (
+                &[Some("0.0.4"), Some("0.0.3")],
+                Some(third),
+                "0.0.4",
+                "release 0.0.3",
+            ),
+        ] {
+            let level = Level::of(release).unwrap();
+            let refused = raise(releases, held, release).unwrap_err();
+            assert_eq!(
+                refused,
+                format!("Node {second} runs {named}, earlier than {level}: the cluster level is not raised to {level}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_below_its_level_is_refused_naming_the_node_behind_or_the_operator_s_raise() {
+        let second = Uuid::from_u128(2);
+        let mut catalog = recording(&[Some("0.0.3"), Some("0.0.2")]);
+        assert_eq!(
+            catalog.refuses_below_level(Level(0, 0, 3), "replicas").unwrap(),
+            format!("the cluster level is not set: Node {second} runs release 0.0.2, earlier than 0.0.3: start it on release 0.0.3 or a later one to use replicas")
+        );
+        // Every Node upgraded, the level held: the operator raises it.
+        catalog.nodes.get_mut(&second).unwrap().addr.release = Some("0.0.3".into());
+        assert_eq!(
+            catalog.refuses_below_level(Level(0, 0, 3), "replicas").unwrap(),
+            "the cluster level is not set: every Node runs release 0.0.3 or a later one: raise it with POST /cluster/level to use replicas"
+        );
+        catalog.level = Some(Level(0, 0, 3));
+        assert_eq!(
+            catalog.refuses_below_level(Level(0, 0, 3), "replicas"),
+            None
+        );
+        let refused = catalog
+            .refuses_below_level(Level(0, 0, 4), "heartbeats")
+            .unwrap();
+        assert!(
+            refused.starts_with("the cluster level is 0.0.3: Node 00000000-0000-0000-0000-000000000001 runs release 0.0.3, earlier than 0.0.4"),
+            "{refused}"
+        );
     }
 
     #[test]

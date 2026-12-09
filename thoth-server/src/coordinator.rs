@@ -271,6 +271,11 @@ pub enum ApiError {
     /// is draining or down; nothing changed.
     #[error("{0}")]
     ResetRefused(String),
+    /// An operator's raise of the cluster level refused: a Node records an earlier release, or
+    /// none; nothing changed. New in 0.0.3 and admin only: answered on the admin listener, never
+    /// sent to another Node, which a Node of v0.0.2 could not read (clustering design 13.5).
+    #[error("{0}")]
+    LevelRefused(String),
     #[error(
         "the request deadline passed; a write's outcome is unknown: retry it with the same Op id"
     )]
@@ -543,7 +548,9 @@ impl Coordinator {
             ),
         };
         let kept = cluster.clone();
-        let catalog = Arc::new(CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?);
+        let raise = config.server.raise_cluster_level;
+        let catalog = CatalogStore::open_raising(Arc::clone(&fs), dir, addr, cluster, raise)?;
+        let catalog = Arc::new(catalog);
         // Its cluster address, or its id when it has none, as its Catalog records it.
         let own = address.unwrap_or_else(|| catalog.id().to_string());
         let transport = kept.network.transport(&own);
@@ -865,6 +872,21 @@ impl Coordinator {
         set.map_err(|e| match e {
             CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
             e => ApiError::Internal(format!("setting the voter count: {e}")),
+        })
+    }
+
+    /// Raises the cluster level to the level due ([`CatalogStore::raise_level`]); a Node of an
+    /// earlier release, or none, refuses it as `LevelRefused`.
+    pub async fn raise_level(self: &Arc<Self>) -> Result<(), ApiError> {
+        let this = Arc::clone(self);
+        let raised = tokio::task::spawn_blocking(move || this.catalog.raise_level());
+        let raised = raised
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        raised.map_err(|e| match e {
+            CatalogError::Refused(why) => ApiError::LevelRefused(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("raising the cluster level: {e}")),
         })
     }
 

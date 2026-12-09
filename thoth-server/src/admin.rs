@@ -2,7 +2,7 @@
 //! cluster's Nodes and its Placement, which take no key, and the cluster operations, which take
 //! a management key.
 //! For the cluster's own network, not for clients.
-use crate::catalog::{Catalog, VOTERS_DOWN};
+use crate::catalog::{Catalog, RELEASE, VOTERS_DOWN};
 use crate::coordinator::{ApiError, Coordinator, KeyClass};
 use crate::http::ApiPath;
 use axum::body::Bytes;
@@ -45,6 +45,7 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/cluster/nodes/{id}/unseat", post(unseat))
         .route("/cluster/recover", post(recover))
         .route("/cluster/voter-count", put(voter_count))
+        .route("/cluster/level", post(raise_level))
         .route("/cluster/moves", post(start_move))
         .route("/cluster/moves/{id}", delete(abort_move))
         .route("/cluster/moves/{id}/promote", post(promote_move))
@@ -98,9 +99,10 @@ async fn stats(State(started): State<Started>) -> Response {
 }
 
 /// The cluster's Nodes as this Node's Catalog records them, its voter count, its level (`null`
-/// while it has none) and its version, and whether the Leader counts each Node down (`down`,
-/// `null` when no Leader answers). A Node's `api` is its `api_address`, or its `api_bind` when
-/// it sets none; its `release` the release it was recorded running.
+/// while it has none), the level `POST /cluster/level` would raise it to (`level_due`, `null`
+/// when none) and its version, and whether the Leader counts each Node down (`down`, `null`
+/// when no Leader answers). A Node's `api` is its `api_address`, or its `api_bind` when it sets
+/// none; its `release` the release it was recorded running.
 fn listing(catalog: &Catalog, down: Option<&BTreeSet<Uuid>>) -> Value {
     let node = |(id, n): (&Uuid, &crate::catalog::NodeRecord)| {
         let api = (n.addr.api_address.clone()).or_else(|| n.addr.api.map(|a| a.to_string()));
@@ -110,7 +112,8 @@ fn listing(catalog: &Catalog, down: Option<&BTreeSet<Uuid>>) -> Value {
     };
     let nodes: Vec<Value> = catalog.nodes.iter().map(node).collect();
     let (voter_count, level) = (catalog.voter_count, catalog.level.map(|l| l.to_string()));
-    json!({ "version": catalog.version, "voter_count": voter_count, "level": level, "nodes": nodes })
+    let level_due = catalog.level_due(RELEASE).map(|l| l.to_string());
+    json!({ "version": catalog.version, "voter_count": voter_count, "level": level, "level_due": level_due, "nodes": nodes })
 }
 
 /// `GET /cluster/nodes`: [`listing`]; 503 while the Server is starting.
@@ -369,6 +372,24 @@ async fn voter_count(
         coordinator.set_voter_count(voter_count).await
     };
     match set.await {
+        Ok(()) => listed(coordinator).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /cluster/level`, with a management key: the cluster level is raised to the level
+/// due, as the listing's `level_due` gives it, whoever raises it by itself
+/// (`server.raise_cluster_level`). Answers the Nodes once this Node's Catalog shows it, or at
+/// once when none is due; 409 `level_refused` while a Node records an earlier release or none.
+async fn raise_level(State(started): State<Started>, headers: HeaderMap) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let raised = async {
+        management(coordinator, &headers)?;
+        coordinator.raise_level().await
+    };
+    match raised.await {
         Ok(()) => listed(coordinator).await,
         Err(e) => e.into_response(),
     }

@@ -218,7 +218,8 @@ curl -s -X POST -H "authorization: Bearer $KEY" 127.0.0.1:8081/cluster/nodes/<id
 ### How a pod joins
 
 The `join` container runs `cluster/join.sh` once its pod's Server has started. A new Server's
-Catalog is at version 0, its cluster level set already, and a join, a create or any other change
+Catalog is at version 0, its cluster level set already (none with `raise_cluster_level: manual`,
+below), and a join, a create or any other change
 moves it on. Its own new address or release does not: a pod upgraded before its join ran is
 still at version 0, and joins.
 
@@ -266,7 +267,8 @@ name to finish the join.
   cluster's `level`: the earliest release every Node runs, `null` while a Node of v0.0.2 is
   listed. While pods are being replaced the level stays where it was, and the image can be set
   back: each pod restarts on the earlier release and is recorded there again. Once the last pod
-  is recorded on the new release, the Leader raises the level by itself, and the new release may
+  is recorded on the new release, the Leader raises the level by itself (not with
+  `raise_cluster_level: manual`, next), and the new release may
   then write what the earlier one cannot read. Do not set the image back after that. A pod of
   the earlier release fails at its start while its Raft log holds the raise; later it starts,
   but the Leader refuses to record it (a warning in the pod's log names its release and the
@@ -275,6 +277,21 @@ name to finish the join.
   fails at its start the same way, and later starts without its level. Going back is then
   restoring each volume as it was before the upgrade, so check the new release on the first
   pods before the last one is replaced (`docs/design/clustering-design.md` section 13.5).
+- **A window to go back.** To keep going back possible through the whole upgrade, set
+  `raise_cluster_level: manual` in `cluster/thoth-server.yaml` in the same change as the new
+  image (v0.0.2 refuses the setting, so not before; take it out again in a change that sets
+  v0.0.2 back): the pods share the ConfigMap, so every Node holds the same value, as it must.
+  No Leader then raises the level by itself. Once the new release has run well on every pod,
+  finish the upgrade: check that `GET /cluster/nodes` lists every Node at the new release and
+  `level_due` set, then raise it on any pod, and keep `manual` for the next upgrade or set
+  `auto` back (`docs/operations/configuration.md` section 16):
+
+  ```bash
+  curl -s -X POST -H "authorization: Bearer $KEY" 127.0.0.1:8081/cluster/level
+  ```
+
+  A 409 `level_refused` names a Node not yet recorded at the new release: wait for its pod, or
+  upgrade it, and call again.
 - **Keep the stable names.** The cluster records each Node at its pod's name. One Node back at a
   new address is recorded again through the Leader, but every Node back at new addresses at once
   would know none of the others' (`thoth-ng-yyyx.44`): do not rename the StatefulSet, its

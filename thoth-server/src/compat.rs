@@ -85,7 +85,7 @@ const FILES: [&str; 15] = [
 const FIXTURES_0_0_3: &str = "tests/fixtures/v0.0.3";
 
 /// Every file of [`FIXTURES_0_0_3`], each read by a test below.
-const FILES_0_0_3: [&str; 2] = ["data/raft-log", "data/raft-snapshot"];
+const FILES_0_0_3: [&str; 3] = ["api-errors.cbor", "data/raft-log", "data/raft-snapshot"];
 
 fn dir() -> PathBuf {
     fixtures(FIXTURES)
@@ -124,9 +124,19 @@ fn cbor(v: &impl Serialize) -> Vec<u8> {
 
 /// Reads `name`, a message as a Node sends it, and checks it decodes to `expected`.
 fn message<T: Serialize + DeserializeOwned>(name: &str, expected: &T) {
-    let path = dir().join(name);
-    if writing() {
-        std::fs::create_dir_all(dir()).unwrap();
+    message_in(&dir(), writing(), name, expected)
+}
+
+/// [`message`], of the fixtures in `fixtures`, written first when `write`.
+fn message_in<T: Serialize + DeserializeOwned>(
+    fixtures: &std::path::Path,
+    write: bool,
+    name: &str,
+    expected: &T,
+) {
+    let path = fixtures.join(name);
+    if write {
+        std::fs::create_dir_all(fixtures).unwrap();
         std::fs::write(&path, cbor(expected)).unwrap();
     }
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1286,6 +1296,19 @@ fn a_0_0_3_data_directory_s_cluster_files_still_read() {
     let (fixtures, write) = (fixtures(FIXTURES_0_0_3), writing_0_0_3());
     file_in(&fixtures, write, "raft-log", &log_0_0_3());
     file_in(&fixtures, write, "raft-snapshot", &applied_0_0_3());
+}
+
+/// The refusal 0.0.3 adds: an operator's raise of the cluster level, refused. Answered on the
+/// admin listener and never sent to another Node, its encoding is frozen with 0.0.3's all the
+/// same.
+#[test]
+fn a_0_0_3_refusal_still_decodes() {
+    let refusals = [ApiError::LevelRefused(format!(
+        "Node {} runs release 0.0.2, earlier than 0.0.3: the cluster level is not raised to 0.0.3",
+        node(2)
+    ))];
+    let (fixtures, write) = (fixtures(FIXTURES_0_0_3), writing_0_0_3());
+    message_in(&fixtures, write, "api-errors.cbor", &refusals);
 }
 
 #[test]

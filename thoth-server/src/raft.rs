@@ -1096,9 +1096,10 @@ pub(crate) fn leader_at(forward: &ForwardToLeader<Types>) -> Option<&str> {
 /// Leader that adds a Node, or applies a voter count, seats the voters once that is applied,
 /// and if it stops in between, the next Leader does. A change is proposed only while the
 /// membership is the one the Catalog was read from. The Leader raises the cluster level the
-/// same way ([`raise_level`]): once a Node's release is recorded, and when it comes to lead.
-/// Runs until the group stops.
-pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
+/// same way ([`raise_level`]): once a Node's release is recorded, and when it comes to lead;
+/// unless `raises` is false (`server.raise_cluster_level: manual`), which leaves it to an
+/// operator. Runs until the group stops.
+pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>, raises: bool) {
     let mut metrics = raft.metrics();
     loop {
         let leader = {
@@ -1107,7 +1108,9 @@ pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
         };
         if let Some(leader) = leader {
             seat(&raft, leader, &applied).await;
-            raise_level(&raft, &applied).await;
+            if raises {
+                raise_level(&raft, &applied).await;
+            }
         }
         if metrics.changed().await.is_err() {
             return;
