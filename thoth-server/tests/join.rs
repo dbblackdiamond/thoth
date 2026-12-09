@@ -5,12 +5,13 @@ mod common;
 
 use axum::http::StatusCode;
 use axum::Router;
+use ciborium::Value as CborValue;
 use common::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::telemetry::Telemetry;
@@ -20,7 +21,7 @@ use thoth_server::catalog::{
     CollectionState, Level, NodeAddr, RELEASE,
 };
 use thoth_server::config::{Config, RaiseClusterLevel};
-use thoth_server::coordinator::Coordinator;
+use thoth_server::coordinator::{Coordinator, Stop};
 use thoth_server::raft::{ask, Join, JoinAnswer};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
@@ -1655,6 +1656,120 @@ fn a_member_whose_start_record_is_refused_for_its_release_does_not_start_and_one
     let refused = refused_below(&started, b_id, "0.0.2", level);
     assert!(refused, "{:?}", started.as_ref().err());
     drop(store_of(dirs[1].path(), &network, "99.0.0"));
+}
+
+/// The member `key` of the CBOR map `value`, if it is one that holds it.
+fn member<'a>(value: &'a mut CborValue, key: &str) -> Option<&'a mut CborValue> {
+    let map = value.as_map_mut()?;
+    map.iter_mut()
+        .find(|(k, _)| k.as_text() == Some(key))
+        .map(|(_, v)| v)
+}
+
+/// `request`, if it is an append that holds a change, with each change it holds one no release
+/// knows, as a later release's new change reads to this one.
+fn of_a_later_release(request: &[u8]) -> Option<CborValue> {
+    let later = CborValue::Map(vec![("ALaterChange".into(), CborValue::Null)]);
+    let mut message: CborValue = ciborium::from_reader(request).ok()?;
+    let append = member(&mut message, "Append")?.as_array_mut()?;
+    let entries = member(&mut append[1], "entries")?.as_array_mut()?;
+    let mut renamed = false;
+    for entry in entries {
+        let payload = member(entry, "payload");
+        if let Some(change) = payload.and_then(|p| member(p, "Normal")) {
+            renamed |= *change != later;
+            *change = later.clone();
+        }
+    }
+    renamed.then_some(message)
+}
+
+/// The Node id and the request of the append `message`.
+fn appended(message: &mut CborValue) -> &mut [CborValue] {
+    member(message, "Append").unwrap().as_array_mut().unwrap()
+}
+
+fn cbor(value: &impl serde::Serialize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn a_node_whose_leader_sends_it_an_entry_its_release_cannot_read_stops_and_says_why() {
+    let network = network();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let a = store_of(dirs[0].path(), &network, RELEASE);
+    let b = node(dirs[1].path(), &network, Some(CLUSTER_KEY));
+    let rt = runtime();
+    let (a_address, (_, b_address)) = (address(&a), rt.block_on(alone(&b)));
+    let (status, body) = rt.block_on(join(&b, Some(MANAGEMENT_KEY), &a_address));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // B is sent A's changes as a later release's, which this one cannot read: held back while
+    // `held`, the first kept.
+    let held = Arc::new(AtomicBool::new(true));
+    let kept = Arc::new(Mutex::new(None));
+    let (holds, keeps) = (Arc::clone(&held), Arc::clone(&kept));
+    network.wrap(&b_address, move |handler| -> Handler {
+        Arc::new(move |request: Vec<u8>| {
+            let Some(later) = of_a_later_release(&request) else {
+                return handler(request);
+            };
+            if !holds.load(Ordering::SeqCst) {
+                return handler(cbor(&later));
+            }
+            keeps.lock().unwrap().get_or_insert(later);
+            let refused: Result<(), String> = Err("held by the test".into());
+            Box::pin(async move { cbor(&refused) })
+        })
+    });
+    a.commit(create("notes")).unwrap();
+    let start = Instant::now();
+    let mut append = loop {
+        if let Some(append) = kept.lock().unwrap().clone() {
+            break append;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no append");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // What B cannot read and that is not an append from its Leader in its term stops nothing,
+    // as it may come from outside its Raft group: bytes that are not a message, the same append
+    // under the next term, or for another Node.
+    let mut next = append.clone();
+    let vote = member(&mut appended(&mut next)[1], "vote").unwrap();
+    let term = member(member(vote, "leader_id").unwrap(), "term").unwrap();
+    *term = CborValue::from(u64::try_from(term.as_integer().unwrap()).unwrap() + 1);
+    let mut other = append.clone();
+    appended(&mut other)[0] = CborValue::serialized(&a.id().as_u128()).unwrap();
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    let transport = network.keyed(key).transport("a test");
+    for request in [vec![0xff], cbor(&next), cbor(&other)] {
+        let answer = rt.block_on(transport.call(&b_address, request)).unwrap();
+        let answer: Result<(), String> = ciborium::from_reader(answer.as_slice()).unwrap();
+        assert!(answer.is_err());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(b.coordinator.stopping(), None);
+    // From its Leader, B stops: it cannot follow its Catalog, held below the cluster's, and the
+    // words name the entry, as at a start on a log that holds it.
+    held.store(false, Ordering::SeqCst);
+    let entries = member(&mut appended(&mut append)[1], "entries").unwrap();
+    let first = (entries.as_array_mut().unwrap().iter_mut()).find_map(|e| {
+        member(e, "payload").and_then(|p| member(p, "Normal"))?;
+        member(member(e, "log_id")?, "index").cloned()
+    });
+    let index = u64::try_from(first.unwrap().as_integer().unwrap()).unwrap();
+    let why = format!(
+        "raft-log entry {index} was written by a release later than {RELEASE}, which cannot \
+         read it: start this Node on that release again (going back is restoring the data \
+         directory copied before the upgrade)"
+    );
+    let start = Instant::now();
+    while b.coordinator.stopping().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10), "B does not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(b.coordinator.stopping(), Some(Stop::CannotFollow(why)));
 }
 
 #[test]

@@ -36,7 +36,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
@@ -1653,6 +1653,9 @@ struct Local {
     applied: SyncSender<()>,
     /// The Catalog version this Node has reconciled to, which it reports to the other Nodes.
     reconciled: tokio::sync::watch::Sender<u64>,
+    /// Why this Node cannot follow its Raft group any more, once it cannot: then told on
+    /// `applied` too ([`CatalogStore::cannot_follow`]).
+    cannot_follow: Arc<OnceLock<String>>,
 }
 
 struct Group {
@@ -1692,12 +1695,20 @@ impl Local {
         let runtime = self.runtime.as_ref().expect("taken only on drop");
         runtime.spawn(Runtime::scope(seed, seat));
         runtime.spawn(Runtime::scope(seed, raft::step_down(raft.clone())));
+        let (cannot_follow, told) = (Arc::clone(&self.cannot_follow), self.applied.clone());
+        // Told once: the Leader sends the entry again until the Server stops.
+        let stop = move |why: String| {
+            if cannot_follow.set(why).is_ok() {
+                let _ = told.try_send(());
+            }
+        };
         let handler = raft::handler(
             raft.clone(),
             transport,
             log,
             Arc::clone(&applied),
             self.reconciled.subscribe(),
+            Arc::new(stop),
         );
         let offers = Arc::clone(&self.cluster.offers);
         let handler = file_copy::handler(Arc::clone(&self.fs), offers, handler);
@@ -1771,6 +1782,7 @@ impl CatalogStore {
             runtime: Some(runtime),
             applied,
             reconciled: tokio::sync::watch::Sender::new(0),
+            cannot_follow: Arc::default(),
         };
         let group = local.start()?;
         let store = Self {
@@ -2115,6 +2127,13 @@ impl CatalogStore {
     /// any number. Given once; `None` after.
     pub fn watch_applied(&self) -> Option<Receiver<()>> {
         lock(&self.applied).take()
+    }
+
+    /// Why this Node cannot follow its Raft group any more, once it cannot: its Leader sends it
+    /// an entry its release cannot read (`raft::cannot_follow`), so its Catalog stays where it
+    /// is, below what the cluster applies. Told by a notice of [`CatalogStore::watch_applied`].
+    pub fn cannot_follow(&self) -> Option<String> {
+        self.local.cannot_follow.get().cloned()
     }
 
     /// The Catalog version this Node has reconciled to: 0 until it reports one.
@@ -4091,5 +4110,52 @@ mod tests {
         }
         let cut = unanswered.load(Ordering::SeqCst) - before.1;
         assert_eq!(cut, 0, "calls cut at the deadline, {n} changes");
+    }
+
+    #[test]
+    fn a_node_whose_raft_log_holds_an_entry_its_release_cannot_read_does_not_start_and_says_why() {
+        use ciborium::Value;
+        fn field<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
+            let map = value.as_map_mut().unwrap();
+            &mut map
+                .iter_mut()
+                .find(|(k, _)| k.as_text() == Some(key))
+                .unwrap()
+                .1
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        create(&open(Arc::clone(&fs), dir.path()).unwrap(), "notes").unwrap();
+        let held: Value = raft::load(&*fs, dir.path(), raft::LOG).unwrap().unwrap();
+        // The log of a later release: its last entry a change this release does not know, or a
+        // change of the right name and the wrong shape.
+        let written = |change: Value| {
+            let mut log = held.clone();
+            let entries = field(&mut log, "entries").as_map_mut().unwrap();
+            let (index, entry) = entries.last_mut().unwrap();
+            let index = u64::try_from(index.as_integer().unwrap()).unwrap();
+            *field(field(entry, "payload"), "Normal") = change;
+            raft::save(&*fs, dir.path(), (raft::LOG, "test"), &log).unwrap();
+            (
+                index,
+                open(Arc::clone(&fs), dir.path()).err().unwrap().to_string(),
+            )
+        };
+        let later = Value::Map(vec![("ALaterChange".into(), Value::Null)]);
+        let (index, refused) = written(later);
+        let why = format!(
+            "raft-log entry {index} was written by a release later than {RELEASE}, which cannot \
+             read it: start this Node on that release again (going back is restoring the data \
+             directory copied before the upgrade)"
+        );
+        assert_eq!(refused, why);
+        // One that is not a variant it does not know reads as before, as does a corrupt log.
+        let (_, refused) = written(Value::Map(vec![("Create".into(), Value::Null)]));
+        assert!(!refused.contains("a release later"), "{refused}");
+        let mut bytes = std::fs::read(dir.path().join(raft::LOG)).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.path().join(raft::LOG), bytes).unwrap();
+        let refused = open(fs, dir.path()).err().unwrap().to_string();
+        assert_eq!(refused, "raft-log: corrupt");
     }
 }
