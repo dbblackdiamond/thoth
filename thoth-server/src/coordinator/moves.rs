@@ -363,6 +363,8 @@ mod tests {
         reads_gated: AtomicBool,
         /// The first answer to a read of a file whose name ends so has its last byte changed.
         corrupt: Mutex<Option<String>>,
+        /// The names of the files whose reads were asked, as each is asked.
+        asked: Mutex<BTreeSet<String>>,
         /// The file reads answered, by name and offset.
         reads: Mutex<Vec<(String, u64)>>,
         /// The file reads answered, by name, from when each was asked to when it was answered.
@@ -446,6 +448,9 @@ mod tests {
                 let _ = tap.handing_over.set(Instant::now());
             }
             let (answer, asked) = (self.0.call(to, request), Instant::now());
+            if let Some((name, _)) = &read {
+                tap.asked.lock().unwrap().insert(name.clone());
+            }
             Box::pin(async move {
                 let mut answer = answer.await?;
                 if hand_over {
@@ -945,7 +950,8 @@ mod tests {
 
         // Copied slowly, each of its files' chunks late: the source answers throughout. Its
         // chunks wait until a round of calls begun once B imports is answered, so that one is
-        // made while it copies, however long a round takes.
+        // made while it copies, however long a round takes, and until reads of two files are
+        // asked, so that two are read at once, however late a loaded machine starts the second.
         tap.slow.store(20, Ordering::SeqCst);
         tap.reads_gated.store(true, Ordering::SeqCst);
         tap.held.store(false, Ordering::SeqCst);
@@ -964,13 +970,13 @@ mod tests {
             let (status, body) = put([&b, &a][asked % 2], &fresh());
             assert_eq!(status, StatusCode::OK, "{body}");
             while_copying += copying as usize;
-            if copying {
+            if copying && tap.asked.lock().unwrap().len() >= FILES_AT_ONCE {
                 tap.reads_gated.store(false, Ordering::SeqCst);
             }
             asked += 1;
         }
         assert!(while_copying > 0, "{asked} asked");
-        // Its files copied two at a time, never more.
+        // Its files copied two at a time, never more: the first two read at once, as held.
         let spans = tap.spans.lock().unwrap().clone();
         let at_once = |at| {
             let reading = spans.iter().filter(|(_, from, to)| *from <= at && at < *to);
