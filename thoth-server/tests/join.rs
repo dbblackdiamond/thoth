@@ -1340,6 +1340,16 @@ fn try_store_of(
     network: &Arc<InMemoryNetwork>,
     release: &str,
 ) -> Result<CatalogStore, CatalogError> {
+    try_store_raising(dir, network, release, RaiseClusterLevel::Auto)
+}
+
+/// [`try_store_of`], the Node raising the cluster level as `raise` says.
+fn try_store_raising(
+    dir: &Path,
+    network: &Arc<InMemoryNetwork>,
+    release: &str,
+    raise: RaiseClusterLevel,
+) -> Result<CatalogStore, CatalogError> {
     let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
     let cluster = Cluster {
         network: network.keyed(key),
@@ -1350,7 +1360,7 @@ fn try_store_of(
         release: Some(release.into()),
         ..Default::default()
     };
-    CatalogStore::open(Arc::new(RealFs), dir, addr, cluster)
+    CatalogStore::open_raising(Arc::new(RealFs), dir, addr, cluster, raise)
 }
 
 /// Whether `started` is the refusal of a Node `id` running `release` to start below the cluster
@@ -1912,4 +1922,80 @@ fn held_for_an_operator_the_raise_is_refused_naming_a_node_of_an_earlier_release
             (version, json!(level.to_string()), Value::Null)
         );
     });
+}
+
+#[test]
+fn a_raise_is_never_appended_after_a_join_the_leader_read_its_catalog_before() {
+    let network = network();
+    let dirs = [0, 1, 2, 3].map(|_| tempfile::tempdir().unwrap());
+    // Three voters at this release, the level held for an operator: it is due.
+    let manual = |i: usize| {
+        let raise = RaiseClusterLevel::Manual;
+        try_store_raising(dirs[i].path(), &network, RELEASE, raise).unwrap()
+    };
+    let [a, b, c] = [0, 1, 2].map(manual);
+    let addresses = [&a, &b, &c].map(address);
+    for joining in [&b, &c] {
+        joining.join(&addresses[0]).unwrap();
+    }
+    let before = settled(&[&a, &b, &c], 3);
+    assert_eq!(a.leader(), Some(addresses[0].parse().unwrap()));
+    assert!(before.level_due(RELEASE).is_some());
+    // D runs v0.0.2. While `held`, B and C take no entry that records it, so the Leader appends
+    // D's join and commits nothing: its Catalog, read before the join is applied, says the level
+    // is due. Any raise sent to any Node is counted.
+    let d = store_of(dirs[3].path(), &network, "0.0.2");
+    let d_address = address(&d);
+    let held = Arc::new(AtomicBool::new(true));
+    let appended = Arc::new(AtomicBool::new(false));
+    let sent = Arc::new(AtomicBool::new(false));
+    for (i, address) in addresses.iter().chain([&d_address]).enumerate() {
+        let (held, appended, sent) = (held.clone(), appended.clone(), sent.clone());
+        let records_d = d_address.clone().into_bytes();
+        network.wrap(address, |handler| -> Handler {
+            Arc::new(move |request: Vec<u8>| {
+                let has = |bytes: &[u8]| request.windows(bytes.len()).any(|w| w == bytes);
+                if has(b"RaiseLevel") {
+                    sent.store(true, Ordering::SeqCst);
+                }
+                let holds = (i == 1 || i == 2) && held.load(Ordering::SeqCst);
+                if !(holds && has(&records_d)) {
+                    return handler(request);
+                }
+                appended.store(true, Ordering::SeqCst);
+                let refused: Result<(), String> = Err("held by the test".into());
+                let mut answer = Vec::new();
+                ciborium::into_writer(&refused, &mut answer).unwrap();
+                Box::pin(async move { answer })
+            })
+        });
+    }
+    let d_id: Uuid = d_address.parse().unwrap();
+    let refused = std::thread::scope(|s| {
+        let joined = s.spawn(|| d.join(&addresses[0]));
+        let start = Instant::now();
+        while !appended.load(Ordering::SeqCst) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "D's join appended"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The operator's raise, made on the Leader, as its own would be.
+        let raised = s.spawn(|| a.raise_level());
+        std::thread::sleep(Duration::from_millis(300));
+        held.store(false, Ordering::SeqCst);
+        joined.join().unwrap().unwrap();
+        raised.join().unwrap()
+    });
+    // Once D's join is applied, the raise is refused for D's release, and no Node was sent it.
+    let named =
+        matches!(&refused, Err(CatalogError::Refused(why)) if why.contains(&d_id.to_string()));
+    assert!(named, "{refused:?}");
+    assert!(
+        !sent.load(Ordering::SeqCst),
+        "a raise was appended after D's join"
+    );
+    let joined = once(&[&a, &b, &c, &d], |c| c.nodes.contains_key(&d_id));
+    assert_eq!(joined.level, None);
 }

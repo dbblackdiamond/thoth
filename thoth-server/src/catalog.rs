@@ -1600,7 +1600,7 @@ fn config() -> Arc<openraft::Config> {
 
 /// How long the start waits for the Raft group to apply what its log holds, and a join for the
 /// cluster's answer, before either fails rather than hangs.
-const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How a Node reaches the others, and what a Node that joins must match.
 #[derive(Clone)]
@@ -1946,9 +1946,10 @@ impl CatalogStore {
     /// change fails until the Server is restarted. Blocking.
     pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
         let (raft, transport) = (self.raft(), self.transport());
+        let applied = Arc::clone(&lock(&self.group).applied);
         let committed = async {
-            let e = match raft.client_write(change.clone()).await {
-                Ok(written) => return Ok::<_, CatalogError>(written.data),
+            let e = match raft::write(&raft, &applied, change.clone()).await {
+                Ok((_, outcome)) => return Ok::<_, CatalogError>(outcome),
                 Err(e) => e,
             };
             let leader = e.forward_to_leader().ok_or_else(|| raft_error(&e))?;
@@ -2066,12 +2067,14 @@ impl CatalogStore {
         self.commit(Change::AllowMovesBetween { releases })
     }
 
-    /// Raises the cluster level as an operator asks (clustering design section 13.5): to the
-    /// level due as this Node's Catalog reads it ([`Catalog::level_to_raise`]), one Catalog change
-    /// passed to the Leader as any other, which a level held already leaves as it is; nothing
-    /// when none is due. Refused, changing nothing, while a Node records an earlier release or
-    /// none. Whether the Nodes raise it by themselves (`server.raise_cluster_level`) does not
-    /// matter. Blocking.
+    /// Raises the cluster level as an operator asks (clustering design section 13.5): one
+    /// Catalog change, passed to the Leader as any other, which raises it to the level due as its
+    /// own Catalog reads it at its own release ([`raft::raise`]), proposed only while its log
+    /// ends at the entry it read that Catalog at; a level held already is left as it is. Nothing
+    /// when none is due as this Node's Catalog reads it ([`Catalog::level_to_raise`]). Refused,
+    /// changing nothing, while a Node records an earlier release or none, on this Node's Catalog
+    /// or the Leader's. Whether the Nodes raise it by themselves (`server.raise_cluster_level`)
+    /// does not matter. Blocking.
     pub fn raise_level(&self) -> Result<(), CatalogError> {
         let level = self.snapshot().level_to_raise(RELEASE);
         match level.map_err(CatalogError::Refused)? {
