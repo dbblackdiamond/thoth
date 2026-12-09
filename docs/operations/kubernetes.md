@@ -270,11 +270,15 @@ name to finish the join.
   is recorded on the new release, the Leader raises the level by itself (not with
   `raise_cluster_level: manual`, next), and the new release may
   then write what the earlier one cannot read. Do not set the image back after that. A pod of
-  the earlier release fails at its start while its Raft log holds the raise; later it starts,
+  0.0.3 or a later release set back below the level does not start: its Server exits non-zero,
+  its last log line naming its release and the level (`... runs release 0.0.3, earlier than
+  0.0.4, the cluster level: start it on release 0.0.4 or a later one ...`), and the pod
+  crash-loops until its image is set to the level's release or a later one. A pod of v0.0.2,
+  which knows no level, fails at its start while its Raft log holds the raise; later it starts,
   but the Leader refuses to record it (a warning in the pod's log names its release and the
   level) and it stops following the Catalog at the first change it cannot read. A pod of the
   earlier release on an empty volume is refused, 409 `join_refused`. A single Server set back
-  fails at its start the same way, and later starts without its level. Going back is then
+  does not start either; on v0.0.2 it later starts without its level. Going back is then
   restoring each volume as it was before the upgrade, so check the new release on the first
   pods before the last one is replaced (`docs/design/clustering-design.md` section 13.5).
 - **A window to go back.** To keep going back possible through the whole upgrade, set
