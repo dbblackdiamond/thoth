@@ -218,7 +218,8 @@ curl -s -X POST -H "authorization: Bearer $KEY" 127.0.0.1:8081/cluster/nodes/<id
 ### How a pod joins
 
 The `join` container runs `cluster/join.sh` once its pod's Server has started. A new Server's
-Catalog is at version 0, and a join, a create or any other change moves it on:
+Catalog is at version 0, its cluster level set already, and a join, a create or any other change
+moves it on:
 
 - **A Node past version 0** does nothing: a member restarted on its volume rejoins by itself,
   whichever pods are up, and a Server of the base keeps its Collections as the first Node.
@@ -234,7 +235,8 @@ It retries every 2 seconds for 5 minutes, logging each new answer
 marks it, and the container turns ready: the pod takes client calls only once its Node is a
 member and its Server is ready. A 409 `join_refused` means the volume does not fit the cluster:
 the Node was removed, and never joins again on its data, or a Node still listed holds the pod's
-address, as when the pod lost its volume. The join is a container, not a postStart hook: the
+address, as when the pod lost its volume; or the pod's image is of a release earlier than the
+cluster level (Going back after an upgrade, below). The join is a container, not a postStart hook: the
 kubelet publishes a pod's IP only once that hook returns, and the Leader must reach the pod at its
 name to finish the join.
 
@@ -259,6 +261,19 @@ name to finish the join.
   taking the writes, unless the later release allows the pair (`docs/design/clustering-design.md`
   section 13.5). It hands over once both Nodes run the new image. Move Shards before or after
   the upgrade.
+- **Going back after an upgrade.** `GET /cluster/nodes` lists each Node's `release` and the
+  cluster's `level`: the earliest release every Node runs, `null` while a Node of v0.0.2 is
+  listed. While pods are being replaced the level stays where it was, and the image can be set
+  back: each pod restarts on the earlier release and is recorded there again. Once the last pod
+  is recorded on the new release, the Leader raises the level by itself, and the new release may
+  then write what the earlier one cannot read. Do not set the image back after that. A pod of
+  the earlier release fails at its start while its Raft log holds the raise; later it starts,
+  but the Leader refuses to record it (a warning in the pod's log names its release and the
+  level) and it stops following the Catalog at the first change it cannot read. A pod of the
+  earlier release on an empty volume is refused, 409 `join_refused`. A single Server set back
+  fails at its start the same way, and later starts without its level. Going back is then
+  restoring each volume as it was before the upgrade, so check the new release on the first
+  pods before the last one is replaced (`docs/design/clustering-design.md` section 13.5).
 - **Keep the stable names.** The cluster records each Node at its pod's name. One Node back at a
   new address is recorded again through the Leader, but every Node back at new addresses at once
   would know none of the others' (`thoth-ng-yyyx.44`): do not rename the StatefulSet, its
