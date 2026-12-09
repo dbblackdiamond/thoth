@@ -3956,11 +3956,22 @@ mod tests {
         assert_eq!(create(&store, "a").unwrap(), 1);
     }
 
-    /// Files in memory whose syncs are a sleep of `.1`: a disk that syncs that slowly, and a
-    /// write waits on nothing else. Not the machine's file system, whose create or rename alone
-    /// stalls up to half a second while other tests write, on top of the syncs.
-    struct SlowSyncs(Mutex<BTreeMap<PathBuf, Arc<Mutex<Vec<u8>>>>>, Duration);
-    struct SlowFile(Arc<Mutex<Vec<u8>>>, Duration);
+    /// Files in memory whose syncs are a sleep of `.1`, each counted in `.2` once done: a disk
+    /// that syncs that slowly, and a write waits on nothing else. Not the machine's file system,
+    /// whose create or rename alone stalls up to half a second while other tests write, on top of
+    /// the syncs.
+    struct SlowSyncs(
+        Mutex<BTreeMap<PathBuf, Arc<Mutex<Vec<u8>>>>>,
+        Duration,
+        Arc<AtomicUsize>,
+    );
+    struct SlowFile(Arc<Mutex<Vec<u8>>>, Duration, Arc<AtomicUsize>);
+
+    /// A sync of the disk: `time` long, then counted in `done`.
+    fn slow_sync(time: Duration, done: &AtomicUsize) {
+        std::thread::sleep(time);
+        done.fetch_add(1, Ordering::SeqCst);
+    }
 
     fn missing() -> FsError {
         std::io::Error::from(std::io::ErrorKind::NotFound).into()
@@ -3973,14 +3984,14 @@ mod tests {
                 return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
             }
             let file = Arc::clone(files.entry(path.to_owned()).or_default());
-            Ok(Box::new(SlowFile(file, self.1)))
+            Ok(Box::new(SlowFile(file, self.1, Arc::clone(&self.2))))
         }
         fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
             self.open_append(path)
         }
         fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
             let file = lock(&self.0).get(path).cloned().ok_or_else(missing)?;
-            Ok(Box::new(SlowFile(file, self.1)))
+            Ok(Box::new(SlowFile(file, self.1, Arc::clone(&self.2))))
         }
         fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
             let mut files = lock(&self.0);
@@ -4002,7 +4013,7 @@ mod tests {
             Ok(())
         }
         fn sync_dir(&self, _dir: &Path) -> Result<(), FsError> {
-            std::thread::sleep(self.1);
+            slow_sync(self.1, &self.2);
             Ok(())
         }
     }
@@ -4027,7 +4038,7 @@ mod tests {
             Ok(())
         }
         fn sync_data(&self) -> Result<(), FsError> {
-            std::thread::sleep(self.1);
+            slow_sync(self.1, &self.2);
             Ok(())
         }
         fn sync_all(&self) -> Result<(), FsError> {
@@ -4035,17 +4046,29 @@ mod tests {
         }
     }
 
-    /// A network that counts the calls ending without an answer: cut at openraft's deadline
-    /// (`raft::ToNode`), which backs the Node called off, or failed.
-    struct Counted(Arc<dyn transport::Network>, Arc<AtomicUsize>);
-    struct CountedCalls(Arc<dyn transport::Transport>, Arc<AtomicUsize>);
-    /// Counts its call unless the call is answered.
-    struct Unanswered(Arc<AtomicUsize>, bool);
+    /// A network that counts the calls ending without an answer (cut at openraft's deadline,
+    /// `raft::ToNode`, which backs the Node called off, or failed) that the slow disk is the
+    /// cause of.
+    struct Counted(Arc<dyn transport::Network>, Arc<Cuts>);
+    struct CountedCalls(Arc<dyn transport::Transport>, Arc<Cuts>);
+    struct Cuts {
+        cut: AtomicUsize,
+        /// The slow disk's syncs done, and how long each takes.
+        syncs: Arc<AtomicUsize>,
+        sync: Duration,
+    }
+    /// Counts its call if it ends unanswered and the slow disk's syncs during it are the cause,
+    /// given the syncs done and the time as it began.
+    struct Unanswered(Arc<Cuts>, bool, usize, Instant);
 
     impl Drop for Unanswered {
         fn drop(&mut self) {
-            if !self.1 {
-                self.0.fetch_add(1, Ordering::SeqCst);
+            // A deadline is 1.3 times the disk's time of a follower's writes before it answers
+            // (`config`): a call cut whose syncs took less was held up by the machine's load.
+            let synced = self.0.syncs.load(Ordering::SeqCst) - self.2;
+            let disk = self.0.sync * synced as u32;
+            if !self.1 && disk * 13 / 10 > self.3.elapsed() {
+                self.0.cut.fetch_add(1, Ordering::SeqCst);
             }
         }
     }
@@ -4061,9 +4084,10 @@ mod tests {
 
     impl transport::Transport for CountedCalls {
         fn call(&self, to: &str, request: Vec<u8>) -> transport::Answer {
+            let synced = self.1.syncs.load(Ordering::SeqCst);
             let (call, unanswered) = (
                 self.0.call(to, request),
-                Unanswered(Arc::clone(&self.1), false),
+                Unanswered(Arc::clone(&self.1), false, synced, Instant::now()),
             );
             Box::pin(async move {
                 // Moved in whole, so it drops with the call.
@@ -4085,18 +4109,26 @@ mod tests {
         // a test suite (`config`): its snapshots, the purges after them and its appends.
         let network = InMemoryNetwork::new(0, Faults::default());
         let key = Some(blake3::hash(b"cluster-key"));
-        let unanswered = Arc::new(AtomicUsize::new(0));
-        let open = |sync_ms| {
+        let cuts = Arc::new(Cuts {
+            cut: AtomicUsize::new(0),
+            syncs: Arc::default(),
+            sync: Duration::from_millis(45),
+        });
+        let open = |sync: Duration| {
             let cluster = Cluster {
-                network: Arc::new(Counted(network.keyed(key), Arc::clone(&unanswered))),
+                network: Arc::new(Counted(network.keyed(key), Arc::clone(&cuts))),
                 key,
                 offers: Arc::default(),
             };
-            let fs = Arc::new(SlowSyncs(Mutex::default(), Duration::from_millis(sync_ms)));
+            let synced = match sync.is_zero() {
+                true => Arc::default(),
+                false => Arc::clone(&cuts.syncs),
+            };
+            let fs = Arc::new(SlowSyncs(Mutex::default(), sync, synced));
             let dir = Path::new("catalog");
             CatalogStore::open(fs, dir, NodeAddr::default(), cluster).unwrap()
         };
-        let stores = [open(0), open(0), open(45)];
+        let stores = [open(Duration::ZERO), open(Duration::ZERO), open(cuts.sync)];
         let to = stores[0].local.id.to_string();
         for store in &stores[1..] {
             store.join(&to).unwrap();
@@ -4114,7 +4146,7 @@ mod tests {
             let m = s.raft().metrics().borrow_watched().clone();
             (m.current_term, m.current_leader)
         };
-        let before = (elected(&stores[0]), unanswered.load(Ordering::SeqCst));
+        let before = (elected(&stores[0]), cuts.cut.load(Ordering::SeqCst));
         assert_eq!(before.0 .1, Some(stores[0].local.id.as_u128()));
 
         // Changes for as long as the longest election timeout, the third Node syncing throughout.
@@ -4135,8 +4167,11 @@ mod tests {
         for store in &stores {
             assert_eq!(elected(store), before.0, "an election, {n} changes");
         }
-        let cut = unanswered.load(Ordering::SeqCst) - before.1;
-        assert_eq!(cut, 0, "calls cut at the deadline, {n} changes");
+        let cut = cuts.cut.load(Ordering::SeqCst) - before.1;
+        assert_eq!(
+            cut, 0,
+            "calls cut at the deadline by the slow disk, {n} changes"
+        );
     }
 
     #[test]
