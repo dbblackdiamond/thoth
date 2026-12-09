@@ -13,7 +13,7 @@ mod runtime;
 
 pub use runtime::Runtime;
 
-use crate::catalog::{Catalog, Change, NodeAddr, NodeRecord, NodeState, Outcome};
+use crate::catalog::{Catalog, Change, NodeAddr, NodeRecord, NodeState, Outcome, RELEASE};
 use crate::transport::{self, Handler, Transport};
 use futures_util::TryStreamExt;
 use openraft::async_runtime::WatchReceiver;
@@ -992,11 +992,22 @@ pub(crate) async fn join(
         return JoinAnswer::Retry(e.to_string());
     }
     let id = Uuid::from_u128(join.id);
-    if lock(applied).catalog.removed.contains(&id) {
+    let (catalog, last) = {
+        let applied = lock(applied);
+        (Arc::clone(&applied.catalog), applied.last)
+    };
+    if catalog.removed.contains(&id) {
         return JoinAnswer::Refused(format!(
             "Node {id} was removed from the cluster: it joins again only on an empty data \
              directory, as a new Node"
         ));
+    }
+    if let Some(why) = catalog.refuses_release(id, join.addr.release.as_deref()) {
+        tracing::warn!(
+            why,
+            "a Node of a release earlier than the cluster level is refused"
+        );
+        return JoinAnswer::Refused(why);
     }
     // Committed: a membership a Leader appended may be lost with it.
     let membership = m.committed_membership_config;
@@ -1020,16 +1031,25 @@ pub(crate) async fn join(
     if !join.add {
         return JoinAnswer::Welcome;
     }
+    // Proposed only while the log ends at the entry `catalog` was read at: a raise of the
+    // cluster level appended since, not applied yet, might refuse the Node's release.
+    let read = Precondition::LastLogId { last_log_id: last };
+    let nodes = BTreeMap::from([(join.id, join.addr.clone())]);
     // Without waiting for the Node to catch up: it waits itself, and a Leader waiting on a
     // Node that went down would never answer.
     let done = match recorded {
-        None => raft.add_learner(join.id, join.addr.clone(), false).await,
+        // As `add_learner`, which takes no precondition.
+        None => {
+            let add = ChangeMembers::AddNodes(nodes);
+            raft.change_membership_if(add, true, [read]).await
+        }
         Some(_) => {
-            let nodes = ChangeMembers::SetNodes(BTreeMap::from([(join.id, join.addr.clone())]));
             let unchanged = Precondition::LastMembershipLogId {
                 last_membership_log_id: *membership.log_id(),
             };
-            raft.change_membership_if(nodes, false, [unchanged]).await
+            let set = ChangeMembers::SetNodes(nodes);
+            raft.change_membership_if(set, false, [unchanged, read])
+                .await
         }
     };
     let e = match done {
@@ -1066,7 +1086,9 @@ pub(crate) fn leader_at(forward: &ForwardToLeader<Types>) -> Option<&str> {
 /// own, while there are more. It ends a joint membership a Leader before it left first. So the
 /// Leader that adds a Node, or applies a voter count, seats the voters once that is applied,
 /// and if it stops in between, the next Leader does. A change is proposed only while the
-/// membership is the one the Catalog was read from. Runs until the group stops.
+/// membership is the one the Catalog was read from. The Leader raises the cluster level the
+/// same way ([`raise_level`]): once a Node's release is recorded, and when it comes to lead.
+/// Runs until the group stops.
 pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
     let mut metrics = raft.metrics();
     loop {
@@ -1076,10 +1098,30 @@ pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
         };
         if let Some(leader) = leader {
             seat(&raft, leader, &applied).await;
+            raise_level(&raft, &applied).await;
         }
         if metrics.changed().await.is_err() {
             return;
         }
+    }
+}
+
+/// One step of [`seat_voters`] on the Leader: it raises the cluster level once its applied
+/// Catalog says one is due ([`Catalog::level_due`]): every Node records a release at or above
+/// it, the Leader's own included, so every Node reads the change, which is new in the release
+/// that adds the level (clustering design section 13.5). Whether it is still due is checked
+/// again when the change is applied, alike on every Node. A step that fails is tried again at
+/// the next change of the metrics.
+async fn raise_level(raft: &Raft, applied: &Mutex<Applied>) {
+    let Some(level) = lock(applied).catalog.level_due(RELEASE) else {
+        return;
+    };
+    match raft.client_write(Change::RaiseLevel { level }).await {
+        Ok(written) => match written.data {
+            Ok(_) => tracing::info!(%level, "the cluster level is raised"),
+            Err(why) => tracing::debug!(why, "the cluster level is not raised"),
+        },
+        Err(e) => tracing::debug!(error = %e, "the cluster level is not raised yet"),
     }
 }
 
