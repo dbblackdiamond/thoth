@@ -22,7 +22,7 @@ use thoth_server::catalog::{
 };
 use thoth_server::config::{Config, RaiseClusterLevel};
 use thoth_server::coordinator::{Coordinator, Stop};
-use thoth_server::raft::{ask, Join, JoinAnswer};
+use thoth_server::raft::{ask, Join, JoinAnswer, FAR_BEHIND};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -1794,6 +1794,129 @@ fn a_node_whose_leader_sends_it_an_entry_its_release_cannot_read_stops_and_says_
     let start = Instant::now();
     while b.coordinator.stopping().is_none() {
         assert!(start.elapsed() < Duration::from_secs(10), "B does not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(b.coordinator.stopping(), Some(Stop::CannotFollow(why)));
+}
+
+/// The index of the first change the append `message` holds.
+fn first_change(message: &mut CborValue) -> u64 {
+    let entries = member(&mut appended(message)[1], "entries").unwrap();
+    let first = (entries.as_array_mut().unwrap().iter_mut()).find_map(|e| {
+        member(e, "payload").and_then(|p| member(p, "Normal"))?;
+        member(member(e, "log_id")?, "index").cloned()
+    });
+    u64::try_from(first.unwrap().as_integer().unwrap()).unwrap()
+}
+
+#[test]
+fn a_node_sent_an_entry_its_release_cannot_read_as_its_start_catches_up_does_not_start_and_says_why(
+) {
+    let network = network();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let a = store_of(dirs[0].path(), &network, RELEASE);
+    let b = store_of(dirs[1].path(), &network, RELEASE);
+    let (a_address, b_address) = (address(&a), address(&b));
+    b.join(&a_address).unwrap();
+    agree(&a, &b);
+    // B stops, and A takes a change B lacks.
+    drop(b);
+    network.stop(&b_address);
+    a.commit(create("notes")).unwrap();
+    // B starts again and is sent it as a later release's, which this one cannot read: cut off from
+    // A until it serves, its handler wrapped then. The index of that change kept.
+    network.partition(&a_address, &b_address);
+    let index = Arc::new(Mutex::new(None));
+    let wrapping = std::thread::spawn({
+        let (network, b_address, index) = (Arc::clone(&network), b_address, Arc::clone(&index));
+        move || {
+            let wrapped = AtomicBool::new(false);
+            while !wrapped.load(Ordering::SeqCst) {
+                let index = Arc::clone(&index);
+                network.wrap(&b_address, |handler| -> Handler {
+                    wrapped.store(true, Ordering::SeqCst);
+                    Arc::new(move |request: Vec<u8>| {
+                        let Some(mut later) = of_a_later_release(&request) else {
+                            return handler(request);
+                        };
+                        let first = first_change(&mut later);
+                        index.lock().unwrap().get_or_insert(first);
+                        handler(cbor(&later))
+                    })
+                });
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            network.heal();
+        }
+    });
+    // It does not start, rather than wait out its start and serve until A sends it again: the
+    // words of a start on a log that holds it.
+    let started = try_store_of(dirs[1].path(), &network, RELEASE);
+    wrapping.join().unwrap();
+    let index = index.lock().unwrap().unwrap();
+    let why = format!(
+        "raft-log entry {index} was written by a release later than {RELEASE}, which cannot read \
+         it: start this Node on that release again (going back is restoring the data directory \
+         copied before the upgrade)"
+    );
+    assert_eq!(started.err().map(|e| e.to_string()), Some(why));
+}
+
+/// `request`, if it is a snapshot, with each Node of its Catalog in a state no release knows, as
+/// a later release's new state reads to this one.
+fn snapshot_of_a_later_release(request: &[u8]) -> Option<CborValue> {
+    let mut message: CborValue = ciborium::from_reader(request).ok()?;
+    let snapshot = member(&mut message, "Snapshot")?.as_array_mut()?;
+    let applied = snapshot[1].as_array_mut()?.get_mut(2)?;
+    let nodes = member(member(applied, "catalog")?, "nodes")?.as_map_mut()?;
+    for (_, node) in nodes {
+        *member(node, "state")? = "later".into();
+    }
+    Some(message)
+}
+
+#[test]
+fn a_node_whose_leader_sends_it_a_snapshot_its_release_cannot_read_stops_and_says_why() {
+    let network = network();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let a = store_of(dirs[0].path(), &network, RELEASE);
+    let b = node(dirs[1].path(), &network, Some(CLUSTER_KEY));
+    let rt = runtime();
+    let (a_address, (_, b_address)) = (address(&a), rt.block_on(alone(&b)));
+    let (status, body) = rt.block_on(join(&b, Some(MANAGEMENT_KEY), &a_address));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // B is cut off while A takes more entries than its log keeps, each a create of `notes`, all
+    // but the first refused: A then sends B its snapshot, whose Catalog B reads as a later
+    // release's, which this one cannot read.
+    network.partition(&a_address, &b_address);
+    for _ in 0..=FAR_BEHIND {
+        let _ = a.commit(create("notes"));
+    }
+    let sent = Arc::new(AtomicBool::new(false));
+    let sends = Arc::clone(&sent);
+    network.wrap(&b_address, move |handler| -> Handler {
+        Arc::new(move |request: Vec<u8>| {
+            let Some(later) = snapshot_of_a_later_release(&request) else {
+                return handler(request);
+            };
+            sends.store(true, Ordering::SeqCst);
+            handler(cbor(&later))
+        })
+    });
+    network.heal();
+    // B stops, naming the snapshot, as it does on an append it cannot read.
+    let why = format!(
+        "the Leader's snapshot was written by a release later than {RELEASE}, which cannot read \
+         it: start this Node on that release again (going back is restoring the data directory \
+         copied before the upgrade)"
+    );
+    let start = Instant::now();
+    while b.coordinator.stopping().is_none() {
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "B does not stop, sent: {sent}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(b.coordinator.stopping(), Some(Stop::CannotFollow(why)));

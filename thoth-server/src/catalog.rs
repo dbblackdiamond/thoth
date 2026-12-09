@@ -1731,7 +1731,8 @@ impl CatalogStore {
     ///
     /// Fails with [`CatalogError::ReleaseRefused`] when the Catalog holds a cluster level above
     /// `addr`'s release: the one its data directory holds, before its Raft group starts, then the
-    /// one it applied from the Leader.
+    /// one it applied from the Leader. And, as on a `raft-log` it cannot read, when its Leader
+    /// sends it what it cannot read while it catches up ([`CatalogStore::cannot_follow`]).
     ///
     /// A Node given no cluster address, as one without a cluster key, is reached at its id. The
     /// address is recorded when the Node starts its cluster or joins one, and again at a start
@@ -1794,6 +1795,11 @@ impl CatalogStore {
             Some(joining) => store.finish_join(joining)?,
             None => store.recover()?,
         }
+        // Sent what it cannot read as it caught up, it does not start, as on a `raft-log` that
+        // holds it, rather than serve until the Leader sends it again (`raft::cannot_follow`).
+        if let Some(why) = store.cannot_follow() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why).into());
+        }
         let catalog = store.snapshot();
         // Again once it holds what the Leader sent it: a level raised while it was down, as when
         // the Leader refused its start record for its release (`record_address`), refuses it
@@ -1823,8 +1829,18 @@ impl CatalogStore {
             }
             // Bounded: a Node whose cluster has no Leader it can reach starts on the Catalog it
             // applied rather than hang, so that it serves, and can be recovered (`recover.rs`).
+            // Ended by what its Leader sends that it cannot read, as it never catches up then.
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let m = match raft.wait_for_recovery(Some(left)).await {
+            let unreadable = async {
+                while self.cannot_follow().is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            let recovered = tokio::select! {
+                recovered = raft.wait_for_recovery(Some(left)) => recovered,
+                () = unreadable => return Ok(()),
+            };
+            let m = match recovered {
                 Err(openraft::metrics::WaitError::Timeout(..)) => {
                     let version = self.snapshot().version;
                     tracing::warn!(
@@ -2157,8 +2173,8 @@ impl CatalogStore {
     }
 
     /// Why this Node cannot follow its Raft group any more, once it cannot: its Leader sends it
-    /// an entry its release cannot read (`raft::cannot_follow`), so its Catalog stays where it
-    /// is, below what the cluster applies. Told by a notice of [`CatalogStore::watch_applied`].
+    /// an entry or a snapshot its release cannot read (`raft::cannot_follow`), so its Catalog
+    /// stays where it is, below what the cluster applies. Told by a notice of [`CatalogStore::watch_applied`].
     pub fn cannot_follow(&self) -> Option<String> {
         self.local.cannot_follow.get().cloned()
     }

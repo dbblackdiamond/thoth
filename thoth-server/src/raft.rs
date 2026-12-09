@@ -1038,25 +1038,37 @@ pub fn handler(
 /// append for it from the Leader it follows, in that Leader's term, holding an entry of a variant
 /// this release does not know, as a later release writes: its log stops before that entry, and
 /// its Catalog with it, a raise of the cluster level above its release included (clustering
-/// design section 13.5). Anything else it cannot read gets an error and stops nothing, as it may
-/// come from outside the group: from a Node lost or removed, of another term, or sent for
-/// another Node at this one's address ([`of_this_recovery`], [`for_this_node`]).
+/// design section 13.5). So is such a snapshot, whose Catalog holds one, as a Node gets once its
+/// Leader purged the entries it lacks. Anything else it cannot read gets an error and stops
+/// nothing, as it may come from outside the group: from a Node lost or removed, of another term,
+/// or sent for another Node at this one's address ([`of_this_recovery`], [`for_this_node`]).
 fn cannot_follow(raft: &Raft, request: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     enum Read {
         Append(NodeId, Appended),
+        Snapshot(NodeId, (Vote, ciborium::Value, ciborium::Value)),
     }
     #[derive(Deserialize)]
     struct Appended {
         vote: Vote,
         entries: Vec<ciborium::Value>,
     }
-    let Read::Append(to, append) = ciborium::from_reader(request).ok()?;
+    let (to, vote, what) = match ciborium::from_reader(request).ok()? {
+        Read::Append(to, append) => {
+            let index = unreadable(&append.entries);
+            (to, append.vote, index.map(|i| format!("{LOG} entry {i}")))
+        }
+        // A snapshot has no entry index to name.
+        Read::Snapshot(to, (vote, _, applied)) => {
+            let unknown = applied.deserialized::<Applied>().is_err_and(|e| later(&e));
+            let what = unknown.then(|| "the Leader's snapshot".to_owned());
+            (to, vote, what)
+        }
+    };
     let metrics = raft.metrics();
     let m = metrics.borrow_watched();
-    let followed = to == m.id && m.vote.is_committed() && append.vote == m.vote;
-    let index = unreadable(&append.entries).filter(|_| followed)?;
-    Some(written_later(&format!("{LOG} entry {index}")))
+    let followed = to == m.id && m.vote.is_committed() && vote == m.vote;
+    Some(written_later(&what.filter(|_| followed)?))
 }
 
 /// The answer to `join`: a member already, or added as a non-voter by the Leader, this Node or
