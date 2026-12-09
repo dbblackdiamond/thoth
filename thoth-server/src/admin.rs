@@ -97,10 +97,10 @@ async fn stats(State(started): State<Started>) -> Response {
     }
 }
 
-/// The cluster's Nodes as this Node's Catalog records them, its voter count and its version,
-/// and whether the Leader counts each Node down (`down`, `null` when no Leader answers). A
-/// Node's `api` is its `api_address`, or its `api_bind` when it sets none; its `release` the
-/// release it was recorded running.
+/// The cluster's Nodes as this Node's Catalog records them, its voter count, its level (`null`
+/// while it has none) and its version, and whether the Leader counts each Node down (`down`,
+/// `null` when no Leader answers). A Node's `api` is its `api_address`, or its `api_bind` when
+/// it sets none; its `release` the release it was recorded running.
 fn listing(catalog: &Catalog, down: Option<&BTreeSet<Uuid>>) -> Value {
     let node = |(id, n): (&Uuid, &crate::catalog::NodeRecord)| {
         let api = (n.addr.api_address.clone()).or_else(|| n.addr.api.map(|a| a.to_string()));
@@ -109,8 +109,8 @@ fn listing(catalog: &Catalog, down: Option<&BTreeSet<Uuid>>) -> Value {
         json!({ "id": id, "api": api, "cluster": cluster, "state": n.state, "voter": voter, "down": down, "release": release })
     };
     let nodes: Vec<Value> = catalog.nodes.iter().map(node).collect();
-    let voter_count = catalog.voter_count;
-    json!({ "version": catalog.version, "voter_count": voter_count, "nodes": nodes })
+    let (voter_count, level) = (catalog.voter_count, catalog.level.map(|l| l.to_string()));
+    json!({ "version": catalog.version, "voter_count": voter_count, "level": level, "nodes": nodes })
 }
 
 /// `GET /cluster/nodes`: [`listing`]; 503 while the Server is starting.

@@ -284,14 +284,15 @@ fn two_servers_join_and_read_the_same_node_listing_from_both() {
 #[test]
 fn a_call_without_the_cluster_key_is_refused_and_one_with_an_unknown_field_is_answered() {
     let [a, other] = start([CLUSTER_KEY, "another-cluster-key"]);
-    // A Join from a later release, with a field this one does not know.
+    // A Join from a later release, with a field this one does not know. It names its release:
+    // the cluster, at this release's level, refuses a Node that records none.
     let join = Join {
         id: 1,
         addr: NodeAddr {
             api: None,
             api_address: None,
             cluster: Some("127.0.0.1:1".into()),
-            release: None,
+            release: Some("99.0.0".into()),
         },
         add: false,
         forwarded: false,

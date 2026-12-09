@@ -429,8 +429,9 @@ fn articles_of_before(dir: &Path) {
 fn a_collection_of_before_keeps_its_field_ids_whatever_cut_its_first_start_meets() {
     // The local copy's ids, and the next for `author`.
     let kept = ["title", "subtitle", "body", "author"].map(String::from);
-    // The writes of the first start, after the conversion: the Raft log's first, the change
-    // that records the local copy in the Catalog, then the local write of `author`.
+    // The writes of the first start, after the conversion: the Raft log's first, the raise of
+    // the cluster level, which is version 2 of a Catalog converted at version 1, the change
+    // that records the local copy in the Catalog, version 3, then the local write of `author`.
     let points = {
         let dir = tempfile::tempdir().unwrap();
         articles_of_before(dir.path());
@@ -440,8 +441,9 @@ fn a_collection_of_before_keeps_its_field_ids_whatever_cut_its_first_start_meets
         let articles = &coordinator.catalog().collections[0];
         assert_eq!(
             (articles.field_names(), articles.version),
-            (kept.to_vec(), 2)
+            (kept.to_vec(), 3)
         );
+        assert!(coordinator.catalog().level.is_some());
         drop(coordinator);
         let catalog = ["catalog.synced", "catalog.renamed", "catalog.dir_synced"];
         let fields = ["fields.synced", "fields.renamed", "fields.dir_synced"];

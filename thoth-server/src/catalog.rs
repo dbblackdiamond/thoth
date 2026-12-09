@@ -79,7 +79,43 @@ pub struct Catalog {
     /// never move a Shard between them (clustering design section 13.5).
     #[serde(default)]
     pub moves_between: BTreeSet<[String; 2]>,
+    /// The cluster level: the earliest release every Node runs, as the Nodes recorded theirs
+    /// when the Leader last raised it ([`Change::RaiseLevel`]). Never lowered. `None` until
+    /// every Node runs a release that has one ([`Level::FIRST`]), as in a Catalog of v0.0.2,
+    /// which holds none. Read through [`Catalog::at_least`] before anything an earlier release
+    /// cannot read is proposed, set or sent (clustering design section 13.5).
+    #[serde(default)]
+    pub level: Option<Level>,
     pub collections: Vec<Collection>,
+}
+
+/// A release as the cluster level orders it: its `major.minor.patch`, and nothing after. So
+/// `0.0.3-dev` and `0.0.3` are one level, above `0.0.2` and below `0.0.4-dev`: the builds of a
+/// version, before its tag and after, make one cluster (clustering design section 13.5). A
+/// triple, which never changes shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Level(pub u64, pub u64, pub u64);
+
+impl Level {
+    /// The first level: 0.0.3, the release that adds the cluster level. A Node of an earlier
+    /// release reads neither the level nor the change that raises it, so none is below it.
+    pub const FIRST: Level = Level(0, 0, 3);
+
+    /// The level of `release`, a version as `thoth-server`'s ([`RELEASE`]); `None` for one that
+    /// is not `major.minor.patch` with an optional `-` or `+` suffix, which is then below every
+    /// level, as a release not recorded is.
+    pub fn of(release: &str) -> Option<Level> {
+        let numbers = release.split(['-', '+']).next()?;
+        let mut parts = numbers.split('.').map(|part| part.parse::<u64>().ok());
+        let level = Level(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(level)
+    }
+}
+
+impl Display for Level {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
 }
 
 /// The voter count of a cluster no operator set one for.
@@ -100,6 +136,7 @@ impl Default for Catalog {
             voter_count: VOTER_COUNT,
             removed: BTreeSet::new(),
             moves_between: BTreeSet::new(),
+            level: None,
             collections: Vec::new(),
         }
     }
@@ -151,6 +188,15 @@ pub enum NodeState {
 
 /// A change to the Catalog: one entry of its Raft log, checked against the Catalog it is
 /// applied to.
+///
+/// **Adding a variant**, or a field whose loss changes what a Node does: a Node of an earlier
+/// release cannot read it, receives no entry after it, and does not start while its `raft-log`
+/// holds it (clustering design section 13.5). So propose it only once every Node runs the
+/// release that adds it, which the cluster level says: name that release as a [`Level`], and
+/// refuse the call that would propose the change unless [`Catalog::at_least`] holds for it, as
+/// `if !catalog.at_least(Level(0, 0, 3)) { refuse }`. The same check comes before a new variant
+/// of anything else Nodes send each other or store. Every Node must still apply the variant
+/// alike, and its encoding joins its release's directory of fixtures (`compat.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
     /// A new Collection, its version, field ids and Placement set when applied. Refused if its
@@ -256,6 +302,14 @@ pub enum Change {
     /// design section 13.5). An allowance held already makes no version. Refused for a release
     /// that is empty, or the same twice.
     AllowMovesBetween { releases: [String; 2] },
+    /// Raises the cluster level to `level` ([`Catalog::level`]), proposed by the Leader, by
+    /// itself, once every Node records a release at or above it ([`Catalog::level_due`]): new in
+    /// 0.0.3, so never proposed while a Node of an earlier release would have to read it. A
+    /// level at or below the one held makes no version, so the level never goes down. Refused,
+    /// changing nothing, while a Node records an earlier release, or none: one recorded since
+    /// the Leader read its Catalog. The one a Node makes as it starts its cluster, at version 0,
+    /// makes no version either: a new Server's Catalog stays at version 0.
+    RaiseLevel { level: Level },
 }
 
 /// openraft logs a change by it.
@@ -304,6 +358,7 @@ impl Display for Change {
             Change::AllowMovesBetween { releases: [a, b] } => {
                 write!(f, "Moves allowed between releases {a} and {b}")
             }
+            Change::RaiseLevel { level } => write!(f, "cluster level {level}"),
         }
     }
 }
@@ -929,9 +984,59 @@ impl Catalog {
                     return Ok(self.version);
                 }
             }
+            Change::RaiseLevel { level } => {
+                if Some(level) <= self.level {
+                    return Ok(self.version);
+                }
+                let mut nodes = self.nodes.iter();
+                if let Some(why) =
+                    nodes.find_map(|(id, n)| earlier(*id, n.addr.release.as_deref(), level))
+                {
+                    return Err(format!("{why}: the cluster level is not raised to {level}"));
+                }
+                self.level = Some(level);
+                // Raised by a Node as it starts its cluster, before any change: its Catalog
+                // stays at version 0, by which `deploy/kubernetes/cluster/join.sh` tells a new
+                // Server from a member.
+                if self.version == 0 {
+                    return Ok(0);
+                }
+            }
         }
         self.version = version;
         Ok(version)
+    }
+
+    /// Whether every Node of the cluster runs the release `level` or a later one: the release
+    /// gate (clustering design section 13.5). Whatever a Node of an earlier release cannot read
+    /// (a new variant of a [`Change`], of a message or of a shard op, a new record kind, a field
+    /// whose loss changes what a Node does) is proposed, set or sent only where this holds for
+    /// the release that adds it. A Catalog a Node holds may be behind the cluster's, and the
+    /// level only rises: where it holds here, it holds in the cluster.
+    pub fn at_least(&self, level: Level) -> bool {
+        self.level >= Some(level)
+    }
+
+    /// The level the Leader, itself running `release`, raises the cluster to, if any: the
+    /// earliest release the Nodes record, or its own if that is earlier, when above the level
+    /// held. None while a Node records no release, or one that is not a version; and none below
+    /// [`Level::FIRST`], as a Node of an earlier release does not read the change.
+    pub fn level_due(&self, release: &str) -> Option<Level> {
+        let recorded = |n: &NodeRecord| n.addr.release.as_deref().and_then(Level::of);
+        let earliest = self.nodes.values().map(recorded).min()??;
+        let due = earliest.min(Level::of(release)?);
+        (due >= Level::FIRST && Some(due) > self.level).then_some(due)
+    }
+
+    /// Why the Node `node`, running `release`, neither joins the cluster nor is recorded at its
+    /// start, if it is not: its release is earlier than the cluster level, not recorded, or not
+    /// a version. Never before a level is set.
+    pub fn refuses_release(&self, node: Uuid, release: Option<&str>) -> Option<String> {
+        let level = self.level?;
+        let why = earlier(node, release, level)?;
+        Some(format!(
+            "{why}, the cluster level: start it on release {level} or a later one"
+        ))
     }
 
     /// Why a Move between the Nodes `source` and `destination` is refused, if it is: either
@@ -1102,6 +1207,16 @@ impl Catalog {
         let waiting = joined(false).take(seats.saturating_sub(voters));
         joined(true).take(seats).chain(waiting).collect()
     }
+}
+
+/// That the Node `node`, running `release`, runs a release earlier than `level`, if it does: a
+/// release not recorded, or one that is not a version, is earlier than every level.
+fn earlier(node: Uuid, release: Option<&str>, level: Level) -> Option<String> {
+    if release.and_then(Level::of) >= Some(level) {
+        return None;
+    }
+    let runs = release.map_or("a release not recorded".into(), |r| format!("release {r}"));
+    Some(format!("Node {node} runs {runs}, earlier than {level}"))
 }
 
 /// The rule for a Collection's name and a Tenant's: lowercase letters, digits, `-` and `_`, at
@@ -1637,16 +1752,31 @@ impl CatalogStore {
                 let purged = wait.metrics(|m| m.purged.is_some(), "purge").await;
                 purged.map_err(raft_error)?;
             }
+            // A Node that leads, as a cluster of one does at once, starts at the cluster level
+            // it raises (`raft::seat_voters`): before any other change, so that a new Server's
+            // Catalog is at version 0 with its level set.
+            let due = || {
+                let leads = {
+                    let metrics = raft.metrics();
+                    let m = metrics.borrow_watched();
+                    m.current_leader == Some(m.id)
+                };
+                leads && self.snapshot().level_due(RELEASE).is_some()
+            };
+            while due() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
             Ok(())
         })
     }
 
-    /// Has the Leader record this Node at its addresses when its membership holds others, as
-    /// after a restart on a new port: a [`raft::Join`] of a member, one Catalog change, asked of
-    /// this Node, which records it if it leads or passes it to the Leader it knows, then of each
-    /// Node its membership lists, until one answers or `deadline`. Not recorded (no Leader
-    /// answers, or another Node holds the address), the addresses stay as they were, which fails
-    /// no start: the Leader does not reach the Node then, which starts on the Catalog it applied.
+    /// Has the Leader record this Node at its addresses and release when its membership holds
+    /// others, as after a restart on a new port or an upgrade: a [`raft::Join`] of a member, one
+    /// Catalog change, asked of this Node, which records it if it leads or passes it to the
+    /// Leader it knows, then of each Node its membership lists, until one answers or `deadline`.
+    /// Not recorded (no Leader answers, another Node holds the address, or the release is
+    /// earlier than the cluster level, [`Catalog::refuses_release`]), they stay as they were,
+    /// which fails no start: the Node logs the refusal and starts on the Catalog it applied.
     async fn record_address(&self, raft: &Raft, deadline: tokio::time::Instant) {
         let (id, addr) = (self.local.id.as_u128(), &self.local.addr);
         let membership = raft.metrics().borrow_watched().membership_config.clone();
@@ -1686,7 +1816,9 @@ impl CatalogStore {
         let cluster = addr.cluster.as_deref().unwrap_or_default();
         match tokio::time::timeout_at(deadline, asked).await {
             Ok(Ok(())) => tracing::info!(cluster, "the Node's new cluster address is recorded"),
-            Ok(Err(why)) => tracing::warn!(cluster, why, "the Node's new address is refused"),
+            Ok(Err(why)) => {
+                tracing::warn!(cluster, why, "the Node's new address or release is refused")
+            }
             Err(_) => tracing::warn!(cluster, "no Leader recorded the Node's new address"),
         }
     }
@@ -2782,6 +2914,154 @@ mod tests {
             let refused = catalog.apply(Change::AllowMovesBetween { releases });
             assert!(refused.is_err(), "{a:?} and {b:?}");
             assert_eq!(catalog, unchanged);
+        }
+    }
+
+    /// A Catalog of the Nodes 1, 2, ..., each recording its release of `releases`.
+    fn recording(releases: &[Option<&str>]) -> Catalog {
+        let node = |(i, release): (usize, &Option<&str>)| {
+            let addr = NodeAddr {
+                release: release.map(str::to_owned),
+                ..Default::default()
+            };
+            let record = NodeRecord {
+                addr,
+                state: NodeState::Active,
+                voter: true,
+                joined: 0,
+            };
+            (Uuid::from_u128(i as u128 + 1), record)
+        };
+        Catalog {
+            nodes: releases.iter().enumerate().map(node).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_release_s_level_is_its_major_minor_and_patch_and_what_is_not_a_version_has_none() {
+        let of = Level::of;
+        assert_eq!(of("0.0.3"), Some(Level(0, 0, 3)));
+        // A build of a version, before its tag or with build metadata, is of its level.
+        for build in ["0.0.3-dev", "0.0.3-rc.1", "0.0.3+abc.1", "0.0.3-dev+abc"] {
+            assert_eq!(of(build), of("0.0.3"), "{build}");
+        }
+        assert!(of("0.0.2") < of("0.0.3-dev") && of("0.0.3") < of("0.0.4-dev"));
+        // By number, not by text.
+        assert!(of("0.0.10") > of("0.0.9") && of("0.1.0") > of("0.0.99"));
+        assert!(of("1.0.0") > of("0.99.99"));
+        for not in [
+            "", "0.0", "0.0.3.1", "0.0.x", "v0.0.3", "0..3", "-dev", "0.0.-3", "latest",
+        ] {
+            assert_eq!(of(not), None, "{not:?}");
+        }
+        assert_eq!(Level(0, 0, 3).to_string(), "0.0.3");
+        // This release has a level, at or above the first.
+        assert!(of(RELEASE) >= Some(Level::FIRST), "{RELEASE}");
+    }
+
+    #[test]
+    fn the_cluster_level_is_due_once_every_node_records_a_release_at_or_above_it_never_above_the_leader_s(
+    ) {
+        let due = |releases: &[Option<&str>], leader| recording(releases).level_due(leader);
+        let third = Some(Level(0, 0, 3));
+        // Every Node of one release, or of builds of it.
+        assert_eq!(due(&[Some("0.0.3"), Some("0.0.3")], "0.0.3"), third);
+        assert_eq!(due(&[Some("0.0.3-dev"), Some("0.0.3")], "0.0.3-dev"), third);
+        // The earliest release recorded.
+        let mixed = [Some("0.0.4"), Some("0.0.3"), Some("0.0.5")];
+        assert_eq!(due(&mixed, "0.0.5"), third);
+        // None while a Node records an earlier release than the first with a level, which does
+        // not read the change, no release, or one that is not a version; nor with no Node.
+        for below in [Some("0.0.2"), None, Some("latest")] {
+            assert_eq!(due(&[Some("0.0.3"), below], "0.0.3"), None, "{below:?}");
+        }
+        assert_eq!(due(&[Some("0.0.2"), Some("0.0.2")], "0.0.3"), None);
+        assert_eq!(due(&[], "0.0.3"), None);
+        // Never above the release the Leader runs, whatever the Catalog records of it: one gone
+        // back to 0.0.3 leaves the level there, and its own going back possible.
+        let later = [Some("0.0.4"), Some("0.0.4")];
+        assert_eq!(due(&later, "0.0.3"), third);
+        assert_eq!(due(&later, "0.0.4"), Some(Level(0, 0, 4)));
+        assert_eq!(due(&later, "latest"), None);
+        // Not the level held, nor one below it.
+        let mut held = recording(&mixed);
+        held.level = third;
+        assert_eq!(held.level_due("0.0.5"), None);
+        held.level = Some(Level(0, 0, 4));
+        assert_eq!(held.level_due("0.0.5"), None);
+    }
+
+    #[test]
+    fn a_raise_of_the_cluster_level_is_one_version_never_lowers_it_and_is_refused_while_a_node_is_below_it(
+    ) {
+        let raise = |level| Change::RaiseLevel { level };
+        let second = Uuid::from_u128(2);
+        let mut catalog = recording(&[Some("0.0.4"), Some("0.0.3-dev")]);
+        assert_eq!(catalog.apply(Change::VoterCount(5)), Ok(1));
+        assert!(!catalog.at_least(Level::FIRST), "no level yet");
+        // Refused, changing nothing, while a Node records an earlier release, none, or one that
+        // is not a version: as one recorded after the Leader read its Catalog.
+        for (release, level, named) in [
+            (Some("0.0.3-dev"), Level(0, 0, 4), "release 0.0.3-dev"),
+            (None, Level(0, 0, 3), "a release not recorded"),
+            (Some("latest"), Level(0, 0, 3), "release latest"),
+        ] {
+            let mut below = catalog.clone();
+            below.nodes.get_mut(&second).unwrap().addr.release = release.map(str::to_owned);
+            let unchanged = below.clone();
+            let refused = below.apply(raise(level)).unwrap_err();
+            let named = format!("Node {second} runs {named}, earlier than {level}");
+            assert!(refused.contains(&named), "{refused}");
+            assert_eq!(below, unchanged);
+        }
+        // Raised: one version, and every release up to it has its gate open.
+        assert_eq!(catalog.apply(raise(Level(0, 0, 3))), Ok(2));
+        assert_eq!((catalog.level, catalog.version), (Some(Level(0, 0, 3)), 2));
+        assert!(catalog.at_least(Level(0, 0, 3)) && catalog.at_least(Level(0, 0, 2)));
+        assert!(!catalog.at_least(Level(0, 0, 4)));
+        // Applied again, as proposed by two Leaders, or to an earlier level: no version, and
+        // the level is not lowered.
+        let raised = catalog.clone();
+        assert_eq!(catalog.apply(raise(Level(0, 0, 3))), Ok(2));
+        assert_eq!(catalog.apply(raise(Level(0, 0, 2))), Ok(2));
+        assert_eq!(catalog, raised);
+        // Once the last Node records the next release, raised to it, one version more.
+        catalog.nodes.get_mut(&second).unwrap().addr.release = Some("0.0.4".into());
+        assert_eq!(catalog.apply(raise(Level(0, 0, 4))), Ok(3));
+        assert!(catalog.at_least(Level(0, 0, 4)));
+    }
+
+    #[test]
+    fn the_level_a_node_raises_as_it_starts_its_cluster_leaves_its_catalog_at_version_0() {
+        let mut catalog = recording(&[Some(RELEASE)]);
+        let level = catalog.level_due(RELEASE).unwrap();
+        assert_eq!(catalog.apply(Change::RaiseLevel { level }), Ok(0));
+        assert_eq!((catalog.level, catalog.version), (Some(level), 0));
+        assert_eq!(catalog.level_due(RELEASE), None);
+        assert_eq!(catalog.apply(creating(collection("a"))), Ok(1));
+    }
+
+    #[test]
+    fn a_node_of_a_release_earlier_than_the_cluster_level_is_refused_naming_both_and_none_before_a_level(
+    ) {
+        let node = Uuid::from_u128(7);
+        let mut catalog = Catalog::default();
+        for release in [None, Some("0.0.2"), Some("latest")] {
+            assert_eq!(catalog.refuses_release(node, release), None, "no level");
+        }
+        catalog.level = Some(Level(0, 0, 3));
+        for (release, named) in [
+            (Some("0.0.2"), "release 0.0.2"),
+            (None, "a release not recorded"),
+            (Some("latest"), "release latest"),
+        ] {
+            let refused = catalog.refuses_release(node, release).unwrap();
+            let named = format!("Node {node} runs {named}, earlier than 0.0.3, the cluster level");
+            assert!(refused.contains(&named), "{refused}");
+        }
+        for release in ["0.0.3", "0.0.3-dev", "0.0.4-dev", "1.0.0"] {
+            assert_eq!(catalog.refuses_release(node, Some(release)), None);
         }
     }
 

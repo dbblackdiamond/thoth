@@ -4,11 +4,13 @@
 //! in `tests/fixtures/v0.0.2`. Each test reads its files back and compares what it decodes with
 //! the values below. A later release keeps the files unchanged, and these values as they are,
 //! its new fields at their defaults: so it proves it still reads what a Node of v0.0.2 sends and
-//! leaves behind. It adds a directory of its own for its own encodings.
+//! leaves behind. It adds a directory of its own for its own encodings: `tests/fixtures/v0.0.3`
+//! holds what 0.0.3 adds, the change that raises the cluster level and a Catalog holding one.
 //!
 //! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
 //! values until v0.0.2 shipped. It now fails, writing nothing: a released version's fixtures are
-//! frozen, and a new release writes a directory of its own.
+//! frozen, and a new release writes a directory of its own, as `THOTH_WRITE_FIXTURES=0.0.3`
+//! writes 0.0.3's until it ships.
 use crate::catalog::join::Joining;
 use crate::catalog::*;
 use crate::coordinator::ApiError;
@@ -76,8 +78,26 @@ const FILES: [&str; 15] = [
     "transport-refusal.cbor",
 ];
 
+/// Where 0.0.3's own fixtures are, under the crate: the encodings it adds to v0.0.2's, by the
+/// same rules. Not released yet: `THOTH_WRITE_FIXTURES=0.0.3 cargo test -p thoth-server --lib
+/// compat` writes them from the values below, and reads v0.0.2's as ever. Once 0.0.3 is tagged
+/// they are frozen as v0.0.2's are: [`writing_0_0_3`] then refuses as [`writing`] does.
+const FIXTURES_0_0_3: &str = "tests/fixtures/v0.0.3";
+
+/// Every file of [`FIXTURES_0_0_3`], each read by a test below.
+const FILES_0_0_3: [&str; 2] = ["data/raft-log", "data/raft-snapshot"];
+
 fn dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURES)
+    fixtures(FIXTURES)
+}
+
+fn fixtures(of: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(of)
+}
+
+/// Whether to write 0.0.3's fixtures rather than read them.
+fn writing_0_0_3() -> bool {
+    std::env::var_os("THOTH_WRITE_FIXTURES").is_some_and(|v| v == "0.0.3")
 }
 
 /// Whether to write the fixtures rather than read them: never, since v0.0.2 is released.
@@ -117,8 +137,18 @@ fn message<T: Serialize + DeserializeOwned>(name: &str, expected: &T) {
 /// Reads `name`, a file of a data directory, through the Node's own read of it, and checks it
 /// decodes to `expected`.
 fn file<T: Serialize + DeserializeOwned>(name: &str, expected: &T) {
-    let data = dir().join("data");
-    if writing() {
+    file_in(&dir(), writing(), name, expected)
+}
+
+/// [`file`], of the fixtures in `fixtures`, written first when `write`.
+fn file_in<T: Serialize + DeserializeOwned>(
+    fixtures: &std::path::Path,
+    write: bool,
+    name: &str,
+    expected: &T,
+) {
+    let data = fixtures.join("data");
+    if write {
         std::fs::create_dir_all(&data).unwrap();
         raft::save(&RealFs, &data, (name, "fixture"), expected).unwrap();
     }
@@ -357,6 +387,8 @@ fn catalog() -> Catalog {
         voter_count: 3,
         removed: BTreeSet::from([node(5)]),
         moves_between: BTreeSet::from([["0.0.2".into(), "0.0.3".into()]]),
+        // v0.0.2 holds no cluster level.
+        level: None,
         collections: vec![collection(), dropping()],
     }
 }
@@ -448,6 +480,42 @@ fn changes() -> Vec<Change> {
             releases: ["0.0.2".into(), "0.0.3".into()],
         },
     ]
+}
+
+/// The Catalog changes 0.0.3 adds to v0.0.2's.
+fn changes_0_0_3() -> Vec<Change> {
+    vec![Change::RaiseLevel {
+        level: Level(0, 0, 3),
+    }]
+}
+
+/// A `raft-log` holding each of [`changes_0_0_3`].
+fn log_0_0_3() -> Log {
+    let entry = |(i, change)| EntryOf::<Types> {
+        log_id: log_id(4, 60 + i as u64),
+        payload: EntryPayload::Normal(change),
+    };
+    Log {
+        vote: Some(VoteOf::<Types>::new_committed(4, id(1))),
+        purged: Some(log_id(3, 59)),
+        entries: (changes_0_0_3().into_iter().enumerate())
+            .map(entry)
+            .map(|e| (e.log_id.index(), e))
+            .collect(),
+    }
+}
+
+/// [`applied`] once every Node runs 0.0.3 and the Leader raised the cluster level.
+fn applied_0_0_3() -> Applied {
+    let mut catalog = catalog();
+    for node in catalog.nodes.values_mut() {
+        node.addr.release = Some("0.0.3".into());
+    }
+    catalog.level = Some(Level(0, 0, 3));
+    Applied {
+        catalog: Arc::new(catalog),
+        ..applied()
+    }
 }
 
 /// A log entry of each kind, every change among them, from index `first`.
@@ -1148,21 +1216,26 @@ fn file_copy() -> FileCopy {
 
 #[test]
 fn every_fixture_file_is_read_by_a_test() {
-    if writing() {
+    if writing() || writing_0_0_3() {
         return; // The other tests write them meanwhile.
     }
-    let mut found = Vec::new();
-    for entry in walk(&dir()) {
-        let name = entry
-            .strip_prefix(dir())
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned();
-        found.push(name.replace('\\', "/"));
+    for (dir, files) in [
+        (dir(), &FILES[..]),
+        (fixtures(FIXTURES_0_0_3), &FILES_0_0_3[..]),
+    ] {
+        let mut found = Vec::new();
+        for entry in walk(&dir) {
+            let name = entry
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            found.push(name.replace('\\', "/"));
+        }
+        found.sort();
+        assert_eq!(found, files);
     }
-    found.sort();
-    assert_eq!(found, FILES);
 }
 
 fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -1189,6 +1262,30 @@ fn a_v0_0_2_data_directory_s_cluster_files_still_read() {
     );
     file("raft-log", &log());
     file("raft-snapshot", &applied());
+}
+
+/// v0.0.2 holds no cluster level: its Catalog reads with none, under which no Node is refused
+/// for its release, no release's gate is open, and a Leader raises nothing while a Node of
+/// v0.0.2, which does not read the change, is recorded.
+#[test]
+fn a_v0_0_2_catalog_reads_with_no_cluster_level_and_refuses_no_node_for_its_release() {
+    let read: Option<Applied> = raft::load(&RealFs, &dir().join("data"), "raft-snapshot").unwrap();
+    let catalog = read.unwrap().catalog;
+    assert_eq!(catalog.level, None);
+    assert!(!catalog.at_least(Level::FIRST));
+    for release in [None, Some("0.0.1"), Some("0.0.2"), Some("not a version")] {
+        assert_eq!(catalog.refuses_release(node(9), release), None);
+    }
+    assert_eq!(catalog.level_due(RELEASE), None);
+}
+
+/// What 0.0.3 adds to a data directory's cluster files: the change that raises the cluster
+/// level, in a `raft-log`, and a Catalog holding a level, in a `raft-snapshot`.
+#[test]
+fn a_0_0_3_data_directory_s_cluster_files_still_read() {
+    let (fixtures, write) = (fixtures(FIXTURES_0_0_3), writing_0_0_3());
+    file_in(&fixtures, write, "raft-log", &log_0_0_3());
+    file_in(&fixtures, write, "raft-snapshot", &applied_0_0_3());
 }
 
 #[test]
@@ -1296,6 +1393,15 @@ fn a_later_release_s_messages_and_files_with_fields_this_one_does_not_know_still
         "an allowance of Moves",
         &allow,
         &["Change/change/AllowMovesBetween"],
+    );
+    let raise = Message::Change {
+        from: id(2),
+        change: changes_0_0_3().pop().unwrap(),
+    };
+    tolerates(
+        "a raise of the cluster level",
+        &raise,
+        &["Change/change/RaiseLevel"],
     );
     tolerates("an unseat", unseat, &["Unseat", "Unseat/unseat"]);
     tolerates("a promise", promise, &["Promise", "Promise/ask"]);

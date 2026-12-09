@@ -9,6 +9,7 @@ use common::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
@@ -16,12 +17,12 @@ use thoth_engine::telemetry::Telemetry;
 use thoth_server::admin;
 use thoth_server::catalog::{
     shard_ranges, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
-    CollectionState, NodeAddr,
+    CollectionState, Level, NodeAddr, RELEASE,
 };
 use thoth_server::config::Config;
 use thoth_server::coordinator::Coordinator;
 use thoth_server::raft::{ask, Join, JoinAnswer};
-use thoth_server::transport::{Faults, InMemoryNetwork};
+use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
@@ -587,13 +588,18 @@ fn voters_of(catalog: &Catalog) -> usize {
 
 /// Waits until `stores` hold the same Catalog, `voters` of its Nodes voting, and returns it.
 fn settled(stores: &[&CatalogStore], voters: usize) -> Arc<Catalog> {
+    once(stores, |catalog| voters_of(catalog) == voters)
+}
+
+/// Waits until `stores` hold the same Catalog and `holds` is true of it, and returns it.
+fn once(stores: &[&CatalogStore], holds: impl Fn(&Catalog) -> bool) -> Arc<Catalog> {
     let start = Instant::now();
     loop {
         let read: Vec<Arc<Catalog>> = stores.iter().map(|s| s.snapshot()).collect();
-        if read.iter().all(|c| *c == read[0]) && voters_of(&read[0]) == voters {
+        if read.iter().all(|c| *c == read[0]) && holds(&read[0]) {
             return Arc::clone(&read[0]);
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "{read:#?}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{read:#?}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -1318,4 +1324,248 @@ fn a_removed_node_restarted_on_its_data_directory_has_what_it_asks_of_the_leader
     c.join(&address(&a)).unwrap();
     c.commit(create("articles")).unwrap();
     assert_eq!(agree(&a, &c).collections.len(), 2);
+}
+
+// The release gate (clustering design section 13.5): the cluster level, the earliest release
+// every Node runs, which the Leader raises by itself.
+
+/// [`store`], its Node running `release`, as it records it.
+fn store_of(dir: &Path, network: &Arc<InMemoryNetwork>, release: &str) -> CatalogStore {
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    let cluster = Cluster {
+        network: network.keyed(key),
+        key,
+        offers: Arc::default(),
+    };
+    let addr = NodeAddr {
+        release: Some(release.into()),
+        ..Default::default()
+    };
+    CatalogStore::open(Arc::new(RealFs), dir, addr, cluster).unwrap()
+}
+
+/// Asks the Node at `to` to record the member `id`, reached at `address`, as running `release`:
+/// the join its start on that release sends. The cluster's answer, once it is not "not now".
+fn record_release(
+    network: &Arc<InMemoryNetwork>,
+    to: &str,
+    (id, address): (Uuid, &str),
+    release: &str,
+) -> JoinAnswer {
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    let transport = network.keyed(key).transport("a test");
+    let join = Join {
+        id: id.as_u128(),
+        addr: NodeAddr {
+            cluster: Some(address.into()),
+            release: Some(release.into()),
+            ..Default::default()
+        },
+        add: true,
+        forwarded: false,
+    };
+    let start = Instant::now();
+    loop {
+        match runtime().block_on(ask(&*transport, to, &join)) {
+            JoinAnswer::Retry(why) => {
+                assert!(start.elapsed() < Duration::from_secs(10), "{why}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            answer => return answer,
+        }
+    }
+}
+
+#[test]
+fn a_node_starts_its_cluster_at_its_release_s_level_at_version_0_and_a_restart_keeps_it() {
+    let network = network();
+    let dir = tempfile::tempdir().unwrap();
+    let level = Level::of(RELEASE);
+    let a = store_of(dir.path(), &network, RELEASE);
+    // Raised by the Node itself, before any change, which counts from 0 as before.
+    let started = a.snapshot();
+    assert_eq!((started.level, started.version), (level, 0));
+    assert!(started.at_least(Level::FIRST));
+    assert_eq!(a.commit(create("notes")).unwrap(), 1);
+    let before = a.snapshot();
+    drop(a);
+    // Raised once: the restart finds it, and changes nothing.
+    let a = store_of(dir.path(), &network, RELEASE);
+    assert_eq!(a.snapshot(), before);
+    assert_eq!(a.commit(create("articles")).unwrap(), 2);
+    assert_eq!(a.snapshot().level, level);
+}
+
+#[test]
+fn a_cluster_of_one_upgraded_from_v0_0_2_records_its_release_then_raises_its_level() {
+    let network = network();
+    let dir = tempfile::tempdir().unwrap();
+    // A Node of v0.0.2, which has no cluster level, and whose Catalog holds none.
+    let a = store_of(dir.path(), &network, "0.0.2");
+    assert_eq!(a.commit(create("notes")).unwrap(), 1);
+    assert_eq!(a.snapshot().level, None);
+    drop(a);
+    // Restarted on this release: recorded at it, then the level raised, a version each, by the
+    // time it serves.
+    let a = store_of(dir.path(), &network, RELEASE);
+    let upgraded = a.snapshot();
+    assert_eq!((upgraded.level, upgraded.version), (Level::of(RELEASE), 3));
+    drop(a);
+    let a = store_of(dir.path(), &network, RELEASE);
+    assert_eq!(a.snapshot(), upgraded);
+}
+
+#[test]
+fn a_rolling_upgrade_raises_the_cluster_level_once_its_last_node_records_the_release() {
+    let network = network();
+    let dirs = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
+    let mut stores = (dirs.each_ref()).map(|dir| Some(store_of(dir.path(), &network, "0.0.2")));
+    let ids = (stores.each_ref()).map(|s| address(s.as_ref().unwrap()).parse::<Uuid>().unwrap());
+    for store in stores[1..].iter().flatten() {
+        store.join(&ids[0].to_string()).unwrap();
+    }
+    let before = settled(&stores.iter().flatten().collect::<Vec<_>>(), 3);
+    assert_eq!(before.level, None);
+    // One Node at a time restarts on this release, the Node that started the cluster last: its
+    // start has the Leader record it there, one version. While a Node of v0.0.2 is recorded,
+    // the level is not raised.
+    for (upgraded, i) in [1, 2, 0].into_iter().enumerate() {
+        stores[i] = None;
+        stores[i] = Some(store_of(dirs[i].path(), &network, RELEASE));
+        let all: Vec<&CatalogStore> = stores.iter().flatten().collect();
+        let last = upgraded == 2;
+        let recorded = once(&all, |c| {
+            c.nodes[&ids[i]].addr.release.as_deref() == Some(RELEASE) && c.level.is_some() == last
+        });
+        if !last {
+            std::thread::sleep(Duration::from_millis(300));
+            let catalog = once(&all, |_| true);
+            let version = before.version + upgraded as u64 + 1;
+            assert_eq!((catalog.level, catalog.version), (None, version));
+            continue;
+        }
+        // Once the last Node is recorded, whichever Node leads raises it: one version more.
+        let version = before.version + 3 + 1;
+        assert_eq!(
+            (recorded.level, recorded.version),
+            (Level::of(RELEASE), version)
+        );
+    }
+}
+
+#[test]
+fn a_new_leader_raises_the_cluster_level_the_leader_before_it_did_not() {
+    let network = network();
+    let dirs = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
+    let [a, b, c] = (dirs.each_ref()).map(|dir| store_of(dir.path(), &network, "0.0.2"));
+    let addresses = [&a, &b, &c].map(address);
+    for joining in [&b, &c] {
+        joining.join(&addresses[0]).unwrap();
+    }
+    let before = settled(&[&a, &b, &c], 3);
+    // While `held`, no Node takes a raise of the level from another: the Leader appends it
+    // once every Node is recorded at this release, and never commits it, as one stopped there.
+    let held = Arc::new(AtomicBool::new(true));
+    for address in &addresses {
+        let held = Arc::clone(&held);
+        network.wrap(address, |handler| -> Handler {
+            Arc::new(move |request: Vec<u8>| {
+                let raise = request.windows(10).any(|bytes| bytes == b"RaiseLevel");
+                if !(raise && held.load(Ordering::SeqCst)) {
+                    return handler(request);
+                }
+                let refused: Result<(), String> = Err("held by the test".into());
+                let mut answer = Vec::new();
+                ciborium::into_writer(&refused, &mut answer).unwrap();
+                Box::pin(async move { answer })
+            })
+        });
+    }
+    // Each Node is recorded at this release, as its start on it has the Leader record it.
+    for address in &addresses {
+        let node = (address.parse().unwrap(), address.as_str());
+        let answer = record_release(&network, &addresses[0], node, RELEASE);
+        assert_eq!(answer, JoinAnswer::Member);
+    }
+    let upgraded = |c: &Catalog| {
+        let mut releases = c.nodes.values().map(|n| n.addr.release.as_deref());
+        releases.all(|release| release == Some(RELEASE))
+    };
+    once(&[&a, &b, &c], upgraded);
+    std::thread::sleep(Duration::from_millis(500));
+    let recorded = once(&[&a, &b, &c], upgraded);
+    assert_eq!(
+        (recorded.level, recorded.version),
+        (None, before.version + 3)
+    );
+    // The Node that started the cluster stops. The Node that leads after it finds every Node
+    // at this release, and raises the level: one version.
+    drop(a);
+    held.store(false, Ordering::SeqCst);
+    let raised = once(&[&b, &c], |c| c.level.is_some());
+    assert_eq!(
+        (raised.level, raised.version),
+        (Level::of(RELEASE), recorded.version + 1)
+    );
+}
+
+#[test]
+fn once_the_cluster_level_is_raised_a_node_of_an_earlier_release_neither_joins_nor_is_recorded_at_its_start(
+) {
+    let network = network();
+    let dirs = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
+    let a = store_of(dirs[0].path(), &network, RELEASE);
+    let b = store_of(dirs[1].path(), &network, RELEASE);
+    let (a_address, b_address) = (address(&a), address(&b));
+    b.join(&a_address).unwrap();
+    let before = agree(&a, &b);
+    let level = before.level.unwrap();
+    let earlier =
+        |id: Uuid| format!("Node {id} runs release 0.0.2, earlier than {level}, the cluster level");
+    // A Node of v0.0.2 asks to join, through the Leader or through B, which does not lead: it
+    // is refused from its first ask, which drops nothing, the answer naming its release and the
+    // level. Nothing changes, on either side.
+    let c = store_of(dirs[2].path(), &network, "0.0.2");
+    let alone = c.snapshot();
+    let c_id = *alone.nodes.keys().next().unwrap();
+    for through in [&a_address, &b_address] {
+        let refused = c.join(through);
+        let named =
+            matches!(&refused, Err(CatalogError::JoinRefused(why)) if why.contains(&earlier(c_id)));
+        assert!(named, "{refused:?}");
+    }
+    assert_eq!((a.snapshot(), c.snapshot()), (before.clone(), alone));
+    // B restarts on v0.0.2: the Leader refuses to record it there, naming both, and B, which
+    // starts all the same, stays recorded at the release it ran. Nothing changes.
+    let b_id: Uuid = b_address.parse().unwrap();
+    drop(b);
+    let b = store_of(dirs[1].path(), &network, "0.0.2");
+    let answer = record_release(&network, &a_address, (b_id, &b_address), "0.0.2");
+    let named = matches!(&answer, JoinAnswer::Refused(why) if why.contains(&earlier(b_id)));
+    assert!(named, "{answer:?}");
+    assert_eq!(agree(&a, &b), before);
+    // On this release again, each is taken: B as it is recorded, and C joins.
+    drop((b, c));
+    let b = store_of(dirs[1].path(), &network, RELEASE);
+    let c = store_of(dirs[2].path(), &network, RELEASE);
+    c.join(&a_address).unwrap();
+    let joined = once(&[&a, &b, &c], |catalog| catalog.nodes.contains_key(&c_id));
+    assert_eq!(joined.level, Some(level));
+    assert_eq!(joined.nodes[&b_id].addr, before.nodes[&b_id].addr);
+}
+
+#[test]
+fn the_node_listing_shows_the_cluster_level() {
+    let network = network();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node(dir.path(), &network, Some(CLUSTER_KEY));
+    runtime().block_on(async {
+        // A new Server: its level set, its Catalog at version 0, which stays a number.
+        let listing = nodes(&a).await;
+        let level = Level::of(RELEASE).unwrap().to_string();
+        assert_eq!(listing["level"], level, "{listing}");
+        assert_eq!(listing["version"], 0, "{listing}");
+        assert_eq!(listing["nodes"][0]["release"], RELEASE, "{listing}");
+        assert!(listing["nodes"][0]["cluster"].is_string(), "{listing}");
+    });
 }
