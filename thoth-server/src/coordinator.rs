@@ -176,8 +176,8 @@ pub enum Stop {
     Terminated,
     /// A Shard failed at run time and must be reopened, which the Server does not do in place.
     ShardFailed,
-    /// The Node cannot follow its Catalog any more, and why: its Leader sends it an entry its
-    /// release cannot read ([`CatalogStore::cannot_follow`]).
+    /// The Node cannot follow its Catalog any more, and why: its Leader sends it an entry or a
+    /// snapshot its release cannot read ([`CatalogStore::cannot_follow`]).
     CannotFollow(String),
     /// The Node applied a cluster level above the release it runs, why
     /// ([`crate::catalog::Catalog::refuses_release`]): it stops as its start would refuse it.

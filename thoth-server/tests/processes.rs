@@ -397,6 +397,87 @@ fn a_server_whose_catalog_holds_a_cluster_level_above_its_release_exits_saying_w
 }
 
 #[test]
+fn a_server_whose_leader_sends_it_an_entry_its_release_cannot_read_exits_saying_why() {
+    use ciborium::Value as Cbor;
+    let member = |value: &Cbor, key: &str| {
+        let map = value.as_map().unwrap();
+        map.iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .unwrap()
+            .1
+            .clone()
+    };
+    // A cluster of one, its own Leader, sent the append a Leader of a later release sends: in
+    // that Leader's term, the vote its `raft-log` holds, its next entry a change this release
+    // does not know.
+    let [mut a] = start([CLUSTER_KEY]);
+    let bytes = std::fs::read(a.dir.as_ref().unwrap().path().join("raft-log")).unwrap();
+    let log: Cbor = ciborium::from_reader(&bytes[4..]).unwrap();
+    let (_, last) = member(&log, "entries")
+        .as_map()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    let last = member(&last, "log_id");
+    let index = u64::try_from(member(&last, "index").as_integer().unwrap()).unwrap() + 1;
+    let later = Cbor::Map(vec![("ALaterChange".into(), Cbor::Null)]);
+    let entry = Cbor::Map(vec![
+        (
+            "log_id".into(),
+            Cbor::Map(vec![
+                ("leader_id".into(), member(&last, "leader_id")),
+                ("index".into(), index.into()),
+            ]),
+        ),
+        ("payload".into(), Cbor::Map(vec![("Normal".into(), later)])),
+    ]);
+    let append = Cbor::Map(vec![
+        ("vote".into(), member(&log, "vote")),
+        ("prev_log_id".into(), last),
+        ("leader_commit".into(), Cbor::Null),
+        ("entries".into(), Cbor::Array(vec![entry])),
+    ]);
+    let id: uuid::Uuid = a.nodes()["nodes"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let to = Cbor::serialized(&id.as_u128()).unwrap();
+    let message = Cbor::Map(vec![("Append".into(), Cbor::Array(vec![to, append]))]);
+    let mut request = Vec::new();
+    ciborium::into_writer(&message, &mut request).unwrap();
+    let transport = Http2::new(CLUSTER_KEY).unwrap().transport("");
+    let answer = runtime().block_on(transport.call(&a.cluster, request));
+    let answer: Result<(), String> = ciborium::from_reader(answer.unwrap().as_slice()).unwrap();
+    assert!(answer.is_err());
+    // It stops and exits non-zero, its error naming the entry and what to do.
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = a.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed() < WAIT, "it does not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success(), "{status}");
+    let stopped = loop {
+        if let [stopped] = &a.logged("the Server stopped")[..] {
+            break stopped.clone();
+        }
+        assert!(start.elapsed() < WAIT, "it does not say why");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let release = env!("CARGO_PKG_VERSION");
+    let error = format!(
+        "following the catalog: raft-log entry {index} was written by a release later than \
+         {release}, which cannot read it: start this Node on that release again (going back is \
+         restoring the data directory copied before the upgrade)"
+    );
+    assert_eq!(stopped["error"], error);
+}
+
+#[test]
 fn a_server_serves_no_file_it_did_not_offer() {
     let [a] = start([CLUSTER_KEY]);
     let (rt, fs): (_, Arc<dyn Fs>) = (runtime(), Arc::new(RealFs));
