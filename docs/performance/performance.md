@@ -350,8 +350,12 @@ sent, where one Node kept answering at its own. This is a known issue in v0.0.2:
 cluster's search load under its ceiling. The cause was that a Node at its search cap
 refused the part of a search another Node sent it, and the whole search was answered 429,
 throwing away the work the other Nodes had done. After v0.0.2, only the Node a search is
-sent to refuses it; a Node at its cap makes that part wait instead. The cluster has not been
-measured past its ceiling again since that change.
+sent to refuses it; a Node at its cap makes that part wait instead. Measured again past the
+ceiling on one 12-core host (4 Nodes of 2 cores each, the first 1M documents in 4 Shards,
+the load generator on the other 4 cores), v0.0.2's spread setup answered 43–58% of its
+ceiling (BM25: 730–988 searches/s against 1,689/s; hybrid: 181–200/s against 399/s), and
+the changed Server kept answering at its ceiling (BM25: 1,712–1,728/s with up to 2,321/s
+sent; hybrid: 434–435/s with up to 458/s sent), as one Node does.
 
 ### Ingest across Nodes
 
