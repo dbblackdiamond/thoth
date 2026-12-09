@@ -1875,6 +1875,13 @@ fn snapshot_of_a_later_release(request: &[u8]) -> Option<CborValue> {
     Some(message)
 }
 
+/// Whether the Node over `dir` has purged its log, as its `raft-log` says.
+fn purged(dir: &Path) -> bool {
+    let bytes = std::fs::read(dir.join("raft-log")).unwrap();
+    let mut log: CborValue = ciborium::from_reader(&bytes[4..]).unwrap();
+    member(&mut log, "purged").is_some_and(|p| !p.is_null())
+}
+
 #[test]
 fn a_node_whose_leader_sends_it_a_snapshot_its_release_cannot_read_stops_and_says_why() {
     let network = network();
@@ -1903,6 +1910,15 @@ fn a_node_whose_leader_sends_it_a_snapshot_its_release_cannot_read_stops_and_say
             handler(cbor(&later))
         })
     });
+    // Healed once A has purged its log, after its snapshot: else it may send B the entries.
+    let start = Instant::now();
+    while !purged(dirs[0].path()) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "A does not purge"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     network.heal();
     // B stops, naming the snapshot, as it does on an append it cannot read.
     let why = format!(
