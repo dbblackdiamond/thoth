@@ -2322,23 +2322,28 @@ fn a_search_admitted_by_the_node_that_took_it_is_not_refused_by_another_node_at_
     assert_eq!(status, StatusCode::OK, "{written}");
     indexed(&nodes, "articles", 30);
 
-    // B keeps the first `Search` round it is sent, once it has taken its place, until released.
+    // B keeps the first `Search` round it is sent that holds its place when first polled, until
+    // released. A round already answered then holds none: its search, on the blocking pool, can
+    // finish before a loaded machine lets this thread poll it (thoth-ng-yyyx.139). It is not
+    // kept, and B waits for the next.
     let (release, holding) = (watch::channel(false).0, Arc::new(AtomicBool::new(false)));
     let (armed, b) = (Arc::new(AtomicBool::new(true)), &nodes[1]);
     let (released, kept) = (release.clone(), Arc::clone(&holding));
     network.wrap(&b.coordinator.node_id().to_string(), move |inner| {
         Arc::new(
             move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
-                let first = shard_op(&request).as_deref() == Some("Search")
-                    && armed.swap(false, Ordering::SeqCst);
+                let round = shard_op(&request).as_deref() == Some("Search");
                 let (mut answer, mut released) = (inner(request), released.subscribe());
-                let kept = Arc::clone(&kept);
+                let (armed, kept) = (Arc::clone(&armed), Arc::clone(&kept));
                 Box::pin(async move {
-                    if !first {
+                    if !round {
                         return answer.await;
                     }
                     if let Poll::Ready(answer) = futures_util::poll!(&mut answer) {
                         return answer;
+                    }
+                    if !armed.swap(false, Ordering::SeqCst) {
+                        return answer.await;
                     }
                     kept.store(true, Ordering::SeqCst);
                     released.wait_for(|r| *r).await.unwrap();
@@ -2350,11 +2355,20 @@ fn a_search_admitted_by_the_node_that_took_it_is_not_refused_by_another_node_at_
     let (a, c) = (&nodes[0], &nodes[2]);
     let text = json!({ "text": { "query": "search" }, "top_k": 30 });
     runtime().block_on(async {
-        // A search through C: its round at B holds B's one place, kept there.
+        // A search through C: its round at B holds B's one place, kept there. A search whose
+        // round B answered at once is answered, and C searches again.
         let (api, path, body) = (c.api.clone(), search_path("articles"), text.to_string());
-        let first = tokio::spawn(async move { call(&api, "POST", &path, &body).await });
-        let start = Instant::now();
+        let search = move || {
+            let (api, path, body) = (api.clone(), path.clone(), body.clone());
+            tokio::spawn(async move { call(&api, "POST", &path, &body).await })
+        };
+        let (mut first, start) = (search(), Instant::now());
         while !holding.load(Ordering::SeqCst) {
+            if first.is_finished() {
+                let (status, found) = (&mut first).await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{found}");
+                first = search();
+            }
             assert!(
                 start.elapsed() < Duration::from_secs(60),
                 "B holds C's round"

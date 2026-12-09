@@ -28,8 +28,20 @@ use uuid::Uuid;
 
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
 
+/// How long a recovery's ask for a promise waits for its answer here, in place of
+/// `raft::ASK_WAIT`'s 10 s: a promise listens a second for a Leader, may wait out a 3 s lease,
+/// then writes its vote, and these tests run several clusters at once, which a loaded machine
+/// stretches past 10 s. It only bounds a hang.
+const ANSWER_WAIT: Duration = Duration::from_secs(60);
+
 fn network() -> Arc<InMemoryNetwork> {
-    InMemoryNetwork::new(0, Faults::default())
+    with_answer_wait(InMemoryNetwork::new(0, Faults::default()))
+}
+
+/// `network`, its calls over a new connection waiting [`ANSWER_WAIT`] for their answers.
+fn with_answer_wait(network: Arc<InMemoryNetwork>) -> Arc<InMemoryNetwork> {
+    network.set_wait(Some(ANSWER_WAIT));
+    network
 }
 
 /// The Nodes `ids`, whose Servers stopped, answer nothing at their addresses, as a process that
@@ -820,7 +832,7 @@ fn at_once(seed: u64) {
         drop: 0.0,
         max_delay: Duration::from_millis(20),
     };
-    let network = InMemoryNetwork::new(seed, faults);
+    let network = with_answer_wait(InMemoryNetwork::new(seed, faults));
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let (mut stores, ids) = cluster(&dirs, &[], &network);
     let lost = BTreeSet::from([ids[0], ids[1]]);
@@ -900,7 +912,7 @@ fn cut_off_at_once(seed: u64) {
         drop: 0.0,
         max_delay: Duration::from_millis(20),
     };
-    let network = InMemoryNetwork::new(seed, faults);
+    let network = with_answer_wait(InMemoryNetwork::new(seed, faults));
     let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
     let (mut stores, ids) = cluster(&dirs, &[], &network);
     drop(stores.drain(..2));
@@ -1163,7 +1175,7 @@ fn a_node_named_lost_that_is_reached_and_answers_past_the_wait_refuses_the_recov
         let runs = format!("Node {c_at} is named lost and runs (Node `{c_at}` was reached");
         assert!(why.contains(&runs), "{why}");
     }
-    network.set_wait(None);
+    network.set_wait(Some(ANSWER_WAIT));
     // C stopped: no connection reaches it, and the recovery is made.
     drop(stores);
     lose(&network, &[&c_at]);
