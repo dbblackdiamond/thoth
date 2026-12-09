@@ -1,8 +1,12 @@
-# thoth
+<p align="center">
+  <img src="images/thoth_logo.svg" alt="thoth logo" width="200">
+</p>
 
-thoth is a hybrid search server written in Rust. You store JSON documents in a Collection and
+# Thoth
+
+Thoth is a hybrid search server written in Rust. You store JSON documents in a Collection and
 search them by BM25 text, by nearest-neighbour vectors, by filters, or by text and vectors
-together, fused by reciprocal rank fusion (RRF). The storage and search engine is thoth's own:
+together, fused by reciprocal rank fusion (RRF). The storage and search engine is Thoth's own:
 a durable log, with every index derived from it in the background.
 
 **Status:** v0.0.2, API v1, one Tenant. A Server runs alone or as one Node of a cluster, with one
