@@ -7,10 +7,12 @@
 //! part at a time, each asked before the one before is checked and appended, and names the Seq
 //! it holds durably: the source moves the Move's retention pin to follow it (CL9), off the ask's
 //! path, so compaction waits only for what is not shipped yet. The source takes the Shard's
-//! writes throughout. The hand-over (`hand_over.rs`) starts once the destination holds the log
-//! to within a part of the source's end, or once [`GAINLESS_PARTS`] parts in a row leave it no
-//! closer to that end than it came, as when the source is written faster than the destination
-//! appends; then it ships the tail the source committed before its fence, which ends.
+//! writes throughout, and ships nothing while the Move's releases refuse it, but the tail of a
+//! source fenced (`hand_over::waits_for_release`, `thoth-ng-yyyx.137`). The hand-over
+//! (`hand_over.rs`) starts once the destination holds the log to within a part of the source's
+//! end, or once [`GAINLESS_PARTS`] parts in a row leave it no closer to that end than it came, as
+//! when the source is written faster than the destination appends; then it ships the tail the
+//! source committed before its fence, which ends.
 //!
 //! The parts go at the Move's pace, as its copy does (`bootstrap.rs`, `thoth-ng-93ez`), but for
 //! the tail, which the Shard's writes wait for: each part takes its bytes once here. A paced part
@@ -19,7 +21,8 @@
 //! the pace never keeps a destination from catching up on writes an unpaced one keeps up with.
 //!
 //! [`ShardRequest::ShipLog`]: crate::shard_service::ShardRequest::ShipLog
-use super::route::locate;
+use super::hand_over::waits_for_release;
+use super::route::{fenced, locate};
 use super::{lock, ApiError, Coordinator};
 use crate::catalog::MoveStep;
 use crate::file_copy::{self, CALL_WAIT};
@@ -112,7 +115,10 @@ impl Coordinator {
     /// log through `held` durably, so the Move's pin follows it there, never past `from - 1`,
     /// once they are read and off the ask's path ([`Self::follow_pin`]). Refused naming this
     /// Node's Catalog version unless it lists the Move from here at its catch-up, so a source an
-    /// abort made the Primary Replica again ships nothing more. Blocking.
+    /// abort made the Primary Replica again ships nothing more; and, not fenced yet,
+    /// [`ApiError::MoveRefused`] while the Move's releases refuse it ([`waits_for_release`]):
+    /// a source fenced ships the tail whatever they are, as the Shard's writes wait on it.
+    /// Blocking.
     ///
     /// [`ShardRequest::ShipLog`]: crate::shard_service::ShardRequest::ShipLog
     pub(super) fn ship_log(
@@ -127,8 +133,14 @@ impl Coordinator {
         let m = (c.shards[at].moving.as_ref()).filter(|m| {
             m.id == move_id && m.source == self.node_id() && m.step == MoveStep::CatchUp
         });
-        let holder = m.ok_or_else(misrouted)?.holder();
+        let m = m.ok_or_else(misrouted)?;
         let host = self.service.shard(identity)?;
+        if !fenced(&host, c.shards[at].primary_term) {
+            if let Some(why) = waits_for_release(&catalog, m, self.release()) {
+                return Err(ApiError::MoveRefused(why));
+            }
+        }
+        let holder = m.holder();
         let failed =
             |e: String| ApiError::Internal(format!("shipping the log for Move {move_id}: {e}"));
         let end = host.shard.committed_seq();
@@ -207,9 +219,10 @@ impl Coordinator {
     /// of the source `client` reaches past the Seq the Replica here holds, part after part, each
     /// asked before the one before is checked and appended, until that Replica holds it through
     /// `through`; or, with none, through the source's end when it last answered, or as close to it
-    /// as [`GAINLESS_PARTS`] parts in a row bring it; then the Seq it holds. Raises the Move's
-    /// progress at each part appended. The Replica is held only while a part is appended, never
-    /// across a call to the source alone: a reconcile removing it here would wait on it. Logs,
+    /// as [`GAINLESS_PARTS`] parts in a row bring it, or as far as it came when the source refuses
+    /// a part for the Move's releases; then the Seq it holds. Raises the Move's progress at each
+    /// part appended. The Replica is held only while a part is appended, never across a call to
+    /// the source alone: a reconcile removing it here would wait on it. Logs,
     /// once caught up, where its parts' time went: the asks, the decoding, each step of the
     /// appends (`ShipTimes`), and the time an append done waited for the next part.
     pub(super) fn catch_up(
@@ -233,7 +246,12 @@ impl Coordinator {
             let asked = client.ship_log(identity, move_id, (from, held));
             let asked = tokio::time::timeout(CALL_WAIT, asked).await;
             let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
-            let (bytes, end) = asked.map_err(|e| format!("the source's log: {e}"))?;
+            let (bytes, end) = match asked {
+                // Refused for the Move's releases: nothing more for now. The source refuses its
+                // hand-over alike, where the Move waits (`hand_over.rs`).
+                Err(ApiError::MoveRefused(_)) => (Vec::new(), 0),
+                asked => asked.map_err(|e| format!("the source's log: {e}"))?,
+            };
             let asked = asking.elapsed();
             if paced {
                 pace.take(bytes.len() as u64).await;

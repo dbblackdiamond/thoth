@@ -136,8 +136,9 @@ async fn placed(coordinator: &Arc<Coordinator>) -> Response {
     Json(placement_of(coordinator).await).into_response()
 }
 
-/// The Placement listing: a Move at its catch-up whose destination answers that it cannot lead
-/// yet lists why, `waiting` (`Coordinator::waiting_to_lead`).
+/// The Placement listing: a Move before its hand-over whose destination answers that it waits,
+/// as its Replica cannot lead yet or its Nodes' releases refuse it, lists why, `waiting`
+/// (`Coordinator::waiting_to_lead`).
 async fn placement_of(coordinator: &Arc<Coordinator>) -> Value {
     let catalog = coordinator.catalog();
     let waiting = coordinator.waiting_to_lead(&catalog).await;
