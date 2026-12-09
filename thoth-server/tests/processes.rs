@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, RealFs};
-use thoth_server::catalog::NodeAddr;
+use thoth_server::catalog::{CatalogStore, Change, Cluster, Level, NodeAddr};
 use thoth_server::file_copy::{self, fetch, CopyError, Offers};
 use thoth_server::raft::{Join, JoinAnswer};
 use thoth_server::transport::http2::Http2;
@@ -340,6 +340,56 @@ fn a_server_restarted_on_another_port_is_listed_at_its_new_address() {
     // A new Server records its new address at version 0 (thoth-ng-yyyx.138).
     assert_eq!((version, &listing["version"]), (0, &json!(0)), "{listing}");
     a.stop();
+}
+
+#[test]
+fn a_server_whose_catalog_holds_a_cluster_level_above_its_release_exits_saying_why() {
+    // A data directory whose Catalog holds the cluster level 99.0.0, as a Node of that release
+    // leaves it: its Catalog, opened here as that release, raised to it.
+    let dir = tempfile::tempdir().unwrap();
+    let addr = NodeAddr {
+        release: Some("99.0.0".into()),
+        ..Default::default()
+    };
+    let store = CatalogStore::open(Arc::new(RealFs), dir.path(), addr, Cluster::default());
+    let store = store.unwrap();
+    let raise = Change::RaiseLevel {
+        level: Level(99, 0, 0),
+    };
+    store.commit(raise).unwrap();
+    let id = store.id();
+    drop(store);
+    // This release does not start on it: it exits non-zero, its last line naming its release,
+    // the level and what to do, and never serves its API.
+    let (mut child, log, _dir) = spawn(dir, CLUSTER_KEY);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed() < WAIT, "it does not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success(), "{status}");
+    let lines = loop {
+        let lines = log.lock().unwrap().clone();
+        if lines.iter().any(|l| l.contains("the Server stopped")) {
+            break lines;
+        }
+        assert!(start.elapsed() < WAIT, "{lines:#?}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let last: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    let release = env!("CARGO_PKG_VERSION");
+    let why = format!(
+        "Node {id} runs release {release}, earlier than 99.0.0, the cluster level: start it on \
+         release 99.0.0 or a later one (the level is never lowered: going back is restoring the \
+         data directories copied before the upgrade)"
+    );
+    let error = format!("loading the catalog: {why}");
+    assert_eq!(last["level"], "ERROR", "{lines:#?}");
+    assert_eq!(last["fields"]["error"], error, "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("the Server started")));
 }
 
 #[test]

@@ -1451,6 +1451,13 @@ pub enum CatalogError {
     /// The recovery call is refused; nothing changed.
     #[error("the recovery is refused: {0}")]
     RecoveryRefused(String),
+    /// The Node does not start: its Catalog holds a cluster level above the release it runs
+    /// ([`Catalog::refuses_release`]), and the level is never lowered.
+    #[error(
+        "{0} (the level is never lowered: going back is restoring the data directories copied \
+         before the upgrade)"
+    )]
+    ReleaseRefused(String),
 }
 
 fn raft_error(e: impl Display) -> CatalogError {
@@ -1711,6 +1718,10 @@ impl CatalogStore {
     /// ([`CatalogStore::join`]). Any other is initialized at its first start as a cluster of one
     /// voter, which elects itself without waiting out a timeout, and applies its log. Blocking.
     ///
+    /// Fails with [`CatalogError::ReleaseRefused`] when the Catalog holds a cluster level above
+    /// `addr`'s release: the one its data directory holds, before its Raft group starts, then the
+    /// one it applied from the Leader.
+    ///
     /// A Node given no cluster address, as one without a cluster key, is reached at its id. The
     /// address is recorded when the Node starts its cluster or joins one, and again at a start
     /// that finds it changed ([`CatalogStore::record_address`]).
@@ -1737,6 +1748,12 @@ impl CatalogStore {
         let names = fs.list(dir)?;
         let id = node_id(&*fs, dir, &names)?;
         convert(&*fs, dir, &names)?;
+        // Before its Raft group runs: a Node restarted on a release below the cluster level its
+        // own Catalog holds does not start (clustering design section 13.5).
+        let held = raft::held(&*fs, dir)?.0.catalog;
+        if let Some(why) = held.refuses_release(id, addr.release.as_deref()) {
+            return Err(CatalogError::ReleaseRefused(why));
+        }
         addr.cluster.get_or_insert_with(|| id.to_string());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1766,6 +1783,12 @@ impl CatalogStore {
             None => store.recover()?,
         }
         let catalog = store.snapshot();
+        // Again once it holds what the Leader sent it: a level raised while it was down, as when
+        // the Leader refused its start record for its release (`record_address`), refuses it
+        // as the Leader did, on the same Catalog.
+        if let Some(why) = catalog.refuses_release(id, store.local.addr.release.as_deref()) {
+            return Err(CatalogError::ReleaseRefused(why));
+        }
         publish(&catalog);
         tracing::info!(node = %id, version = catalog.version, "the Catalog is open");
         Ok(store)
@@ -1839,8 +1862,10 @@ impl CatalogStore {
     /// Catalog change, asked of this Node, which records it if it leads or passes it to the
     /// Leader it knows, then of each Node its membership lists, until one answers or `deadline`.
     /// Not recorded (no Leader answers, another Node holds the address, or the release is
-    /// earlier than the cluster level, [`Catalog::refuses_release`]), they stay as they were,
-    /// which fails no start: the Node logs the refusal and starts on the Catalog it applied.
+    /// earlier than the cluster level, [`Catalog::refuses_release`]), they stay as they were:
+    /// the Node logs the refusal and goes on. A release refused fails the start once the Node
+    /// has caught up, its Catalog then holding the level ([`CatalogStore::open`]); nothing else
+    /// does.
     async fn record_address(&self, raft: &Raft, deadline: tokio::time::Instant) {
         let (id, addr) = (self.local.id.as_u128(), &self.local.addr);
         let membership = raft.metrics().borrow_watched().membership_config.clone();

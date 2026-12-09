@@ -1331,6 +1331,14 @@ fn a_removed_node_restarted_on_its_data_directory_has_what_it_asks_of_the_leader
 
 /// [`store`], its Node running `release`, as it records it.
 fn store_of(dir: &Path, network: &Arc<InMemoryNetwork>, release: &str) -> CatalogStore {
+    try_store_of(dir, network, release).unwrap()
+}
+
+fn try_store_of(
+    dir: &Path,
+    network: &Arc<InMemoryNetwork>,
+    release: &str,
+) -> Result<CatalogStore, CatalogError> {
     let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
     let cluster = Cluster {
         network: network.keyed(key),
@@ -1341,7 +1349,22 @@ fn store_of(dir: &Path, network: &Arc<InMemoryNetwork>, release: &str) -> Catalo
         release: Some(release.into()),
         ..Default::default()
     };
-    CatalogStore::open(Arc::new(RealFs), dir, addr, cluster).unwrap()
+    CatalogStore::open(Arc::new(RealFs), dir, addr, cluster)
+}
+
+/// Whether `started` is the refusal of a Node `id` running `release` to start below the cluster
+/// level `level`, naming both, as the Leader's refusal of its record does.
+fn refused_below(
+    started: &Result<CatalogStore, CatalogError>,
+    id: Uuid,
+    release: &str,
+    level: Level,
+) -> bool {
+    let why = format!(
+        "Node {id} runs release {release}, earlier than {level}, the cluster level: start it on \
+         release {level} or a later one"
+    );
+    matches!(started, Err(e @ CatalogError::ReleaseRefused(w)) if *w == why && e.to_string().contains("going back"))
 }
 
 /// Asks the Node at `to` to record the member `id`, reached at `address`, as running `release`:
@@ -1535,23 +1558,103 @@ fn once_the_cluster_level_is_raised_a_node_of_an_earlier_release_neither_joins_n
         assert!(named, "{refused:?}");
     }
     assert_eq!((a.snapshot(), c.snapshot()), (before.clone(), alone));
-    // B restarts on v0.0.2: the Leader refuses to record it there, naming both, and B, which
-    // starts all the same, stays recorded at the release it ran. Nothing changes.
+    // B restarts on an earlier release: its own Catalog holds the level, so it does not start,
+    // naming both; and the Leader refuses to record it there. Nothing changes.
     let b_id: Uuid = b_address.parse().unwrap();
     drop(b);
-    let b = store_of(dirs[1].path(), &network, "0.0.2");
+    let started = try_store_of(dirs[1].path(), &network, "0.0.2");
+    assert!(
+        refused_below(&started, b_id, "0.0.2", level),
+        "{:?}",
+        started.as_ref().err()
+    );
     let answer = record_release(&network, &a_address, (b_id, &b_address), "0.0.2");
     let named = matches!(&answer, JoinAnswer::Refused(why) if why.contains(&earlier(b_id)));
     assert!(named, "{answer:?}");
-    assert_eq!(agree(&a, &b), before);
+    assert_eq!(a.snapshot(), before);
     // On this release again, each is taken: B as it is recorded, and C joins.
-    drop((b, c));
+    drop(c);
     let b = store_of(dirs[1].path(), &network, RELEASE);
     let c = store_of(dirs[2].path(), &network, RELEASE);
     c.join(&a_address).unwrap();
     let joined = once(&[&a, &b, &c], |catalog| catalog.nodes.contains_key(&c_id));
     assert_eq!(joined.level, Some(level));
     assert_eq!(joined.nodes[&b_id].addr, before.nodes[&b_id].addr);
+}
+
+#[test]
+fn a_node_whose_catalog_holds_a_cluster_level_above_its_release_does_not_start_and_says_why() {
+    let network = network();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    // With no level, as in a cluster of v0.0.2, a Node starts on any release, as before.
+    for release in ["0.0.2", "0.0.1", "not-a-version"] {
+        let a = store_of(dirs[0].path(), &network, release);
+        assert_eq!(a.snapshot().level, None);
+    }
+    // A cluster of one at this release's level, past version 0.
+    let b = store_of(dirs[1].path(), &network, RELEASE);
+    let level = b.snapshot().level.unwrap();
+    b.commit(create("notes")).unwrap();
+    let before = b.snapshot();
+    let id = *before.nodes.keys().next().unwrap();
+    drop(b);
+    // Restarted on an earlier release, or on one that is not a version, it does not start,
+    // naming its release and the level.
+    for release in ["0.0.2", "not-a-version"] {
+        let started = try_store_of(dirs[1].path(), &network, release);
+        let refused = refused_below(&started, id, release, level);
+        assert!(refused, "{:?}", started.as_ref().err());
+    }
+    // At the level it starts on the Catalog of before, and above it too, recorded there.
+    assert_eq!(
+        store_of(dirs[1].path(), &network, RELEASE).snapshot(),
+        before
+    );
+    let b = store_of(dirs[1].path(), &network, "99.0.0");
+    let catalog = b.snapshot();
+    let recorded = catalog.nodes[&id].addr.release.as_deref();
+    assert_eq!((catalog.level, recorded), (Some(level), Some("99.0.0")));
+}
+
+#[test]
+fn a_member_whose_start_record_is_refused_for_its_release_does_not_start_and_one_finding_no_leader_does(
+) {
+    let network = network();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    // A cluster of v0.0.2, with no level: A, its only voter, and B.
+    let a = store_of(dirs[0].path(), &network, "0.0.2");
+    let b = store_of(dirs[1].path(), &network, "0.0.2");
+    let (a_address, b_address) = (address(&a), address(&b));
+    let b_id: Uuid = b_address.parse().unwrap();
+    b.join(&a_address).unwrap();
+    // B restarts on this release, is recorded there, and stops.
+    drop(b);
+    let b = store_of(dirs[1].path(), &network, RELEASE);
+    once(&[&a, &b], |c| {
+        c.nodes[&b_id].addr.release.as_deref() == Some(RELEASE)
+    });
+    drop(b);
+    // A restarts on it too, and raises the level, which B, down, does not hold.
+    drop(a);
+    let a = store_of(dirs[0].path(), &network, RELEASE);
+    let raised = a.snapshot();
+    let level = raised.level.unwrap();
+    // B restarts on an earlier release. Its own Catalog holds no level, so it asks the Leader to
+    // record it there, which refuses it for its release; B then catches up on the Catalog the
+    // Leader refused it on, and does not start, naming its release and the level. Nothing
+    // changes.
+    let started = try_store_of(dirs[1].path(), &network, "0.0.2");
+    let refused = refused_below(&started, b_id, "0.0.2", level);
+    assert!(refused, "{:?}", started.as_ref().err());
+    assert_eq!(a.snapshot(), raised);
+    // With no Leader, B on the earlier release is refused all the same, at once, from the level
+    // its log now holds. A start record that fails otherwise fails no start, as before: on a
+    // release above the level, B waits for a Leader, then starts on the Catalog it applied.
+    drop(a);
+    let started = try_store_of(dirs[1].path(), &network, "0.0.2");
+    let refused = refused_below(&started, b_id, "0.0.2", level);
+    assert!(refused, "{:?}", started.as_ref().err());
+    drop(store_of(dirs[1].path(), &network, "99.0.0"));
 }
 
 #[test]

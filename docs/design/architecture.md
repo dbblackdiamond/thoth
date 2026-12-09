@@ -266,8 +266,11 @@ changed it.
   `server.raise_cluster_level: manual` neither does: an operator raises it with `POST
   /cluster/level` (`CatalogStore::raise_level`), and `GET /cluster/nodes` lists `level_due`. Once a level is set,
   `raft::join` refuses a new Node, and a member's record at its start, of an earlier release
-  (`Catalog::refuses_release`). `Catalog::at_least` is the check that comes before anything an
-  earlier release cannot read is proposed, set or sent.
+  (`Catalog::refuses_release`), and `CatalogStore::open` fails a Node's start with
+  `CatalogError::ReleaseRefused` while its Catalog holds a level above its release: the one its
+  data directory holds (`raft::held`), before its Raft group runs, then the one it applied once
+  caught up. `Catalog::at_least` is the check that comes before anything an earlier release
+  cannot read is proposed, set or sent.
 - **On disk:** `data_dir/node-id` (the Node's UUIDv7, made at its first start),
   `data_dir/raft-log` (the vote and the log) and `data_dir/raft-snapshot` (the applied Catalog,
   every 100 changes), each written whole behind its CRC-32C to `.tmp`, synced, renamed,
