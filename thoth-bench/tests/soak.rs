@@ -259,7 +259,10 @@ fn a_soak_with_token_vectors_refuses_a_wrong_shape_and_reads_every_row_back() {
 
 #[test]
 fn a_lingering_soak_searches_on_after_ingest_until_the_builds_go_quiet_unjudged() {
-    let (report, csv) = soak_with(1, "linger: 30s\nlinger_quiet: 300ms\n");
+    // The cap only bounds a hang: how long the builds take to go quiet is the host's load (past
+    // 15 s at 4x CPU oversubscription, thoth-ng-yyyx.106).
+    const CAP: f64 = 300.0;
+    let (report, csv) = soak_with(1, &format!("linger: {CAP}s\nlinger_quiet: 300ms\n"));
     check(&report);
     let mut lines = csv.lines();
     let header: Vec<&str> = lines.next().unwrap().split(',').collect();
@@ -281,10 +284,11 @@ fn a_lingering_soak_searches_on_after_ingest_until_the_builds_go_quiet_unjudged(
         searches(linger.last().unwrap()) > searches(linger[0]),
         "searchers go on"
     );
-    // Ended by the quiet builds, not the 30 s cap.
+    // Ended by the quiet builds, not the cap, which a capped linger's ticks span less a tick or
+    // two at its ends.
     let last = linger.last().unwrap();
     assert_eq!(at(last, "pool_index_build_bytes"), 0.0);
-    assert!(at(last, "elapsed_s") - at(linger[0], "elapsed_s") < 15.0);
+    assert!(at(last, "elapsed_s") - at(linger[0], "elapsed_s") < CAP - 10.0);
     // The criteria judge the other ticks only: the gate stays comparable with a run without.
     assert_eq!(report.samples.len(), rows.len() - 1 - linger.len());
 }
