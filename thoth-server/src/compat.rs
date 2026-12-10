@@ -6,8 +6,9 @@
 //! its new fields at their defaults: so it proves it still reads what a Node of v0.0.2 sends and
 //! leaves behind. It adds a directory of its own for its own encodings: `tests/fixtures/v0.0.3`
 //! holds what 0.0.3 adds, the change that raises the cluster level and a Catalog holding one, and
-//! `tests/fixtures/v0.0.4` what stage 2 adds, a Manifest whose committed Seq is advanced from
-//! outside first.
+//! `tests/fixtures/v0.0.4` what stage 2 adds: a Manifest whose committed Seq is advanced from
+//! outside, a Collection of more than one Replica in a create and in a Catalog, and a Secondary
+//! Replica's ask of its Primary Replica's log and its answer.
 //!
 //! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
 //! values until v0.0.2 shipped, and `THOTH_WRITE_FIXTURES=0.0.3` wrote 0.0.3's until it shipped.
@@ -97,7 +98,13 @@ const FILES_0_0_3: [&str; 3] = ["api-errors.cbor", "data/raft-log", "data/raft-s
 const FIXTURES_0_0_4: &str = "tests/fixtures/v0.0.4";
 
 /// Every file of [`FIXTURES_0_0_4`], each read by a test below.
-const FILES_0_0_4: [&str; 1] = ["MANIFEST-000012"];
+const FILES_0_0_4: [&str; 5] = [
+    "MANIFEST-000012",
+    "data/raft-log",
+    "data/raft-snapshot",
+    "shard-requests.cbor",
+    "shard-responses.cbor",
+];
 
 fn dir() -> PathBuf {
     fixtures(FIXTURES)
@@ -365,6 +372,7 @@ fn collection() -> Collection {
         id: collection_id(1),
         state: CollectionState::Active,
         shards: shards(),
+        replicas: 1,
         fields,
         dropped_fields: BTreeSet::from(["subtitle".to_string()]),
         field_ids: Some(field_ids),
@@ -393,6 +401,7 @@ fn dropping() -> Collection {
         id: collection_id(2),
         state: CollectionState::Dropping,
         shards,
+        replicas: 1,
         fields: BTreeMap::new(),
         dropped_fields: BTreeSet::new(),
         field_ids: None,
@@ -523,10 +532,30 @@ fn changes_0_0_3() -> Vec<Change> {
     }]
 }
 
+/// A Collection of three Replicas of each Shard, as 0.0.4 places them: its Primary Replica on
+/// Node 1, its Secondary Replicas on Nodes 2 and 4, catching up.
+fn replicated() -> Collection {
+    let mut c = collection();
+    (c.name, c.id, c.replicas, c.version) = ("replicated".into(), collection_id(3), 3, 41);
+    for s in &mut c.shards {
+        (s.moving, s.reset) = (None, None);
+        s.place(node(1));
+        s.placement.extend([node(2), node(4)]);
+    }
+    c
+}
+
+/// What 0.0.4 adds to the Catalog changes: no variant, a field, `replicas`, in a create.
+fn changes_0_0_4() -> Vec<Change> {
+    vec![Change::Create {
+        collection: replicated(),
+        max_collections: 100,
+    }]
+}
+
 /// Never called: it compiles only while it names every `Change`. A new variant fails to compile
-/// here: add a value of it to the changes of the release that adds it (a `changes_0_0_4` in
-/// `tests/fixtures/v0.0.4` for stage 2's, [`changes_0_0_3`] being frozen), then name it below
-/// that release's line.
+/// here: add a value of it to the changes of the release that adds it ([`changes_0_0_4`] for
+/// stage 2's, [`changes_0_0_3`] being frozen), then name it below that release's line.
 #[allow(dead_code)]
 fn every_change_has_a_fixture(change: &Change) {
     match change {
@@ -550,8 +579,94 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::ResetShard { .. }
         | Change::AllowMovesBetween { .. } => {}
         // In [`changes_0_0_3`].
-        Change::RaiseLevel { .. } => {}
+        Change::RaiseLevel { .. } => {} // [`changes_0_0_4`] adds none yet.
     }
+}
+
+/// Never called: it compiles only while it names every shard op. A new one fails to compile
+/// here: add a value of it, and of its answer, to the shard ops of the release that adds it
+/// ([`shard_requests_0_0_4`] for stage 2's, [`shard_requests`] being frozen), then name it below
+/// that release's line.
+#[allow(dead_code)]
+fn every_shard_op_has_a_fixture(request: &ShardRequest) {
+    match request {
+        // In [`shard_requests`], v0.0.2's, frozen.
+        ShardRequest::Append { .. }
+        | ShardRequest::Get { .. }
+        | ShardRequest::Search { .. }
+        | ShardRequest::SearchRandom { .. }
+        | ShardRequest::Rerank { .. }
+        | ShardRequest::Rescore { .. }
+        | ShardRequest::Fetch { .. }
+        | ShardRequest::SubmitDeleteJob { .. }
+        | ShardRequest::DeleteJobState { .. }
+        | ShardRequest::DeleteJobs { .. }
+        | ShardRequest::PendingDeleteJobs { .. }
+        | ShardRequest::IndexStates { .. }
+        | ShardRequest::SampleVectors { .. }
+        | ShardRequest::VectorHeld { .. }
+        | ShardRequest::ExportShard { .. }
+        | ShardRequest::HandOver { .. }
+        | ShardRequest::MoveProgress { .. }
+        | ShardRequest::ExportPart { .. }
+        | ShardRequest::ShipLog { .. } => {}
+        // In [`shard_requests_0_0_4`].
+        ShardRequest::ShipReplica { .. } => {}
+    }
+}
+
+/// A `raft-log` holding each of [`changes_0_0_4`].
+fn log_0_0_4() -> Log {
+    let entry = |(i, change)| EntryOf::<Types> {
+        log_id: log_id(5, 70 + i as u64),
+        payload: EntryPayload::Normal(change),
+    };
+    Log {
+        vote: Some(VoteOf::<Types>::new_committed(5, id(1))),
+        purged: Some(log_id(4, 69)),
+        entries: (changes_0_0_4().into_iter().enumerate())
+            .map(entry)
+            .map(|e| (e.log_id.index(), e))
+            .collect(),
+    }
+}
+
+/// [`applied_0_0_3`] once every Node runs 0.0.4, the cluster level raised to it, and a
+/// Collection of three Replicas created.
+fn applied_0_0_4() -> Applied {
+    let mut catalog = catalog();
+    for node in catalog.nodes.values_mut() {
+        node.addr.release = Some("0.0.4".into());
+    }
+    (catalog.level, catalog.version) = (Some(Level(0, 0, 4)), 41);
+    catalog.collections.push(replicated());
+    Applied {
+        last: Some(log_id(5, 70)),
+        catalog: Arc::new(catalog),
+        ..applied()
+    }
+}
+
+/// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log.
+fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
+    vec![Call::ShardOp(ShardRequest::ShipReplica {
+        shard: shard(2),
+        node: node(2),
+        from: 42,
+        held: 41,
+    })]
+}
+
+/// The answer to each of [`shard_requests_0_0_4`].
+fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
+    let bytes = vec![1, 2, 3];
+    let hash = *blake3::hash(&bytes).as_bytes();
+    vec![Ok(ShardResponse::ShipReplica {
+        bytes: Value::Bytes(bytes),
+        hash,
+        end: 44,
+        primary_term: 3,
+    })]
 }
 
 /// A `raft-log` holding each of [`changes_0_0_3`].
@@ -1396,6 +1511,50 @@ fn v0_0_2_s_manifest_file_still_reads_and_is_written_the_same() {
     assert!(manifest().encode() == bytes, "{name}");
 }
 
+/// What 0.0.4 adds to a data directory's cluster files: a create of a Collection of three
+/// Replicas, in a `raft-log`, and a Catalog holding one, in a `raft-snapshot`.
+#[test]
+fn a_0_0_4_data_directory_s_cluster_files_still_read() {
+    let (fixtures, write) = (fixtures(FIXTURES_0_0_4), writing_0_0_4());
+    file_in(&fixtures, write, "raft-log", &log_0_0_4());
+    file_in(&fixtures, write, "raft-snapshot", &applied_0_0_4());
+}
+
+/// A Collection of one Replica leaves `replicas` out: a Catalog of 0.0.3 is written byte for
+/// byte as 0.0.3 wrote it, so a Node of 0.0.3 reads what this one writes until the level rises.
+#[test]
+fn a_catalog_of_collections_of_one_replica_encodes_as_0_0_3_wrote_it() {
+    let path = fixtures(FIXTURES_0_0_3).join("data/raft-snapshot");
+    let written = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let body = cbor(&applied_0_0_3());
+    let crc = crc32c::crc32c(&body).to_le_bytes();
+    assert!(written == [&crc[..], &body].concat());
+    let collection = value(&collection());
+    let keys = collection.as_map().unwrap().iter();
+    assert!(keys
+        .filter_map(|(k, _)| k.as_text())
+        .all(|k| k != "replicas"));
+}
+
+/// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log, and
+/// its answer, which carries the Primary term.
+#[test]
+fn a_0_0_4_shard_op_and_its_answer_still_decode() {
+    let (fixtures, write) = (fixtures(FIXTURES_0_0_4), writing_0_0_4());
+    message_in(
+        &fixtures,
+        write,
+        "shard-requests.cbor",
+        &shard_requests_0_0_4(),
+    );
+    message_in(
+        &fixtures,
+        write,
+        "shard-responses.cbor",
+        &shard_responses_0_0_4(),
+    );
+}
+
 /// What 0.0.4 adds to a `MANIFEST` file: a Replica whose committed Seq is advanced from outside
 /// (CL6). A Replica that commits what it syncs leaves the field out, its file as v0.0.2's above.
 #[test]
@@ -1568,5 +1727,8 @@ fn a_later_release_s_messages_and_files_with_fields_this_one_does_not_know_still
     let export: Vec<&str> = export.iter().map(String::as_str).collect();
     tolerates("a Move's copy", &responses[14], &export);
     tolerates("a Move's progress", &responses[16], &["Ok/MoveProgress"]);
+    let (ask, shipped) = (&shard_requests_0_0_4()[0], &shard_responses_0_0_4()[0]);
+    tolerates("a Secondary Replica's ask", ask, &["ShardOp/ShipReplica"]);
+    tolerates("a part of the log for it", shipped, &["Ok/ShipReplica"]);
     tolerates("a chunk of a file", &file_copy(), &["0/FileRead", "1/Ok"]);
 }

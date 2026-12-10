@@ -3,7 +3,7 @@
 //! thin and another transport can call the same functions.
 use crate::catalog::{
     shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
-    CollectionState, FieldDecl, NodeAddr, NodeState, Recovery, ShardRange, VOTER_COUNTS,
+    CollectionState, FieldDecl, Level, NodeAddr, NodeState, Recovery, ShardRange, VOTER_COUNTS,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
@@ -42,6 +42,7 @@ mod delete_jobs;
 mod dropping;
 mod hand_over;
 mod moves;
+mod replicas;
 mod reset;
 mod route;
 mod search;
@@ -91,12 +92,20 @@ pub struct CollectionDecl {
     pub name: String,
     #[serde(default = "one")]
     pub shards: u32,
+    /// The Replicas of each Shard, each on a Node of its own: more than 1 only at cluster level
+    /// 0.0.4 or above.
+    #[serde(default = "one")]
+    pub replicas: u32,
     #[serde(default)]
     pub fields: BTreeMap<String, FieldDecl>,
 }
 
 fn one() -> u32 {
     1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 
 /// A Collection as the API returns it.
@@ -106,6 +115,9 @@ pub struct CollectionInfo {
     pub id: Uuid,
     pub state: CollectionState,
     pub shards: u32,
+    /// Left out at 1.
+    #[serde(skip_serializing_if = "is_one")]
+    pub replicas: u32,
     /// The catalog version that last changed it.
     pub version: u64,
     pub fields: BTreeMap<String, FieldInfo>,
@@ -278,8 +290,10 @@ pub enum ApiError {
     #[error("{0}")]
     ResetRefused(String),
     /// An operator's raise of the cluster level refused: a Node records an earlier release, or
-    /// none; nothing changed. New in 0.0.3 and admin only: answered on the admin listener, never
-    /// sent to another Node, which a Node of v0.0.2 could not read (clustering design 13.5).
+    /// none; nothing changed. Or what a later release adds, asked below its level, as a create
+    /// with `replicas` above 1 below 0.0.4 (`Catalog::refuses_below_level`). New in 0.0.3:
+    /// answered on the listener the call came to, never sent to another Node, which a Node of
+    /// v0.0.2 could not read (clustering design 13.5).
     #[error("{0}")]
     LevelRefused(String),
     #[error(
@@ -353,10 +367,13 @@ pub struct Coordinator {
     /// Move's id: the latest export for it, until its `vis` is streamed or the Move leaves its
     /// bootstrap ([`Coordinator::export_part`]). Held across an export's pin and snapshot.
     exports: Mutex<BTreeMap<u64, bootstrap::Export>>,
-    /// Each Move from this Node whose pin a publish follows off its asks' path, by id: the
-    /// newest Seq its destination named held that the publish has yet to follow
-    /// ([`Coordinator::follow_pin`]).
-    pins: Mutex<BTreeMap<u64, u64>>,
+    /// Each retention pin a publish follows off its asks' path, a Move's from this Node or a
+    /// Secondary Replica's, by Collection, Shard and holder: the newest Seq its Replica named
+    /// held that the publish has yet to follow ([`Coordinator::follow_pin`]).
+    pins: Mutex<BTreeMap<catch_up::PinKey, u64>>,
+    /// The Secondary Replicas here whose thread follows their Primary Replica's log, by
+    /// Collection and Shard ([`Coordinator::run_replicas`]).
+    secondaries: Mutex<BTreeSet<(Uuid, u32)>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -426,6 +443,9 @@ impl CollectionDecl {
         }
         if !(1..=max_shards).contains(&self.shards) {
             return refuse(format!("`shards` must be 1 to {max_shards}"));
+        }
+        if self.replicas == 0 {
+            return refuse("`replicas` must be 1 or more".into());
         }
         Self::validate_fields(&self.fields)
     }
@@ -602,6 +622,7 @@ impl Coordinator {
             bootstraps: Mutex::default(),
             exports: Mutex::default(),
             pins: Mutex::default(),
+            secondaries: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             stats,
@@ -710,6 +731,7 @@ impl Coordinator {
                                 task.expect("a thread for the drop task");
                             }
                             this.run_moves();
+                            this.run_replicas();
                         }
                         change.is_some()
                     };
@@ -1317,6 +1339,7 @@ impl Coordinator {
             id: c.id,
             state: c.state,
             shards: c.shards.len() as u32,
+            replicas: c.replicas,
             version: c.version,
             fields: c.fields.iter().map(field).collect(),
         })
@@ -1371,6 +1394,22 @@ impl Coordinator {
             let why = "every Node is draining: no Node can hold a Shard".into();
             return Err(ApiError::ClusterUnavailable(why));
         }
+        // A Node of 0.0.3 would place one Replica of each Shard (clustering design 13.5).
+        if decl.replicas > 1 {
+            let refused = catalog.refuses_below_level(Level(0, 0, 4), "`replicas` above 1");
+            if let Some(why) = refused {
+                return Err(ApiError::LevelRefused(why));
+            }
+        }
+        let up = (nodes.values()).filter(|n| n.state == NodeState::Active);
+        let up = up.count();
+        if decl.replicas > 1 && up < decl.replicas as usize {
+            let why = format!(
+                "{} Replicas of each Shard need as many Nodes that are not draining: the cluster has {up}",
+                decl.replicas
+            );
+            return Err(ApiError::ClusterUnavailable(why));
+        }
         let id = Uuid::now_v7();
         let collection = Collection {
             tenant_id,
@@ -1378,6 +1417,7 @@ impl Coordinator {
             id,
             state: CollectionState::Active,
             shards: shard_ranges(decl.shards),
+            replicas: decl.replicas,
             fields: decl.fields.clone(),
             dropped_fields: Default::default(),
             // Applying the change assigns the field ids.
@@ -1421,8 +1461,9 @@ impl Coordinator {
             if existing.state == CollectionState::Dropping {
                 return Err(ApiError::CollectionDropping(decl.name.clone()));
             }
-            let same =
-                existing.shards.len() == decl.shards as usize && existing.fields == decl.fields;
+            let same = existing.shards.len() == decl.shards as usize
+                && existing.replicas == decl.replicas
+                && existing.fields == decl.fields;
             return match same {
                 true => Ok(Some(existing.clone())),
                 false => Err(ApiError::CollectionExists(decl.name.clone())),

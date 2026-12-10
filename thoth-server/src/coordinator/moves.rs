@@ -8,8 +8,9 @@
 //! (`hand_over.rs`).
 use super::{holds_primary, lock, ApiError, Coordinator, NotOpen};
 use crate::catalog::{
-    Catalog, CatalogError, Change, Collection, CollectionState, Move, ShardRange,
+    replica_holder, Catalog, CatalogError, Change, Collection, CollectionState, Move, ShardRange,
 };
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -128,14 +129,24 @@ impl Coordinator {
     /// destination takes that Primary term. So a Move's copy at its catch-up, which the Catalog
     /// does not name, is never made the Primary Replica here, its source lost included: a
     /// promotion names it under a Primary term of its own (`aborts.rs`). A Primary term is never
-    /// lowered. Every pin no Move from here names is released.
+    /// lowered. A Replica the Catalog names a Secondary Replica is one, under the Catalog's
+    /// Primary term (CL7), and the Primary Replica holds a retention pin for each Secondary
+    /// Replica (CL9, `replicas.rs`). Every pin no Move from here or Secondary Replica names is
+    /// released.
     fn hold_move(&self, s: &ShardRange, shard: &Shard) -> Result<(), String> {
         let here = self.node_id();
         let moving = s.moving.as_ref().filter(|m| m.source == here);
         let held = shard.replica();
         let fenced = moving.is_some() && held.primary_term > s.primary_term;
-        let replica = (holds_primary(s, here) && !fenced).then(|| ReplicaState {
-            role: ReplicaRole::PrimaryReplica,
+        let role = match holds_primary(s, here) {
+            true if !fenced => Some(ReplicaRole::PrimaryReplica),
+            false if s.secondary_replicas().any(|n| n == here) => {
+                Some(ReplicaRole::SecondaryReplica)
+            }
+            _ => None,
+        };
+        let replica = role.map(|role| ReplicaState {
+            role,
             primary_term: s.primary_term.max(held.primary_term),
             ..Default::default()
         });
@@ -144,16 +155,25 @@ impl Coordinator {
             set.map_err(|e| format!("making it a {:?}: {e}", replica.role))?;
         }
         let holder = moving.map(Move::holder);
+        let mut holders: BTreeSet<String> = holder.iter().cloned().collect();
+        if holds_primary(s, here) {
+            holders.extend(s.secondary_replicas().map(replica_holder));
+        }
         let pins = shard.retention_pins();
-        for pin in pins.iter().filter(|p| Some(&p.holder) != holder.as_ref()) {
+        for pin in pins.iter().filter(|p| !holders.contains(&p.holder)) {
             let released = shard.release_retention_pin(&pin.holder);
             released.map_err(|e| format!("releasing the retention pin of {}: {e}", pin.holder))?;
         }
-        if let Some(holder) = holder.filter(|h| pins.iter().all(|p| p.holder != *h)) {
-            let taken = shard.take_retention_pin(&holder);
-            taken.map_err(|e| format!("taking the retention pin of {holder}: {e}"))?;
-            let cut = self.fs.crash_point("move.pinned");
-            cut.map_err(|e| format!("after taking the retention pin of {holder}: {e}"))?;
+        for h in holders
+            .iter()
+            .filter(|h| pins.iter().all(|p| p.holder != **h))
+        {
+            let taken = shard.take_retention_pin(h);
+            taken.map_err(|e| format!("taking the retention pin of {h}: {e}"))?;
+            if Some(h) == holder.as_ref() {
+                let cut = self.fs.crash_point("move.pinned");
+                cut.map_err(|e| format!("after taking the retention pin of {h}: {e}"))?;
+            }
         }
         Ok(())
     }

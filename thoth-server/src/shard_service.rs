@@ -171,6 +171,18 @@ pub enum ShardRequest {
         #[serde(default)]
         held: u64,
     },
+    /// The Canonical log's frames from Seq `from`, a Batch's first, for the Secondary Replica
+    /// on Node `node`, which holds the log through `held` durably, `from - 1` (clustering design
+    /// section 9). Answered by the Coordinator of the Primary Replica, which refuses it, naming
+    /// its Catalog version, unless that Catalog names it the Primary Replica and `node` a
+    /// Secondary Replica. New in 0.0.4: sent only for a Collection of more than one Replica,
+    /// which only a cluster at level 0.0.4 or above holds.
+    ShipReplica {
+        shard: ShardIdentity,
+        node: Uuid,
+        from: u64,
+        held: u64,
+    },
 }
 
 /// A part of a Move's copy streamed from its source (`coordinator/bootstrap.rs`), up to about
@@ -289,6 +301,14 @@ pub enum ShardResponse {
         hash: [u8; 32],
         end: u64,
     },
+    /// `ShipLog`'s, and the Primary term of the Primary Replica that read them, under which the
+    /// Secondary Replica appends them (CL5).
+    ShipReplica {
+        bytes: ciborium::Value,
+        hash: [u8; 32],
+        end: u64,
+        primary_term: u64,
+    },
 }
 
 impl ShardRequest {
@@ -383,6 +403,7 @@ impl ShardRequest {
             Self::MoveProgress { .. } => "MoveProgress",
             Self::ExportPart { .. } => "ExportPart",
             Self::ShipLog { .. } => "ShipLog",
+            Self::ShipReplica { .. } => "ShipReplica",
         }
     }
 }
@@ -897,9 +918,10 @@ impl ShardService {
             | Q::HandOver { .. }
             | Q::ExportPart { .. }
             | Q::MoveProgress { .. }
-            | Q::ShipLog { .. } => {
+            | Q::ShipLog { .. }
+            | Q::ShipReplica { .. } => {
                 return Err(ApiError::Internal(
-                    "a Move's op is the Coordinator's".into(),
+                    "a Move's or a Secondary Replica's op is the Coordinator's".into(),
                 ))
             }
         })
@@ -1084,6 +1106,35 @@ impl ShardClient {
             } if *blake3::hash(&bytes).as_bytes() == hash => Ok((bytes, end)),
             ShardResponse::ShipLog { .. } => Err(ApiError::Internal(
                 "a part of a Move's log does not hash as its source sent it".into(),
+            )),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// The Primary Replica's log from Seq `from` for the Secondary Replica on Node `node`, which
+    /// holds it through `held` durably ([`ShardRequest::ShipReplica`]), its hash checked: whole
+    /// Batches, the Primary Replica's committed Seq when it read them, and its Primary term.
+    pub async fn ship_replica(
+        &self,
+        shard: ShardIdentity,
+        node: Uuid,
+        (from, held): (u64, u64),
+    ) -> Result<(Vec<u8>, u64, u64), ApiError> {
+        let request = ShardRequest::ShipReplica {
+            shard,
+            node,
+            from,
+            held,
+        };
+        match self.call(&request).await? {
+            ShardResponse::ShipReplica {
+                bytes: ciborium::Value::Bytes(bytes),
+                hash,
+                end,
+                primary_term,
+            } if *blake3::hash(&bytes).as_bytes() == hash => Ok((bytes, end, primary_term)),
+            ShardResponse::ShipReplica { .. } => Err(ApiError::Internal(
+                "a part of the log does not hash as its Primary Replica sent it".into(),
             )),
             _ => Err(unexpected()),
         }
@@ -1457,6 +1508,12 @@ mod tests {
                 from: 42,
                 held: 37,
             },
+            ShardRequest::ShipReplica {
+                shard: shard(),
+                node: Uuid::from_u128(7),
+                from: 42,
+                held: 41,
+            },
         ];
         requests.iter().for_each(round_trip);
         // A mutation's frame decodes to the mutation framed.
@@ -1541,6 +1598,12 @@ mod tests {
                 bytes: ciborium::Value::Bytes(vec![1, 2, 3]),
                 hash: *blake3::hash(&[1, 2, 3]).as_bytes(),
                 end: 44,
+            },
+            ShardResponse::ShipReplica {
+                bytes: ciborium::Value::Bytes(vec![1, 2, 3]),
+                hash: *blake3::hash(&[1, 2, 3]).as_bytes(),
+                end: 44,
+                primary_term: 3,
             },
         ];
         for response in responses {

@@ -380,7 +380,8 @@ impl Coordinator {
     /// Answers a shard op another Node sent ([`ShardService::serve`]), a Move's export, its
     /// parts, its log or its hand-over here ([`Coordinator::export_shard`],
     /// [`Coordinator::export_part`], [`Coordinator::ship_log`],
-    /// [`Coordinator::fence_for_hand_over`]). A search's round, an op naming its Shards
+    /// [`Coordinator::fence_for_hand_over`]), and a Secondary Replica's ask of its Primary
+    /// Replica's log ([`Coordinator::ship_replica`]). A search's round, an op naming its Shards
     /// ([`ShardRequest::named`]), holds a place in this Node's search cap until its answer is
     /// built, waiting for one when none is free ([`Coordinator::round_slot`]). A Shard the op
     /// finds failed stops this Node, as a request made here does.
@@ -441,6 +442,26 @@ impl Coordinator {
                 hash: *blake3::hash(&bytes).as_bytes(),
                 bytes: ciborium::Value::Bytes(bytes),
                 end,
+            });
+        }
+        if let ShardRequest::ShipReplica {
+            shard,
+            node,
+            from,
+            held,
+        } = request
+        {
+            let this = Arc::clone(self);
+            let shipped =
+                tokio::task::spawn_blocking(move || this.ship_replica(shard, node, (from, held)));
+            let (bytes, end, primary_term) = shipped
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))??;
+            return Ok(ShardResponse::ShipReplica {
+                hash: *blake3::hash(&bytes).as_bytes(),
+                bytes: ciborium::Value::Bytes(bytes),
+                end,
+                primary_term,
             });
         }
         if let ShardRequest::MoveProgress { shard, move_id } = request {
