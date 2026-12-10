@@ -235,7 +235,10 @@ fn caught_up(cluster: &Cluster, c: &Collection, ids: std::ops::Range<u64>) {
                 }
                 let got = primary.shard.get(pk.as_bytes()).unwrap();
                 assert!(got.is_some(), "{pk}");
-                assert_eq!(held.shard.get(pk.as_bytes()).unwrap(), got, "{pk}");
+                // The durable Seq moves before the PK directory records the group (L6).
+                eventually(&format!("{pk} on the Secondary Replica"), || {
+                    held.shard.get(pk.as_bytes()).unwrap() == got
+                });
             }
         }
     }
