@@ -354,7 +354,8 @@ pub fn ivf_lists_suffix(version: u64) -> String {
 /// Progress of derived state, each a Seq of the Canonical log.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedCheckpoints {
-    /// Committed Seq when the manifest was published.
+    /// Committed Seq when the manifest was published. Under an outside commit, published
+    /// before anything consumes up to it, so a reopen commits up to it and no further (CL6).
     pub committed_seq: u64,
     /// Seq covered by the PK directory's durable runs (ADR-0004).
     pub pk_directory_seq: u64,
@@ -401,6 +402,12 @@ pub struct ReplicaState {
     pub role: ReplicaRole,
     /// Only grows (CL1). Term 0 has no Primary term marker: the log's start is its own.
     pub primary_term: u64,
+    /// Its committed Seq is advanced from outside (`Shard::commit_through`), and stays behind
+    /// its durable one meanwhile; otherwise it commits what it syncs (CL6). Its committed Seq
+    /// is recorded in `derived_checkpoints.committed_seq`. Left out when false, so such a
+    /// Manifest encodes as before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside_commit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

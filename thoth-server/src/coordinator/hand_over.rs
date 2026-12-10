@@ -296,6 +296,7 @@ impl Coordinator {
         let primary = ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: s.primary_term + 1,
+            ..Default::default()
         };
         let promoted = block_on(replica.shard.set_replica(primary));
         promoted.map_err(|e| format!("making the Replica here the Primary Replica: {e}"))?;
@@ -352,6 +353,7 @@ impl Coordinator {
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: s.primary_term + 1,
+            ..Default::default()
         };
         let what = || format!("Shard {} of {}", s.shard_id, c.id);
         let through = block_on(host.shard.set_replica(fence)).map_err(|e| {

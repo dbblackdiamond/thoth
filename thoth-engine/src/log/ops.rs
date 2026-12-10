@@ -176,6 +176,16 @@ impl OpDirectory {
         self.db.persist(PersistMode::Buffer)
     }
 
+    /// Holds `op_id` in flight, unless it is already: a Batch durable but not committed, whose
+    /// retry waits for its commit (CL6).
+    pub fn hold(&self, op_id: &[u8], payload_hash: [u8; 32]) {
+        let mut inflight = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        (inflight.entry(op_id.to_owned())).or_insert_with(|| Inflight {
+            payload_hash,
+            waiters: Vec::new(),
+        });
+    }
+
     /// Resolves every caller waiting on `op_id`.
     pub fn resolve(&self, op_id: &[u8], outcome: &Result<Ack, AppendError>) {
         let first = self

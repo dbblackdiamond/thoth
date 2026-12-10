@@ -377,7 +377,8 @@ fn an_export_taken_under_writes_imports_into_another_engine_and_answers_as_the_s
         replica.replica(),
         ReplicaState {
             role: ReplicaRole::SecondaryReplica,
-            primary_term: 0
+            primary_term: 0,
+            ..Default::default()
         },
         "a copy is a Secondary Replica until a hand-over"
     );
@@ -393,6 +394,7 @@ fn an_export_taken_under_writes_imports_into_another_engine_and_answers_as_the_s
     let primary = ReplicaState {
         role: ReplicaRole::PrimaryReplica,
         primary_term: 1,
+        ..Default::default()
     };
     block_on(replica.set_replica(primary)).unwrap();
     let mut ordered: Vec<Written> = written;
@@ -922,6 +924,7 @@ fn v0_0_2_s_directory_entries_are_exported_byte_for_byte_and_import_to_the_same_
     let primary = ReplicaState {
         role: ReplicaRole::PrimaryReplica,
         primary_term: 1,
+        ..Default::default()
     };
     block_on(replica.set_replica(primary)).unwrap();
     for w in [&a, &b] {

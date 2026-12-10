@@ -20,6 +20,7 @@ fn primary(primary_term: u64) -> ReplicaState {
     ReplicaState {
         role: ReplicaRole::PrimaryReplica,
         primary_term,
+        ..Default::default()
     }
 }
 
@@ -27,6 +28,7 @@ fn secondary(primary_term: u64) -> ReplicaState {
     ReplicaState {
         role: ReplicaRole::SecondaryReplica,
         primary_term,
+        ..Default::default()
     }
 }
 
