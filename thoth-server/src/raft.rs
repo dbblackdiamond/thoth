@@ -13,17 +13,18 @@ mod runtime;
 
 pub use runtime::Runtime;
 
-use crate::catalog::{Catalog, Change, NodeAddr, NodeRecord, NodeState, Outcome};
+use crate::catalog::{Catalog, Change, Level, NodeAddr, NodeRecord, NodeState, Outcome, RELEASE};
 use crate::transport::{self, Handler, Transport};
 use futures_util::TryStreamExt;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{
-    ForwardReason, ForwardToLeader, RPCError, ReplicationClosed, StreamingError, Unreachable,
+    ClientWriteError, Fatal, ForwardReason, ForwardToLeader, PreconditionFailed, RPCError,
+    RaftError, ReplicationClosed, StreamingError, Unreachable,
 };
 use openraft::network::RPCOption;
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
-    VoteResponse,
+    VoteResponse, WriteOption, WriteResponse,
 };
 use openraft::storage::{EntryResponder, IOFlushed, LogState, RaftStateMachine, Snapshot};
 use openraft::type_config::alias::{
@@ -146,9 +147,48 @@ pub(crate) fn load<T: DeserializeOwned>(
     if crc != crc32c::crc32c(body).to_le_bytes() {
         return Err(corrupt());
     }
-    ciborium::from_reader(body)
-        .map(Some)
-        .map_err(io::Error::other)
+    ciborium::from_reader(body).map(Some).map_err(|e| {
+        if !later(&e) {
+            return io::Error::other(e);
+        }
+        // A log names the first entry it cannot read.
+        #[derive(Deserialize)]
+        struct Entries {
+            entries: BTreeMap<u64, ciborium::Value>,
+        }
+        let entries = ciborium::from_reader::<Entries, _>(body).ok();
+        let index = entries.and_then(|l| unreadable(l.entries.values()));
+        let what = index.map_or(name.to_owned(), |i| format!("{name} entry {i}"));
+        io::Error::new(io::ErrorKind::InvalidData, written_later(&what))
+    })
+}
+
+/// Whether `e`, an error decoding what a Node holds or is sent, is a variant this release does
+/// not know, as a later release writes (clustering design section 13.5); not a corrupt one.
+fn later(e: &impl Display) -> bool {
+    // serde's own words for it, whatever the format.
+    e.to_string().contains("unknown variant")
+}
+
+/// The index of the first of `entries` that holds a variant this release does not know.
+fn unreadable<'a>(entries: impl IntoIterator<Item = &'a ciborium::Value>) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Indexed {
+        log_id: LogId,
+    }
+    let mut entries = entries.into_iter();
+    let entry = entries.find(|e| e.deserialized::<Entry>().is_err_and(|e| later(&e)))?;
+    Some(entry.deserialized::<Indexed>().ok()?.log_id.index())
+}
+
+/// Why this Node cannot go on with `what`, which a later release wrote: one it does not start
+/// on, or stops on while running ([`cannot_follow`]).
+fn written_later(what: &str) -> String {
+    format!(
+        "{what} was written by a release later than {RELEASE}, which cannot read it: start this \
+         Node on that release again (going back is restoring the data directory copied before \
+         the upgrade)"
+    )
 }
 
 /// One Node's Raft log: in memory, and written whole to `raft-log` at each change. A Catalog
@@ -279,7 +319,10 @@ impl Applied {
             // a promotion's joint entry is its one version, and the entry that ends the joint
             // membership changes nothing. A Node keeps its state, which is the Catalog's (a
             // draining mark), and one that leaves the membership is recorded `removed`; a drop
-            // that only Nodes leaving held back is finished, as their report would.
+            // that only Nodes leaving held back is finished, as their report would. A Node of
+            // 0.0.3 or later that records its own new address or release at version 0, so alone
+            // and holding nothing else, makes no version either: an upgrade before its join ran
+            // leaves it at 0, by which `deploy/kubernetes/cluster/join.sh` tells a new Server.
             EntryPayload::Membership(m) => {
                 let voters: BTreeSet<NodeId> = m.voter_ids().collect();
                 let next = catalog.version + u64::from(!catalog.nodes.is_empty());
@@ -301,7 +344,13 @@ impl Applied {
                 };
                 let nodes: BTreeMap<Uuid, NodeRecord> = m.nodes().map(record).collect();
                 let first = catalog.nodes.is_empty();
-                if !first && catalog.nodes != nodes {
+                // Alone, the Node writes its own record, at its own release: a record v0.0.2
+                // wrote still counts, as on the Nodes of v0.0.2 that replayed it.
+                let ruled = |n: &NodeRecord| n.addr.release.as_deref().and_then(Level::of);
+                let alone = catalog.version == 0
+                    && catalog.nodes.keys().eq(nodes.keys())
+                    && nodes.values().all(|n| ruled(n) >= Some(Level::FIRST));
+                if !first && !alone && catalog.nodes != nodes {
                     catalog.version += 1;
                 }
                 let left = catalog.nodes.keys().filter(|id| !nodes.contains_key(id));
@@ -742,9 +791,9 @@ pub(crate) enum Message {
     /// Boxed: it carries the whole Catalog.
     Snapshot(NodeId, Box<(Vote, SnapshotMetaOf<Types>, Applied)>),
     Join(Join),
-    /// A Catalog change, from the Node `from`, which is not the Leader. Each message that asks
-    /// the Leader to change something names its sender, which it refuses unless a member
-    /// ([`of_a_member`]).
+    /// A Catalog change, from the Node `from`, which is not the Leader; a raise of the cluster
+    /// level is the Leader's own ([`write`]). Each message that asks the Leader to change
+    /// something names its sender, which it refuses unless a member ([`of_a_member`]).
     Change {
         from: NodeId,
         change: Change,
@@ -946,20 +995,31 @@ pub async fn reconciled(transport: &dyn Transport, to: &str, version: u64) -> Re
 /// changes, and their [`Join`]s, passed on to the Leader through `transport`, each answered
 /// against the Catalog `applied` holds, a recovery's ask for a promise against it and `log`
 /// too, and the Catalog version it has reconciled to, from `reconciled`. Each arrives through
-/// the network, which refused it unless it held this Node's cluster key.
+/// the network, which refused it unless it held this Node's cluster key. An append from its
+/// Leader that this release cannot read is told to `stop` ([`cannot_follow`]).
 pub fn handler(
     raft: Raft,
     transport: Arc<dyn Transport>,
     log: LogStore,
     applied: Arc<Mutex<Applied>>,
     reconciled: watch::Receiver<u64>,
+    stop: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Handler {
     let promising = Arc::new(tokio::sync::Mutex::new(()));
     Arc::new(move |request: Vec<u8>| {
         let (raft, transport, log) = (raft.clone(), Arc::clone(&transport), log.clone());
         let (applied, reconciled) = (Arc::clone(&applied), reconciled.clone());
-        let promising = Arc::clone(&promising);
+        let (promising, stop) = (Arc::clone(&promising), Arc::clone(&stop));
         Box::pin(async move {
+            let message = match ciborium::from_reader::<Message, _>(request.as_slice()) {
+                Ok(message) => message,
+                Err(e) => {
+                    if let Some(why) = cannot_follow(&raft, &request) {
+                        stop(why);
+                    }
+                    return cbor(&Err::<(), _>(e.to_string()));
+                }
+            };
             serve(
                 &raft,
                 &*transport,
@@ -967,11 +1027,48 @@ pub fn handler(
                 &applied,
                 &promising,
                 reconciled,
-                &request,
+                message,
             )
             .await
         })
     })
+}
+
+/// Why this Node cannot follow its Raft group any more, if `request`, which it cannot read, is an
+/// append for it from the Leader it follows, in that Leader's term, holding an entry of a variant
+/// this release does not know, as a later release writes: its log stops before that entry, and
+/// its Catalog with it, a raise of the cluster level above its release included (clustering
+/// design section 13.5). So is such a snapshot, whose Catalog holds one, as a Node gets once its
+/// Leader purged the entries it lacks. Anything else it cannot read gets an error and stops
+/// nothing, as it may come from outside the group: from a Node lost or removed, of another term,
+/// or sent for another Node at this one's address ([`of_this_recovery`], [`for_this_node`]).
+fn cannot_follow(raft: &Raft, request: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    enum Read {
+        Append(NodeId, Appended),
+        Snapshot(NodeId, (Vote, ciborium::Value, ciborium::Value)),
+    }
+    #[derive(Deserialize)]
+    struct Appended {
+        vote: Vote,
+        entries: Vec<ciborium::Value>,
+    }
+    let (to, vote, what) = match ciborium::from_reader(request).ok()? {
+        Read::Append(to, append) => {
+            let index = unreadable(&append.entries);
+            (to, append.vote, index.map(|i| format!("{LOG} entry {i}")))
+        }
+        // A snapshot has no entry index to name.
+        Read::Snapshot(to, (vote, _, applied)) => {
+            let unknown = applied.deserialized::<Applied>().is_err_and(|e| later(&e));
+            let what = unknown.then(|| "the Leader's snapshot".to_owned());
+            (to, vote, what)
+        }
+    };
+    let metrics = raft.metrics();
+    let m = metrics.borrow_watched();
+    let followed = to == m.id && m.vote.is_committed() && vote == m.vote;
+    Some(written_later(&what.filter(|_| followed)?))
 }
 
 /// The answer to `join`: a member already, or added as a non-voter by the Leader, this Node or
@@ -992,11 +1089,22 @@ pub(crate) async fn join(
         return JoinAnswer::Retry(e.to_string());
     }
     let id = Uuid::from_u128(join.id);
-    if lock(applied).catalog.removed.contains(&id) {
+    let (catalog, last) = {
+        let applied = lock(applied);
+        (Arc::clone(&applied.catalog), applied.last)
+    };
+    if catalog.removed.contains(&id) {
         return JoinAnswer::Refused(format!(
             "Node {id} was removed from the cluster: it joins again only on an empty data \
              directory, as a new Node"
         ));
+    }
+    if let Some(why) = catalog.refuses_release(id, join.addr.release.as_deref()) {
+        tracing::warn!(
+            why,
+            "a Node of a release earlier than the cluster level is refused"
+        );
+        return JoinAnswer::Refused(why);
     }
     // Committed: a membership a Leader appended may be lost with it.
     let membership = m.committed_membership_config;
@@ -1020,16 +1128,25 @@ pub(crate) async fn join(
     if !join.add {
         return JoinAnswer::Welcome;
     }
+    // Proposed only while the log ends at the entry `catalog` was read at: a raise of the
+    // cluster level appended since, not applied yet, might refuse the Node's release.
+    let read = Precondition::LastLogId { last_log_id: last };
+    let nodes = BTreeMap::from([(join.id, join.addr.clone())]);
     // Without waiting for the Node to catch up: it waits itself, and a Leader waiting on a
     // Node that went down would never answer.
     let done = match recorded {
-        None => raft.add_learner(join.id, join.addr.clone(), false).await,
+        // As `add_learner`, which takes no precondition.
+        None => {
+            let add = ChangeMembers::AddNodes(nodes);
+            raft.change_membership_if(add, true, [read]).await
+        }
         Some(_) => {
-            let nodes = ChangeMembers::SetNodes(BTreeMap::from([(join.id, join.addr.clone())]));
             let unchanged = Precondition::LastMembershipLogId {
                 last_membership_log_id: *membership.log_id(),
             };
-            raft.change_membership_if(nodes, false, [unchanged]).await
+            let set = ChangeMembers::SetNodes(nodes);
+            raft.change_membership_if(set, false, [unchanged, read])
+                .await
         }
     };
     let e = match done {
@@ -1066,8 +1183,11 @@ pub(crate) fn leader_at(forward: &ForwardToLeader<Types>) -> Option<&str> {
 /// own, while there are more. It ends a joint membership a Leader before it left first. So the
 /// Leader that adds a Node, or applies a voter count, seats the voters once that is applied,
 /// and if it stops in between, the next Leader does. A change is proposed only while the
-/// membership is the one the Catalog was read from. Runs until the group stops.
-pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
+/// membership is the one the Catalog was read from. The Leader raises the cluster level the
+/// same way ([`raise_level`]): once a Node's release is recorded, and when it comes to lead;
+/// unless `raises` is false (`server.raise_cluster_level: manual`), which leaves it to an
+/// operator. Runs until the group stops.
+pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>, raises: bool) {
     let mut metrics = raft.metrics();
     loop {
         let leader = {
@@ -1076,11 +1196,116 @@ pub async fn seat_voters(raft: Raft, applied: Arc<Mutex<Applied>>) {
         };
         if let Some(leader) = leader {
             seat(&raft, leader, &applied).await;
+            if raises {
+                raise_level(&raft, &applied).await;
+            }
         }
         if metrics.changed().await.is_err() {
             return;
         }
     }
+}
+
+/// One step of [`seat_voters`] on the Leader: it raises the cluster level once its applied
+/// Catalog says one is due ([`Catalog::level_due`]): every Node records a release at or above
+/// it, the Leader's own included, so every Node reads the change, which is new in the release
+/// that adds the level (clustering design section 13.5). Proposed only while the log ends at
+/// the entry that Catalog was read at ([`write_at`]). Whether it is still due is checked again
+/// when the change is applied, alike on every Node. A step that fails, as one that finds the
+/// log moved on, is tried again at the next change of the metrics: the entry it found, applied.
+async fn raise_level(raft: &Raft, applied: &Mutex<Applied>) {
+    let (level, last) = {
+        let applied = lock(applied);
+        (applied.catalog.level_due(RELEASE), applied.last)
+    };
+    // A Catalog read at no entry holds no Node, so has no level due.
+    let (Some(level), Some(last)) = (level, last) else {
+        return;
+    };
+    match write_at(raft, Change::RaiseLevel { level }, last).await {
+        Ok(written) => match written.response {
+            Ok(_) => tracing::info!(%level, "the cluster level is raised"),
+            Err(why) => tracing::debug!(why, "the cluster level is not raised"),
+        },
+        Err(e) => tracing::debug!(error = %e, "the cluster level is not raised yet"),
+    }
+}
+
+/// Proposes `change` only while the log ends at `last`, the entry the Catalog it was decided on
+/// was read at, as a join is ([`join`]): a raise of the cluster level must not follow a join
+/// appended since and not applied yet, which may record a Node of an earlier release, then sent
+/// a change it cannot read. A log that moved on fails it with
+/// [`ClientWriteError::PreconditionFailed`], appending nothing.
+async fn write_at(
+    raft: &Raft,
+    change: Change,
+    last: LogId,
+) -> Result<WriteResponse<Types>, WriteError> {
+    let fatal = |e: Fatal<Types>| -> WriteError { Box::new(RaftError::Fatal(e)) };
+    let option = WriteOption::expect_last_log_id(last);
+    let mut written = (raft.client_write_many([change], option).await).map_err(fatal)?;
+    let written = written.try_next().await.map_err(fatal)?;
+    let written = written.ok_or_else(|| fatal(Fatal::Stopped))?;
+    written.map_err(|e| Box::new(RaftError::APIError(e)))
+}
+
+/// openraft's error for a write, boxed, as it is large.
+pub(crate) type WriteError = Box<RaftError<Types, ClientWriteError<Types>>>;
+
+/// The raise of the cluster level an operator asks of this Node, as the Leader
+/// (`POST /cluster/level`): to the level due as its applied Catalog reads it at the release it
+/// runs ([`Catalog::level_to_raise`]), whichever Node was asked and whatever level it read, so
+/// never above the Leader's release; proposed as the Leader's own raise is ([`write_at`]), and
+/// while the log has moved on, asked again once the Catalog reads it. The index of the entry
+/// the answer stands at, and what it came to: the raise applied, or, none being due, the
+/// Catalog as read, or its refusal naming a Node of an earlier release.
+async fn raise(raft: &Raft, applied: &Mutex<Applied>) -> Result<(u64, Outcome), WriteError> {
+    loop {
+        let (catalog, last) = {
+            let applied = lock(applied);
+            (Arc::clone(&applied.catalog), applied.last)
+        };
+        let at = last.index().unwrap_or_default();
+        let level = match catalog.level_to_raise(RELEASE) {
+            Ok(level) => level,
+            Err(why) => return Ok((at, Err(why))),
+        };
+        // A Catalog read at no entry holds no Node, so has no level due.
+        let (Some(level), Some(last)) = (level, last) else {
+            return Ok((at, Ok(catalog.version)));
+        };
+        let e = match write_at(raft, Change::RaiseLevel { level }, last).await {
+            Ok(written) => return Ok((written.log_id.index(), written.response)),
+            Err(e) => e,
+        };
+        let RaftError::APIError(ClientWriteError::PreconditionFailed(
+            PreconditionFailed::LastLogIdMismatch { actual, .. },
+        )) = &*e
+        else {
+            return Err(e);
+        };
+        // As long as a commit waits: the Node asked waits no longer.
+        let wait = raft.wait(Some(crate::catalog::WAIT));
+        let read = wait.applied_index_at_least(actual.index(), "the log applied");
+        if read.await.is_err() {
+            return Err(e);
+        }
+    }
+}
+
+/// Writes `change` on this Node, if it leads: the index of its entry and what applying it came
+/// to. A raise of the cluster level is the Leader's own ([`raise`]), whatever level the Node
+/// that asked for it read.
+pub(crate) async fn write(
+    raft: &Raft,
+    applied: &Mutex<Applied>,
+    change: Change,
+) -> Result<(u64, Outcome), WriteError> {
+    if let Change::RaiseLevel { .. } = change {
+        return raise(raft, applied).await;
+    }
+    let written = raft.client_write(change).await?;
+    Ok((written.log_id.index(), written.data))
 }
 
 /// One step of [`seat_voters`] on the Leader `leader`. A step that fails is tried again at the
@@ -1502,15 +1727,11 @@ async fn serve(
     applied: &Mutex<Applied>,
     promising: &tokio::sync::Mutex<()>,
     mut reconciled: watch::Receiver<u64>,
-    request: &[u8],
+    message: Message,
 ) -> Vec<u8> {
     fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
         cbor(&answer.map_err(|e| e.to_string()))
     }
-    let message = match ciborium::from_reader::<Message, _>(request) {
-        Ok(message) => message,
-        Err(e) => return answer::<()>(Err(e)),
-    };
     let (me, term) = {
         let metrics = raft.metrics();
         let m = metrics.borrow_watched();
@@ -1543,8 +1764,7 @@ async fn serve(
             if let Err(why) = of_a_member(&raft.metrics().borrow_watched(), from) {
                 return answer::<()>(Err(why));
             }
-            let written = raft.client_write(change).await;
-            answer(written.map(|written| (written.log_id.index(), written.data)))
+            answer(write(raft, applied, change).await)
         }
         Message::Unseat { from, unseat: u } => {
             answer(Ok::<_, String>(unseat(raft, applied, from, u, false).await))

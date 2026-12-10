@@ -170,12 +170,18 @@ pub enum KeyClass {
 }
 
 /// Why the Server stops serving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
     /// SIGTERM: a clean stop.
     Terminated,
     /// A Shard failed at run time and must be reopened, which the Server does not do in place.
     ShardFailed,
+    /// The Node cannot follow its Catalog any more, and why: its Leader sends it an entry or a
+    /// snapshot its release cannot read ([`CatalogStore::cannot_follow`]).
+    CannotFollow(String),
+    /// The Node applied a cluster level above the release it runs, why
+    /// ([`crate::catalog::Catalog::refuses_release`]): it stops as its start would refuse it.
+    ReleaseRefused(String),
 }
 
 /// A call's refusal; the HTTP layer maps each to its status and code. A shard op's crosses
@@ -271,6 +277,11 @@ pub enum ApiError {
     /// is draining or down; nothing changed.
     #[error("{0}")]
     ResetRefused(String),
+    /// An operator's raise of the cluster level refused: a Node records an earlier release, or
+    /// none; nothing changed. New in 0.0.3 and admin only: answered on the admin listener, never
+    /// sent to another Node, which a Node of v0.0.2 could not read (clustering design 13.5).
+    #[error("{0}")]
+    LevelRefused(String),
     #[error(
         "the request deadline passed; a write's outcome is unknown: retry it with the same Op id"
     )]
@@ -300,6 +311,9 @@ struct MoveClaim {
     /// This Node's clock, in ms since the Unix epoch, when it last appended a part of the
     /// source's log, or ended the copy: none until then, since its start included.
     appended_at_ms: Option<u64>,
+    /// Why the Move waits here for its Nodes' releases, as its source refused it last or this
+    /// Node's own record says (clustering design section 13.5); none once it goes on.
+    waiting: Option<String>,
     /// What the Move reads from its source, paced (`server.move_bytes_per_second`), its bytes
     /// counted as progress too.
     pace: Arc<crate::file_copy::Pace>,
@@ -350,6 +364,8 @@ pub struct Coordinator {
     /// The places held in the search cap, [`Coordinator::search_cap`]: without a cap a burst
     /// parks a blocking thread per waiting search and Shard.
     searches: AtomicUsize,
+    /// Told each time a place in the search cap is given back, for a round waiting for one.
+    search_freed: tokio::sync::Notify,
     /// `searches_per_search_turn` x the Engine's search turns: the default search cap's
     /// places for each Node of the cluster.
     searches_per_node: usize,
@@ -528,10 +544,19 @@ impl Coordinator {
             api: Some(config.server.api_bind),
             api_address: Some(config.server.api_address.clone()).filter(|a| !a.is_empty()),
             cluster: address.clone(),
-            release: Some(crate::catalog::RELEASE.into()),
+            release: Some(
+                config
+                    .server
+                    .release
+                    .as_deref()
+                    .unwrap_or(crate::catalog::RELEASE)
+                    .into(),
+            ),
         };
         let kept = cluster.clone();
-        let catalog = Arc::new(CatalogStore::open(Arc::clone(&fs), dir, addr, cluster)?);
+        let raise = config.server.raise_cluster_level;
+        let catalog = CatalogStore::open_raising(Arc::clone(&fs), dir, addr, cluster, raise)?;
+        let catalog = Arc::new(catalog);
         // Its cluster address, or its id when it has none, as its Catalog records it.
         let own = address.unwrap_or_else(|| catalog.id().to_string());
         let transport = kept.network.transport(&own);
@@ -558,6 +583,7 @@ impl Coordinator {
         });
         let coordinator = Self {
             searches: AtomicUsize::new(0),
+            search_freed: tokio::sync::Notify::new(),
             searches_per_node,
             server: config.server.clone(),
             engine_config: config.engine.clone(),
@@ -615,7 +641,8 @@ impl Coordinator {
     /// its own ([`Coordinator::drops`], [`Coordinator::bootstraps`]); and while a
     /// definition its Replicas are building is not active for its Collection, every
     /// [`REPORT_EVERY`] too, to report it once built. It starts the Codebook thread too, which
-    /// it wakes after each change applied (`coordinator::codebooks`). A Server whose Node is
+    /// it wakes after each change applied (`coordinator::codebooks`). It stops the Server once
+    /// the Node cannot follow its Catalog ([`CatalogStore::cannot_follow`]). A Server whose Node is
     /// alone for good ([`Coordinator::open`]) starts it once in an `Arc`.
     pub fn follow(self: &Arc<Self>) {
         let Some(applied) = self.catalog.watch_applied() else {
@@ -641,6 +668,26 @@ impl Coordinator {
                     let reconciled = {
                         let Some(this) = this.upgrade() else { return };
                         if this.stopping().is_some() {
+                            return;
+                        }
+                        if let Some(why) = this.catalog.cannot_follow() {
+                            tracing::error!(
+                                why,
+                                "the Node cannot follow its Catalog: the Server stops"
+                            );
+                            this.stop(Stop::CannotFollow(why));
+                            return;
+                        }
+                        // The check of its start (`CatalogStore::open`), on each Catalog it applies:
+                        // a stale record of its release let the level rise above it.
+                        let catalog = this.catalog();
+                        let release = Some(this.release());
+                        if let Some(why) = catalog.refuses_release(this.node_id(), release) {
+                            tracing::error!(
+                                why,
+                                "the Node runs a release below the cluster level: the Server stops"
+                            );
+                            this.stop(Stop::ReleaseRefused(why));
                             return;
                         }
                         let change = match this.changes.try_lock() {
@@ -855,6 +902,21 @@ impl Coordinator {
         })
     }
 
+    /// Raises the cluster level to the level due ([`CatalogStore::raise_level`]); a Node of an
+    /// earlier release, or none, refuses it as `LevelRefused`.
+    pub async fn raise_level(self: &Arc<Self>) -> Result<(), ApiError> {
+        let this = Arc::clone(self);
+        let raised = tokio::task::spawn_blocking(move || this.catalog.raise_level());
+        let raised = raised
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        raised.map_err(|e| match e {
+            CatalogError::Refused(why) => ApiError::LevelRefused(why),
+            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+            e => ApiError::Internal(format!("raising the cluster level: {e}")),
+        })
+    }
+
     /// Marks the Node `node` draining, so that no create places a Shard on it, or takes the mark
     /// away; a Node in that state already changes nothing (clustering design section 13). 404
     /// for a Node this Node's Catalog does not list.
@@ -996,9 +1058,9 @@ impl Coordinator {
 
     /// Stops serving: readiness fails from now on and [`Coordinator::stopped`] resolves.
     pub fn stop(&self, why: Stop) {
-        // A failure outranks a clean stop: the exit status must say a Shard failed.
+        // A failure outranks a clean stop: the exit status must say what failed.
         self.stop.send_modify(|stop| {
-            if *stop != Some(Stop::ShardFailed) {
+            if matches!(stop, None | Some(Stop::Terminated)) {
                 *stop = Some(why);
             }
         });
@@ -1006,7 +1068,7 @@ impl Coordinator {
 
     /// Why the Server stops, once it does.
     pub fn stopping(&self) -> Option<Stop> {
-        *self.stop.borrow()
+        self.stop.borrow().clone()
     }
 
     /// Resolves once [`Coordinator::stop`] is called.
@@ -1054,6 +1116,12 @@ impl Coordinator {
     /// The `server:` settings, for the limits the HTTP layer applies.
     pub fn settings(&self) -> &ServerConfig {
         &self.server
+    }
+
+    /// The release this Node runs, as it records it at its start: `thoth-server`'s version
+    /// ([`crate::catalog::RELEASE`]), or the one a test opens it as (`server.release`).
+    fn release(&self) -> &str {
+        (self.server.release.as_deref()).unwrap_or(crate::catalog::RELEASE)
     }
 
     /// Brings one Collection into line with its catalog entry: writes its field dictionary's

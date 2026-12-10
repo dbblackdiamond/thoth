@@ -382,8 +382,8 @@ impl Coordinator {
     /// [`Coordinator::export_part`], [`Coordinator::ship_log`],
     /// [`Coordinator::fence_for_hand_over`]). A search's round, an op naming its Shards
     /// ([`ShardRequest::named`]), holds a place in this Node's search cap until its answer is
-    /// built, and is refused 429 at once without one. A Shard the op finds failed stops this
-    /// Node, as a request made here does.
+    /// built, waiting for one when none is free ([`Coordinator::round_slot`]). A Shard the op
+    /// finds failed stops this Node, as a request made here does.
     async fn serve_shard(
         self: &Arc<Self>,
         mut request: ShardRequest,
@@ -456,9 +456,10 @@ impl Coordinator {
             });
         }
         let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());
-        let _slot = (!named.is_empty())
-            .then(|| self.search_slot())
-            .transpose()?;
+        let _slot = match named.is_empty() {
+            true => None,
+            false => Some(self.round_slot().await?),
+        };
         let answer = self.service.serve(request).await;
         // An op of one Shard fails whole; a search's round answers each Shard's outcome.
         let failures: Vec<_> = match &answer {

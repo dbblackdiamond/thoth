@@ -22,6 +22,7 @@ mod recover;
 
 pub use recover::{Recovery, Unavailable};
 
+use crate::config::RaiseClusterLevel;
 use crate::file_copy::{self, Offers};
 use crate::raft::{self, Applied, LogStore, Network, Raft, Runtime, StateMachine};
 use crate::transport::{self, Faults, InMemoryNetwork};
@@ -35,7 +36,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
@@ -79,7 +80,43 @@ pub struct Catalog {
     /// never move a Shard between them (clustering design section 13.5).
     #[serde(default)]
     pub moves_between: BTreeSet<[String; 2]>,
+    /// The cluster level: the earliest release every Node runs, as the Nodes recorded theirs
+    /// when the Leader last raised it ([`Change::RaiseLevel`]). Never lowered. `None` until
+    /// every Node runs a release that has one ([`Level::FIRST`]), as in a Catalog of v0.0.2,
+    /// which holds none. Read through [`Catalog::at_least`] before anything an earlier release
+    /// cannot read is proposed, set or sent (clustering design section 13.5).
+    #[serde(default)]
+    pub level: Option<Level>,
     pub collections: Vec<Collection>,
+}
+
+/// A release as the cluster level orders it: its `major.minor.patch`, and nothing after. So
+/// `0.0.3-dev` and `0.0.3` are one level, above `0.0.2` and below `0.0.4-dev`: the builds of a
+/// version, before its tag and after, make one cluster (clustering design section 13.5). A
+/// triple, which never changes shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Level(pub u64, pub u64, pub u64);
+
+impl Level {
+    /// The first level: 0.0.3, the release that adds the cluster level. A Node of an earlier
+    /// release reads neither the level nor the change that raises it, so none is below it.
+    pub const FIRST: Level = Level(0, 0, 3);
+
+    /// The level of `release`, a version as `thoth-server`'s ([`RELEASE`]); `None` for one that
+    /// is not `major.minor.patch` with an optional `-` or `+` suffix, which is then below every
+    /// level, as a release not recorded is.
+    pub fn of(release: &str) -> Option<Level> {
+        let numbers = release.split(['-', '+']).next()?;
+        let mut parts = numbers.split('.').map(|part| part.parse::<u64>().ok());
+        let level = Level(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(level)
+    }
+}
+
+impl Display for Level {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
 }
 
 /// The voter count of a cluster no operator set one for.
@@ -100,6 +137,7 @@ impl Default for Catalog {
             voter_count: VOTER_COUNT,
             removed: BTreeSet::new(),
             moves_between: BTreeSet::new(),
+            level: None,
             collections: Vec::new(),
         }
     }
@@ -151,6 +189,15 @@ pub enum NodeState {
 
 /// A change to the Catalog: one entry of its Raft log, checked against the Catalog it is
 /// applied to.
+///
+/// **Adding a variant**, or a field whose loss changes what a Node does: a Node of an earlier
+/// release cannot read it, receives no entry after it, and does not start while its `raft-log`
+/// holds it (clustering design section 13.5). So propose it only once every Node runs the
+/// release that adds it, which the cluster level says: name that release as a [`Level`], and
+/// refuse the call that would propose the change unless [`Catalog::at_least`] holds for it, as
+/// `if !catalog.at_least(Level(0, 0, 3)) { refuse }`. The same check comes before a new variant
+/// of anything else Nodes send each other or store. Every Node must still apply the variant
+/// alike, and its encoding joins its release's directory of fixtures (`compat.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
     /// A new Collection, its version, field ids and Placement set when applied. Refused if its
@@ -256,6 +303,16 @@ pub enum Change {
     /// design section 13.5). An allowance held already makes no version. Refused for a release
     /// that is empty, or the same twice.
     AllowMovesBetween { releases: [String; 2] },
+    /// Raises the cluster level to `level` ([`Catalog::level`]), proposed by the Leader, by
+    /// itself unless `server.raise_cluster_level` is `manual`, or at an operator's call
+    /// (`POST /cluster/level`), once every Node records a release at or above it
+    /// ([`Catalog::level_due`]): new in 0.0.3, so never proposed while a Node of an earlier
+    /// release would have to read it. A level at or below the one held makes no version, so
+    /// the level never goes down. Refused, changing nothing, while a Node records an earlier
+    /// release, or none: one recorded since the Leader read its Catalog. The one a Node makes
+    /// as it starts its cluster, at version 0, makes no version either: a new Server's Catalog
+    /// stays at version 0.
+    RaiseLevel { level: Level },
 }
 
 /// openraft logs a change by it.
@@ -304,6 +361,7 @@ impl Display for Change {
             Change::AllowMovesBetween { releases: [a, b] } => {
                 write!(f, "Moves allowed between releases {a} and {b}")
             }
+            Change::RaiseLevel { level } => write!(f, "cluster level {level}"),
         }
     }
 }
@@ -929,9 +987,101 @@ impl Catalog {
                     return Ok(self.version);
                 }
             }
+            Change::RaiseLevel { level } => {
+                if Some(level) <= self.level {
+                    return Ok(self.version);
+                }
+                if let Some(why) = self.behind(level) {
+                    return Err(format!("{why}: the cluster level is not raised to {level}"));
+                }
+                self.level = Some(level);
+                // Raised by a Node as it starts its cluster, before any change: its Catalog
+                // stays at version 0, by which `deploy/kubernetes/cluster/join.sh` tells a new
+                // Server from a member.
+                if self.version == 0 {
+                    return Ok(0);
+                }
+            }
         }
         self.version = version;
         Ok(version)
+    }
+
+    /// Whether every Node of the cluster runs the release `level` or a later one: the release
+    /// gate (clustering design section 13.5). Whatever a Node of an earlier release cannot read
+    /// (a new variant of a [`Change`], of a message or of a shard op, a new record kind, a field
+    /// whose loss changes what a Node does) is proposed, set or sent only where this holds for
+    /// the release that adds it. A Catalog a Node holds may be behind the cluster's, and the
+    /// level only rises: where it holds here, it holds in the cluster. A call refused where it
+    /// does not hold says so with [`Catalog::refuses_below_level`].
+    pub fn at_least(&self, level: Level) -> bool {
+        self.level >= Some(level)
+    }
+
+    /// The level the Leader, itself running `release`, raises the cluster to, if any: the
+    /// earliest release the Nodes record, or its own if that is earlier, when above the level
+    /// held. None while a Node records no release, or one that is not a version; and none below
+    /// [`Level::FIRST`], as a Node of an earlier release does not read the change.
+    pub fn level_due(&self, release: &str) -> Option<Level> {
+        let recorded = |n: &NodeRecord| n.addr.release.as_deref().and_then(Level::of);
+        let earliest = self.nodes.values().map(recorded).min()??;
+        let due = earliest.min(Level::of(release)?);
+        (due >= Level::FIRST && Some(due) > self.level).then_some(due)
+    }
+
+    /// The level an operator's raise makes on a Node running `release` (`POST /cluster/level`):
+    /// the level due ([`Catalog::level_due`]), or none when the level held is at `release`'s
+    /// already. Refused, before anything is proposed, while no level is due as a Node records a
+    /// release earlier than `release`, or none: that Node may not read the change.
+    pub fn level_to_raise(&self, release: &str) -> Result<Option<Level>, String> {
+        if let Some(due) = self.level_due(release) {
+            return Ok(Some(due));
+        }
+        let Some(own) = Level::of(release).filter(|own| Some(*own) > self.level) else {
+            return Ok(None);
+        };
+        match self.behind(own) {
+            Some(why) => Err(format!("{why}: the cluster level is not raised to {own}")),
+            None => Ok(None),
+        }
+    }
+
+    /// The refusal of `what`, which the release `level` adds, while the cluster level is below
+    /// it ([`Catalog::at_least`] false), saying what lifts it: the Node that runs an earlier
+    /// release, to upgrade; or, every Node running `level` or a later one, the operator's raise,
+    /// which `server.raise_cluster_level: manual` waits for. None at or above `level`. Stage 2's
+    /// refusals give it, one text for each (clustering design section 13.5).
+    pub fn refuses_below_level(&self, level: Level, what: &str) -> Option<String> {
+        if self.at_least(level) {
+            return None;
+        }
+        let held = self.level.map_or("not set".into(), |l| l.to_string());
+        Some(match self.behind(level) {
+            Some(why) => format!(
+                "the cluster level is {held}: {why}: start it on release {level} or a later one to use {what}"
+            ),
+            None => format!(
+                "the cluster level is {held}: every Node runs release {level} or a later one: raise it with POST /cluster/level to use {what}"
+            ),
+        })
+    }
+
+    /// That a Node runs a release earlier than `level`, the first by id, if one does
+    /// ([`earlier`]).
+    fn behind(&self, level: Level) -> Option<String> {
+        let mut nodes = self.nodes.iter();
+        nodes.find_map(|(id, n)| earlier(*id, n.addr.release.as_deref(), level))
+    }
+
+    /// Why the Node `node`, running `release`, neither joins the cluster nor is recorded at its
+    /// start, if it is not: its release is earlier than the cluster level, not recorded, or not
+    /// a version. Never before a level is set.
+    pub fn refuses_release(&self, node: Uuid, release: Option<&str>) -> Option<String> {
+        let level = self.level?;
+        let why = earlier(node, release, level)?;
+        Some(format!(
+            "{why}, the cluster level: start it on release {level} or a later one"
+        ))
     }
 
     /// Why a Move between the Nodes `source` and `destination` is refused, if it is: either
@@ -1102,6 +1252,16 @@ impl Catalog {
         let waiting = joined(false).take(seats.saturating_sub(voters));
         joined(true).take(seats).chain(waiting).collect()
     }
+}
+
+/// That the Node `node`, running `release`, runs a release earlier than `level`, if it does: a
+/// release not recorded, or one that is not a version, is earlier than every level.
+fn earlier(node: Uuid, release: Option<&str>, level: Level) -> Option<String> {
+    if release.and_then(Level::of) >= Some(level) {
+        return None;
+    }
+    let runs = release.map_or("a release not recorded".into(), |r| format!("release {r}"));
+    Some(format!("Node {node} runs {runs}, earlier than {level}"))
 }
 
 /// The rule for a Collection's name and a Tenant's: lowercase letters, digits, `-` and `_`, at
@@ -1291,6 +1451,13 @@ pub enum CatalogError {
     /// The recovery call is refused; nothing changed.
     #[error("the recovery is refused: {0}")]
     RecoveryRefused(String),
+    /// The Node does not start: its Catalog holds a cluster level above the release it runs
+    /// ([`Catalog::refuses_release`]), and the level is never lowered.
+    #[error(
+        "{0} (the level is never lowered: going back is restoring the data directories copied \
+         before the upgrade)"
+    )]
+    ReleaseRefused(String),
 }
 
 fn raft_error(e: impl Display) -> CatalogError {
@@ -1433,7 +1600,7 @@ fn config() -> Arc<openraft::Config> {
 
 /// How long the start waits for the Raft group to apply what its log holds, and a join for the
 /// cluster's answer, before either fails rather than hangs.
-const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How a Node reaches the others, and what a Node that joins must match.
 #[derive(Clone)]
@@ -1477,6 +1644,8 @@ struct Local {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
     cluster: Cluster,
+    /// Whether it raises the cluster level by itself when it leads (`server.raise_cluster_level`).
+    raise: RaiseClusterLevel,
     /// Raft's tasks run on a runtime of their own, so a change is committed from blocking code
     /// whatever runtime its caller runs on, or none.
     runtime: Option<tokio::runtime::Runtime>,
@@ -1484,6 +1653,9 @@ struct Local {
     applied: SyncSender<()>,
     /// The Catalog version this Node has reconciled to, which it reports to the other Nodes.
     reconciled: tokio::sync::watch::Sender<u64>,
+    /// Why this Node cannot follow its Raft group any more, once it cannot: then told on
+    /// `applied` too ([`CatalogStore::cannot_follow`]).
+    cannot_follow: Arc<OnceLock<String>>,
 }
 
 struct Group {
@@ -1518,16 +1690,25 @@ impl Local {
         );
         let raft = self.block_on(Runtime::scope(seed, raft));
         let raft = raft.map_err(raft_error)?;
-        let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied));
+        let raises = self.raise == RaiseClusterLevel::Auto;
+        let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied), raises);
         let runtime = self.runtime.as_ref().expect("taken only on drop");
         runtime.spawn(Runtime::scope(seed, seat));
         runtime.spawn(Runtime::scope(seed, raft::step_down(raft.clone())));
+        let (cannot_follow, told) = (Arc::clone(&self.cannot_follow), self.applied.clone());
+        // Told once: the Leader sends the entry again until the Server stops.
+        let stop = move |why: String| {
+            if cannot_follow.set(why).is_ok() {
+                let _ = told.try_send(());
+            }
+        };
         let handler = raft::handler(
             raft.clone(),
             transport,
             log,
             Arc::clone(&applied),
             self.reconciled.subscribe(),
+            Arc::new(stop),
         );
         let offers = Arc::clone(&self.cluster.offers);
         let handler = file_copy::handler(Arc::clone(&self.fs), offers, handler);
@@ -1548,19 +1729,43 @@ impl CatalogStore {
     /// ([`CatalogStore::join`]). Any other is initialized at its first start as a cluster of one
     /// voter, which elects itself without waiting out a timeout, and applies its log. Blocking.
     ///
+    /// Fails with [`CatalogError::ReleaseRefused`] when the Catalog holds a cluster level above
+    /// `addr`'s release: the one its data directory holds, before its Raft group starts, then the
+    /// one it applied from the Leader. And, as on a `raft-log` it cannot read, when its Leader
+    /// sends it what it cannot read while it catches up ([`CatalogStore::cannot_follow`]).
+    ///
     /// A Node given no cluster address, as one without a cluster key, is reached at its id. The
     /// address is recorded when the Node starts its cluster or joins one, and again at a start
     /// that finds it changed ([`CatalogStore::record_address`]).
     pub fn open(
         fs: Arc<dyn Fs>,
         dir: &Path,
+        addr: NodeAddr,
+        cluster: Cluster,
+    ) -> Result<Self, CatalogError> {
+        Self::open_raising(fs, dir, addr, cluster, RaiseClusterLevel::Auto)
+    }
+
+    /// [`CatalogStore::open`], the Node raising the cluster level as `raise` says
+    /// (`server.raise_cluster_level`): by itself when it leads, or, `Manual`, only at an
+    /// operator's call ([`CatalogStore::raise_level`]), and then its start waits for no raise.
+    pub fn open_raising(
+        fs: Arc<dyn Fs>,
+        dir: &Path,
         mut addr: NodeAddr,
         cluster: Cluster,
+        raise: RaiseClusterLevel,
     ) -> Result<Self, CatalogError> {
         fs.create_dir_all(dir)?;
         let names = fs.list(dir)?;
         let id = node_id(&*fs, dir, &names)?;
         convert(&*fs, dir, &names)?;
+        // Before its Raft group runs: a Node restarted on a release below the cluster level its
+        // own Catalog holds does not start (clustering design section 13.5).
+        let held = raft::held(&*fs, dir)?.0.catalog;
+        if let Some(why) = held.refuses_release(id, addr.release.as_deref()) {
+            return Err(CatalogError::ReleaseRefused(why));
+        }
         addr.cluster.get_or_insert_with(|| id.to_string());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1574,9 +1779,11 @@ impl CatalogStore {
             fs,
             dir: dir.to_owned(),
             cluster,
+            raise,
             runtime: Some(runtime),
             applied,
             reconciled: tokio::sync::watch::Sender::new(0),
+            cannot_follow: Arc::default(),
         };
         let group = local.start()?;
         let store = Self {
@@ -1588,7 +1795,18 @@ impl CatalogStore {
             Some(joining) => store.finish_join(joining)?,
             None => store.recover()?,
         }
+        // Sent what it cannot read as it caught up, it does not start, as on a `raft-log` that
+        // holds it, rather than serve until the Leader sends it again (`raft::cannot_follow`).
+        if let Some(why) = store.cannot_follow() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why).into());
+        }
         let catalog = store.snapshot();
+        // Again once it holds what the Leader sent it: a level raised while it was down, as when
+        // the Leader refused its start record for its release (`record_address`), refuses it
+        // as the Leader did, on the same Catalog.
+        if let Some(why) = catalog.refuses_release(id, store.local.addr.release.as_deref()) {
+            return Err(CatalogError::ReleaseRefused(why));
+        }
         publish(&catalog);
         tracing::info!(node = %id, version = catalog.version, "the Catalog is open");
         Ok(store)
@@ -1611,8 +1829,18 @@ impl CatalogStore {
             }
             // Bounded: a Node whose cluster has no Leader it can reach starts on the Catalog it
             // applied rather than hang, so that it serves, and can be recovered (`recover.rs`).
+            // Ended by what its Leader sends that it cannot read, as it never catches up then.
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let m = match raft.wait_for_recovery(Some(left)).await {
+            let unreadable = async {
+                while self.cannot_follow().is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            let recovered = tokio::select! {
+                recovered = raft.wait_for_recovery(Some(left)) => recovered,
+                () = unreadable => return Ok(()),
+            };
+            let m = match recovered {
                 Err(openraft::metrics::WaitError::Timeout(..)) => {
                     let version = self.snapshot().version;
                     tracing::warn!(
@@ -1637,25 +1865,43 @@ impl CatalogStore {
                 let purged = wait.metrics(|m| m.purged.is_some(), "purge").await;
                 purged.map_err(raft_error)?;
             }
+            // A Node that leads, as a cluster of one does at once, starts at the cluster level
+            // it raises (`raft::seat_voters`): before any other change, so that a new Server's
+            // Catalog is at version 0 with its level set. Held for an operator's raise
+            // (`server.raise_cluster_level: manual`), there is none to wait for.
+            let auto = self.local.raise == RaiseClusterLevel::Auto;
+            let due = || {
+                let leads = {
+                    let metrics = raft.metrics();
+                    let m = metrics.borrow_watched();
+                    m.current_leader == Some(m.id)
+                };
+                leads && self.snapshot().level_due(RELEASE).is_some()
+            };
+            while auto && due() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
             Ok(())
         })
     }
 
-    /// Has the Leader record this Node at its addresses when its membership holds others, as
-    /// after a restart on a new port: a [`raft::Join`] of a member, one Catalog change, asked of
-    /// this Node, which records it if it leads or passes it to the Leader it knows, then of each
-    /// Node its membership lists, until one answers or `deadline`. Not recorded (no Leader
-    /// answers, or another Node holds the address), the addresses stay as they were, which fails
-    /// no start: the Leader does not reach the Node then, which starts on the Catalog it applied.
+    /// Has the Leader record this Node at its addresses and release when its membership holds
+    /// others, as after a restart on a new port or an upgrade: a [`raft::Join`] of a member, one
+    /// Catalog change, asked of this Node, which records it if it leads or passes it to the
+    /// Leader it knows, then of each Node its membership lists, until one answers. The start
+    /// waits for that until `deadline`; past it, the Node starts and goes on asking until one
+    /// answers, so that a Leader elected later records it. Refused (another Node holds the
+    /// address, or the release is earlier than the cluster level, [`Catalog::refuses_release`]),
+    /// the Node asks to be recorded at its addresses alone, at the release recorded for it: so
+    /// the Leader reaches it at a new address, and it applies the level that refused it, which
+    /// fails its start once it has caught up ([`CatalogStore::open`]), or, past its start, stops
+    /// it (`Coordinator::follow`). Refused again, they stay as they were, and the Node goes on.
     async fn record_address(&self, raft: &Raft, deadline: tokio::time::Instant) {
         let (id, addr) = (self.local.id.as_u128(), &self.local.addr);
         let membership = raft.metrics().borrow_watched().membership_config.clone();
-        if membership
-            .get_node(&id)
-            .is_none_or(|recorded| recorded == addr)
-        {
+        let Some(recorded) = membership.get_node(&id).filter(|r| *r != addr) else {
             return;
-        }
+        };
         let others: Vec<String> = (membership.nodes())
             .filter(|(n, _)| **n != id)
             .filter_map(|(_, a)| a.cluster.clone())
@@ -1666,28 +1912,55 @@ impl CatalogStore {
             add: true,
             forwarded: false,
         };
-        let (transport, applied) = (self.transport(), Arc::clone(&lock(&self.group).applied));
-        let asked = async {
+        let release = recorded.release.clone();
+        let addressed = raft::Join {
+            addr: NodeAddr {
+                release,
+                ..addr.clone()
+            },
+            ..ask.clone()
+        };
+        let (raft, transport) = (raft.clone(), self.transport());
+        let applied = Arc::clone(&lock(&self.group).applied);
+        let cluster = addr.cluster.clone().unwrap_or_default();
+        let asked = async move {
+            let mut join = &ask;
             loop {
-                let mut answer = raft::join(raft, &*transport, &applied, ask.clone()).await;
+                let mut answer = raft::join(&raft, &*transport, &applied, join.clone()).await;
                 for to in &others {
                     if !matches!(answer, raft::JoinAnswer::Retry(_)) {
                         break;
                     }
-                    answer = raft::ask(&*transport, to, &ask).await;
+                    answer = raft::ask(&*transport, to, join).await;
                 }
                 match answer {
                     raft::JoinAnswer::Member => return Ok(()),
+                    raft::JoinAnswer::Refused(why) if join.addr != addressed.addr => {
+                        tracing::warn!(why, "the Node's record is refused: it asks to be recorded at its addresses alone");
+                        join = &addressed;
+                    }
                     raft::JoinAnswer::Refused(why) => return Err(why),
                     _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
                 }
             }
         };
-        let cluster = addr.cluster.as_deref().unwrap_or_default();
-        match tokio::time::timeout_at(deadline, asked).await {
-            Ok(Ok(())) => tracing::info!(cluster, "the Node's new cluster address is recorded"),
-            Ok(Err(why)) => tracing::warn!(cluster, why, "the Node's new address is refused"),
-            Err(_) => tracing::warn!(cluster, "no Leader recorded the Node's new address"),
+        let told = move |recorded: Result<(), String>| match recorded {
+            Ok(()) => tracing::info!(cluster, "the Node's new cluster address is recorded"),
+            Err(why) => {
+                tracing::warn!(cluster, why, "the Node's new address or release is refused")
+            }
+        };
+        let mut asked = Box::pin(asked);
+        match tokio::time::timeout_at(deadline, &mut asked).await {
+            Ok(recorded) => told(recorded),
+            Err(_) => {
+                let cluster = addr.cluster.as_deref().unwrap_or_default();
+                tracing::warn!(
+                    cluster,
+                    "no Leader recorded the Node's new address yet: it asks on"
+                );
+                tokio::spawn(async move { told(asked.await) });
+            }
         }
     }
 
@@ -1713,9 +1986,10 @@ impl CatalogStore {
     /// change fails until the Server is restarted. Blocking.
     pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
         let (raft, transport) = (self.raft(), self.transport());
+        let applied = Arc::clone(&lock(&self.group).applied);
         let committed = async {
-            let e = match raft.client_write(change.clone()).await {
-                Ok(written) => return Ok::<_, CatalogError>(written.data),
+            let e = match raft::write(&raft, &applied, change.clone()).await {
+                Ok((_, outcome)) => return Ok::<_, CatalogError>(outcome),
                 Err(e) => e,
             };
             let leader = e.forward_to_leader().ok_or_else(|| raft_error(&e))?;
@@ -1833,6 +2107,22 @@ impl CatalogStore {
         self.commit(Change::AllowMovesBetween { releases })
     }
 
+    /// Raises the cluster level as an operator asks (clustering design section 13.5): one
+    /// Catalog change, passed to the Leader as any other, which raises it to the level due as its
+    /// own Catalog reads it at its own release ([`raft::raise`]), proposed only while its log
+    /// ends at the entry it read that Catalog at; a level held already is left as it is. Nothing
+    /// when none is due as this Node's Catalog reads it ([`Catalog::level_to_raise`]). Refused,
+    /// changing nothing, while a Node records an earlier release or none, on this Node's Catalog
+    /// or the Leader's. Whether the Nodes raise it by themselves (`server.raise_cluster_level`)
+    /// does not matter. Blocking.
+    pub fn raise_level(&self) -> Result<(), CatalogError> {
+        let level = self.snapshot().level_to_raise(RELEASE);
+        match level.map_err(CatalogError::Refused)? {
+            Some(level) => self.commit(Change::RaiseLevel { level }).map(drop),
+            None => Ok(()),
+        }
+    }
+
     /// Takes the Node `node` out of the cluster (clustering design section 13): the Leader
     /// removes it from the membership, giving its seat, if it votes and the Nodes left are due
     /// one, to the Node [`raft::successor`] chooses. Returns once this Node's Catalog no longer
@@ -1880,6 +2170,13 @@ impl CatalogStore {
     /// any number. Given once; `None` after.
     pub fn watch_applied(&self) -> Option<Receiver<()>> {
         lock(&self.applied).take()
+    }
+
+    /// Why this Node cannot follow its Raft group any more, once it cannot: its Leader sends it
+    /// an entry or a snapshot its release cannot read (`raft::cannot_follow`), so its Catalog
+    /// stays where it is, below what the cluster applies. Told by a notice of [`CatalogStore::watch_applied`].
+    pub fn cannot_follow(&self) -> Option<String> {
+        self.local.cannot_follow.get().cloned()
     }
 
     /// The Catalog version this Node has reconciled to: 0 until it reports one.
@@ -2785,6 +3082,232 @@ mod tests {
         }
     }
 
+    /// A Catalog of the Nodes 1, 2, ..., each recording its release of `releases`.
+    fn recording(releases: &[Option<&str>]) -> Catalog {
+        let node = |(i, release): (usize, &Option<&str>)| {
+            let addr = NodeAddr {
+                release: release.map(str::to_owned),
+                ..Default::default()
+            };
+            let record = NodeRecord {
+                addr,
+                state: NodeState::Active,
+                voter: true,
+                joined: 0,
+            };
+            (Uuid::from_u128(i as u128 + 1), record)
+        };
+        Catalog {
+            nodes: releases.iter().enumerate().map(node).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_release_s_level_is_its_major_minor_and_patch_and_what_is_not_a_version_has_none() {
+        let of = Level::of;
+        assert_eq!(of("0.0.3"), Some(Level(0, 0, 3)));
+        // A build of a version, before its tag or with build metadata, is of its level.
+        for build in ["0.0.3-dev", "0.0.3-rc.1", "0.0.3+abc.1", "0.0.3-dev+abc"] {
+            assert_eq!(of(build), of("0.0.3"), "{build}");
+        }
+        assert!(of("0.0.2") < of("0.0.3-dev") && of("0.0.3") < of("0.0.4-dev"));
+        // By number, not by text.
+        assert!(of("0.0.10") > of("0.0.9") && of("0.1.0") > of("0.0.99"));
+        assert!(of("1.0.0") > of("0.99.99"));
+        for not in [
+            "", "0.0", "0.0.3.1", "0.0.x", "v0.0.3", "0..3", "-dev", "0.0.-3", "latest",
+        ] {
+            assert_eq!(of(not), None, "{not:?}");
+        }
+        assert_eq!(Level(0, 0, 3).to_string(), "0.0.3");
+        // This release has a level, at or above the first.
+        assert!(of(RELEASE) >= Some(Level::FIRST), "{RELEASE}");
+    }
+
+    #[test]
+    fn the_cluster_level_is_due_once_every_node_records_a_release_at_or_above_it_never_above_the_leader_s(
+    ) {
+        let due = |releases: &[Option<&str>], leader| recording(releases).level_due(leader);
+        let third = Some(Level(0, 0, 3));
+        // Every Node of one release, or of builds of it.
+        assert_eq!(due(&[Some("0.0.3"), Some("0.0.3")], "0.0.3"), third);
+        assert_eq!(due(&[Some("0.0.3-dev"), Some("0.0.3")], "0.0.3-dev"), third);
+        // The earliest release recorded.
+        let mixed = [Some("0.0.4"), Some("0.0.3"), Some("0.0.5")];
+        assert_eq!(due(&mixed, "0.0.5"), third);
+        // None while a Node records an earlier release than the first with a level, which does
+        // not read the change, no release, or one that is not a version; nor with no Node.
+        for below in [Some("0.0.2"), None, Some("latest")] {
+            assert_eq!(due(&[Some("0.0.3"), below], "0.0.3"), None, "{below:?}");
+        }
+        assert_eq!(due(&[Some("0.0.2"), Some("0.0.2")], "0.0.3"), None);
+        assert_eq!(due(&[], "0.0.3"), None);
+        // Never above the release the Leader runs, whatever the Catalog records of it: one gone
+        // back to 0.0.3 leaves the level there, and its own going back possible.
+        let later = [Some("0.0.4"), Some("0.0.4")];
+        assert_eq!(due(&later, "0.0.3"), third);
+        assert_eq!(due(&later, "0.0.4"), Some(Level(0, 0, 4)));
+        assert_eq!(due(&later, "latest"), None);
+        // Not the level held, nor one below it.
+        let mut held = recording(&mixed);
+        held.level = third;
+        assert_eq!(held.level_due("0.0.5"), None);
+        held.level = Some(Level(0, 0, 4));
+        assert_eq!(held.level_due("0.0.5"), None);
+    }
+
+    #[test]
+    fn a_raise_of_the_cluster_level_is_one_version_never_lowers_it_and_is_refused_while_a_node_is_below_it(
+    ) {
+        let raise = |level| Change::RaiseLevel { level };
+        let second = Uuid::from_u128(2);
+        let mut catalog = recording(&[Some("0.0.4"), Some("0.0.3-dev")]);
+        assert_eq!(catalog.apply(Change::VoterCount(5)), Ok(1));
+        assert!(!catalog.at_least(Level::FIRST), "no level yet");
+        // Refused, changing nothing, while a Node records an earlier release, none, or one that
+        // is not a version: as one recorded after the Leader read its Catalog.
+        for (release, level, named) in [
+            (Some("0.0.3-dev"), Level(0, 0, 4), "release 0.0.3-dev"),
+            (None, Level(0, 0, 3), "a release not recorded"),
+            (Some("latest"), Level(0, 0, 3), "release latest"),
+        ] {
+            let mut below = catalog.clone();
+            below.nodes.get_mut(&second).unwrap().addr.release = release.map(str::to_owned);
+            let unchanged = below.clone();
+            let refused = below.apply(raise(level)).unwrap_err();
+            let named = format!("Node {second} runs {named}, earlier than {level}");
+            assert!(refused.contains(&named), "{refused}");
+            assert_eq!(below, unchanged);
+        }
+        // Raised: one version, and every release up to it has its gate open.
+        assert_eq!(catalog.apply(raise(Level(0, 0, 3))), Ok(2));
+        assert_eq!((catalog.level, catalog.version), (Some(Level(0, 0, 3)), 2));
+        assert!(catalog.at_least(Level(0, 0, 3)) && catalog.at_least(Level(0, 0, 2)));
+        assert!(!catalog.at_least(Level(0, 0, 4)));
+        // Applied again, as proposed by two Leaders, or to an earlier level: no version, and
+        // the level is not lowered.
+        let raised = catalog.clone();
+        assert_eq!(catalog.apply(raise(Level(0, 0, 3))), Ok(2));
+        assert_eq!(catalog.apply(raise(Level(0, 0, 2))), Ok(2));
+        assert_eq!(catalog, raised);
+        // Once the last Node records the next release, raised to it, one version more.
+        catalog.nodes.get_mut(&second).unwrap().addr.release = Some("0.0.4".into());
+        assert_eq!(catalog.apply(raise(Level(0, 0, 4))), Ok(3));
+        assert!(catalog.at_least(Level(0, 0, 4)));
+    }
+
+    #[test]
+    fn the_level_a_node_raises_as_it_starts_its_cluster_leaves_its_catalog_at_version_0() {
+        let mut catalog = recording(&[Some(RELEASE)]);
+        let level = catalog.level_due(RELEASE).unwrap();
+        assert_eq!(catalog.apply(Change::RaiseLevel { level }), Ok(0));
+        assert_eq!((catalog.level, catalog.version), (Some(level), 0));
+        assert_eq!(catalog.level_due(RELEASE), None);
+        assert_eq!(catalog.apply(creating(collection("a"))), Ok(1));
+    }
+
+    #[test]
+    fn a_node_of_a_release_earlier_than_the_cluster_level_is_refused_naming_both_and_none_before_a_level(
+    ) {
+        let node = Uuid::from_u128(7);
+        let mut catalog = Catalog::default();
+        for release in [None, Some("0.0.2"), Some("latest")] {
+            assert_eq!(catalog.refuses_release(node, release), None, "no level");
+        }
+        catalog.level = Some(Level(0, 0, 3));
+        for (release, named) in [
+            (Some("0.0.2"), "release 0.0.2"),
+            (None, "a release not recorded"),
+            (Some("latest"), "release latest"),
+        ] {
+            let refused = catalog.refuses_release(node, release).unwrap();
+            let named = format!("Node {node} runs {named}, earlier than 0.0.3, the cluster level");
+            assert!(refused.contains(&named), "{refused}");
+        }
+        for release in ["0.0.3", "0.0.3-dev", "0.0.4-dev", "1.0.0"] {
+            assert_eq!(catalog.refuses_release(node, Some(release)), None);
+        }
+    }
+
+    #[test]
+    fn an_operator_s_raise_is_to_the_level_due_none_at_the_level_held_and_refused_naming_a_node_behind(
+    ) {
+        let second = Uuid::from_u128(2);
+        let raise = |releases: &[Option<&str>], held, release| {
+            let mut catalog = recording(releases);
+            catalog.level = held;
+            catalog.level_to_raise(release)
+        };
+        let (third, fourth) = (Level(0, 0, 3), Level(0, 0, 4));
+        // The level due, as the Leader would raise it, a partial raise included.
+        let upgraded = [Some("0.0.3"), Some("0.0.3-dev")];
+        assert_eq!(raise(&upgraded, None, "0.0.3"), Ok(Some(third)));
+        let mixed = [Some("0.0.4"), Some("0.0.3")];
+        assert_eq!(raise(&mixed, None, "0.0.4"), Ok(Some(third)));
+        // Nothing at the level held, at or above this Node's release.
+        assert_eq!(raise(&upgraded, Some(third), "0.0.3"), Ok(None));
+        assert_eq!(raise(&mixed, Some(third), "0.0.3"), Ok(None));
+        assert_eq!(raise(&mixed, Some(fourth), "0.0.4"), Ok(None));
+        // Refused before anything is proposed while a Node records an earlier release than this
+        // Node's, or none: it may not read the change.
+        for (releases, held, release, named) in [
+            (
+                &[Some("0.0.3"), Some("0.0.2")],
+                None,
+                "0.0.3",
+                "release 0.0.2",
+            ),
+            (
+                &[Some("0.0.3"), None],
+                None,
+                "0.0.3",
+                "a release not recorded",
+            ),
+            (
+                &[Some("0.0.4"), Some("0.0.3")],
+                Some(third),
+                "0.0.4",
+                "release 0.0.3",
+            ),
+        ] {
+            let level = Level::of(release).unwrap();
+            let refused = raise(releases, held, release).unwrap_err();
+            assert_eq!(
+                refused,
+                format!("Node {second} runs {named}, earlier than {level}: the cluster level is not raised to {level}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_below_its_level_is_refused_naming_the_node_behind_or_the_operator_s_raise() {
+        let second = Uuid::from_u128(2);
+        let mut catalog = recording(&[Some("0.0.3"), Some("0.0.2")]);
+        assert_eq!(
+            catalog.refuses_below_level(Level(0, 0, 3), "replicas").unwrap(),
+            format!("the cluster level is not set: Node {second} runs release 0.0.2, earlier than 0.0.3: start it on release 0.0.3 or a later one to use replicas")
+        );
+        // Every Node upgraded, the level held: the operator raises it.
+        catalog.nodes.get_mut(&second).unwrap().addr.release = Some("0.0.3".into());
+        assert_eq!(
+            catalog.refuses_below_level(Level(0, 0, 3), "replicas").unwrap(),
+            "the cluster level is not set: every Node runs release 0.0.3 or a later one: raise it with POST /cluster/level to use replicas"
+        );
+        catalog.level = Some(Level(0, 0, 3));
+        assert_eq!(
+            catalog.refuses_below_level(Level(0, 0, 3), "replicas"),
+            None
+        );
+        let refused = catalog
+            .refuses_below_level(Level(0, 0, 4), "heartbeats")
+            .unwrap();
+        assert!(
+            refused.starts_with("the cluster level is 0.0.3: Node 00000000-0000-0000-0000-000000000001 runs release 0.0.3, earlier than 0.0.4"),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn a_move_is_started_bootstrapped_handed_over_and_retired_by_one_change_each_or_refused_changing_nothing(
     ) {
@@ -3269,8 +3792,8 @@ mod tests {
 
     #[test]
     fn a_cluster_of_one_records_its_changed_cluster_address_and_release_at_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let open_at = |cluster: Option<&str>, release: &str| {
+        let dirs = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
+        let open_in = |dir: &tempfile::TempDir, cluster: Option<&str>, release: &str| {
             let addr = NodeAddr {
                 api: None,
                 api_address: None,
@@ -3279,6 +3802,7 @@ mod tests {
             };
             CatalogStore::open(Arc::new(RealFs), dir.path(), addr, Cluster::default()).unwrap()
         };
+        let open_at = |cluster: Option<&str>, release: &str| open_in(&dirs[0], cluster, release);
         let at = |store: &CatalogStore| {
             let catalog = store.snapshot();
             let node = catalog.nodes.values().next().unwrap();
@@ -3286,23 +3810,44 @@ mod tests {
             (node.addr.cluster.clone().unwrap(), release, catalog.version)
         };
         let release = |r: &str| r.to_string();
-        // Started without a cluster key, then given one: its id, then its address.
+        // Started without a cluster key, then given one: its id, then its address. A new
+        // Server's Catalog, alone and holding nothing else, records it at version 0
+        // (thoth-ng-yyyx.138: `join.sh` tells a new Server by it).
         let store = open_at(None, RELEASE);
         let (id, recorded, version) = at(&store);
-        assert_eq!(recorded, RELEASE);
+        assert_eq!((recorded.as_str(), version), (RELEASE, 0));
         drop(store);
         let store = open_at(Some("10.0.0.1:8082"), RELEASE);
         let address = "10.0.0.1:8082".to_string();
-        assert_eq!(at(&store), (address.clone(), release(RELEASE), version + 1));
+        assert_eq!(at(&store), (address.clone(), release(RELEASE), 0));
         drop(store);
         // The same address and release again change nothing.
         let store = open_at(Some("10.0.0.1:8082"), RELEASE);
-        assert_eq!(at(&store), (address.clone(), release(RELEASE), version + 1));
+        assert_eq!(at(&store), (address.clone(), release(RELEASE), 0));
         assert_ne!(id, "10.0.0.1:8082");
         drop(store);
-        // Restarted on another release, as an upgrade does: recorded at it, one version.
+        // Restarted on another release, as an upgrade before its join ran: recorded at it, and
+        // still at version 0.
         let store = open_at(Some("10.0.0.1:8082"), "99.0.0");
-        assert_eq!(at(&store), (address, release("99.0.0"), version + 2));
+        assert_eq!(at(&store), (address, release("99.0.0"), 0));
+        // Past version 0, as after a create: another address and release are one version.
+        assert_eq!(create(&store, "a").unwrap(), 1);
+        drop(store);
+        let store = open_at(Some("10.0.0.2:8082"), "99.0.1");
+        let moved = ("10.0.0.2:8082".to_string(), release("99.0.1"), 2);
+        assert_eq!(at(&store), moved);
+        // A new Server of v0.0.2 upgraded before its join ran: still at version 0, its level
+        // raised there too.
+        drop(open_in(&dirs[1], Some("10.0.0.3:8082"), "0.0.2"));
+        let store = open_in(&dirs[1], Some("10.0.0.3:8082"), RELEASE);
+        let upgraded = ("10.0.0.3:8082".to_string(), release(RELEASE), 0);
+        assert_eq!(at(&store), upgraded);
+        assert_eq!(store.snapshot().level, Level::of(RELEASE));
+        // A record v0.0.2 wrote at version 0 is one version, as there: a Node that replays its
+        // log counts it as the Nodes of v0.0.2 do.
+        drop(open_in(&dirs[2], None, "0.0.2"));
+        let store = open_in(&dirs[2], Some("10.0.0.4:8082"), "0.0.2");
+        assert_eq!(at(&store), ("10.0.0.4:8082".into(), release("0.0.2"), 1));
     }
 
     #[test]
@@ -3427,11 +3972,22 @@ mod tests {
         assert_eq!(create(&store, "a").unwrap(), 1);
     }
 
-    /// Files in memory whose syncs are a sleep of `.1`: a disk that syncs that slowly, and a
-    /// write waits on nothing else. Not the machine's file system, whose create or rename alone
-    /// stalls up to half a second while other tests write, on top of the syncs.
-    struct SlowSyncs(Mutex<BTreeMap<PathBuf, Arc<Mutex<Vec<u8>>>>>, Duration);
-    struct SlowFile(Arc<Mutex<Vec<u8>>>, Duration);
+    /// Files in memory whose syncs are a sleep of `.1`, each counted in `.2` once done: a disk
+    /// that syncs that slowly, and a write waits on nothing else. Not the machine's file system,
+    /// whose create or rename alone stalls up to half a second while other tests write, on top of
+    /// the syncs.
+    struct SlowSyncs(
+        Mutex<BTreeMap<PathBuf, Arc<Mutex<Vec<u8>>>>>,
+        Duration,
+        Arc<AtomicUsize>,
+    );
+    struct SlowFile(Arc<Mutex<Vec<u8>>>, Duration, Arc<AtomicUsize>);
+
+    /// A sync of the disk: `time` long, then counted in `done`.
+    fn slow_sync(time: Duration, done: &AtomicUsize) {
+        std::thread::sleep(time);
+        done.fetch_add(1, Ordering::SeqCst);
+    }
 
     fn missing() -> FsError {
         std::io::Error::from(std::io::ErrorKind::NotFound).into()
@@ -3444,14 +4000,14 @@ mod tests {
                 return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
             }
             let file = Arc::clone(files.entry(path.to_owned()).or_default());
-            Ok(Box::new(SlowFile(file, self.1)))
+            Ok(Box::new(SlowFile(file, self.1, Arc::clone(&self.2))))
         }
         fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
             self.open_append(path)
         }
         fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
             let file = lock(&self.0).get(path).cloned().ok_or_else(missing)?;
-            Ok(Box::new(SlowFile(file, self.1)))
+            Ok(Box::new(SlowFile(file, self.1, Arc::clone(&self.2))))
         }
         fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
             let mut files = lock(&self.0);
@@ -3473,7 +4029,7 @@ mod tests {
             Ok(())
         }
         fn sync_dir(&self, _dir: &Path) -> Result<(), FsError> {
-            std::thread::sleep(self.1);
+            slow_sync(self.1, &self.2);
             Ok(())
         }
     }
@@ -3498,7 +4054,7 @@ mod tests {
             Ok(())
         }
         fn sync_data(&self) -> Result<(), FsError> {
-            std::thread::sleep(self.1);
+            slow_sync(self.1, &self.2);
             Ok(())
         }
         fn sync_all(&self) -> Result<(), FsError> {
@@ -3506,17 +4062,29 @@ mod tests {
         }
     }
 
-    /// A network that counts the calls ending without an answer: cut at openraft's deadline
-    /// (`raft::ToNode`), which backs the Node called off, or failed.
-    struct Counted(Arc<dyn transport::Network>, Arc<AtomicUsize>);
-    struct CountedCalls(Arc<dyn transport::Transport>, Arc<AtomicUsize>);
-    /// Counts its call unless the call is answered.
-    struct Unanswered(Arc<AtomicUsize>, bool);
+    /// A network that counts the calls ending without an answer (cut at openraft's deadline,
+    /// `raft::ToNode`, which backs the Node called off, or failed) that the slow disk is the
+    /// cause of.
+    struct Counted(Arc<dyn transport::Network>, Arc<Cuts>);
+    struct CountedCalls(Arc<dyn transport::Transport>, Arc<Cuts>);
+    struct Cuts {
+        cut: AtomicUsize,
+        /// The slow disk's syncs done, and how long each takes.
+        syncs: Arc<AtomicUsize>,
+        sync: Duration,
+    }
+    /// Counts its call if it ends unanswered and the slow disk's syncs during it are the cause,
+    /// given the syncs done and the time as it began.
+    struct Unanswered(Arc<Cuts>, bool, usize, Instant);
 
     impl Drop for Unanswered {
         fn drop(&mut self) {
-            if !self.1 {
-                self.0.fetch_add(1, Ordering::SeqCst);
+            // A deadline is 1.3 times the disk's time of a follower's writes before it answers
+            // (`config`): a call cut whose syncs took less was held up by the machine's load.
+            let synced = self.0.syncs.load(Ordering::SeqCst) - self.2;
+            let disk = self.0.sync * synced as u32;
+            if !self.1 && disk * 13 / 10 > self.3.elapsed() {
+                self.0.cut.fetch_add(1, Ordering::SeqCst);
             }
         }
     }
@@ -3532,9 +4100,10 @@ mod tests {
 
     impl transport::Transport for CountedCalls {
         fn call(&self, to: &str, request: Vec<u8>) -> transport::Answer {
+            let synced = self.1.syncs.load(Ordering::SeqCst);
             let (call, unanswered) = (
                 self.0.call(to, request),
-                Unanswered(Arc::clone(&self.1), false),
+                Unanswered(Arc::clone(&self.1), false, synced, Instant::now()),
             );
             Box::pin(async move {
                 // Moved in whole, so it drops with the call.
@@ -3556,18 +4125,26 @@ mod tests {
         // a test suite (`config`): its snapshots, the purges after them and its appends.
         let network = InMemoryNetwork::new(0, Faults::default());
         let key = Some(blake3::hash(b"cluster-key"));
-        let unanswered = Arc::new(AtomicUsize::new(0));
-        let open = |sync_ms| {
+        let cuts = Arc::new(Cuts {
+            cut: AtomicUsize::new(0),
+            syncs: Arc::default(),
+            sync: Duration::from_millis(45),
+        });
+        let open = |sync: Duration| {
             let cluster = Cluster {
-                network: Arc::new(Counted(network.keyed(key), Arc::clone(&unanswered))),
+                network: Arc::new(Counted(network.keyed(key), Arc::clone(&cuts))),
                 key,
                 offers: Arc::default(),
             };
-            let fs = Arc::new(SlowSyncs(Mutex::default(), Duration::from_millis(sync_ms)));
+            let synced = match sync.is_zero() {
+                true => Arc::default(),
+                false => Arc::clone(&cuts.syncs),
+            };
+            let fs = Arc::new(SlowSyncs(Mutex::default(), sync, synced));
             let dir = Path::new("catalog");
             CatalogStore::open(fs, dir, NodeAddr::default(), cluster).unwrap()
         };
-        let stores = [open(0), open(0), open(45)];
+        let stores = [open(Duration::ZERO), open(Duration::ZERO), open(cuts.sync)];
         let to = stores[0].local.id.to_string();
         for store in &stores[1..] {
             store.join(&to).unwrap();
@@ -3585,7 +4162,7 @@ mod tests {
             let m = s.raft().metrics().borrow_watched().clone();
             (m.current_term, m.current_leader)
         };
-        let before = (elected(&stores[0]), unanswered.load(Ordering::SeqCst));
+        let before = (elected(&stores[0]), cuts.cut.load(Ordering::SeqCst));
         assert_eq!(before.0 .1, Some(stores[0].local.id.as_u128()));
 
         // Changes for as long as the longest election timeout, the third Node syncing throughout.
@@ -3606,7 +4183,57 @@ mod tests {
         for store in &stores {
             assert_eq!(elected(store), before.0, "an election, {n} changes");
         }
-        let cut = unanswered.load(Ordering::SeqCst) - before.1;
-        assert_eq!(cut, 0, "calls cut at the deadline, {n} changes");
+        let cut = cuts.cut.load(Ordering::SeqCst) - before.1;
+        assert_eq!(
+            cut, 0,
+            "calls cut at the deadline by the slow disk, {n} changes"
+        );
+    }
+
+    #[test]
+    fn a_node_whose_raft_log_holds_an_entry_its_release_cannot_read_does_not_start_and_says_why() {
+        use ciborium::Value;
+        fn field<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
+            let map = value.as_map_mut().unwrap();
+            &mut map
+                .iter_mut()
+                .find(|(k, _)| k.as_text() == Some(key))
+                .unwrap()
+                .1
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        create(&open(Arc::clone(&fs), dir.path()).unwrap(), "notes").unwrap();
+        let held: Value = raft::load(&*fs, dir.path(), raft::LOG).unwrap().unwrap();
+        // The log of a later release: its last entry a change this release does not know, or a
+        // change of the right name and the wrong shape.
+        let written = |change: Value| {
+            let mut log = held.clone();
+            let entries = field(&mut log, "entries").as_map_mut().unwrap();
+            let (index, entry) = entries.last_mut().unwrap();
+            let index = u64::try_from(index.as_integer().unwrap()).unwrap();
+            *field(field(entry, "payload"), "Normal") = change;
+            raft::save(&*fs, dir.path(), (raft::LOG, "test"), &log).unwrap();
+            (
+                index,
+                open(Arc::clone(&fs), dir.path()).err().unwrap().to_string(),
+            )
+        };
+        let later = Value::Map(vec![("ALaterChange".into(), Value::Null)]);
+        let (index, refused) = written(later);
+        let why = format!(
+            "raft-log entry {index} was written by a release later than {RELEASE}, which cannot \
+             read it: start this Node on that release again (going back is restoring the data \
+             directory copied before the upgrade)"
+        );
+        assert_eq!(refused, why);
+        // One that is not a variant it does not know reads as before, as does a corrupt log.
+        let (_, refused) = written(Value::Map(vec![("Create".into(), Value::Null)]));
+        assert!(!refused.contains("a release later"), "{refused}");
+        let mut bytes = std::fs::read(dir.path().join(raft::LOG)).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.path().join(raft::LOG), bytes).unwrap();
+        let refused = open(fs, dir.path()).err().unwrap().to_string();
+        assert_eq!(refused, "raft-log: corrupt");
     }
 }

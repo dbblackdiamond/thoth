@@ -439,7 +439,9 @@ fn an_empty_search_returns_random_live_documents_and_its_pages_repeat_none() {
         }
         // Until the Segments cover the documents and the deletes are applied. The set, not its
         // size: while both catch up, unindexed live documents and unapplied deletes can match
-        // in number.
+        // in number. And each Shard's visibility caught up with its log: until then a deleted
+        // document whose Put was compacted away still ranks, though no fetch finds it, so a
+        // search ranks it and returns a hit short (thoth-ng-yyyx.133).
         let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 1000 });
         let mut live: Vec<String> = (0..DOCUMENTS).map(|i| format!("doc-{i}")).collect();
         live.retain(|pk| !deleted.contains(pk));
@@ -448,11 +450,20 @@ fn an_empty_search_returns_random_live_documents_and_its_pages_repeat_none() {
             pks.sort();
             pks
         };
+        let visible = |found: &Value| {
+            let mut shards = found["freshness"].as_array().unwrap().iter();
+            shards.all(|s| s["visibility_seq"].as_u64() >= s["committed_seq"].as_u64())
+        };
         let started = Instant::now();
-        while sorted(pks(&search(&router, "articles", &every).await)) != live {
+        loop {
+            let found = search(&router, "articles", &every).await;
+            if visible(&found) && sorted(pks(&found)) == live {
+                break;
+            }
             assert!(
                 started.elapsed() < Duration::from_secs(60),
-                "waiting for the deletes"
+                "waiting for the deletes: {}",
+                found["freshness"]
             );
             std::thread::sleep(Duration::from_millis(20));
         }

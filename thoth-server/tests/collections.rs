@@ -265,3 +265,68 @@ fn a_data_directory_of_before_keeps_its_collections_and_is_converted_once() {
         (2, &["articles", "notes"][..])
     );
 }
+
+/// Copies the files under `from` to `to`, directories included.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let target = to.join(path.file_name().unwrap());
+        match path.is_dir() {
+            true => copy_dir(&path, &target),
+            false => drop(std::fs::copy(&path, &target).unwrap()),
+        }
+    }
+}
+
+/// A data directory the published v0.0.1 image wrote (`tests/fixtures/v0.0.1`): the README's
+/// Collection and its two documents, found by get and by search once it is converted. On a
+/// copy, as the conversion removes the `catalog-*` file.
+#[test]
+fn a_data_directory_v0_0_1_wrote_opens_with_its_collection_and_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v0.0.1/data");
+    copy_dir(&fixture, dir.path());
+    let (coordinator, router) = open(dir.path());
+    assert_eq!(coordinator.not_open(), []);
+    assert!(!dir.path().join("catalog-000001").exists(), "converted");
+    runtime().block_on(async {
+        let articles = format!("{COLLECTIONS}/articles");
+        let got = ok(&router, "GET", &articles, &Value::Null).await;
+        assert_eq!(got["id"], "01a2571c-1034-7586-a2a1-a8bb6f080fce");
+        assert_eq!(
+            got["fields"]["embedding"]["vector"],
+            json!({ "dims": 4, "metric": "cosine" })
+        );
+        for (pk, title, lang) in [
+            ("a1", "Disk-first search engines", "en"),
+            ("a2", "Moteurs de recherche hybrides", "fr"),
+        ] {
+            let doc = ok(&router, "GET", &document(pk), &Value::Null).await;
+            assert_eq!(
+                doc["fields"],
+                json!({ "title": title, "lang": lang }),
+                "{pk}"
+            );
+        }
+        // The README's search, and one finding the other document by its text alone.
+        let search = format!("{articles}/search");
+        for (query, found) in [
+            (
+                json!({
+                    "text": { "query": "disk search" },
+                    "vector": { "field": "embedding", "values": [0.8, 0.2, 0.0, 0.1] },
+                    "filter": { "eq": { "field": "lang", "value": "en" } },
+                    "top_k": 10
+                }),
+                "a1",
+            ),
+            (json!({ "text": { "query": "moteurs" }, "top_k": 10 }), "a2"),
+        ] {
+            let answer = ok(&router, "POST", &search, &query).await;
+            let hits = answer["hits"].as_array().unwrap();
+            let pks: Vec<&Value> = hits.iter().map(|h| &h["pk"]).collect();
+            assert_eq!(pks, [found], "{query}: {answer}");
+        }
+    });
+}

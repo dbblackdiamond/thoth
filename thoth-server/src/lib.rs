@@ -81,6 +81,9 @@ pub enum ServerError {
     /// path recovers the Shard.
     #[error("a Shard failed: the Server stopped")]
     ShardFailed,
+    /// The Node cannot follow its Catalog any more: the same words as at a start refused for it.
+    #[error("following the catalog: {0}")]
+    CannotFollow(String),
 }
 
 /// The listeners, bound and not yet serving.
@@ -236,6 +239,11 @@ impl Server {
         tracing::info!(seconds, "the Server closed its Shards");
         match coordinator.stopping() {
             Some(Stop::ShardFailed) => Err(ServerError::ShardFailed),
+            Some(Stop::CannotFollow(why)) => Err(ServerError::CannotFollow(why)),
+            // As its start refuses it, so its exit says the same.
+            Some(Stop::ReleaseRefused(why)) => {
+                Err(StartError::Catalog(catalog::CatalogError::ReleaseRefused(why)).into())
+            }
             _ => served,
         }
     }

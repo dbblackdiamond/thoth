@@ -121,7 +121,7 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   for 429 and some 503s, a `Retry-After` header (`retry_after`).
 - **Admin port** (`server.admin_bind`, `admin.rs`): `/livez`, `/readyz`, `/stats` (`ApiStats`,
   `stats.rs`), `/metrics` (the `Telemetry` snapshot as Prometheus text) and `GET
-  /cluster/nodes` (the Catalog's Nodes, and which the Leader counts down), read-only and
+  /cluster/nodes` (the Catalog's Nodes and cluster level, and which the Leader counts down), read-only and
   without a key; `POST /cluster/join` (`Coordinator::join`), `POST
   /cluster/nodes/{id}/unseat` (`Coordinator::unseat`) and `POST /cluster/recover`
   (`Coordinator::recover`, `catalog/recover.rs`: one surviving Node made the only voter), with a
@@ -258,6 +258,22 @@ changed it.
   `change_membership_if`, retaining the Node that lost its vote as a non-voter. Any Node asks
   the Leader for the Nodes it counts down (`CatalogStore::down`) for the Node listing; the
   Leader's `thoth_cluster_voters_down` is set at each scrape.
+- **The cluster level** (`Catalog::level`, a `Level`: a release's `major.minor.patch`): the
+  earliest release every Node runs (`docs/design/clustering-design.md` section 13.5). On the
+  Leader, `seat_voters` also proposes `Change::RaiseLevel` once `Catalog::level_due` says every
+  Node's recorded release (`NodeAddr::release`) is at or above it, only while its log ends at the
+  entry it read its Catalog at (`raft::write_at`), as `raft::join` proposes a join; a Node that starts its
+  cluster raises its own at version 0, which makes no version. With
+  `server.raise_cluster_level: manual` neither does: an operator raises it with `POST
+  /cluster/level` (`CatalogStore::raise_level`), which the Leader makes as its own, at its own
+  release (`raft::raise`), and `GET /cluster/nodes` lists `level_due`. Once a level is set,
+  `raft::join` refuses a new Node, and a member's record at its start, of an earlier release
+  (`Catalog::refuses_release`), and `CatalogStore::open` fails a Node's start with
+  `CatalogError::ReleaseRefused` while its Catalog holds a level above its release: the one its
+  data directory holds (`raft::held`), before its Raft group runs, then the one it applied once
+  caught up; a running Node that applies one stops (`Coordinator::follow`,
+  `Stop::ReleaseRefused`). `Catalog::at_least` is the check that comes before anything an
+  earlier release cannot read is proposed, set or sent.
 - **On disk:** `data_dir/node-id` (the Node's UUIDv7, made at its first start),
   `data_dir/raft-log` (the vote and the log) and `data_dir/raft-snapshot` (the applied Catalog,
   every 100 changes), each written whole behind its CRC-32C to `.tmp`, synced, renamed,
@@ -387,7 +403,7 @@ section 16.
 |---|---|---|
 | Body size per route (`max_document_bytes`, `max_batch_bytes`; 2 MiB elsewhere) | `http.rs`, `DefaultBodyLimit` | 413 `too_large` |
 | Request memory budget (`request_bytes`), a semaphore of bytes held from before the body is read until the answer | `within_request_bytes` | 429 `overloaded` |
-| Searches in flight (`max_searches_in_flight`, default `searches_per_search_turn` (4) x searching cores x the Catalog's Nodes), with the search rounds other Nodes send | `Coordinator::search_slot`, from `Coordinator::search` and `Coordinator::serve_shard` | 429 `overloaded` |
+| Searches in flight (`max_searches_in_flight`, default `searches_per_search_turn` (4) x searching cores x the Catalog's Nodes), with the search rounds other Nodes send | `Coordinator::search_slot`, from `Coordinator::search`; a round other Nodes send waits for a place up to twice the cap, `Coordinator::round_slot` from `Coordinator::serve_shard` | 429 `overloaded` |
 | Pending Delete jobs per Collection (`max_pending_delete_jobs`) | `submit_delete_job` | 429 `overloaded` |
 | Ingest wait (`ingest_wait`): a write held by the Ingest throttle, the ingest bytes budget or the group-commit backlog for that long | `Shard::append_batch_within` | 429 `backpressure`, `Retry-After` from the throttle |
 | Request deadline (`request_deadline`) | `within_deadline` | 504 `deadline` |

@@ -188,7 +188,9 @@ mod tests {
     use crate::file_copy::{self, CopyError, Offered, CALL_WAIT};
     use crate::host::ShardHost;
     use crate::shard_ops::{self, Clauses};
-    use crate::shard_service::{ShardClient, ShardExported, ShardRequest, ShardResponse};
+    use crate::shard_service::{
+        ExportPart, ShardClient, ShardExported, ShardRequest, ShardResponse,
+    };
     use crate::transport::{
         Answer, CallError, Faults, Handler, InMemoryNetwork, Network, Transport,
     };
@@ -204,7 +206,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
     use thoth_engine::config::Pool;
     use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
-    use thoth_engine::log::{importing, metric_names, Appended, Engine, Revision};
+    use thoth_engine::log::{importing, metric_names, Appended, Directory, Engine, Revision};
     use thoth_engine::search::{FieldBoost, TextQuery};
     use thoth_engine::telemetry::Telemetry;
     use thoth_format::{DocKey, LogRecord, RecordBody};
@@ -270,6 +272,7 @@ mod tests {
         if let pace @ 1.. = tap.pace.load(Ordering::SeqCst) {
             config.server.move_bytes_per_second = pace;
         }
+        config.server.release = tap.release.lock().unwrap().clone();
         Coordinator::open_in(fs, &config, cluster, None).unwrap()
     }
 
@@ -360,6 +363,8 @@ mod tests {
         reads_gated: AtomicBool,
         /// The first answer to a read of a file whose name ends so has its last byte changed.
         corrupt: Mutex<Option<String>>,
+        /// The names of the files whose reads were asked, as each is asked.
+        asked: Mutex<BTreeSet<String>>,
         /// The file reads answered, by name and offset.
         reads: Mutex<Vec<(String, u64)>>,
         /// The file reads answered, by name, from when each was asked to when it was answered.
@@ -384,6 +389,11 @@ mod tests {
         /// The Node that opens tapped paces its Moves so, in bytes a second, if set
         /// (`server.move_bytes_per_second`).
         pace: AtomicU64,
+        /// The Node that opens tapped runs this release, if set (`server.release`).
+        release: Mutex<Option<String>>,
+        /// The other Node of [`moving`], the Move's source, holds a call routed again this many
+        /// milliseconds, if set (`server.ingest_wait`).
+        source_ingest_wait: AtomicU64,
     }
 
     /// A Node's side of the network, its calls to the others through a [`Tap`].
@@ -441,6 +451,9 @@ mod tests {
                 let _ = tap.handing_over.set(Instant::now());
             }
             let (answer, asked) = (self.0.call(to, request), Instant::now());
+            if let Some((name, _)) = &read {
+                tap.asked.lock().unwrap().insert(name.clone());
+            }
             Box::pin(async move {
                 let mut answer = answer.await?;
                 if hand_over {
@@ -788,7 +801,12 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let a = open_as(fs_a, dirs[0].path(), network, NEVER);
+        let mut config = config(dirs[0].path());
+        config.server.move_stall_timeout = NEVER;
+        if let ms @ 1.. = tap.source_ingest_wait.load(Ordering::SeqCst) {
+            config.server.ingest_wait = Duration::from_millis(ms);
+        }
+        let a = Coordinator::open_on(fs_a, &config, Arc::clone(network)).unwrap();
         let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
         let decl = serde_json::from_value(decl).unwrap();
         rt.block_on(a.create_collection("default", decl)).unwrap();
@@ -940,7 +958,8 @@ mod tests {
 
         // Copied slowly, each of its files' chunks late: the source answers throughout. Its
         // chunks wait until a round of calls begun once B imports is answered, so that one is
-        // made while it copies, however long a round takes.
+        // made while it copies, however long a round takes, and until reads of two files are
+        // asked, so that two are read at once, however late a loaded machine starts the second.
         tap.slow.store(20, Ordering::SeqCst);
         tap.reads_gated.store(true, Ordering::SeqCst);
         tap.held.store(false, Ordering::SeqCst);
@@ -959,13 +978,13 @@ mod tests {
             let (status, body) = put([&b, &a][asked % 2], &fresh());
             assert_eq!(status, StatusCode::OK, "{body}");
             while_copying += copying as usize;
-            if copying {
+            if copying && tap.asked.lock().unwrap().len() >= FILES_AT_ONCE {
                 tap.reads_gated.store(false, Ordering::SeqCst);
             }
             asked += 1;
         }
         assert!(while_copying > 0, "{asked} asked");
-        // Its files copied two at a time, never more.
+        // Its files copied two at a time, never more: the first two read at once, as held.
         let spans = tap.spans.lock().unwrap().clone();
         let at_once = |at| {
             let reading = spans.iter().filter(|(_, from, to)| *from <= at && at < *to);
@@ -1215,9 +1234,11 @@ mod tests {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
         let tap = Arc::new(Tap::default());
-        // A's answer to the hand-over reaches B 3 s late: meanwhile A serves the Shard no more,
-        // and no Catalog names B.
-        tap.hand_over_late.store(3_000, Ordering::SeqCst);
+        // A's answer to the hand-over reaches B 6 s late: meanwhile A serves the Shard no more,
+        // and no Catalog names B. A holds a search B refuses 3 s, not 1 s, while B's Catalog
+        // catches up with A's, the Leader's: longer than a loaded machine leaves B behind.
+        tap.hand_over_late.store(6_000, Ordering::SeqCst);
+        tap.source_ingest_wait.store(3_000, Ordering::SeqCst);
         let moving = moving(
             &dirs,
             &network,
@@ -1305,7 +1326,7 @@ mod tests {
             "{refused:?}"
         );
         // Through either Node, a write or a get waits for the hand-over and succeeds, though
-        // the hand-over outlasts A's ingest wait, 1 s: it is held while the Catalog lists the
+        // the hand-over outlasts A's ingest wait, 3 s: it is held while the Catalog lists the
         // Move at its catch-up (thoth-ng-yyyx.69).
         let (api_a, api_b) = (routers(&a).0, routers(&b).0);
         let timed = |f| async move {
@@ -2889,16 +2910,36 @@ mod tests {
         m
     }
 
-    /// Checks, for four times `stall`, that B's Catalog lists Move `m` of Shard 0 of `c` at its
-    /// catch-up and that B holds its Replica.
-    fn kept(b: &Coordinator, c: &Collection, m: &Move, stall: Duration, what: &str) {
+    /// Checks, for four times `stall`, that B's Catalog lists Move `m` of Shard 0 of `c` at
+    /// `step`, and that B holds its Replica at the catch-up and none at the bootstrap.
+    fn kept(
+        b: &Coordinator,
+        c: &Collection,
+        (m, step): (&Move, MoveStep),
+        stall: Duration,
+        what: &str,
+    ) {
         let since = Instant::now();
         while since.elapsed() < stall * 4 {
-            let step = listed(b).filter(|l| l.id == m.id).map(|l| l.step);
-            assert_eq!(step, Some(MoveStep::CatchUp), "{what}");
-            assert!(b.service.shard(c.identity(0)).is_ok(), "{what}");
+            let listed = listed(b).filter(|l| l.id == m.id).map(|l| l.step);
+            assert_eq!(listed, Some(step), "{what}");
+            let held = b.service.shard(c.identity(0)).is_ok();
+            assert_eq!(held, step == MoveStep::CatchUp, "{what}");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Shard 0's Move as `node`'s Placement listing gives it.
+    fn in_listing(rt: &tokio::runtime::Runtime, node: &Arc<Coordinator>) -> Value {
+        let path = ("GET", "/cluster/placement");
+        let listing = rt.block_on(call(&routers(node).1, None, path, Value::Null));
+        listing.1["collections"][0]["shards"][0]["moving"].clone()
+    }
+
+    /// Whether `listed`, a Move as the Placement listing gives it, waits naming both `releases`.
+    fn waits_naming(listed: &Value, releases: [&str; 2]) -> bool {
+        let waiting = listed["waiting"].as_str().unwrap_or_default();
+        (releases.iter()).all(|r| waiting.contains(&format!("release {r}")))
     }
 
     #[test]
@@ -2928,7 +2969,7 @@ mod tests {
                 leader.is_some_and(|l| l != ida)
             })
         });
-        kept(&b, &c, &m, stall, "its source down");
+        kept(&b, &c, (&m, MoveStep::CatchUp), stall, "its source down");
         stop(third);
         stop(b);
     }
@@ -2955,7 +2996,13 @@ mod tests {
         });
         eventually("B leads", || b.catalog.leader() == Some(b.node_id()));
         assert!(!b.catalog().nodes.contains_key(&ida));
-        kept(&b, &c, &m, stall, "its source lost for good");
+        kept(
+            &b,
+            &c,
+            (&m, MoveStep::CatchUp),
+            stall,
+            "its source lost for good",
+        );
         stop(b);
     }
 
@@ -2967,9 +3014,11 @@ mod tests {
         let tap = Arc::new(Tap::default());
         let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
         let Moving { rt, a, b, c, .. } = moving(&dirs, &network, fs, &tap, NEVER);
-        // A, the Leader, restarts abandoning a Move that makes no progress for 1 s, and taking a
-        // second Collection.
-        let stall = Duration::from_secs(1);
+        // A, the Leader, restarts abandoning a Move that makes no progress for 5 s, and taking a
+        // second Collection. The stall clock runs from the Move's start, before B has claimed
+        // it, and the test can raise B's progress only from then on: a loaded B claims it past
+        // 1 s (thoth-ng-yyyx.139).
+        let stall = Duration::from_secs(5);
         stop(a);
         let mut config = config(dirs[0].path());
         config.server.move_stall_timeout = stall;
@@ -3049,15 +3098,21 @@ mod tests {
         // B, caught up, waits to lead for four times the stall timeout, A taking no write: the
         // Move is kept, and the Placement listing of either Node says why it waits, as B
         // answers it.
-        kept(&b, &c, &m, stall, "its destination waiting to lead");
+        kept(
+            &b,
+            &c,
+            (&m, MoveStep::CatchUp),
+            stall,
+            "its destination waiting to lead",
+        );
         for node in [&a, &b] {
             let listed = in_listing(node);
             assert_eq!(listed["step"], "catch_up", "{listed}");
             assert_eq!(listed["waiting"], json!(why), "{listed}");
         }
         // Once B builds the definition, it hands over: B alone holds the Shard. The test raises
-        // B's progress again, so that a step of the hand-over slower than 1 s on a loaded host
-        // is not abandoned.
+        // B's progress again, so that a step of the hand-over slower than the stall timeout on a
+        // loaded host is not abandoned.
         raising.store(true, Ordering::SeqCst);
         drop(builds);
         let only_b = BTreeSet::from([b.node_id()]);
@@ -3107,10 +3162,50 @@ mod tests {
         });
     }
 
+    /// The release a Node restarted on another one runs in these tests.
+    const LATER: &str = "99.0.0";
+
+    /// A Node over `dir` on `network`, as [`open`] opens it, running `release`.
+    fn open_running(dir: &Path, network: &Arc<InMemoryNetwork>, release: &str) -> Arc<Coordinator> {
+        let mut config = config(dir);
+        config.server.release = Some(release.into());
+        Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(network)).unwrap()
+    }
+
+    /// Raises B's progress for Move `move_id` every 50 ms while `raising` is set, until `done` is:
+    /// so that a step slower than a short stall timeout on a loaded host is not abandoned.
+    fn raise(
+        b: &Arc<Coordinator>,
+        move_id: impl Fn(&Coordinator) -> Option<u64> + Send + 'static,
+        [raising, done]: [&Arc<AtomicBool>; 2],
+    ) -> std::thread::JoinHandle<()> {
+        let b = Arc::clone(b);
+        let (raising, done) = (Arc::clone(raising), Arc::clone(done));
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                if let Some(id) = move_id(&b).filter(|_| raising.load(Ordering::SeqCst)) {
+                    b.progressed(id);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    }
+
+    /// Whether `node`'s Catalog has B alone hold Shard 0 of the first Collection, its Primary
+    /// Replica.
+    fn moved_to_b(node: &Coordinator, b: &Coordinator) -> bool {
+        let catalog = node.catalog();
+        let s = &catalog.collections[0].shards[0];
+        let only_b = BTreeSet::from([b.node_id()]);
+        (s.moving.is_none() && s.placement == only_b) && s.primary_replica == Some(b.node_id())
+    }
+
     #[test]
-    fn a_move_whose_nodes_releases_differ_waits_at_its_catch_up_its_source_taking_writes_and_hands_over_once_they_match_or_are_allowed(
+    fn a_move_whose_destination_restarts_on_another_release_waits_where_it_is_its_source_taking_writes_and_goes_on_once_the_releases_match_or_are_allowed(
     ) {
-        for allowed in [false, true] {
+        // At its bootstrap, going on once A restarts on B's release too; at its catch-up, once
+        // the Catalog allows Moves between the two.
+        for (step, allowed) in [(MoveStep::Bootstrap, false), (MoveStep::CatchUp, true)] {
             let network = InMemoryNetwork::new(0, Faults::default());
             let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
             let tap = Arc::new(Tap::default());
@@ -3118,50 +3213,49 @@ mod tests {
             let Moving {
                 rt, a, b, c, pks, ..
             } = moving(&dirs, &network, fs, &tap, NEVER);
-            // A, the Leader, restarts abandoning a Move that makes no progress for 2 s.
+            let identity = c.identity(0);
+            // The Move under way: B's export lost, or B caught up and its hand-over lost.
+            let m = match step {
+                MoveStep::Bootstrap => {
+                    tap.held.store(true, Ordering::SeqCst);
+                    rt.block_on(a.start_move(c.id, c.shards[0].shard_id, b.node_id()))
+                        .unwrap();
+                    listed(&a).unwrap()
+                }
+                _ => at_catch_up(&rt, [&a, &b], &c, &tap),
+            };
+            // B restarts on a later release, which its start has the Catalog record; then A, the
+            // Leader, restarts abandoning a Move that makes no progress for 2 s. The test raises
+            // B's progress until A refuses B, so that B's attempts while its calls are lost are
+            // not taken for a stall.
+            stop(b);
+            *tap.release.lock().unwrap() = Some(LATER.into());
+            let b = open_tapped(Arc::new(RealFs), dirs[1].path(), &network, &tap);
             let stall = Duration::from_secs(2);
             stop(a);
             let a = open_as(Arc::new(RealFs), dirs[0].path(), &network, stall);
             eventually("A leads", || a.catalog.leader() == Some(a.node_id()));
-            // B copies and catches up, its hand-over held, the test raising the progress of the
-            // Move A lists from its start, so that a step slower than 2 s on a loaded host is not
-            // abandoned; then the Catalog records B at a later release, as B's restart on it
-            // would.
-            let raising = Arc::new(AtomicBool::new(true));
-            let done = Arc::new(AtomicBool::new(false));
-            let raiser = {
-                let (a, b) = (Arc::clone(&a), Arc::clone(&b));
-                let (raising, done) = (Arc::clone(&raising), Arc::clone(&done));
-                std::thread::spawn(move || {
-                    while !done.load(Ordering::SeqCst) {
-                        if let Some(m) = listed(&a).filter(|_| raising.load(Ordering::SeqCst)) {
-                            b.progressed(m.id);
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                })
-            };
-            let m = at_catch_up(&rt, [&a, &b], &c, &tap);
-            record_release(&rt, &network, [&a, &b], b.node_id(), "99.0.0");
+            eventually("both Nodes record B at its release", || {
+                let at =
+                    |n: &Arc<Coordinator>| n.catalog().nodes[&b.node_id()].addr.release.clone();
+                [&a, &b].iter().all(|n| at(n).as_deref() == Some(LATER))
+            });
+            let (raising, done) = (
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let id = m.id;
+            let raiser = raise(&b, move |_| Some(id), [&raising, &done]);
+            tap.held.store(false, Ordering::SeqCst);
             tap.hand_over_held.store(false, Ordering::SeqCst);
-            eventually("B asks A to hand over", || tap.handing_over.get().is_some());
+            let releases = [RELEASE, LATER];
+            eventually("B says why it waits", || {
+                waits_naming(&in_listing(&rt, &b), releases)
+            });
             raising.store(false, Ordering::SeqCst);
 
-            // A refuses to fence: the Move waits at its catch-up past four times the stall
-            // timeout, and the Placement listing of either Node says why, naming both releases.
-            kept(&b, &c, &m, stall, "its Nodes' releases differing");
-            for node in [&a, &b] {
-                let path = ("GET", "/cluster/placement");
-                let listing = rt.block_on(call(&routers(node).1, None, path, Value::Null));
-                let listed = &listing.1["collections"][0]["shards"][0]["moving"];
-                assert_eq!(listed["step"], "catch_up", "{listed}");
-                let waiting = listed["waiting"].as_str().unwrap_or_default();
-                let ours = format!("release {RELEASE}");
-                let both = waiting.contains("release 99.0.0") && waiting.contains(&ours);
-                assert!(both, "{listed}");
-            }
             // A, not fenced, takes the Shard's writes meanwhile, one through B too.
-            let host = a.service.shard(c.identity(0)).unwrap();
+            let host = a.service.shard(identity).unwrap();
             let term = a.catalog().collections[0].shards[0].primary_term;
             assert!(!crate::coordinator::fenced(&host, term));
             drop(host);
@@ -3170,28 +3264,134 @@ mod tests {
             rt.block_on(b.put_documents(("default", "notes"), None, put.as_bytes()))
                 .unwrap();
 
-            // Once B is recorded at A's release again, or the Catalog allows Moves between the
-            // two, proposed through B, which does not lead, the Move hands over: B alone holds
-            // the Shard. The test raises B's progress again, so that a step of the hand-over
-            // slower than 1 s on a loaded host is not abandoned.
-            raising.store(true, Ordering::SeqCst);
-            match allowed {
-                true => {
-                    let releases = [RELEASE.into(), "99.0.0".into()];
-                    b.catalog.allow_moves_between(releases).unwrap();
-                }
-                false => record_release(&rt, &network, [&a, &b], b.node_id(), RELEASE),
+            // A refuses to export, to ship its log and to hand over: the Move waits where it is
+            // past four times the stall timeout, B copying nothing, or appending none of that
+            // write; and the Placement listing of either Node says why, naming both releases.
+            kept(&b, &c, (&m, step), stall, "its Nodes' releases differing");
+            for node in [&a, &b] {
+                let listed = in_listing(&rt, node);
+                assert_eq!(listed["step"], json!(step), "{listed}");
+                assert!(waits_naming(&listed, releases), "{listed}");
             }
-            let only_b = BTreeSet::from([b.node_id()]);
+            match step {
+                MoveStep::Bootstrap => {
+                    assert!(tap.exported.lock().unwrap().is_none());
+                    // A part of the copy, asked directly, is refused alike.
+                    let key = Some(blake3::hash(b"cluster-key"));
+                    let to = a.catalog().nodes[&a.node_id()].addr.cluster.clone();
+                    let transport = network.keyed(key).transport("the-test");
+                    let client = ShardClient::new(transport, &to.unwrap());
+                    let part = ExportPart::Entries {
+                        directory: Directory::ALL[0],
+                        after: None,
+                    };
+                    let refused = rt.block_on(client.export_part(identity, (m.id, 0), part));
+                    let named = |why: &str| why.contains(&format!("release {LATER}"));
+                    let refused_so =
+                        matches!(&refused, Err(ApiError::MoveRefused(why)) if named(why));
+                    assert!(refused_so, "{refused:?}");
+                }
+                _ => assert!(b.seq_held(identity) < a.seq_held(identity)),
+            }
+
+            // Once A runs B's release too, restarted on it, or the Catalog allows Moves between
+            // the two, proposed through B, which does not lead, the Move goes on by itself: B
+            // alone holds the Shard, the write made meanwhile included. The test raises B's
+            // progress again, so that a step slower than 2 s on a loaded host is not abandoned.
+            raising.store(true, Ordering::SeqCst);
+            let a = match allowed {
+                true => {
+                    let pair = [RELEASE.into(), LATER.into()];
+                    b.catalog.allow_moves_between(pair).unwrap();
+                    a
+                }
+                false => {
+                    stop(a);
+                    open_running(dirs[0].path(), &network, LATER)
+                }
+            };
             eventually("B holds the Shard alone", || {
-                [&a, &b].iter().all(|n| {
-                    let catalog = n.catalog();
-                    let s = &catalog.collections[0].shards[0];
-                    (s.moving.is_none() && s.placement == only_b)
-                        && s.primary_replica == Some(b.node_id())
-                })
+                [&a, &b].iter().all(|n| moved_to_b(n, &b))
             });
+            let path = format!("/v1/tenants/default/collections/notes/documents/{}", pks[0]);
+            let api = routers(&b).0;
+            let get = call(&api, Some(DOCUMENT), ("GET", &path), Value::Null);
+            let (status, got) = rt.block_on(get);
+            drop(api);
+            assert_eq!(status, StatusCode::OK, "{got}");
+            assert_eq!(got["fields"]["title"], "waiting", "{got}");
             assert_eq!(a.catalog().moves_between.len(), usize::from(allowed));
+            done.store(true, Ordering::SeqCst);
+            raiser.join().unwrap();
+            stop(b);
+            stop(a);
+        }
+    }
+
+    #[test]
+    fn a_move_waits_while_the_catalog_records_its_source_or_its_destination_at_another_release_than_it_runs_and_goes_on_once_the_leader_records_it(
+    ) {
+        for stale_source in [true, false] {
+            let network = InMemoryNetwork::new(0, Faults::default());
+            let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+            let tap = Arc::new(Tap::default());
+            let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+            let Moving {
+                rt, a, b, c, pks, ..
+            } = moving(&dirs, &network, fs, &tap, NEVER);
+            let identity = c.identity(0);
+            // A, the Leader, restarts abandoning a Move that makes no progress for 2 s.
+            let stall = Duration::from_secs(2);
+            stop(a);
+            let a = open_as(Arc::new(RealFs), dirs[0].path(), &network, stall);
+            eventually("A leads", || a.catalog.leader() == Some(a.node_id()));
+            // B copies and catches up, its hand-over held, the test raising its progress; then
+            // the Catalog allows Moves between this release and a later one, so that the two
+            // Nodes' records never refuse the Move, and records one of them at the later
+            // release, which it does not run: stale, as after a restart the Leader has not
+            // recorded yet.
+            let (raising, done) = (
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let raiser = raise(&b, |b| listed(b).map(|m| m.id), [&raising, &done]);
+            let m = at_catch_up(&rt, [&a, &b], &c, &tap);
+            b.catalog
+                .allow_moves_between([RELEASE.into(), LATER.into()])
+                .unwrap();
+            let stale = [b.node_id(), a.node_id()][usize::from(stale_source)];
+            record_release(&rt, &network, [&a, &b], stale, LATER);
+            tap.hand_over_held.store(false, Ordering::SeqCst);
+            let releases = [RELEASE, LATER];
+            eventually("B says why it waits", || {
+                waits_naming(&in_listing(&rt, &b), releases)
+            });
+            raising.store(false, Ordering::SeqCst);
+
+            // The stale Node refuses to ship its log and to hand over, or does not ask: the Move
+            // waits at its catch-up past four times the stall timeout, B appending none of a
+            // write A takes meanwhile, and the Placement listing of either Node names that
+            // Node, the release it runs and the one the Catalog records.
+            let put = json!({ "documents": [{ "pk": pks[0], "fields": { "title": "waiting" } }] });
+            let put = put.to_string();
+            rt.block_on(b.put_documents(("default", "notes"), None, put.as_bytes()))
+                .unwrap();
+            kept(&b, &c, (&m, MoveStep::CatchUp), stall, "a stale release");
+            for node in [&a, &b] {
+                let listed = in_listing(&rt, node);
+                let waiting = listed["waiting"].as_str().unwrap_or_default();
+                let named = format!("Node {stale} runs release {RELEASE}");
+                assert!(waiting.contains(&named), "{listed}");
+                assert!(waits_naming(&listed, releases), "{listed}");
+            }
+            assert!(b.seq_held(identity) < a.seq_held(identity));
+
+            // Once the Leader records the release it runs, the Move hands over by itself.
+            raising.store(true, Ordering::SeqCst);
+            record_release(&rt, &network, [&a, &b], stale, RELEASE);
+            eventually("B holds the Shard alone", || {
+                [&a, &b].iter().all(|n| moved_to_b(n, &b))
+            });
             done.store(true, Ordering::SeqCst);
             raiser.join().unwrap();
             stop(b);
@@ -3207,8 +3407,8 @@ mod tests {
         let tap = Arc::new(Tap::default());
         let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
         let Moving { rt, a, b, c, .. } = moving(&dirs, &network, fs, &tap, NEVER);
-        // A, the Leader, restarts abandoning a Move that makes no progress for 2 s.
-        let stall = Duration::from_secs(2);
+        // A, the Leader, restarts abandoning a Move that makes no progress for 5 s.
+        let stall = Duration::from_secs(5);
         stop(a);
         let a = open_as(Arc::new(RealFs), dirs[0].path(), &network, stall);
         eventually("A leads", || a.catalog.leader() == Some(a.node_id()));
@@ -3232,9 +3432,12 @@ mod tests {
             phase(&a, &c, 0) == "catch_up" && b.seq_held(identity) == a.seq_held(identity)
         });
 
-        // A answers the hand-over 1.4 s late; then B's promotion waits 1.4 s on a reconcile.
-        // Each step is shorter than the stall timeout, the hand-over longer.
-        let step = stall * 7 / 10;
+        // A answers the hand-over 3 s late; then B's promotion waits 3 s on a reconcile. Each
+        // step is shorter than the stall timeout, the hand-over longer. Each step's margin, 2 s,
+        // takes the fence, the promotion's Catalog write and the Leader's look at the progress,
+        // which a loaded machine slows past the 0.6 s of a 1.4 s step against 2 s
+        // (thoth-ng-yyyx.139).
+        let step = stall * 6 / 10;
         tap.hand_over_late
             .store(step.as_millis() as u64, Ordering::SeqCst);
         let reconcile = lock(&b.changes);
