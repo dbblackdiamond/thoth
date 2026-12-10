@@ -221,6 +221,11 @@ pub enum AppendError {
     /// Nothing was appended: ship again from `next_seq`.
     #[error("shipped records refused at Seq {next_seq}: {reason}")]
     ShipRefused { next_seq: u64, reason: String },
+    /// The Shard is closing under an outside commit ([`Shard::close`], CL6): the Batch was
+    /// durable and waiting for its commit, which a reopen decides, or nothing was appended.
+    /// Retry with the same Op id: where the Shard opens next, it is deduplicated onto it.
+    #[error("the Shard is closing: a Batch waiting for its commit is decided when it reopens")]
+    Closing,
 }
 
 pub(crate) struct Paths {
@@ -1483,6 +1488,16 @@ impl Shard {
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
         (tx.send(writer::Message::Commit { through, reply })).map_err(|_| writer_gone())?;
         rx.await.unwrap_or_else(|_| Err(writer_gone()))
+    }
+
+    /// Begins closing this Shard, which closes once dropped. Under an outside commit the
+    /// appends waiting for their commit resolve with [`AppendError::Closing`], as does every
+    /// Batch after them, so no call in flight holds the Shard for a commit that never comes
+    /// (CL6): their Batches are durable, a reopen holds them again, and a retry of their Op id
+    /// waits for them there. Otherwise nothing changes: the queued Batches drain as before.
+    pub fn close(&self) {
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        let _ = tx.send(writer::Message::Close);
     }
 
     /// The Current revision of `pk`, or `None` if it was never written or is deleted. Reflects

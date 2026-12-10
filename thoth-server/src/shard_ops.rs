@@ -418,6 +418,9 @@ pub(crate) fn append_error(e: AppendError) -> ApiError {
         AppendError::NotPrimaryReplica | AppendError::StalePrimaryTerm { .. } => {
             ApiError::ShardUnavailable
         }
+        // Retryable too, not a failure: the Shard closes, and where it opens next a retry with
+        // the same Op id is deduplicated onto the Batch, if it was appended.
+        AppendError::Closing => ApiError::ShardUnavailable,
         // The coordinator builds Puts and DeleteByIds only, and ships no log.
         AppendError::NotAMutation | AppendError::EngineRecord | AppendError::ShipRefused { .. } => {
             ApiError::Internal(e.to_string())

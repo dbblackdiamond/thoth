@@ -235,6 +235,65 @@ fn crash_while_held(point: Option<&str>, recorded: bool) {
 }
 
 #[test]
+fn closing_a_shard_fails_its_held_appends_and_the_reopen_holds_their_batches_again() {
+    let h = harness();
+    let shard = Arc::new(h.open_real());
+    let held = outside(ReplicaRole::PrimaryReplica, 0);
+    block_on(shard.set_replica(held)).unwrap();
+    let committed = shard.committed_seq();
+    let a = append_held(&shard, "a", vec![put("pk-a", b"1")]);
+    let a_last = shard.durable_seq();
+    // A promotion's Primary term marker is held as any Batch is.
+    let promoted = outside(ReplicaRole::PrimaryReplica, 1);
+    let promote = |shard: &Arc<Shard>| {
+        let s = Arc::clone(shard);
+        std::thread::spawn(move || block_on(s.set_replica(promoted)))
+    };
+    let promoting = promote(&shard);
+    eventually("the marker durable", || shard.durable_seq() > a_last);
+    let marked = shard.durable_seq();
+
+    // As the Server closes a Shard: close it, then drop its handle once the calls in flight
+    // release theirs. Every held append fails, and a later one is refused.
+    let dropped = Arc::downgrade(&shard);
+    shard.close();
+    let late = append(&shard, "late", vec![put("pk-late", b"1")]);
+    assert!(matches!(late, Err(AppendError::Closing)), "{late:?}");
+    drop(shard);
+    let a = join_within(a, "the held append fails as its Shard closes");
+    assert!(matches!(a, Err(AppendError::Closing)), "{a:?}");
+    let marker = join_within(promoting, "the held promotion fails as its Shard closes");
+    assert!(matches!(marker, Err(AppendError::Closing)), "{marker:?}");
+    assert!(
+        dropped.upgrade().is_none(),
+        "the Shard dropped, its writer stopped"
+    );
+
+    // Durable, undecided: the reopen holds both again, and a retry of either waits for its
+    // Batch, then resolves with it, appending nothing.
+    let shard = Arc::new(h.open_real());
+    assert_eq!(shard.replica(), held);
+    assert_eq!(
+        (shard.committed_seq(), shard.durable_seq()),
+        (committed, marked)
+    );
+    assert!(shard.get(b"pk-a").unwrap().is_none());
+    let s = Arc::clone(&shard);
+    let retry = std::thread::spawn(move || append(&s, "a", vec![put("pk-a", b"1")]));
+    let promoting = promote(&shard);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!retry.is_finished() && !promoting.is_finished());
+    assert_eq!(block_on(shard.commit_through(marked)).unwrap(), marked);
+    let ack = join_within(retry, "the retry once committed").unwrap();
+    assert_eq!(ack.last_seq, a_last);
+    join_within(promoting, "the promotion once committed").unwrap();
+    assert_eq!(shard.durable_seq(), marked, "nothing appended twice");
+    assert_eq!(shard.replica(), promoted);
+    assert!(shard.get(b"pk-a").unwrap().is_some());
+    assert!(shard.get(b"pk-late").unwrap().is_none());
+}
+
+#[test]
 fn a_change_of_commit_mode_is_durable_before_any_batch_under_it() {
     for taking in [true, false] {
         let reached = change_commit_mode(taking, None);
