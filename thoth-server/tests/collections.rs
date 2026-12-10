@@ -152,7 +152,9 @@ fn create_get_and_list_refuse_with_the_one_error_shape() {
             json!({ "name": "x".repeat(64) }),
             json!({ "name": "a", "shards": 0 }),
             json!({ "name": "a", "shards": 5 }),
-            json!({ "name": "a", "replicas": 2 }),
+            // An unknown field; `replicas` is known from 0.0.4, 0 refused.
+            json!({ "name": "a", "copies": 2 }),
+            json!({ "name": "a", "replicas": 0 }),
             json!({ "name": "a", "fields": { "_id": {} } }),
             json!({ "name": "a", "fields": { "": {} } }),
             json!({ "name": "a", "fields": { "x".repeat(257): {} } }),
