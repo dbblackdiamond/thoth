@@ -4,7 +4,7 @@ members = ["thoth-format", "thoth-engine", "thoth-bench", "thoth-server"]
 
 [workspace.package]
 edition = "2021"
-version = "0.0.3"
+version = "0.0.4-dev"
 license = "MPL-2.0"
 publish = false
 

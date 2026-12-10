@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "thoth-bench"
-version = "0.0.3"
+version = "0.0.4-dev"
 dependencies = [
  "axum",
  "ciborium",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "thoth-engine"
-version = "0.0.3"
+version = "0.0.4-dev"
 dependencies = [
  "blake3",
  "ciborium",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "thoth-format"
-version = "0.0.3"
+version = "0.0.4-dev"
 dependencies = [
  "ciborium",
  "crc32c",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "thoth-server"
-version = "0.0.3"
+version = "0.0.4-dev"
 dependencies = [
  "axum",
  "blake3",
