@@ -124,11 +124,19 @@ fn stop(node: Node) {
 /// Creates `vectors`, of `shards` Shards and one vector field, through `node`, again until it
 /// answers 201 as a client does after a 503 or 504; returns it as the Catalog holds it.
 fn create(nodes: &[Node], shards: u32) -> Collection {
-    let decl = json!({
+    create_replicated(nodes, shards, 1)
+}
+
+/// [`create`], of `replicas` Replicas of each Shard.
+fn create_replicated(nodes: &[Node], shards: u32, replicas: u32) -> Collection {
+    let mut decl = json!({
         "name": "vectors",
         "shards": shards,
         "fields": { "embedding": { "vector": { "dims": DIMS, "metric": "l2" } } }
     });
+    if replicas > 1 {
+        decl["replicas"] = json!(replicas);
+    }
     let body = decl.to_string();
     let start = Instant::now();
     loop {
@@ -305,6 +313,40 @@ fn one_node_trains_a_collection_s_codebook_from_every_node_s_shards_and_every_re
     // Nothing else trained one: the Catalog changes no more, and names that one version.
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(same(&nodes).collection(1, "vectors").unwrap(), &c);
+}
+
+/// thoth-ng-6xc9.2: a Secondary Replica installs the Codebook version the Catalog names, as
+/// every Replica does: from the file its Node copies, the trainer's byte for byte.
+#[test]
+fn each_secondary_replica_installs_the_codebook_version_the_catalog_names() {
+    global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs = dirs(2);
+    let nodes = cluster(&network, &dirs, (|_| Arc::new(RealFs), &sample(64)));
+    // One Shard, on both Nodes: its Primary Replica on one, a Secondary Replica on the other.
+    let c = create_replicated(&nodes, 1, 2);
+    let s = &c.shards[0];
+    let secondary = s.secondary_replicas().next().unwrap();
+    let mut rng = Rng::new(7);
+    let documents: Vec<(String, Vec<f32>)> = (0..80)
+        .map(|i| {
+            let v = (0..DIMS).map(|d| d as f32 + noise(&mut rng, 1.0));
+            (format!("doc-{i}"), v.collect())
+        })
+        .collect();
+    write(&nodes[0], &documents);
+    let (catalog, c, named) = named(&nodes);
+    assert_eq!(catalog.trainer(&c), s.primary_replica);
+    // The Secondary Replica's Node holds the trainer's file, and its Replica that version.
+    everywhere(&nodes, &c, &named);
+    let at = (nodes.iter())
+        .position(|n| n.coordinator.node_id() == secondary)
+        .unwrap();
+    let file = std::fs::read(file_of(dirs[at].path(), &c, &named)).unwrap();
+    assert_eq!(*blake3::hash(&file).as_bytes(), named.hash);
+    let held = nodes[at].coordinator.replicas(c.id);
+    let role = held[0].shard.replica().role;
+    assert_eq!(role, thoth_engine::manifest::ReplicaRole::SecondaryReplica);
 }
 
 /// thoth-ng-yyyx.22: a Node down while its Collection's Codebook is trained installs the version

@@ -65,6 +65,7 @@ fn create(value: u64) -> Change {
         id: Uuid::from_u128(value.into()),
         state: CollectionState::Active,
         shards: shard_ranges(1),
+        replicas: 1,
         fields: Default::default(),
         dropped_fields: Default::default(),
         field_ids: None,

@@ -36,7 +36,7 @@ use thoth_format::LogRecord;
 /// The bytes of Puts past which the source ships no more Batches in a part of its log: a file
 /// copy's chunk. Small in tests, so that a destination behind by more than a few writes catches
 /// up in several parts.
-const PART_BYTES: u64 = if cfg!(test) {
+pub(super) const PART_BYTES: u64 = if cfg!(test) {
     4 << 10
 } else {
     file_copy::CHUNK_BYTES as u64
@@ -83,10 +83,14 @@ impl Closing {
     }
 }
 
-/// Takes a Move out of [`Coordinator::pins`] if its pin's thread panics. Its every other end
-/// takes it out under the lock it decided under, so that an ask meanwhile either raises the Seq
-/// the thread follows next or starts another: a removal on any end could take out the next one's.
-struct Unwinding<'a>(&'a Mutex<BTreeMap<u64, u64>>, u64);
+/// A retention pin followed off its asks' path ([`Coordinator::follow_pin`]): the Collection
+/// and Shard of the Replica holding it, and its holder.
+pub(super) type PinKey = (u128, u32, String);
+
+/// Takes a pin out of [`Coordinator::pins`] if its thread panics. Its every other end takes it
+/// out under the lock it decided under, so that an ask meanwhile either raises the Seq the
+/// thread follows next or starts another: a removal on any end could take out the next one's.
+struct Unwinding<'a>(&'a Mutex<BTreeMap<PinKey, u64>>, PinKey);
 
 impl Drop for Unwinding<'_> {
     fn drop(&mut self) {
@@ -97,7 +101,7 @@ impl Drop for Unwinding<'_> {
 }
 
 /// The frames one after the other in `bytes`.
-fn records(mut bytes: &[u8]) -> Result<Vec<LogRecord>, String> {
+pub(super) fn records(mut bytes: &[u8]) -> Result<Vec<LogRecord>, String> {
     let mut records = Vec::new();
     while !bytes.is_empty() {
         let (r, len) = LogRecord::decode(bytes).map_err(|e| format!("a frame shipped: {e}"))?;
@@ -140,51 +144,52 @@ impl Coordinator {
                 return Err(ApiError::MoveRefused(why));
             }
         }
-        let holder = m.holder();
         let failed =
             |e: String| ApiError::Internal(format!("shipping the log for Move {move_id}: {e}"));
         let end = host.shard.committed_seq();
         let frames = host.shard.ship_frames(from, PART_BYTES);
         let held = held.min(from.saturating_sub(1));
-        self.follow_pin((identity, &host.shard), (move_id, holder), held);
+        self.follow_pin((identity, &host.shard), m.holder(), held);
         Ok((frames.map_err(|e| failed(e.to_string()))?, end))
     }
 
-    /// Moves Move `move_id`'s pin, `holder`'s on `shard`, the Replica here of Shard `identity`,
-    /// onto the Seq `held` its destination holds durably (`Shard::follow_retention_pin`, CL9),
-    /// on a thread of its own, so that no ask waits on its publish (thoth-ng-yyyx.98). One
-    /// publish at a time per Move: the asks meanwhile only raise the Seq the next follows, so
-    /// the pin trails the newest `held` an ask named by at most the parts asked during one
-    /// publish. An ask that finds none under way starts one only if the pin would rise
-    /// (`Shard::retention_pin_rises`): most parts end inside a Pack (thoth-ng-yyyx.123). The
-    /// thread holds this Coordinator, which is not dropped before it ends, and the Replica only
-    /// across a publish, taken from its host each time: none starts on a Replica the retire or
-    /// [`Self::close`] took out, and both wait for the one under way. A publish that lands after
-    /// the pin's release, at an abort, is refused. Whatever ends the thread, a panic too, takes
-    /// the Move out of `pins`, so the next ask starts another and `close` does not wait on it.
-    fn follow_pin(
+    /// Moves `holder`'s pin on `shard`, the Replica here of Shard `identity`, a Move's or a
+    /// Secondary Replica's, onto the Seq `held` the Replica it is held for holds durably
+    /// (`Shard::follow_retention_pin`, CL9), on a thread of its own, so that no ask waits on its
+    /// publish (thoth-ng-yyyx.98). One publish at a time per pin: the asks meanwhile only raise
+    /// the Seq the next follows, so the pin trails the newest `held` an ask named by at most the
+    /// parts asked during one publish. An ask that finds none under way starts one only if the
+    /// pin would rise (`Shard::retention_pin_rises`): most parts end inside a Pack
+    /// (thoth-ng-yyyx.123). The thread holds this Coordinator, which is not dropped before it
+    /// ends, and the Replica only across a publish, taken from its host each time: none starts
+    /// on a Replica the retire or [`Self::close`] took out, and both wait for the one under way.
+    /// A publish that lands after the pin's release, at an abort, is refused. Whatever ends the
+    /// thread, a panic too, takes the pin out of `pins`, so the next ask starts another and
+    /// `close` does not wait on it.
+    pub(super) fn follow_pin(
         self: &Arc<Self>,
         (identity, shard): (ShardIdentity, &Shard),
-        (move_id, holder): (u64, String),
+        holder: String,
         held: u64,
     ) {
+        let key: PinKey = (identity.collection_id, identity.shard_id, holder.clone());
         let mut pins = lock(&self.pins);
-        if let Some(next) = pins.get_mut(&move_id) {
+        if let Some(next) = pins.get_mut(&key) {
             *next = held.max(*next);
             return;
         }
         if !shard.retention_pin_rises(&holder, held) {
             return;
         }
-        pins.insert(move_id, held);
+        pins.insert(key.clone(), held);
         drop(pins);
         let this = Arc::clone(self);
         let follow = move || {
-            let _unwinding = Unwinding(&this.pins, move_id);
+            let _unwinding = Unwinding(&this.pins, key.clone());
             loop {
-                let held = lock(&this.pins)[&move_id];
+                let held = lock(&this.pins)[&key];
                 let Ok(host) = this.service.shard(identity) else {
-                    lock(&this.pins).remove(&move_id);
+                    lock(&this.pins).remove(&key);
                     return;
                 };
                 let followed = host.shard.follow_retention_pin(&holder, held);
@@ -196,23 +201,23 @@ impl Coordinator {
                     None => Ok(()),
                 });
                 let mut pins = lock(&this.pins);
-                if cut.is_ok() && pins[&move_id] > held {
+                if cut.is_ok() && pins[&key] > held {
                     continue;
                 }
-                pins.remove(&move_id);
+                pins.remove(&key);
                 if let Err(cause) = cut {
                     tracing::warn!(
                         shard = identity.shard_id,
-                        move_id,
+                        holder,
                         cause,
-                        "a Move's retention pin was not moved onto what its destination holds"
+                        "a retention pin was not moved onto what the Replica it is held for holds"
                     );
                 }
                 return;
             }
         };
         let thread = std::thread::Builder::new().name("thoth-move-pin".into());
-        thread.spawn(follow).expect("a thread for a Move's pin");
+        thread.spawn(follow).expect("a thread for a retention pin");
     }
 
     /// The destination's side of Move `move_id`'s catch-up of Shard `identity`: appends the log

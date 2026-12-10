@@ -125,8 +125,9 @@ async fn nodes(State(started): State<Started>) -> Response {
 }
 
 /// `GET /cluster/placement`: every Collection's Shards, each with its hash range, Placement,
-/// Primary Replica, Primary term, In-sync set and Move under way, as this Node's Catalog records
-/// them, and its version; 503 while the Server is starting.
+/// Primary Replica, Secondary Replicas, Primary term, In-sync set, the Replicas catching up and
+/// the Move under way, as this Node's Catalog records them, and its version; 503 while the
+/// Server is starting.
 async fn placement(State(started): State<Started>) -> Response {
     match started.get() {
         Some(c) => placed(c).await,
@@ -141,7 +142,9 @@ async fn placed(coordinator: &Arc<Coordinator>) -> Response {
 
 /// The Placement listing: a Move before its hand-over whose destination answers that it waits,
 /// as its Replica cannot lead yet or its Nodes' releases refuse it, lists why, `waiting`
-/// (`Coordinator::waiting_to_lead`).
+/// (`Coordinator::waiting_to_lead`). Each Shard lists its `secondary_replicas`
+/// (`ShardRange::secondary_replicas`) and the placed Replicas outside its In-sync set,
+/// `catching_up`; each Collection its `replicas`.
 async fn placement_of(coordinator: &Arc<Coordinator>) -> Value {
     let catalog = coordinator.catalog();
     let waiting = coordinator.waiting_to_lead(&catalog).await;
@@ -150,12 +153,16 @@ async fn placement_of(coordinator: &Arc<Coordinator>) -> Value {
         if let Some(why) = s.moving.as_ref().and_then(|m| waiting.get(&m.id)) {
             listed["moving"]["waiting"] = json!(why);
         }
+        let secondaries: Vec<_> = s.secondary_replicas().collect();
+        let catching_up: Vec<_> = s.placement.difference(&s.in_sync).collect();
+        listed["secondary_replicas"] = json!(secondaries);
+        listed["catching_up"] = json!(catching_up);
         listed
     };
     let collection = |c: &crate::catalog::Collection| {
-        let (id, name, state) = (c.id, &c.name, c.state);
+        let (id, name, state, replicas) = (c.id, &c.name, c.state, c.replicas);
         let shards: Vec<Value> = c.shards.iter().map(shard).collect();
-        json!({ "id": id, "name": name, "state": state, "shards": shards })
+        json!({ "id": id, "name": name, "state": state, "replicas": replicas, "shards": shards })
     };
     let collections: Vec<Value> = catalog.collections.iter().map(collection).collect();
     json!({ "version": catalog.version, "collections": collections })

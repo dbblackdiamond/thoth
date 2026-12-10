@@ -129,6 +129,14 @@ fn voter_count() -> usize {
     VOTER_COUNT
 }
 
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
 impl Default for Catalog {
     fn default() -> Self {
         Self {
@@ -379,6 +387,11 @@ pub struct Collection {
     pub id: Uuid,
     pub state: CollectionState,
     pub shards: Vec<ShardRange>,
+    /// The Replicas each of its Shards has, on as many Nodes: its Primary Replica and the
+    /// Secondary Replicas. 1 unless its create asked more, which only a cluster at level 0.0.4
+    /// or above takes; left out at 1, so a Catalog without it encodes as 0.0.3 wrote it.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub replicas: u32,
     pub fields: BTreeMap<String, FieldDecl>,
     /// The names of the fields dropped from it. None can be declared again: the field
     /// dictionary would give it its old id, and the stored documents' bytes with it.
@@ -483,6 +496,13 @@ impl Move {
     }
 }
 
+/// The holder of the retention pin a Shard's Primary Replica holds for its Secondary Replica on
+/// Node `node`: held for as long as the Catalog names it so, following what that Replica holds
+/// (CL9).
+pub fn replica_holder(node: Uuid) -> String {
+    format!("replica-{node}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MoveStep {
@@ -515,6 +535,17 @@ impl ShardRange {
         let copying = (self.moving.as_ref())
             .is_some_and(|m| m.destination == node && m.step == MoveStep::Bootstrap);
         self.placement.contains(&node) && !copying
+    }
+
+    /// The Nodes holding its Secondary Replicas: its Placement but its Primary Replica and the
+    /// Nodes of a Move under way, whose Replicas the Move's steps hold.
+    pub fn secondary_replicas(&self) -> impl Iterator<Item = Uuid> + '_ {
+        let moving = |n: &Uuid| {
+            (self.moving.as_ref()).is_some_and(|m| *n == m.source || *n == m.destination)
+        };
+        (self.placement.iter())
+            .filter(move |n| Some(**n) != self.primary_replica && !moving(n))
+            .copied()
     }
 }
 
@@ -713,6 +744,14 @@ impl Catalog {
                 if !self.nodes.is_empty() && !active {
                     return Err("every Node is draining: no Node can hold a Shard".into());
                 }
+                let up = (self.nodes.values()).filter(|n| n.state == NodeState::Active);
+                let up = up.count();
+                if c.replicas == 0 || (c.replicas > 1 && up < c.replicas as usize) {
+                    return Err(format!(
+                        "{} Replicas of each Shard need as many Nodes that are not draining: the cluster has {up}",
+                        c.replicas
+                    ));
+                }
                 self.place(&mut c);
                 c.version = version;
                 self.collections.push(c);
@@ -838,6 +877,13 @@ impl Catalog {
                         ))
                     }
                     (_, None, _) => return Err(format!("{named} has no Primary Replica")),
+                    // A hand-over, an abort and a promotion each take the source for the whole
+                    // In-sync set (thoth-ng-6xc9.21).
+                    _ if s.secondary_replicas().next().is_some() => {
+                        return Err(format!(
+                            "{named} has Secondary Replicas: a Shard of more than one Replica is not moved yet"
+                        ))
+                    }
                     _ if s.placement.contains(&destination) => {
                         return Err(format!("Node {destination} holds a Replica of {named}"))
                     }
@@ -1129,29 +1175,50 @@ impl Catalog {
             .primary_replica
     }
 
-    /// Places each of `c`'s Shards on the active Node holding the fewest Replicas, the lowest
-    /// Node id breaking ties ([`ShardRange::place`], clustering design section 6.4). It reads
-    /// only this Catalog, so every Node applying the change places alike. Without a Node, places
-    /// none.
+    /// Places each of `c`'s Shards' `c.replicas` Replicas, each on the active Node holding the
+    /// fewest Replicas, never two of one Shard on one Node: the first is its Primary Replica
+    /// ([`ShardRange::place`]), on the one of those holding the fewest Primary Replicas; the
+    /// others its Secondary Replicas, catching up; the lowest Node id breaking the ties left
+    /// (clustering design sections 6.4 and 9). It reads only this Catalog, so every Node applying
+    /// the change places alike. Without a Node, places none; the create refuses a `c` with more
+    /// Replicas than active Nodes.
     fn place(&self, c: &mut Collection) {
         let active = self
             .nodes
             .iter()
             .filter(|(_, n)| n.state == NodeState::Active);
-        let mut held: BTreeMap<Uuid, usize> = active.map(|(id, _)| (*id, 0)).collect();
-        let shards = self.collections.iter().flat_map(|c| &c.shards);
-        for id in shards.flat_map(|s| &s.placement) {
-            if let Some(n) = held.get_mut(id) {
-                *n += 1;
+        // By Node, the Replicas and the Primary Replicas it holds.
+        let mut held: BTreeMap<Uuid, (usize, usize)> =
+            active.map(|(id, _)| (*id, (0, 0))).collect();
+        for s in self.collections.iter().flat_map(|c| &c.shards) {
+            for id in &s.placement {
+                if let Some((n, primaries)) = held.get_mut(id) {
+                    *n += 1;
+                    *primaries += usize::from(s.primary_replica == Some(*id));
+                }
             }
         }
         for shard in &mut c.shards {
-            // The first of the fewest, in id order.
-            let Some((&id, n)) = held.iter_mut().min_by_key(|(_, n)| **n) else {
-                return;
-            };
-            *n += 1;
-            shard.place(id);
+            for replica in 0..c.replicas.max(1) {
+                // The first of the fewest, in id order, not holding this Shard yet.
+                let free = held
+                    .iter_mut()
+                    .filter(|(id, _)| replica == 0 || !shard.placement.contains(id));
+                let fewest = |(_, (n, primaries)): &(&Uuid, &mut (usize, usize))| match replica {
+                    0 => (*n, *primaries),
+                    _ => (*n, 0),
+                };
+                let Some((&id, (n, primaries))) = free.min_by_key(fewest) else {
+                    return;
+                };
+                *n += 1;
+                if replica == 0 {
+                    *primaries += 1;
+                    shard.place(id);
+                } else {
+                    shard.placement.insert(id);
+                }
+            }
         }
     }
 
@@ -2264,6 +2331,7 @@ mod tests {
             id: Uuid::now_v7(),
             state: CollectionState::Active,
             shards: shard_ranges(3),
+            replicas: 1,
             fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
             dropped_fields: BTreeSet::from(["subtitle".to_string()]),
             field_ids: None,
@@ -2351,6 +2419,7 @@ mod tests {
             id: Uuid::from_u128(7),
             state: CollectionState::Active,
             shards: shard_ranges(shards),
+            replicas: 1,
             fields: BTreeMap::new(),
             dropped_fields: BTreeSet::new(),
             field_ids: None,
@@ -2908,6 +2977,80 @@ mod tests {
             .shards
             .iter()
             .all(|s| s.placement == BTreeSet::from([ids[0]])));
+    }
+
+    /// PL1 for more than one Replica: each on the Node holding the fewest, never two of one
+    /// Shard on one Node, the first the Primary Replica and the In-sync set, on the one of those
+    /// holding the fewest Primary Replicas, the lowest id breaking ties; refused, changing
+    /// nothing, with fewer Nodes that are not draining than Replicas. A Move of a Shard with
+    /// Secondary Replicas is refused, changing nothing.
+    #[test]
+    fn each_replica_of_a_shard_goes_on_its_own_node_holding_the_fewest_and_too_few_nodes_refuse_it()
+    {
+        let ids: Vec<Uuid> = (1..=4).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        let create = |name: &str, shards, replicas| {
+            let mut c = collection(name);
+            (c.shards, c.replicas) = (shard_ranges(shards), replicas);
+            Change::Create {
+                collection: c,
+                max_collections: 10,
+            }
+        };
+        // Node 1 holds one Replica already.
+        catalog.apply(create("one", 1, 1)).unwrap();
+        catalog.apply(create("three", 2, 3)).unwrap();
+        let c = catalog.collections[1].clone();
+        let placed: Vec<(Uuid, Vec<Uuid>)> = (c.shards.iter())
+            .map(|s| {
+                let primary = s.primary_replica.unwrap();
+                assert_eq!(s.in_sync, BTreeSet::from([primary]));
+                assert_eq!(s.primary_term, 0);
+                assert!(s.placement.contains(&primary));
+                (primary, s.secondary_replicas().collect())
+            })
+            .collect();
+        // Shard 1: 2, 3, 4 (1 holds one). Shard 2: each holds one, and 1 and 2 a Primary
+        // Replica each: 3, the first holding none, then 1 and 2.
+        assert_eq!(
+            placed,
+            [
+                (ids[1], vec![ids[2], ids[3]]),
+                (ids[2], vec![ids[0], ids[1]])
+            ]
+        );
+        // Five Replicas, or four with a Node draining: refused, changing nothing.
+        let before = catalog.clone();
+        let refused = catalog.apply(create("five", 1, 5)).unwrap_err();
+        assert!(refused.contains("the cluster has 4"), "{refused}");
+        catalog
+            .apply(Change::Drain {
+                node: ids[3],
+                draining: true,
+            })
+            .unwrap();
+        let drained = catalog.clone();
+        assert!(catalog.apply(create("four", 1, 4)).is_err());
+        assert_eq!(catalog, drained);
+        assert_eq!(catalog.collections, before.collections);
+        // A Move of a Shard with Secondary Replicas is refused, changing nothing.
+        let start = Change::StartMove {
+            id: c.id,
+            shard: 1,
+            destination: ids[0],
+        };
+        let refused = catalog.apply(start).unwrap_err();
+        assert!(refused.contains("Secondary Replicas"), "{refused}");
+        assert_eq!(catalog, drained);
     }
 
     #[test]

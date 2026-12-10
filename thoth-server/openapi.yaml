@@ -28,7 +28,9 @@ paths:
       description: >
         Returns once the Collection is committed and its Shards are open. A name that exists
         with the same declaration returns the existing Collection; a name still dropping is
-        refused (`collection_dropping`). Needs a management key.
+        refused (`collection_dropping`). `replicas` above 1 is refused below cluster level
+        0.0.4 (`level_refused`), and with fewer Nodes that are not draining than it asks
+        (`cluster_unavailable`). Needs a management key.
       requestBody:
         required: true
         content:
@@ -541,6 +543,7 @@ components:
             - collection_exists   # 409
             - collection_dropping # 409: the name's Collection is still dropping
             - collection_limit    # 409
+            - level_refused       # 409: what a later release adds, asked below its cluster level
             - field_dropped       # 409: a dropped field's name declared again
             - vector_fixed        # 409: a vector definition added, changed or removed
             - coverage_changed    # 409: a partial search's page, other Shards answering than its token's
@@ -612,6 +615,12 @@ components:
         shards:
           type: integer
           default: 1
+        replicas:
+          type: integer
+          default: 1
+          description: >
+            The Replicas of each Shard, each on a Node of its own: its Primary Replica and the
+            Secondary Replicas. Above 1 only at cluster level 0.0.4 or above.
         fields:
           type: object
           additionalProperties:
@@ -702,6 +711,9 @@ components:
           enum: [active, dropping]
         shards:
           type: integer
+        replicas:
+          type: integer
+          description: The Replicas of each Shard; left out at 1.
         version:
           type: integer
           description: The catalog version that last changed the Collection.

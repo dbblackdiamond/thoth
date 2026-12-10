@@ -605,6 +605,7 @@ fn change(name: &str) -> Change {
         id: Uuid::now_v7(),
         state: CollectionState::Active,
         shards: shard_ranges(1),
+        replicas: 1,
         fields: BTreeMap::new(),
         dropped_fields: Default::default(),
         field_ids: None,

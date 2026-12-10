@@ -207,6 +207,7 @@ fn create(name: &str, max_collections: u32) -> Change {
         id: Uuid::now_v7(),
         state: CollectionState::Active,
         shards: shard_ranges(2),
+        replicas: 1,
         fields: Default::default(),
         dropped_fields: Default::default(),
         field_ids: Some(Default::default()),
