@@ -1772,6 +1772,34 @@ impl Shard {
         &self,
         records: Vec<LogRecord>,
     ) -> Result<(u64, ShipTimes), AppendError> {
+        self.ship(None, records).await
+    }
+
+    /// [`Self::append_shipped_timed`], shipped by the Primary Replica of `primary_term`: one
+    /// below this Replica's is refused with [`AppendError::StalePrimaryTerm`], nothing appended
+    /// (CL5). The writer checks it again, so a shipment queued across a new Primary term is
+    /// refused too.
+    pub async fn append_shipped_under(
+        &self,
+        primary_term: u64,
+        records: Vec<LogRecord>,
+    ) -> Result<(u64, ShipTimes), AppendError> {
+        let current = self.shared.replica().primary_term;
+        if primary_term < current {
+            return Err(AppendError::StalePrimaryTerm {
+                primary_term,
+                current,
+            });
+        }
+        self.ship(Some(primary_term), records).await
+    }
+
+    /// [`Self::append_shipped_timed`], the writer checking `primary_term` if given (CL5).
+    async fn ship(
+        &self,
+        primary_term: Option<u64>,
+        records: Vec<LogRecord>,
+    ) -> Result<(u64, ShipTimes), AppendError> {
         let next_seq = self.durable_seq() + 1;
         // The only writer of a Secondary Replica's log (CL7); a Primary Replica writes its own.
         if self.shared.replica().role != ReplicaRole::SecondaryReplica {
@@ -1779,7 +1807,10 @@ impl Shard {
             return Err(AppendError::ShipRefused { next_seq, reason });
         }
         let started = Instant::now();
-        let batches = prepare_shipped(records, next_seq)?;
+        let mut batches = prepare_shipped(records, next_seq)?;
+        for p in &mut batches {
+            p.primary_term = primary_term;
+        }
         if batches.is_empty() {
             return Ok((next_seq - 1, ShipTimes::default()));
         }

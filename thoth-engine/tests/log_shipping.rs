@@ -545,6 +545,36 @@ fn shipped_records_that_do_not_continue_the_log_are_refused_and_append_nothing()
     assert_eq!(gets(&to), gets(&source));
 }
 
+/// A shipment carries its Primary Replica's Primary term: one below the Secondary Replica's
+/// is refused, appending nothing; at or above it, appended (CL5).
+#[test]
+fn a_shipment_under_a_primary_term_below_the_secondary_replica_s_is_refused_and_appends_nothing() {
+    let (hp, hs) = (harness(), harness());
+    let source = hp.open_real();
+    for i in 0..2 {
+        append(&source, &format!("b{i}"), batch(0, i)).unwrap();
+    }
+    let all = source.ship_log(1, u64::MAX).unwrap();
+    let to = hs.open_real();
+    block_on(to.set_replica(secondary(3))).unwrap();
+    let ship = |term, records| block_on(to.append_shipped_under(term, records)).map(|r| r.0);
+    let stale = ship(2, all.clone());
+    assert!(
+        matches!(
+            stale,
+            Err(AppendError::StalePrimaryTerm {
+                primary_term: 2,
+                current: 3
+            })
+        ),
+        "{stale:?}"
+    );
+    assert_eq!(to.durable_seq(), 0, "nothing appended");
+    let last = all.last().unwrap().seq;
+    assert_eq!(ship(3, all).unwrap(), last);
+    assert_eq!(gets(&to), gets(&source));
+}
+
 #[test]
 fn a_crash_on_either_side_resumes_from_the_last_durable_seq_with_nothing_duplicated_or_skipped() {
     for point in ["commit.appended", "commit.synced", "commit.recorded"] {

@@ -526,6 +526,14 @@ impl Writer {
             let next_seq = self.next_seq;
             return Err(AppendError::ShipRefused { next_seq, reason });
         }
+        // Shipped by a Primary Replica named before this Replica's Primary term (CL5).
+        let current = self.replica.primary_term;
+        if let Some(primary_term) = batches[0].primary_term.filter(|t| *t < current) {
+            return Err(AppendError::StalePrimaryTerm {
+                primary_term,
+                current,
+            });
+        }
         let mut times = ShipTimes::default();
         match self.write_group(&mut batches, &mut times) {
             Ok(_) => Ok((self.next_seq - 1, times)),
