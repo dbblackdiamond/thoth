@@ -678,6 +678,29 @@ fn the_writer_appends_and_syncs_on_while_batches_wait_and_acknowledges_each_once
     assert_eq!(waits.count, 5, "{waits:?}");
 }
 
+/// A sync that fails while Batches wait for their commit fails the writer with that error,
+/// which the held Batches and the one it was syncing hear: the writer does not panic over the
+/// hold its failure just emptied.
+#[test]
+fn a_failed_sync_with_batches_held_fails_them_with_its_error() {
+    let h = harness();
+    let (gate_fs, gate) = GateFs::unsynced();
+    let shard = Arc::new(h.open(gate_fs));
+    block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();
+    let a = append_held(&shard, "a", vec![put("pk-a", b"1")]);
+    gate.close();
+    let s = Arc::clone(&shard);
+    let b = std::thread::spawn(move || append(&s, "b", vec![put("pk-b", b"2")]));
+    gate.wait_for_blocked(1);
+    gate.open(true);
+    for (op, t) in [("a", a), ("b", b)] {
+        let got = join_within(t, "failed with the writer");
+        let failed =
+            matches!(&got, Err(AppendError::Failed(e)) if !e.to_string().contains("panicked"));
+        assert!(failed, "{op}: {got:?}");
+    }
+}
+
 /// Under an outside commit a Batch waiting for its commit keeps its units of the ingest
 /// budgets: a commit that does not come holds new Batches back, never memory they would grow.
 #[test]

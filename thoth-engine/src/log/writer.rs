@@ -456,8 +456,10 @@ impl Writer {
                     Arc::clone(self.failure.as_ref().unwrap())
                 }),
         };
-        // Held for their commit, the Batches keep their budgets until it (CL6).
-        for (h, p) in self.uncommitted[held..].iter_mut().zip(permits.drain(..)) {
+        // Held for their commit, the Batches keep their budgets until it (CL6). A failure
+        // emptied the hold.
+        let held = (self.uncommitted.iter_mut()).skip(held);
+        for (h, p) in held.zip(permits.drain(..)) {
             h._permits = Some(p);
         }
         // Release the budgets (and report them) before any ack: a client woken by its ack must
