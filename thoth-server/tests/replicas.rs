@@ -1330,6 +1330,7 @@ fn a_secondary_replica_stopped_while_being_admitted_holds_the_writes_no_longer_t
     let to = (s.shard_id - 1) as usize;
     let i = (100..).find(|i| c.shard_of(format!("doc-{i}").as_bytes()) == to);
     let started = Instant::now();
+    // The Primary Replica's Node, the one left.
     let (status, answer) = put(&cluster.nodes[0].api, i.unwrap());
     let took = started.elapsed();
     assert_eq!(status, StatusCode::OK, "{answer}");
