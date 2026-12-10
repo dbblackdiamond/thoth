@@ -3051,6 +3051,14 @@ mod tests {
         let refused = catalog.apply(start).unwrap_err();
         assert!(refused.contains("Secondary Replicas"), "{refused}");
         assert_eq!(catalog, drained);
+        // A Node holding nothing takes the Primary Replica, and holding the fewest still, not
+        // the Secondary Replica: 1 does, the first of those holding two (4 draining).
+        let new = Uuid::from_u128(5);
+        catalog.nodes.insert(new, node);
+        catalog.apply(create("two", 1, 2)).unwrap();
+        let s = &catalog.collections.last().unwrap().shards[0];
+        assert_eq!(s.primary_replica, Some(new));
+        assert_eq!(s.placement, BTreeSet::from([ids[0], new]));
     }
 
     #[test]
