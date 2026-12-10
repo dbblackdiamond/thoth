@@ -1,15 +1,26 @@
 //! Failure paths through the API router: a filesystem that fails one operation under a batch,
-//! a read and a drop, the refusals at the engine's limits, and a Node out of reach.
+//! a read and a drop, the refusals at the engine's limits, and a Node out of reach, on the
+//! in-memory transport and on the real one.
 mod common;
 use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::IntoFuture;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
-use thoth_engine::fs::{FaultFs, Fs, OpKind};
+use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_VECTOR_FIELDS_PER_RECORD};
+use thoth_server::catalog::Cluster;
 use thoth_server::coordinator::{Coordinator, Stop, IN_MEMORY_NODES};
 use thoth_server::http;
+use thoth_server::transport::http2::Http2;
+use thoth_server::transport::{Answer, Handler, Network, Transport};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::runtime::Runtime;
 
 /// A Coordinator over `fs` and its API router.
 fn open_on(fs: Arc<dyn Fs>, dir: &std::path::Path) -> (Arc<Coordinator>, axum::Router) {
@@ -114,6 +125,179 @@ fn a_node_out_of_reach_is_answered_503_as_an_unavailable_shard_and_the_server_se
         let got = ok(&router, "GET", &document("doc-1"), &Value::Null).await;
         assert_eq!(got["fields"]["year"], 2001);
     });
+}
+
+/// Addresses a Node's calls go to in place of others, as a test sets them.
+type Routes = Arc<Mutex<HashMap<String, String>>>;
+
+/// A Node's side of the real network, each call to an address in `Routes` sent where it says.
+struct Rerouted(Arc<Http2>, Routes);
+struct ReroutedCalls(Arc<dyn Transport>, Routes);
+
+impl Network for Rerouted {
+    fn serve(&self, address: &str, handler: Handler) {
+        self.0.serve(address, handler)
+    }
+
+    fn transport(&self, address: &str) -> Arc<dyn Transport> {
+        Arc::new(ReroutedCalls(
+            self.0.transport(address),
+            Arc::clone(&self.1),
+        ))
+    }
+}
+
+impl ReroutedCalls {
+    fn to(&self, to: &str) -> String {
+        let routes = self.1.lock().unwrap();
+        routes.get(to).cloned().unwrap_or_else(|| to.to_owned())
+    }
+}
+
+impl Transport for ReroutedCalls {
+    fn call(&self, to: &str, request: Vec<u8>) -> Answer {
+        self.0.call(&self.to(to), request)
+    }
+
+    fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> Answer {
+        self.0.call_fresh(&self.to(to), request, wait)
+    }
+}
+
+/// A Node over `dir` on the real network, holding a cluster key, its cluster listener on a free
+/// loopback port served on `rt`, its calls rerouted by `routes`: the Node, and its address.
+fn real_node(rt: &Runtime, dir: &Path, routes: &Routes) -> (Arc<Coordinator>, String) {
+    const KEY: &str = "cluster-key-for-tests";
+    let (http2, address) = rt.block_on(async {
+        let http2 = Http2::new(KEY).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(axum::serve(listener, http2.router()).into_future());
+        (http2, address)
+    });
+    let cluster = Cluster {
+        network: Arc::new(Rerouted(http2, Arc::clone(routes))),
+        key: Some(blake3::hash(KEY.as_bytes())),
+        offers: Arc::default(),
+    };
+    let config = config(dir);
+    let node = Coordinator::open_in(Arc::new(RealFs), &config, cluster, Some(address.clone()));
+    (node.unwrap(), address)
+}
+
+/// A listener on `rt` relaying each connection it takes to `to`, until `frozen`: from then it
+/// relays nothing more, either way, and holds its connections open, as a host gone without
+/// closing them. Its address.
+fn relay(rt: &Runtime, to: String, frozen: Arc<AtomicBool>) -> String {
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    rt.spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let (to, frozen) = (to.clone(), Arc::clone(&frozen));
+            tokio::spawn(async move {
+                let Ok(mut outbound) = TcpStream::connect(&to).await else {
+                    return;
+                };
+                // Polled first each time a byte arriving on either side wakes the task: once
+                // frozen, no byte is relayed.
+                let freeze = std::future::poll_fn(|_| match frozen.load(Ordering::SeqCst) {
+                    true => Poll::Ready(()),
+                    false => Poll::Pending,
+                });
+                tokio::select! {
+                    biased;
+                    () = freeze => std::future::pending().await,
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                }
+            });
+        }
+    });
+    at
+}
+
+/// An address to which no connection is made, its SYN never answered, as a stopped pod's old
+/// address leaves it: on Linux, a listener whose accept queue is full, which drops a SYN; on
+/// macOS, which resets one instead, 127.0.0.2, not an address of the machine there. Returned
+/// with what keeps it so; checked.
+async fn silent() -> (String, TcpListener, Vec<TcpStream>) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let mut at = listener.local_addr().unwrap().to_string();
+    let (wait, mut queued) = (Duration::from_millis(500), Vec::new());
+    loop {
+        match tokio::time::timeout(wait, TcpStream::connect(&at)).await {
+            Ok(Ok(stream)) if queued.len() < 1_000 => queued.push(stream),
+            Ok(_) => {
+                at = "127.0.0.2:9".to_owned();
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let made = tokio::time::timeout(wait, TcpStream::connect(&at)).await;
+    assert!(made.is_err(), "{at} answers a connection: {made:?}");
+    (at, listener, queued)
+}
+
+/// thoth-ng-5jsm.4: on kind, a Node's calls to a Node whose pod had just stopped waited for a
+/// connection to the pod's old address, which nothing answers, until nine tenths of the request
+/// deadline, 27 s, before the search answered 503. Through the real transport, a search through
+/// A of a Collection with a Shard on B answers 503 `shard_unavailable` well before that: once B
+/// answers nothing more on the connection A keeps to it (the keep-alive's unanswered ping), and
+/// once no connection to B's address is made (the connect timeout).
+#[test]
+fn a_search_needing_a_node_gone_silent_or_unreachable_is_answered_503_well_before_the_deadline() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dirs = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let routes = Routes::default();
+    let (a, a_at) = real_node(&rt, dirs[0].path(), &routes);
+    let (b, b_at) = real_node(&rt, dirs[1].path(), &Routes::default());
+    // A reaches B through a relay, which the test freezes.
+    let frozen = Arc::new(AtomicBool::new(false));
+    let relayed = relay(&rt, b_at.clone(), Arc::clone(&frozen));
+    routes.lock().unwrap().insert(b_at.clone(), relayed);
+    rt.block_on(b.join(a_at)).unwrap();
+    let start = Instant::now();
+    while a.catalog().nodes.len() < 2 || a.catalog() != b.catalog() {
+        assert!(start.elapsed() < Duration::from_secs(60), "B joins A");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let router = http::router(Arc::clone(&a));
+    let search = json!({ "text": { "query": "search" }, "top_k": 10 }).to_string();
+    let path = format!("{COLLECTIONS}/articles/search");
+    let searched = || {
+        let asked = Instant::now();
+        let (status, answer) = rt.block_on(call(&router, "POST", &path, &search));
+        (status, answer, asked.elapsed())
+    };
+    let (status, created) =
+        rt.block_on(call(&router, "POST", COLLECTIONS, &articles(2).to_string()));
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let on_b = (a.catalog().collections[0].shards.iter()).any(|s| s.in_sync.contains(&b.node_id()));
+    assert!(on_b, "{:?}", a.catalog().collections[0].shards);
+    let (status, answer, _) = searched();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    // Without the timeouts the call waited nine tenths of the request deadline, 27 s.
+    let well_before = Duration::from_secs(15);
+    assert!(a.settings().request_deadline * 9 / 10 > well_before * 3 / 2);
+    // B answers nothing more on the connection A keeps to it, nor on a new one.
+    frozen.store(true, Ordering::SeqCst);
+    let (status, answer, took) = searched();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["error"]["code"], "shard_unavailable", "{answer}");
+    assert!(took < well_before, "B silent: answered in {took:?}");
+    // No connection to B's address is made.
+    let (nowhere, _listener, _queued) = rt.block_on(silent());
+    routes.lock().unwrap().insert(b_at, nowhere);
+    let (status, answer, took) = searched();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["error"]["code"], "shard_unavailable", "{answer}");
+    assert!(took < well_before, "B unreachable: answered in {took:?}");
 }
 
 #[test]
