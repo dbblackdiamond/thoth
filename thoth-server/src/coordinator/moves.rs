@@ -106,7 +106,7 @@ impl Coordinator {
             let Some(s) = c.shards.iter().find(|s| s.shard_id == shard_id) else {
                 continue;
             };
-            let Err(cause) = self.hold_move(s, (shard.identity, &shard.shard)) else {
+            let Err(cause) = self.hold_move((c, s), (shard.identity, &shard.shard)) else {
                 continue;
             };
             tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard_id, cause, "the Shard is not held as its Move asks");
@@ -133,11 +133,12 @@ impl Coordinator {
     /// Primary term (CL7), and the Primary Replica holds a retention pin for each Secondary
     /// Replica (CL9, `replicas.rs`). Every pin no Move from here or Secondary Replica names is
     /// released. A Secondary Replica commits from outside, as its Primary Replica tells it, and
-    /// so does a Primary Replica whose In-sync set holds another Replica or is admitting one
-    /// (CL2, CL6); a Replica the Catalog names neither keeps its mode.
+    /// so does a Primary Replica whose In-sync set holds another Replica, is admitting one, or
+    /// is smaller than `c`'s `min_in_sync` (CL2, CL3, CL6); a Replica the Catalog names neither
+    /// keeps its mode.
     fn hold_move(
         &self,
-        s: &ShardRange,
+        (c, s): (&Collection, &ShardRange),
         (identity, shard): (ShardIdentity, &Shard),
     ) -> Result<(), String> {
         let here = self.node_id();
@@ -156,7 +157,7 @@ impl Coordinator {
             primary_term: s.primary_term.max(held.primary_term),
             outside_commit: match role {
                 ReplicaRole::SecondaryReplica => true,
-                ReplicaRole::PrimaryReplica => self.commits_outside(identity, s),
+                ReplicaRole::PrimaryReplica => self.commits_outside(identity, (c, s)),
             },
         });
         if let Some(replica) = replica.filter(|r| *r != held) {

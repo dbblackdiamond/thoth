@@ -25,7 +25,9 @@ use thoth_server::catalog::{
     replica_holder, Catalog, Collection, ShardRange, SHARDS_BELOW_MIN_IN_SYNC,
 };
 use thoth_server::config::{Config, RaiseClusterLevel};
-use thoth_server::coordinator::{Coordinator, Stop};
+use thoth_server::coordinator::{
+    Coordinator, Stop, IN_SYNC_CHANGES, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS,
+};
 use thoth_server::host::ShardHost;
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
@@ -382,6 +384,65 @@ fn first_shard(cluster: &Cluster) -> (Collection, Uuid, Uuid) {
 /// A request deadline of 2 seconds.
 fn short_deadline(config: &mut Config) {
     config.server.request_deadline = Duration::from_secs(2);
+}
+
+/// How long a Secondary Replica may hold back its Primary Replica's commit, in the tests of its
+/// removal from the In-sync set (`server.replica_lag_timeout`).
+const LAG_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// [`LAG_TIMEOUT`], and a request deadline far past it.
+fn lag_timeout(config: &mut Config) {
+    config.server.replica_lag_timeout = LAG_TIMEOUT;
+    config.server.request_deadline = Duration::from_secs(20);
+}
+
+/// Cuts the Node of id `id` off from every other Node of `cluster`, either way, until the
+/// network heals.
+fn cut_off(cluster: &Cluster, id: Uuid) {
+    let cut = cluster.nodes[cluster.at(id)].address();
+    for node in cluster.nodes.iter().filter(|n| n.id() != id) {
+        cluster.network.partition(&cut, &node.address());
+    }
+}
+
+/// The In-sync set of the first Shard of `articles` as `node` reads it.
+fn in_sync(node: &Node) -> BTreeSet<Uuid> {
+    let catalog = node.coordinator.catalog();
+    catalog.collection(1, "articles").unwrap().shards[0]
+        .in_sync
+        .clone()
+}
+
+/// A search through `node` for every document: its status, at once.
+fn search_every(node: &Node) -> (StatusCode, Value) {
+    let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 100 });
+    let path = format!("{COLLECTIONS}/articles/search");
+    runtime().block_on(call(&node.api, "POST", &path, &every.to_string()))
+}
+
+/// The value of the series `name` of the Secondary Replica on Node `node` of Shard `at` of `c`.
+fn lag(name: &str, c: &Collection, at: usize, node: Uuid) -> f64 {
+    let (id, shard, node) = (c.id.to_string(), c.identity(at).label(), node.to_string());
+    let labels = [
+        ("collection", id.as_str()),
+        ("shard", &shard),
+        ("node", &node),
+    ];
+    global_telemetry().snapshot().gauge(name, &labels).unwrap()
+}
+
+/// How many changes of the In-sync sets of `c` of `change` and `cause` were made.
+fn in_sync_changes(c: &Collection, change: &str, cause: &str) -> u64 {
+    let id = c.id.to_string();
+    let labels = [
+        ("collection", id.as_str()),
+        ("change", change),
+        ("cause", cause),
+    ];
+    let counted = global_telemetry()
+        .snapshot()
+        .counter(IN_SYNC_CHANGES, &labels);
+    counted.unwrap_or(0)
 }
 
 #[test]
@@ -1011,6 +1072,267 @@ fn a_shipment_under_a_primary_term_below_the_secondary_replica_s_appends_nothing
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(held.shard.durable_seq(), seq);
     assert_eq!(held.shard.committed_seq(), committed);
+}
+
+/// A Secondary Replica cut off from its Primary Replica holds the Shard's writes for about
+/// `server.replica_lag_timeout`, until the Catalog removes it from the In-sync set; the writes
+/// then go on without it, searches through the Primary Replica's Node answer throughout, and
+/// its lag and the change are reported. Reached again, it catches up and enters the set again
+/// by itself.
+#[test]
+fn a_secondary_replica_cut_off_leaves_the_in_sync_set_after_the_lag_timeout_and_rejoins_once_reached(
+) {
+    let cluster = Cluster::of(3, lag_timeout);
+    created(&cluster.nodes[0], &replicated(1, 2));
+    let c = all_in_sync(&cluster);
+    let s = &c.shards[0];
+    let (primary, secondary) = (s.primary_replica.unwrap(), s.secondary_replicas().next());
+    let (p, secondary) = (cluster.at(primary), secondary.unwrap());
+    write(&cluster.nodes[p], 0..10);
+    caught_up(&cluster, &c, 0..10);
+    eventually("its admission counted", || {
+        in_sync_changes(&c, "joined", "caught_up") == 1
+    });
+    cut_off(&cluster, secondary);
+    let (api, started) = (cluster.nodes[p].api.clone(), Instant::now());
+    let writer = std::thread::spawn(move || put(&api, 10));
+    let held = replica(&cluster.nodes[p], &c, s);
+    eventually("the write waits on the In-sync set", || {
+        held.shard.durable_seq() > held.shard.committed_seq()
+    });
+    let (status, found) = search_every(&cluster.nodes[p]);
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert!(!writer.is_finished(), "{:?}", started.elapsed());
+    let (status, answer) = writer.join().unwrap();
+    let took = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(took >= LAG_TIMEOUT, "{took:?}");
+    // A Leader lost with the Node may have to be elected first.
+    assert!(took < LAG_TIMEOUT + Duration::from_secs(10), "{took:?}");
+    // Acknowledged once the Catalog removed it, the change counted.
+    assert_eq!(in_sync(&cluster.nodes[p]), BTreeSet::from([primary]));
+    assert_eq!(in_sync_changes(&c, "left", "lag_timeout"), 1);
+    // The next writes wait on it no more, and searches go on.
+    let started = Instant::now();
+    write(&cluster.nodes[p], 11..20);
+    assert!(started.elapsed() < Duration::from_secs(5), "{started:?}");
+    eventually("a search finds every write", || {
+        let (status, found) = search_every(&cluster.nodes[p]);
+        assert_eq!(status, StatusCode::OK, "{found}");
+        found["hits"].as_array().unwrap().len() == 20
+    });
+    // Its lag, as its Primary Replica's Node reports it: the Batches it lacks, and how long.
+    assert!(lag(REPLICA_LAG_SEQS, &c, 0, secondary) >= 2.0);
+    let lacking = lag(REPLICA_LAG_SECONDS, &c, 0, secondary);
+    assert!(lacking >= LAG_TIMEOUT.as_secs_f64(), "{lacking}");
+    // Reached again, it catches up and enters the set again, by itself.
+    cluster.network.heal();
+    let c = all_in_sync(&cluster);
+    caught_up(&cluster, &c, 0..20);
+    eventually("its admission counted again", || {
+        in_sync_changes(&c, "joined", "caught_up") == 2
+    });
+    eventually("it lags no more", || {
+        lag(REPLICA_LAG_SEQS, &c, 0, secondary) == 0.0
+            && lag(REPLICA_LAG_SECONDS, &c, 0, secondary) == 0.0
+    });
+}
+
+/// A Secondary Replica whose Node stops stays in the In-sync set while no write waits on it;
+/// once one has waited on it past the timeout it leaves the set, and once its Node restarts it
+/// catches up and enters the set again without an operator's call. So it does when its Primary
+/// Replica's Node restarted meanwhile, forgetting what it was told.
+#[test]
+fn a_secondary_replica_whose_node_stops_leaves_the_in_sync_set_and_once_back_enters_it_again_by_itself(
+) {
+    let mut cluster = Cluster::of(3, lag_timeout);
+    created(&cluster.nodes[0], &replicated(1, 2));
+    let c = all_in_sync(&cluster);
+    let s = c.shards[0].clone();
+    let (primary, secondary) = (s.primary_replica.unwrap(), s.secondary_replicas().next());
+    let secondary = secondary.unwrap();
+    write(&cluster.nodes[cluster.at(primary)], 0..10);
+    caught_up(&cluster, &c, 0..10);
+    let at = cluster.at(secondary);
+    cluster.stop(at);
+    // Idle, the Shard waits on nothing: its set stays.
+    std::thread::sleep(LAG_TIMEOUT * 3);
+    let p = cluster.at(primary);
+    assert_eq!(in_sync(&cluster.nodes[p]), s.placement);
+    // A write waits on it for the timeout, then the Catalog removes it.
+    let started = Instant::now();
+    write(&cluster.nodes[p], 10..20);
+    assert!(started.elapsed() >= LAG_TIMEOUT, "{started:?}");
+    assert_eq!(in_sync(&cluster.nodes[p]), BTreeSet::from([primary]));
+    // Restarted, it catches up and enters the set again.
+    cluster.start(at);
+    let c = all_in_sync(&cluster);
+    caught_up(&cluster, &c, 0..20);
+    // Cut off, it leaves the set again, and the Primary Replica's Node restarts.
+    cut_off(&cluster, secondary);
+    let p = cluster.at(primary);
+    write(&cluster.nodes[p], 20..30);
+    assert_eq!(in_sync(&cluster.nodes[p]), BTreeSet::from([primary]));
+    cluster.stop(p);
+    cluster.start(p);
+    write(&cluster.nodes[p], 30..40);
+    // Reached again, it catches up and enters the set again.
+    cluster.network.heal();
+    let c = all_in_sync(&cluster);
+    caught_up(&cluster, &c, 0..40);
+}
+
+/// No write is acknowledged without an in-sync Replica before the Catalog change that removes
+/// it is committed (CL3): a Primary Replica cut off from its Secondary Replica and from the
+/// voters can commit no removal, so its writes wait, past the lag timeout many times over,
+/// until it is reached again; then they commit.
+#[test]
+fn no_write_is_acknowledged_without_an_in_sync_replica_until_the_catalog_removes_it() {
+    fn timeouts(config: &mut Config) {
+        lag_timeout(config);
+        short_deadline(config);
+    }
+    let cluster = Cluster::of(3, timeouts);
+    created(&cluster.nodes[0], &replicated(1, 2));
+    let c = all_in_sync(&cluster);
+    let s = &c.shards[0];
+    let p = cluster.at(s.primary_replica.unwrap());
+    write(&cluster.nodes[p], 0..10);
+    caught_up(&cluster, &c, 0..10);
+    cut_off(&cluster, s.primary_replica.unwrap());
+    let held = replica(&cluster.nodes[p], &c, s);
+    let committed = held.shard.committed_seq();
+    for i in 10..13 {
+        let (status, answer) = put(&cluster.nodes[p].api, i);
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    }
+    // Three deadlines, six lag timeouts: nothing committed, the set as it was.
+    assert_eq!(held.shard.committed_seq(), committed);
+    assert!(held.shard.durable_seq() > committed);
+    assert_eq!(in_sync(&cluster.nodes[p]), s.placement);
+    // Reached again: they commit, with it or once the Catalog removed it.
+    cluster.network.heal();
+    for i in 10..13 {
+        let path = document(&format!("doc-{i}"));
+        eventually(&format!("doc-{i} committed"), || {
+            let got = runtime().block_on(call(&cluster.nodes[p].api, "GET", &path, ""));
+            got.0 == StatusCode::OK
+        });
+    }
+    all_in_sync(&cluster);
+}
+
+/// A removal that takes the In-sync set below `min_in_sync` is made all the same: writes are
+/// refused from then on, retryably, one already waiting is not acknowledged on fewer Replicas
+/// than the Collection asks, and gets and searches answer. Back, the Replica enters the set
+/// again, and the write held commits.
+#[test]
+fn a_removal_below_min_in_sync_is_made_writes_are_then_refused_and_gets_and_searches_go_on() {
+    fn timeouts(config: &mut Config) {
+        lag_timeout(config);
+        config.server.request_deadline = Duration::from_secs(15);
+    }
+    let cluster = Cluster::of(3, timeouts);
+    let mut decl: Value = serde_json::from_str(&replicated(1, 2)).unwrap();
+    decl["min_in_sync"] = json!(2);
+    let id = created(&cluster.nodes[0], &decl.to_string())["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c = all_in_sync(&cluster);
+    let s = &c.shards[0];
+    let (primary, secondary) = (s.primary_replica.unwrap(), s.secondary_replicas().next());
+    let p = cluster.at(primary);
+    write(&cluster.nodes[p], 0..10);
+    caught_up(&cluster, &c, 0..10);
+    cut_off(&cluster, secondary.unwrap());
+    let (api, started) = (cluster.nodes[p].api.clone(), Instant::now());
+    let writer = std::thread::spawn(move || put(&api, 10));
+    eventually("the Catalog removes it, below min_in_sync", || {
+        in_sync(&cluster.nodes[p]) == BTreeSet::from([primary])
+    });
+    // The write taken before is not acknowledged on the Primary Replica alone.
+    std::thread::sleep(LAG_TIMEOUT);
+    assert!(!writer.is_finished(), "{:?}", started.elapsed());
+    let (path, body) = (document("doc-11"), article(11).to_string());
+    let (status, headers, refused) =
+        runtime().block_on(send(&cluster.nodes[p].api, "PUT", &path, &[], &body));
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"]["code"], "in_sync_below_min", "{refused}");
+    assert_eq!(headers["retry-after"], "1");
+    let got = runtime().block_on(call(&cluster.nodes[p].api, "GET", &document("doc-0"), ""));
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let (status, found) = search_every(&cluster.nodes[p]);
+    assert_eq!(status, StatusCode::OK, "{found}");
+    eventually("the Shard counted below min_in_sync", || {
+        let snapshot = global_telemetry().snapshot();
+        snapshot.gauge(SHARDS_BELOW_MIN_IN_SYNC, &[("collection", id.as_str())]) == Some(1.0)
+    });
+    let (status, answer) = writer.join().unwrap();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    // Back, it enters the set again, and the write held commits.
+    cluster.network.heal();
+    all_in_sync(&cluster);
+    eventually("doc-10 committed", || {
+        let got = runtime().block_on(call(&cluster.nodes[p].api, "GET", &document("doc-10"), ""));
+        got.0 == StatusCode::OK
+    });
+    write(&cluster.nodes[p], 11..20);
+}
+
+/// A Secondary Replica whose Node stops while its Primary Replica admits it to the In-sync set,
+/// before the change that admits it is committed, holds the writes no longer than the lag
+/// timeout: it is admitted no longer, and the Primary Replica acknowledges alone again
+/// (`thoth-ng-6xc9.34`). Back, it is admitted.
+#[test]
+fn a_secondary_replica_stopped_while_being_admitted_holds_the_writes_no_longer_than_the_lag_timeout(
+) {
+    // The variant's name as CBOR writes it: a text of 6 bytes.
+    const IN_SYNC: &[u8] = b"\x66InSync";
+    let mut cluster = Cluster::of(2, lag_timeout);
+    // The Leader, the one voter, takes no admission another Node passes on, until it restarts.
+    cluster
+        .network
+        .wrap(&cluster.nodes[0].address(), |handler| -> Handler {
+            Arc::new(move |request: Vec<u8>| {
+                if request.windows(IN_SYNC.len()).any(|w| w == IN_SYNC) {
+                    return Box::pin(async { Vec::new() });
+                }
+                handler(request)
+            })
+        });
+    created(&cluster.nodes[0], &replicated(2, 2));
+    let c = cluster.same().collection(1, "articles").unwrap().clone();
+    let (leader, other) = (cluster.nodes[0].id(), cluster.nodes[1].id());
+    let at = (c.shards.iter()).position(|s| s.primary_replica == Some(other));
+    let at = at.expect("a Shard whose Primary Replica is not on the Leader");
+    let s = &c.shards[at];
+    assert_eq!(s.secondary_replicas().collect::<Vec<_>>(), [leader]);
+    // Its Primary Replica commits from outside while it admits it, which is not committed.
+    let held = replica_on(&cluster, other, &c, s);
+    eventually("the Secondary Replica being admitted", || {
+        held.shard.replica().outside_commit
+    });
+    let catalog = cluster.nodes[1].coordinator.catalog();
+    let listed = &catalog.collection(1, "articles").unwrap().shards[at];
+    assert_eq!(listed.in_sync, BTreeSet::from([other]));
+    // Its Node stops: a write to the Shard waits on it no longer than the lag timeout.
+    cluster.stop(0);
+    let to = (s.shard_id - 1) as usize;
+    let i = (100..).find(|i| c.shard_of(format!("doc-{i}").as_bytes()) == to);
+    let started = Instant::now();
+    let (status, answer) = put(&cluster.nodes[0].api, i.unwrap());
+    let took = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(took >= LAG_TIMEOUT, "{took:?}");
+    assert!(took < LAG_TIMEOUT + Duration::from_secs(5), "{took:?}");
+    eventually("the Primary Replica commits alone again", || {
+        !held.shard.replica().outside_commit
+    });
+    drop(held);
+    // Back, it is admitted.
+    cluster.start(0);
+    all_in_sync(&cluster);
 }
 
 #[test]
