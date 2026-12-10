@@ -217,9 +217,9 @@ impl Coordinator {
     /// Admits the Secondary Replica on Node `node` of Shard `at` of `c`, which holds the log
     /// through `held` and keeps up, to the In-sync set: the Primary Replica `host` goes under
     /// the outside commit first, so that its committed Seq waits on `node` from then on; once
-    /// `node` holds the log to that committed Seq, [`Change::InSync`] is proposed. Refused, the
-    /// Replica is admitted no longer; its outcome unknown, it is proposed again at the next
-    /// ask. Under `changes`. Blocking.
+    /// `node` holds the log to that committed Seq, and `host` the lease it grants (CL12),
+    /// [`Change::InSync`] is proposed. Refused, the Replica is admitted no longer; its outcome
+    /// unknown, it is proposed again at the next ask. Under `changes`. Blocking.
     fn admit(
         &self,
         host: &ShardHost,
@@ -235,7 +235,8 @@ impl Coordinator {
             .admitting
             .insert(node);
         self.hold_commit_mode(identity, host)?;
-        if held < host.shard.committed_seq() {
+        // Holding its lease first, a member never holds back gets as it enters (CL12).
+        if held < host.shard.committed_seq() || !host.shard.leased_by([node.as_u128()]) {
             return Ok(());
         }
         let s = &c.shards[at];
@@ -345,10 +346,10 @@ impl Coordinator {
     /// One look: publishes how far each Secondary Replica of each Primary Replica here is
     /// behind ([`REPLICA_LAG_SEQS`], [`REPLICA_LAG_SECONDS`]; 0 for one `published` last time
     /// and placed no more), and acts on each that has lacked a Seq for longer than
-    /// `server.replica_lag_timeout`, silent or stuck: it keeps up no longer until a shipment
-    /// brings it the whole log again; being admitted, it is admitted no longer
-    /// ([`Self::lapse`]); in sync, its removal is proposed ([`Self::remove_lagging`]). An idle
-    /// Shard lacks nothing, so its set does not change. Blocking.
+    /// `server.replica_lag_timeout`, silent or stuck, or, in the In-sync set, whose lease has
+    /// been out that long, silent on an idle Shard too (CL12): it keeps up no longer until a
+    /// shipment brings it the whole log again; being admitted, it is admitted no longer
+    /// ([`Self::lapse`]); in sync, its removal is proposed ([`Self::remove_lagging`]). Blocking.
     ///
     /// shortcut: the removals are proposed one after the other, each waiting for its change;
     /// propose them together if a Node holding many Primary Replicas loses one holding their
@@ -371,6 +372,10 @@ impl Coordinator {
                     continue;
                 }
                 let seqs = (host.shard.durable_seq(), host.shard.committed_seq());
+                // A member whose lease has run out is silent, idle Shard or not (CL12).
+                let silent: HashMap<Uuid, Duration> = (s.in_sync.iter())
+                    .map(|n| (*n, host.shard.silent_for(n.as_u128())))
+                    .collect();
                 // Not held across a Catalog change: a reconcile closing it would wait.
                 drop(host);
                 let (now, mut late) = (Instant::now(), Vec::new());
@@ -383,6 +388,7 @@ impl Coordinator {
                         metrics::gauge!(REPLICA_LAG_SEQS, &labels).set(lacks as f64);
                         metrics::gauge!(REPLICA_LAG_SECONDS, &labels).set(since.as_secs_f64());
                         seen.insert((identity, node));
+                        let since = since.max(silent.get(&node).copied().unwrap_or_default());
                         if since > timeout {
                             f.whole_to.remove(&node);
                             late.push((node, since, f.admitting.contains(&node)));

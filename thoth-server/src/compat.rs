@@ -8,8 +8,9 @@
 //! holds what 0.0.3 adds, the change that raises the cluster level and a Catalog holding one, and
 //! `tests/fixtures/v0.0.4` what stage 2 adds: a Manifest whose committed Seq is advanced from
 //! outside, a Collection of more than one Replica in a create and in a Catalog, a Secondary
-//! Replica's ask of its Primary Replica's log and its answer, and a page's token naming the
-//! Replicas that answered.
+//! Replica's ask of its Primary Replica's log and its answer, a page's token naming the
+//! Replicas that answered, and a Node's heartbeat renewing the leases its Secondary Replicas
+//! grant and its answer.
 //!
 //! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
 //! values until v0.0.2 shipped, and `THOTH_WRITE_FIXTURES=0.0.3` wrote 0.0.3's until it shipped.
@@ -634,7 +635,7 @@ fn every_shard_op_has_a_fixture(request: &ShardRequest) {
         | ShardRequest::ExportPart { .. }
         | ShardRequest::ShipLog { .. } => {}
         // In [`shard_requests_0_0_4`].
-        ShardRequest::ShipReplica { .. } => {}
+        ShardRequest::ShipReplica { .. } | ShardRequest::Heartbeat { .. } => {}
     }
 }
 
@@ -670,16 +671,24 @@ fn applied_0_0_4() -> Applied {
     }
 }
 
-/// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log.
+/// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log,
+/// and a Node's heartbeat to another, renewing the leases its Secondary Replicas grant there.
 fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
-    vec![Call::ShardOp(ShardRequest::ShipReplica {
-        shard: shard(2),
-        node: node(2),
-        from: 42,
-        held: 41,
-        committed: 40,
-        serves: Some(41),
-    })]
+    vec![
+        Call::ShardOp(ShardRequest::ShipReplica {
+            shard: shard(2),
+            node: node(2),
+            from: 42,
+            held: 41,
+            committed: 40,
+            serves: Some(41),
+        }),
+        Call::ShardOp(ShardRequest::Heartbeat {
+            node: node(2),
+            stamp: 1_733_900_000_000,
+            shards: vec![shard(1), shard(2)],
+        }),
+    ]
 }
 
 /// The answer to each of [`shard_requests_0_0_4`].
@@ -696,6 +705,13 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
         // An append's refusal, by a Shard too few Replicas are in sync for.
         Err(ApiError::InSyncBelowMin(
             "Shard 2 of `replicated` has 1 Replicas in its In-sync set, fewer than its `min_in_sync` of 2".into(),
+        )),
+        Ok(ShardResponse::Heartbeat {
+            stamp: 1_733_900_000_250,
+        }),
+        // A get's refusal, by a Primary Replica cut off from its In-sync set.
+        Err(ApiError::NoLease(
+            "Shard 2 of `replicated`: its Primary Replica holds no lease from every Replica of its In-sync set, so it answers no get: retry shortly".into(),
         )),
     ]
 }
@@ -1568,8 +1584,8 @@ fn a_catalog_of_collections_of_one_replica_encodes_as_0_0_3_wrote_it() {
 }
 
 /// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log, and
-/// its answer, which carries the Primary term; and a write's refusal for too few Replicas in
-/// sync.
+/// its answer, which carries the Primary term; a write's refusal for too few Replicas in sync;
+/// a heartbeat and its answer; and a get's refusal for want of a lease.
 #[test]
 fn a_0_0_4_shard_op_and_its_answer_still_decode() {
     let (fixtures, write) = (fixtures(FIXTURES_0_0_4), writing_0_0_4());
@@ -1803,5 +1819,8 @@ fn a_later_release_s_messages_and_files_with_fields_this_one_does_not_know_still
     let (ask, shipped) = (&shard_requests_0_0_4()[0], &shard_responses_0_0_4()[0]);
     tolerates("a Secondary Replica's ask", ask, &["ShardOp/ShipReplica"]);
     tolerates("a part of the log for it", shipped, &["Ok/ShipReplica"]);
+    let (beat, answered) = (&shard_requests_0_0_4()[1], &shard_responses_0_0_4()[2]);
+    tolerates("a heartbeat", beat, &["ShardOp/Heartbeat"]);
+    tolerates("its answer", answered, &["Ok/Heartbeat"]);
     tolerates("a chunk of a file", &file_copy(), &["0/FileRead", "1/Ok"]);
 }

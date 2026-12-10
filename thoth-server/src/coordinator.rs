@@ -41,6 +41,7 @@ mod codebooks;
 mod delete_jobs;
 mod dropping;
 mod hand_over;
+mod leases;
 mod moves;
 mod replicas;
 mod reset;
@@ -49,6 +50,7 @@ mod search;
 pub use aborts::Promotion;
 pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
+pub(crate) use leases::answers_gets;
 pub use reset::Reset;
 use route::To;
 pub(crate) use route::{
@@ -327,6 +329,12 @@ pub enum ApiError {
     /// than one Replica, which only a cluster at level 0.0.4 or above holds.
     #[error("{0}")]
     InSyncBelowMin(String),
+    /// A get at a Primary Replica that does not hold a lease from each other member of its
+    /// Shard's In-sync set, as one cut off from them (clustering design section 9.3, CL12).
+    /// New in 0.0.4: answered only for a Collection of more than one Replica, which only a
+    /// cluster at level 0.0.4 or above holds.
+    #[error("{0}")]
+    NoLease(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -703,6 +711,7 @@ impl Coordinator {
         self.start_codebooks();
         self.watch_stalls();
         self.watch_lag();
+        self.send_heartbeats();
         let this = Arc::downgrade(self);
         // Holds the Coordinator only while it reconciles, not while a change made here holds
         // `changes`, so a Coordinator dropped meanwhile is dropped by its owner.
@@ -1695,6 +1704,7 @@ impl Coordinator {
         let document = match (to, self.remote()) {
             // Reads files and decodes a payload: blocking.
             (To::Here(shard), None) if !fenced(&shard, primary_term) => {
+                answers_gets(collection, at, &shard)?;
                 let codec = Arc::clone(&codec);
                 let read = tokio::task::spawn_blocking(move || {
                     let revision = shard_ops::get(&shard, &key)?;

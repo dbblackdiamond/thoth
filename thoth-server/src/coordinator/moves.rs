@@ -135,7 +135,12 @@ impl Coordinator {
     /// released. A Secondary Replica commits from outside, as its Primary Replica tells it, and
     /// so does a Primary Replica whose In-sync set holds another Replica, is admitting one, or
     /// is smaller than `c`'s `min_in_sync` (CL2, CL3, CL6); a Replica the Catalog names neither
-    /// keeps its mode.
+    /// keeps its mode. A Secondary Replica of a Collection of more than one Replica that the
+    /// Catalog names the Primary Replica takes the role only once the lease it last granted has
+    /// run out, its length and the drift bound past it (CL12): the reconcile waits for it.
+    ///
+    /// shortcut: every change on this Node waits out a promotion's lease with it; take the
+    /// wait off the reconcile if a Node's other Shards must follow changes meanwhile.
     fn hold_move(
         &self,
         (c, s): (&Collection, &ShardRange),
@@ -161,6 +166,13 @@ impl Coordinator {
             },
         });
         if let Some(replica) = replica.filter(|r| *r != held) {
+            // A Secondary Replica named the Primary Replica first waits out the lease it may
+            // have granted the one before, which may still answer gets (CL12, `leases.rs`).
+            let named = (held.role, replica.role)
+                == (ReplicaRole::SecondaryReplica, ReplicaRole::PrimaryReplica);
+            if named && c.replicas > 1 {
+                shard.wait_out_lease(self.server.replica_lease + self.server.replica_lease_drift);
+            }
             let set = block_on(shard.set_replica(replica));
             set.map_err(|e| format!("making it a {:?}: {e}", replica.role))?;
         }

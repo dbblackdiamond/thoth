@@ -11,7 +11,8 @@
 //! of it there.
 use crate::catalog::{CatalogStore, CollectionState, ShardRange};
 use crate::coordinator::{
-    fenced, holds_in_sync, holds_primary, locate, serves_searches, takes_writes, ApiError,
+    answers_gets, fenced, holds_in_sync, holds_primary, locate, serves_searches, takes_writes,
+    ApiError,
 };
 use crate::file_copy::Offered;
 use crate::host::{CollectionHost, ShardHost};
@@ -192,6 +193,17 @@ pub enum ShardRequest {
         committed: u64,
         serves: Option<u64>,
     },
+    /// Node `node`'s heartbeat to the Node holding the Primary Replica of each of `shards`, of
+    /// which it holds a Secondary Replica: it renews the lease each grants that Primary Replica
+    /// from `stamp`, the one the answer to its last heartbeat carried, 0 for none (clustering
+    /// design section 9.3, CL12). One per pair of Nodes, whatever the Shards. Answered by the
+    /// Coordinator. New in 0.0.4: sent only for Shards of a Collection of more than one Replica,
+    /// which only a cluster at level 0.0.4 or above holds.
+    Heartbeat {
+        node: Uuid,
+        stamp: u64,
+        shards: Vec<ShardIdentity>,
+    },
 }
 
 /// A part of a Move's copy streamed from its source (`coordinator/bootstrap.rs`), up to about
@@ -318,6 +330,11 @@ pub enum ShardResponse {
         end: u64,
         primary_term: u64,
     },
+    /// The answering Node's clock, in ms since the Unix epoch: the stamp the next heartbeat
+    /// renews from.
+    Heartbeat {
+        stamp: u64,
+    },
 }
 
 impl ShardRequest {
@@ -413,6 +430,7 @@ impl ShardRequest {
             Self::ExportPart { .. } => "ExportPart",
             Self::ShipLog { .. } => "ShipLog",
             Self::ShipReplica { .. } => "ShipReplica",
+            Self::Heartbeat { .. } => "Heartbeat",
         }
     }
 }
@@ -710,6 +728,15 @@ impl ShardService {
         locate(&catalog, identity).map_or(Ok(()), |(c, at)| takes_writes(c, at))
     }
 
+    /// Refuses a get at the Primary Replica `host` of Shard `identity` unless it holds a lease
+    /// from each other member of its In-sync set, as this Node's Catalog gives it
+    /// ([`answers_gets`]).
+    fn answers_gets(&self, identity: ShardIdentity, host: &ShardHost) -> Result<(), ApiError> {
+        let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
+        let catalog = store.snapshot();
+        locate(&catalog, identity).map_or(Ok(()), |(c, at)| answers_gets(c, at, host))
+    }
+
     /// The hosted Shard `identity`, when this Node's Catalog holds its Collection active and, at
     /// `primary_term`, places here the Replica `holds` names; refused otherwise, naming the
     /// Catalog's version.
@@ -803,8 +830,9 @@ impl ShardService {
                 primary_term,
                 pk,
             } => {
-                let shard = self.primary(shard, primary_term)?;
-                let revision = blocking(move || shard_ops::get(&shard, &pk)).await??;
+                let host = self.primary(shard, primary_term)?;
+                self.answers_gets(shard, &host)?;
+                let revision = blocking(move || shard_ops::get(&host, &pk)).await??;
                 let revision = revision.map(|r| RevisionFrame::of(r, false)).transpose()?;
                 A::Get { revision }
             }
@@ -963,9 +991,11 @@ impl ShardService {
             | Q::ExportPart { .. }
             | Q::MoveProgress { .. }
             | Q::ShipLog { .. }
-            | Q::ShipReplica { .. } => {
+            | Q::ShipReplica { .. }
+            | Q::Heartbeat { .. } => {
                 return Err(ApiError::Internal(
-                    "a Move's or a Secondary Replica's op is the Coordinator's".into(),
+                    "a Move's, a Secondary Replica's or a heartbeat's op is the Coordinator's"
+                        .into(),
                 ))
             }
         })
@@ -1184,6 +1214,25 @@ impl ShardClient {
             ShardResponse::ShipReplica { .. } => Err(ApiError::Internal(
                 "a part of the log does not hash as its Primary Replica sent it".into(),
             )),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Node `node`'s heartbeat, renewing from `stamp` the lease it grants the Primary Replica of
+    /// each of `shards` here ([`ShardRequest::Heartbeat`]): the stamp to renew from next.
+    pub async fn heartbeat(
+        &self,
+        node: Uuid,
+        stamp: u64,
+        shards: Vec<ShardIdentity>,
+    ) -> Result<u64, ApiError> {
+        let request = ShardRequest::Heartbeat {
+            node,
+            stamp,
+            shards,
+        };
+        match self.call(&request).await? {
+            ShardResponse::Heartbeat { stamp } => Ok(stamp),
             _ => Err(unexpected()),
         }
     }
