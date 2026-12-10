@@ -494,7 +494,11 @@ the single Server:
   waited up to 27 s, nine tenths of the request deadline, and was answered 503: the Node's call
   to the stopped Node's address went unanswered, with no refusal. Those searches filled the
   Node's search cap meanwhile, so it answered 429. The hook does not change this: the Nodes
-  reach each other at their pods' names, not through a Service.
+  reach each other at their pods' names, not through a Service. Fixed since (`thoth-ng-5jsm.4`):
+  a connection to another Node not made within 2 seconds is given up. Run again on kind with
+  the fix (3 restarts, 3 deletes one pod at a time, one delete of all three): no call between
+  Nodes took over 2.0 s, the searches that waited on one, up to 7 a run, were answered 503 within
+  2.0 s, and no search was answered 429.
 
 ## Tested (2026-12-10): upgrading a cluster on kind from v0.0.2 to v0.0.3
 
