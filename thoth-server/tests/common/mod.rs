@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 use axum::body::Body;
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, Request, StatusCode};
+use axum::middleware::{from_fn_with_state, Next};
+use axum::response::Response;
 use axum::Router;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -120,14 +123,19 @@ pub const COLLECTIONS: &str = "/v1/tenants/default/collections";
 /// a search suite again, the first of three Nodes of one cluster in this process, the others
 /// over directories of their own: a Collection created through it is spread over the three, its
 /// searches go between Nodes, and the router keeps the other Nodes up while a clone of it lives.
+/// In a `*_replicas` binary, the first of two Nodes, and a Collection created through it has
+/// [`REPLICAS`] Replicas of each Shard, one on each Node ([`replicated`]).
 pub fn open(config: &Config) -> (Arc<Coordinator>, Router) {
-    if !env!("CARGO_CRATE_NAME").ends_with("_spread") {
+    let name = env!("CARGO_CRATE_NAME");
+    let replicas = name.ends_with("_replicas");
+    if !name.ends_with("_spread") && !replicas {
         let coordinator = Arc::new(Coordinator::open(Arc::new(RealFs), config).unwrap());
         let router = http::router(Arc::clone(&coordinator));
         return (coordinator, router);
     }
     let network = InMemoryNetwork::new(0, Faults::default());
-    let dirs: Vec<tempfile::TempDir> = (1..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let others = if replicas { REPLICAS - 1 } else { 2 };
+    let dirs: Vec<tempfile::TempDir> = (0..others).map(|_| tempfile::tempdir().unwrap()).collect();
     let up = |dir: &Path| {
         let mut config = config.clone();
         config.server.data_dir = dir.to_owned();
@@ -149,7 +157,50 @@ pub fn open(config: &Config) -> (Arc<Coordinator>, Router) {
     // Dropped in order: the Nodes, then their directories.
     let others = Arc::new((nodes[1..].to_vec(), dirs));
     let router = http::router(Arc::clone(&nodes[0])).layer(axum::Extension(others));
+    let router = match replicas {
+        true => router.layer(from_fn_with_state(Arc::clone(&nodes[0]), replicated)),
+        false => router,
+    };
     (Arc::clone(&nodes[0]), router)
+}
+
+/// The Replicas of each Shard of a Collection created in a `*_replicas` binary, and its Nodes.
+pub const REPLICAS: usize = 2;
+
+/// A create in a `*_replicas` binary: its declaration asks [`REPLICAS`] unless it names
+/// `replicas`, and it is answered once its every Replica is in its Shard's In-sync set, so the
+/// searches through the Node read its own, a Secondary Replica for each Shard whose Primary
+/// Replica another Node holds (clustering design section 9.4).
+async fn replicated(
+    State(node): State<Arc<Coordinator>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if request.method() != Method::POST || request.uri().path() != COLLECTIONS {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let mut decl: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let Some(fields) = decl.as_object_mut() else {
+        return next.run(Request::from_parts(parts, Body::from(body))).await;
+    };
+    fields.entry("replicas").or_insert(json!(REPLICAS));
+    let body = Body::from(decl.to_string());
+    let response = next.run(Request::from_parts(parts, body)).await;
+    let start = Instant::now();
+    while response.status() == StatusCode::CREATED {
+        let catalog = node.catalog();
+        let c = catalog
+            .collection(1, decl["name"].as_str().unwrap())
+            .unwrap();
+        if c.shards.iter().all(|s| s.in_sync == s.placement) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{c:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    response
 }
 
 /// The path of the document `pk` (already percent-encoded) of `articles`.

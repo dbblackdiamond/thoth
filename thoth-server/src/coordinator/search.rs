@@ -8,7 +8,7 @@
 //! instead, from a seed the token keeps. Through the transport (`shard_service`), each round is
 //! one call to each Node naming the Shards it answers for, and the rounds after the clauses go by
 //! DocKey.
-use super::route::{answered_by, locate, Route};
+use super::route::{answered_by, locate, replica_name, Route};
 use super::{ApiError, Coordinator, Held, MAX_SEARCHES_IN_FLIGHT, SEARCHES_IN_FLIGHT};
 use crate::catalog::{Catalog, Collection};
 use crate::codec::{rows, values, Codec, Document, VectorIn};
@@ -144,41 +144,60 @@ pub struct ShardFreshness {
     pub visibility_seq: u64,
 }
 
-/// Where a page starts, for the request of `fingerprint`; `seed` is the empty search's;
-/// `coverage` the Shards its ranking left out ([`coverage`]), written only when some were.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Token {
-    fingerprint: u64,
-    position: u32,
-    seed: u64,
-    coverage: u64,
+/// Where a page starts, for the request of `fingerprint`; `seed` is the empty search's, and
+/// draws the Replica a first page reads of each Shard this Node holds none of
+/// ([`Coordinator::search_replica`]); `coverage` the Shards its ranking left out ([`coverage`]);
+/// `replicas` the Replica that answered for each Shard, by its position ([`replica_name`], 0
+/// for a Shard left out), for a Collection of more than one Replica only.
+///
+/// 40 hex digits, then `coverage` when some Shards were left out or Replicas are named, then 8
+/// for each Replica named. A Collection of more than one Replica is held only by a cluster at
+/// level 0.0.4, every Node of which reads its tokens; a Collection of one Replica names none, so
+/// its tokens are the ones 0.0.3 writes and reads (`tests/fixtures/v0.0.4/pagination-tokens`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Token {
+    pub(crate) fingerprint: u64,
+    pub(crate) position: u32,
+    pub(crate) seed: u64,
+    pub(crate) coverage: u64,
+    pub(crate) replicas: Vec<u32>,
 }
 
 impl Token {
-    fn encode(&self) -> String {
+    pub(crate) fn encode(&self) -> String {
         let token = format!(
             "{:016x}{:08x}{:016x}",
             self.fingerprint, self.position, self.seed
         );
-        match self.coverage {
-            0 => token,
-            coverage => format!("{token}{coverage:016x}"),
+        let replicas: String = self.replicas.iter().map(|r| format!("{r:08x}")).collect();
+        match (self.coverage, replicas.is_empty()) {
+            (0, true) => token,
+            (coverage, _) => format!("{token}{coverage:016x}{replicas}"),
         }
     }
 
-    fn decode(text: &str) -> Option<Self> {
-        if !matches!(text.len(), 40 | 56) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    pub(crate) fn decode(text: &str) -> Option<Self> {
+        let (len, hex) = (text.len(), text.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !(len == 40 || len >= 56 && (len - 56) % 8 == 0) || !hex {
             return None;
         }
+        let replicas = (56..len).step_by(8);
         Some(Self {
             fingerprint: u64::from_str_radix(&text[..16], 16).ok()?,
             position: u32::from_str_radix(&text[16..24], 16).ok()?,
             seed: u64::from_str_radix(&text[24..40], 16).ok()?,
-            coverage: match text.len() {
+            coverage: match len {
                 40 => 0,
-                _ => u64::from_str_radix(&text[40..], 16).ok()?,
+                _ => u64::from_str_radix(&text[40..56], 16).ok()?,
             },
+            replicas: (replicas.map(|i| u32::from_str_radix(&text[i..i + 8], 16).ok()))
+                .collect::<Option<_>>()?,
         })
+    }
+
+    /// The Replica named for Shard `at`, if any.
+    fn replica(&self, at: usize) -> Option<u32> {
+        self.replicas.get(at).copied().filter(|r| *r != 0)
     }
 }
 
@@ -220,7 +239,7 @@ type Search<'a> = (
     &'a Arc<Codec>,
     &'a SearchRequest,
     &'a Clauses,
-    Token,
+    &'a Token,
     (Instant, Instant),
 );
 
@@ -524,6 +543,7 @@ impl Coordinator {
                 position: 0,
                 seed: Uuid::now_v7().as_u128() as u64,
                 coverage: 0,
+                replicas: Vec::new(),
             },
             Some(text) => Token::decode(text)
                 .filter(|t| t.fingerprint == fingerprint && t.position as usize <= request.top_k)
@@ -545,7 +565,7 @@ impl Coordinator {
         if empty && clauses.rescore.is_some() {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
         }
-        let search = (&codec, &request, &clauses, token, (clauses_until, until));
+        let search = (&codec, &request, &clauses, &token, (clauses_until, until));
         let (mut found, mut held) = (self.rounds(&catalog, c, search).await, None);
         while let Err(ApiError::Misrouted(version)) = found {
             let catalog =
@@ -604,28 +624,21 @@ impl Coordinator {
         (codec, request, clauses, token, (clauses_until, until)): Search<'_>,
         lost: &BTreeSet<usize>,
     ) -> Result<Result<SearchResults, BTreeSet<usize>>, ApiError> {
-        let partial = request.allow_partial;
-        let (mut route, mut missing) = self.search_route(catalog, c, partial)?;
-        for (_, ats) in &mut route {
-            ats.retain(|at| !lost.contains(at));
-        }
-        route.retain(|(_, ats)| !ats.is_empty());
+        let (partial, n) = (request.allow_partial, c.shards.len());
+        // The Node each Shard is read on, by its position, and the Replicas that did not answer.
+        let mut tried = BTreeSet::new();
+        let pick = |at: usize, tried: &BTreeSet<(usize, Uuid)>| {
+            self.search_replica(c, at, (token.replica(at), tried, token.seed))
+        };
+        let mut read: Vec<Option<Uuid>> = (0..n)
+            .map(|at| match lost.contains(&at) {
+                true => None,
+                false => pick(at, &tried),
+            })
+            .collect();
+        let ats: Vec<usize> = (0..n).filter(|at| !lost.contains(at)).collect();
+        let (mut route, mut missing) = self.search_route(catalog, (&ats, &read), partial)?;
         missing.extend(lost);
-        // The Shards this Node answers for, a Shard found failed among them stopping it, and
-        // their hosts, in order: every Shard's, by its position, when it answers for all.
-        let ours: &[usize] = match route.first() {
-            Some((None, ats)) => ats,
-            _ => &[],
-        };
-        let (mut here, mut shards) = (vec![false; c.shards.len()], Vec::new());
-        for at in ours {
-            here[*at] = true;
-            shards.push(self.service.shard(c.identity(*at))?);
-        }
-        let failed = |at: usize, e: ApiError| match here[at] {
-            true => self.failed(c, at, e),
-            false => e,
-        };
         let terms = |ats: &[usize]| -> Vec<u64> {
             ats.iter().map(|at| c.shards[*at].primary_term).collect()
         };
@@ -635,48 +648,107 @@ impl Coordinator {
         let empty = clauses.text.is_none() && clauses.vector.is_none() && clauses.filter.is_none();
         // As one search: one turn, its Shards on this thread and the free rerank readers.
         // Several Shards leave the vector clause's rerank to `rerank_once`.
-        let rerank = c.shards.len() == 1;
+        let rerank = n == 1;
         let seed = |at: usize| token.seed.wrapping_add(at as u64);
-        let rounds = (route.iter()).map(|(node, ats)| async {
-            let Some(client) = node.as_ref().or(self.remote()) else {
-                let seeds = empty.then(|| ats.iter().map(|at| seed(*at)).collect());
-                return self
-                    .clauses_here(shards.clone(), seeds, clauses.clone(), rerank)
-                    .await;
-            };
-            let lists = match empty {
-                true => {
-                    let shards = ats.iter().map(|at| (c.identity(*at), seed(*at))).collect();
-                    let asked = client.search_random(shards, terms(ats), clauses.top_k);
-                    answered_by(clauses_until, (client, "SearchRandom"), asked).await
-                }
-                false => {
-                    let shards = ats.iter().map(|at| c.identity(*at)).collect();
-                    let asked = client.search(shards, terms(ats), clauses.clone(), rerank);
-                    answered_by(clauses_until, (client, "Search"), asked).await
-                }
-            };
-            Ok::<Searched, _>((lists?.into_iter()).map(|l| l.map(|l| (None, l))).collect())
-        });
-        // Each Shard's by its position, a Shard left out adding nothing.
-        let n = c.shards.len();
+        // Each Shard's by its position, a Shard left out adding nothing, and the host of each
+        // this Node reads.
         let mut views: Vec<Option<SearchView>> = (0..n).map(|_| None).collect();
         let mut lists = vec![unanswered(); n];
-        let mut left_out = partial.then_some(&mut missing);
-        for ((_, ats), found) in route.iter().zip(join_all(rounds).await) {
-            let Some(found) = kept(&mut left_out, ats, found)? else {
-                continue;
+        let mut hosts: Vec<Option<Arc<ShardHost>>> = vec![None; n];
+        // A Shard whose Replica is not reached, refuses it or fails is sent on to another of its
+        // in-sync Replicas while one is left and the round has time (clustering design section
+        // 9.4); a Shard that answered is sent nowhere again.
+        loop {
+            let ours: Vec<Arc<ShardHost>> = match route.first() {
+                Some((None, ats)) => (ats.iter())
+                    .map(|at| self.service.shard(c.identity(*at)))
+                    .collect::<Result<_, _>>()?,
+                _ => Vec::new(),
             };
-            for (at, searched) in ats.iter().copied().zip(found) {
-                let searched = searched.map_err(|e| failed(at, e));
-                if let Some(searched) = kept(&mut left_out, &[at], searched)? {
-                    (views[at], lists[at]) = searched;
+            if let Some((None, ats)) = route.first() {
+                for (at, host) in ats.iter().zip(&ours) {
+                    hosts[*at] = Some(Arc::clone(host));
                 }
             }
+            let rounds = (route.iter()).map(|(node, ats)| async {
+                let Some(client) = node.as_ref().or(self.remote()) else {
+                    let seeds = empty.then(|| ats.iter().map(|at| seed(*at)).collect());
+                    return self
+                        .clauses_here(ours.clone(), seeds, clauses.clone(), rerank)
+                        .await;
+                };
+                let lists = match empty {
+                    true => {
+                        let shards = ats.iter().map(|at| (c.identity(*at), seed(*at))).collect();
+                        let asked = client.search_random(shards, terms(ats), clauses.top_k);
+                        answered_by(clauses_until, (client, "SearchRandom"), asked).await
+                    }
+                    false => {
+                        let shards = ats.iter().map(|at| c.identity(*at)).collect();
+                        let asked = client.search(shards, terms(ats), clauses.clone(), rerank);
+                        answered_by(clauses_until, (client, "Search"), asked).await
+                    }
+                };
+                Ok::<Searched, _>((lists?.into_iter()).map(|l| l.map(|l| (None, l))).collect())
+            });
+            let (found, mut again) = (join_all(rounds).await, Vec::new());
+            let mut left_out = partial.then_some(&mut missing);
+            for ((node, ats), found) in route.iter().zip(found) {
+                let found: Searched = match found {
+                    Ok(found) => found,
+                    Err(e) => ats.iter().map(|_| Err(e.clone())).collect(),
+                };
+                for (at, searched) in ats.iter().copied().zip(found) {
+                    let searched = searched.map_err(|e| match node.is_none() {
+                        true => self.failed(c, at, e),
+                        false => e,
+                    });
+                    let elsewhere = matches!(
+                        searched,
+                        Err(ApiError::ShardUnavailable
+                            | ApiError::ShardFailed(_)
+                            | ApiError::Misrouted(_))
+                    );
+                    if let (true, Some(on)) = (elsewhere, read[at]) {
+                        tried.insert((at, on));
+                        let next = pick(at, &tried).filter(|_| Instant::now() < clauses_until);
+                        if next.is_some() {
+                            read[at] = next;
+                            again.push(at);
+                            continue;
+                        }
+                    }
+                    if let Some(searched) = kept(&mut left_out, &[at], searched)? {
+                        (views[at], lists[at]) = searched;
+                    }
+                }
+            }
+            if again.is_empty() {
+                break;
+            }
+            again.sort_unstable();
+            let unaddressed;
+            (route, unaddressed) = self.search_route(catalog, (&again, &read), partial)?;
+            missing.extend(unaddressed);
         }
         if missing.len() == n {
             return Err(ApiError::ShardUnavailable);
         }
+        // The later rounds go to the Replicas that answered the clauses round. This Node's
+        // Shards, a Shard found failed among them stopping it, with their hosts, in order.
+        let answered: Vec<usize> = (0..n).filter(|at| !missing.contains(at)).collect();
+        let (route, _) = self.search_route(catalog, (&answered, &read), partial)?;
+        let (mut here, mut shards) = (vec![false; n], Vec::new());
+        if let Some((None, ats)) = route.first() {
+            for at in ats {
+                here[*at] = true;
+                shards.push(hosts[*at].clone().expect("its clauses round read it here"));
+            }
+        }
+        let failed = |at: usize, e: ApiError| match here[at] {
+            true => self.failed(c, at, e),
+            false => e,
+        };
         // Each later round adds the Shards it loses, and the search runs again without them.
         let mut lost = BTreeSet::new();
         // 2 and 3. Merged per clause, fused once: the window, which is `top_k` without a
@@ -826,10 +898,20 @@ impl Coordinator {
                 })
             })
             .collect();
+        // Named for a Collection of more than one Replica only (`Token`).
+        let named = |at: usize| match missing.contains(&at) {
+            true => 0,
+            false => read[at].map_or(0, replica_name),
+        };
         let next = Token {
+            fingerprint: token.fingerprint,
             position: end as u32,
+            seed: token.seed,
             coverage,
-            ..token
+            replicas: match c.replicas > 1 {
+                true => (0..n).map(named).collect(),
+                false => Vec::new(),
+            },
         };
         Ok(Ok(SearchResults {
             hits,

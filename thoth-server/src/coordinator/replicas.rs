@@ -553,6 +553,7 @@ impl Coordinator {
         let (held, committed) = (open.shard.durable_seq(), open.shard.committed_seq());
         let serves = cannot_lead(c, &open).is_none().then_some(c.version);
         let this = Arc::downgrade(&self);
+        let in_touch_until = Instant::now() + self.server.replica_lag_timeout;
         drop((open, catalog, self));
         let asked = client.ship_replica(identity, here, (held + 1, held, committed), serves);
         let asked = rt.block_on(async { tokio::time::timeout(CALL_WAIT, asked).await });
@@ -571,6 +572,8 @@ impl Coordinator {
                 "the Primary Replica answers under Primary term {primary_term}, below {current}"
             ));
         }
+        // It serves searches while in touch (clustering design section 9.4, `route::serves_searches`).
+        open.in_touch(in_touch_until);
         // What its Primary Replica committed, as far as this Replica holds it (CL2).
         let through = end.min(open.shard.durable_seq());
         if through > open.shard.committed_seq() {
