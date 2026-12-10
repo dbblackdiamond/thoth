@@ -8,9 +8,9 @@
 //! holds what 0.0.3 adds, the change that raises the cluster level and a Catalog holding one.
 //!
 //! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
-//! values until v0.0.2 shipped. It now fails, writing nothing: a released version's fixtures are
-//! frozen, and a new release writes a directory of its own, as `THOTH_WRITE_FIXTURES=0.0.3`
-//! writes 0.0.3's until it ships.
+//! values until v0.0.2 shipped, and `THOTH_WRITE_FIXTURES=0.0.3` wrote 0.0.3's until it shipped.
+//! Both now fail, writing nothing: a released version's fixtures are frozen, and a new release
+//! writes a directory of its own (`tests/fixtures/v0.0.4` for stage 2's encodings).
 use crate::catalog::join::Joining;
 use crate::catalog::*;
 use crate::coordinator::ApiError;
@@ -79,9 +79,9 @@ const FILES: [&str; 15] = [
 ];
 
 /// Where 0.0.3's own fixtures are, under the crate: the encodings it adds to v0.0.2's, by the
-/// same rules. Not released yet: `THOTH_WRITE_FIXTURES=0.0.3 cargo test -p thoth-server --lib
-/// compat` writes them from the values below, and reads v0.0.2's as ever. Once 0.0.3 is tagged
-/// they are frozen as v0.0.2's are: [`writing_0_0_3`] then refuses as [`writing`] does.
+/// same rules. `THOTH_WRITE_FIXTURES=0.0.3 cargo test -p thoth-server --lib compat` wrote them
+/// from the values below until 0.0.3 shipped: they are frozen as v0.0.2's are, and
+/// [`writing_0_0_3`] refuses as [`writing`] does.
 const FIXTURES_0_0_3: &str = "tests/fixtures/v0.0.3";
 
 /// Every file of [`FIXTURES_0_0_3`], each read by a test below.
@@ -95,9 +95,16 @@ fn fixtures(of: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(of)
 }
 
-/// Whether to write 0.0.3's fixtures rather than read them.
+/// Whether to write 0.0.3's fixtures rather than read them: never, since 0.0.3 is released.
 fn writing_0_0_3() -> bool {
-    std::env::var_os("THOTH_WRITE_FIXTURES").is_some_and(|v| v == "0.0.3")
+    let asked = std::env::var_os("THOTH_WRITE_FIXTURES").is_some_and(|v| v == "0.0.3");
+    // 0.0.3 shipped (tag v0.0.3): a Node of it may run, so the files it reads back are frozen.
+    assert!(
+        !asked,
+        "THOTH_WRITE_FIXTURES refused: {FIXTURES_0_0_3} holds 0.0.3's fixtures, released and \
+         frozen; a new release adds a directory of its own (clustering design section 13.5)"
+    );
+    asked
 }
 
 /// Whether to write the fixtures rather than read them: never, since v0.0.2 is released.
@@ -500,8 +507,9 @@ fn changes_0_0_3() -> Vec<Change> {
 }
 
 /// Never called: it compiles only while it names every `Change`. A new variant fails to compile
-/// here: add a value of it to the changes of the release that adds it ([`changes_0_0_3`] until
-/// 0.0.3 ships), then name it below that release's line.
+/// here: add a value of it to the changes of the release that adds it (a `changes_0_0_4` in
+/// `tests/fixtures/v0.0.4` for stage 2's, [`changes_0_0_3`] being frozen), then name it below
+/// that release's line.
 #[allow(dead_code)]
 fn every_change_has_a_fixture(change: &Change) {
     match change {
