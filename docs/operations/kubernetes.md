@@ -189,7 +189,10 @@ itself once back and caught up. `"min_in_sync": 2` makes a Shard refuse writes, 
 refuses its Shards' writes until it is back: `thoth_cluster_shards_below_min_in_sync` counts such
 Shards, `thoth_log_commit_wait_seconds` is how long writes waited on their In-sync set,
 `thoth_cluster_replica_lag_seconds` how long each Secondary Replica has lacked a write, and
-`thoth_cluster_in_sync_changes_total` each Replica leaving or entering a set. No Node serves the
+`thoth_cluster_in_sync_changes_total` each Replica leaving or entering a set. A get is answered
+by the Shard's Primary Replica only while each other Replica of the set grants it a lease,
+renewed by a heartbeat between their pods every second: a pod cut off from the set's others
+answers its Shards' gets 503 `no_lease` within `server.replica_lease` (4 s), retryable. No Node serves the
 Shard from a Secondary Replica while its Primary Replica's Node is down, and such a Shard cannot
 be moved yet.
 
