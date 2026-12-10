@@ -274,11 +274,11 @@ A number per Shard that rises each time the Catalog names a Primary Replica for 
 _Avoid_: Term (alone), epoch, generation
 
 **In-sync set**:
-The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it.
+The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it. A Shard whose set is smaller than its Collection's `min_in_sync` refuses writes.
 _Avoid_: ISR, quorum, replica set
 
 **Catching up**:
-The state of a Replica that copies its Shard's Canonical log and is not in the In-sync set: no acknowledgement waits for it.
+The state of a Replica that copies its Shard's Canonical log and is not in the In-sync set: no acknowledgement waits for it, but for the moment its Primary Replica admits it to the set, as it proposes the Catalog change.
 _Avoid_: Learner, lagging, out of sync
 
 **Move**:
