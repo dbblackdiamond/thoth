@@ -60,6 +60,15 @@ pub const SHARD_OPEN: &str = "thoth_api_shard_open";
 pub const SEARCHES_IN_FLIGHT: &str = "thoth_api_searches_in_flight";
 /// The search cap in force (gauge): [`Coordinator::search_cap`].
 pub const MAX_SEARCHES_IN_FLIGHT: &str = "thoth_api_max_searches_in_flight";
+/// On a Primary Replica's Node, by Collection, Shard and Node, the Seqs durable there that the
+/// Secondary Replica on that Node has not said it holds (gauge, `replicas.rs`).
+pub const REPLICA_LAG_SEQS: &str = "thoth_cluster_replica_lag_seqs";
+/// Beside [`REPLICA_LAG_SEQS`], how long the Secondary Replica has lacked a Seq durable there,
+/// to within a look (gauge).
+pub const REPLICA_LAG_SECONDS: &str = "thoth_cluster_replica_lag_seconds";
+/// On a Primary Replica's Node, by Collection, the changes of its Shards' In-sync sets it made:
+/// `change` `joined` or `left`, with its `cause` (counter, `replicas.rs`).
+pub const IN_SYNC_CHANGES: &str = "thoth_cluster_in_sync_changes_total";
 /// Tests only: the names of the Coordinator and of the Node holding its Shards on the
 /// in-memory network of `server.shard_ops_through_transport`.
 #[doc(hidden)]
@@ -689,6 +698,7 @@ impl Coordinator {
         };
         self.start_codebooks();
         self.watch_stalls();
+        self.watch_lag();
         let this = Arc::downgrade(self);
         // Holds the Coordinator only while it reconciles, not while a change made here holds
         // `changes`, so a Coordinator dropped meanwhile is dropped by its owner.

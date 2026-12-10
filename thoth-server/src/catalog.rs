@@ -349,6 +349,21 @@ pub enum Change {
         primary_term: u64,
         version: u64,
     },
+    /// Node `node` leaves the In-sync set of Shard `shard` of the active Collection `id`, its
+    /// Replica catching up from then on, proposed by the Primary Replica under its own Primary
+    /// term `primary_term` once that Replica has held back its commit past
+    /// `server.replica_lag_timeout` (clustering design section 9.3, CL3): only once this change
+    /// is applied does the Primary Replica acknowledge without it. Made whatever the set's size
+    /// after it, below the Collection's `min_in_sync` too. Refused for a Shard at another Primary
+    /// term, and for a Node not in the set or its Primary Replica. New in 0.0.4: proposed only
+    /// for a Collection of more than one Replica, which only a cluster at level 0.0.4 or above
+    /// holds.
+    RemoveFromInSync {
+        id: Uuid,
+        shard: u32,
+        node: Uuid,
+        primary_term: u64,
+    },
 }
 
 /// openraft logs a change by it.
@@ -401,6 +416,9 @@ impl Display for Change {
             Change::InSync {
                 id, shard, node, ..
             } => write!(f, "{node} in sync for {id} Shard {shard}"),
+            Change::RemoveFromInSync {
+                id, shard, node, ..
+            } => write!(f, "{node} out of the In-sync set of {id} Shard {shard}"),
         }
     }
 }
@@ -1112,6 +1130,31 @@ impl Catalog {
                 }
                 if !s.in_sync.insert(node) {
                     return Err(format!("{node} is in sync for {id} Shard {shard} already"));
+                }
+                c.version = version;
+            }
+            Change::RemoveFromInSync {
+                id,
+                shard,
+                node,
+                primary_term,
+            } => {
+                let c = self.find(id, CollectionState::Active)?;
+                let s = (c.shards.iter_mut())
+                    .find(|s| s.shard_id == shard)
+                    .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+                // A Primary Replica deposed since cannot shrink the set (CL3).
+                if s.primary_term != primary_term {
+                    let held = s.primary_term;
+                    return Err(format!("Shard {shard} of {id} is at Primary term {held}"));
+                }
+                if s.primary_replica == Some(node) {
+                    return Err(format!(
+                        "{node} is the Primary Replica of {id} Shard {shard}"
+                    ));
+                }
+                if !s.in_sync.remove(&node) {
+                    return Err(format!("{node} is not in sync for {id} Shard {shard}"));
                 }
                 c.version = version;
             }
@@ -3133,6 +3176,83 @@ mod tests {
         let s = &catalog.collections.last().unwrap().shards[0];
         assert_eq!(s.primary_replica, Some(new));
         assert_eq!(s.placement, BTreeSet::from([ids[0], new]));
+    }
+
+    /// A Secondary Replica enters the In-sync set by one change and leaves it by another, each
+    /// under the Shard's Primary term (CL3); the removal is made below `min_in_sync` too, and a
+    /// refused change changes nothing.
+    #[test]
+    fn a_secondary_replica_leaves_the_in_sync_set_by_one_change_under_the_primary_term_or_is_refused(
+    ) {
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        let mut c = collection("three");
+        (c.shards, c.replicas, c.min_in_sync) = (shard_ranges(1), 3, 3);
+        catalog.apply(creating(c)).unwrap();
+        let c = catalog.collections[0].clone();
+        let s = &c.shards[0];
+        let (primary, others) = (s.primary_replica.unwrap(), s.secondary_replicas());
+        let others: Vec<Uuid> = others.collect();
+        for node in &others {
+            catalog
+                .apply(Change::InSync {
+                    id: c.id,
+                    shard: 1,
+                    node: *node,
+                    primary_term: 0,
+                    version: catalog.collections[0].version,
+                })
+                .unwrap();
+        }
+        let remove = |node, primary_term| Change::RemoveFromInSync {
+            id: c.id,
+            shard: 1,
+            node,
+            primary_term,
+        };
+        let before = catalog.clone();
+        for (change, why) in [
+            // A Primary Replica deposed since, or not named yet.
+            (remove(others[0], 1), "at Primary term 0"),
+            (remove(primary, 0), "is the Primary Replica"),
+            (remove(Uuid::from_u128(9), 0), "is not in sync"),
+            (
+                Change::RemoveFromInSync {
+                    id: c.id,
+                    shard: 2,
+                    node: others[0],
+                    primary_term: 0,
+                },
+                "has no Shard 2",
+            ),
+        ] {
+            let refused = catalog.apply(change).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(catalog, before);
+        }
+        // Below `min_in_sync`, one change each: the Collection's version with it.
+        for (left, node) in others.iter().enumerate() {
+            let version = catalog.apply(remove(*node, 0)).unwrap();
+            let c = &catalog.collections[0];
+            assert_eq!(c.version, version);
+            assert_eq!(c.shards[0].in_sync.len(), 2 - left);
+            assert!(c.short_of_in_sync(&c.shards[0]));
+        }
+        assert_eq!(
+            catalog.collections[0].shards[0].in_sync,
+            BTreeSet::from([primary])
+        );
+        let refused = catalog.apply(remove(others[0], 0)).unwrap_err();
+        assert!(refused.contains("is not in sync"), "{refused}");
     }
 
     #[test]

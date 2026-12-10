@@ -288,7 +288,7 @@ impl Coordinator {
 
     /// Runs `look` every `every` on a thread named `name`, telling it whether this Node leads,
     /// holding the Coordinator only while it looks, until it is dropped or stops.
-    fn while_leading(
+    pub(super) fn while_leading(
         self: &Arc<Self>,
         name: &str,
         every: Duration,

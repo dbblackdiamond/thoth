@@ -23,21 +23,30 @@
 //! so the committed Seq waits on it from then on, and proposes the change once it holds the
 //! log to that committed Seq.
 //!
+//! A member that lacks a Seq durable on its Primary Replica for longer than
+//! `server.replica_lag_timeout`, silent or stuck, is removed from the set
+//! ([`Change::RemoveFromInSync`], `thoth-ng-6xc9.5`): the Primary Replica proposes it under its
+//! own Primary term, and acknowledges without it only once the change is applied on its Node
+//! (CL3). One being admitted is admitted no longer, which needs no change (`thoth-ng-6xc9.34`).
+//! Either way it catches up again, and is admitted again as any other. Below `min_in_sync`
+//! nothing commits, so no write is acknowledged on fewer Replicas than the Collection asks.
+//!
 //! [`ShardRequest::ShipReplica`]: crate::shard_service::ShardRequest::ShipReplica
 use super::catch_up::{records, PART_BYTES};
 use super::hand_over::cannot_lead;
 use super::moves::block_on;
 use super::route::locate;
 use super::{holds_primary, lock, ApiError, Coordinator};
+use super::{IN_SYNC_CHANGES, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS};
 use crate::catalog::{
     replica_holder, Catalog, CatalogError, Change, Collection, CollectionState, Level, ShardRange,
 };
 use crate::file_copy::CALL_WAIT;
 use crate::host::ShardHost;
 use crate::shard_ops::append_error;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use uuid::Uuid;
@@ -61,6 +70,37 @@ pub(super) struct Followers {
     /// The Nodes whose Secondary Replica is being admitted to the In-sync set: the committed
     /// Seq waits on them already.
     admitting: BTreeSet<Uuid>,
+    /// By Node, a Seq durable here that its Secondary Replica lacked when this Replica last
+    /// looked, and since when it has seen it lacking it ([`Followers::lag`]).
+    behind: HashMap<Uuid, (u64, Instant)>,
+}
+
+impl Followers {
+    /// How far the Secondary Replica on Node `node` is behind its Primary Replica here, durable
+    /// through `durable` and committed through `committed`, at `now`: the Seqs it lacks, and how
+    /// long it has lacked one, to within a look. One that has not asked since this Node started
+    /// is taken to hold the committed Seq.
+    fn lag(
+        &mut self,
+        node: Uuid,
+        (durable, committed): (u64, u64),
+        now: Instant,
+    ) -> (u64, Duration) {
+        let held = self.held.get(&node).copied().unwrap_or(committed);
+        if held >= durable {
+            self.behind.remove(&node);
+            return (0, Duration::ZERO);
+        }
+        let since = match self.behind.get(&node) {
+            Some(&(seq, since)) if held < seq => since,
+            // It holds what it lacked: from now on, what it lacks now.
+            _ => {
+                self.behind.insert(node, (durable, now));
+                now
+            }
+        };
+        (durable - held, now - since)
+    }
 }
 
 /// The Shard of Collection `id` at `shard` whose Secondary Replica the Catalog places on Node
@@ -168,8 +208,9 @@ impl Coordinator {
             self.hold_commit_mode(identity, &host)?;
         }
         let catalog = self.catalog.snapshot();
-        let s = locate(&catalog, identity).map(|(c, at)| &c.shards[at]);
-        let through = s.and_then(|s| self.commit_target(identity, s, host.shard.durable_seq()));
+        let durable = host.shard.durable_seq();
+        let through = locate(&catalog, identity)
+            .and_then(|(c, at)| self.commit_target(identity, (c, &c.shards[at]), durable));
         Ok((host, through))
     }
 
@@ -206,7 +247,10 @@ impl Coordinator {
             version: c.version,
         };
         match self.catalog.commit(change) {
-            Ok(_) => {}
+            Ok(_) => {
+                tracing::info!(collection_id = %c.id, shard = s.shard_id, %node, cause = "caught_up", "a Secondary Replica enters the In-sync set");
+                count_change(c.id, "joined", "caught_up");
+            }
             Err(CatalogError::Refused(why)) => {
                 tracing::info!(collection_id = %c.id, shard = s.shard_id, %node, why, "a Secondary Replica is not admitted to the In-sync set: asked again");
             }
@@ -223,14 +267,19 @@ impl Coordinator {
         self.hold_commit_mode(identity, host)
     }
 
-    /// Whether the Primary Replica here of Shard `s` (`identity`) commits from outside: while
-    /// its In-sync set holds another Replica, or one is being admitted to it. A Collection of
-    /// one Replica never does.
-    pub(super) fn commits_outside(&self, identity: ShardIdentity, s: &ShardRange) -> bool {
+    /// Whether the Primary Replica here of Shard `s` of `c` (`identity`) commits from outside:
+    /// while its In-sync set holds another Replica, or one is being admitted to it, or the set
+    /// is smaller than `c`'s `min_in_sync`, when nothing commits ([`Self::commit_target`]). A
+    /// Collection of one Replica never does.
+    pub(super) fn commits_outside(
+        &self,
+        identity: ShardIdentity,
+        (c, s): (&Collection, &ShardRange),
+    ) -> bool {
         let admitting = lock(&self.followers)
             .get(&identity)
             .is_some_and(|f| !f.admitting.is_empty());
-        s.in_sync.len() > 1 || admitting
+        s.in_sync.len() > 1 || admitting || (c.replicas > 1 && c.short_of_in_sync(s))
     }
 
     /// Puts the Primary Replica `host` of Shard `identity` under the outside commit, or takes it
@@ -241,7 +290,7 @@ impl Coordinator {
         let Some((c, at)) = locate(&catalog, identity) else {
             return Ok(());
         };
-        let outside_commit = self.commits_outside(identity, &c.shards[at]);
+        let outside_commit = self.commits_outside(identity, (c, &c.shards[at]));
         let replica = host.shard.replica();
         if replica.role != ReplicaRole::PrimaryReplica || replica.outside_commit == outside_commit {
             return Ok(());
@@ -253,11 +302,20 @@ impl Coordinator {
         set.map(drop).map_err(append_error)
     }
 
-    /// The Seq the Primary Replica of Shard `s` (`identity`), durable through `durable`, may
-    /// commit through: the lowest durable Seq of its In-sync set and of the Replicas being
+    /// The Seq the Primary Replica of Shard `s` of `c` (`identity`), durable through `durable`,
+    /// may commit through: the lowest durable Seq of its In-sync set and of the Replicas being
     /// admitted to it, as each last told it (CL2); none while one has not told it since this
-    /// Node started.
-    fn commit_target(&self, identity: ShardIdentity, s: &ShardRange, durable: u64) -> Option<u64> {
+    /// Node started, nor while the set is smaller than `c`'s `min_in_sync`: a write is never
+    /// acknowledged on fewer Replicas, one taken before a removal shrank the set included.
+    fn commit_target(
+        &self,
+        identity: ShardIdentity,
+        (c, s): (&Collection, &ShardRange),
+        durable: u64,
+    ) -> Option<u64> {
+        if c.short_of_in_sync(s) {
+            return None;
+        }
         let here = self.node_id();
         let followers = lock(&self.followers);
         let f = followers.get(&identity);
@@ -272,6 +330,146 @@ impl Coordinator {
             .into_iter()
             .try_fold(durable, |t, n| Some(t.min(*f?.held.get(n)?)));
         target
+    }
+
+    /// Looks every tenth of `server.replica_lag_timeout`, on a thread of its own, at how far
+    /// each Secondary Replica of each Primary Replica here is behind ([`Self::look_at_lag`]).
+    pub(super) fn watch_lag(self: &Arc<Self>) {
+        let every = (self.server.replica_lag_timeout / 10).max(Duration::from_millis(10));
+        let mut published = HashSet::new();
+        self.while_leading("thoth-replica-lag", every, move |this, _, _| {
+            this.look_at_lag(&mut published)
+        });
+    }
+
+    /// One look: publishes how far each Secondary Replica of each Primary Replica here is
+    /// behind ([`REPLICA_LAG_SEQS`], [`REPLICA_LAG_SECONDS`]; 0 for one `published` last time
+    /// and placed no more), and acts on each that has lacked a Seq for longer than
+    /// `server.replica_lag_timeout`, silent or stuck: it keeps up no longer until a shipment
+    /// brings it the whole log again; being admitted, it is admitted no longer
+    /// ([`Self::lapse`]); in sync, its removal is proposed ([`Self::remove_lagging`]). An idle
+    /// Shard lacks nothing, so its set does not change. Blocking.
+    ///
+    /// shortcut: the removals are proposed one after the other, each waiting for its change;
+    /// propose them together if a Node holding many Primary Replicas loses one holding their
+    /// Secondary Replicas and the last ones wait too long.
+    fn look_at_lag(&self, published: &mut HashSet<(ShardIdentity, Uuid)>) {
+        let (catalog, here) = (self.catalog.snapshot(), self.node_id());
+        let timeout = self.server.replica_lag_timeout;
+        let mut seen = HashSet::new();
+        for c in (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active) {
+            for (at, s) in c.shards.iter().enumerate() {
+                if !holds_primary(s, here) || s.secondary_replicas().next().is_none() {
+                    continue;
+                }
+                let identity = c.identity(at);
+                let Ok(host) = self.service.shard(identity) else {
+                    continue;
+                };
+                let replica = host.shard.replica();
+                if replica.role != ReplicaRole::PrimaryReplica {
+                    continue;
+                }
+                let seqs = (host.shard.durable_seq(), host.shard.committed_seq());
+                // Not held across a Catalog change: a reconcile closing it would wait.
+                drop(host);
+                let (now, mut late) = (Instant::now(), Vec::new());
+                {
+                    let mut followers = lock(&self.followers);
+                    let f = followers.entry(identity).or_default();
+                    for node in s.secondary_replicas() {
+                        let (lacks, since) = f.lag(node, seqs, now);
+                        let labels = lag_labels(identity, node);
+                        metrics::gauge!(REPLICA_LAG_SEQS, &labels).set(lacks as f64);
+                        metrics::gauge!(REPLICA_LAG_SECONDS, &labels).set(since.as_secs_f64());
+                        seen.insert((identity, node));
+                        if since > timeout {
+                            f.whole_to.remove(&node);
+                            late.push((node, since, f.admitting.contains(&node)));
+                        }
+                    }
+                }
+                for (node, since, admitting) in late {
+                    if admitting {
+                        self.lapse(identity, node, since);
+                    } else if s.in_sync.contains(&node) && catalog.at_least(Level(0, 0, 4)) {
+                        self.remove_lagging((c, at), (node, replica.primary_term), since);
+                    }
+                }
+            }
+        }
+        for (identity, node) in published.difference(&seen) {
+            let labels = lag_labels(*identity, *node);
+            metrics::gauge!(REPLICA_LAG_SEQS, &labels).set(0.0);
+            metrics::gauge!(REPLICA_LAG_SECONDS, &labels).set(0.0);
+        }
+        *published = seen;
+    }
+
+    /// The Secondary Replica on Node `node` of Shard `identity`, being admitted to the In-sync
+    /// set, has lacked a Seq for `since`, past the timeout: it is admitted no longer, so the
+    /// commit waits on it no more, and its Primary Replica here leaves the outside commit if
+    /// nothing else holds it there, committing what it holds (`thoth-ng-6xc9.34`). Under
+    /// `changes`. Blocking.
+    fn lapse(&self, identity: ShardIdentity, node: Uuid, since: Duration) {
+        let _changes = lock(&self.changes);
+        let mut followers = lock(&self.followers);
+        if !(followers.entry(identity).or_default().admitting).remove(&node) {
+            return;
+        }
+        drop(followers);
+        let (collection_id, shard) = (Uuid::from_u128(identity.collection_id), identity.shard_id);
+        let lag_ms = since.as_millis() as u64;
+        tracing::warn!(%collection_id, shard, %node, lag_ms, cause = "lag_timeout", "a Secondary Replica being admitted to the In-sync set lags past server.replica_lag_timeout: admitted no longer, the writes wait on it no more");
+        self.set_commit_mode(identity);
+    }
+
+    /// [`Self::hold_commit_mode`] of the Primary Replica here of Shard `identity`, if it is
+    /// hosted; a failure is logged, and the next change sets it again. Under `changes`.
+    fn set_commit_mode(&self, identity: ShardIdentity) {
+        let host = self.service.shard(identity);
+        if let Err(e) = host.and_then(|host| self.hold_commit_mode(identity, &host)) {
+            let (collection_id, shard) =
+                (Uuid::from_u128(identity.collection_id), identity.shard_id);
+            tracing::warn!(%collection_id, shard, cause = %e, "the Primary Replica's commit mode is not set: set again at its next change");
+        }
+    }
+
+    /// Proposes the removal of the Secondary Replica on Node `node` from the In-sync set of
+    /// Shard `at` of `c`, under `primary_term`, the one its Primary Replica here holds (CL3): it
+    /// has lacked a Seq for `since`, past the timeout. Until the change is applied here the
+    /// commit waits on it still; refused, or not known to be committed, the next look proposes
+    /// it again while it lags. Applied, the Primary Replica leaves the outside commit unless
+    /// something else holds it there, committing what it holds. Blocking.
+    fn remove_lagging(
+        &self,
+        (c, at): (&Collection, usize),
+        (node, primary_term): (Uuid, u64),
+        since: Duration,
+    ) {
+        let (identity, shard) = (c.identity(at), c.shards[at].shard_id);
+        let change = Change::RemoveFromInSync {
+            id: c.id,
+            shard,
+            node,
+            primary_term,
+        };
+        match self.catalog.commit(change) {
+            Ok(_) => {}
+            Err(CatalogError::Refused(why)) => {
+                tracing::info!(collection_id = %c.id, shard, %node, why, "a lagging Secondary Replica's removal from the In-sync set is refused");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(collection_id = %c.id, shard, %node, cause = %e, "a lagging Secondary Replica's removal from the In-sync set is not known to be committed: the writes wait on it, and it is proposed again");
+                return;
+            }
+        }
+        let lag_ms = since.as_millis() as u64;
+        tracing::warn!(collection_id = %c.id, shard, %node, lag_ms, cause = "lag_timeout", "a Secondary Replica leaves the In-sync set: it lagged past server.replica_lag_timeout, and catches up from here");
+        count_change(c.id, "left", "lag_timeout");
+        let _changes = lock(&self.changes);
+        self.set_commit_mode(identity);
     }
 
     /// The part of the log the Primary Replica here of Shard `identity` ships its Secondary
@@ -385,6 +583,27 @@ impl Coordinator {
         }
         Ok(Some(true))
     }
+}
+
+/// The labels of the lag series of the Secondary Replica on Node `node` of Shard `identity`.
+fn lag_labels(identity: ShardIdentity, node: Uuid) -> [(&'static str, String); 3] {
+    let collection = Uuid::from_u128(identity.collection_id).to_string();
+    let shard = identity.label();
+    [
+        ("collection", collection),
+        ("shard", shard),
+        ("node", node.to_string()),
+    ]
+}
+
+/// Counts a change of an In-sync set of Collection `id` this Node made ([`IN_SYNC_CHANGES`]).
+fn count_change(id: Uuid, change: &'static str, cause: &'static str) {
+    let labels = [
+        ("collection", id.to_string()),
+        ("change", change.into()),
+        ("cause", cause.into()),
+    ];
+    metrics::counter!(IN_SYNC_CHANGES, &labels).increment(1);
 }
 
 /// The Secondary Replica here of Shard `shard` of Collection `id` following its Primary

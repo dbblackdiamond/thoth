@@ -29,6 +29,7 @@
 //!   searches_per_search_turn: 4
 //!   move_stall_timeout: 10m
 //!   move_bytes_per_second: 64Mi  # 0: unpaced
+//!   replica_lag_timeout: 5s
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -120,6 +121,12 @@ pub struct ServerConfig {
     /// both Nodes go (clustering design section 8).
     #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
     pub move_bytes_per_second: u64,
+    /// A Primary Replica that has had a Batch durable this long that an in-sync Secondary
+    /// Replica has not said it holds proposes that Replica's removal from the In-sync set, and
+    /// acknowledges without it once the change is committed (clustering design section 9.3);
+    /// one it is admitting is admitted no longer.
+    #[serde(with = "humantime_serde")]
+    pub replica_lag_timeout: Duration,
     /// Tests only, never read from the file: every Shard is searched as one on another Node
     /// would be, its rerank, rescore and fetch by DocKey, each on a new view of the Shard,
     /// rather than through the view of the clauses round (clustering design section 6.2).
@@ -187,6 +194,7 @@ impl Default for ServerConfig {
             searches_per_search_turn: 4,
             move_stall_timeout: Duration::from_secs(600),
             move_bytes_per_second: 64 << 20,
+            replica_lag_timeout: Duration::from_secs(5),
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
             release: None,
@@ -254,6 +262,12 @@ impl Config {
         if s.move_stall_timeout.is_zero() {
             return Err(invalid(
                 "server.move_stall_timeout",
+                "must be greater than zero",
+            ));
+        }
+        if s.replica_lag_timeout.is_zero() {
+            return Err(invalid(
+                "server.replica_lag_timeout",
                 "must be greater than zero",
             ));
         }
@@ -339,6 +353,7 @@ mod tests {
         assert_eq!(c.server.request_bytes, 256 << 20);
         assert_eq!(c.server.move_stall_timeout, Duration::from_secs(600));
         assert_eq!(c.server.move_bytes_per_second, 64 << 20);
+        assert_eq!(c.server.replica_lag_timeout, Duration::from_secs(5));
         assert_eq!(c.server.max_searches_in_flight, 0);
         assert_eq!(c.server.searches_per_search_turn, 4);
         assert_eq!(c.server.raise_cluster_level, RaiseClusterLevel::Auto);
@@ -395,6 +410,7 @@ mod tests {
             "server:\n  data_dir: d\n  searches_per_search_turn: 0\n",
             "server:\n  data_dir: d\n  request_deadline: 0s\n",
             "server:\n  data_dir: d\n  move_stall_timeout: 0s\n",
+            "server:\n  data_dir: d\n  replica_lag_timeout: 0s\n",
             "server:\n  data_dir: d\n  max_batch_documents: 10001\n",
             "server:\n  data_dir: d\n  request_bytes: 1024\n",
             "server:\n  data_dir: d\n  ingest_wait: 1\n", // a duration needs its unit
