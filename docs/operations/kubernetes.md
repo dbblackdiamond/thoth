@@ -26,8 +26,9 @@ replica and its own PersistentVolumeClaim (`data-thoth-0`), not a Deployment:
 - A Deployment's rolling update starts the new pod while the old one still runs. On a
   ReadWriteOnce volume the new pod cannot attach, or, on the same node, it fails to open the data
   (fjall's lock file refuses a second open). The StatefulSet stops the old pod first.
-- An update or a restart is therefore a short outage: SIGTERM, the requests in flight finish
-  (up to `server.request_deadline`, 30 s; the pod gets 60 s), then the new pod recovers and
+- An update or a restart is therefore a short outage: the Server serves 5 s more (Why a pod
+  waits 5 seconds to stop, below), then SIGTERM, the requests in flight finish (up to
+  `server.request_deadline`, 30 s; the pod gets 60 s in all), then the new pod recovers and
   turns ready. `/readyz` keeps it out of the Service until its Coordinator is open.
 - Do not scale it, and do not add a HorizontalPodAutoscaler. Several Nodes in one cluster are
   the `cluster/` overlay (A cluster of several Nodes, below).
@@ -42,8 +43,34 @@ replica and its own PersistentVolumeClaim (`data-thoth-0`), not a Deployment:
 | Service | `thoth` | The API, port 8080. The one to expose outside the cluster, if any. |
 | Service | `thoth-admin` | `/livez`, `/readyz`, `/stats`, `/metrics` on 8081, no key. Keep it inside the cluster. |
 | Service | `thoth-headless` | The StatefulSet's governing Service: the pod's DNS name `thoth-0.thoth-headless.thoth.svc`. |
-| StatefulSet | `thoth` | The pod `thoth-0`: the image's `thoth` user (uid 10001), read-only root filesystem, no capabilities, readiness on `/readyz`, liveness on `/livez`, Prometheus annotations for `/metrics`. |
+| StatefulSet | `thoth` | The pod `thoth-0`: the image's `thoth` user (uid 10001), read-only root filesystem, no capabilities, readiness on `/readyz`, liveness on `/livez`, a 5-second `preStop` hook (below), Prometheus annotations for `/metrics`. |
 | PersistentVolumeClaim | `data-thoth-0` | The data directory, `/var/lib/thoth/data`. From the cluster's default StorageClass unless you name one. |
+
+## Why a pod waits 5 seconds to stop
+
+When a pod is deleted, by an update, a restart or a node drain, Kubernetes takes it out of the
+Services' endpoints and stops its containers at the same time. Each node's kube-proxy drops the pod
+a moment later. Until then it can still send a new connection to the pod's address, and once the
+pod's network is gone that connection gets no answer and no refusal: the client waits for its own
+timeout (`thoth-ng-5jsm.3`). On kind, without the hook, 16 searches of about 2,150 waited so
+during 9 pod restarts, in windows up to 0.7 s long (Tested, below).
+
+So the thoth container has a `preStop` hook, `sleep 5`, and the Server gets SIGTERM only after
+it: it keeps taking requests for those 5 seconds, by which time the endpoints have dropped the
+pod, then stops as before. The 5 seconds count in `terminationGracePeriodSeconds` (60): the hook,
+then up to `server.request_deadline` (30 s) of requests in flight, then the Shards' close.
+
+- **A rollout takes 5 seconds longer per pod**: 32 seconds for the `cluster/` overlay's three
+  pods on kind, against 18 without the hook.
+- **Raise the sleep** where the endpoints take longer to reach every client, as behind a cloud
+  load balancer or in a cluster with many Services; keep it and `server.request_deadline` under
+  the grace period.
+- **With one replica** the pod is the Service's last endpoint, and Kubernetes keeps sending it
+  connections while it stops: the Server answers them through the hook, and for a fraction of a
+  second after it exits a connection can still wait (on kind, at 10 searches a second, 1 or 2
+  searches a restart, against 9 or 10 without the hook). Give clients a connect timeout of a
+  second or two, and retry. A cluster's rollout always leaves ready pods, which kube-proxy sends
+  every connection to instead.
 
 ## Deploy
 
@@ -266,7 +293,8 @@ name to finish the join.
   Leader to send it what it missed, then starts on the Catalog it holds. Every pod at once, as
   after an outage, comes back the same way: they start together and elect a Leader.
 - **An update** (a new config, key file or image) replaces the pods one at a time, the highest
-  ordinal first, each once the one before is ready. Each pod's Shards are unavailable while it
+  ordinal first, each once the one before is ready, each serving 5 seconds more before it stops
+  (Why a pod waits 5 seconds to stop, above). Each pod's Shards are unavailable while it
   restarts: about 5 seconds a pod on kind with little data (Tested, below), longer with more
   Shards to open.
 - **Moves and an upgrade.** Finish or cancel the Moves under way (`GET /cluster/placement`,
@@ -450,6 +478,39 @@ StorageClass, or delete only the StatefulSet and Services.
 Not included: an Ingress, backups, and for the base a NetworkPolicy and a PodDisruptionBudget
 (with one replica it would only block node drains); the `cluster/` overlay has both.
 
+## Tested (2026-12-10): the preStop hook on kind
+
+kind v0.30 (Kubernetes 1.34, kube-proxy in iptables mode, three workers), image `20dba8b`
+(v0.0.3), the `cluster/` overlay under a test overlay with smaller sizes, then `small/`. A
+client pod searched through the `thoth` Service 10 times a second, each search on a new
+connection, with a 35-second timeout, past the request deadline. Each side had 9 pod restarts
+of the cluster (`kubectl rollout restart`, or one pod deleted at a time) and 2 or 3 restarts of
+the single Server:
+
+| Searches through the Service | Without the hook | With it |
+|---|---|---|
+| Cluster: sent | 2,151 | 2,387 |
+| answered 200 / 503 / 429 | 1,533 / 390 / 205 | 1,972 / 267 / 148 |
+| refused / timed out | 7 / 16 | 0 / 0 |
+| A rollout of the three pods | 18 s | 32 s |
+| One Server: sent, restarts | 939, 2 | 1,550, 3 |
+| refused / timed out | 20 / 19 | 30 / 4 |
+| A rollout of the pod | 3 s | 7 to 8 s |
+
+- **With the hook** no search through the cluster waited for its timeout; each got 200, or 503
+  while the Shards of the pod restarting were down. The single Server answered through the
+  hook; a search sent as it exited could still wait (Why a pod waits 5 seconds to stop, above).
+  So could one sent as all three pods of the cluster exited at once, deleted together: 12.
+- **With or without it**, in 2 runs of 3 a search through a Node calling the Node just stopped
+  waited up to 27 s, nine tenths of the request deadline, and was answered 503: the Node's call
+  to the stopped Node's address went unanswered, with no refusal. Those searches filled the
+  Node's search cap meanwhile, so it answered 429. The hook does not change this: the Nodes
+  reach each other at their pods' names, not through a Service. Fixed since (`thoth-ng-5jsm.4`):
+  a connection to another Node not made within 2 seconds is given up. Run again on kind with
+  the fix (3 restarts, 3 deletes one pod at a time, one delete of all three): no call between
+  Nodes took over 2.0 s, the searches that waited on one, up to 7 a run, were answered 503 within
+  2.0 s, and no search was answered 429.
+
 ## Tested (2026-12-10): upgrading a cluster on kind from v0.0.2 to v0.0.3
 
 kind (one arm64 node per worker, three workers), v0.0.2's `cluster/` overlay with its image
@@ -460,7 +521,7 @@ of 3 Shards, one per Node, held 300 documents:
   raised the level to 0.0.3 by itself. Searches through the `thoth` Service all along: the same
   top 5 before, during and after, or 503 `shard_unavailable` while the pod holding a Shard
   restarted. About once a pod, a search sent as the pod was deleted waited for the client's
-  timeout instead (`thoth-ng-5jsm.3`).
+  timeout instead (`thoth-ng-5jsm.3`), which the `preStop` hook since added prevents (above).
 - **With `raise_cluster_level: manual`** in the same apply as the image, the level stayed
   `null`, `level_due` `0.0.3`. v0.0.2's manifests applied then set every pod back on v0.0.2,
   keeping a document written on 0.0.3. Upgraded again, `POST /cluster/level` through a pod that
