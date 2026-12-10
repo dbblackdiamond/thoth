@@ -2,14 +2,16 @@
 //! (clustering design section 4). A call is `POST /` over HTTP/2 without TLS (h2c), its body
 //! the request's CBOR and the answer's. It carries the cluster key as
 //! `Authorization: Bearer <key>`, and the listener answers one without it, or with another, 401
-//! before it reads the body. The client keeps one connection per Node, each call a stream on it;
-//! a call over a new connection ([`Transport::call_fresh`]) makes one of its own, closed once
-//! answered. A call fails unreachable only when no connection to the Node can be made; once one
-//! is, a status other than 200 or 401, a late answer or a failed one is unanswered. Every call
-//! runs on the runtime the Node's side was made on, whichever runtime its caller runs on: a
-//! connection's socket and task live on the runtime that opened it, and one driven only while
-//! its thread waits on a call, as the Codebook thread's, would leave the connection kept to that
-//! Node unserved between two of its calls, every other call on it waiting (thoth-ng-yyyx.67).
+//! before it reads the body. The client keeps one connection per Node, each call a stream on it,
+//! closed when it stops answering pings; a call over a new connection ([`Transport::call_fresh`])
+//! makes one of its own, closed once answered. A call fails unreachable only when no connection
+//! to the Node can be made, within `CONNECT_TIMEOUT`; once one is, a status other than 200 or
+//! 401, a late answer or a failed one, as on a connection closed for a ping it did not answer,
+//! is unanswered. Every call runs on the runtime the Node's side was made on, whichever runtime
+//! its caller runs on: a connection's socket and task live on the runtime that opened it, and
+//! one driven only while its thread waits on a call, as the Codebook thread's, would leave the
+//! connection kept to that Node unserved between two of its calls, every other call on it
+//! waiting (thoth-ng-yyyx.67).
 use super::{Answer, CallError, Handler, Network, Transport};
 use axum::body::Bytes;
 use axum::extract::{Request, State};
@@ -21,7 +23,7 @@ use axum::Router;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -31,6 +33,22 @@ use tokio::runtime::Handle;
 
 /// The largest request the listener reads: a shard op's append carries up to a batch's bytes.
 pub const MAX_MESSAGE_BYTES: usize = 2 * MAX_BATCH_BYTES;
+
+/// How long a connection to another Node may take to be made, past which the call is
+/// unreachable: under a millisecond within a cluster, and 2 seconds leave room for one lost SYN,
+/// sent again after a second. Without it a call to the old address of a pod gone, which nothing
+/// answers, waited until nine tenths of the request deadline (thoth-ng-5jsm.4).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A connection to another Node that has read nothing for this long, idle or not, is pinged.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// A ping not answered within this closes its connection, every call on it unanswered: a Node
+/// gone without closing its connections, or a listener that takes a connection and never speaks
+/// HTTP/2, is found within 7 seconds of its last frame, not left to the request deadline. Over
+/// 13 times the 375 ms a Raft append already waits for the same Node's answer, so that a Node
+/// only loaded is not taken for one gone.
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A Node's side of the network between Nodes over HTTP/2: the handler its cluster listener
 /// serves, and the client its calls go through. Both hold the cluster key.
@@ -59,8 +77,13 @@ impl Http2 {
             .map_err(|_| "the cluster key holds a character a header cannot carry")?;
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         let client = Client::builder(TokioExecutor::new())
             .http2_only(true)
+            .timer(TokioTimer::new())
+            .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
+            .http2_keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
             .build(connector);
         Ok(Arc::new(Self {
             key: blake3::hash(key.as_bytes()),
