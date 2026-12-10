@@ -4,11 +4,13 @@
 //! in `tests/fixtures/v0.0.2`. Each test reads its files back and compares what it decodes with
 //! the values below. A later release keeps the files unchanged, and these values as they are,
 //! its new fields at their defaults: so it proves it still reads what a Node of v0.0.2 sends and
-//! leaves behind. It adds a directory of its own for its own encodings.
+//! leaves behind. It adds a directory of its own for its own encodings: `tests/fixtures/v0.0.3`
+//! holds what 0.0.3 adds, the change that raises the cluster level and a Catalog holding one.
 //!
 //! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
-//! values until v0.0.2 shipped. It now fails, writing nothing: a released version's fixtures are
-//! frozen, and a new release writes a directory of its own.
+//! values until v0.0.2 shipped, and `THOTH_WRITE_FIXTURES=0.0.3` wrote 0.0.3's until it shipped.
+//! Both now fail, writing nothing: a released version's fixtures are frozen, and a new release
+//! writes a directory of its own (`tests/fixtures/v0.0.4` for stage 2's encodings).
 use crate::catalog::join::Joining;
 use crate::catalog::*;
 use crate::coordinator::ApiError;
@@ -56,13 +58,18 @@ use uuid::Uuid;
 /// Where v0.0.2's fixtures are, under the crate.
 const FIXTURES: &str = "tests/fixtures/v0.0.2";
 
-/// Every file of [`FIXTURES`], each read by a test below.
-const FILES: [&str; 11] = [
+/// Every file of [`FIXTURES`], each read by a test below but `directories/*`, which
+/// thoth-engine's `tests/shard_copy.rs` reads, beside the history that makes them.
+const FILES: [&str; 15] = [
+    "MANIFEST-000012",
     "data/join",
     "data/node-id",
     "data/raft-log",
     "data/raft-snapshot",
     "definition-ids.cbor",
+    "directories/ops.hex",
+    "directories/pk.hex",
+    "directories/vis.hex",
     "file-copy.cbor",
     "raft-answers.cbor",
     "raft-messages.cbor",
@@ -71,8 +78,33 @@ const FILES: [&str; 11] = [
     "transport-refusal.cbor",
 ];
 
+/// Where 0.0.3's own fixtures are, under the crate: the encodings it adds to v0.0.2's, by the
+/// same rules. `THOTH_WRITE_FIXTURES=0.0.3 cargo test -p thoth-server --lib compat` wrote them
+/// from the values below until 0.0.3 shipped: they are frozen as v0.0.2's are, and
+/// [`writing_0_0_3`] refuses as [`writing`] does.
+const FIXTURES_0_0_3: &str = "tests/fixtures/v0.0.3";
+
+/// Every file of [`FIXTURES_0_0_3`], each read by a test below.
+const FILES_0_0_3: [&str; 3] = ["api-errors.cbor", "data/raft-log", "data/raft-snapshot"];
+
 fn dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURES)
+    fixtures(FIXTURES)
+}
+
+fn fixtures(of: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(of)
+}
+
+/// Whether to write 0.0.3's fixtures rather than read them: never, since 0.0.3 is released.
+fn writing_0_0_3() -> bool {
+    let asked = std::env::var_os("THOTH_WRITE_FIXTURES").is_some_and(|v| v == "0.0.3");
+    // 0.0.3 shipped (tag v0.0.3): a Node of it may run, so the files it reads back are frozen.
+    assert!(
+        !asked,
+        "THOTH_WRITE_FIXTURES refused: {FIXTURES_0_0_3} holds 0.0.3's fixtures, released and \
+         frozen; a new release adds a directory of its own (clustering design section 13.5)"
+    );
+    asked
 }
 
 /// Whether to write the fixtures rather than read them: never, since v0.0.2 is released.
@@ -99,9 +131,19 @@ fn cbor(v: &impl Serialize) -> Vec<u8> {
 
 /// Reads `name`, a message as a Node sends it, and checks it decodes to `expected`.
 fn message<T: Serialize + DeserializeOwned>(name: &str, expected: &T) {
-    let path = dir().join(name);
-    if writing() {
-        std::fs::create_dir_all(dir()).unwrap();
+    message_in(&dir(), writing(), name, expected)
+}
+
+/// [`message`], of the fixtures in `fixtures`, written first when `write`.
+fn message_in<T: Serialize + DeserializeOwned>(
+    fixtures: &std::path::Path,
+    write: bool,
+    name: &str,
+    expected: &T,
+) {
+    let path = fixtures.join(name);
+    if write {
+        std::fs::create_dir_all(fixtures).unwrap();
         std::fs::write(&path, cbor(expected)).unwrap();
     }
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -112,8 +154,18 @@ fn message<T: Serialize + DeserializeOwned>(name: &str, expected: &T) {
 /// Reads `name`, a file of a data directory, through the Node's own read of it, and checks it
 /// decodes to `expected`.
 fn file<T: Serialize + DeserializeOwned>(name: &str, expected: &T) {
-    let data = dir().join("data");
-    if writing() {
+    file_in(&dir(), writing(), name, expected)
+}
+
+/// [`file`], of the fixtures in `fixtures`, written first when `write`.
+fn file_in<T: Serialize + DeserializeOwned>(
+    fixtures: &std::path::Path,
+    write: bool,
+    name: &str,
+    expected: &T,
+) {
+    let data = fixtures.join("data");
+    if write {
         std::fs::create_dir_all(&data).unwrap();
         raft::save(&RealFs, &data, (name, "fixture"), expected).unwrap();
     }
@@ -352,6 +404,8 @@ fn catalog() -> Catalog {
         voter_count: 3,
         removed: BTreeSet::from([node(5)]),
         moves_between: BTreeSet::from([["0.0.2".into(), "0.0.3".into()]]),
+        // v0.0.2 holds no cluster level.
+        level: None,
         collections: vec![collection(), dropping()],
     }
 }
@@ -443,6 +497,73 @@ fn changes() -> Vec<Change> {
             releases: ["0.0.2".into(), "0.0.3".into()],
         },
     ]
+}
+
+/// The Catalog changes 0.0.3 adds to v0.0.2's.
+fn changes_0_0_3() -> Vec<Change> {
+    vec![Change::RaiseLevel {
+        level: Level(0, 0, 3),
+    }]
+}
+
+/// Never called: it compiles only while it names every `Change`. A new variant fails to compile
+/// here: add a value of it to the changes of the release that adds it (a `changes_0_0_4` in
+/// `tests/fixtures/v0.0.4` for stage 2's, [`changes_0_0_3`] being frozen), then name it below
+/// that release's line.
+#[allow(dead_code)]
+fn every_change_has_a_fixture(change: &Change) {
+    match change {
+        // In [`changes`], v0.0.2's, frozen.
+        Change::Create { .. }
+        | Change::Alter { .. }
+        | Change::Drop(_)
+        | Change::Remove(_)
+        | Change::Dropped { .. }
+        | Change::FieldDictionary { .. }
+        | Change::VoterCount(_)
+        | Change::Drain { .. }
+        | Change::IndexesActive { .. }
+        | Change::StartMove { .. }
+        | Change::Codebook { .. }
+        | Change::MoveBootstrapped { .. }
+        | Change::MoveHandedOver { .. }
+        | Change::MoveRetired { .. }
+        | Change::AbortMove { .. }
+        | Change::PromoteMove { .. }
+        | Change::ResetShard { .. }
+        | Change::AllowMovesBetween { .. } => {}
+        // In [`changes_0_0_3`].
+        Change::RaiseLevel { .. } => {}
+    }
+}
+
+/// A `raft-log` holding each of [`changes_0_0_3`].
+fn log_0_0_3() -> Log {
+    let entry = |(i, change)| EntryOf::<Types> {
+        log_id: log_id(4, 60 + i as u64),
+        payload: EntryPayload::Normal(change),
+    };
+    Log {
+        vote: Some(VoteOf::<Types>::new_committed(4, id(1))),
+        purged: Some(log_id(3, 59)),
+        entries: (changes_0_0_3().into_iter().enumerate())
+            .map(entry)
+            .map(|e| (e.log_id.index(), e))
+            .collect(),
+    }
+}
+
+/// [`applied`] once every Node runs 0.0.3 and the Leader raised the cluster level.
+fn applied_0_0_3() -> Applied {
+    let mut catalog = catalog();
+    for node in catalog.nodes.values_mut() {
+        node.addr.release = Some("0.0.3".into());
+    }
+    catalog.level = Some(Level(0, 0, 3));
+    Applied {
+        catalog: Arc::new(catalog),
+        ..applied()
+    }
 }
 
 /// A log entry of each kind, every change among them, from index `first`.
@@ -1143,21 +1264,26 @@ fn file_copy() -> FileCopy {
 
 #[test]
 fn every_fixture_file_is_read_by_a_test() {
-    if writing() {
+    if writing() || writing_0_0_3() {
         return; // The other tests write them meanwhile.
     }
-    let mut found = Vec::new();
-    for entry in walk(&dir()) {
-        let name = entry
-            .strip_prefix(dir())
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned();
-        found.push(name.replace('\\', "/"));
+    for (dir, files) in [
+        (dir(), &FILES[..]),
+        (fixtures(FIXTURES_0_0_3), &FILES_0_0_3[..]),
+    ] {
+        let mut found = Vec::new();
+        for entry in walk(&dir) {
+            let name = entry
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            found.push(name.replace('\\', "/"));
+        }
+        found.sort();
+        assert_eq!(found, files);
     }
-    found.sort();
-    assert_eq!(found, FILES);
 }
 
 fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -1186,6 +1312,43 @@ fn a_v0_0_2_data_directory_s_cluster_files_still_read() {
     file("raft-snapshot", &applied());
 }
 
+/// v0.0.2 holds no cluster level: its Catalog reads with none, under which no Node is refused
+/// for its release, no release's gate is open, and a Leader raises nothing while a Node of
+/// v0.0.2, which does not read the change, is recorded.
+#[test]
+fn a_v0_0_2_catalog_reads_with_no_cluster_level_and_refuses_no_node_for_its_release() {
+    let read: Option<Applied> = raft::load(&RealFs, &dir().join("data"), "raft-snapshot").unwrap();
+    let catalog = read.unwrap().catalog;
+    assert_eq!(catalog.level, None);
+    assert!(!catalog.at_least(Level::FIRST));
+    for release in [None, Some("0.0.1"), Some("0.0.2"), Some("not a version")] {
+        assert_eq!(catalog.refuses_release(node(9), release), None);
+    }
+    assert_eq!(catalog.level_due(RELEASE), None);
+}
+
+/// What 0.0.3 adds to a data directory's cluster files: the change that raises the cluster
+/// level, in a `raft-log`, and a Catalog holding a level, in a `raft-snapshot`.
+#[test]
+fn a_0_0_3_data_directory_s_cluster_files_still_read() {
+    let (fixtures, write) = (fixtures(FIXTURES_0_0_3), writing_0_0_3());
+    file_in(&fixtures, write, "raft-log", &log_0_0_3());
+    file_in(&fixtures, write, "raft-snapshot", &applied_0_0_3());
+}
+
+/// The refusal 0.0.3 adds: an operator's raise of the cluster level, refused. Answered on the
+/// admin listener and never sent to another Node, its encoding is frozen with 0.0.3's all the
+/// same.
+#[test]
+fn a_0_0_3_refusal_still_decodes() {
+    let refusals = [ApiError::LevelRefused(format!(
+        "Node {} runs release 0.0.2, earlier than 0.0.3: the cluster level is not raised to 0.0.3",
+        node(2)
+    ))];
+    let (fixtures, write) = (fixtures(FIXTURES_0_0_3), writing_0_0_3());
+    message_in(&fixtures, write, "api-errors.cbor", &refusals);
+}
+
 #[test]
 fn v0_0_2_s_raft_messages_and_their_answers_still_decode() {
     message("raft-messages.cbor", &raft_messages());
@@ -1199,6 +1362,19 @@ fn v0_0_2_s_raft_messages_and_their_answers_still_decode() {
 fn v0_0_2_s_shard_ops_and_their_answers_still_decode() {
     message("shard-requests.cbor", &shard_requests());
     message("shard-responses.cbor", &shard_responses());
+}
+
+/// A `MANIFEST` file as v0.0.2 writes it, [`manifest`] after its header: `THMF`, version 1, a
+/// reserved u16, the body's length and its CRC-32C. Written the same while the header's
+/// version is 1 and the body's encoding is ciborium's.
+#[test]
+fn v0_0_2_s_manifest_file_still_reads_and_is_written_the_same() {
+    let name = "MANIFEST-000012";
+    let bytes = std::fs::read(dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let read = Manifest::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(value(&read), value(&manifest()), "{name}");
+    assert_eq!(bytes[..8], *b"THMF\x01\x00\x00\x00", "{name}");
+    assert!(manifest().encode() == bytes, "{name}");
 }
 
 #[test]
@@ -1278,6 +1454,15 @@ fn a_later_release_s_messages_and_files_with_fields_this_one_does_not_know_still
         "an allowance of Moves",
         &allow,
         &["Change/change/AllowMovesBetween"],
+    );
+    let raise = Message::Change {
+        from: id(2),
+        change: changes_0_0_3().pop().unwrap(),
+    };
+    tolerates(
+        "a raise of the cluster level",
+        &raise,
+        &["Change/change/RaiseLevel"],
     );
     tolerates("an unseat", unseat, &["Unseat", "Unseat/unseat"]);
     tolerates("a promise", promise, &["Promise", "Promise/ask"]);

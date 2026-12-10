@@ -558,7 +558,9 @@ impl Manifest {
         self.packs.get(i).filter(|p| p.first_seq <= seq)
     }
 
-    fn encode(&self) -> Vec<u8> {
+    /// Its `MANIFEST-{id}` file's bytes: the header, then the CBOR body. Public for the golden
+    /// fixtures of a release (thoth-server's `compat.rs`).
+    pub fn encode(&self) -> Vec<u8> {
         let mut body = Vec::new();
         ciborium::into_writer(self, &mut body).expect("a manifest always encodes");
         let len = (body.len() as u32).to_le_bytes();
@@ -573,7 +575,8 @@ impl Manifest {
         out
     }
 
-    fn decode(buf: &[u8]) -> Result<Self, String> {
+    /// A `MANIFEST-{id}` file's manifest, its header and CRC verified.
+    pub fn decode(buf: &[u8]) -> Result<Self, String> {
         if buf.len() < HEADER_LEN {
             return Err("shorter than the manifest header".into());
         }

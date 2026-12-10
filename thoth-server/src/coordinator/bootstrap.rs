@@ -18,14 +18,16 @@
 //! the destination. Then one Catalog change ([`Change::MoveBootstrapped`]) moves the Move on to
 //! its catch-up, and the destination's reconcile opens the Replica, a Secondary Replica no
 //! request is routed to. The source keeps answering throughout, writes included, and nothing
-//! waits on the destination. A step that fails is begun again; a cut leaves a marked directory, which the
+//! waits on the destination. While the Move's releases refuse it ([`waits_for_release`]), the
+//! source refuses the export and its parts, and the Move waits at its bootstrap, as at its
+//! hand-over (`thoth-ng-yyyx.137`). A step that fails is begun again; a cut leaves a marked directory, which the
 //! next import clears, or a whole one, which the restart records and opens. The same thread then
 //! hands the Shard over (`hand_over.rs`).
 //!
 //! [`ShardRequest::ExportShard`]: crate::shard_service::ShardRequest::ExportShard
 //! [`ShardRequest::ExportPart`]: crate::shard_service::ShardRequest::ExportPart
 //! [`Offers`]: crate::file_copy::Offers
-use super::hand_over::listed_to;
+use super::hand_over::{listed_to, waits_for_release};
 use super::route::locate;
 use super::{lock, ApiError, Coordinator, MoveClaim};
 use crate::catalog::{Catalog, Change, CollectionState, Move, MoveStep};
@@ -82,7 +84,8 @@ fn names(fs: &dyn Fs, dir: &Path) -> Result<Vec<String>, FsError> {
 impl Coordinator {
     /// Shard `identity` as the source of Move `move_id` holds it, and the holder of the Move's
     /// pin. Refused naming this Node's Catalog version unless it lists the Move from here at its
-    /// bootstrap, and 503 until this Node's reconcile holds the Move's pin.
+    /// bootstrap; [`ApiError::MoveRefused`] while the Move's releases refuse it
+    /// ([`waits_for_release`]); and 503 until this Node's reconcile holds the Move's pin.
     fn source_of(
         &self,
         identity: ShardIdentity,
@@ -94,7 +97,11 @@ impl Coordinator {
         let m = (c.shards[at].moving.as_ref()).filter(|m| {
             m.id == move_id && m.source == self.node_id() && m.step == MoveStep::Bootstrap
         });
-        let holder = m.ok_or_else(misrouted)?.holder();
+        let m = m.ok_or_else(misrouted)?;
+        if let Some(why) = waits_for_release(&catalog, m, self.release()) {
+            return Err(ApiError::MoveRefused(why));
+        }
+        let holder = m.holder();
         let host = self.service.shard(identity)?;
         let held = (host.shard.retention_pins().iter()).any(|p| p.holder == holder);
         match held {
@@ -263,6 +270,7 @@ impl Coordinator {
                         shard: s.shard_id,
                         progress: 0,
                         appended_at_ms: None,
+                        waiting: None,
                         pace: Arc::new(Pace::new(self.server.move_bytes_per_second)),
                     };
                     running.insert(m.id, claim);
@@ -284,10 +292,22 @@ impl Coordinator {
     }
 
     /// Records that Move `move_id` went on here: its export answered, a keyspace loaded, a file
-    /// copied, a step taken, a look while its Replica, caught up, waits to lead.
+    /// copied, a step taken, a look while its Replica, caught up, waits to lead. It waits for
+    /// its Nodes' releases no more ([`Self::waits`]).
     pub(super) fn progressed(&self, move_id: u64) {
         if let Some(claim) = lock(&self.bootstraps).get_mut(&move_id) {
             claim.progress += 1;
+            claim.waiting = None;
+        }
+    }
+
+    /// Records that Move `move_id` waits here for its Nodes' releases, `why`, which the
+    /// Placement listing gives as its `waiting` until it goes on: a look, raising its progress
+    /// as each look of its hand-over does, so the Leader does not abandon it (`thoth-ng-yyyx.137`).
+    pub(super) fn waits(&self, move_id: u64, why: &str) {
+        if let Some(claim) = lock(&self.bootstraps).get_mut(&move_id) {
+            claim.progress += 1;
+            claim.waiting = Some(why.to_owned());
         }
     }
 
@@ -347,12 +367,18 @@ impl Coordinator {
 
     /// One attempt at Move `m`'s bootstrap of Shard `shard` of Collection `id` here: copies the
     /// Shard unless its directory holds a finished import, then records it, unless the Move is
-    /// no longer listed at its bootstrap.
-    pub(super) fn bootstrap_once(&self, id: Uuid, shard: u32, m: &Move) -> Result<(), String> {
+    /// no longer listed at its bootstrap. Why it waits, if the source refuses its export for
+    /// the Move's releases.
+    pub(super) fn bootstrap_once(
+        &self,
+        id: Uuid,
+        shard: u32,
+        m: &Move,
+    ) -> Result<Option<String>, String> {
         let catalog = self.catalog.snapshot();
         let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
         let Some((c, at, MoveStep::Bootstrap)) = listed else {
-            return Ok(());
+            return Ok(None);
         };
         let (fs, root, identity) = (&*self.fs, self.shard_root(id, shard), c.identity(at));
         // Only an import writes there while the Move is at its bootstrap, its marker first; a
@@ -360,7 +386,9 @@ impl Coordinator {
         let held = names(fs, &root).map_err(|e| e.to_string())?;
         let retired = self.engine.retired(identity).map_err(|e| e.to_string())?;
         if held.is_empty() || retired || importing(fs, &root).map_err(|e| e.to_string())? {
-            self.copy_shard(&catalog, identity, &root, m)?;
+            if let Some(why) = self.copy_shard(&catalog, identity, &root, m)? {
+                return Ok(Some(why));
+            }
             self.appended(m.id);
         }
         let _change = lock(&self.changes);
@@ -370,17 +398,20 @@ impl Coordinator {
             move_id: m.id,
         };
         // Its reconcile opens the Replica, once the Catalog places it here.
-        (self.move_on(change)).map_err(|e| format!("recording the copy: {e}"))
+        let recorded = self.move_on(change).map(|()| None);
+        recorded.map_err(|e| format!("recording the copy: {e}"))
     }
 
-    /// Imports Shard `identity` at `root` from the export of Move `m`'s source.
+    /// Imports Shard `identity` at `root` from the export of Move `m`'s source; why it waits,
+    /// copying nothing, if the source refuses the export for the Move's releases
+    /// ([`waits_for_release`]).
     fn copy_shard(
         &self,
         catalog: &Catalog,
         identity: ShardIdentity,
         root: &Path,
         m: &Move,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let source = source_address(catalog, m)?;
         let transport = Arc::clone(&self.transport);
         // A worker of its own, so that the next part of a keyspace is fetched while one loads.
@@ -395,6 +426,9 @@ impl Coordinator {
             tokio::time::timeout(EXPORT_WAIT, client.export(identity, m.id)).await
         });
         let exported = exported.map_err(|_| format!("no export within {EXPORT_WAIT:?}"))?;
+        if let Err(ApiError::MoveRefused(why)) = exported {
+            return Ok(Some(why));
+        }
         self.progressed(m.id);
         let ShardExported {
             manifest,
@@ -484,7 +518,7 @@ impl Coordinator {
             log_s = (started.elapsed() - copied).as_secs_f64(),
             "a Move's copy of a Shard is made here"
         );
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -659,7 +693,7 @@ pub(super) fn move_here(this: Weak<Coordinator>, id: Uuid, shard: u32, m: Move) 
             }
             Ok(Some(why)) => {
                 if waits.as_ref() != Some(&why) {
-                    tracing::info!(collection_id = %id, shard, move_id = m.id, why, "a Move's hand-over waits");
+                    tracing::info!(collection_id = %id, shard, move_id = m.id, why, "a Move waits");
                 }
                 (FIRST_WAIT, Some(why))
             }

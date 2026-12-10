@@ -125,6 +125,7 @@ impl Node {
             log,
             Arc::clone(&applied),
             reconciled,
+            Arc::new(|_| {}),
         );
         network.serve(&name, handler);
         self.up = Some(Up {

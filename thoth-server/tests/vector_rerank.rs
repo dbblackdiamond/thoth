@@ -100,14 +100,17 @@ fn a_search_of_several_shards_reranks_its_best_candidates_once() {
         let cap = top_k as u64 * u64::from(RERANK_FACTOR);
         // Until the trainer's Codebook is installed and every Segment has lists, some
         // candidates are exact; reranked per Shard, four Shards would rerank four times `cap`.
-        // The deletes are searched once indexed.
+        // The deletes are searched once indexed and visible: until each Shard's visibility
+        // catches up with its log, a deleted document still ranks (thoth-ng-yyyx.133).
         let started = Instant::now();
         for name in ["one", "many"] {
             loop {
                 let (found, count) =
                     search(name, json!({ "vector": vector, "top_k": top_k })).await;
-                let indexed = (found["freshness"].as_array().unwrap().iter())
-                    .all(|f| f["indexed_seq"] == f["committed_seq"]);
+                let indexed = (found["freshness"].as_array().unwrap().iter()).all(|f| {
+                    f["indexed_seq"] == f["committed_seq"]
+                        && f["visibility_seq"].as_u64() >= f["committed_seq"].as_u64()
+                });
                 if count >= cap && indexed {
                     break;
                 }

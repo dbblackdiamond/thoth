@@ -1,6 +1,7 @@
 # Run by each pod's `join` container (statefulset.yaml; docs/operations/kubernetes.md, "How a pod joins").
 # Once this pod's Server has started, it makes the Node a member of the cluster. A new Server's
-# Catalog is at version 0; a join, a create or any other change moves it on.
+# Catalog is at version 0; a join, a create or any other change moves it on, but not its own new
+# address or release, so a pod upgraded before its join ran still joins.
 # - A Node past version 0 does nothing: a member restarted on its volume rejoins by itself,
 #   whichever pods are up, and a Server of the base keeps its Collections as the first Node.
 # - Pod 0 starts a new cluster when no ready pod answers past version 0 (thoth-admin).

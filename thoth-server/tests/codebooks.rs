@@ -1059,6 +1059,18 @@ fn a_trainer_lost_before_its_first_codebook_is_stood_in_for_by_the_next_shard_s_
     let at = (nodes.iter()).position(|n| n.coordinator.node_id() == trainer);
     stop(nodes.remove(at.unwrap()));
     network.stop(&trainer.to_string());
+    // Until the Leader counts the trainer down, and it alone, before any Node holds vectors to
+    // stand in with: a Leader just elected counts down each Node it has not heard from yet, so
+    // the last Shard's Node, leading, would stand in for the next Shard's.
+    let start = Instant::now();
+    let only_trainer = Some(std::collections::BTreeSet::from([trainer]));
+    while runtime().block_on(nodes[0].coordinator.down()) != only_trainer {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "trainer not counted down"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let counts: Vec<usize> = (0..3).map(|at| if at == lowest { 0 } else { 30 }).collect();
     let mut rng = Rng::new(53);
     let vector = |_: usize| -> Vec<f32> { (0..DIMS).map(|_| noise(&mut rng, 10.0)).collect() };
