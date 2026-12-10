@@ -55,6 +55,12 @@ pub(crate) enum Message {
         replica: ReplicaState,
         reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
     },
+    /// Under an outside commit, commit the durable Batches through `through`, once every Batch
+    /// queued before it is decided; replies with the committed Seq (CL6).
+    Commit {
+        through: u64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
+    },
 }
 
 pub(crate) struct Writer {
@@ -87,6 +93,10 @@ pub(crate) struct Writer {
     /// The idle flush ran and its memtables' release waits for the flushes to land.
     releasing: bool,
     failure: Option<Arc<LogError>>,
+    /// Under an outside commit, the durable Batches past the committed Seq, in Seq order, with
+    /// their Acks and commit times: the directories take them, and their callers hear, only
+    /// once committed (CL6).
+    uncommitted: Vec<(Prepared, Ack, u64)>,
 }
 
 impl Writer {
@@ -101,6 +111,25 @@ impl Writer {
     ) -> Result<Self, LogError> {
         let now = shared.clock.now_ms();
         let replica = shared.replica();
+        let mut uncommitted = Vec::new();
+        if replica.outside_commit {
+            for p in super::uncommitted(&shared)? {
+                let (first_seq, at) = p.shipped.expect("read from the log, with its Seq");
+                let last_seq = first_seq + p.frame_lens.len() as u64 + 1;
+                let p = Prepared {
+                    frames: Vec::new(),
+                    ..p
+                };
+                uncommitted.push((
+                    p,
+                    Ack {
+                        first_seq,
+                        last_seq,
+                    },
+                    at,
+                ));
+            }
+        }
         let empty = recovered.committed_len == FileHeader::LEN as u64;
         metrics.active_bytes.set(recovered.committed_len as f64);
         let (seal_tx, jobs) = mpsc::channel();
@@ -135,6 +164,7 @@ impl Writer {
             quiet: ((0, 0), None),
             releasing: false,
             failure: None,
+            uncommitted,
         };
         // A log rotated before the crash whose Pack was not published: seal it again.
         if let Some(s) = sealing {
@@ -187,6 +217,10 @@ impl Writer {
                                 self.commit_group(std::mem::take(&mut group));
                                 let _ = reply.send(self.change_role(replica));
                             }
+                            Message::Commit { through, reply } => {
+                                self.commit_group(std::mem::take(&mut group));
+                                let _ = reply.send(self.commit_through(through));
+                            }
                             other => requests.push(other),
                         }
                     }
@@ -236,10 +270,17 @@ impl Writer {
                 return reply_err(request, self.stopped().expect("just failed"));
             }
         }
+        // A reservation seals the active log, which may hold only committed Batches (CL6); one
+        // parked until the outside commits could hold a closing Shard forever.
+        if matches!(request, Message::Reserve { .. }) && !self.uncommitted.is_empty() {
+            let refused = "the active log holds Batches past the committed Seq".to_string();
+            return reply_err(request, LogError::CompactionRefused(refused));
+        }
         let waits = match &request {
-            Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
-                unreachable!("served by `serve`")
-            }
+            Message::Batch(_)
+            | Message::Ship { .. }
+            | Message::Replica { .. }
+            | Message::Commit { .. } => unreachable!("served by `serve`"),
             Message::Reserve { .. } => self.sealing && !self.active_empty(),
             Message::Settle { .. } => self.sealing,
         };
@@ -258,9 +299,10 @@ impl Writer {
             Message::Settle { reply } => {
                 let _ = reply.send(Ok(()));
             }
-            Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
-                unreachable!("served by `serve`")
-            }
+            Message::Batch(_)
+            | Message::Ship { .. }
+            | Message::Replica { .. }
+            | Message::Commit { .. } => unreachable!("served by `serve`"),
         }
     }
 
@@ -274,14 +316,16 @@ impl Writer {
 
     /// The active log is full, or aged with no seal in flight. A log full again while the last
     /// seal runs is due too: its rotation waits for that seal (backpressure); one only aged
-    /// waits for the next tick instead.
+    /// waits for the next tick instead. Never while it holds a Batch past the committed Seq: a
+    /// Pack holds only committed Batches (CL6).
     fn rotation_due(&self) -> bool {
         let log = &self.config.log;
-        self.first_batch_at.is_some_and(|first| {
-            let aged =
-                self.shared.clock.now_ms().saturating_sub(first) >= log.seal_age.as_millis() as u64;
-            self.file.len() >= log.seal_size_bytes || (aged && !self.sealing)
-        })
+        self.uncommitted.is_empty()
+            && self.first_batch_at.is_some_and(|first| {
+                let aged = self.shared.clock.now_ms().saturating_sub(first)
+                    >= log.seal_age.as_millis() as u64;
+                self.file.len() >= log.seal_size_bytes || (aged && !self.sealing)
+            })
     }
 
     fn active_empty(&self) -> bool {
@@ -297,6 +341,11 @@ impl Writer {
         let stopped = self.stopped().expect("just failed");
         for request in std::mem::take(&mut self.parked) {
             reply_err(request, LogError::WriterStopped(stopped.to_string()));
+        }
+        // Nor would the Batches waiting to commit: durable, a reopen decides them (CL6).
+        let failed = AppendError::Failed(Arc::clone(self.failure.as_ref().unwrap()));
+        for (p, _, _) in std::mem::take(&mut self.uncommitted) {
+            self.shared.ops.resolve(&p.op_id, &Err(failed.clone()));
         }
     }
 
@@ -352,7 +401,13 @@ impl Writer {
     /// first, so the marker is the first Batch of its term.
     fn admit(&mut self, p: &Prepared) -> Result<(), AppendError> {
         if let Some(replica) = p.promotes {
-            self.take_role(replica)?;
+            // The marker commits as the Batches before it do: an outside commit changes with
+            // the role's own message (CL6).
+            let outside_commit = self.replica.outside_commit;
+            self.take_role(ReplicaState {
+                outside_commit,
+                ..replica
+            })?;
         }
         let current = self.replica.primary_term;
         match p.primary_term {
@@ -383,13 +438,61 @@ impl Writer {
     }
 
     /// A change of role, every Batch queued before it decided: replies with the last committed
-    /// Seq, past which a Secondary Replica's writer commits no Batch of its own (CL7).
+    /// Seq, past which a Secondary Replica's writer commits no Batch of its own (CL7); the last
+    /// durable one under an outside commit. Leaving an outside commit commits what is durable.
     fn change_role(&mut self, replica: ReplicaState) -> Result<u64, AppendError> {
         if let Some(e) = &self.failure {
             return Err(AppendError::Failed(Arc::clone(e)));
         }
         self.take_role(replica)?;
+        if !replica.outside_commit {
+            self.commit_through(u64::MAX)?;
+        }
         Ok(self.next_seq - 1)
+    }
+
+    /// Commits the durable Batches through `through`, the last whole one at or below it, and
+    /// replies with the committed Seq (CL6).
+    fn commit_through(&mut self, through: u64) -> Result<u64, AppendError> {
+        if let Some(e) = &self.failure {
+            return Err(AppendError::Failed(Arc::clone(e)));
+        }
+        let n = (self.uncommitted).partition_point(|(_, ack, _)| ack.last_seq <= through);
+        if n > 0 {
+            if let Err(e) = self.commit(n) {
+                self.fail(e);
+                return Err(AppendError::Failed(Arc::clone(
+                    self.failure.as_ref().unwrap(),
+                )));
+            }
+        }
+        Ok(self.shared.committed_seq())
+    }
+
+    /// Commits the first `n` uncommitted Batches. The manifest records the committed Seq before
+    /// anything consumes up to it, so a reopen never finds a consumer past it (CL6).
+    fn commit(&mut self, n: usize) -> Result<(), LogError> {
+        let seq = self.uncommitted[n - 1].1.last_seq;
+        self.shared.publish(ManifestDelta {
+            committed_seq: Some(seq),
+            ..Default::default()
+        })?;
+        (self
+            .shared
+            .committed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()))
+        .seq = seq;
+        let now = self.shared.clock.now_ms();
+        self.shared
+            .throttle
+            .note_commit(self.uncommitted[0].1.first_seq, now);
+        let batches = self.uncommitted[..n].iter().map(|(p, a, t)| (p, *a, *t));
+        self.record(batches, seq, &mut ShipTimes::default(), &mut Instant::now())?;
+        for (p, ack, _) in self.uncommitted.drain(..n) {
+            self.shared.ops.resolve(&p.op_id, &Ok(ack));
+        }
+        Ok(())
     }
 
     /// Appends shipped Batches as one group, unless the first is not the next Seq: nothing is
@@ -419,10 +522,12 @@ impl Writer {
         }
     }
 
-    /// Commits `group`, `times` taking where it spent them.
+    /// Commits `group`, `times` taking where it spent them, and returns its Acks. Under an
+    /// outside commit it only makes `group` durable, takes it to hold until it commits, and
+    /// returns none (CL6).
     fn write_group(
         &mut self,
-        group: &mut [Prepared],
+        group: &mut Vec<Prepared>,
         times: &mut ShipTimes,
     ) -> Result<Vec<Ack>, LogError> {
         let fs = &*self.shared.fs;
@@ -501,6 +606,7 @@ impl Writer {
 
         let committed = Committed {
             seq: self.next_seq - 1,
+            durable_seq: self.next_seq - 1,
             len: self.file.len(),
         };
         {
@@ -509,20 +615,62 @@ impl Writer {
                 index.note(seq, offset);
             }
         }
+        self.metrics.active_bytes.set(committed.len as f64);
+        if self.replica.outside_commit {
+            // Durable, and committed only once the outside says so (CL6).
+            let mut c = self
+                .shared
+                .committed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            (c.durable_seq, c.len) = (committed.seq, committed.len);
+            drop(c);
+            self.metrics.groups.increment(1);
+            self.metrics.group_batches.record(group.len() as f64);
+            for (p, ack) in group.drain(..).zip(acks) {
+                self.shared.ops.hold(&p.op_id, p.payload_hash);
+                let at = committed_at(&p);
+                let p = Prepared {
+                    frames: Vec::new(),
+                    ..p
+                };
+                self.uncommitted.push((p, ack, at));
+            }
+            return Ok(Vec::new());
+        }
         *self
             .shared
             .committed
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = committed;
-        self.metrics.active_bytes.set(committed.len as f64);
         self.shared.throttle.note_commit(acks[0].first_seq, now);
-        let outcomes: Vec<_> = group
+        times.pk = lap();
+        let batches = group
             .iter()
             .zip(&acks)
-            .map(|(p, ack)| (&p.op_id[..], p.payload_hash, *ack, committed_at(p)))
+            .map(|(p, a)| (p, *a, committed_at(p)));
+        self.record(batches, committed.seq, times, &mut at)?;
+        self.metrics.groups.increment(1);
+        self.metrics.group_batches.record(group.len() as f64);
+        Ok(acks)
+    }
+
+    /// Records committed `batches`, each with its Ack and commit time, in the Operation and PK
+    /// directories in one fjall batch with the applied Seq `seq` (L6, P1); `at` starts the lap
+    /// `times` takes next.
+    fn record<'a>(
+        &self,
+        batches: impl Iterator<Item = (&'a Prepared, Ack, u64)> + Clone,
+        seq: u64,
+        times: &mut ShipTimes,
+        at: &mut Instant,
+    ) -> Result<(), LogError> {
+        let mut lap = || std::mem::replace(at, Instant::now()).elapsed();
+        let outcomes: Vec<_> = (batches.clone())
+            .map(|(p, ack, committed_at)| (&p.op_id[..], p.payload_hash, ack, committed_at))
             .collect();
         let mut writes = PkWrites::new();
-        for (p, ack) in group.iter().zip(&acks) {
+        for (p, ack, _) in batches.clone() {
             for (i, pk, is_put) in &p.pk_writes {
                 let doc_key = DocKey {
                     origin_shard_id: self.header.origin_shard_id,
@@ -533,24 +681,22 @@ impl Writer {
             }
         }
         let (ops, pk, engine) = (&self.shared.ops, &self.shared.pk, &self.shared.engine);
-        times.pk = lap();
+        times.pk += lap();
         engine.wait_for_room()?;
         times.room = lap();
         let mut batch = ops.database().batch();
-        ops.stage(&mut batch, &outcomes, committed.seq);
+        ops.stage(&mut batch, &outcomes, seq);
         times.ops = lap();
-        let jobs = group.iter().flat_map(|p| &p.job_writes);
-        pk.stage(&mut batch, &mut writes, jobs, committed.seq)?;
+        let jobs = batches.flat_map(|(p, _, _)| &p.job_writes);
+        pk.stage(&mut batch, &mut writes, jobs, seq)?;
         times.pk += lap();
         ops.commit(batch)?;
         engine.note_batch();
-        pk.note_committed(committed.seq);
-        self.report_pk(committed.seq);
+        pk.note_committed(seq);
+        self.report_pk(seq);
         times.commit = lap();
-        fs.crash_point("commit.recorded")?;
-        self.metrics.groups.increment(1);
-        self.metrics.group_batches.record(group.len() as f64);
-        Ok(acks)
+        self.shared.fs.crash_point("commit.recorded")?;
+        Ok(())
     }
 
     /// The memtable and op cache pools, stall and frozen peak are engine-wide: every writer
@@ -690,6 +836,10 @@ impl Writer {
             self.wait_for_seal()?;
         }
         let committed = shared.committed();
+        debug_assert_eq!(
+            committed.seq, committed.durable_seq,
+            "a Pack holds only committed Batches"
+        );
         let first_reserved = self.header.pack_id + u64::from(!empty);
         let next = FileHeader {
             pack_id: first_reserved + reserve,
@@ -783,9 +933,10 @@ fn reply_err(request: Message, error: LogError) {
         Message::Settle { reply } => {
             let _ = reply.send(Err(error));
         }
-        Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
-            unreachable!("served by `serve`")
-        }
+        Message::Batch(_)
+        | Message::Ship { .. }
+        | Message::Replica { .. }
+        | Message::Commit { .. } => unreachable!("served by `serve`"),
     }
 }
 

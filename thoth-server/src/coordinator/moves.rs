@@ -137,6 +137,7 @@ impl Coordinator {
         let replica = (holds_primary(s, here) && !fenced).then(|| ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: s.primary_term.max(held.primary_term),
+            ..Default::default()
         });
         if let Some(replica) = replica.filter(|r| *r != held) {
             let set = block_on(shard.set_replica(replica));
@@ -737,6 +738,7 @@ mod tests {
         let frozen = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: 0,
+            ..Default::default()
         };
         block_on(other.shard.set_replica(frozen)).unwrap();
         let pinned = held(&source().shard);
@@ -1075,6 +1077,7 @@ mod tests {
         let secondary = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: term,
+            ..Default::default()
         };
         assert_eq!(replica.shard.replica(), secondary);
         assert_eq!(replica.shard.committed_seq(), source.shard.committed_seq());
@@ -1132,6 +1135,7 @@ mod tests {
         let primary = ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: term + 1,
+            ..Default::default()
         };
         rt.block_on(replica.shard.set_replica(primary)).unwrap();
         let wait = Duration::from_secs(5);
@@ -1302,6 +1306,7 @@ mod tests {
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: term + 1,
+            ..Default::default()
         };
         eventually("A hands the Shard over", || {
             (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
@@ -1401,6 +1406,7 @@ mod tests {
         let primary = ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: term + 1,
+            ..Default::default()
         };
         assert_eq!(replica.shard.replica(), primary);
         let records = replica.shard.ship_log(through + 1, u64::MAX).unwrap();
@@ -1529,6 +1535,7 @@ mod tests {
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: term + 1,
+            ..Default::default()
         };
         eventually("A hands the Shard over", || {
             (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
@@ -1654,6 +1661,7 @@ mod tests {
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: term + 1,
+            ..Default::default()
         };
         eventually("A hands the Shard over", || {
             (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
@@ -1861,6 +1869,7 @@ mod tests {
         let primary = ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term,
+            ..Default::default()
         };
         assert_eq!(shard.shard.replica(), primary, "{what}");
         assert!(shard.shard.retention_pins().is_empty(), "{what}");
@@ -2284,6 +2293,7 @@ mod tests {
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: c.shards[0].primary_term + 1,
+            ..Default::default()
         };
         eventually("A hands the Shard over", || {
             (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
@@ -2525,6 +2535,7 @@ mod tests {
         let primary = ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term,
+            ..Default::default()
         };
         assert_eq!(source.shard.replica(), primary, "{what}");
         assert!(source.shard.retention_pins().is_empty(), "{what}");
@@ -2625,6 +2636,7 @@ mod tests {
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: term + 1,
+            ..Default::default()
         };
         eventually("A hands the Shard over", || {
             (a.service.shard(identity)).is_ok_and(|s| s.shard.replica() == fence)
@@ -2855,6 +2867,7 @@ mod tests {
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: term + 1,
+            ..Default::default()
         };
         assert_eq!(a.service.shard(identity).unwrap().shard.replica(), fence);
         // A, the Leader, restarts abandoning a Move that makes no progress for 2 s, a clock it
@@ -3561,6 +3574,7 @@ mod tests {
         let primary = ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term,
+            ..Default::default()
         };
         let identity = c.identity(0);
         eventually(what, || {
@@ -3773,6 +3787,7 @@ mod tests {
         let secondary = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: term,
+            ..Default::default()
         };
         assert_eq!(
             b.service.shard(identity).unwrap().shard.replica(),
@@ -3960,7 +3975,11 @@ mod tests {
             (ReplicaRole::SecondaryReplica, term),
             (ReplicaRole::PrimaryReplica, term + 2),
         ];
-        let states = states.map(|(role, primary_term)| ReplicaState { role, primary_term });
+        let states = states.map(|(role, primary_term)| ReplicaState {
+            role,
+            primary_term,
+            ..Default::default()
+        });
         assert!(states.contains(&held), "{what}: {held:?}");
         if let Some(promoting) = promoting {
             let _ = promoting.join().unwrap();
@@ -4810,6 +4829,7 @@ mod tests {
         let primary = ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: term + 1,
+            ..Default::default()
         };
         assert!(held.is_none() || held == Some(primary), "{what}: {held:?}");
         let placed = b.catalog().collections[0].shards[0].primary_replica;

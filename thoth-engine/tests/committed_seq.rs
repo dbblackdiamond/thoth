@@ -1,0 +1,598 @@
+//! A committed Seq held behind the durable one (clustering design 9.1 CL6, 9.2): under an
+//! outside commit no directory, worker, seal, search or get sees a Batch past the committed
+//! Seq until it advances, the log ships through the durable Seq, a shipped append continues
+//! from it, and a restart consumes nothing past the committed Seq it recorded.
+mod common;
+use ciborium::Value;
+use common::derived::*;
+use common::search::*;
+use common::*;
+use proptest::prelude::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use thoth_engine::fs::{FaultFs, OpKind};
+use thoth_engine::log::{Ack, AppendError, LogError, Shard};
+use thoth_engine::manifest::{ReplicaRole, ReplicaState};
+use thoth_engine::search::{Filter, FilterValue, Query};
+use thoth_engine::visibility::{VisibilityError, VisibilityStep, VisibilityWorker};
+use thoth_format::{encode_payload, LogRecord, PayloadEncoding, Put, RecordBody};
+
+fn outside(role: ReplicaRole, primary_term: u64) -> ReplicaState {
+    ReplicaState {
+        role,
+        primary_term,
+        outside_commit: true,
+    }
+}
+
+/// An append waiting on a thread of its own.
+type Held = JoinHandle<Result<Ack, AppendError>>;
+
+/// Appends on a thread of its own, where the append waits for its commit; returns once the
+/// Batch is durable, or the append has failed.
+fn append_held(shard: &Arc<Shard>, op: &str, mutations: Vec<RecordBody>) -> Held {
+    let durable = shard.durable_seq();
+    let (s, op) = (Arc::clone(shard), op.to_owned());
+    let t = std::thread::spawn(move || append(&s, &op, mutations));
+    eventually("the Batch durable", || {
+        shard.durable_seq() > durable || t.is_finished()
+    });
+    t
+}
+
+fn red(pk: &str) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: pk.into(),
+        vectors: vec![],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: encode_payload(&[(TAG, Value::Text("red".into()))]),
+    })
+}
+
+fn visibility_seq(shard: &Shard) -> u64 {
+    shard.pin().manifest().derived_checkpoints.visibility_seq
+}
+
+fn last_packed(shard: &Shard) -> u64 {
+    shard.packs().last().map_or(0, |p| p.last_seq)
+}
+
+/// The red documents a filter search finds, by Primary key.
+fn reds(h: &Harness, shard: &Shard) -> Vec<Vec<u8>> {
+    let s = searcher(h, shard);
+    derive_all(&mut deriver_for(h, shard, &s), shard);
+    let q = Query {
+        filter: Some(Filter::Eq {
+            field_id: TAG,
+            value: FilterValue::Text("red".into()),
+        }),
+        top_k: 100,
+        ..Default::default()
+    };
+    let puts: HashMap<u64, Put> = puts_through(shard, u64::MAX).into_iter().collect();
+    let hits = s.search(&shard.search_view(), &q).unwrap().hits;
+    let mut pks: Vec<_> = hits
+        .iter()
+        .map(|h| puts[&h.doc_key.put_seq].pk.clone())
+        .collect();
+    pks.sort();
+    pks
+}
+
+#[test]
+fn an_outside_commit_holds_every_consumer_at_the_committed_seq_until_it_advances() {
+    let h = harness_with(search_config(2));
+    let shard = Arc::new(h.open_real());
+    append(&shard, "a", vec![red("pk-a")]).unwrap();
+    seal_now(&h, &shard);
+    assert_eq!(reds(&h, &shard), [b"pk-a".to_vec()]);
+    block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();
+    let committed = shard.committed_seq();
+
+    let b = append_held(&shard, "b", vec![red("pk-b"), delete("pk-a")]);
+    let durable = shard.durable_seq();
+    assert!(durable > committed && !b.is_finished());
+    assert_eq!(shard.committed_seq(), committed);
+    // Neither directory took it: the get, and a replay of the committed log.
+    assert!(shard.get(b"pk-b").unwrap().is_none());
+    assert!(shard.get(b"pk-a").unwrap().is_some());
+    assert_eq!(
+        committed_from(&shard, 1).last().unwrap().last_seq,
+        committed
+    );
+    // The visibility worker stops at it, an aged log does not seal, and compaction cannot
+    // reserve the ids a seal of it would make.
+    settle(&shard);
+    assert_eq!(visibility_seq(&shard), committed);
+    h.clock.advance(h.config.log.seal_age);
+    shard.settle_seals().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(last_packed(&shard), committed);
+    flush_for_compaction(&shard, &h.config);
+    let refused = shard.compact_packs(&[shard.packs()[0].pack_id]);
+    assert!(
+        matches!(refused, Err(LogError::CompactionRefused(_))),
+        "{refused:?}"
+    );
+    // Search sees the committed state only.
+    assert_eq!(reds(&h, &shard), [b"pk-a".to_vec()]);
+    // Log shipping is the one reader past it.
+    let shipped = regroup_from(shard.ship_log(committed + 1, u64::MAX).unwrap(), committed);
+    assert_eq!(shipped.len(), 1);
+    assert_eq!(
+        (shipped[0].op_id.as_slice(), shipped[0].last_seq),
+        (&b"b"[..], durable)
+    );
+
+    // A Seq inside the Batch commits nothing; its end commits it, and every consumer follows.
+    assert_eq!(
+        block_on(shard.commit_through(durable - 1)).unwrap(),
+        committed
+    );
+    assert_eq!(block_on(shard.commit_through(durable)).unwrap(), durable);
+    let ack = join_within(b, "the append once committed").unwrap();
+    assert_eq!(ack.last_seq, durable);
+    assert!(shard.get(b"pk-b").unwrap().is_some());
+    assert!(shard.get(b"pk-a").unwrap().is_none());
+    settle(&shard);
+    assert_eq!(visibility_seq(&shard), durable);
+    seal_now(&h, &shard);
+    assert_eq!(reds(&h, &shard), [b"pk-b".to_vec()]);
+
+    // Leaving the outside commit commits what is durable, and it stays left across a restart.
+    let c = append_held(&shard, "c", vec![red("pk-c")]);
+    block_on(shard.set_replica(ReplicaState::default())).unwrap();
+    let ack = join_within(c, "the append once the outside commit is left").unwrap();
+    assert_eq!(shard.committed_seq(), ack.last_seq);
+    append(&shard, "d", vec![red("pk-d")]).unwrap();
+    assert_eq!(shard.committed_seq(), shard.durable_seq());
+    drop(shard);
+    let shard = h.open_real();
+    assert!(!shard.replica().outside_commit);
+    assert!(shard.get(b"pk-d").unwrap().is_some());
+}
+
+#[test]
+fn a_crash_with_the_committed_seq_held_back_reopens_consuming_nothing_past_it() {
+    // A power cut with nothing in flight, then at each step of a commit: before its manifest
+    // is durable the reopen commits as before it, after it as the commit says.
+    for (point, recorded) in [
+        (None, false),
+        (Some("manifest.synced"), false),
+        (Some("current.synced"), false),
+        (Some("current.renamed"), false),
+        (Some("current.dir_synced"), true),
+        (Some("commit.recorded"), true),
+    ] {
+        crash_while_held(point, recorded);
+    }
+}
+
+fn crash_while_held(point: Option<&str>, recorded: bool) {
+    let h = harness_with(derived_config(2));
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let shard = Arc::new(h.open(fault.clone()));
+    block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();
+    let a = append_held(&shard, "a", vec![put("pk-a", b"1")]);
+    let a_last = block_on(shard.commit_through(u64::MAX)).unwrap();
+    join_within(a, "a committed").unwrap();
+    let b_mutations = vec![put("pk-b", b"2"), delete("pk-a")];
+    let b = append_held(&shard, "b", b_mutations.clone());
+    let b_last = shard.durable_seq();
+    match point {
+        Some(point) => fault.arm_crash_point(point),
+        None => drop(fault.recover()),
+    }
+    // A commit the power cut fails fails the writer, which fails the append waiting on it.
+    let failed = block_on(shard.commit_through(b_last));
+    assert!(
+        matches!(failed, Err(AppendError::Failed(_))),
+        "{point:?}: {failed:?}"
+    );
+    let b = join_within(b, "the held append failed with its writer");
+    assert!(matches!(b, Err(AppendError::Failed(_))), "{point:?}: {b:?}");
+    drop(Arc::into_inner(shard).expect("no other holder"));
+
+    let shard = Arc::new(h.open(fault.recover()));
+    let want = if recorded { b_last } else { a_last };
+    assert!(
+        shard.replica().outside_commit,
+        "{point:?}: kept with the role"
+    );
+    assert_eq!(
+        shard.durable_seq(),
+        b_last,
+        "{point:?}: the log past it waits"
+    );
+    assert_eq!(shard.committed_seq(), want, "{point:?}");
+    assert_eq!(shard.get(b"pk-b").unwrap().is_some(), recorded, "{point:?}");
+    assert_eq!(shard.get(b"pk-a").unwrap().is_none(), recorded, "{point:?}");
+    settle(&shard);
+    assert_eq!(visibility_seq(&shard), want, "{point:?}");
+    h.clock.advance(h.config.log.seal_age);
+    shard.settle_seals().unwrap();
+    assert!(last_packed(&shard) <= want, "{point:?}");
+    if recorded {
+        return;
+    }
+    // Its retry waits for the Batch already durable, and commits with it, appending nothing.
+    let s = Arc::clone(&shard);
+    let retry = std::thread::spawn(move || append(&s, "b", b_mutations));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(
+        !retry.is_finished(),
+        "{point:?}: a retry waits for the held Batch"
+    );
+    assert_eq!(block_on(shard.commit_through(b_last)).unwrap(), b_last);
+    let ack = join_within(retry, "the retry once committed").unwrap();
+    assert_eq!(ack.last_seq, b_last, "{point:?}: deduplicated onto it");
+    assert_eq!(shard.durable_seq(), b_last);
+    assert!(shard.get(b"pk-b").unwrap().is_some());
+    assert!(shard.get(b"pk-a").unwrap().is_none());
+}
+
+#[test]
+fn shipping_reads_through_the_durable_seq_and_a_shipped_append_continues_from_it() {
+    let (hp, hs) = (harness(), harness());
+    let source = Arc::new(hp.open_real());
+    block_on(source.set_replica(outside(ReplicaRole::PrimaryReplica, 1))).unwrap();
+    let to = hs.open_real();
+    block_on(to.set_replica(outside(ReplicaRole::SecondaryReplica, 1))).unwrap();
+    let marked = source.committed_seq();
+    let a = append_held(&source, "a", vec![put("pk-a", b"1")]);
+    let b = append_held(&source, "b", vec![put("pk-b", b"2")]);
+    assert_eq!(source.committed_seq(), marked);
+
+    // Its Primary term marker, committed, then the Batches its In-sync set has yet to take,
+    // exactly those not yet committed.
+    let first = source.ship_log(1, 1).unwrap();
+    let a_last = first.last().unwrap().seq;
+    assert!(a_last > marked);
+    assert_eq!(block_on(to.append_shipped(first.clone())).unwrap(), a_last);
+    assert_eq!((to.committed_seq(), to.durable_seq()), (0, a_last));
+    // The next shipment continues from its durable Seq, not its committed one.
+    let again = block_on(to.append_shipped(first));
+    assert!(
+        matches!(again, Err(AppendError::ShipRefused { next_seq, .. }) if next_seq == a_last + 1),
+        "{again:?}"
+    );
+    let second = source.ship_log(a_last + 1, u64::MAX).unwrap();
+    let b_last = second.last().unwrap().seq;
+    assert_eq!(block_on(to.append_shipped(second)).unwrap(), b_last);
+    assert!(to.get(b"pk-a").unwrap().is_none(), "held behind its commit");
+
+    // The source commits what its In-sync set holds, and tells it on.
+    assert_eq!(
+        block_on(source.commit_through(to.durable_seq())).unwrap(),
+        b_last
+    );
+    join_within(a, "a committed").unwrap();
+    join_within(b, "b committed").unwrap();
+    assert_eq!(
+        block_on(to.commit_through(source.committed_seq())).unwrap(),
+        b_last
+    );
+    for pk in [&b"pk-a"[..], b"pk-b"] {
+        let at = |s: &Shard| s.get(pk).unwrap().map(|r| r.doc_key);
+        assert!(at(&to).is_some());
+        assert_eq!(at(&to), at(&source));
+    }
+    assert_eq!(committed(&to), committed(&source));
+}
+
+// The reference model: random appends, commits from outside, seals, visibility steps and power
+// cuts, at a named point or the next sync, on a Primary Replica under an outside commit.
+
+#[derive(Debug, Clone)]
+enum Op {
+    Append(u8),
+    /// Commits through the `k`-th held Batch, or one Seq short of its end.
+    Commit {
+        k: usize,
+        inside: bool,
+    },
+    Arm(Option<&'static str>),
+    Reopen,
+    AgeSeal,
+    Visibility,
+}
+
+const POINTS: [&str; 10] = [
+    "commit.appended",
+    "commit.synced",
+    "commit.recorded",
+    "manifest.synced",
+    "current.synced",
+    "current.renamed",
+    "current.dir_synced",
+    "seal.pack_synced",
+    "seal.pack_renamed",
+    "active.next_synced",
+];
+
+fn op() -> impl Strategy<Value = Op> {
+    let point = prop_oneof![Just(None), prop::sample::select(&POINTS[..]).prop_map(Some)];
+    prop_oneof![
+        8 => (0..3u8).prop_map(Op::Append),
+        4 => (0..4usize, any::<bool>()).prop_map(|(k, inside)| Op::Commit { k, inside }),
+        1 => point.prop_map(Op::Arm),
+        1 => Just(Op::Reopen),
+        2 => Just(Op::AgeSeal),
+        2 => Just(Op::Visibility),
+    ]
+}
+
+const KEYS: u32 = 5;
+
+fn mutations(op: u32, content: u8) -> Vec<RecordBody> {
+    let c = u32::from(content);
+    (0..=c)
+        .map(|i| match i % 2 {
+            0 => put(
+                &format!("pk-{}", (op + i) % KEYS),
+                format!("{op}/{i}").as_bytes(),
+            ),
+            _ => delete(&format!("pk-{}", (op * 3 + c + i) % KEYS)),
+        })
+        .collect()
+}
+
+/// A Batch of the model: its Op id number, content and Ack.
+type Batch = (u32, u8, Ack);
+
+#[derive(Default)]
+struct Model {
+    committed: Vec<Batch>,
+    /// Durable, past the committed Seq, with the append waiting on each, if any.
+    held: Vec<(Batch, Option<Held>)>,
+    /// Appends that failed: each may or may not be durable, in order after `held`.
+    in_doubt: Vec<(u32, u8)>,
+    /// A commit that failed through this Seq: recorded or not.
+    commit_in_doubt: Option<u64>,
+    next_op: u32,
+}
+
+impl Model {
+    fn committed_seq(&self) -> u64 {
+        self.committed.last().map_or(0, |b| b.2.last_seq)
+    }
+
+    fn durable_seq(&self) -> u64 {
+        self.held
+            .last()
+            .map_or(self.committed_seq(), |b| b.0 .2.last_seq)
+    }
+
+    /// Moves the held Batches through `seq` to the committed ones, each append resolving with
+    /// its Ack.
+    fn commit(&mut self, seq: u64) -> Result<(), TestCaseError> {
+        let n = self.held.partition_point(|(b, _)| b.2.last_seq <= seq);
+        for (batch, waiting) in self.held.drain(..n) {
+            if let Some(t) = waiting {
+                let got = join_within(t, "a committed append");
+                prop_assert_eq!(got.ok(), Some(batch.2));
+            }
+            self.committed.push(batch);
+        }
+        Ok(())
+    }
+}
+
+fn op_id(op: u32) -> String {
+    format!("op-{op}")
+}
+
+struct Sut {
+    h: Harness,
+    fault: Arc<FaultFs>,
+    shard: Option<Arc<Shard>>,
+}
+
+impl Sut {
+    fn shard(&self) -> &Arc<Shard> {
+        self.shard.as_ref().unwrap()
+    }
+
+    /// Every consumer reads through the model's committed Seq and no further, and shipping
+    /// through its durable one. A read may fail only once the power is off.
+    fn check(&self, model: &Model) -> Result<(), TestCaseError> {
+        let shard = self.shard();
+        if self.fault.crashed() {
+            return Ok(());
+        }
+        let committed = model.committed_seq();
+        prop_assert_eq!(shard.committed_seq(), committed);
+        prop_assert_eq!(shard.durable_seq(), model.durable_seq());
+        let mut current: HashMap<String, (Vec<u8>, u64)> = HashMap::new();
+        for (op, content, ack) in &model.committed {
+            for (i, m) in mutations(*op, *content).into_iter().enumerate() {
+                match m {
+                    RecordBody::Put(p) => {
+                        let pk = String::from_utf8(p.pk).unwrap();
+                        current.insert(pk, (p.payload, ack.first_seq + 1 + i as u64));
+                    }
+                    RecordBody::DeleteById { pk } => {
+                        current.remove(&String::from_utf8(pk).unwrap());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        for k in 0..KEYS {
+            let pk = format!("pk-{k}");
+            let got = match shard.get(pk.as_bytes()) {
+                Ok(got) => got.map(|r| (r.payload, r.doc_key.put_seq)),
+                Err(_) if self.fault.crashed() => return Ok(()),
+                Err(e) => return Err(TestCaseError::fail(format!("get {pk}: {e}"))),
+            };
+            prop_assert_eq!(got, current.get(&pk).cloned(), "get {}", pk);
+        }
+        let batches = |b: &[&Batch]| -> Vec<(Vec<u8>, Vec<RecordBody>, u64)> {
+            (b.iter())
+                .map(|(op, c, ack)| (op_id(*op).into_bytes(), mutations(*op, *c), ack.last_seq))
+                .collect()
+        };
+        let read = |records: Vec<LogRecord>, after: u64| -> Vec<_> {
+            (regroup_from(records, after).into_iter())
+                .map(|b| (b.op_id, b.mutations, b.last_seq))
+                .collect()
+        };
+        let mut replayed = Vec::new();
+        if let Err(e) = shard.replay(1, |r| replayed.push(r.clone())) {
+            prop_assert!(self.fault.crashed(), "replay: {}", e);
+            return Ok(());
+        }
+        let all: Vec<&Batch> = model.committed.iter().collect();
+        prop_assert_eq!(read(replayed, 0), batches(&all));
+        let shipped = match shard.ship_log(committed + 1, u64::MAX) {
+            Ok(records) => records,
+            Err(_) if self.fault.crashed() => return Ok(()),
+            Err(e) => return Err(TestCaseError::fail(format!("ship: {e}"))),
+        };
+        let held: Vec<&Batch> = model.held.iter().map(|(b, _)| b).collect();
+        prop_assert_eq!(read(shipped, committed), batches(&held));
+        prop_assert!(
+            last_packed(shard) <= committed,
+            "a Pack past the committed Seq"
+        );
+        prop_assert!(visibility_seq(shard) <= committed, "visibility past it");
+        Ok(())
+    }
+
+    /// Power cut (if not already), a reopen, then the model's doubts settled against what it
+    /// recovered.
+    fn reopen(&mut self, model: &mut Model) -> Result<(), TestCaseError> {
+        let recovered = self.fault.recover();
+        // A held append waits until the writer fails: a commit after the power cut fails it.
+        let _ = block_on(self.shard().commit_through(u64::MAX));
+        for (_, waiting) in &mut model.held {
+            if let Some(t) = waiting.take() {
+                let got = join_within(t, "a held append failed with its writer");
+                prop_assert!(matches!(got, Err(AppendError::Failed(_))), "{:?}", got);
+            }
+        }
+        let old = self.shard.take().unwrap();
+        drop(Arc::into_inner(old).expect("no other holder"));
+        self.fault = Arc::new(FaultFs::new(recovered));
+        self.shard = Some(Arc::new(self.h.open(self.fault.clone())));
+        prop_assert!(self.shard().replica().outside_commit, "kept with the role");
+        let committed = self.shard().committed_seq();
+        match model.commit_in_doubt.take() {
+            Some(seq) if committed == seq => model.commit(seq)?,
+            _ => {}
+        }
+        prop_assert_eq!(
+            committed,
+            model.committed_seq(),
+            "the committed Seq recorded"
+        );
+        // The held Batches survive, and an in-doubt one may follow them.
+        let from = model.durable_seq();
+        let tail = self.shard().ship_log(from + 1, u64::MAX).unwrap();
+        for b in regroup_from(tail, from) {
+            let i = model.in_doubt.iter().position(|(op, c)| {
+                b.op_id == op_id(*op).into_bytes() && b.mutations == mutations(*op, *c)
+            });
+            prop_assert!(i.is_some(), "an extra Batch {:?}", b.op_id);
+            let (op, content) = model.in_doubt.remove(i.unwrap());
+            let ack = Ack {
+                first_seq: b.first_seq,
+                last_seq: b.last_seq,
+            };
+            model.held.push(((op, content, ack), None));
+        }
+        model.in_doubt.clear();
+        self.check(model)
+    }
+
+    fn step(&mut self, op: &Op, model: &mut Model) -> Result<(), TestCaseError> {
+        match *op {
+            Op::Append(content) => {
+                let op = model.next_op;
+                model.next_op += 1;
+                let t = append_held(self.shard(), &op_id(op), mutations(op, content));
+                if t.is_finished() {
+                    let got = t.join().unwrap();
+                    prop_assert!(matches!(got, Err(AppendError::Failed(_))), "{:?}", got);
+                    model.in_doubt.push((op, content));
+                    return self.reopen(model);
+                }
+                let first_seq = model.durable_seq() + 1;
+                let last_seq = first_seq + mutations(op, content).len() as u64 + 1;
+                let ack = Ack {
+                    first_seq,
+                    last_seq,
+                };
+                model.held.push(((op, content, ack), Some(t)));
+            }
+            Op::Commit { k, inside } => {
+                let Some(((_, _, ack), _)) = model.held.get(k.min(model.held.len().max(1) - 1))
+                else {
+                    return self.check(model);
+                };
+                let through = ack.last_seq - u64::from(inside);
+                match block_on(self.shard().commit_through(through)) {
+                    Ok(seq) => {
+                        model.commit(through)?;
+                        prop_assert_eq!(seq, model.committed_seq());
+                    }
+                    Err(AppendError::Failed(_)) => {
+                        prop_assert!(self.fault.crashed(), "a commit failed with the power on");
+                        let n = model.held.partition_point(|(b, _)| b.2.last_seq <= through);
+                        if n > 0 {
+                            model.commit_in_doubt = Some(model.held[n - 1].0 .2.last_seq);
+                        }
+                        return self.reopen(model);
+                    }
+                    Err(e) => prop_assert!(false, "commit through {}: {}", through, e),
+                }
+            }
+            Op::Arm(None) => self
+                .fault
+                .crash_at(OpKind::SyncData, self.fault.op_count(OpKind::SyncData) + 1),
+            Op::Arm(Some(point)) => self.fault.arm_crash_point(point),
+            Op::Reopen => return self.reopen(model),
+            Op::AgeSeal => {
+                self.h.clock.advance(self.h.config.log.seal_age);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Op::Visibility => {
+                let stepped = (|| {
+                    let config = self.h.config.clone();
+                    let mut w = VisibilityWorker::new(self.shard(), None, config)?;
+                    while w.step(self.shard())? != VisibilityStep::Idle {}
+                    Ok::<_, VisibilityError>(())
+                })();
+                match stepped {
+                    Ok(()) => prop_assert_eq!(visibility_seq(self.shard()), model.committed_seq()),
+                    Err(_) if self.fault.crashed() => return self.reopen(model),
+                    Err(e) => prop_assert!(false, "visibility worker failed: {}", e),
+                }
+            }
+        }
+        if self.fault.crashed() {
+            return self.reopen(model);
+        }
+        self.check(model)
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn the_committed_seq_bounds_every_consumer_across_appends_commits_and_crashes(
+        ops in prop::collection::vec(op(), 1..30)
+    ) {
+        let h = harness_with(derived_config(2));
+        let fault = Arc::new(FaultFs::new(unsynced_fs()));
+        let shard = Arc::new(h.open(fault.clone()));
+        block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();
+        let mut sut = Sut { h, fault, shard: Some(shard) };
+        let mut model = Model::default();
+        for op in &ops {
+            sut.step(op, &mut model)?;
+        }
+        sut.reopen(&mut model)?;
+    }
+}

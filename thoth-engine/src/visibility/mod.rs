@@ -68,7 +68,8 @@ pub enum VisibilityError {
     Job { job_id: u64, reason: String },
     #[error("the worker belongs to another Shard")]
     OtherShard,
-    /// The Shard is closing: the step stopped before appending or publishing anything.
+    /// The Shard is closing: the step stopped before publishing anything, and before appending
+    /// anything unless its Batch waited to commit (CL6).
     #[error("the Shard is closing")]
     Interrupted,
 }
@@ -431,8 +432,10 @@ fn absorb(job: &mut PendingJob, chunk: &DeleteDocKeys) -> bool {
     true
 }
 
-/// Polls `f` on this thread until it completes. The log's append futures need no runtime.
-fn block_on<F: Future>(f: F) -> F::Output {
+/// Polls `f` on this thread until it completes, or until `stopped` while it waits. The log's
+/// append futures need no runtime; an engine Batch under an outside commit waits for a commit a
+/// closing Shard may never get (CL6).
+fn block_on<F: Future>(f: F, stopped: &dyn Fn() -> bool) -> Result<F::Output, VisibilityError> {
     struct Unpark(std::thread::Thread);
     impl std::task::Wake for Unpark {
         fn wake(self: Arc<Self>) {
@@ -444,9 +447,12 @@ fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
     loop {
         if let std::task::Poll::Ready(out) = f.as_mut().poll(&mut cx) {
-            return out;
+            return Ok(out);
         }
-        std::thread::park();
+        if stopped() {
+            return Err(VisibilityError::Interrupted);
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(10));
     }
 }
 
@@ -1202,7 +1208,8 @@ impl VisibilityWorker {
                     outcome_digest: [0; 32],
                 });
                 let op = format!("delete-job-{}-done", job.job_id);
-                self.appended = block_on(h.append_engine_batch(&op, vec![done]))?.last_seq;
+                self.appended =
+                    block_on(h.append_engine_batch(&op, vec![done]), stopped)??.last_seq;
                 return Ok(VisibilityStep::Aborted {
                     job_id: job.job_id,
                     reason,
@@ -1317,7 +1324,7 @@ impl VisibilityWorker {
                     .map_err(|_| fail("digest of other length".into()))?,
             }));
         }
-        self.appended = block_on(h.append_engine_batch(&op, records))?.last_seq;
+        self.appended = block_on(h.append_engine_batch(&op, records), stopped)??.last_seq;
         let job_id = job.job_id;
         Ok(match last {
             true => VisibilityStep::Resolving { job_id, keys: n },

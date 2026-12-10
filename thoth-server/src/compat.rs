@@ -1064,6 +1064,7 @@ fn manifest() -> Manifest {
         replica: ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: 3,
+            ..Default::default()
         },
     }
 }

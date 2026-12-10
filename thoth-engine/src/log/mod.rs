@@ -269,9 +269,13 @@ struct SealingLog {
 
 #[derive(Debug, Clone, Copy)]
 struct Committed {
-    /// Last committed Seq, or the active log's `first_seq - 1` before its first Batch.
+    /// Last committed Seq, or the active log's `first_seq - 1` before its first Batch. Every
+    /// consumer of the log reads only through it (CL6).
     seq: u64,
-    /// Bytes of the active log covered by committed Batches, header included.
+    /// Last durable Seq: `seq` unless the committed Seq is advanced from outside. A rotation
+    /// waits for the two to meet, so the Batches between them are all in the active log.
+    durable_seq: u64,
+    /// Bytes of the active log covered by durable Batches, header included.
     len: u64,
 }
 
@@ -499,6 +503,10 @@ impl Shared {
         self.committed().seq
     }
 
+    fn durable_seq(&self) -> u64 {
+        self.committed().durable_seq
+    }
+
     fn active_index(&self) -> std::sync::MutexGuard<'_, active::ActiveIndex> {
         self.active_index.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -530,6 +538,10 @@ impl Shared {
         skip_pack: impl Fn(&PackInfo) -> bool,
         mut visit: impl FnMut(&LogRecord) -> bool,
     ) -> Result<(), LogError> {
+        let through = through.min(self.committed_seq());
+        if from_seq > through {
+            return Ok(());
+        }
         let mut more = true;
         self.replay_reads(from_seq, through, skip_pack, |read| {
             let mut filtered = |r: &LogRecord| {
@@ -556,9 +568,9 @@ impl Shared {
         })
     }
 
-    /// The committed frames from `from_seq` on, in Seq order, as stored and unparsed, until
+    /// The durable frames from `from_seq` on, in Seq order, as stored and unparsed, until
     /// `visit` returns false: read where [`Self::replay_while`] reads the records, each checked
-    /// by its block's CRC or by its own.
+    /// by its block's CRC or by its own, but through the durable Seq (CL9).
     pub(crate) fn replay_frames_while(
         &self,
         from_seq: u64,
@@ -595,9 +607,9 @@ impl Shared {
         )
     }
 
-    /// Hands `read`, in Seq order, each place holding committed records with `from_seq <= seq
+    /// Hands `read`, in Seq order, each place holding durable records with `from_seq <= seq
     /// <= through`, until it returns false: the Packs, except those `skip_pack` names, then the
-    /// committed prefix of the sealing and active logs. A Pack begun before `from_seq` is read
+    /// durable prefix of the sealing and active logs. A Pack begun before `from_seq` is read
     /// from its `.dir`'s block at or before it, each log from its sparse frame index's entry at
     /// or before it.
     fn replay_reads(
@@ -656,7 +668,7 @@ impl Shared {
             }
             sealed = s.last_seq;
         }
-        if committed.seq >= from_seq.max(sealed + 1) && sealed < through {
+        if committed.durable_seq >= from_seq.max(sealed + 1) && sealed < through {
             read(Read::Log {
                 file: &*active,
                 path: &self.paths.active,
@@ -673,7 +685,7 @@ impl Shared {
 enum Read<'a> {
     /// A Pack, from the block at the offset its `.dir` gives, or from its start.
     Pack(PathBuf, Option<u64>),
-    /// A log's committed bytes from the frame at `start` to `end`, its Seqs through `sealed`
+    /// A log's durable bytes from the frame at `start` to `end`, its Seqs through `sealed`
     /// read from elsewhere.
     Log {
         file: &'a dyn FsFile,
@@ -874,6 +886,36 @@ fn prepare_shipped(records: Vec<LogRecord>, next_seq: u64) -> Result<Vec<Prepare
     Ok(batches)
 }
 
+/// The durable Batches past the committed Seq, read again at open for the writer to hold until
+/// they commit (CL6), each held in flight under its Op id so a retry waits for it rather than
+/// appending it again (L5).
+fn uncommitted(shared: &Shared) -> Result<Vec<Prepared>, LogError> {
+    let from = shared.committed_seq() + 1;
+    let (mut records, mut failed) = (Vec::new(), None);
+    shared.replay_frames_while(from, |f| match LogRecord::decode(f.bytes) {
+        Ok((r, _)) => {
+            records.push(r);
+            true
+        }
+        Err(e) => {
+            failed = Some(e.to_string());
+            false
+        }
+    })?;
+    let batches = match failed {
+        Some(e) => Err(e),
+        None => prepare_shipped(records, from).map_err(|e| e.to_string()),
+    };
+    let batches = batches.map_err(|reason| LogError::Inconsistent {
+        path: shared.paths.active.clone(),
+        reason: format!("the log past the committed Seq {}: {reason}", from - 1),
+    })?;
+    for p in &batches {
+        shared.ops.hold(&p.op_id, p.payload_hash);
+    }
+    Ok(batches)
+}
+
 /// One open Shard's Canonical log. Dropping it stops the writer after the queued Batches.
 pub struct Shard {
     shared: Arc<Shared>,
@@ -1028,8 +1070,13 @@ impl Shard {
             engine.path.clone(),
             manifest.derived_checkpoints.pk_directory_seq,
         )?;
+        // The log past what an outside commit recorded waits for it (CL6).
         let committed = Committed {
-            seq: recovered.committed_seq,
+            seq: match manifest.replica.outside_commit {
+                true => manifest.derived_checkpoints.committed_seq,
+                false => recovered.committed_seq,
+            },
+            durable_seq: recovered.committed_seq,
             len: recovered.committed_len,
         };
         let index = std::mem::replace(&mut recovered.index, active::ActiveIndex::new(index_stride));
@@ -1332,7 +1379,10 @@ impl Shard {
     /// Becoming the Primary Replica under a higher Primary term first appends a Batch holding
     /// only its Primary term marker (clustering design 9.3), with which the writer takes the
     /// role. `AppendError::Failed` if that append, the writer or the manifest publish failed:
-    /// calling again with the same state is safe.
+    /// calling again with the same state is safe. `replica.outside_commit` is kept with the role
+    /// (CL6): the writer takes it with this change, not with a marker, which commits as the
+    /// Replica did before; leaving it commits every durable Batch first. Under it `L` is the
+    /// last durable Seq.
     pub async fn set_replica(&self, replica: ReplicaState) -> Result<u64, AppendError> {
         let current = self.shared.replica();
         if replica.primary_term < current.primary_term {
@@ -1370,6 +1420,8 @@ impl Shard {
         if replica != current {
             let delta = ManifestDelta {
                 replica: Some(replica),
+                // Taking an outside commit, from the Seq the directories took so far (CL6).
+                committed_seq: replica.outside_commit.then(|| self.shared.committed_seq()),
                 ..Default::default()
             };
             self.shared.publish(delta).map_err(failed)?;
@@ -1412,9 +1464,26 @@ impl Shard {
         self.shared.throttle.refused()
     }
 
-    /// Last committed Seq.
+    /// Last committed Seq: every consumer of the log reads through it and no further (CL6).
     pub fn committed_seq(&self) -> u64 {
         self.shared.committed().seq
+    }
+
+    /// Last durable Seq: the committed Seq, unless an outside commit holds it behind (CL6).
+    pub fn durable_seq(&self) -> u64 {
+        self.shared.durable_seq()
+    }
+
+    /// Under an outside commit ([`ReplicaState::outside_commit`]), commits the durable Batches
+    /// through `through`, the last whole one at or below it, and returns the committed Seq: the
+    /// manifest records it first, then the directories take them and their appends resolve. A
+    /// Replica that commits what it syncs has nothing to commit. `AppendError::Failed` if the
+    /// writer or the publish failed: reopen, and commit again.
+    pub async fn commit_through(&self, through: u64) -> Result<u64, AppendError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        (tx.send(writer::Message::Commit { through, reply })).map_err(|_| writer_gone())?;
+        rx.await.unwrap_or_else(|_| Err(writer_gone()))
     }
 
     /// The Current revision of `pk`, or `None` if it was never written or is deleted. Reflects
@@ -1625,10 +1694,12 @@ impl Shard {
         self.shared.replay(from_seq, u64::MAX, |_| false, visit)
     }
 
-    /// The frames of the committed records from `from_seq`, a Batch's first Seq, on, as whole
+    /// The frames of the durable records from `from_seq`, a Batch's first Seq, on, as whole
     /// Batches for a Secondary Replica to append ([`Self::append_shipped`]): through the
-    /// committed Seq, or through the first Batch at whose end the Puts' record bytes reach
-    /// `max_bytes`. Empty past the committed Seq. [`LogError::NotShippable`] if `from_seq`
+    /// durable Seq, or through the first Batch at whose end the Puts' record bytes reach
+    /// `max_bytes`. Empty past the durable Seq. The one reader past the committed Seq, which
+    /// an outside commit holds behind it until its In-sync set has these very Batches (CL6,
+    /// CL9); otherwise the two are equal. [`LogError::NotShippable`] if `from_seq`
     /// starts no Batch or a Seq from it on is gone, dropped by compaction: a retention pin keeps
     /// every Seq past its own (CL9), so a Replica copied from the pinned manifest always finds
     /// them. It reads the Pack holding `from_seq` from the block its `.dir` places it in, so a
@@ -1637,7 +1708,7 @@ impl Shard {
     /// their own, neither decoded nor encoded again (thoth-ng-yyyx.88): a frame is a function
     /// of its record and Seq (L1), so they are the bytes the records would encode to.
     pub fn ship_frames(&self, from_seq: u64, max_bytes: u64) -> Result<Vec<u8>, LogError> {
-        let end = self.committed_seq();
+        let end = self.durable_seq();
         let (mut frames, mut next, mut bytes, mut full) = (Vec::new(), from_seq, 0, false);
         let mut refused = None;
         self.shared.replay_frames_while(from_seq, |f| {
@@ -1687,11 +1758,12 @@ impl Shard {
 
     /// Appends whole Batches its Primary Replica shipped ([`Self::ship_frames`]) to this Secondary
     /// Replica's log, as they are: each record at the Seq it carries, the first at
-    /// [`Self::committed_seq`] + 1, as one group under one sync, without Op id admission, the
+    /// [`Self::durable_seq`] + 1, as one group under one sync, without Op id admission, the
     /// Ingest throttle or the ingest budgets. The Operation and PK directories take each Batch
-    /// as the writer takes its own, its Op id with the commit time its BatchCommit carries, so
-    /// lookups and their expiry answer as on the Primary Replica (CL10). Resolves once durable,
-    /// with the committed Seq. [`AppendError::ShipRefused`] appends nothing.
+    /// as the writer takes its own, once committed (CL6), its Op id with the commit time its
+    /// BatchCommit carries, so lookups and their expiry answer as on the Primary Replica
+    /// (CL10). Resolves once durable, with the durable Seq. [`AppendError::ShipRefused`]
+    /// appends nothing.
     pub async fn append_shipped(&self, records: Vec<LogRecord>) -> Result<u64, AppendError> {
         Ok(self.append_shipped_timed(records).await?.0)
     }
@@ -1701,7 +1773,7 @@ impl Shard {
         &self,
         records: Vec<LogRecord>,
     ) -> Result<(u64, ShipTimes), AppendError> {
-        let next_seq = self.committed_seq() + 1;
+        let next_seq = self.durable_seq() + 1;
         // The only writer of a Secondary Replica's log (CL7); a Primary Replica writes its own.
         if self.shared.replica().role != ReplicaRole::SecondaryReplica {
             let reason = "this Replica is not a Secondary Replica".into();
@@ -1916,17 +1988,19 @@ fn reconcile(
     check_contiguous(&[listed, &adopt[..]].concat(), sealing, header, paths)?;
     let manifest = match current {
         Some(m) if adopt.is_empty() && m.active_pack_id == header.pack_id => m,
-        _ => {
+        current => {
             if !adopt.is_empty() {
                 tracing::info!(
                     packs = adopt.len(),
                     "adopting sealed Packs into the manifest"
                 );
             }
+            // An outside commit's Seq is the one recorded, not the log's durable end (CL6).
+            let outside = current.is_some_and(|m| m.replica.outside_commit);
             store.publish(ManifestDelta {
                 add_packs: adopt,
                 active_pack_id: Some(header.pack_id),
-                committed_seq: Some(recovered.committed_seq),
+                committed_seq: (!outside).then_some(recovered.committed_seq),
                 ..Default::default()
             })?
         }
