@@ -3198,6 +3198,8 @@ mod tests {
         let mut c = collection("three");
         (c.shards, c.replicas, c.min_in_sync) = (shard_ranges(1), 3, 3);
         catalog.apply(creating(c)).unwrap();
+        // As after two hand-overs.
+        catalog.collections[0].shards[0].primary_term = 2;
         let c = catalog.collections[0].clone();
         let s = &c.shards[0];
         let (primary, others) = (s.primary_replica.unwrap(), s.secondary_replicas());
@@ -3208,7 +3210,7 @@ mod tests {
                     id: c.id,
                     shard: 1,
                     node: *node,
-                    primary_term: 0,
+                    primary_term: 2,
                     version: catalog.collections[0].version,
                 })
                 .unwrap();
@@ -3222,15 +3224,16 @@ mod tests {
         let before = catalog.clone();
         for (change, why) in [
             // A Primary Replica deposed since, or not named yet.
-            (remove(others[0], 1), "at Primary term 0"),
-            (remove(primary, 0), "is the Primary Replica"),
-            (remove(Uuid::from_u128(9), 0), "is not in sync"),
+            (remove(others[0], 1), "at Primary term 2"),
+            (remove(others[0], 3), "at Primary term 2"),
+            (remove(primary, 2), "is the Primary Replica"),
+            (remove(Uuid::from_u128(9), 2), "is not in sync"),
             (
                 Change::RemoveFromInSync {
                     id: c.id,
                     shard: 2,
                     node: others[0],
-                    primary_term: 0,
+                    primary_term: 2,
                 },
                 "has no Shard 2",
             ),
@@ -3241,7 +3244,7 @@ mod tests {
         }
         // Below `min_in_sync`, one change each: the Collection's version with it.
         for (left, node) in others.iter().enumerate() {
-            let version = catalog.apply(remove(*node, 0)).unwrap();
+            let version = catalog.apply(remove(*node, 2)).unwrap();
             let c = &catalog.collections[0];
             assert_eq!(c.version, version);
             assert_eq!(c.shards[0].in_sync.len(), 2 - left);
@@ -3251,7 +3254,7 @@ mod tests {
             catalog.collections[0].shards[0].in_sync,
             BTreeSet::from([primary])
         );
-        let refused = catalog.apply(remove(others[0], 0)).unwrap_err();
+        let refused = catalog.apply(remove(others[0], 2)).unwrap_err();
         assert!(refused.contains("is not in sync"), "{refused}");
     }
 
