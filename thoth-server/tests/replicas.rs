@@ -405,6 +405,60 @@ fn cut_off(cluster: &Cluster, id: Uuid) {
     }
 }
 
+/// The lease the tests of gets at a Primary Replica run under (`server.replica_lease`): a
+/// heartbeat every half second.
+const LEASE: Duration = Duration::from_secs(2);
+
+fn lease(config: &mut Config) {
+    config.server.replica_lease = LEASE;
+}
+
+/// The heartbeats each Node takes, by its place in the cluster, and the Secondary Replicas'
+/// asks, counted from [`beats`] on until the Nodes restart; each heartbeat answered nothing
+/// while `lost`.
+#[derive(Default)]
+struct Beats {
+    taken: Vec<AtomicU64>,
+    asks: AtomicU64,
+    lost: AtomicBool,
+}
+
+fn beats(cluster: &Cluster) -> Arc<Beats> {
+    let taken = cluster.nodes.iter().map(|_| AtomicU64::new(0)).collect();
+    let beats = Arc::new(Beats {
+        taken,
+        ..Beats::default()
+    });
+    for (at, node) in cluster.nodes.iter().enumerate() {
+        let beats = Arc::clone(&beats);
+        cluster
+            .network
+            .wrap(&node.address(), move |inner| -> Handler {
+                Arc::new(move |request: Vec<u8>| {
+                    match call_name(&request).as_deref() {
+                        Some("Heartbeat") => {
+                            beats.taken[at].fetch_add(1, Ordering::SeqCst);
+                            if beats.lost.load(Ordering::SeqCst) {
+                                return Box::pin(async { Vec::new() });
+                            }
+                        }
+                        Some("ShipReplica") => {
+                            beats.asks.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                    inner(request)
+                })
+            });
+    }
+    beats
+}
+
+/// A get of `pk` through `api`: its status, its headers and its answer.
+fn get(api: &Router, pk: &str) -> (StatusCode, axum::http::HeaderMap, Value) {
+    runtime().block_on(send(api, "GET", &document(pk), &[], ""))
+}
+
 /// The In-sync set of the first Shard of `articles` as `node` reads it.
 fn in_sync(node: &Node) -> BTreeSet<Uuid> {
     let catalog = node.coordinator.catalog();
@@ -1145,7 +1199,12 @@ fn a_secondary_replica_cut_off_leaves_the_in_sync_set_after_the_lag_timeout_and_
 #[test]
 fn a_secondary_replica_whose_node_stops_leaves_the_in_sync_set_and_once_back_enters_it_again_by_itself(
 ) {
-    let mut cluster = Cluster::of(3, lag_timeout);
+    fn timeouts(config: &mut Config) {
+        lag_timeout(config);
+        // A lease far past the wait below: only a write removes the silent Replica here.
+        config.server.replica_lease = Duration::from_secs(10);
+    }
+    let mut cluster = Cluster::of(3, timeouts);
     created(&cluster.nodes[0], &replicated(1, 2));
     let c = all_in_sync(&cluster);
     let s = c.shards[0].clone();
@@ -1156,7 +1215,7 @@ fn a_secondary_replica_whose_node_stops_leaves_the_in_sync_set_and_once_back_ent
     let kept = replica_on(&cluster, secondary, &c, &s).shard.durable_seq();
     let at = cluster.at(secondary);
     cluster.stop(at);
-    // Idle, the Shard waits on nothing: its set stays.
+    // Idle, the Shard waits on nothing while the lease it granted holds: its set stays.
     std::thread::sleep(LAG_TIMEOUT * 3);
     let p = cluster.at(primary);
     assert_eq!(in_sync(&cluster.nodes[p]), s.placement);
@@ -1343,6 +1402,155 @@ fn a_secondary_replica_stopped_while_being_admitted_holds_the_writes_no_longer_t
     // Back, it is admitted.
     cluster.start(0);
     all_in_sync(&cluster);
+}
+
+/// CL12: a Primary Replica cut off from its In-sync set answers gets while the lease its
+/// Secondary Replica granted holds, then refuses them, 503 `no_lease`, retryable, the set as it
+/// was: it reaches no voter. Reached again, it answers them once a heartbeat renews the lease.
+#[test]
+fn a_primary_replica_cut_off_from_its_in_sync_set_stops_answering_gets_once_its_lease_runs_out() {
+    let cluster = Cluster::of(3, lease);
+    created(&cluster.nodes[0], &replicated(1, 2));
+    let c = all_in_sync(&cluster);
+    let primary = c.shards[0].primary_replica.unwrap();
+    let api = cluster.nodes[cluster.at(primary)].api.clone();
+    write(&cluster.nodes[cluster.at(primary)], 0..10);
+    caught_up(&cluster, &c, 0..10);
+    let (status, _, got) = get(&api, "doc-0");
+    assert_eq!(status, StatusCode::OK, "{got}");
+    cut_off(&cluster, primary);
+    let cut = Instant::now();
+    let (status, headers, refused) = loop {
+        let got = get(&api, "doc-0");
+        if got.0 != StatusCode::OK {
+            break got;
+        }
+        assert!(cut.elapsed() < Duration::from_secs(60), "never refused");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let took = cut.elapsed();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"]["code"], "no_lease", "{refused}");
+    assert_eq!(headers["retry-after"], "1");
+    // Not at once: the lease renewed by the last heartbeat holds a while.
+    assert!(took >= LEASE / 4, "{took:?}");
+    assert!(took < LEASE + Duration::from_secs(2), "{took:?}");
+    assert_eq!(
+        in_sync(&cluster.nodes[cluster.at(primary)]),
+        c.shards[0].placement
+    );
+    cluster.network.heal();
+    eventually("gets answered again", || {
+        get(&api, "doc-0").0 == StatusCode::OK
+    });
+    all_in_sync(&cluster);
+}
+
+/// CL12: the Leader grants no lease, so gets go on while the voters have no majority: with one
+/// voter, stopped, a Shard whose Replicas are on the two other Nodes answers gets lease after
+/// lease.
+#[test]
+fn gets_go_on_while_the_voters_have_no_majority() {
+    let mut cluster = Cluster::of(3, lease);
+    let voters = cluster.nodes[0].coordinator.set_voter_count(1);
+    runtime().block_on(voters).unwrap();
+    // Three Shards of two Replicas on three Nodes: one of them is not on the voter.
+    created(&cluster.nodes[0], &replicated(3, 2));
+    let c = all_in_sync(&cluster);
+    let catalog = cluster.same();
+    let voter = *(catalog.nodes.iter()).find(|(_, n)| n.voter).unwrap().0;
+    let at = c.shards.iter().position(|s| !s.placement.contains(&voter));
+    let s = &c.shards[at.expect("a Shard off the voter")];
+    let i = (0..).find(|i| c.shard_of(format!("doc-{i}").as_bytes()) == (s.shard_id - 1) as usize);
+    let pk = format!("doc-{}", i.unwrap());
+    write(&cluster.nodes[0], i.unwrap()..i.unwrap() + 1);
+    caught_up(&cluster, &c, i.unwrap()..i.unwrap() + 1);
+    cluster.stop(cluster.at(voter));
+    for node in &cluster.nodes {
+        assert!(!node.coordinator.catalog().nodes[&node.id()].voter);
+    }
+    let api = cluster.nodes[cluster.at(s.primary_replica.unwrap())]
+        .api
+        .clone();
+    let started = Instant::now();
+    while started.elapsed() < LEASE * 4 {
+        let (status, _, got) = get(&api, &pk);
+        assert_eq!(status, StatusCode::OK, "{got}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// CL12: an idle Shard keeps its lease without a write: each Node sends one heartbeat each
+/// quarter lease to each Node holding Primary Replicas of its Secondary Replicas, whatever
+/// their number, and it renews every Shard's lease. Heartbeats lost, the Primary Replicas
+/// refuse gets once the leases run out, then have the silent Replicas removed from their
+/// In-sync sets after `server.replica_lag_timeout` and answer gets alone; heard again, the
+/// Replicas are admitted, holding their leases.
+#[test]
+fn an_idle_shard_keeps_its_lease_by_one_heartbeat_per_pair_of_nodes_not_one_per_shard() {
+    const SHARDS: u32 = 8;
+    fn shards(config: &mut Config) {
+        lease(config);
+        config.server.max_shards_per_collection = SHARDS;
+        config.server.replica_lag_timeout = Duration::from_secs(2);
+    }
+    let cluster = Cluster::of(2, shards);
+    created(&cluster.nodes[0], &replicated(SHARDS, 2));
+    let c = all_in_sync(&cluster);
+    // A document on each Shard.
+    let ids: Vec<u64> = (0..SHARDS as usize)
+        .map(|at| (0..).find(|i| c.shard_of(format!("doc-{i}").as_bytes()) == at))
+        .map(Option::unwrap)
+        .collect();
+    let last = *ids.iter().max().unwrap();
+    write(&cluster.nodes[0], 0..last + 1);
+    caught_up(&cluster, &c, 0..last + 1);
+    let every_get = |expected: StatusCode| {
+        (ids.iter()).all(|i| get(&cluster.nodes[0].api, &format!("doc-{i}")).0 == expected)
+    };
+    let beats = beats(&cluster);
+    let window = LEASE * 3;
+    std::thread::sleep(window);
+    let taken: Vec<u64> = (beats.taken.iter())
+        .map(|n| n.load(Ordering::SeqCst))
+        .collect();
+    let asks = beats.asks.load(Ordering::SeqCst);
+    let per_second = |n: u64| n as f64 / window.as_secs_f64();
+    println!(
+        "idle, {SHARDS} Shards of 2 Replicas on 2 Nodes, over {window:?}: heartbeats taken by each Node {taken:?} ({:.1}/s per pair of Nodes), Secondary Replicas' asks {asks} ({:.1}/s)",
+        per_second(taken[0]),
+        per_second(asks)
+    );
+    let most = (window.as_millis() / (LEASE / 4).as_millis()) as u64 + 2;
+    for n in &taken {
+        assert!((1..=most).contains(n), "{taken:?}, at most {most}");
+    }
+    assert!(
+        every_get(StatusCode::OK),
+        "each lease renewed without a write"
+    );
+    // Lost: the gets are refused, then the silent Replicas removed, and the gets answered.
+    beats.lost.store(true, Ordering::SeqCst);
+    eventually("a get refused for want of a lease", || {
+        let (status, _, got) = get(&cluster.nodes[0].api, &format!("doc-{}", ids[0]));
+        let refused = status == StatusCode::SERVICE_UNAVAILABLE;
+        assert!(
+            status == StatusCode::OK || got["error"]["code"] == "no_lease",
+            "{got}"
+        );
+        refused
+    });
+    eventually("every silent Replica removed", || {
+        let catalog = cluster.same();
+        let c = catalog.collection(1, "articles").unwrap();
+        c.shards.iter().all(|s| s.in_sync.len() == 1)
+    });
+    assert_eq!(in_sync_changes(&c, "left", "lag_timeout"), SHARDS as u64);
+    assert!(every_get(StatusCode::OK), "no lease needed alone");
+    // Heard again: admitted, holding their leases.
+    beats.lost.store(false, Ordering::SeqCst);
+    all_in_sync(&cluster);
+    assert!(every_get(StatusCode::OK));
 }
 
 #[test]
