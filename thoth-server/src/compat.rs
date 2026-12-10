@@ -7,8 +7,9 @@
 //! leaves behind. It adds a directory of its own for its own encodings: `tests/fixtures/v0.0.3`
 //! holds what 0.0.3 adds, the change that raises the cluster level and a Catalog holding one, and
 //! `tests/fixtures/v0.0.4` what stage 2 adds: a Manifest whose committed Seq is advanced from
-//! outside, a Collection of more than one Replica in a create and in a Catalog, and a Secondary
-//! Replica's ask of its Primary Replica's log and its answer.
+//! outside, a Collection of more than one Replica in a create and in a Catalog, a Secondary
+//! Replica's ask of its Primary Replica's log and its answer, and a page's token naming the
+//! Replicas that answered.
 //!
 //! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
 //! values until v0.0.2 shipped, and `THOTH_WRITE_FIXTURES=0.0.3` wrote 0.0.3's until it shipped.
@@ -16,7 +17,7 @@
 //! writes a directory of its own, as `THOTH_WRITE_FIXTURES=0.0.4` writes 0.0.4's until it ships.
 use crate::catalog::join::Joining;
 use crate::catalog::*;
-use crate::coordinator::ApiError;
+use crate::coordinator::{ApiError, Token};
 use crate::file_copy::{Chunk, FileRequest, Offered};
 use crate::raft::{
     self, Applied, Join, JoinAnswer, Log, Message, NodeId, Promised, Seated, Types, Unseat,
@@ -98,10 +99,11 @@ const FILES_0_0_3: [&str; 3] = ["api-errors.cbor", "data/raft-log", "data/raft-s
 const FIXTURES_0_0_4: &str = "tests/fixtures/v0.0.4";
 
 /// Every file of [`FIXTURES_0_0_4`], each read by a test below.
-const FILES_0_0_4: [&str; 5] = [
+const FILES_0_0_4: [&str; 6] = [
     "MANIFEST-000012",
     "data/raft-log",
     "data/raft-snapshot",
+    "pagination-tokens",
     "shard-requests.cbor",
     "shard-responses.cbor",
 ];
@@ -1601,6 +1603,47 @@ fn a_0_0_4_manifest_file_still_reads_and_is_written_the_same() {
     let read = Manifest::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert_eq!(value(&read), value(&expected), "{name}");
     assert!(expected.encode() == bytes, "{name}");
+}
+
+/// A page's token, one per line, as a client carries it from one Node to another, of either
+/// release: of a Collection of one Replica, whole and partial, 40 and 56 hex digits, which 0.0.3
+/// writes and reads alike; and what 0.0.4 adds, of a Collection of more than one Replica, which
+/// names the Replica that answered for each Shard, none for one left out, written only at
+/// cluster level 0.0.4 (clustering design section 9.4).
+#[test]
+fn a_page_s_token_reads_on_every_node_of_either_release() {
+    let token = |coverage, replicas: Vec<u32>| Token {
+        fingerprint: 0x5a1e_c7ed_0f1e_1d5e,
+        position: 14,
+        seed: 0x0193_1a2b_3c4d_7e5f,
+        coverage,
+        replicas,
+    };
+    let named = |n| node(n).as_u128() as u32;
+    let tokens = [
+        token(0, Vec::new()),
+        token(0x0c0f_fee0_dec0_de00, Vec::new()),
+        token(0, vec![named(1), named(2), named(3)]),
+        token(0x0c0f_fee0_dec0_de00, vec![named(2), 0, named(1)]),
+    ];
+    let path = fixtures(FIXTURES_0_0_4).join("pagination-tokens");
+    if writing_0_0_4() {
+        let lines: Vec<String> = tokens.iter().map(Token::encode).collect();
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    }
+    let read = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
+    let lines: Vec<&str> = read.lines().collect();
+    assert_eq!(lines.len(), tokens.len());
+    for (line, token) in lines.iter().zip(&tokens) {
+        assert_eq!(Token::decode(line).as_ref(), Some(token), "{line}");
+        assert_eq!(&token.encode(), line);
+        // 0.0.3 reads a token of 40 or 56 hex digits, as many as one of one Replica holds.
+        assert_eq!(
+            matches!(line.len(), 40 | 56),
+            token.replicas.is_empty(),
+            "{line}"
+        );
+    }
 }
 
 #[test]

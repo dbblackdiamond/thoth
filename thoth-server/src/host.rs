@@ -5,6 +5,7 @@ use crate::codec::Codec;
 use crate::coordinator::SHARD_OPEN;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use thoth_engine::clock::SystemClock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
@@ -27,6 +28,10 @@ pub struct ShardHost {
     /// Its `thoth_api_shard_open` series: 1 while hosted and serving, 0 from a failure or the
     /// close on.
     open: metrics::Gauge,
+    /// As a Secondary Replica, until when it is in touch with its Primary Replica: from the time
+    /// it sent the last ask its Primary Replica answered, `server.replica_lag_timeout`
+    /// (`coordinator/replicas.rs`); none before the first answer.
+    in_touch_until: Mutex<Option<Instant>>,
 }
 
 /// The `thoth_api_shard_open` series of the Shard `identity`.
@@ -129,12 +134,31 @@ impl ShardHost {
             searcher,
             vectors: Mutex::new(vectors),
             open,
+            in_touch_until: Mutex::new(None),
         })
     }
 
     /// The Shard failed, or its Schema is not in line with the catalog: it no longer serves.
     pub(crate) fn not_open(&self) {
         self.open.set(0.0);
+    }
+
+    /// As a Secondary Replica, its Primary Replica answered an ask: it is in touch with it until
+    /// `until`.
+    pub(crate) fn in_touch(&self, until: Instant) {
+        *self
+            .in_touch_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(until);
+    }
+
+    /// As a Secondary Replica, whether it is in touch with its Primary Replica ([`Self::in_touch`]).
+    pub(crate) fn hears_primary(&self) -> bool {
+        let until = *self
+            .in_touch_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        until.is_some_and(|until| Instant::now() < until)
     }
 
     /// Opens a handle for each vector definition of `definitions` the host lacks: one an alter

@@ -124,7 +124,8 @@ pub struct ServerConfig {
     /// A Primary Replica that has had a Batch durable this long that an in-sync Secondary
     /// Replica has not said it holds proposes that Replica's removal from the In-sync set, and
     /// acknowledges without it once the change is committed (clustering design section 9.3);
-    /// one it is admitting is admitted no longer.
+    /// one it is admitting is admitted no longer. A Secondary Replica serves searches only while
+    /// its Primary Replica answered an ask it sent within this long (section 9.4).
     #[serde(with = "humantime_serde")]
     pub replica_lag_timeout: Duration,
     /// Tests only, never read from the file: every Shard is searched as one on another Node

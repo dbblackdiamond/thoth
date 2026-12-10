@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::fs::{FaultFs, Fs, RealFs};
@@ -26,7 +26,7 @@ use thoth_server::catalog::{
 };
 use thoth_server::config::{Config, RaiseClusterLevel};
 use thoth_server::coordinator::{
-    Coordinator, Stop, IN_SYNC_CHANGES, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS,
+    ApiError, Coordinator, Stop, IN_SYNC_CHANGES, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS,
 };
 use thoth_server::host::ShardHost;
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
@@ -1390,6 +1390,405 @@ fn a_move_of_a_shard_with_secondary_replicas_is_refused_changing_nothing() {
     let message = refusal["error"]["message"].as_str().unwrap();
     assert!(message.contains("Secondary Replicas"), "{message}");
     assert_eq!(cluster.same(), before);
+}
+
+// Searches on Secondary Replicas (clustering design section 9.4, thoth-ng-6xc9.4).
+
+/// The shard ops each Node of `cluster` is sent from now on, by name, until it restarts.
+fn ops(cluster: &Cluster) -> Vec<Arc<Mutex<Vec<String>>>> {
+    let ops = |node: &Node| {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        cluster
+            .network
+            .wrap(&node.address(), move |inner| -> Handler {
+                Arc::new(move |request: Vec<u8>| {
+                    log.lock().unwrap().extend(call_name(&request));
+                    inner(request)
+                })
+            });
+        seen
+    };
+    cluster.nodes.iter().map(ops).collect()
+}
+
+/// How many clauses rounds of searches, `Search` and `SearchRandom` ops, `seen` holds; it holds
+/// none from then on.
+fn taken(seen: &Mutex<Vec<String>>) -> usize {
+    let mut seen = seen.lock().unwrap();
+    let searches = (seen.iter()).filter(|op| ["Search", "SearchRandom"].contains(&op.as_str()));
+    let searches = searches.count();
+    seen.clear();
+    searches
+}
+
+/// `request`, a search of `articles` through `node`: its status and answer.
+fn search(node: &Node, request: &Value) -> (StatusCode, Value) {
+    let path = format!("{COLLECTIONS}/articles/search");
+    runtime().block_on(call(&node.api, "POST", &path, &request.to_string()))
+}
+
+/// Waits until every Replica of `c` finds each document of `ids` its Shard holds, searched
+/// through its own Node, which reads its own in-sync Replicas.
+fn indexed(cluster: &Cluster, c: &Collection, ids: std::ops::Range<u64>) {
+    for node in &cluster.nodes {
+        let held: BTreeSet<u64> = (node.coordinator.replicas(c.id).iter())
+            .map(|r| r.identity.shard_id as u64)
+            .collect();
+        let of = |i: &u64| c.shard_of(format!("doc-{i}").as_bytes()) as u64 + 1;
+        let want = ids.clone().filter(|i| held.contains(&of(i))).count();
+        eventually(&format!("{} indexes its Replicas", node.id()), || {
+            let (status, found) = search_every(node);
+            let hits = found["hits"].as_array().into_iter().flatten();
+            let ours = hits.filter(|h| held.contains(&h["shard"].as_u64().unwrap()));
+            status == StatusCode::OK && ours.count() == want
+        });
+    }
+}
+
+/// The Collection `articles` of one Shard of two Replicas over the three Nodes of `cluster`, 20
+/// documents written, held and indexed by both; where its Primary Replica, its Secondary
+/// Replica and the Node holding neither are in `nodes`.
+fn one_shard_of_two_replicas(cluster: &Cluster) -> (Collection, usize, usize, usize) {
+    created(&cluster.nodes[0], &replicated(1, 2));
+    let c = all_in_sync(cluster);
+    write(&cluster.nodes[0], 0..20);
+    caught_up(cluster, &c, 0..20);
+    indexed(cluster, &c, 0..20);
+    let s = &c.shards[0];
+    let primary = cluster.at(s.primary_replica.unwrap());
+    let secondary = cluster.at(s.secondary_replicas().next().unwrap());
+    let neither = (0..3)
+        .find(|at| ![primary, secondary].contains(at))
+        .unwrap();
+    (c, primary, secondary, neither)
+}
+
+/// The search of every document through `node` answers them all.
+fn finds_all(node: &Node, n: usize, what: &str) {
+    let (status, found) = search_every(node);
+    assert_eq!(status, StatusCode::OK, "{what}: {found}");
+    assert_eq!(
+        found["hits"].as_array().unwrap().len(),
+        n,
+        "{what}: {found}"
+    );
+}
+
+/// A search reads each Shard from any in-sync Replica (clustering design section 9.4): through a
+/// Node holding an in-sync Secondary Replica, that one, not the Primary Replica; through a Node
+/// holding none, each in-sync Replica in turn at random, where the lowest Node id of the
+/// In-sync set took them all.
+#[test]
+fn a_search_reads_its_node_s_in_sync_secondary_replica_and_a_node_holding_none_spreads_them() {
+    let cluster = Cluster::of(3, no_change);
+    let (_, primary, secondary, neither) = one_shard_of_two_replicas(&cluster);
+    let seen = ops(&cluster);
+    for _ in 0..10 {
+        finds_all(
+            &cluster.nodes[secondary],
+            20,
+            "through the Secondary Replica's Node",
+        );
+    }
+    let asked: Vec<usize> = seen.iter().map(|s| taken(s)).collect();
+    assert_eq!(asked, [0, 0, 0], "a Search sent to another Node");
+    for _ in 0..40 {
+        finds_all(
+            &cluster.nodes[neither],
+            20,
+            "through the Node holding neither",
+        );
+    }
+    let (on_primary, on_secondary) = (taken(&seen[primary]), taken(&seen[secondary]));
+    assert_eq!((on_primary + on_secondary, taken(&seen[neither])), (40, 0));
+    assert!(
+        on_primary > 0 && on_secondary > 0,
+        "{on_primary} and {on_secondary}"
+    );
+}
+
+/// A search whose Replica's Node is not reached, refuses it, as one whose Catalog no longer
+/// lists it in the In-sync set does, or has stopped is answered by the Shard's other in-sync
+/// Replica, at once, not 503, while the Catalog lists it in sync still: through a Node holding
+/// neither, whose searches go to each Replica in turn.
+#[test]
+fn a_search_whose_replica_is_not_reached_or_refuses_it_is_answered_by_another_in_sync_replica() {
+    let mut cluster = Cluster::of(3, no_change);
+    let (c, primary, secondary, neither) = one_shard_of_two_replicas(&cluster);
+    let ids: Vec<Uuid> = cluster.nodes.iter().map(Node::id).collect();
+    // Answers each `Search` with a refusal while `refusing`, counting them.
+    let (refusing, refused) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let version = cluster.nodes[secondary].coordinator.catalog().version;
+    let mut refusal = Vec::new();
+    let misrouted = Err::<(), _>(ApiError::Misrouted(version));
+    ciborium::into_writer(&misrouted, &mut refusal).unwrap();
+    let (on, count) = (Arc::clone(&refusing), Arc::clone(&refused));
+    cluster.network.wrap(
+        &cluster.nodes[secondary].address(),
+        move |inner| -> Handler {
+            Arc::new(move |request: Vec<u8>| {
+                if !on.load(Ordering::SeqCst) || call_name(&request).as_deref() != Some("Search") {
+                    return inner(request);
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let refusal = refusal.clone();
+                Box::pin(async move { refusal })
+            })
+        },
+    );
+    let seen = ops(&cluster);
+    let deadline = Config::default().server.request_deadline;
+    let searches = |cluster: &Cluster, what: &str| {
+        for _ in 0..20 {
+            let started = Instant::now();
+            finds_all(&cluster.nodes[cluster.at(ids[neither])], 20, what);
+            assert!(
+                started.elapsed() < deadline,
+                "{what}: {:?}",
+                started.elapsed()
+            );
+        }
+        let on_primary = taken(&seen[primary]);
+        assert_eq!(on_primary, 20, "{what}");
+    };
+    // Not reached: the Node holding neither cannot reach the Secondary Replica's.
+    let (neither_at, secondary_at) = (
+        cluster.nodes[neither].address(),
+        cluster.nodes[secondary].address(),
+    );
+    cluster.network.partition(&neither_at, &secondary_at);
+    searches(&cluster, "not reached");
+    assert_eq!(taken(&seen[secondary]), 0);
+    cluster.network.heal();
+    // Refused.
+    refusing.store(true, Ordering::SeqCst);
+    searches(&cluster, "refused");
+    assert!(refused.load(Ordering::SeqCst) > 0, "never refused");
+    refusing.store(false, Ordering::SeqCst);
+    // Stopped: its handler, left on the network, answers it unavailable.
+    taken(&seen[secondary]);
+    cluster.stop(secondary);
+    searches(&cluster, "stopped");
+    assert!(
+        taken(&seen[secondary]) > 0,
+        "never sent to the stopped Node"
+    );
+    // None of it a Catalog change.
+    let catalog = cluster.nodes[cluster.at(ids[neither])]
+        .coordinator
+        .catalog();
+    let s = &catalog.collection(1, "articles").unwrap().shards[0];
+    assert_eq!(s.in_sync, c.shards[0].in_sync);
+}
+
+/// A Secondary Replica that no longer hears from its Primary Replica stops serving searches
+/// within about `server.replica_lag_timeout`, while every Catalog lists it in sync still, as
+/// one cut off from it does, not told of its removal from the set (thoth-ng-6xc9.5): its own
+/// Node's searches go to the Primary Replica from then on, and those it is sent another Node
+/// reads there too. In touch again, it serves them again.
+#[test]
+fn a_secondary_replica_out_of_touch_with_its_primary_replica_serves_no_search_past_the_lag_timeout()
+{
+    let cluster = Cluster::of(3, lag_timeout);
+    let (c, primary, secondary, neither) = one_shard_of_two_replicas(&cluster);
+    let asks = asks(&cluster);
+    let seen = ops(&cluster);
+    finds_all(&cluster.nodes[secondary], 20, "in touch");
+    assert_eq!(taken(&seen[primary]), 0, "read on its own Node");
+    asks.gated.store(true, Ordering::SeqCst);
+    let gated = Instant::now();
+    loop {
+        finds_all(&cluster.nodes[secondary], 20, "falling out of touch");
+        if taken(&seen[primary]) > 0 {
+            break;
+        }
+        assert!(gated.elapsed() < LAG_TIMEOUT * 5, "{:?}", gated.elapsed());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Its last answered ask was sent before the gate, by as long as its Primary Replica held it
+    // and a loaded machine's delays, so only the upper bound holds.
+    let took = gated.elapsed();
+    assert!(took < LAG_TIMEOUT + Duration::from_secs(2), "{took:?}");
+    // An ask sent before the gate and answered late puts it back in touch until the timeout
+    // past its sending, so past the gate plus the timeout it is out for good.
+    std::thread::sleep((gated + LAG_TIMEOUT).saturating_duration_since(Instant::now()));
+    taken(&seen[primary]);
+    for _ in 0..10 {
+        finds_all(&cluster.nodes[secondary], 20, "out of touch");
+        finds_all(
+            &cluster.nodes[neither],
+            20,
+            "through the Node holding neither",
+        );
+    }
+    assert_eq!(
+        taken(&seen[primary]),
+        20,
+        "every search read the Primary Replica"
+    );
+    for node in &cluster.nodes {
+        assert_eq!(in_sync(node), c.shards[0].placement, "no Catalog change");
+    }
+    asks.gated.store(false, Ordering::SeqCst);
+    eventually("it serves its Node's searches again", || {
+        finds_all(&cluster.nodes[secondary], 20, "in touch again");
+        taken(&seen[primary]) == 0
+    });
+}
+
+/// The Nodes `ids` holds that `token` names, by the position of the Shard each answered for
+/// (`Token`, `route::replica_name`): none for a token that names none.
+fn named(token: &Value, ids: &[Uuid]) -> Vec<Option<Uuid>> {
+    let token = token.as_str().unwrap();
+    let names = (56..token.len()).step_by(8);
+    let name = |at: usize| u32::from_str_radix(&token[at..at + 8], 16).unwrap();
+    let node = |name: u32| ids.iter().copied().find(|id| id.as_u128() as u32 == name);
+    names.map(|at| node(name(at))).collect()
+}
+
+/// Pages of a search through each Node in turn, of a Collection of two Replicas of each Shard,
+/// hold every hit once on unchanged data. Each page's token is read by whichever Node takes the
+/// next, which reads each Shard from the Replica the token names, its own as well: so every
+/// page ranks on the Replicas of the first (clustering design section 9.4, ADR-0018).
+#[test]
+fn pages_through_each_node_hold_every_hit_once_and_read_the_replicas_their_token_names() {
+    let cluster = Cluster::of(3, no_change);
+    created(&cluster.nodes[0], &replicated(3, 2));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[1], 0..60);
+    caught_up(&cluster, &c, 0..60);
+    indexed(&cluster, &c, 0..60);
+    let ids: Vec<Uuid> = cluster.nodes.iter().map(Node::id).collect();
+    let seen = ops(&cluster);
+    let axis = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for query in [
+        json!({ "text": { "query": "search" } }),
+        json!({ "filter": { "range": { "field": "year", "gte": 0 } } }),
+        json!({ "vector": { "field": "embedding", "values": axis } }),
+        json!({}),
+    ] {
+        let mut request = query.clone();
+        (request["top_k"], request["page_size"]) = (json!(60), json!(7));
+        let mut pks = BTreeSet::new();
+        for page in 0.. {
+            let through = page % 3;
+            let names = request.get("pagination_token").map(|t| named(t, &ids));
+            for s in &seen {
+                taken(s);
+            }
+            let (status, found) = search(&cluster.nodes[through], &request);
+            assert_eq!(status, StatusCode::OK, "{query} page {page}: {found}");
+            for hit in found["hits"].as_array().unwrap() {
+                let pk = hit["pk"].as_str().unwrap().to_owned();
+                assert!(pks.insert(pk), "{query} page {page}: twice");
+            }
+            if let Some(names) = names {
+                assert_eq!(names.len(), 3, "{query}");
+                let want: BTreeSet<usize> = (names.iter())
+                    .map(|n| cluster.at(n.expect("each Shard's Replica named")))
+                    .filter(|at| *at != through)
+                    .collect();
+                let asked: BTreeSet<usize> = (0..3).filter(|at| taken(&seen[*at]) > 0).collect();
+                assert_eq!(asked, want, "{query} page {page}");
+            }
+            match found.get("pagination_token") {
+                Some(token) => request["pagination_token"] = token.clone(),
+                None => break,
+            }
+        }
+        assert_eq!(pks.len(), 60, "{query}");
+    }
+}
+
+/// A page whose token names a Replica that has left the In-sync set since is read from another
+/// in-sync Replica: a Node whose Catalog says so sends it nowhere else.
+#[test]
+fn a_page_whose_replica_left_the_in_sync_set_reads_another_in_sync_replica() {
+    let cluster = Cluster::of(3, lag_timeout);
+    let (_, primary, secondary, neither) = one_shard_of_two_replicas(&cluster);
+    let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 20, "page_size": 5 });
+    let (status, first) = search(&cluster.nodes[secondary], &every);
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let ids: Vec<Uuid> = cluster.nodes.iter().map(Node::id).collect();
+    let token = first["pagination_token"].clone();
+    assert_eq!(named(&token, &ids), [Some(ids[secondary])]);
+    // Its asks unanswered, it lags past the timeout on a write and leaves the set.
+    let asks = asks(&cluster);
+    asks.gated.store(true, Ordering::SeqCst);
+    write(&cluster.nodes[primary], 20..21);
+    let p = ids[primary];
+    eventually("the Node holding neither applies the removal", || {
+        in_sync(&cluster.nodes[neither]) == BTreeSet::from([p])
+    });
+    let seen = ops(&cluster);
+    let mut next = every.clone();
+    next["pagination_token"] = token;
+    let (status, page) = search(&cluster.nodes[neither], &next);
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["hits"].as_array().unwrap().len(), 5, "{page}");
+    assert_eq!(named(&page["pagination_token"], &ids), [Some(p)]);
+    assert_eq!((taken(&seen[primary]), taken(&seen[secondary])), (1, 0));
+}
+
+/// A search allowing partial results leaves a Shard out only when none of its in-sync Replicas
+/// answers: one of them not reached, it reads the other; neither, it leaves the Shard out.
+#[test]
+fn a_partial_search_leaves_a_shard_out_only_when_none_of_its_in_sync_replicas_answers() {
+    fn long_lag(config: &mut Config) {
+        // So that no Replica cut off falls out of touch while the test searches.
+        config.server.replica_lag_timeout = Duration::from_secs(60);
+    }
+    let cluster = Cluster::of(3, long_lag);
+    created(&cluster.nodes[0], &replicated(2, 2));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..40);
+    caught_up(&cluster, &c, 0..40);
+    indexed(&cluster, &c, 0..40);
+    // A Shard the Node `x` holds no Replica of, read on the two others; `x` holds the other.
+    let ids: Vec<Uuid> = cluster.nodes.iter().map(Node::id).collect();
+    let (s, x) = (c.shards.iter())
+        .find_map(|s| {
+            (0..3)
+                .find(|at| !s.placement.contains(&ids[*at]))
+                .map(|x| (s, x))
+        })
+        .unwrap();
+    let held = (c.shards.iter()).filter(|s| s.placement.contains(&ids[x]));
+    assert_eq!(held.count(), 1, "{c:?}");
+    let others: Vec<usize> = (0..3).filter(|at| *at != x).collect();
+    let partial = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 100,
+        "allow_partial": true });
+    let address = |at: usize| cluster.nodes[at].address();
+    // Each of the two not reached in turn.
+    for cut in &others {
+        cluster.network.partition(&address(x), &address(*cut));
+        for _ in 0..20 {
+            let (status, found) = search(&cluster.nodes[x], &partial);
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["partial"], false, "{found}");
+            let whole = json!({ "shards_answered": 2, "shards_total": 2 });
+            assert_eq!(found["coverage"], whole, "{found}");
+            assert_eq!(found["hits"].as_array().unwrap().len(), 40, "{found}");
+        }
+        cluster.network.heal();
+    }
+    cluster.network.partition(&address(x), &address(others[0]));
+    cluster.network.partition(&address(x), &address(others[1]));
+    let (status, found) = search(&cluster.nodes[x], &partial);
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["partial"], true, "{found}");
+    assert_eq!(
+        found["coverage"],
+        json!({ "shards_answered": 1, "shards_total": 2 })
+    );
+    let left_out = found["hits"].as_array().unwrap().iter();
+    assert!(left_out
+        .map(|h| &h["shard"])
+        .all(|shard| *shard != s.shard_id));
 }
 
 /// Write latency with one Replica and with two, one write at a time through the Primary

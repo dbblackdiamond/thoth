@@ -38,9 +38,27 @@ pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
     s.in_sync.contains(&node)
 }
 
+/// Whether `shard`, the Replica of Shard `s` on Node `node` as its Catalog places it, serves a
+/// search now (clustering design section 9.4): a member of the In-sync set; a Secondary Replica
+/// only while in touch with its Primary Replica ([`ShardHost::hears_primary`]), since one cut off
+/// from it hears of no removal from the set (`thoth-ng-6xc9.5`). Read where this Node picks its
+/// own Replica for a search ([`Coordinator::search_replica`]) and where it serves another Node's
+/// round (`ShardService::readable`).
+pub(crate) fn serves_searches(s: &ShardRange, node: Uuid, shard: &ShardHost) -> bool {
+    holds_in_sync(s, node) && (holds_primary(s, node) || shard.hears_primary())
+}
+
 /// The Nodes a search goes to, each with the positions of the Shards it answers for: `None` is
 /// this Node.
 pub(super) type Route = Vec<(Option<ShardClient>, Vec<usize>)>;
+
+/// How a page's token names the Replica of a Shard that answered (clustering design section
+/// 9.4): by the low 32 bits of its Node's id, random in a UUIDv7, so two Replicas of one Shard
+/// share a name about once in four billion pairs; a page may then read the other, as one whose
+/// Replica left the In-sync set does.
+pub(super) fn replica_name(node: Uuid) -> u32 {
+    node.as_u128() as u32
+}
 
 /// Where a shard op goes.
 pub(crate) enum To {
@@ -151,29 +169,62 @@ impl Coordinator {
         Ok(ShardClient::new(self.catalog.transport(), address))
     }
 
-    /// The Nodes a search of `c` goes to, as `catalog` places its Shards, each with the positions
-    /// of the Shards it answers for, in order: per Shard one Node holding an in-sync Replica, this
-    /// Node first, otherwise the lowest Node id of its In-sync set (clustering design sections
-    /// 6.2 and 9.4). `None` is this Node, first when it answers for any. 503 for a Shard with no
-    /// in-sync Replica, or one on a Node the Catalog has no cluster address for, as a lost one;
-    /// with `partial`, such a Shard is left out instead, and returned by its position.
+    /// The Node whose Replica of Shard `at` of `c` a search reads (clustering design sections 6.2
+    /// and 9.4), of the members of its In-sync set but those `tried`, which did not answer this
+    /// search, and this Node while its Replica serves no search ([`serves_searches`]): the one a
+    /// page's token `named` ([`replica_name`]), so that its pages read the Replicas that ranked
+    /// its first; otherwise this Node; otherwise one drawn by `seed`, random for each search, so
+    /// that the searches of a Node holding no Replica of the Shard spread evenly over its
+    /// in-sync Replicas with no state kept, where the lowest Node id would take them all. None
+    /// when no member is left.
+    pub(super) fn search_replica(
+        &self,
+        c: &Collection,
+        at: usize,
+        (named, tried, seed): (Option<u32>, &BTreeSet<(usize, Uuid)>, u64),
+    ) -> Option<Uuid> {
+        let (s, here) = (&c.shards[at], self.node_id());
+        let serves_here = || {
+            let shard = self.service.shard(c.identity(at));
+            shard.is_ok_and(|shard| serves_searches(s, here, &shard))
+        };
+        let members: Vec<Uuid> = (s.in_sync.iter().copied())
+            .filter(|n| !tried.contains(&(at, *n)) && (*n != here || serves_here()))
+            .collect();
+        let named = named.and_then(|named| members.iter().find(|n| replica_name(**n) == named));
+        match (named, members.contains(&here)) {
+            (Some(named), _) => Some(*named),
+            (None, true) => Some(here),
+            (None, false) if members.is_empty() => None,
+            (None, false) => {
+                let drawn = seed.wrapping_add(at as u64) % members.len() as u64;
+                Some(members[drawn as usize])
+            }
+        }
+    }
+
+    /// The Nodes a search sends its Shards `ats` to, in order, as `catalog` places them, each to
+    /// the Node `read` gives it by its position ([`Coordinator::search_replica`]): each Node with
+    /// the positions of the Shards it answers for, in order. `None` is this Node, first when it
+    /// answers for any. 503 for a Shard `read` gives none, with no in-sync Replica to read, or one
+    /// on a Node the Catalog has no cluster address for, as a lost one; with `partial`, such a
+    /// Shard is left out instead, and returned by its position.
     pub(super) fn search_route(
         &self,
         catalog: &Catalog,
-        c: &Collection,
+        (ats, read): (&[usize], &[Option<Uuid>]),
         partial: bool,
     ) -> Result<(Route, BTreeSet<usize>), ApiError> {
         let here = self.node_id();
         let (mut nodes, mut missing) = (BTreeMap::<_, Vec<usize>>::new(), BTreeSet::new());
-        for (at, s) in c.shards.iter().enumerate() {
-            let node = match (holds_in_sync(s, here), s.in_sync.first()) {
-                (true, _) => None,
-                (false, Some(node)) => Some(*node),
-                (false, None) if partial => {
+        for &at in ats {
+            let node = match read[at] {
+                Some(node) => (node != here).then_some(node),
+                None if partial => {
                     missing.insert(at);
                     continue;
                 }
-                (false, None) => return Err(ApiError::ShardUnavailable),
+                None => return Err(ApiError::ShardUnavailable),
             };
             nodes.entry(node).or_default().push(at);
         }
@@ -686,9 +737,13 @@ mod tests {
             .clone();
         c.shards[1].in_sync = BTreeSet::from([Uuid::now_v7()]);
         c.shards[2].in_sync.clear();
-        let refused = node.search_route(&catalog, &c, false).err();
-        assert_eq!(refused, Some(ApiError::ShardUnavailable));
-        let (route, missing) = node.search_route(&catalog, &c, true).unwrap();
+        let tried = BTreeSet::new();
+        let read: Vec<_> = (0..3)
+            .map(|at| node.search_replica(&c, at, (None, &tried, 0)))
+            .collect();
+        let route = |partial| node.search_route(&catalog, (&[0, 1, 2], &read), partial);
+        assert_eq!(route(false).err(), Some(ApiError::ShardUnavailable));
+        let (route, missing) = route(true).unwrap();
         assert_eq!(missing, BTreeSet::from([1, 2]));
         let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
         assert_eq!(route, [(true, &vec![0])]);

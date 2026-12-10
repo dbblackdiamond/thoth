@@ -10,7 +10,9 @@
 //! and fetch carry each Shard's, and are refused by a Node that does not hold an in-sync Replica
 //! of it there.
 use crate::catalog::{CatalogStore, CollectionState, ShardRange};
-use crate::coordinator::{fenced, holds_in_sync, holds_primary, locate, takes_writes, ApiError};
+use crate::coordinator::{
+    fenced, holds_in_sync, holds_primary, locate, serves_searches, takes_writes, ApiError,
+};
 use crate::file_copy::Offered;
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops::{self, append_error, Clauses, ShardJob};
@@ -731,17 +733,42 @@ impl ShardService {
     }
 
     /// The hosted Shards of `parts`, each where this Node holds an in-sync Replica of it at the
-    /// Primary term `primary_terms` gives it, in their order, 0 past its end; refused otherwise,
-    /// naming the Catalog's version (clustering design section 6.2).
+    /// Primary term `primary_terms` gives it, in their order, 0 past its end; refused otherwise
+    /// (clustering design section 6.2). A search's clauses round (`clauses`) is served only by
+    /// a Replica that serves searches ([`Self::readable`]); its later rounds read what that
+    /// round ranked there, as this Node's own Shards do through views pinned at it, so contact
+    /// lost meanwhile fails none of them (section 9.4).
     fn in_sync<T>(
         &self,
         parts: Vec<(ShardIdentity, T)>,
         primary_terms: &[u64],
+        clauses: bool,
     ) -> Result<Vec<(Arc<ShardHost>, T)>, ApiError> {
         let terms = primary_terms.iter().copied().chain(std::iter::repeat(0));
+        let shard = |identity, term| match clauses {
+            true => self.readable(identity, term),
+            false => self.placed(identity, term, holds_in_sync),
+        };
         (parts.into_iter().zip(terms))
-            .map(|((identity, part), term)| Ok((self.placed(identity, term, holds_in_sync)?, part)))
+            .map(|((identity, part), term)| Ok((shard(identity, term)?, part)))
             .collect()
+    }
+
+    /// The hosted Shard `identity`, when this Node's Catalog lists it in the In-sync set at
+    /// `primary_term`, refused otherwise naming the Catalog's version, and when it serves
+    /// searches ([`serves_searches`]), refused unavailable otherwise, as a Secondary Replica out
+    /// of touch with its Primary Replica: the caller reads another Replica.
+    fn readable(
+        &self,
+        identity: ShardIdentity,
+        primary_term: u64,
+    ) -> Result<Arc<ShardHost>, ApiError> {
+        let shard = self.placed(identity, primary_term, holds_in_sync)?;
+        let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
+        let (catalog, here) = (store.snapshot(), store.id());
+        let serves = locate(&catalog, identity)
+            .is_some_and(|(c, at)| serves_searches(&c.shards[at], here, &shard));
+        serves.then_some(shard).ok_or(ApiError::ShardUnavailable)
     }
 
     /// Each op runs as the Coordinator runs it on its own Shards: the blocking ones off the
@@ -788,7 +815,7 @@ impl ShardService {
                 rerank,
             } => {
                 let shards = shards.into_iter().map(|s| (s, ())).collect();
-                let shards: Vec<_> = (self.in_sync(shards, &primary_terms)?.into_iter())
+                let shards: Vec<_> = (self.in_sync(shards, &primary_terms, true)?.into_iter())
                     .map(|(s, ())| s)
                     .collect();
                 let lists = blocking(move || {
@@ -806,7 +833,7 @@ impl ShardService {
                 primary_terms,
                 top_k,
             } => {
-                let shards = self.in_sync(shards, &primary_terms)?;
+                let shards = self.in_sync(shards, &primary_terms, true)?;
                 let lists = blocking(move || {
                     engine.search_each(shards, |(shard, seed)| {
                         shard_ops::search_random(shard, *seed, top_k).map(|(_, lists)| lists)
@@ -821,7 +848,7 @@ impl ShardService {
                 keys,
                 primary_terms,
             } => {
-                let parts = self.in_sync(keys, &primary_terms)?;
+                let parts = self.in_sync(keys, &primary_terms, false)?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rerank_by_key(shard, clauses.clone(), keys.clone())
@@ -834,7 +861,7 @@ impl ShardService {
                 keys,
                 primary_terms,
             } => {
-                let parts = self.in_sync(keys, &primary_terms)?;
+                let parts = self.in_sync(keys, &primary_terms, false)?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rescore_by_key(shard, clauses.clone(), keys.clone())
@@ -848,7 +875,7 @@ impl ShardService {
                 without_vectors,
             } => {
                 // Each Shard's part at once, as the Coordinator reads its own Shards'.
-                let reads: Vec<_> = (self.in_sync(keys, &primary_terms)?.into_iter())
+                let reads: Vec<_> = (self.in_sync(keys, &primary_terms, false)?.into_iter())
                     .map(|(shard, keys)| {
                         tokio::task::spawn_blocking(move || {
                             let read = thoth_engine::fs::for_search(|| {
