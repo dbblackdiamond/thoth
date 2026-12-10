@@ -51,11 +51,27 @@ pub(crate) enum To {
 }
 
 /// The Collection of Shard `identity` in `catalog`, if active, and the Shard's position in it.
-pub(super) fn locate(catalog: &Catalog, identity: ShardIdentity) -> Option<(&Collection, usize)> {
+pub(crate) fn locate(catalog: &Catalog, identity: ShardIdentity) -> Option<(&Collection, usize)> {
     let c = (catalog.collections.iter())
         .find(|c| c.id.as_u128() == identity.collection_id && c.state == CollectionState::Active)?;
     let at = (c.shards.iter()).position(|s| s.shard_id == identity.shard_id)?;
     Some((c, at))
+}
+
+/// Refuses a write to Shard `at` of `c` while its In-sync set is smaller than `c`'s
+/// `min_in_sync`, retryably (clustering design section 9.2): checked by its Primary Replica.
+pub(crate) fn takes_writes(c: &Collection, at: usize) -> Result<(), ApiError> {
+    let s = &c.shards[at];
+    match c.short_of_in_sync(s) {
+        false => Ok(()),
+        true => Err(ApiError::InSyncBelowMin(format!(
+            "Shard {} of `{}` has {} Replicas in its In-sync set, fewer than its `min_in_sync` of {}: retry shortly, a write with the same Op id",
+            s.shard_id,
+            c.name,
+            s.in_sync.len(),
+            c.min_in_sync
+        ))),
+    }
 }
 
 /// `call`, the shard op `op` that only reads, sent to the Node `client` reaches, answered by
@@ -197,6 +213,7 @@ impl Coordinator {
             // A Move's source may fence it under the call (its hand-over): through the shard
             // service, a refusal then is a stale route, held as any other.
             if !fenced(shard, primary_term) && c.shards[at].moving.is_none() {
+                takes_writes(c, at)?;
                 let appended = shard_ops::append(shard, primary_term, op_id, mutations, wait);
                 return appended.await.map_err(|e| self.failed(c, at, e));
             }
@@ -386,11 +403,11 @@ impl Coordinator {
     /// built, waiting for one when none is free ([`Coordinator::round_slot`]). A Shard the op
     /// finds failed stops this Node, as a request made here does.
     async fn serve_shard(
-        self: &Arc<Self>,
+        self: Arc<Self>,
         mut request: ShardRequest,
     ) -> Result<ShardResponse, ApiError> {
         if let ShardRequest::ExportShard { shard, move_id } = request {
-            let this = Arc::clone(self);
+            let this = Arc::clone(&self);
             let export = tokio::task::spawn_blocking(move || this.export_shard(shard, move_id));
             let export = export
                 .await
@@ -400,7 +417,7 @@ impl Coordinator {
             });
         }
         if let ShardRequest::HandOver { shard, move_id } = request {
-            let this = Arc::clone(self);
+            let this = Arc::clone(&self);
             let fence =
                 tokio::task::spawn_blocking(move || this.fence_for_hand_over(shard, move_id));
             let fence = fence.await.map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -413,7 +430,7 @@ impl Coordinator {
             part,
         } = request
         {
-            let this = Arc::clone(self);
+            let this = Arc::clone(&self);
             let part = tokio::task::spawn_blocking(move || {
                 this.export_part(shard, (move_id, manifest_id), part)
             });
@@ -432,7 +449,7 @@ impl Coordinator {
             held,
         } = request
         {
-            let this = Arc::clone(self);
+            let this = Arc::clone(&self);
             let shipped =
                 tokio::task::spawn_blocking(move || this.ship_log(shard, move_id, (from, held)));
             let (bytes, end) = shipped
@@ -449,14 +466,12 @@ impl Coordinator {
             node,
             from,
             held,
+            committed,
+            serves,
         } = request
         {
-            let this = Arc::clone(self);
-            let shipped =
-                tokio::task::spawn_blocking(move || this.ship_replica(shard, node, (from, held)));
-            let (bytes, end, primary_term) = shipped
-                .await
-                .map_err(|e| ApiError::Internal(e.to_string()))??;
+            let ask = (from, held, committed);
+            let (bytes, end, primary_term) = self.answer_replica(shard, node, ask, serves).await?;
             return Ok(ShardResponse::ShipReplica {
                 hash: *blake3::hash(&bytes).as_bytes(),
                 bytes: ciborium::Value::Bytes(bytes),

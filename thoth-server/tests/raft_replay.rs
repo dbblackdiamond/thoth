@@ -66,6 +66,7 @@ fn create(value: u64) -> Change {
         state: CollectionState::Active,
         shards: shard_ranges(1),
         replicas: 1,
+        min_in_sync: 1,
         fields: Default::default(),
         dropped_fields: Default::default(),
         field_ids: None,

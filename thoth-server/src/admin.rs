@@ -144,7 +144,7 @@ async fn placed(coordinator: &Arc<Coordinator>) -> Response {
 /// as its Replica cannot lead yet or its Nodes' releases refuse it, lists why, `waiting`
 /// (`Coordinator::waiting_to_lead`). Each Shard lists its `secondary_replicas`
 /// (`ShardRange::secondary_replicas`) and the placed Replicas outside its In-sync set,
-/// `catching_up`; each Collection its `replicas`.
+/// `catching_up`; each Collection its `replicas` and `min_in_sync`.
 async fn placement_of(coordinator: &Arc<Coordinator>) -> Value {
     let catalog = coordinator.catalog();
     let waiting = coordinator.waiting_to_lead(&catalog).await;
@@ -162,7 +162,8 @@ async fn placement_of(coordinator: &Arc<Coordinator>) -> Value {
     let collection = |c: &crate::catalog::Collection| {
         let (id, name, state, replicas) = (c.id, &c.name, c.state, c.replicas);
         let shards: Vec<Value> = c.shards.iter().map(shard).collect();
-        json!({ "id": id, "name": name, "state": state, "replicas": replicas, "shards": shards })
+        let min_in_sync = c.min_in_sync;
+        json!({ "id": id, "name": name, "state": state, "replicas": replicas, "min_in_sync": min_in_sync, "shards": shards })
     };
     let collections: Vec<Value> = catalog.collections.iter().map(collection).collect();
     json!({ "version": catalog.version, "collections": collections })

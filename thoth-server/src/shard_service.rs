@@ -10,7 +10,7 @@
 //! and fetch carry each Shard's, and are refused by a Node that does not hold an in-sync Replica
 //! of it there.
 use crate::catalog::{CatalogStore, CollectionState, ShardRange};
-use crate::coordinator::{fenced, holds_in_sync, holds_primary, ApiError};
+use crate::coordinator::{fenced, holds_in_sync, holds_primary, locate, takes_writes, ApiError};
 use crate::file_copy::Offered;
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops::{self, append_error, Clauses, ShardJob};
@@ -172,16 +172,23 @@ pub enum ShardRequest {
         held: u64,
     },
     /// The Canonical log's frames from Seq `from`, a Batch's first, for the Secondary Replica
-    /// on Node `node`, which holds the log through `held` durably, `from - 1` (clustering design
-    /// section 9). Answered by the Coordinator of the Primary Replica, which refuses it, naming
-    /// its Catalog version, unless that Catalog names it the Primary Replica and `node` a
-    /// Secondary Replica. New in 0.0.4: sent only for a Collection of more than one Replica,
-    /// which only a cluster at level 0.0.4 or above holds.
+    /// on Node `node`, which holds the log through `held` durably, `from - 1`, and committed
+    /// through `committed` (clustering design section 9). Answered by the Coordinator of the
+    /// Primary Replica, which refuses it, naming its Catalog version, unless that Catalog names
+    /// it the Primary Replica and `node` a Secondary Replica, and which holds it while it has
+    /// nothing past `held` to ship and has committed nothing past `committed`, for a while.
+    /// `serves` is the version of the Collection as the Secondary Replica's Catalog holds it,
+    /// if it serves every active definition and Codebook version the Collection names there:
+    /// its admission to the In-sync set checks it (`Change::InSync`). New in 0.0.4: sent only
+    /// for a Collection of more than one Replica, which only a cluster at level 0.0.4 or above
+    /// holds.
     ShipReplica {
         shard: ShardIdentity,
         node: Uuid,
         from: u64,
         held: u64,
+        committed: u64,
+        serves: Option<u64>,
     },
 }
 
@@ -693,6 +700,14 @@ impl ShardService {
         }
     }
 
+    /// Refuses a write to Shard `identity` while this Node's Catalog gives it an In-sync set
+    /// smaller than its Collection's `min_in_sync` ([`takes_writes`]).
+    fn takes_writes(&self, identity: ShardIdentity) -> Result<(), ApiError> {
+        let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
+        let catalog = store.snapshot();
+        locate(&catalog, identity).map_or(Ok(()), |(c, at)| takes_writes(c, at))
+    }
+
     /// The hosted Shard `identity`, when this Node's Catalog holds its Collection active and, at
     /// `primary_term`, places here the Replica `holds` names; refused otherwise, naming the
     /// Catalog's version.
@@ -743,6 +758,7 @@ impl ShardService {
                 mutations,
                 wait,
             } => {
+                self.takes_writes(shard)?;
                 let shard = self.primary(shard, primary_term)?;
                 let decoded = mutations.into_iter().map(|frame| {
                     let record = LogRecord::decode_owned(frame);
@@ -858,6 +874,7 @@ impl ShardService {
                 filter,
                 wait,
             } => {
+                self.takes_writes(shard)?;
                 let shard = self.primary(shard, primary_term)?;
                 let config = &self.config;
                 let submitted = shard_ops::submit_delete_job(&shard, config, job_id, &filter, wait);
@@ -1112,19 +1129,23 @@ impl ShardClient {
     }
 
     /// The Primary Replica's log from Seq `from` for the Secondary Replica on Node `node`, which
-    /// holds it through `held` durably ([`ShardRequest::ShipReplica`]), its hash checked: whole
-    /// Batches, the Primary Replica's committed Seq when it read them, and its Primary term.
+    /// holds it through `held` durably and committed through `committed`, serving the
+    /// Collection as at version `serves` if it does ([`ShardRequest::ShipReplica`]), its hash
+    /// checked: whole Batches, the Primary Replica's committed Seq, and its Primary term.
     pub async fn ship_replica(
         &self,
         shard: ShardIdentity,
         node: Uuid,
-        (from, held): (u64, u64),
+        (from, held, committed): (u64, u64, u64),
+        serves: Option<u64>,
     ) -> Result<(Vec<u8>, u64, u64), ApiError> {
         let request = ShardRequest::ShipReplica {
             shard,
             node,
             from,
             held,
+            committed,
+            serves,
         };
         match self.call(&request).await? {
             ShardResponse::ShipReplica {
@@ -1513,6 +1534,8 @@ mod tests {
                 node: Uuid::from_u128(7),
                 from: 42,
                 held: 41,
+                committed: 40,
+                serves: Some(9),
             },
         ];
         requests.iter().for_each(round_trip);

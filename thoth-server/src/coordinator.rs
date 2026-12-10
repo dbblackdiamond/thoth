@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
-use thoth_engine::log::{Ack, Engine, LogError, Revision, RESERVED_OP_ID_PREFIX};
+use thoth_engine::log::{Ack, Engine, LogError, Revision, ShardIdentity, RESERVED_OP_ID_PREFIX};
 use thoth_engine::schema::IndexState;
 use thoth_engine::search::IndexDefinition;
 use thoth_format::limits::{
@@ -51,7 +51,7 @@ pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
 pub use reset::Reset;
 use route::To;
-pub(crate) use route::{fenced, holds_in_sync, holds_primary};
+pub(crate) use route::{fenced, holds_in_sync, holds_primary, locate, takes_writes};
 pub use search::{SearchRequest, SearchResults};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
@@ -96,6 +96,9 @@ pub struct CollectionDecl {
     /// 0.0.4 or above.
     #[serde(default = "one")]
     pub replicas: u32,
+    /// The In-sync set each Shard needs to take writes, 1 to `replicas`.
+    #[serde(default = "one")]
+    pub min_in_sync: u32,
     #[serde(default)]
     pub fields: BTreeMap<String, FieldDecl>,
 }
@@ -118,6 +121,9 @@ pub struct CollectionInfo {
     /// Left out at 1.
     #[serde(skip_serializing_if = "is_one")]
     pub replicas: u32,
+    /// Left out at 1.
+    #[serde(skip_serializing_if = "is_one")]
+    pub min_in_sync: u32,
     /// The catalog version that last changed it.
     pub version: u64,
     pub fields: BTreeMap<String, FieldInfo>,
@@ -303,6 +309,11 @@ pub enum ApiError {
     /// The cause is logged, not sent.
     #[error("internal error")]
     Internal(String),
+    /// A write to a Shard whose In-sync set is smaller than its Collection's `min_in_sync`
+    /// (clustering design section 9.2). New in 0.0.4: answered only for a Collection of more
+    /// than one Replica, which only a cluster at level 0.0.4 or above holds.
+    #[error("{0}")]
+    InSyncBelowMin(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -374,6 +385,9 @@ pub struct Coordinator {
     /// The Secondary Replicas here whose thread follows their Primary Replica's log, by
     /// Collection and Shard ([`Coordinator::run_replicas`]).
     secondaries: Mutex<BTreeSet<(Uuid, u32)>>,
+    /// What each Secondary Replica of a Primary Replica here last told it, by Shard
+    /// (`replicas.rs`).
+    followers: Mutex<HashMap<ShardIdentity, replicas::Followers>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -446,6 +460,9 @@ impl CollectionDecl {
         }
         if self.replicas == 0 {
             return refuse("`replicas` must be 1 or more".into());
+        }
+        if !(1..=self.replicas).contains(&self.min_in_sync) {
+            return refuse("`min_in_sync` must be 1 to `replicas`".into());
         }
         Self::validate_fields(&self.fields)
     }
@@ -623,6 +640,7 @@ impl Coordinator {
             exports: Mutex::default(),
             pins: Mutex::default(),
             secondaries: Mutex::default(),
+            followers: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             stats,
@@ -1078,7 +1096,9 @@ impl Coordinator {
         tenant == self.server.tenant.name
     }
 
-    /// Stops serving: readiness fails from now on and [`Coordinator::stopped`] resolves.
+    /// Stops serving: readiness fails from now on and [`Coordinator::stopped`] resolves. Each
+    /// Shard begins closing: a write waiting for its In-sync set hears so at once, retryably,
+    /// rather than at the request deadline; others go on as before (CL6).
     pub fn stop(&self, why: Stop) {
         // A failure outranks a clean stop: the exit status must say what failed.
         self.stop.send_modify(|stop| {
@@ -1086,6 +1106,8 @@ impl Coordinator {
                 *stop = Some(why);
             }
         });
+        let hosts = lock(&self.hosts);
+        (hosts.values().flat_map(|h| &h.shards)).for_each(|s| s.shard.close());
     }
 
     /// Why the Server stops, once it does.
@@ -1342,6 +1364,7 @@ impl Coordinator {
             state: c.state,
             shards: c.shards.len() as u32,
             replicas: c.replicas,
+            min_in_sync: c.min_in_sync,
             version: c.version,
             fields: c.fields.iter().map(field).collect(),
         })
@@ -1420,6 +1443,7 @@ impl Coordinator {
             state: CollectionState::Active,
             shards: shard_ranges(decl.shards),
             replicas: decl.replicas,
+            min_in_sync: decl.min_in_sync,
             fields: decl.fields.clone(),
             dropped_fields: Default::default(),
             // Applying the change assigns the field ids.
@@ -1465,6 +1489,7 @@ impl Coordinator {
             }
             let same = existing.shards.len() == decl.shards as usize
                 && existing.replicas == decl.replicas
+                && existing.min_in_sync == decl.min_in_sync
                 && existing.fields == decl.fields;
             return match same {
                 true => Ok(Some(existing.clone())),

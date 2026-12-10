@@ -1,68 +1,134 @@
-//! Secondary Replicas (clustering design section 9, `thoth-ng-6xc9.2`). A Collection created
-//! with `replicas` above 1 has as many Replicas of each Shard, each on a Node of its own: its
-//! Primary Replica, and Secondary Replicas, catching up. Each Node's reconcile opens those
-//! placed on it as Secondary Replicas, under the Catalog's Primary term (`moves.rs`), and the
-//! Primary Replica's Node holds a retention pin for each (`catalog::replica_holder`).
+//! Secondary Replicas and the In-sync set (clustering design section 9, `thoth-ng-6xc9.2`,
+//! `thoth-ng-6xc9.3`). A Collection created with `replicas` above 1 has as many Replicas of each
+//! Shard, each on a Node of its own: its Primary Replica, and Secondary Replicas. Each Node's
+//! reconcile opens those placed on it as Secondary Replicas, under the Catalog's Primary term
+//! and the outside commit (`moves.rs`), and the Primary Replica's Node holds a retention pin for
+//! each (`catalog::replica_holder`).
 //!
 //! Each Secondary Replica pulls: a thread on its Node asks the Primary Replica's Node for its
 //! Canonical log past the Seq it holds durably ([`ShardRequest::ShipReplica`]), as a Move's
 //! destination does (`catch_up.rs`), and appends the frames as they are, at the Seqs they carry
 //! (CL10), under the Primary term the answer carries: one below its own is refused, appending
-//! nothing (CL5). Its durable Seq is its cursor, so a restart resumes where it stands, and the
-//! Primary Replica keeps nothing per Secondary Replica but the pin, which each ask moves onto
-//! what the Secondary Replica holds (CL9). Nothing waits on a Secondary Replica: the Primary
-//! Replica acknowledges a write as alone, and the In-sync set is the Primary Replica alone.
+//! nothing (CL5). Its durable Seq is its cursor, so a restart resumes where it stands. The
+//! Primary Replica holds an ask that finds nothing to ship and nothing new committed to tell
+//! for up to [`LONG_POLL`], so a Batch ships as soon as it is durable (`thoth-ng-6xc9.33`).
+//!
+//! Each ask tells the Primary Replica the Seq the Secondary Replica holds durably: its pin
+//! follows it there (CL9), and, for a Replica of its In-sync set, its committed Seq follows the
+//! lowest durable Seq of the set (CL2). The answer carries the committed Seq, which the
+//! Secondary Replica commits through as far as it holds the log, so it learns it without
+//! waiting for the next write. A Secondary Replica that holds the log the last answer shipped
+//! it whole, and serves every active definition and Codebook version, is admitted to the
+//! In-sync set ([`Change::InSync`]): its Primary Replica goes under the outside commit first,
+//! so the committed Seq waits on it from then on, and proposes the change once it holds the
+//! log to that committed Seq.
 //!
 //! [`ShardRequest::ShipReplica`]: crate::shard_service::ShardRequest::ShipReplica
 use super::catch_up::{records, PART_BYTES};
+use super::hand_over::cannot_lead;
+use super::moves::block_on;
 use super::route::locate;
 use super::{holds_primary, lock, ApiError, Coordinator};
-use crate::catalog::{replica_holder, Catalog, CollectionState};
+use crate::catalog::{
+    replica_holder, Catalog, CatalogError, Change, Collection, CollectionState, Level, ShardRange,
+};
 use crate::file_copy::CALL_WAIT;
+use crate::host::ShardHost;
+use crate::shard_ops::append_error;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use thoth_engine::log::ShardIdentity;
-use thoth_engine::manifest::ReplicaRole;
+use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use uuid::Uuid;
 
-/// The wait after an ask that brought nothing new, or failed, doubled after each up to
+/// The wait after an ask that failed, or was not made, doubled after each up to
 /// [`LONGEST_WAIT`].
 const FIRST_WAIT: Duration = Duration::from_millis(20);
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a Primary Replica holds an ask with nothing to ship and nothing new committed.
+const LONG_POLL: Duration = Duration::from_millis(500);
+
+/// What the Secondary Replicas of a Primary Replica here last told it.
+#[derive(Default)]
+pub(super) struct Followers {
+    /// By Node, the Seq its Secondary Replica holds durably, as its last ask said.
+    held: HashMap<Uuid, u64>,
+    /// By Node, this Replica's durable Seq when its last answer to it shipped the log through
+    /// it, whole: one holding that much keeps up.
+    whole_to: HashMap<Uuid, u64>,
+    /// The Nodes whose Secondary Replica is being admitted to the In-sync set: the committed
+    /// Seq waits on them already.
+    admitting: BTreeSet<Uuid>,
+}
+
 /// The Shard of Collection `id` at `shard` whose Secondary Replica the Catalog places on Node
-/// `node`: its identity and the Node holding its Primary Replica, if any.
+/// `node`: its Collection and place there.
 fn secondary_of(
     catalog: &Catalog,
     (id, shard): (Uuid, u32),
     node: Uuid,
-) -> Option<(ShardIdentity, Option<Uuid>)> {
+) -> Option<(&Collection, usize)> {
     let c =
         (catalog.collections.iter()).find(|c| c.id == id && c.state == CollectionState::Active)?;
     let at = c.shards.iter().position(|s| s.shard_id == shard)?;
-    let s = &c.shards[at];
-    s.secondary_replicas()
-        .any(|n| n == node)
-        .then(|| (c.identity(at), s.primary_replica))
+    (c.shards[at].secondary_replicas().any(|n| n == node)).then_some((c, at))
 }
 
 impl Coordinator {
-    /// The Primary Replica's side of a Secondary Replica's catch-up
-    /// ([`ShardRequest::ShipReplica`]): the frames of its log from Seq `from`, whole Batches up
-    /// to about a part's bytes, as its log stores them (`Shard::ship_frames`), its committed Seq
-    /// before it read them, and its Primary term. The Secondary Replica on Node `node` holds
-    /// the log through `held` durably, so its pin follows it there, never past `from - 1`, off
-    /// the ask's path ([`Self::follow_pin`]). Refused naming this Node's Catalog version unless
-    /// that Catalog names the Replica here the Primary Replica and `node` a Secondary Replica.
-    /// Blocking.
+    /// The Primary Replica's answer to its Secondary Replica on Node `node`, which holds the log
+    /// through `held` durably and committed through `committed`, and serves the Collection as
+    /// at version `serves`, if it does ([`ShardRequest::ShipReplica`]): its log from Seq `from`,
+    /// whole Batches up to about a part's bytes, as its log stores them (`Shard::ship_frames`),
+    /// its committed Seq, and its Primary term. The ask is heard first ([`Self::heard_from`]),
+    /// committing what it allows; then, with nothing to ship and the committed Seq not past
+    /// `committed`, held until one changes, for up to [`LONG_POLL`]. Refused naming this Node's
+    /// Catalog version unless that Catalog names the Replica here the Primary Replica and `node`
+    /// a Secondary Replica. Neither the Replica nor the Coordinator is held across the wait: a
+    /// reconcile closing the Replica, or a Node stopping, would wait on it.
     ///
     /// [`ShardRequest::ShipReplica`]: crate::shard_service::ShardRequest::ShipReplica
-    pub(super) fn ship_replica(
+    pub(super) async fn answer_replica(
+        self: Arc<Self>,
+        identity: ShardIdentity,
+        node: Uuid,
+        (from, held, committed): (u64, u64, u64),
+        serves: Option<u64>,
+    ) -> Result<(Vec<u8>, u64, u64), ApiError> {
+        let internal = |e: tokio::task::JoinError| ApiError::Internal(e.to_string());
+        let this = Arc::clone(&self);
+        let heard =
+            tokio::task::spawn_blocking(move || this.heard_from(identity, node, held, serves));
+        let (host, through) = heard.await.map_err(internal)??;
+        if let Some(through) = through.filter(|t| *t > host.shard.committed_seq()) {
+            host.shard
+                .commit_through(through)
+                .await
+                .map_err(append_error)?;
+        }
+        let mut seqs = host.shard.watch_seqs();
+        let this = Arc::downgrade(&self);
+        drop((host, self));
+        let news = |&(durable, now): &(u64, u64)| durable >= from || now > committed;
+        let _ = tokio::time::timeout(LONG_POLL, seqs.wait_for(news)).await;
+        let this = this.upgrade().ok_or(ApiError::ShardUnavailable)?;
+        let shipped = tokio::task::spawn_blocking(move || this.ship_replica(identity, node, from));
+        shipped.await.map_err(internal)?
+    }
+
+    /// Hears the ask of the Secondary Replica on Node `node` of Shard `identity`, which holds the
+    /// log through `held` durably and serves its Collection as at version `serves`: its pin
+    /// follows it, off the ask's path ([`Self::follow_pin`]); it is admitted to the In-sync set
+    /// if it may be ([`Self::admit`]), or no longer if it may not. Returns the Primary Replica
+    /// and the Seq it may commit through, if any ([`Self::commit_target`]). Blocking.
+    fn heard_from(
         self: &Arc<Self>,
         identity: ShardIdentity,
         node: Uuid,
-        (from, held): (u64, u64),
-    ) -> Result<(Vec<u8>, u64, u64), ApiError> {
+        held: u64,
+        serves: Option<u64>,
+    ) -> Result<(Arc<ShardHost>, Option<u64>), ApiError> {
         let catalog = self.catalog.snapshot();
         let misrouted = || ApiError::Misrouted(catalog.version);
         let (c, at) = locate(&catalog, identity).ok_or_else(misrouted)?;
@@ -71,25 +137,169 @@ impl Coordinator {
             return Err(misrouted());
         }
         let host = self.service.shard(identity)?;
-        let replica = host.shard.replica();
         // Its reconcile has not made it the Primary Replica yet.
+        if host.shard.replica().role != ReplicaRole::PrimaryReplica {
+            return Err(ApiError::ShardUnavailable);
+        }
+        let holder = replica_holder(node);
+        // Taken by the reconcile here once the Catalog names the Secondary Replica.
+        if (host.shard.retention_pins().iter()).any(|p| p.holder == holder) {
+            self.follow_pin((identity, &host.shard), holder, held);
+        }
+        let (may, admitting) = {
+            let mut followers = lock(&self.followers);
+            let f = followers.entry(identity).or_default();
+            f.held.insert(node, held);
+            let keeps_up = f.admitting.contains(&node)
+                || f.whole_to.get(&node).is_some_and(|whole| held >= *whole);
+            let may = !s.in_sync.contains(&node) && keeps_up && serves == Some(c.version);
+            (may, f.admitting.contains(&node))
+        };
+        if may && catalog.at_least(Level(0, 0, 4)) {
+            self.admit(&host, (c, at), node, held)?;
+        } else if admitting {
+            // It no longer serves the Collection as named: the committed Seq waits on it no more.
+            let _changes = lock(&self.changes);
+            lock(&self.followers)
+                .entry(identity)
+                .or_default()
+                .admitting
+                .remove(&node);
+            self.hold_commit_mode(identity, &host)?;
+        }
+        let catalog = self.catalog.snapshot();
+        let s = locate(&catalog, identity).map(|(c, at)| &c.shards[at]);
+        let through = s.and_then(|s| self.commit_target(identity, s, host.shard.durable_seq()));
+        Ok((host, through))
+    }
+
+    /// Admits the Secondary Replica on Node `node` of Shard `at` of `c`, which holds the log
+    /// through `held` and keeps up, to the In-sync set: the Primary Replica `host` goes under
+    /// the outside commit first, so that its committed Seq waits on `node` from then on; once
+    /// `node` holds the log to that committed Seq, [`Change::InSync`] is proposed. Refused, the
+    /// Replica is admitted no longer; its outcome unknown, it is proposed again at the next
+    /// ask. Under `changes`. Blocking.
+    fn admit(
+        &self,
+        host: &ShardHost,
+        (c, at): (&Collection, usize),
+        node: Uuid,
+        held: u64,
+    ) -> Result<(), ApiError> {
+        let _changes = lock(&self.changes);
+        let identity = c.identity(at);
+        lock(&self.followers)
+            .entry(identity)
+            .or_default()
+            .admitting
+            .insert(node);
+        self.hold_commit_mode(identity, host)?;
+        if held < host.shard.committed_seq() {
+            return Ok(());
+        }
+        let s = &c.shards[at];
+        let change = Change::InSync {
+            id: c.id,
+            shard: s.shard_id,
+            node,
+            primary_term: s.primary_term,
+            version: c.version,
+        };
+        match self.catalog.commit(change) {
+            Ok(_) => {}
+            Err(CatalogError::Refused(why)) => {
+                tracing::info!(collection_id = %c.id, shard = s.shard_id, %node, why, "a Secondary Replica is not admitted to the In-sync set: asked again");
+            }
+            Err(e) => {
+                tracing::warn!(collection_id = %c.id, shard = s.shard_id, %node, cause = %e, "a Secondary Replica's admission to the In-sync set is not known to be committed: proposed again");
+                return Ok(());
+            }
+        }
+        lock(&self.followers)
+            .entry(identity)
+            .or_default()
+            .admitting
+            .remove(&node);
+        self.hold_commit_mode(identity, host)
+    }
+
+    /// Whether the Primary Replica here of Shard `s` (`identity`) commits from outside: while
+    /// its In-sync set holds another Replica, or one is being admitted to it. A Collection of
+    /// one Replica never does.
+    pub(super) fn commits_outside(&self, identity: ShardIdentity, s: &ShardRange) -> bool {
+        let admitting = lock(&self.followers)
+            .get(&identity)
+            .is_some_and(|f| !f.admitting.is_empty());
+        s.in_sync.len() > 1 || admitting
+    }
+
+    /// Puts the Primary Replica `host` of Shard `identity` under the outside commit, or takes it
+    /// out, as [`Self::commits_outside`] says from this Node's Catalog. Out of it, the Replica
+    /// commits what it holds. Under `changes`. Blocking.
+    fn hold_commit_mode(&self, identity: ShardIdentity, host: &ShardHost) -> Result<(), ApiError> {
+        let catalog = self.catalog.snapshot();
+        let Some((c, at)) = locate(&catalog, identity) else {
+            return Ok(());
+        };
+        let outside_commit = self.commits_outside(identity, &c.shards[at]);
+        let replica = host.shard.replica();
+        if replica.role != ReplicaRole::PrimaryReplica || replica.outside_commit == outside_commit {
+            return Ok(());
+        }
+        let set = block_on(host.shard.set_replica(ReplicaState {
+            outside_commit,
+            ..replica
+        }));
+        set.map(drop).map_err(append_error)
+    }
+
+    /// The Seq the Primary Replica of Shard `s` (`identity`), durable through `durable`, may
+    /// commit through: the lowest durable Seq of its In-sync set and of the Replicas being
+    /// admitted to it, as each last told it (CL2); none while one has not told it since this
+    /// Node started.
+    fn commit_target(&self, identity: ShardIdentity, s: &ShardRange, durable: u64) -> Option<u64> {
+        let here = self.node_id();
+        let followers = lock(&self.followers);
+        let f = followers.get(&identity);
+        let admitting = f.into_iter().flat_map(|f| &f.admitting);
+        let members: BTreeSet<&Uuid> = s
+            .in_sync
+            .iter()
+            .filter(|n| **n != here)
+            .chain(admitting)
+            .collect();
+        let target = members
+            .into_iter()
+            .try_fold(durable, |t, n| Some(t.min(*f?.held.get(n)?)));
+        target
+    }
+
+    /// The part of the log the Primary Replica here of Shard `identity` ships its Secondary
+    /// Replica on Node `node` from Seq `from`, the committed Seq, and the Primary term. A part
+    /// that holds the log through what was durable when it was read is recorded as whole.
+    /// Blocking.
+    fn ship_replica(
+        &self,
+        identity: ShardIdentity,
+        node: Uuid,
+        from: u64,
+    ) -> Result<(Vec<u8>, u64, u64), ApiError> {
+        let host = self.service.shard(identity)?;
+        let replica = host.shard.replica();
         if replica.role != ReplicaRole::PrimaryReplica {
             return Err(ApiError::ShardUnavailable);
         }
-        let end = host.shard.committed_seq();
+        let (end, durable) = (host.shard.committed_seq(), host.shard.durable_seq());
         let frames = host.shard.ship_frames(from, PART_BYTES).map_err(|e| {
             ApiError::Internal(format!("shipping the log to a Secondary Replica: {e}"))
         })?;
-        let holder = replica_holder(node);
-        // Taken by the reconcile here once the Catalog names the Secondary Replica.
-        if host
-            .shard
-            .retention_pins()
-            .iter()
-            .any(|p| p.holder == holder)
-        {
-            let held = held.min(from.saturating_sub(1));
-            self.follow_pin((identity, &host.shard), holder, held);
+        if (frames.len() as u64) < PART_BYTES {
+            let mut followers = lock(&self.followers);
+            followers
+                .entry(identity)
+                .or_default()
+                .whole_to
+                .insert(node, durable);
         }
         Ok((frames, end, replica.primary_term))
     }
@@ -118,20 +328,23 @@ impl Coordinator {
     }
 
     /// One ask of the Secondary Replica here of Shard `shard` of Collection `id` to its Primary
-    /// Replica for its log past the Seq it holds durably, appended under the Primary term the
-    /// answer carries: whether it appended anything. None once the Catalog places no such
-    /// Secondary Replica here. The Replica is held only while it is read or appended to, never
-    /// across the call: a reconcile closing it here would wait on it.
+    /// Replica for its log past the Seq it holds durably: it commits through the committed Seq
+    /// the answer carries, as far as it holds the log, then appends the frames under the
+    /// Primary term the answer carries. Whether it asked; none once the Catalog places no such
+    /// Secondary Replica here. The Replica is held only while it is read or appended to, and the
+    /// Coordinator not across the call, which its Primary Replica may hold: a reconcile closing
+    /// the Replica, or the Node stopping, would wait on it.
     fn ship_once(
-        &self,
+        self: Arc<Self>,
         rt: &tokio::runtime::Runtime,
         (id, shard): (Uuid, u32),
     ) -> Result<Option<bool>, String> {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
-        let Some((identity, primary)) = secondary_of(&catalog, (id, shard), here) else {
+        let Some((c, at)) = secondary_of(&catalog, (id, shard), here) else {
             return Ok(None);
         };
-        let client = self.client(&catalog, primary);
+        let identity = c.identity(at);
+        let client = self.client(&catalog, c.shards[at].primary_replica);
         let client = client.map_err(|_| "no Primary Replica to ask".to_string())?;
         let replica = || self.service.shard(identity).map_err(|e| e.to_string());
         let open = replica()?;
@@ -139,30 +352,52 @@ impl Coordinator {
         if open.shard.replica().role != ReplicaRole::SecondaryReplica {
             return Ok(Some(false));
         }
-        let held = open.shard.durable_seq();
-        drop(open);
-        let asked = client.ship_replica(identity, here, (held + 1, held));
+        let (held, committed) = (open.shard.durable_seq(), open.shard.committed_seq());
+        let serves = cannot_lead(c, &open).is_none().then_some(c.version);
+        let this = Arc::downgrade(&self);
+        drop((open, catalog, self));
+        let asked = client.ship_replica(identity, here, (held + 1, held, committed), serves);
         let asked = rt.block_on(async { tokio::time::timeout(CALL_WAIT, asked).await });
         let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
-        let (bytes, _, primary_term) = asked.map_err(|e| format!("the Primary Replica: {e}"))?;
+        let (bytes, end, primary_term) = asked.map_err(|e| format!("the Primary Replica: {e}"))?;
         let records = records(&bytes)?;
-        if records.is_empty() {
-            return Ok(Some(false));
+        // The Node stopped meanwhile: the next turn finds it so.
+        let Some(this) = this.upgrade() else {
+            return Ok(Some(true));
+        };
+        let open = this.service.shard(identity).map_err(|e| e.to_string())?;
+        // A Primary Replica named before this Replica's ships nothing, nor commits (CL5).
+        let current = open.shard.replica().primary_term;
+        if primary_term < current {
+            return Err(format!(
+                "the Primary Replica answers under Primary term {primary_term}, below {current}"
+            ));
         }
-        let open = replica()?;
-        let appended = rt.block_on(open.shard.append_shipped_under(primary_term, records));
-        appended.map_err(|e| format!("appending the Primary Replica's log: {e}"))?;
+        // What its Primary Replica committed, as far as this Replica holds it (CL2).
+        let through = end.min(open.shard.durable_seq());
+        if through > open.shard.committed_seq() {
+            let committed = rt.block_on(open.shard.commit_through(through));
+            committed.map_err(|e| format!("committing the Primary Replica's log: {e}"))?;
+        }
+        if !records.is_empty() {
+            let appended = rt.block_on(open.shard.append_shipped_under(primary_term, records));
+            appended.map_err(|e| format!("appending the Primary Replica's log: {e}"))?;
+        }
         Ok(Some(true))
     }
 }
 
 /// The Secondary Replica here of Shard `shard` of Collection `id` following its Primary
 /// Replica's log, on a thread of its own, until the Catalog places it here no more or the Node
-/// stops ([`Coordinator::ship_once`]): at once after an ask that appended, else after
-/// [`FIRST_WAIT`], doubled up to [`LONGEST_WAIT`] while nothing comes; a failure is logged once
-/// until another. Between asks the thread does not hold the Coordinator, so a Coordinator
-/// dropped meanwhile ends it. It lets its claim go under `changes`, having found the Replica
-/// no longer placed there, so a change placing it again starts another.
+/// stops ([`Coordinator::ship_once`]): at once after an answer, which its Primary Replica holds
+/// while there is nothing new; else after [`FIRST_WAIT`], doubled up to [`LONGEST_WAIT`]; a
+/// failure is logged once until another. Between asks, and across one, the thread does not
+/// hold the Coordinator, so a Coordinator dropped meanwhile ends it. It lets its claim go under
+/// `changes`, having found the Replica no longer placed there, so a change placing it again
+/// starts another.
+///
+/// shortcut: one OS thread per Secondary Replica, each blocked on its ask; a Node holding
+/// thousands of them wants tasks on a runtime instead.
 fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
     // A panic lets the claim go, so the next reconcile starts another.
     struct Unwinding(Weak<Coordinator>, (Uuid, u32));
@@ -173,7 +408,7 @@ fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
             }
         }
     }
-    let _unwinding = Unwinding(this.clone(), (id, shard));
+    let (weak, _unwinding) = (this.clone(), Unwinding(this.clone(), (id, shard)));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -189,6 +424,9 @@ fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
         }
         let slept = match this.ship_once(&rt, (id, shard)) {
             Ok(None) => {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
                 let _change = lock(&this.changes);
                 let here = this.node_id();
                 if secondary_of(&this.catalog.snapshot(), (id, shard), here).is_none() {
@@ -213,7 +451,6 @@ fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
         if !slept.is_zero() {
             wait = (wait * 2).min(LONGEST_WAIT);
         }
-        drop(this);
         std::thread::sleep(slept);
     }
 }

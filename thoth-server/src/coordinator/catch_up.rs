@@ -146,7 +146,8 @@ impl Coordinator {
         }
         let failed =
             |e: String| ApiError::Internal(format!("shipping the log for Move {move_id}: {e}"));
-        let end = host.shard.committed_seq();
+        // What it ships through, held for an outside commit or not: the fence's last Seq.
+        let end = host.shard.durable_seq();
         let frames = host.shard.ship_frames(from, PART_BYTES);
         let held = held.min(from.saturating_sub(1));
         self.follow_pin((identity, &host.shard), m.holder(), held);
@@ -239,7 +240,7 @@ impl Coordinator {
         through: Option<u64>,
     ) -> Result<u64, String> {
         let replica = || self.service.shard(identity).map_err(|e| e.to_string());
-        let mut held = replica()?.shard.committed_seq();
+        let mut held = replica()?.shard.durable_seq();
         if through.is_some_and(|t| held >= t) {
             return Ok(held);
         }
