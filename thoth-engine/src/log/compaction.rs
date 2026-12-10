@@ -51,8 +51,9 @@ use thoth_format::{
 pub enum CompactionOutcome {
     /// No trigger fired on Packs at or below `pk_directory_seq`.
     Idle,
-    /// The compaction pool could not hold the next block's buffers, or the Shard closes:
-    /// nothing was published, and the next run tries again.
+    /// The compaction pool could not hold the next block's buffers, the Shard closes, or (from
+    /// a trigger) its writer holds Batches past the committed Seq (CL6): nothing was published,
+    /// and the next run tries again.
     BackedOff,
     Compacted(CompactionReport),
     /// Seq-adjacent Projection chunks (one whose dead rows reached the trigger, or a run small
@@ -439,6 +440,12 @@ impl Compactor {
             return Ok(CompactionOutcome::Idle);
         };
         let outcome = self.run(&mut state, &pin, horizon, inputs.clone());
+        // The writer holds Batches past the committed Seq (CL6): not a failure, and every
+        // candidate would meet it, so the inputs sit out nothing and the next trigger retries.
+        if let Err(LogError::CompactionRefused(why)) = &outcome {
+            tracing::debug!(why, "compaction waits for the held Batches to commit");
+            return Ok(CompactionOutcome::BackedOff);
+        }
         if !matches!(outcome, Ok(CompactionOutcome::Compacted(_))) {
             let runs = self.config.compaction.failed_input_skip_runs;
             if runs > 0 {

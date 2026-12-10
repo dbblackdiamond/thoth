@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::task::{Context, Waker};
 use std::thread::JoinHandle;
 use thoth_engine::fs::{FaultFs, OpKind};
-use thoth_engine::log::{Ack, AppendError, LogError, Shard};
+use thoth_engine::log::{Ack, AppendError, CompactionOutcome, LogError, Shard};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use thoth_engine::search::{Filter, FilterValue, Query};
 use thoth_engine::visibility::{VisibilityError, VisibilityStep, VisibilityWorker};
@@ -291,6 +291,34 @@ fn closing_a_shard_fails_its_held_appends_and_the_reopen_holds_their_batches_aga
     assert_eq!(shard.replica(), promoted);
     assert!(shard.get(b"pk-a").unwrap().is_some());
     assert!(shard.get(b"pk-late").unwrap().is_none());
+}
+
+#[test]
+fn a_compaction_trigger_backs_off_while_batches_are_held_and_compacts_once_they_commit() {
+    let mut config = derived_config(2);
+    config.compaction.small_pack_count_trigger = 2;
+    let h = harness_with(config);
+    let shard = Arc::new(h.open_real());
+    for op in ["a", "b"] {
+        append(&shard, op, vec![put(&format!("pk-{op}"), b"1")]).unwrap();
+        seal_now(&h, &shard);
+    }
+    flush_for_compaction(&shard, &h.config);
+    let packs = |s: &Shard| -> Vec<u64> { s.packs().iter().map(|p| p.pack_id).collect() };
+    let inputs = packs(&shard);
+    block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();
+    let c = append_held(&shard, "c", vec![put("pk-c", b"1")]);
+    // Each trigger backs off, not refused, its inputs sitting out no run.
+    for _ in 0..2 {
+        assert_eq!(shard.compact().unwrap(), CompactionOutcome::BackedOff);
+    }
+    assert_eq!(packs(&shard), inputs);
+    block_on(shard.commit_through(shard.durable_seq())).unwrap();
+    join_within(c, "c committed").unwrap();
+    match shard.compact().unwrap() {
+        CompactionOutcome::Compacted(report) => assert_eq!(report.inputs, inputs),
+        other => panic!("the next trigger compacts: {other:?}"),
+    }
 }
 
 #[test]
