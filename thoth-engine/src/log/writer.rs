@@ -440,13 +440,29 @@ impl Writer {
     /// A change of role, every Batch queued before it decided: replies with the last committed
     /// Seq, past which a Secondary Replica's writer commits no Batch of its own (CL7); the last
     /// durable one under an outside commit. Leaving an outside commit commits what is durable.
+    /// A change of commit mode is published before any Batch is served under it (CL6).
     fn change_role(&mut self, replica: ReplicaState) -> Result<u64, AppendError> {
         if let Some(e) = &self.failure {
             return Err(AppendError::Failed(Arc::clone(e)));
         }
+        let mode_changes = replica.outside_commit != self.replica.outside_commit;
         self.take_role(replica)?;
         if !replica.outside_commit {
             self.commit_through(u64::MAX)?;
+        }
+        if mode_changes {
+            // A reopen under the old mode would commit, or consume, past what this one allows.
+            let delta = ManifestDelta {
+                replica: Some(replica),
+                committed_seq: Some(self.shared.committed_seq()),
+                ..Default::default()
+            };
+            if let Err(e) = self.shared.publish(delta) {
+                self.fail(e);
+                return Err(AppendError::Failed(Arc::clone(
+                    self.failure.as_ref().unwrap(),
+                )));
+            }
         }
         Ok(self.next_seq - 1)
     }

@@ -1381,8 +1381,9 @@ impl Shard {
     /// role. `AppendError::Failed` if that append, the writer or the manifest publish failed:
     /// calling again with the same state is safe. `replica.outside_commit` is kept with the role
     /// (CL6): the writer takes it with this change, not with a marker, which commits as the
-    /// Replica did before; leaving it commits every durable Batch first. Under it `L` is the
-    /// last durable Seq.
+    /// Replica did before, and publishes a change of it, the whole state with it, before any
+    /// Batch under it; leaving it commits every durable Batch first. Under it `L` is the last
+    /// durable Seq.
     pub async fn set_replica(&self, replica: ReplicaState) -> Result<u64, AppendError> {
         let current = self.shared.replica();
         if replica.primary_term < current.primary_term {
@@ -1420,8 +1421,6 @@ impl Shard {
         if replica != current {
             let delta = ManifestDelta {
                 replica: Some(replica),
-                // Taking an outside commit, from the Seq the directories took so far (CL6).
-                committed_seq: replica.outside_commit.then(|| self.shared.committed_seq()),
                 ..Default::default()
             };
             self.shared.publish(delta).map_err(failed)?;
