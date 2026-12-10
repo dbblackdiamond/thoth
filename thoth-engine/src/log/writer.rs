@@ -578,14 +578,13 @@ impl Writer {
         Ok(self.shared.committed_seq())
     }
 
-    /// Commits the first `n` uncommitted Batches. The manifest records the committed Seq before
-    /// anything consumes up to it, so a reopen never finds a consumer past it (CL6).
+    /// Commits the first `n` uncommitted Batches: the directories take them, recording the
+    /// committed Seq with them, and their appends resolve. The manifest records it with its
+    /// next publish, before anything there runs past it: no publish on the commit's path
+    /// (CL6, thoth-ng-6xc9.27).
     fn commit(&mut self, n: usize) -> Result<(), LogError> {
         let seq = self.uncommitted[n - 1].ack.last_seq;
-        self.shared.publish(ManifestDelta {
-            committed_seq: Some(seq),
-            ..Default::default()
-        })?;
+        self.shared.fs.crash_point("commit.taking")?;
         self.shared.set_committed(|c| c.seq = seq);
         let now = self.shared.clock.now_ms();
         self.shared
@@ -959,6 +958,8 @@ impl Writer {
             self.wait_for_seal()?;
         }
         let committed = shared.committed();
+        // So the next log's first Seq records a commit through the one before it, which a
+        // reopen under an outside commit reads as such (CL6).
         debug_assert_eq!(
             committed.seq, committed.durable_seq,
             "a Pack holds only committed Batches"

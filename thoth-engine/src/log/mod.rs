@@ -467,7 +467,10 @@ impl Shared {
     /// Publishes `delta` and moves the readers' view onto the result. The view's pin only
     /// moves forward: a publisher that lost a race with a newer one (a seal, a Segment build)
     /// leaves the newer pin in place, so any thread may publish without racing a seal.
-    pub(crate) fn publish(&self, delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
+    pub(crate) fn publish(&self, mut delta: ManifestDelta) -> Result<Arc<Manifest>, LogError> {
+        // Every publish records the committed Seq of its time: whatever it persists was read
+        // through it, so a reopen never finds it past the record (CL6).
+        delta.committed_seq = delta.committed_seq.max(Some(self.committed_seq()));
         let new_generation = delta.visibility.is_some();
         let manifest = self.manifests.publish(delta)?;
         let pin = self.manifests.pin().expect("a manifest was just published");
@@ -1087,10 +1090,15 @@ impl Shard {
             engine.path.clone(),
             manifest.derived_checkpoints.pk_directory_seq,
         )?;
-        // The log past what an outside commit recorded waits for it (CL6).
+        // The log past what an outside commit recorded waits for it (CL6). Three records: the
+        // manifest's, the Seq either directory applied, which takes only committed Batches, and
+        // the active log's start, as a log rotates only with nothing held past the commit.
+        let recorded = (acknowledged.max(pk.applied_seq()?))
+            .max(recovered.header.first_seq - 1)
+            .min(recovered.committed_seq);
         let committed = Committed {
             seq: match manifest.replica.outside_commit {
-                true => manifest.derived_checkpoints.committed_seq,
+                true => (manifest.derived_checkpoints.committed_seq).max(recorded),
                 false => recovered.committed_seq,
             },
             durable_seq: recovered.committed_seq,
@@ -1501,9 +1509,9 @@ impl Shard {
 
     /// Under an outside commit ([`ReplicaState::outside_commit`]), commits the durable Batches
     /// through `through`, the last whole one at or below it, and returns the committed Seq: the
-    /// manifest records it first, then the directories take them and their appends resolve. A
-    /// Replica that commits what it syncs has nothing to commit. `AppendError::Failed` if the
-    /// writer or the publish failed: reopen, and commit again.
+    /// directories take them, recording it, and their appends resolve; the manifest records it
+    /// with its next publish (CL6). A Replica that commits what it syncs has nothing to commit.
+    /// `AppendError::Failed` if the writer failed: reopen, and commit again.
     pub async fn commit_through(&self, through: u64) -> Result<u64, AppendError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");

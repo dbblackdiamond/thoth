@@ -159,14 +159,13 @@ fn an_outside_commit_holds_every_consumer_at_the_committed_seq_until_it_advances
 
 #[test]
 fn a_crash_with_the_committed_seq_held_back_reopens_consuming_nothing_past_it() {
-    // A power cut with nothing in flight, then at each step of a commit: before its manifest
-    // is durable the reopen commits as before it, after it as the commit says.
+    // A power cut with nothing in flight, then at each step of a commit: before the directories
+    // take it the reopen commits as before it, after it as the commit says. A commit publishes
+    // no manifest (thoth-ng-6xc9.27): the publishes that record it are crashed in
+    // `a_power_cut_after_an_acknowledged_commit_reopens_with_nothing_persisted_past_its_record`.
     for (point, recorded) in [
         (None, false),
-        (Some("manifest.synced"), false),
-        (Some("current.synced"), false),
-        (Some("current.renamed"), false),
-        (Some("current.dir_synced"), true),
+        (Some("commit.taking"), false),
         (Some("commit.recorded"), true),
     ] {
         crash_while_held(point, recorded);
@@ -345,10 +344,6 @@ fn a_change_of_commit_mode_is_durable_before_any_batch_under_it() {
 /// points reached from there, with how often.
 fn change_commit_mode(taking: bool, crash: Option<(&str, u64)>) -> BTreeMap<String, u64> {
     let what = format!("taking {taking}, crash {crash:?}");
-    let hits = |f: &FaultFs| -> BTreeMap<String, u64> {
-        let seen = f.crash_points_seen().into_iter();
-        seen.map(|p| (p.clone(), f.crash_point_hits(&p))).collect()
-    };
     let h = harness_with(derived_config(2));
     let (gate_fs, gate) = GateFs::unsynced();
     let fault = Arc::new(FaultFs::new(gate_fs));
@@ -386,10 +381,7 @@ fn change_commit_mode(taking: bool, crash: Option<(&str, u64)>) -> BTreeMap<Stri
         fault.crashed() || shard.durable_seq() >= b_last
     });
     let _ = block_on(change);
-    let reached = (hits(&fault).into_iter())
-        .map(|(p, n)| (p.clone(), n - start.get(&p).copied().unwrap_or(0)))
-        .filter(|(_, n)| *n > 0)
-        .collect();
+    let reached = reached_since(&fault, &start);
     let recovered = fault.recover();
     // A held append waits until its writer fails: a commit after the power cut fails it.
     let _ = block_on(shard.commit_through(u64::MAX));
@@ -411,6 +403,176 @@ fn change_commit_mode(taking: bool, crash: Option<(&str, u64)>) -> BTreeMap<Stri
         visibility_seq(&shard) <= committed,
         "{what}: the visibility worker"
     );
+    reached
+}
+
+/// How often each crash point was hit so far.
+fn hits(f: &FaultFs) -> BTreeMap<String, u64> {
+    let seen = f.crash_points_seen().into_iter();
+    seen.map(|p| (p.clone(), f.crash_point_hits(&p))).collect()
+}
+
+/// The points from `start` on, with how often each was hit since.
+fn reached_since(f: &FaultFs, start: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+    (hits(f).into_iter())
+        .map(|(p, n)| (p.clone(), n - start.get(&p).copied().unwrap_or(0)))
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), target).unwrap();
+        }
+    }
+}
+
+/// What persists past a commit the manifest has yet to record, in [`unrecorded_commit`].
+#[derive(Debug, Clone, Copy)]
+enum Persist {
+    /// Nothing: the power is cut once the append is acknowledged.
+    Nothing,
+    /// The visibility worker publishes its generation through the commit.
+    Visibility,
+    /// The active log rotates, and is sealed into a Pack.
+    Seal,
+}
+
+/// A commit takes effect at once and publishes no manifest, which records it later
+/// (thoth-ng-6xc9.27). A power cut once a Batch is acknowledged so, with nothing run since, or
+/// at each crash point of a visibility step or a seal through it, reopens consistent whether
+/// the directories' journal kept the commit or lost it: kept, the reopen commits through it;
+/// lost, through what the manifest or the active log recorded, nothing persisted past that, and
+/// the Batch held again until its commit comes again, its retry resolving onto it.
+#[test]
+fn a_power_cut_after_an_acknowledged_commit_reopens_with_nothing_persisted_past_its_record() {
+    for persist in [Persist::Nothing, Persist::Visibility, Persist::Seal] {
+        for kept in [true, false] {
+            let reached = unrecorded_commit(persist, None, kept);
+            if let Persist::Visibility | Persist::Seal = persist {
+                assert!(reached.contains_key("current.dir_synced"), "{reached:?}");
+            }
+            for (point, n) in reached {
+                for k in 1..=n {
+                    unrecorded_commit(persist, Some((&point, k)), kept);
+                }
+            }
+        }
+    }
+}
+
+/// Commits Batch `a` under an outside commit, acknowledged and recorded by the directories
+/// alone, then runs `persist` with a power cut at the `k`-th hit of a crash point from there,
+/// or after it; reopens with the directories `kept`, or as the manifest's record left them;
+/// and checks the reopen. Returns the crash points `persist` reached, with how often.
+fn unrecorded_commit(
+    persist: Persist,
+    crash: Option<(&str, u64)>,
+    kept: bool,
+) -> BTreeMap<String, u64> {
+    let what = format!("{persist:?}, crash {crash:?}, directories kept {kept}");
+    let h = harness_with(derived_config(2));
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let shard = Arc::new(h.open(fault.clone()));
+    block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();
+    let recorded = shard.committed_seq();
+    let directories = h.root.join("derived").join("directories");
+    let saved = h.root.with_file_name("directories-saved");
+    copy_dir(&directories, &saved);
+    let a = append_held(&shard, "a", vec![put("pk-a", b"1")]);
+    let a_last = shard.durable_seq();
+    assert_eq!(block_on(shard.commit_through(a_last)).unwrap(), a_last);
+    let ack = join_within(a, "a acknowledged").unwrap();
+    let manifest = shard.pin().manifest().derived_checkpoints.committed_seq;
+    assert_eq!(
+        manifest, recorded,
+        "{what}: no publish on the commit's path"
+    );
+
+    let start = hits(&fault);
+    if let Some((point, k)) = crash {
+        fault.arm_crash_point_at(point, start.get(point).copied().unwrap_or(0) + k);
+    }
+    match persist {
+        Persist::Nothing => {}
+        Persist::Visibility => {
+            let config = h.config.clone();
+            let stepped = (|| {
+                let mut w = VisibilityWorker::new(&shard, None, config)?;
+                while w.step(&shard)? != VisibilityStep::Idle {}
+                Ok::<_, VisibilityError>(())
+            })();
+            assert!(stepped.is_ok() || fault.crashed(), "{what}: {stepped:?}");
+        }
+        Persist::Seal => {
+            h.clock.advance(h.config.log.seal_age);
+            let sealed = shard.settle_seals();
+            assert!(sealed.is_ok() || fault.crashed(), "{what}: {sealed:?}");
+        }
+    }
+    let reached = reached_since(&fault, &start);
+    let recovered = fault.recover();
+    drop(Arc::into_inner(shard).expect("no other holder"));
+    if !kept {
+        // The power cut lost the directories' journal past the record (`PersistMode::Buffer`).
+        std::fs::remove_dir_all(&directories).unwrap();
+        copy_dir(&saved, &directories);
+    }
+
+    let shard = Arc::new(
+        h.try_open(recovered)
+            .unwrap_or_else(|e| panic!("{what}: {e}")),
+    );
+    let committed = shard.committed_seq();
+    assert!(shard.replica().outside_commit, "{what}");
+    assert_eq!(shard.durable_seq(), a_last, "{what}");
+    assert!(
+        committed == recorded || committed == a_last,
+        "{what}: {committed}"
+    );
+    if kept {
+        assert_eq!(committed, a_last, "{what}: the directories recorded it");
+    }
+    // Nothing persisted past the committed Seq, and nothing consumes past it from here.
+    assert!(
+        visibility_seq(&shard) <= committed,
+        "{what}: a visibility generation"
+    );
+    assert!(last_packed(&shard) <= committed, "{what}: a Pack");
+    let seen = shard.get(b"pk-a").unwrap().is_some();
+    assert_eq!(seen, committed == a_last, "{what}: the PK directory");
+    settle(&shard);
+    assert_eq!(visibility_seq(&shard), committed, "{what}");
+    h.clock.advance(h.config.log.seal_age);
+    shard.settle_seals().unwrap();
+    assert!(
+        last_packed(&shard) <= committed,
+        "{what}: a Pack sealed again"
+    );
+    if committed < a_last {
+        let s = Arc::clone(&shard);
+        let retry = std::thread::spawn(move || append(&s, "a", vec![put("pk-a", b"1")]));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !retry.is_finished(),
+            "{what}: a retry waits for the held Batch"
+        );
+        assert_eq!(block_on(shard.commit_through(a_last)).unwrap(), a_last);
+        let again = join_within(retry, "the retry once committed").unwrap();
+        assert_eq!(again, ack, "{what}: deduplicated onto it");
+        assert_eq!(
+            shard.durable_seq(),
+            a_last,
+            "{what}: nothing appended twice"
+        );
+        assert!(shard.get(b"pk-a").unwrap().is_some(), "{what}");
+    }
     reached
 }
 
@@ -620,9 +782,10 @@ enum Op {
     Visibility,
 }
 
-const POINTS: [&str; 10] = [
+const POINTS: [&str; 11] = [
     "commit.appended",
     "commit.synced",
+    "commit.taking",
     "commit.recorded",
     "manifest.synced",
     "current.synced",
