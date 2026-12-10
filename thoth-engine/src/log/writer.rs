@@ -25,8 +25,23 @@ use tokio::sync::OwnedSemaphorePermit;
 
 pub(crate) struct Request {
     pub prepared: Prepared,
-    /// Backlog and ingest-byte budget, released when the request is dropped after its group.
+    /// Backlog and ingest-byte budget, released when the request is dropped after its group, or
+    /// under an outside commit once its Batch commits.
     pub _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+}
+
+/// Under an outside commit, a durable Batch past the committed Seq: the directories take it,
+/// and its caller hears, only once committed (CL6).
+struct Held {
+    /// Without its frames, which are durable.
+    prepared: Prepared,
+    ack: Ack,
+    committed_at: u64,
+    /// When the writer synced it, for the commit wait; none for one recovered or shipped.
+    synced: Option<Instant>,
+    /// Its units of the ingest budgets, kept until it commits: Batches waiting for their commit
+    /// stay within the budgets, so a commit that does not come holds new ones back.
+    _permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 
 /// What the writer serves. Compaction's requests go through it so they never race a seal.
@@ -96,10 +111,13 @@ pub(crate) struct Writer {
     /// The idle flush ran and its memtables' release waits for the flushes to land.
     releasing: bool,
     failure: Option<Arc<LogError>>,
-    /// Under an outside commit, the durable Batches past the committed Seq, in Seq order, with
-    /// their Acks and commit times: the directories take them, and their callers hear, only
-    /// once committed (CL6).
-    uncommitted: Vec<(Prepared, Ack, u64)>,
+    /// Under an outside commit, the durable Batches past the committed Seq, in Seq order (CL6).
+    uncommitted: Vec<Held>,
+    /// Under an outside commit, client and engine Batches waiting while the active log is full
+    /// and holds Batches past the committed Seq: a rotation waits for those to commit, so the
+    /// Batches behind them wait too, holding their budgets, and the active log stays bounded
+    /// under steady ingest (thoth-ng-6xc9.26).
+    deferred: Vec<Request>,
     /// [`super::Shard::close`] was called: under an outside commit no Batch is admitted.
     closing: bool,
 }
@@ -121,18 +139,20 @@ impl Writer {
             for p in super::uncommitted(&shared)? {
                 let (first_seq, at) = p.shipped.expect("read from the log, with its Seq");
                 let last_seq = first_seq + p.frame_lens.len() as u64 + 1;
-                let p = Prepared {
+                let prepared = Prepared {
                     frames: Vec::new(),
                     ..p
                 };
-                uncommitted.push((
-                    p,
-                    Ack {
+                uncommitted.push(Held {
+                    prepared,
+                    ack: Ack {
                         first_seq,
                         last_seq,
                     },
-                    at,
-                ));
+                    committed_at: at,
+                    synced: None,
+                    _permits: None,
+                });
             }
         }
         let empty = recovered.committed_len == FileHeader::LEN as u64;
@@ -170,6 +190,7 @@ impl Writer {
             releasing: false,
             failure: None,
             uncommitted,
+            deferred: Vec::new(),
             closing: false,
         };
         // A log rotated before the crash whose Pack was not published: seal it again.
@@ -220,29 +241,30 @@ impl Writer {
                             // The Batches queued before it are decided under the old role, every
                             // later one under the new.
                             Message::Replica { replica, reply } => {
-                                self.commit_group(std::mem::take(&mut group));
+                                self.commit_group(std::mem::take(&mut group), false);
                                 let _ = reply.send(self.change_role(replica));
                             }
                             Message::Commit { through, reply } => {
-                                self.commit_group(std::mem::take(&mut group));
+                                self.commit_group(std::mem::take(&mut group), true);
                                 let _ = reply.send(self.commit_through(through));
                             }
                             // The held Batches stay held, durable, for a reopen to decide: only
                             // their callers hear, so none holds the Shard open (CL6).
                             Message::Close => {
-                                self.commit_group(std::mem::take(&mut group));
+                                self.commit_group(std::mem::take(&mut group), false);
                                 self.closing = true;
-                                for (p, _, _) in &self.uncommitted {
+                                for h in &self.uncommitted {
                                     self.shared
                                         .ops
-                                        .resolve(&p.op_id, &Err(AppendError::Closing));
+                                        .resolve(&h.prepared.op_id, &Err(AppendError::Closing));
                                 }
                             }
                             other => requests.push(other),
                         }
                     }
-                    if !group.is_empty() {
-                        self.commit_group(group);
+                    // Deferred Batches go once a commit emptied the hold.
+                    if !group.is_empty() || !self.deferred.is_empty() {
+                        self.commit_group(group, true);
                     }
                     for r in requests {
                         match r {
@@ -347,6 +369,21 @@ impl Writer {
             })
     }
 
+    /// The active log is full and holds a Batch past the committed Seq: its rotation waits for
+    /// that commit, and new Batches wait with it ([`Self::commit_group`]).
+    fn rotation_waits(&self) -> bool {
+        !self.uncommitted.is_empty() && self.file.len() >= self.config.log.seal_size_bytes
+    }
+
+    /// Under an outside commit the hold is empty only between a commit and the next Batch, so
+    /// a log due rotates then, before that Batch lands in it (thoth-ng-6xc9.26).
+    fn rotate_before_held(&mut self) -> Result<(), LogError> {
+        if self.replica.outside_commit && self.rotation_due() {
+            self.rotate(0)?;
+        }
+        Ok(())
+    }
+
     fn active_empty(&self) -> bool {
         self.shared.committed().len == FileHeader::LEN as u64
     }
@@ -361,26 +398,54 @@ impl Writer {
         for request in std::mem::take(&mut self.parked) {
             reply_err(request, LogError::WriterStopped(stopped.to_string()));
         }
-        // Nor would the Batches waiting to commit: durable, a reopen decides them (CL6).
+        // Nor would the Batches waiting to commit: durable, a reopen decides them (CL6); nor
+        // those deferred behind them, never written.
         let failed = AppendError::Failed(Arc::clone(self.failure.as_ref().unwrap()));
-        for (p, _, _) in std::mem::take(&mut self.uncommitted) {
-            self.shared.ops.resolve(&p.op_id, &Err(failed.clone()));
+        for h in std::mem::take(&mut self.uncommitted) {
+            self.shared
+                .ops
+                .resolve(&h.prepared.op_id, &Err(failed.clone()));
+        }
+        for r in std::mem::take(&mut self.deferred) {
+            self.shared
+                .ops
+                .resolve(&r.prepared.op_id, &Err(failed.clone()));
         }
     }
 
-    fn commit_group(&mut self, group: Vec<Request>) {
-        let (mut batches, permits): (Vec<_>, Vec<_>) =
-            group.into_iter().map(|r| (r.prepared, r._permits)).unzip();
+    /// Commits `group`, behind any Batch deferred before it. Under an outside commit, while the
+    /// active log is full and holds Batches past the committed Seq, the whole group is deferred
+    /// instead if `may_wait`, until those commit and the log rotates; a change of role or a
+    /// close passes `false`, as the Batches queued before it are decided before it is.
+    fn commit_group(&mut self, group: Vec<Request>, may_wait: bool) {
+        self.deferred.extend(group);
+        if self.deferred.is_empty() {
+            return;
+        }
+        if self.failure.is_none() && !self.closing {
+            if may_wait && self.replica.outside_commit && self.rotation_waits() {
+                return;
+            }
+            if let Err(e) = self.rotate_before_held() {
+                self.fail(e);
+            }
+        }
+        let group = std::mem::take(&mut self.deferred);
         // Whatever the entry checks saw, a Batch this writer's role or Primary term refuses is
         // never written (CL5, CL7).
         let mut refused = Vec::new();
-        batches.retain(|p| {
-            let admitted = self.admit(p);
-            if let Err(e) = &admitted {
-                refused.push((p.op_id.clone(), e.clone()));
-            }
-            admitted.is_ok()
-        });
+        let group: Vec<Request> = (group.into_iter())
+            .filter(|r| match self.admit(&r.prepared) {
+                Ok(()) => true,
+                Err(e) => {
+                    refused.push((r.prepared.op_id.clone(), e));
+                    false
+                }
+            })
+            .collect();
+        let (mut batches, mut permits): (Vec<_>, Vec<_>) =
+            group.into_iter().map(|r| (r.prepared, r._permits)).unzip();
+        let held = self.uncommitted.len();
         let outcome = match &self.failure {
             Some(e) => Err(Arc::clone(e)),
             None if batches.is_empty() => Ok(Vec::new()),
@@ -391,6 +456,10 @@ impl Writer {
                     Arc::clone(self.failure.as_ref().unwrap())
                 }),
         };
+        // Held for their commit, the Batches keep their budgets until it (CL6).
+        for (h, p) in self.uncommitted[held..].iter_mut().zip(permits.drain(..)) {
+            h._permits = Some(p);
+        }
         // Release the budgets (and report them) before any ack: a client woken by its ack must
         // find its bytes and backlog unit free, and the gauges at zero (thoth-ng-gud).
         drop(permits);
@@ -497,7 +566,7 @@ impl Writer {
         if let Some(e) = &self.failure {
             return Err(AppendError::Failed(Arc::clone(e)));
         }
-        let n = (self.uncommitted).partition_point(|(_, ack, _)| ack.last_seq <= through);
+        let n = (self.uncommitted).partition_point(|h| h.ack.last_seq <= through);
         if n > 0 {
             if let Err(e) = self.commit(n) {
                 self.fail(e);
@@ -512,25 +581,29 @@ impl Writer {
     /// Commits the first `n` uncommitted Batches. The manifest records the committed Seq before
     /// anything consumes up to it, so a reopen never finds a consumer past it (CL6).
     fn commit(&mut self, n: usize) -> Result<(), LogError> {
-        let seq = self.uncommitted[n - 1].1.last_seq;
+        let seq = self.uncommitted[n - 1].ack.last_seq;
         self.shared.publish(ManifestDelta {
             committed_seq: Some(seq),
             ..Default::default()
         })?;
-        (self
-            .shared
-            .committed
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()))
-        .seq = seq;
+        self.shared.set_committed(|c| c.seq = seq);
         let now = self.shared.clock.now_ms();
         self.shared
             .throttle
-            .note_commit(self.uncommitted[0].1.first_seq, now);
-        let batches = self.uncommitted[..n].iter().map(|(p, a, t)| (p, *a, *t));
+            .note_commit(self.uncommitted[0].ack.first_seq, now);
+        let batches = (self.uncommitted[..n].iter()).map(|h| (&h.prepared, h.ack, h.committed_at));
         self.record(batches, seq, &mut ShipTimes::default(), &mut Instant::now())?;
-        for (p, ack, _) in self.uncommitted.drain(..n) {
-            self.shared.ops.resolve(&p.op_id, &Ok(ack));
+        let mut resolved = Vec::with_capacity(n);
+        for h in self.uncommitted.drain(..n) {
+            if let Some(synced) = h.synced {
+                (self.metrics.commit_wait_seconds).record(synced.elapsed().as_secs_f64());
+            }
+            resolved.push((h.prepared.op_id, h.ack));
+        }
+        // Their budgets went with them: free before any ack, as a group's (thoth-ng-gud).
+        self.budgets.iter().for_each(Budget::report);
+        for (op_id, ack) in resolved {
+            self.shared.ops.resolve(&op_id, &Ok(ack));
         }
         Ok(())
     }
@@ -559,7 +632,9 @@ impl Writer {
             });
         }
         let mut times = ShipTimes::default();
-        match self.write_group(&mut batches, &mut times) {
+        let written =
+            (self.rotate_before_held()).and_then(|()| self.write_group(&mut batches, &mut times));
+        match written {
             Ok(_) => Ok((self.next_seq - 1, times)),
             Err(e) => {
                 self.fail(e);
@@ -666,31 +741,31 @@ impl Writer {
         self.metrics.active_bytes.set(committed.len as f64);
         if self.replica.outside_commit {
             // Durable, and committed only once the outside says so (CL6).
-            let mut c = self
-                .shared
-                .committed
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            (c.durable_seq, c.len) = (committed.seq, committed.len);
-            drop(c);
+            let (seq, len) = (committed.seq, committed.len);
+            self.shared
+                .set_committed(|c| (c.durable_seq, c.len) = (seq, len));
             self.metrics.groups.increment(1);
             self.metrics.group_batches.record(group.len() as f64);
+            let synced = Instant::now();
             for (p, ack) in group.drain(..).zip(acks) {
                 self.shared.ops.hold(&p.op_id, p.payload_hash);
-                let at = committed_at(&p);
-                let p = Prepared {
+                let committed_at = committed_at(&p);
+                let synced = p.shipped.is_none().then_some(synced);
+                let prepared = Prepared {
                     frames: Vec::new(),
                     ..p
                 };
-                self.uncommitted.push((p, ack, at));
+                self.uncommitted.push(Held {
+                    prepared,
+                    ack,
+                    committed_at,
+                    synced,
+                    _permits: None,
+                });
             }
             return Ok(Vec::new());
         }
-        *self
-            .shared
-            .committed
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = committed;
+        self.shared.set_committed(|c| *c = committed);
         self.shared.throttle.note_commit(acks[0].first_seq, now);
         times.pk = lap();
         let batches = group
