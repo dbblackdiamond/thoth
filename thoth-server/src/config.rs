@@ -30,6 +30,8 @@
 //!   move_stall_timeout: 10m
 //!   move_bytes_per_second: 64Mi  # 0: unpaced
 //!   replica_lag_timeout: 5s
+//!   replica_lease: 4s
+//!   replica_lease_drift: 500ms
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -128,6 +130,15 @@ pub struct ServerConfig {
     /// its Primary Replica answered an ask it sent within this long (section 9.4).
     #[serde(with = "humantime_serde")]
     pub replica_lag_timeout: Duration,
+    /// How long a lease an in-sync Secondary Replica grants its Primary Replica holds past the
+    /// heartbeat that renews it; one is sent to each Node every quarter of it. The Primary
+    /// Replica answers gets only while each such lease holds (clustering design section 9.3).
+    #[serde(with = "humantime_serde")]
+    pub replica_lease: Duration,
+    /// How far two Nodes' clocks may drift apart over a lease: a Secondary Replica named the
+    /// Primary Replica waits this past the lease it last granted.
+    #[serde(with = "humantime_serde")]
+    pub replica_lease_drift: Duration,
     /// Tests only, never read from the file: every Shard is searched as one on another Node
     /// would be, its rerank, rescore and fetch by DocKey, each on a new view of the Shard,
     /// rather than through the view of the clauses round (clustering design section 6.2).
@@ -196,6 +207,8 @@ impl Default for ServerConfig {
             move_stall_timeout: Duration::from_secs(600),
             move_bytes_per_second: 64 << 20,
             replica_lag_timeout: Duration::from_secs(5),
+            replica_lease: Duration::from_secs(4),
+            replica_lease_drift: Duration::from_millis(500),
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
             release: None,
@@ -271,6 +284,9 @@ impl Config {
                 "server.replica_lag_timeout",
                 "must be greater than zero",
             ));
+        }
+        if s.replica_lease.is_zero() {
+            return Err(invalid("server.replica_lease", "must be greater than zero"));
         }
         if !valid_name(&s.tenant.name) {
             return Err(invalid(
@@ -355,6 +371,8 @@ mod tests {
         assert_eq!(c.server.move_stall_timeout, Duration::from_secs(600));
         assert_eq!(c.server.move_bytes_per_second, 64 << 20);
         assert_eq!(c.server.replica_lag_timeout, Duration::from_secs(5));
+        assert_eq!(c.server.replica_lease, Duration::from_secs(4));
+        assert_eq!(c.server.replica_lease_drift, Duration::from_millis(500));
         assert_eq!(c.server.max_searches_in_flight, 0);
         assert_eq!(c.server.searches_per_search_turn, 4);
         assert_eq!(c.server.raise_cluster_level, RaiseClusterLevel::Auto);
@@ -412,6 +430,7 @@ mod tests {
             "server:\n  data_dir: d\n  request_deadline: 0s\n",
             "server:\n  data_dir: d\n  move_stall_timeout: 0s\n",
             "server:\n  data_dir: d\n  replica_lag_timeout: 0s\n",
+            "server:\n  data_dir: d\n  replica_lease: 0s\n",
             "server:\n  data_dir: d\n  max_batch_documents: 10001\n",
             "server:\n  data_dir: d\n  request_bytes: 1024\n",
             "server:\n  data_dir: d\n  ingest_wait: 1\n", // a duration needs its unit

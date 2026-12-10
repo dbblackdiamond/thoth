@@ -271,7 +271,9 @@ paths:
       summary: Get a document
       description: >
         The Current revision, or not found if the key was never written or is deleted.
-        Reflects every acknowledged write of the key.
+        Reflects every acknowledged write of the key. A Shard of more than one Replica in sync
+        answers only while its Primary Replica holds the lease of each other one: else 503
+        `no_lease`, retryable.
       parameters:
         - name: vectors
           in: query
@@ -559,6 +561,7 @@ components:
             - index_not_ready     # 503: a definition is still building; see Retry-After
             - shard_unavailable   # 503: a Shard not open, failed, or on a Node not reached
             - in_sync_below_min   # 503: a write to a Shard with fewer Replicas in sync than `min_in_sync`; see Retry-After
+            - no_lease            # 503: a get at a Primary Replica not holding the lease of every other Replica in sync, as one cut off from them; see Retry-After
             - cluster_unavailable # 503: no Leader commits a change; a placed Node has not opened its Replicas; a search needing a Shard on another Node
             - deadline            # 504: a write's outcome is unknown
             - internal            # 500

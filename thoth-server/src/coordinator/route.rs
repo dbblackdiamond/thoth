@@ -451,8 +451,9 @@ impl Coordinator {
     /// Answers a shard op another Node sent ([`ShardService::serve`]), a Move's export, its
     /// parts, its log or its hand-over here ([`Coordinator::export_shard`],
     /// [`Coordinator::export_part`], [`Coordinator::ship_log`],
-    /// [`Coordinator::fence_for_hand_over`]), and a Secondary Replica's ask of its Primary
-    /// Replica's log ([`Coordinator::ship_replica`]). A search's round, an op naming its Shards
+    /// [`Coordinator::fence_for_hand_over`]), a Secondary Replica's ask of its Primary
+    /// Replica's log ([`Coordinator::ship_replica`]), and a Node's heartbeat
+    /// ([`Coordinator::heartbeat_from`]). A search's round, an op naming its Shards
     /// ([`ShardRequest::named`]), holds a place in this Node's search cap until its answer is
     /// built, waiting for one when none is free ([`Coordinator::round_slot`]). A Shard the op
     /// finds failed stops this Node, as a request made here does.
@@ -532,6 +533,15 @@ impl Coordinator {
                 end,
                 primary_term,
             });
+        }
+        if let ShardRequest::Heartbeat {
+            node,
+            stamp,
+            ref shards,
+        } = request
+        {
+            let stamp = self.heartbeat_from(node, stamp, shards);
+            return Ok(ShardResponse::Heartbeat { stamp });
         }
         if let ShardRequest::MoveProgress { shard, move_id } = request {
             let progress = self.move_progress(move_id);
