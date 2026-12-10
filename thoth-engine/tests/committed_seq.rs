@@ -8,8 +8,10 @@ use common::derived::*;
 use common::search::*;
 use common::*;
 use proptest::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 use std::thread::JoinHandle;
 use thoth_engine::fs::{FaultFs, OpKind};
 use thoth_engine::log::{Ack, AppendError, LogError, Shard};
@@ -230,6 +232,97 @@ fn crash_while_held(point: Option<&str>, recorded: bool) {
     assert_eq!(shard.durable_seq(), b_last);
     assert!(shard.get(b"pk-b").unwrap().is_some());
     assert!(shard.get(b"pk-a").unwrap().is_none());
+}
+
+#[test]
+fn a_change_of_commit_mode_is_durable_before_any_batch_under_it() {
+    for taking in [true, false] {
+        let reached = change_commit_mode(taking, None);
+        for point in ["replica.fenced", "manifest.synced", "current.renamed"] {
+            assert!(reached.contains_key(point), "{point} reached: {reached:?}");
+        }
+        for (point, n) in reached {
+            for k in 1..=n {
+                change_commit_mode(taking, Some((&point, k)));
+            }
+        }
+    }
+}
+
+/// Takes the outside commit (`taking`) or leaves it, the writer held in Batch `a`'s sync so
+/// that the change queues ahead of Batch `b`; then a power cut at the `k`-th hit of a crash
+/// point from there, or once both and the change are done. After taking it, the reopen holds `b`
+/// uncommitted; after leaving it, nothing is consumed past the committed Seq. Returns the crash
+/// points reached from there, with how often.
+fn change_commit_mode(taking: bool, crash: Option<(&str, u64)>) -> BTreeMap<String, u64> {
+    let what = format!("taking {taking}, crash {crash:?}");
+    let hits = |f: &FaultFs| -> BTreeMap<String, u64> {
+        let seen = f.crash_points_seen().into_iter();
+        seen.map(|p| (p.clone(), f.crash_point_hits(&p))).collect()
+    };
+    let h = harness_with(derived_config(2));
+    let (gate_fs, gate) = GateFs::unsynced();
+    let fault = Arc::new(FaultFs::new(gate_fs));
+    let shard = Arc::new(h.open(fault.clone()));
+    let (held, committing) = (
+        outside(ReplicaRole::PrimaryReplica, 0),
+        ReplicaState::default(),
+    );
+    let (from, to) = if taking {
+        (committing, held)
+    } else {
+        (held, committing)
+    };
+    block_on(shard.set_replica(from)).unwrap();
+    let b_last = shard.durable_seq() + 6;
+    let appending = |op: &str| {
+        let (s, op) = (Arc::clone(&shard), op.to_owned());
+        std::thread::spawn(move || append(&s, &op, vec![put(&format!("pk-{op}"), b"1")]))
+    };
+    gate.close();
+    let a = appending("a");
+    gate.wait_for_blocked(1);
+    let start = hits(&fault);
+    let mut change = Box::pin(shard.set_replica(to));
+    let polled = change
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(polled.is_pending(), "{what}: the change waits behind `a`");
+    let b = appending("b");
+    if let Some((point, k)) = crash {
+        fault.arm_crash_point_at(point, start.get(point).copied().unwrap_or(0) + k);
+    }
+    gate.open(false);
+    eventually("b durable, or the power cut", || {
+        fault.crashed() || shard.durable_seq() >= b_last
+    });
+    let _ = block_on(change);
+    let reached = (hits(&fault).into_iter())
+        .map(|(p, n)| (p.clone(), n - start.get(&p).copied().unwrap_or(0)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    let recovered = fault.recover();
+    // A held append waits until its writer fails: a commit after the power cut fails it.
+    let _ = block_on(shard.commit_through(u64::MAX));
+    let _ = (join_within(a, "a decided"), join_within(b, "b decided"));
+    drop(Arc::into_inner(shard).expect("no other holder"));
+
+    let shard = h
+        .try_open(recovered)
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    let committed = shard.committed_seq();
+    if taking && shard.durable_seq() >= b_last {
+        assert!(shard.replica().outside_commit, "{what}: `b` was held");
+        assert!(committed < b_last, "{what}: `b` committed at the reopen");
+    }
+    let b_seen = shard.get(b"pk-b").unwrap().is_some();
+    assert_eq!(b_seen, committed >= b_last, "{what}: the PK directory");
+    settle(&shard);
+    assert!(
+        visibility_seq(&shard) <= committed,
+        "{what}: the visibility worker"
+    );
+    reached
 }
 
 #[test]
