@@ -1153,6 +1153,7 @@ fn a_secondary_replica_whose_node_stops_leaves_the_in_sync_set_and_once_back_ent
     let secondary = secondary.unwrap();
     write(&cluster.nodes[cluster.at(primary)], 0..10);
     caught_up(&cluster, &c, 0..10);
+    let kept = replica_on(&cluster, secondary, &c, &s).shard.durable_seq();
     let at = cluster.at(secondary);
     cluster.stop(at);
     // Idle, the Shard waits on nothing: its set stays.
@@ -1164,8 +1165,16 @@ fn a_secondary_replica_whose_node_stops_leaves_the_in_sync_set_and_once_back_ent
     write(&cluster.nodes[p], 10..20);
     assert!(started.elapsed() >= LAG_TIMEOUT, "{started:?}");
     assert_eq!(in_sync(&cluster.nodes[p]), BTreeSet::from([primary]));
-    // Restarted, it catches up and enters the set again.
+    // Restarted, it learns its removal and keeps its Replica, still placed, and what it holds
+    // (CL8); it catches up and enters the set again.
     cluster.start(at);
+    eventually("the restarted Node learns the removal", || {
+        let catalog = cluster.nodes[at].coordinator.catalog();
+        catalog.collection(1, "articles").unwrap().shards[0].in_sync != s.placement
+    });
+    let copy = replica_on(&cluster, secondary, &c, &s);
+    assert!(copy.shard.durable_seq() >= kept);
+    drop(copy);
     let c = all_in_sync(&cluster);
     caught_up(&cluster, &c, 0..20);
     // Cut off, it leaves the set again, and the Primary Replica's Node restarts.
