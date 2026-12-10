@@ -429,8 +429,12 @@ paths:
         skip a document. A token sent with other parameters is refused. A search reads what
         each Shard's Segments index (`freshness`). A definition some Shard is still building
         is refused as not ready (503 `index_not_ready`, with `Retry-After`); too many searches
-        in flight are refused with 429 `overloaded` and `Retry-After`. In a cluster a Shard on
-        a Node not reached fails the search, 503 `shard_unavailable`, unless it asks
+        in flight are refused with 429 `overloaded` and `Retry-After`. In a cluster each Shard
+        is read on one of its in-sync Replicas, the Node's own first, another tried when one is
+        not reached; with several, successive searches may read Replicas at different
+        freshness, and a page's token names the Replicas its page read, so the next page,
+        through any Node, reads them while they are in sync. A Shard none of whose in-sync
+        Replicas is reached fails the search, 503 `shard_unavailable`, unless it asks
         `allow_partial`: it then answers from the Shards that answered, `partial` and its
         `coverage` said, and a page asked while other Shards answer than its token's page was
         ranked from is refused, 409 `coverage_changed`.
@@ -898,8 +902,9 @@ components:
           type: boolean
           default: false
           description: >
-            In a cluster, answer from the Shards that answer rather than 503 when a Shard's
-            Node is not reached, or has not answered the clauses round by half the request
+            In a cluster, answer from the Shards that answer rather than 503 when no in-sync
+            Replica of a Shard is reached, or its Node has not answered the clauses round by
+            half the request
             deadline: the answer says `partial` and its `coverage`. A Shard lost at a later
             round is left out too, the search run again without it. Each Shard scores with its
             own statistics, so the hits are those the Shards that answered rank alone. Set per
