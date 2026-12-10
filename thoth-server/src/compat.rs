@@ -5,12 +5,14 @@
 //! the values below. A later release keeps the files unchanged, and these values as they are,
 //! its new fields at their defaults: so it proves it still reads what a Node of v0.0.2 sends and
 //! leaves behind. It adds a directory of its own for its own encodings: `tests/fixtures/v0.0.3`
-//! holds what 0.0.3 adds, the change that raises the cluster level and a Catalog holding one.
+//! holds what 0.0.3 adds, the change that raises the cluster level and a Catalog holding one, and
+//! `tests/fixtures/v0.0.4` what stage 2 adds, a Manifest whose committed Seq is advanced from
+//! outside first.
 //!
 //! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
 //! values until v0.0.2 shipped, and `THOTH_WRITE_FIXTURES=0.0.3` wrote 0.0.3's until it shipped.
 //! Both now fail, writing nothing: a released version's fixtures are frozen, and a new release
-//! writes a directory of its own (`tests/fixtures/v0.0.4` for stage 2's encodings).
+//! writes a directory of its own, as `THOTH_WRITE_FIXTURES=0.0.4` writes 0.0.4's until it ships.
 use crate::catalog::join::Joining;
 use crate::catalog::*;
 use crate::coordinator::ApiError;
@@ -87,12 +89,27 @@ const FIXTURES_0_0_3: &str = "tests/fixtures/v0.0.3";
 /// Every file of [`FIXTURES_0_0_3`], each read by a test below.
 const FILES_0_0_3: [&str; 3] = ["api-errors.cbor", "data/raft-log", "data/raft-snapshot"];
 
+/// Where 0.0.4's own fixtures are, under the crate: the encodings stage 2 adds to 0.0.3's, by
+/// the same rules. Not released yet: `THOTH_WRITE_FIXTURES=0.0.4 cargo test -p thoth-server
+/// --lib compat` writes them from the values below, and reads the earlier ones as ever. Once
+/// 0.0.4 is tagged they are frozen as 0.0.3's are: [`writing_0_0_4`] then refuses as
+/// [`writing_0_0_3`] does.
+const FIXTURES_0_0_4: &str = "tests/fixtures/v0.0.4";
+
+/// Every file of [`FIXTURES_0_0_4`], each read by a test below.
+const FILES_0_0_4: [&str; 1] = ["MANIFEST-000012"];
+
 fn dir() -> PathBuf {
     fixtures(FIXTURES)
 }
 
 fn fixtures(of: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(of)
+}
+
+/// Whether to write 0.0.4's fixtures rather than read them.
+fn writing_0_0_4() -> bool {
+    std::env::var_os("THOTH_WRITE_FIXTURES").is_some_and(|v| v == "0.0.4")
 }
 
 /// Whether to write 0.0.3's fixtures rather than read them: never, since 0.0.3 is released.
@@ -1265,12 +1282,13 @@ fn file_copy() -> FileCopy {
 
 #[test]
 fn every_fixture_file_is_read_by_a_test() {
-    if writing() || writing_0_0_3() {
+    if writing() || writing_0_0_3() || writing_0_0_4() {
         return; // The other tests write them meanwhile.
     }
     for (dir, files) in [
         (dir(), &FILES[..]),
         (fixtures(FIXTURES_0_0_3), &FILES_0_0_3[..]),
+        (fixtures(FIXTURES_0_0_4), &FILES_0_0_4[..]),
     ] {
         let mut found = Vec::new();
         for entry in walk(&dir) {
@@ -1376,6 +1394,24 @@ fn v0_0_2_s_manifest_file_still_reads_and_is_written_the_same() {
     assert_eq!(value(&read), value(&manifest()), "{name}");
     assert_eq!(bytes[..8], *b"THMF\x01\x00\x00\x00", "{name}");
     assert!(manifest().encode() == bytes, "{name}");
+}
+
+/// What 0.0.4 adds to a `MANIFEST` file: a Replica whose committed Seq is advanced from outside
+/// (CL6). A Replica that commits what it syncs leaves the field out, its file as v0.0.2's above.
+#[test]
+fn a_0_0_4_manifest_file_still_reads_and_is_written_the_same() {
+    let name = "MANIFEST-000012";
+    let mut expected = manifest();
+    expected.replica.outside_commit = true;
+    let path = fixtures(FIXTURES_0_0_4).join(name);
+    if writing_0_0_4() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, expected.encode()).unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let read = Manifest::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(value(&read), value(&expected), "{name}");
+    assert!(expected.encode() == bytes, "{name}");
 }
 
 #[test]
