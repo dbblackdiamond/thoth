@@ -354,8 +354,9 @@ pub fn ivf_lists_suffix(version: u64) -> String {
 /// Progress of derived state, each a Seq of the Canonical log.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedCheckpoints {
-    /// Committed Seq when the manifest was published. Under an outside commit, published
-    /// before anything consumes up to it, so a reopen commits up to it and no further (CL6).
+    /// Committed Seq when the manifest was published. Under an outside commit a reopen commits
+    /// up to it, or up to the directories' applied Seq or the active log's start if higher, and
+    /// no further (CL6).
     pub committed_seq: u64,
     /// Seq covered by the PK directory's durable runs (ADR-0004).
     pub pk_directory_seq: u64,
