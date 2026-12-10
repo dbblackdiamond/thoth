@@ -150,6 +150,11 @@ down, restarting or lost, its Shards answer 503 `shard_unavailable`, and every C
 Shard there is unsearchable: a search answers whole or not at all. The other Shards' writes and
 gets go on. A Node lost for good, its volume gone, takes its Shards' documents with it. More Nodes
 make room for new Collections; the Shards placed before stay where they are until moved.
+From 0.0.4 a Collection may ask for `"replicas": 2` or more at its create, once the cluster level
+is 0.0.4 (`GET /cluster/nodes`): each Shard then has a Secondary Replica on other Nodes that
+follows its log, listed under `secondary_replicas` and `catching_up` by
+`GET /cluster/placement`. It is a copy only: no write waits for it, no Node serves the Shard from
+it while its Primary Replica's Node is down, and such a Shard cannot be moved yet.
 
 **The image.** The overlay needs an image with clustering: v0.0.2 (`ddee55c`) or later, as
 v0.0.3 (`20dba8b`, the base's pin). v0.0.1 (`3b1af0c`) has none: its Server refuses `cluster_key_file` as an unknown field and
