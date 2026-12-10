@@ -99,12 +99,17 @@ What DEBUG adds for the calls between Nodes: a line for each shard op one Node s
 when it ends (`a shard op sent to another Node ended`: the Node's cluster address, the op, how
 long it took, and whether it was answered, failed, or dropped by its caller first, as at the
 request deadline), in the request's span, and a line for each call that fails in the transport,
-with why (`a call to another Node failed`). A search round's call, a get's or a Delete job
-read's that another Node takes and does not answer by nine tenths of the request deadline from
-the request's start is logged at WARN, with the op and the wait; so is a write's call another
-Node does not answer before the write gives it up, at the request deadline, with the op, the
-Collection and the Shard: its outcome is unknown (`docs/design/clustering-design.md` sections 6.1 and
-6.2). DEBUG is verbose: name the targets you need.
+with why (`a call to another Node failed`). A call fails there, and its request answers 503,
+when no connection to the Node is made within 2 seconds, as to the old address of a pod gone,
+or when the connection it went on leaves a ping unanswered for 5 seconds, sent once the
+connection had read nothing for 2, as from a Node gone without closing it. A search round's
+call, a get's or a Delete job read's that has no answer by nine tenths of the request deadline
+from the request's start is logged at WARN (`a call to another Node had no answer by nine
+tenths of the request deadline`), with the Node, the op and the wait: most likely the Node took
+it and did not answer. So is a write's call with no answer when the write gives it up, at the
+request deadline, with the op, the Collection and the Shard: its outcome is unknown
+(`docs/design/clustering-design.md` sections 6.1 and 6.2). DEBUG is verbose: name the targets
+you need.
 
 ## 2. Reading the tables
 

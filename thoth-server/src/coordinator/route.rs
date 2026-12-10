@@ -60,8 +60,11 @@ pub(super) fn locate(catalog: &Catalog, identity: ShardIdentity) -> Option<(&Col
 
 /// `call`, the shard op `op` that only reads, sent to the Node `client` reaches, answered by
 /// `until`, set before the request deadline: past it 503, logged with the Node, the op and how
-/// long it waited, so that a Node that takes the call and never answers is named, not left to
-/// an unexplained 504 (thoth-ng-yyyx.72).
+/// long it waited, so that a call no answer came back for is named, not left to an unexplained
+/// 504 (thoth-ng-yyyx.72). The transport fails a call sooner when no connection to the Node is
+/// made, or its connection stops answering pings (`transport::http2`), so a call still waiting
+/// then was most likely taken by a Node that did not answer it; not surely, as for one sent
+/// close to `until` (thoth-ng-5jsm.4).
 pub(super) async fn answered_by<T>(
     until: Instant,
     (client, op): (&ShardClient, &str),
@@ -72,7 +75,7 @@ pub(super) async fn answered_by<T>(
         Ok(answer) => answer,
         Err(_) => {
             let (node, waited) = (client.node(), asked.elapsed());
-            tracing::warn!(node, op, ?waited, "another Node took a call and did not answer it before nine tenths of the request deadline: answered 503");
+            tracing::warn!(node, op, ?waited, "a call to another Node had no answer by nine tenths of the request deadline: answered 503");
             Err(ApiError::ShardUnavailable)
         }
     }
@@ -80,7 +83,7 @@ pub(super) async fn answered_by<T>(
 
 /// A write's call to another Node, for Shard `shard` of the Collection `collection`, logged at
 /// WARN if it is given up unanswered, at the request deadline or with its client gone: its
-/// outcome is unknown, and the Node that took it is named (thoth-ng-yyyx.77). A batch's part,
+/// outcome is unknown, and the Node it went to is named (thoth-ng-yyyx.77). A batch's part,
 /// which goes on without its client, is given up at its own deadline, each logged so.
 struct Unanswered<'a> {
     node: &'a str,
@@ -96,7 +99,7 @@ impl Drop for Unanswered<'_> {
         if !self.answered {
             let (node, op, collection, shard) = (self.node, self.op, self.collection, self.shard);
             let waited = self.asked.elapsed();
-            tracing::warn!(node, op, collection, shard, ?waited, "another Node took a write's call and had not answered it when the write was given up, at the request deadline or with its client gone: its outcome is unknown");
+            tracing::warn!(node, op, collection, shard, ?waited, "a write's call to another Node had no answer when the write was given up, at the request deadline or with its client gone: its outcome is unknown");
         }
     }
 }
