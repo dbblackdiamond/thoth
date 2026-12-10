@@ -30,7 +30,8 @@ paths:
         with the same declaration returns the existing Collection; a name still dropping is
         refused (`collection_dropping`). `replicas` above 1 is refused below cluster level
         0.0.4 (`level_refused`), and with fewer Nodes that are not draining than it asks
-        (`cluster_unavailable`). Needs a management key.
+        (`cluster_unavailable`); `min_in_sync` outside 1 to `replicas` is refused
+        (`invalid_request`). Needs a management key.
       requestBody:
         required: true
         content:
@@ -553,6 +554,7 @@ components:
             - overloaded          # 429
             - index_not_ready     # 503: a definition is still building; see Retry-After
             - shard_unavailable   # 503: a Shard not open, failed, or on a Node not reached
+            - in_sync_below_min   # 503: a write to a Shard with fewer Replicas in sync than `min_in_sync`; see Retry-After
             - cluster_unavailable # 503: no Leader commits a change; a placed Node has not opened its Replicas; a search needing a Shard on another Node
             - deadline            # 504: a write's outcome is unknown
             - internal            # 500
@@ -621,6 +623,13 @@ components:
           description: >
             The Replicas of each Shard, each on a Node of its own: its Primary Replica and the
             Secondary Replicas. Above 1 only at cluster level 0.0.4 or above.
+        min_in_sync:
+          type: integer
+          default: 1
+          description: >
+            The Replicas of a Shard's In-sync set it needs to take writes, 1 to `replicas`: a
+            Shard with fewer refuses them, 503 `in_sync_below_min`, until enough have caught
+            up. A write is acknowledged once every Replica in the set holds it durably.
         fields:
           type: object
           additionalProperties:
@@ -714,6 +723,9 @@ components:
         replicas:
           type: integer
           description: The Replicas of each Shard; left out at 1.
+        min_in_sync:
+          type: integer
+          description: The In-sync set each Shard needs to take writes; left out at 1.
         version:
           type: integer
           description: The catalog version that last changed the Collection.

@@ -51,12 +51,25 @@ pub const COLLECTIONS_DROPPING: &str = "thoth_collections_dropping";
 /// The voters the Leader has had no answer from ([`raft::DOWN_AFTER`]), on the Leader; 0 on
 /// every other Node (gauge).
 pub const VOTERS_DOWN: &str = "thoth_cluster_voters_down";
+/// By Collection (`collection`, its id), its Shards whose In-sync set is smaller than its
+/// `min_in_sync`, which refuse writes; 0 once it is dropping (gauge, clustering design 9.2).
+pub const SHARDS_BELOW_MIN_IN_SYNC: &str = "thoth_cluster_shards_below_min_in_sync";
 
 /// Sets the gauges read from the catalog the Server serves.
 pub(crate) fn publish(catalog: &Catalog) {
     metrics::gauge!(CATALOG_VERSION).set(catalog.version as f64);
     let dropping = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Dropping);
     metrics::gauge!(COLLECTIONS_DROPPING).set(dropping.count() as f64);
+    for c in &catalog.collections {
+        let below = (c.shards.iter()).filter(|s| c.short_of_in_sync(s));
+        let below = if c.state == CollectionState::Active {
+            below.count()
+        } else {
+            0
+        };
+        let collection = c.id.to_string();
+        metrics::gauge!(SHARDS_BELOW_MIN_IN_SYNC, "collection" => collection).set(below as f64);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +334,21 @@ pub enum Change {
     /// as it starts its cluster, at version 0, makes no version either: a new Server's Catalog
     /// stays at version 0.
     RaiseLevel { level: Level },
+    /// Node `node`, a Secondary Replica of Shard `shard` of the active Collection `id`, joins
+    /// its In-sync set, proposed by its Primary Replica under Primary term `primary_term` once
+    /// the Replica holds the log to the committed Seq, keeps up, and serves every active Index
+    /// definition and Codebook version the Collection named at its version `version`
+    /// (clustering design section 9.1). Refused for a Shard at another Primary term, a
+    /// Collection changed since `version`, and a Node not among the Shard's Secondary Replicas
+    /// or in the set already. New in 0.0.4: proposed only for a Collection of more than one
+    /// Replica, which only a cluster at level 0.0.4 or above holds.
+    InSync {
+        id: Uuid,
+        shard: u32,
+        node: Uuid,
+        primary_term: u64,
+        version: u64,
+    },
 }
 
 /// openraft logs a change by it.
@@ -370,6 +398,9 @@ impl Display for Change {
                 write!(f, "Moves allowed between releases {a} and {b}")
             }
             Change::RaiseLevel { level } => write!(f, "cluster level {level}"),
+            Change::InSync {
+                id, shard, node, ..
+            } => write!(f, "{node} in sync for {id} Shard {shard}"),
         }
     }
 }
@@ -392,6 +423,11 @@ pub struct Collection {
     /// or above takes; left out at 1, so a Catalog without it encodes as 0.0.3 wrote it.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub replicas: u32,
+    /// The In-sync set each of its Shards needs to take writes: a Shard whose set is smaller
+    /// refuses them, retryably (clustering design section 9.2). 1 to `replicas`; 1 unless its
+    /// create asked more, left out at 1 as `replicas` is.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub min_in_sync: u32,
     pub fields: BTreeMap<String, FieldDecl>,
     /// The names of the fields dropped from it. None can be declared again: the field
     /// dictionary would give it its old id, and the stored documents' bytes with it.
@@ -1048,6 +1084,37 @@ impl Catalog {
                     return Ok(0);
                 }
             }
+            Change::InSync {
+                id,
+                shard,
+                node,
+                primary_term,
+                version: named,
+            } => {
+                let c = self.find(id, CollectionState::Active)?;
+                if c.version != named {
+                    return Err(format!(
+                        "{id} changed at version {}, past {named}",
+                        c.version
+                    ));
+                }
+                let s = (c.shards.iter_mut())
+                    .find(|s| s.shard_id == shard)
+                    .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+                if s.primary_term != primary_term {
+                    let held = s.primary_term;
+                    return Err(format!("Shard {shard} of {id} is at Primary term {held}"));
+                }
+                if !s.secondary_replicas().any(|n| n == node) {
+                    return Err(format!(
+                        "{node} holds no Secondary Replica of {id} Shard {shard}"
+                    ));
+                }
+                if !s.in_sync.insert(node) {
+                    return Err(format!("{node} is in sync for {id} Shard {shard} already"));
+                }
+                c.version = version;
+            }
         }
         self.version = version;
         Ok(version)
@@ -1371,6 +1438,11 @@ impl Collection {
             collection_id: self.id.as_u128(),
             shard_id: self.shards[at].shard_id,
         }
+    }
+
+    /// Whether its Shard `s` has an In-sync set smaller than `min_in_sync`: it refuses writes.
+    pub fn short_of_in_sync(&self, s: &ShardRange) -> bool {
+        s.in_sync.len() < self.min_in_sync as usize
     }
 
     /// Every declared Index definition, once the field dictionary gave the declared fields
@@ -2332,6 +2404,7 @@ mod tests {
             state: CollectionState::Active,
             shards: shard_ranges(3),
             replicas: 1,
+            min_in_sync: 1,
             fields: BTreeMap::from([("title".to_string(), FieldDecl::default())]),
             dropped_fields: BTreeSet::from(["subtitle".to_string()]),
             field_ids: None,
@@ -2420,6 +2493,7 @@ mod tests {
             state: CollectionState::Active,
             shards: shard_ranges(shards),
             replicas: 1,
+            min_in_sync: 1,
             fields: BTreeMap::new(),
             dropped_fields: BTreeSet::new(),
             field_ids: None,

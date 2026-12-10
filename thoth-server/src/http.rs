@@ -169,6 +169,7 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         | ApiError::ShardFailed(_)
         | ApiError::Misrouted(_)
         | ApiError::NoPrimaryReplica => (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable"),
+        ApiError::InSyncBelowMin(_) => (StatusCode::SERVICE_UNAVAILABLE, "in_sync_below_min"),
         ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
         ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
         ApiError::JoinRefused(_) => (StatusCode::CONFLICT, "join_refused"),
@@ -193,7 +194,8 @@ fn retry_after(error: &ApiError) -> Option<u64> {
         | ApiError::PendingJobs(_)
         | ApiError::TooManySearches
         | ApiError::IndexNotReady(_)
-        | ApiError::NoPrimaryReplica => Some(1),
+        | ApiError::NoPrimaryReplica
+        | ApiError::InSyncBelowMin(_) => Some(1),
         _ => None,
     }
 }

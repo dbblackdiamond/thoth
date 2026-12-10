@@ -373,6 +373,7 @@ fn collection() -> Collection {
         state: CollectionState::Active,
         shards: shards(),
         replicas: 1,
+        min_in_sync: 1,
         fields,
         dropped_fields: BTreeSet::from(["subtitle".to_string()]),
         field_ids: Some(field_ids),
@@ -402,6 +403,7 @@ fn dropping() -> Collection {
         state: CollectionState::Dropping,
         shards,
         replicas: 1,
+        min_in_sync: 1,
         fields: BTreeMap::new(),
         dropped_fields: BTreeSet::new(),
         field_ids: None,
@@ -533,10 +535,11 @@ fn changes_0_0_3() -> Vec<Change> {
 }
 
 /// A Collection of three Replicas of each Shard, as 0.0.4 places them: its Primary Replica on
-/// Node 1, its Secondary Replicas on Nodes 2 and 4, catching up.
+/// Node 1, its Secondary Replicas on Nodes 2 and 4, catching up; writes need two in sync.
 fn replicated() -> Collection {
     let mut c = collection();
     (c.name, c.id, c.replicas, c.version) = ("replicated".into(), collection_id(3), 3, 41);
+    c.min_in_sync = 2;
     for s in &mut c.shards {
         (s.moving, s.reset) = (None, None);
         s.place(node(1));
@@ -545,12 +548,22 @@ fn replicated() -> Collection {
     c
 }
 
-/// What 0.0.4 adds to the Catalog changes: no variant, a field, `replicas`, in a create.
+/// What 0.0.4 adds to the Catalog changes: fields, `replicas` and `min_in_sync`, in a create,
+/// and a Secondary Replica's admission to its Shard's In-sync set.
 fn changes_0_0_4() -> Vec<Change> {
-    vec![Change::Create {
-        collection: replicated(),
-        max_collections: 100,
-    }]
+    vec![
+        Change::Create {
+            collection: replicated(),
+            max_collections: 100,
+        },
+        Change::InSync {
+            id: collection_id(3),
+            shard: 2,
+            node: node(2),
+            primary_term: 1,
+            version: 41,
+        },
+    ]
 }
 
 /// Never called: it compiles only while it names every `Change`. A new variant fails to compile
@@ -579,7 +592,9 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::ResetShard { .. }
         | Change::AllowMovesBetween { .. } => {}
         // In [`changes_0_0_3`].
-        Change::RaiseLevel { .. } => {} // [`changes_0_0_4`] adds none yet.
+        Change::RaiseLevel { .. } => {}
+        // In [`changes_0_0_4`].
+        Change::InSync { .. } => {}
     }
 }
 
@@ -654,6 +669,8 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
         node: node(2),
         from: 42,
         held: 41,
+        committed: 40,
+        serves: Some(41),
     })]
 }
 
@@ -661,12 +678,18 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
 fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
     let bytes = vec![1, 2, 3];
     let hash = *blake3::hash(&bytes).as_bytes();
-    vec![Ok(ShardResponse::ShipReplica {
-        bytes: Value::Bytes(bytes),
-        hash,
-        end: 44,
-        primary_term: 3,
-    })]
+    vec![
+        Ok(ShardResponse::ShipReplica {
+            bytes: Value::Bytes(bytes),
+            hash,
+            end: 44,
+            primary_term: 3,
+        }),
+        // An append's refusal, by a Shard too few Replicas are in sync for.
+        Err(ApiError::InSyncBelowMin(
+            "Shard 2 of `replicated` has 1 Replicas in its In-sync set, fewer than its `min_in_sync` of 2".into(),
+        )),
+    ]
 }
 
 /// A `raft-log` holding each of [`changes_0_0_3`].
@@ -1533,11 +1556,12 @@ fn a_catalog_of_collections_of_one_replica_encodes_as_0_0_3_wrote_it() {
     let keys = collection.as_map().unwrap().iter();
     assert!(keys
         .filter_map(|(k, _)| k.as_text())
-        .all(|k| k != "replicas"));
+        .all(|k| k != "replicas" && k != "min_in_sync"));
 }
 
 /// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log, and
-/// its answer, which carries the Primary term.
+/// its answer, which carries the Primary term; and a write's refusal for too few Replicas in
+/// sync.
 #[test]
 fn a_0_0_4_shard_op_and_its_answer_still_decode() {
     let (fixtures, write) = (fixtures(FIXTURES_0_0_4), writing_0_0_4());

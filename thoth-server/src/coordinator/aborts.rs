@@ -247,7 +247,7 @@ impl Coordinator {
     /// The Seq this Node's Replica of `identity` holds, if it is open.
     pub(super) fn seq_held(&self, identity: ShardIdentity) -> Option<u64> {
         let replica = self.service.shard(identity).ok();
-        replica.map(|r| r.shard.committed_seq())
+        replica.map(|r| r.shard.durable_seq())
     }
 
     /// How far Move `move_id` has gone on this Node, its destination: 0 while no thread of it

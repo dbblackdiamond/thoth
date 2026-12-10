@@ -15,7 +15,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
-use thoth_engine::log::Shard;
+use thoth_engine::log::{Shard, ShardIdentity};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use uuid::Uuid;
 
@@ -106,7 +106,7 @@ impl Coordinator {
             let Some(s) = c.shards.iter().find(|s| s.shard_id == shard_id) else {
                 continue;
             };
-            let Err(cause) = self.hold_move(s, &shard.shard) else {
+            let Err(cause) = self.hold_move(s, (shard.identity, &shard.shard)) else {
                 continue;
             };
             tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard_id, cause, "the Shard is not held as its Move asks");
@@ -132,8 +132,14 @@ impl Coordinator {
     /// lowered. A Replica the Catalog names a Secondary Replica is one, under the Catalog's
     /// Primary term (CL7), and the Primary Replica holds a retention pin for each Secondary
     /// Replica (CL9, `replicas.rs`). Every pin no Move from here or Secondary Replica names is
-    /// released.
-    fn hold_move(&self, s: &ShardRange, shard: &Shard) -> Result<(), String> {
+    /// released. A Secondary Replica commits from outside, as its Primary Replica tells it, and
+    /// so does a Primary Replica whose In-sync set holds another Replica or is admitting one
+    /// (CL2, CL6); a Replica the Catalog names neither keeps its mode.
+    fn hold_move(
+        &self,
+        s: &ShardRange,
+        (identity, shard): (ShardIdentity, &Shard),
+    ) -> Result<(), String> {
         let here = self.node_id();
         let moving = s.moving.as_ref().filter(|m| m.source == here);
         let held = shard.replica();
@@ -148,7 +154,10 @@ impl Coordinator {
         let replica = role.map(|role| ReplicaState {
             role,
             primary_term: s.primary_term.max(held.primary_term),
-            ..Default::default()
+            outside_commit: match role {
+                ReplicaRole::SecondaryReplica => true,
+                ReplicaRole::PrimaryReplica => self.commits_outside(identity, s),
+            },
         });
         if let Some(replica) = replica.filter(|r| *r != held) {
             let set = block_on(shard.set_replica(replica));

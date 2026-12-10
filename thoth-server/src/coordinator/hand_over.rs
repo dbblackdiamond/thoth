@@ -287,7 +287,7 @@ impl Coordinator {
         };
         let s = &c.shards[at];
         let replica = self.service.shard(identity).map_err(|e| e.to_string())?;
-        let held = replica.shard.committed_seq();
+        let held = replica.shard.durable_seq();
         if held < through {
             return Err(format!(
                 "the Replica here ends at Seq {held}, before the source's last, {through}"
@@ -296,7 +296,7 @@ impl Coordinator {
         let primary = ReplicaState {
             role: ReplicaRole::PrimaryReplica,
             primary_term: s.primary_term + 1,
-            ..Default::default()
+            ..replica.shard.replica()
         };
         let promoted = block_on(replica.shard.set_replica(primary));
         promoted.map_err(|e| format!("making the Replica here the Primary Replica: {e}"))?;
@@ -350,10 +350,11 @@ impl Coordinator {
                 return Err(ApiError::MoveRefused(why));
             }
         }
+        // Its commit mode kept: leaving it would commit what waits on its In-sync set (CL2).
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: s.primary_term + 1,
-            ..Default::default()
+            ..host.shard.replica()
         };
         let what = || format!("Shard {} of {}", s.shard_id, c.id);
         let through = block_on(host.shard.set_replica(fence)).map_err(|e| {
