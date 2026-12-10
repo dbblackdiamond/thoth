@@ -195,7 +195,7 @@ _Avoid_: Metadata file, superblock
 
 **Pin**:
 A reader's, job's or replica's hold on a Manifest and the files it references; nothing pinned is garbage-collected. A reader's pin lives in memory; a retention pin is durable, kept in the Manifest under its holder's name until the Shard releases it, as a Move's bootstrap needs, and holds compaction back past its Seq, which follows what the Move's destination holds once the source ships its log.
-_Avoid_: Lock, lease
+_Avoid_: Lock, lease (that is what a Primary Replica answers gets under)
 
 **Seal**:
 The act of freezing a canonical file so it is immutable and may be indexed without a write lock. It rewrites no record: it appends a footer, writes a block directory and renames the log into place (ADR-0008).
@@ -280,6 +280,10 @@ _Avoid_: ISR, quorum, replica set
 **Replica lag**:
 How far a Secondary Replica is behind its Primary Replica: the Seqs the Primary Replica holds durably past what the Secondary Replica last said it holds, and how long it has lacked one. Past `server.replica_lag_timeout` its Primary Replica has it removed from the In-sync set.
 _Avoid_: Indexing lag (that is a Shard's search behind its writes), lagging (as a state, that is Catching up)
+
+**Lease**:
+What each other member of a Shard's In-sync set grants its Primary Replica, for `server.replica_lease` from a heartbeat: the Primary Replica answers gets only while every one holds, and a Secondary Replica named the Primary Replica first waits out the one it granted. Renewed by one heartbeat per pair of Nodes, whatever the Shards; the Leader grants none.
+_Avoid_: Lock, Pin (that is a Manifest's), leader lease (the Leader takes no part)
 
 **Catching up**:
 The state of a Replica that copies its Shard's Canonical log and is not in the In-sync set: no acknowledgement waits for it, but for the moment its Primary Replica admits it to the set, as it proposes the Catalog change, and no longer than `server.replica_lag_timeout`.

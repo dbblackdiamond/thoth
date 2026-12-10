@@ -555,6 +555,8 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source, takes no step and does not wait, caught up, until it can lead for this long is cancelled by the Leader (`docs/design/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
 | `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/design/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
 | `replica_lag_timeout` | `5s` | How long a Secondary Replica may lack a Batch its Primary Replica on this Node holds durably before that Primary Replica has it removed from the Shard's In-sync set, by a Catalog change, and acknowledges writes without it (`docs/design/clustering-design.md` section 9.3, CL3 in `INVARIANTS.md`). A write to the Shard waits about this long, plus one Catalog change, when a Node holding one of its Secondary Replicas stops or is cut off; one being admitted to the set is admitted no longer after as long. The Replica enters the set again by itself once it catches up. A Secondary Replica on this Node serves searches only while its Primary Replica answered an ask it sent within this long, so one cut off from it stops serving them after about as long (section 9.4 there). Read only for Collections of more than one Replica. |
+| `replica_lease` | `4s` | How long the lease a Secondary Replica in a Shard's In-sync set grants its Primary Replica holds past each heartbeat that renews it (`docs/design/clustering-design.md` section 9.3, CL12 in `INVARIANTS.md`). The Primary Replica answers gets only while each such lease holds, else 503 `no_lease`, retryable; a Primary Replica cut off from its set stops answering them within this. Each Node heartbeats each Node holding Primary Replicas of its Secondary Replicas every quarter of it, one call however many Shards they share. A Secondary Replica named the Primary Replica waits this, plus `replica_lease_drift`, past the last lease it granted before it takes writes. Read only for Collections of more than one Replica. |
+| `replica_lease_drift` | `500ms` | How far the Nodes' clocks may move apart over a lease, rate drift and steps alike: a Secondary Replica named the Primary Replica waits it on top of `replica_lease`. |
 
 Constraints:
 
@@ -568,6 +570,7 @@ Constraints:
   write would be answered 504 before it could get its 429).
 - `move_stall_timeout` must be > 0.
 - `replica_lag_timeout` must be > 0.
+- `replica_lease` must be > 0.
 - `request_bytes` must be at least the larger of `max_document_bytes` and `max_batch_bytes`.
 - `cluster_address` is required when `cluster_bind` binds every interface (`0.0.0.0`), and must
   be `host:port` with a port above 0, as must `api_address` when set. A cluster key file that is
@@ -618,7 +621,20 @@ When to change them:
   `thoth_cluster_replica_lag_seconds` near the timeout); lower it to stall writes for less. Keep
   it well under `request_deadline`, or the write that finds the Replica gone is answered 504
   before the removal lets it through (it is acknowledged later; a retry with its Op id gets its
-  answer).
+  answer). A Replica whose lease has been out this long is removed too, so on a Shard taking no
+  writes a lost Node has gets refused, from when its lease runs out, for about this long.
+- **`replica_lease`**: how long a Primary Replica cut off from its In-sync set may still answer
+  gets from what it holds, and how long a Secondary Replica named the Primary Replica waits,
+  against how often gets are refused when heartbeats are late. A lease survives two heartbeats
+  lost; raise it if `no_lease` answers come with Nodes that are up, under load or long pauses.
+  The default sits a little under `replica_lag_timeout`, so that with `replica_lease_drift` it
+  has run out by the time a Replica silent that long is removed: a Primary Replica named after
+  that wait waits nothing more, and the lease adds no time to it. Keep `replica_lease` plus
+  `replica_lease_drift` at or under `replica_lag_timeout` when you change either.
+- **`replica_lease_drift`**: the clocks are the Nodes' wall clocks. Keep NTP slewing them, not
+  stepping them, and raise this past any step they may take: a step back on a Primary
+  Replica's Node, or forward on a Secondary Replica's, larger than this lets the old Primary
+  Replica answer gets after the new one takes writes.
 - **`request_bytes`**: a request holds its share until it is answered, so while its Batches
   commit its bytes count here and in `memory.ingest_bytes`. Lower it on a small host; raise it
   for many concurrent large batch writes.
