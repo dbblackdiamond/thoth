@@ -13,10 +13,12 @@ use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Waker};
 use std::thread::JoinHandle;
+use std::time::Duration;
 use thoth_engine::fs::{FaultFs, OpKind};
-use thoth_engine::log::{Ack, AppendError, CompactionOutcome, LogError, Shard};
+use thoth_engine::log::{metric_names, Ack, AppendError, CompactionOutcome, LogError, Shard};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use thoth_engine::search::{Filter, FilterValue, Query};
+use thoth_engine::telemetry::Telemetry;
 use thoth_engine::visibility::{VisibilityError, VisibilityStep, VisibilityWorker};
 use thoth_format::{encode_payload, LogRecord, PayloadEncoding, Put, RecordBody};
 
@@ -461,6 +463,146 @@ fn shipping_reads_through_the_durable_seq_and_a_shipped_append_continues_from_it
     assert_eq!(committed(&to), committed(&source));
 }
 
+/// Waiting for a commit is never a stop in the writer's loop (clustering design 9.2): with the
+/// committed Seq held back it appends and syncs every later Batch, its durable Seq passing the
+/// committed one, and acknowledges each once the committed Seq reaches it, timing the wait.
+#[test]
+fn the_writer_appends_and_syncs_on_while_batches_wait_and_acknowledges_each_once_committed() {
+    let h = harness();
+    let telemetry = Telemetry::new();
+    let shard = Arc::new(telemetry.in_scope(|| h.open_real()));
+    block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();
+    let committed = shard.committed_seq();
+    let seqs = shard.watch_seqs();
+
+    let mut ends = Vec::new();
+    let waiting: Vec<Held> = (0..5)
+        .map(|i| {
+            let t = append_held(
+                &shard,
+                &format!("op-{i}"),
+                vec![put(&format!("pk-{i}"), b"x")],
+            );
+            ends.push(shard.durable_seq());
+            t
+        })
+        .collect();
+    assert!(
+        ends.windows(2).all(|w| w[0] < w[1]),
+        "each Batch synced: {ends:?}"
+    );
+    assert_eq!(shard.committed_seq(), committed);
+    assert!(waiting.iter().all(|t| !t.is_finished()));
+    assert_eq!(*seqs.borrow(), (ends[4], committed));
+
+    // The committed Seq moves through the third: the first three are acknowledged, at their Seqs.
+    assert_eq!(block_on(shard.commit_through(ends[2])).unwrap(), ends[2]);
+    assert_eq!(*seqs.borrow(), (ends[4], ends[2]));
+    let mut waiting = waiting.into_iter();
+    for end in &ends[..3] {
+        let ack = join_within(waiting.next().unwrap(), "acknowledged once committed").unwrap();
+        assert_eq!(ack.last_seq, *end);
+    }
+    let rest: Vec<Held> = waiting.collect();
+    assert!(rest.iter().all(|t| !t.is_finished()));
+    assert_eq!(block_on(shard.commit_through(ends[4])).unwrap(), ends[4]);
+    for (t, end) in rest.into_iter().zip(&ends[3..]) {
+        assert_eq!(join_within(t, "the rest").unwrap().last_seq, *end);
+    }
+    let waits = telemetry.snapshot();
+    let waits = waits
+        .histogram(metric_names::COMMIT_WAIT_SECONDS, &[])
+        .unwrap();
+    assert_eq!(waits.count, 5, "{waits:?}");
+}
+
+/// Under an outside commit a Batch waiting for its commit keeps its units of the ingest
+/// budgets: a commit that does not come holds new Batches back, never memory they would grow.
+#[test]
+fn batches_waiting_for_their_commit_hold_the_ingest_budgets_until_it() {
+    let mut config = small_config();
+    config.log.group_commit_max_backlog_batches = 3;
+    let h = harness_with(config);
+    let shard = Arc::new(h.open_real());
+    block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();
+    let held: Vec<Held> = (0..3)
+        .map(|i| append_held(&shard, &format!("op-{i}"), vec![put("pk", b"x")]))
+        .collect();
+    // Admitted, it would wait for its commit: on a thread of its own.
+    let s = Arc::clone(&shard);
+    let fourth = std::thread::spawn(move || {
+        let wait = Duration::from_millis(50);
+        block_on(s.append_batch_within("op-3".into(), vec![put("pk", b"y")], wait))
+    });
+    let refused = join_within(fourth, "the fourth Batch refused");
+    assert!(
+        matches!(refused, Err(AppendError::Backpressure { .. })),
+        "{refused:?}"
+    );
+    block_on(shard.commit_through(shard.durable_seq())).unwrap();
+    for t in held {
+        join_within(t, "committed").unwrap();
+    }
+    let next = append_held(&shard, "op-4", vec![put("pk", b"z")]);
+    assert!(
+        !next.is_finished(),
+        "admitted once the commit freed the budgets"
+    );
+    block_on(shard.commit_through(shard.durable_seq())).unwrap();
+    join_within(next, "committed").unwrap();
+}
+
+/// The active log's size on disk.
+fn active_len(h: &Harness) -> u64 {
+    std::fs::metadata(h.active_log()).map_or(0, |m| m.len())
+}
+
+/// A rotation waits for the Batches held past the committed Seq, so under steady ingest with
+/// the commit always one Batch behind, a full active log would never rotate: the Batches
+/// after it wait instead, until a commit empties the hold, and the log stays within its seal
+/// size and one Batch (thoth-ng-6xc9.26).
+#[test]
+fn under_steady_ingest_with_the_commit_behind_the_active_log_stays_bounded() {
+    let h = harness_with(derived_config(2));
+    let shard = Arc::new(h.open(unsynced_fs()));
+    block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();
+    let seal = h.config.log.seal_size_bytes;
+    let (mut behind, mut max, mut waited) = (shard.committed_seq(), 0, 0);
+    let mut acks = Vec::new();
+    for i in 0..64 {
+        let full = active_len(&h) >= seal;
+        let before = shard.durable_seq();
+        let s = Arc::clone(&shard);
+        let mutations = vec![put(&format!("pk-{i}"), &[7; 200])];
+        acks.push(std::thread::spawn(move || {
+            append(&s, &format!("op-{i}"), mutations)
+        }));
+        if full {
+            // The full log holds the last Batch past the committed Seq: this one waits for the
+            // commit, the rotation, and only then lands.
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                shard.durable_seq(),
+                before,
+                "Batch {i} waits for the rotation"
+            );
+            waited += 1;
+            block_on(shard.commit_through(before)).unwrap();
+        }
+        eventually("the Batch durable", || shard.durable_seq() > before);
+        // One Batch behind: the hold is never empty between commits.
+        block_on(shard.commit_through(behind)).unwrap();
+        behind = before;
+        max = max.max(active_len(&h));
+    }
+    block_on(shard.commit_through(shard.durable_seq())).unwrap();
+    for t in acks {
+        join_within(t, "acknowledged").unwrap();
+    }
+    assert!(waited >= 3, "{waited} rotations waited for their commit");
+    assert!(max < seal + 1024, "the active log reached {max} bytes");
+}
+
 // The reference model: random appends, commits from outside, seals, visibility steps and power
 // cuts, at a named point or the next sync, on a Primary Replica under an outside commit.
 
@@ -764,7 +906,11 @@ proptest! {
     fn the_committed_seq_bounds_every_consumer_across_appends_commits_and_crashes(
         ops in prop::collection::vec(op(), 1..30)
     ) {
-        let h = harness_with(derived_config(2));
+        // Never full by size: a full log holding a Batch past the committed Seq makes the next
+        // append wait for a commit (thoth-ng-6xc9.26), which the model does not follow.
+        let mut config = derived_config(2);
+        config.log.seal_size_bytes = 1 << 20;
+        let h = harness_with(config);
         let fault = Arc::new(FaultFs::new(unsynced_fs()));
         let shard = Arc::new(h.open(fault.clone()));
         block_on(shard.set_replica(outside(ReplicaRole::PrimaryReplica, 0))).unwrap();

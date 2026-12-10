@@ -292,6 +292,8 @@ pub(crate) struct Shared {
     view: RwLock<View>,
     /// Grows with each group commit; reset only while the writer holds `view`'s write side.
     committed: Mutex<Committed>,
+    /// The durable and committed Seqs, sent by the writer as each moves ([`Shard::watch_seqs`]).
+    seqs: tokio::sync::watch::Sender<(u64, u64)>,
     /// Point-read start offsets in the committed active log; reset with the active log.
     active_index: Mutex<active::ActiveIndex>,
     index_stride: u64,
@@ -502,6 +504,16 @@ impl Shared {
 
     fn committed(&self) -> Committed {
         *self.committed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Changes the committed state with `change`, and sends its Seqs to [`Shard::watch_seqs`].
+    fn set_committed(&self, change: impl FnOnce(&mut Committed)) {
+        let mut c = self.committed.lock().unwrap_or_else(|p| p.into_inner());
+        change(&mut c);
+        let seqs = (c.durable_seq, c.seq);
+        drop(c);
+        self.seqs
+            .send_if_modified(|s| std::mem::replace(s, seqs) != seqs);
     }
 
     pub(crate) fn committed_seq(&self) -> u64 {
@@ -1110,6 +1122,7 @@ impl Shard {
                 active,
             }),
             committed: Mutex::new(committed),
+            seqs: tokio::sync::watch::Sender::new((committed.durable_seq, committed.seq)),
             active_index: Mutex::new(index),
             index_stride,
             ops,
@@ -1476,6 +1489,14 @@ impl Shard {
     /// Last durable Seq: the committed Seq, unless an outside commit holds it behind (CL6).
     pub fn durable_seq(&self) -> u64 {
         self.shared.durable_seq()
+    }
+
+    /// The durable and committed Seqs, `(durable, committed)`, as the writer moves them: a
+    /// caller waits on it for either to move, as a Primary Replica's answer to a Secondary
+    /// Replica waits for Batches to ship or a commit to tell. Closed once the Shard and its
+    /// workers are gone.
+    pub fn watch_seqs(&self) -> tokio::sync::watch::Receiver<(u64, u64)> {
+        self.shared.seqs.subscribe()
     }
 
     /// Under an outside commit ([`ReplicaState::outside_commit`]), commits the durable Batches

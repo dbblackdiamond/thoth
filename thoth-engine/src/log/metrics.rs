@@ -19,6 +19,9 @@ pub mod names {
     pub const SYNCS: &str = "thoth_log_syncs_total";
     /// Total time in active-log syncs, microseconds (counter).
     pub const SYNC_MICROS: &str = "thoth_log_sync_micros_total";
+    /// Under an outside commit, how long each Batch the writer synced waited for its commit,
+    /// seconds: on a Primary Replica, the wait on its In-sync set (histogram, CL2).
+    pub const COMMIT_WAIT_SECONDS: &str = "thoth_log_commit_wait_seconds";
     /// Wall time in `thoth-trim`'s `malloc_trim` calls, microseconds (counter; Linux glibc,
     /// on the global recorder only: the thread outlives any scope).
     pub const MALLOC_TRIM_MICROS: &str = "thoth_malloc_trim_micros_total";
@@ -109,6 +112,7 @@ pub(crate) struct LogMetrics {
     pub sync_seconds: Histogram,
     pub syncs: Counter,
     pub sync_micros: Counter,
+    pub commit_wait_seconds: Histogram,
     pub active_bytes: Gauge,
     pub seal_peak: Gauge,
     pub recovery_peak: Gauge,
@@ -166,6 +170,7 @@ impl LogMetrics {
             sync_seconds: metrics::histogram!(SYNC_SECONDS),
             syncs: metrics::counter!(SYNCS),
             sync_micros: metrics::counter!(SYNC_MICROS),
+            commit_wait_seconds: metrics::histogram!(COMMIT_WAIT_SECONDS),
             active_bytes: metrics::gauge!(ACTIVE_BYTES, "shard" => shard.clone()),
             seal_peak: metrics::gauge!(SEAL_PEAK_BYTES, "shard" => shard.clone()),
             recovery_peak: metrics::gauge!(RECOVERY_PEAK_BYTES, "shard" => shard.clone()),
