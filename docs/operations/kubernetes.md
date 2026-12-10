@@ -182,10 +182,14 @@ is 0.0.4 (`GET /cluster/nodes`): each Shard then has a Secondary Replica on othe
 follows its log, listed under `secondary_replicas` by `GET /cluster/placement`, and under
 `catching_up` until it enters the Shard's `in_sync` set. From then on a write is acknowledged once
 every Replica of the set holds it, so it survives the loss of any one Node; a Replica of the set
-that stops answering holds the writes to their request deadline (504) until it is back, as none
-leaves the set yet. `"min_in_sync": 2` makes a Shard refuse writes, 503 `in_sync_below_min`, while
-fewer Replicas are in sync: `thoth_cluster_shards_below_min_in_sync` counts such Shards, and
-`thoth_log_commit_wait_seconds` is how long writes waited on their In-sync set. No Node serves the
+that stops answering, its pod restarting or cut off, holds the Shard's writes for about
+`server.replica_lag_timeout` (5 s), then leaves the set by a Catalog change, and enters it again by
+itself once back and caught up. `"min_in_sync": 2` makes a Shard refuse writes, 503
+`in_sync_below_min`, while fewer Replicas are in sync, so with `"replicas": 2` a pod restart
+refuses its Shards' writes until it is back: `thoth_cluster_shards_below_min_in_sync` counts such
+Shards, `thoth_log_commit_wait_seconds` is how long writes waited on their In-sync set,
+`thoth_cluster_replica_lag_seconds` how long each Secondary Replica has lacked a write, and
+`thoth_cluster_in_sync_changes_total` each Replica leaving or entering a set. No Node serves the
 Shard from a Secondary Replica while its Primary Replica's Node is down, and such a Shard cannot
 be moved yet.
 

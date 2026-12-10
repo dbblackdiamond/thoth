@@ -274,11 +274,15 @@ A number per Shard that rises each time the Catalog names a Primary Replica for 
 _Avoid_: Term (alone), epoch, generation
 
 **In-sync set**:
-The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it. A Shard whose set is smaller than its Collection's `min_in_sync` refuses writes.
+The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it. A Secondary Replica enters it once caught up, and leaves it only by a Catalog change its Primary Replica proposes once its Replica lag passes `server.replica_lag_timeout`. A Shard whose set is smaller than its Collection's `min_in_sync` refuses writes.
 _Avoid_: ISR, quorum, replica set
 
+**Replica lag**:
+How far a Secondary Replica is behind its Primary Replica: the Seqs the Primary Replica holds durably past what the Secondary Replica last said it holds, and how long it has lacked one. Past `server.replica_lag_timeout` its Primary Replica has it removed from the In-sync set.
+_Avoid_: Indexing lag (that is a Shard's search behind its writes), lagging (as a state, that is Catching up)
+
 **Catching up**:
-The state of a Replica that copies its Shard's Canonical log and is not in the In-sync set: no acknowledgement waits for it, but for the moment its Primary Replica admits it to the set, as it proposes the Catalog change.
+The state of a Replica that copies its Shard's Canonical log and is not in the In-sync set: no acknowledgement waits for it, but for the moment its Primary Replica admits it to the set, as it proposes the Catalog change, and no longer than `server.replica_lag_timeout`.
 _Avoid_: Learner, lagging, out of sync
 
 **Move**:

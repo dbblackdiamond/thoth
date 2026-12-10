@@ -554,6 +554,7 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `searches_per_search_turn` | `4` | Places in the default search cap per Engine search turn (`cpu.max_searching_cores`) and per Node. Read only when `max_searches_in_flight` is `0`. |
 | `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source, takes no step and does not wait, caught up, until it can lead for this long is cancelled by the Leader (`docs/design/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
 | `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/design/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
+| `replica_lag_timeout` | `5s` | How long a Secondary Replica may lack a Batch its Primary Replica on this Node holds durably before that Primary Replica has it removed from the Shard's In-sync set, by a Catalog change, and acknowledges writes without it (`docs/design/clustering-design.md` section 9.3, CL3 in `INVARIANTS.md`). A write to the Shard waits about this long, plus one Catalog change, when a Node holding one of its Secondary Replicas stops or is cut off; one being admitted to the set is admitted no longer after as long. The Replica enters the set again by itself once it catches up. Read only for Collections of more than one Replica. |
 
 Constraints:
 
@@ -566,6 +567,7 @@ Constraints:
 - `request_deadline` must be > 0, and `ingest_wait` must be shorter than it (otherwise a held
   write would be answered 504 before it could get its 429).
 - `move_stall_timeout` must be > 0.
+- `replica_lag_timeout` must be > 0.
 - `request_bytes` must be at least the larger of `max_document_bytes` and `max_batch_bytes`.
 - `cluster_address` is required when `cluster_bind` binds every interface (`0.0.0.0`), and must
   be `host:port` with a port above 0, as must `api_address` when set. A cluster key file that is
@@ -610,6 +612,13 @@ When to change them:
   if the source's searches slow during a Move; raise it, or set `0`, when a Move must end fast,
   as when emptying a Node. The export's hash, which reads every file of the Shard once before
   the copy, is not paced.
+- **`replica_lag_timeout`**: the write stall a lost Secondary Replica costs, against how often
+  a slow one leaves the set and copies its way back. Raise it if Secondary Replicas leave the set
+  under load spikes or long syncs (`thoth_cluster_in_sync_changes_total{change="left"}` with
+  `thoth_cluster_replica_lag_seconds` near the timeout); lower it to stall writes for less. Keep
+  it well under `request_deadline`, or the write that finds the Replica gone is answered 504
+  before the removal lets it through (it is acknowledged later; a retry with its Op id gets its
+  answer).
 - **`request_bytes`**: a request holds its share until it is answered, so while its Batches
   commit its bytes count here and in `memory.ingest_bytes`. Lower it on a small host; raise it
   for many concurrent large batch writes.
