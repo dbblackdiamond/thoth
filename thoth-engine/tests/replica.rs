@@ -8,6 +8,7 @@ use common::search::TAG;
 use common::*;
 use std::sync::Arc;
 use std::time::Duration;
+use thoth_engine::clock::Clock;
 use thoth_engine::fs::FaultFs;
 use thoth_engine::log::{AppendError, Engine, ShardIdentity, RESERVED_OP_ID_PREFIX};
 use thoth_engine::manifest::{DeleteJobState, ReplicaRole, ReplicaState};
@@ -485,4 +486,101 @@ fn a_crash_between_the_fence_and_the_publish_reopens_either_role_with_the_log_en
         assert_eq!(block_on(shard.set_replica(secondary(0))).unwrap(), last);
     }
     assert!(roles.contains(&primary(0)) && roles.contains(&secondary(0)));
+}
+
+/// CL12: a lease a grantor grants the Primary Replica runs out `length` past the stamp it was
+/// renewed from, on the Shard's clock, unless a later renewal extends it; an earlier stamp
+/// shortens nothing, and a Replica asked for no lease needs none.
+#[test]
+fn a_lease_runs_out_without_renewal_and_a_renewal_extends_it() {
+    let h = harness();
+    let shard = h.open_real();
+    let (a, b, length) = (1, 2, Duration::from_secs(4));
+    let ms = Duration::from_millis(1);
+    assert!(
+        shard.leased_by([]),
+        "an In-sync set of the Primary Replica alone"
+    );
+    assert!(!shard.leased_by([a]), "none renewed yet");
+    assert_eq!(shard.silent_for(a), Duration::ZERO, "silent since its open");
+    let stamp = h.clock.now_ms();
+    shard.renew_lease(a, stamp, length);
+    assert!(shard.leased_by([a]));
+    assert!(!shard.leased_by([a, b]), "each grantor's");
+    h.clock.advance(length - ms);
+    assert!(shard.leased_by([a]));
+    h.clock.advance(ms);
+    assert!(!shard.leased_by([a]), "run out, not renewed");
+    h.clock.advance(Duration::from_secs(1));
+    assert_eq!(shard.silent_for(a), Duration::from_secs(1));
+    // A stamp too old to extend it, or ahead of the clock, extends nothing, but is heard.
+    shard.renew_lease(a, stamp, length);
+    shard.renew_lease(a, h.clock.now_ms() + 1, length);
+    assert!(!shard.leased_by([a]));
+    assert_eq!(shard.silent_for(a), Duration::ZERO);
+    shard.renew_lease(a, h.clock.now_ms(), length);
+    assert!(shard.leased_by([a]), "renewed");
+    assert_eq!(shard.silent_for(a), Duration::ZERO);
+    shard.renew_lease(a, stamp, length);
+    h.clock.advance(length - ms);
+    assert!(shard.leased_by([a]), "an earlier stamp shortens nothing");
+    h.clock.advance(ms);
+    assert!(!shard.leased_by([a]));
+}
+
+/// CL12: a Replica named the Primary Replica first waits out the last lease it granted as a
+/// Secondary Replica, its length and the drift bound past it on its own clock, granting none
+/// meanwhile; restarted, it counts one granted at its open, as it may have granted one just
+/// before. The Primary Replica grants none; a Secondary Replica again grants.
+#[test]
+fn a_replica_restarted_then_named_the_primary_replica_waits_out_the_lease_it_may_have_granted() {
+    let (h, span, ms) = (harness(), Duration::from_secs(5), Duration::from_millis(1));
+    let promoted = |shard: &Arc<thoth_engine::log::Shard>| {
+        let shard = Arc::clone(shard);
+        std::thread::spawn(move || {
+            shard.wait_out_lease(span);
+            block_on(shard.set_replica(primary(2))).unwrap();
+        })
+    };
+    let waits = |promotion: &std::thread::JoinHandle<()>| {
+        std::thread::sleep(Duration::from_millis(50));
+        !promotion.is_finished()
+    };
+    {
+        let shard = h.open_real();
+        block_on(shard.set_replica(secondary(1))).unwrap();
+        h.clock.advance(Duration::from_secs(1));
+        assert!(shard.grant_lease());
+    }
+    h.clock.advance(Duration::from_secs(1));
+    let shard = Arc::new(h.open_real());
+    shard.renew_lease(9, h.clock.now_ms(), Duration::from_secs(3600));
+    let promotion = promoted(&shard);
+    h.clock.advance(span - ms);
+    assert!(
+        waits(&promotion),
+        "the lease granted before the restart may hold"
+    );
+    assert!(!shard.grant_lease(), "none granted while it waits");
+    h.clock.advance(ms);
+    promotion.join().unwrap();
+    assert_eq!(shard.replica(), primary(2));
+    assert!(!shard.grant_lease(), "the Primary Replica grants none");
+    // It holds no lease of before, and counts those it lacks from its promotion.
+    assert!(!shard.leased_by([9]));
+    h.clock.advance(Duration::from_secs(1));
+    assert_eq!(shard.silent_for(9), Duration::from_secs(1));
+    // A Secondary Replica again: it grants, and a promotion waits from the last grant.
+    block_on(shard.set_replica(secondary(2))).unwrap();
+    h.clock.advance(Duration::from_secs(10));
+    assert!(shard.grant_lease());
+    h.clock.advance(Duration::from_secs(1));
+    let promotion = {
+        let shard = Arc::clone(&shard);
+        std::thread::spawn(move || shard.wait_out_lease(span))
+    };
+    h.clock.advance(span - Duration::from_secs(1) - ms);
+    assert!(waits(&promotion), "the lease granted last may hold");
+    h.clock.advance(ms);
+    promotion.join().unwrap();
 }

@@ -34,6 +34,7 @@ pub mod cache;
 mod compaction;
 mod engine;
 mod frames;
+mod lease;
 pub(crate) mod metrics;
 mod ops;
 pub(crate) mod pack;
@@ -950,6 +951,8 @@ pub struct Shard {
     visibility_stop: Option<mpsc::Sender<()>>,
     visibility_thread: Option<std::thread::JoinHandle<()>>,
     get_seconds: ::metrics::Histogram,
+    /// The leases this Replica holds and granted (clustering design 9.3, CL12).
+    leases: Mutex<lease::Leases>,
     /// Zeroed on close: a closed Shard reports nothing.
     /// This Shard's labeled gauges, the derived worker's included: its close zeroes them.
     shard_gauges: Vec<::metrics::Gauge>,
@@ -1120,6 +1123,7 @@ impl Shard {
             None => (None, None),
         };
         let vis_applied = crate::visibility::applied_at_open(&slot.keyspaces.vis)?;
+        let opened_ms = clock.now_ms();
         let shared = Arc::new(Shared {
             fs,
             paths,
@@ -1225,6 +1229,7 @@ impl Shard {
             visibility_stop,
             visibility_thread,
             get_seconds: ::metrics::histogram!(metric_names::GET_SECONDS),
+            leases: Mutex::new(lease::Leases::opened(opened_ms)),
             shard_gauges,
             _slot: slot,
         })
@@ -1409,9 +1414,11 @@ impl Shard {
     /// (CL6): the writer takes it with this change, not with a marker, which commits as the
     /// Replica did before, and publishes a change of it, the whole state with it, before any
     /// Batch under it; leaving it commits every durable Batch first. Under it `L` is the last
-    /// durable Seq.
+    /// durable Seq. A Secondary Replica grants leases again, and a Secondary Replica made the
+    /// Primary Replica counts the leases it holds from then ([`Self::silent_for`], CL12).
     pub async fn set_replica(&self, replica: ReplicaState) -> Result<u64, AppendError> {
         let current = self.shared.replica();
+        self.lease_role(current.role, replica.role);
         if replica.primary_term < current.primary_term {
             return Err(AppendError::StalePrimaryTerm {
                 primary_term: replica.primary_term,
