@@ -1349,7 +1349,8 @@ fn jobs_pending(h: &ShardHandle) -> bool {
 /// `visibility.apply_interval`, so steps under ingest batch their flushes. After a failure or a panic it reopens the worker (its
 /// `recover` brings `vis` back to the manifest), waiting the interval doubled per consecutive
 /// failure up to 64 times it; each failure counts in `failures`, logged at most once a minute.
-/// An error only a reopened Shard clears ends it, logged once. Returns once `stop` is dropped.
+/// An error only a reopened Shard clears ends it, logged once. Returns once `stop` is dropped,
+/// or the Shard closing under an outside commit refuses its Batch (CL6), uncounted.
 /// Its Searcher reads the schema's filter definitions, so a Delete job resolves the Segments
 /// they cover through the indexes and waits for the rest, reading their payloads only once
 /// indexing stalls (`visibility.index_wait`).
@@ -1405,7 +1406,10 @@ pub(crate) fn background(
                 };
                 continue;
             }
-            Ok(Err(VisibilityError::Interrupted)) => return,
+            // The Shard closes under an outside commit: it refuses this Batch and every later one.
+            Ok(Err(
+                VisibilityError::Interrupted | VisibilityError::Append(AppendError::Closing),
+            )) => return,
             Ok(Err(error)) if error.needs_reopened_shard() => {
                 failures.increment(1);
                 tracing::error!(%error, "the visibility worker stopped; reopen the Shard");

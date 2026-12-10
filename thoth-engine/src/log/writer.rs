@@ -61,6 +61,9 @@ pub(crate) enum Message {
         through: u64,
         reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
     },
+    /// The Shard is closing: under an outside commit, fail the Batches held for their commit
+    /// and refuse every later one (CL6).
+    Close,
 }
 
 pub(crate) struct Writer {
@@ -97,6 +100,8 @@ pub(crate) struct Writer {
     /// their Acks and commit times: the directories take them, and their callers hear, only
     /// once committed (CL6).
     uncommitted: Vec<(Prepared, Ack, u64)>,
+    /// [`super::Shard::close`] was called: under an outside commit no Batch is admitted.
+    closing: bool,
 }
 
 impl Writer {
@@ -165,6 +170,7 @@ impl Writer {
             releasing: false,
             failure: None,
             uncommitted,
+            closing: false,
         };
         // A log rotated before the crash whose Pack was not published: seal it again.
         if let Some(s) = sealing {
@@ -220,6 +226,17 @@ impl Writer {
                             Message::Commit { through, reply } => {
                                 self.commit_group(std::mem::take(&mut group));
                                 let _ = reply.send(self.commit_through(through));
+                            }
+                            // The held Batches stay held, durable, for a reopen to decide: only
+                            // their callers hear, so none holds the Shard open (CL6).
+                            Message::Close => {
+                                self.commit_group(std::mem::take(&mut group));
+                                self.closing = true;
+                                for (p, _, _) in &self.uncommitted {
+                                    self.shared
+                                        .ops
+                                        .resolve(&p.op_id, &Err(AppendError::Closing));
+                                }
                             }
                             other => requests.push(other),
                         }
@@ -280,7 +297,8 @@ impl Writer {
             Message::Batch(_)
             | Message::Ship { .. }
             | Message::Replica { .. }
-            | Message::Commit { .. } => unreachable!("served by `serve`"),
+            | Message::Commit { .. }
+            | Message::Close => unreachable!("served by `serve`"),
             Message::Reserve { .. } => self.sealing && !self.active_empty(),
             Message::Settle { .. } => self.sealing,
         };
@@ -302,7 +320,8 @@ impl Writer {
             Message::Batch(_)
             | Message::Ship { .. }
             | Message::Replica { .. }
-            | Message::Commit { .. } => unreachable!("served by `serve`"),
+            | Message::Commit { .. }
+            | Message::Close => unreachable!("served by `serve`"),
         }
     }
 
@@ -398,8 +417,13 @@ impl Writer {
 
     /// Whether this writer commits `p`: only as the Primary Replica, and not under a Primary
     /// term below its own (CL5, CL7). A Primary term marker's Batch makes it that Primary Replica
-    /// first, so the marker is the first Batch of its term.
+    /// first, so the marker is the first Batch of its term. Under an outside commit, not once
+    /// the Shard is closing: it would be held, and a retry of an Op id whose caller heard it
+    /// closing would append it twice (CL6).
     fn admit(&mut self, p: &Prepared) -> Result<(), AppendError> {
+        if self.closing && self.replica.outside_commit {
+            return Err(AppendError::Closing);
+        }
         if let Some(replica) = p.promotes {
             // The marker commits as the Batches before it do: an outside commit changes with
             // the role's own message (CL6).
@@ -960,7 +984,8 @@ fn reply_err(request: Message, error: LogError) {
         Message::Batch(_)
         | Message::Ship { .. }
         | Message::Replica { .. }
-        | Message::Commit { .. } => unreachable!("served by `serve`"),
+        | Message::Commit { .. }
+        | Message::Close => unreachable!("served by `serve`"),
     }
 }
 

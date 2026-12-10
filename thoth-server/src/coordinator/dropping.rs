@@ -311,8 +311,10 @@ impl Coordinator {
         }
     }
 
-    /// Drops `shard`, which closes it, once no call in flight holds it.
+    /// Drops `shard`, which closes it, once no call in flight holds it: one waiting for an outside
+    /// commit hears the Shard closing (CL6).
     pub(super) fn close_shard(&self, mut shard: Arc<ShardHost>) -> Result<(), String> {
+        shard.shard.close();
         loop {
             match Arc::try_unwrap(shard) {
                 Ok(host) => {
@@ -357,6 +359,7 @@ mod tests {
     use serde_json::json;
     use std::time::Instant;
     use thoth_engine::fs::RealFs;
+    use thoth_engine::manifest::ReplicaState;
 
     fn open(dir: &Path) -> Arc<Coordinator> {
         let mut config = Config::default();
@@ -428,6 +431,66 @@ mod tests {
         let files = dir.path().join("collections").join(notes.id.to_string());
         assert!(!files.exists());
         assert_eq!(c.catalog().version, 4);
+    }
+
+    /// thoth-ng-6xc9.30: a write held for its outside commit (CL6) hears its Shard closing as
+    /// its Collection drops, as a retryable refusal, not a Shard failure: the drop ends, and the
+    /// Server goes on.
+    #[test]
+    fn a_drop_ends_a_write_held_for_its_outside_commit_and_the_server_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = open(dir.path());
+        let notes = c.create("default", decl("notes")).unwrap();
+        let shards = lock(&c.hosts).get(&notes.id).unwrap().shards.clone();
+        for s in &shards {
+            let replica = s.shard.replica();
+            let held = ReplicaState {
+                outside_commit: true,
+                ..replica
+            };
+            rt.block_on(s.shard.set_replica(held)).unwrap();
+        }
+        let writing = {
+            let c = Arc::clone(&c);
+            std::thread::spawn(move || {
+                let document = serde_json::from_value(json!({ "fields": { "title": "t" } }));
+                let put = c.put_document(("default", "notes", "doc-1"), None, document.unwrap());
+                tokio::runtime::Runtime::new().unwrap().block_on(put)
+            })
+        };
+        let started = Instant::now();
+        let held = || (shards.iter()).any(|s| s.shard.durable_seq() > s.shard.committed_seq());
+        while !held() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the write held"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(shards);
+
+        rt.block_on(c.drop_collection("default", "notes")).unwrap();
+        while !writing.is_finished() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the write ends"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let written = writing.join().unwrap();
+        assert!(
+            matches!(written, Err(ApiError::ShardUnavailable)),
+            "{written:?}"
+        );
+        while rt.block_on(c.get_collection("default", "notes")).is_ok() {
+            assert!(started.elapsed() < Duration::from_secs(60), "the drop ends");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(c.stopping().is_none(), "{:?}", c.stopping());
     }
 
     /// thoth-ng-yyyx.91: a Node's drop task, run after the last report removed the Collection,

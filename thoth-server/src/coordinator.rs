@@ -1100,10 +1100,12 @@ impl Coordinator {
     }
 
     /// Drops every host, so each Shard's writer drains its queue. A call still in flight keeps
-    /// its host until it ends; a Move's pin publish under way ends first, and no other starts
-    /// (`catch_up.rs`). Blocking.
+    /// its host until it ends, one waiting for an outside commit hearing the Shard closing
+    /// (CL6); a Move's pin publish under way ends first, and no other starts (`catch_up.rs`).
+    /// Blocking.
     pub fn close(&self) {
         let hosts = std::mem::take(&mut *lock(&self.hosts));
+        (hosts.values().flat_map(|h| &h.shards)).for_each(|s| s.shard.close());
         drop(hosts);
         while !lock(&self.pins).is_empty() {
             std::thread::sleep(Duration::from_millis(1));
