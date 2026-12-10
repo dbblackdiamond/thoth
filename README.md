@@ -9,7 +9,7 @@ search them by BM25 text, by nearest-neighbour vectors, by filters, or by text a
 together, fused by reciprocal rank fusion (RRF). The storage and search engine is Thoth's own:
 a durable log, with every index derived from it in the background.
 
-**Status:** v0.0.2, API v1, one Tenant. A Server runs alone or as one Node of a cluster, with one
+**Status:** v0.0.3, API v1, one Tenant. A Server runs alone or as one Node of a cluster, with one
 copy of each Shard: replication is not built yet. Soak benchmarks run to 40M documents, and the
 HTTP API is benchmarked at 10M (MS MARCO passages with 1024-dimension embeddings).
 
@@ -34,6 +34,8 @@ HTTP API is benchmarked at 10M (MS MARCO passages with 1024-dimension embeddings
 - **Clustering:** several Nodes form one cluster, its Catalog kept by Raft. A Collection's Shards
   are placed across the Nodes and searched across them, and an operator moves Shards between
   Nodes online and drains a Node. One copy per Shard: while a Node is down its Shards answer 503.
+  A cluster upgrades one Node at a time: each Node records its release, and the cluster level,
+  the earliest release every Node runs, gates what a later release may write.
 - **Operations:** Prometheus metrics, `/stats`, liveness and readiness probes, a Docker image
   and Kubernetes manifests.
 

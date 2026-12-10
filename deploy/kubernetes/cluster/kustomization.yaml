@@ -6,7 +6,7 @@
 #   kubectl apply -k deploy/kubernetes/cluster --context <your cluster>
 #
 # For a new StatefulSet only: podManagementPolicy cannot change on one that exists.
-# The image is the base's pin, v0.0.2 (ddee55c): v0.0.1 (3b1af0c) has no clustering.
+# The image is the base's pin, v0.0.3 (20dba8b): v0.0.1 (3b1af0c) has no clustering.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: thoth

@@ -2,8 +2,8 @@
 
 The image holds `thoth-server`, the API Server, with the engine in the same process. It is
 published as `dbblackdiamond/thoth` on Docker Hub, which is public. Each image is tagged with
-the main commit it was built from, a release also with its version (`0.0.2` is `ddee55c`,
-`0.0.1` is `3b1af0c`), and `latest` is the newest one. From `3b1af0c` (v0.0.1) on, an image
+the main commit it was built from, a release also with its version (`0.0.3` is `20dba8b`,
+`0.0.2` is `ddee55c`, `0.0.1` is `3b1af0c`), and `latest` is the newest one. From `3b1af0c` (v0.0.1) on, an image
 holds both `linux/amd64` and `linux/arm64`. Of the older tags, `1dd45be` is amd64 only and
 `635b173` arm64 only.
 
@@ -14,6 +14,12 @@ started on the converted directory turns healthy but finds no Collection (a sear
 container and copy the data directory first (`cp -a ~/thoth/data ~/thoth/data-0.0.1` for the
 bind mount below); going back means restoring that copy, not starting `0.0.1` on the converted
 directory.
+
+**Upgrading from v0.0.2 is one way too.** 0.0.3 raises the cluster level at its first start, a
+single Server too, and v0.0.2 cannot read the raise: started on that data directory, it exits
+(`loading the catalog: ... unknown variant RaiseLevel`). Copy the data directory first if you may
+need to go back, or start 0.0.3 with `server.raise_cluster_level: manual` and raise the level
+once you keep it (`docs/operations/configuration.md`, `raise_cluster_level`).
 
 The image is built by the multi-stage `Dockerfile` at the repo root:
 

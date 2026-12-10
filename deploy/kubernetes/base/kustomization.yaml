@@ -24,6 +24,6 @@ secretGenerator:
       - keys/management.keys
       - keys/document.keys
 images:
-  # Pin a published tag: the main commit it was built from (docs/operations/docker.md). ddee55c is v0.0.2.
+  # Pin a published tag: the main commit it was built from (docs/operations/docker.md). 20dba8b is v0.0.3.
   - name: dbblackdiamond/thoth
-    newTag: ddee55c
+    newTag: 20dba8b
