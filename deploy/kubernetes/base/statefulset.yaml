@@ -24,8 +24,8 @@ spec:
         prometheus.io/port: "8081"
         prometheus.io/path: /metrics
     spec:
-      # The Server lets requests in flight finish for up to server.request_deadline (30 s), then
-      # each Shard's writer drains its queue.
+      # The preStop hook's 5 s, then the Server lets requests in flight finish for up to
+      # server.request_deadline (30 s), then each Shard's writer drains its queue.
       terminationGracePeriodSeconds: 60
       automountServiceAccountToken: false
       securityContext:
@@ -47,6 +47,13 @@ spec:
               containerPort: 8080
             - name: admin
               containerPort: 8081
+          # A deleted pod's address stays in the Services' endpoints for a moment, and a
+          # connection sent there once the pod's network is gone waits for the client's timeout:
+          # the Server takes requests 5 s more, until the endpoints drop the pod, then gets SIGTERM.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           # /readyz answers 503 until the Coordinator is open (recovery included), then 200.
           readinessProbe:
             httpGet:
