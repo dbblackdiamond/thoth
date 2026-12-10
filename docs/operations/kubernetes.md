@@ -60,9 +60,9 @@ older tags, `1dd45be` is amd64 only and `635b173` arm64 only; see `docs/operatio
    ```
 
 2. **Pick the image tag** in `base/kustomization.yaml` (`images:`, `newTag`): a published
-   tag, the main commit it was built from. The default is `ddee55c`, v0.0.2. Moving a Server of
-   v0.0.1 to it is one way: copy its volume first if you may need to go back (Change it, The
-   image).
+   tag, the main commit it was built from. The default is `20dba8b`, v0.0.3. Moving a Server of
+   v0.0.1 or v0.0.2 to it is one way: copy its volume first if you may need to go back (Change
+   it, The image).
 
 3. **Apply**, naming the cluster explicitly:
 
@@ -125,7 +125,9 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
   finds no Collection, though the Shards' data is still on the volume. If you may need to go
   back, keep a copy of `data-thoth-0` first, a VolumeSnapshot (`docs/operations/kubernetes-storage.md`
   section 9) or a copy of its files; going back means restoring that copy, not setting the old
-  tag again.
+  tag again. From v0.0.2 to v0.0.3 the change is one way too, once 0.0.3 raises the cluster level
+  at its first start, unless `raise_cluster_level: manual` holds it (Going back after an upgrade,
+  below).
 - **Your own sizes.** Copy `small/` as a starting point: it shows how to replace the config and
   patch the resources and the volume size. The volume size is fixed when the claim is made; to
   grow an existing one, edit the PersistentVolumeClaim if its StorageClass allows expansion.
@@ -149,8 +151,8 @@ Shard there is unsearchable: a search answers whole or not at all. The other Sha
 gets go on. A Node lost for good, its volume gone, takes its Shards' documents with it. More Nodes
 make room for new Collections; the Shards placed before stay where they are until moved.
 
-**The image.** The overlay needs an image with clustering: v0.0.2 (`ddee55c`, the base's pin) or
-later. v0.0.1 (`3b1af0c`) has none: its Server refuses `cluster_key_file` as an unknown field and
+**The image.** The overlay needs an image with clustering: v0.0.2 (`ddee55c`) or later, as
+v0.0.3 (`20dba8b`, the base's pin). v0.0.1 (`3b1af0c`) has none: its Server refuses `cluster_key_file` as an unknown field and
 exits 2. To run another build, push it (`docs/operations/docker.md`, Build and publish) and run
 `kustomize edit set image dbblackdiamond/thoth=dbblackdiamond/thoth:<tag>` in `cluster/`.
 
@@ -274,7 +276,9 @@ name to finish the join.
   applies the level, as one set back while the last pod restarted: its Server exits non-zero,
   its last log line naming its release and the level (`... runs release 0.0.3, earlier than
   0.0.4, the cluster level: start it on release 0.0.4 or a later one ...`), and the pod
-  crash-loops until its image is set to the level's release or a later one. A pod of v0.0.2,
+  crash-loops until its image is set to the level's release or a later one; then delete that
+  pod (`kubectl -n thoth delete pod thoth-2`), as a StatefulSet does not replace by itself a pod
+  that never became ready on its template (Kubernetes' forced rollback). A pod of v0.0.2,
   which knows no level, fails at its start while its Raft log holds the raise; later it starts,
   but the Leader refuses to record it (a warning in the pod's log names its release and the
   level) and it stops following the Catalog at the first change it cannot read. A pod of the
@@ -434,6 +438,25 @@ StorageClass, or delete only the StatefulSet and Services.
 
 Not included: an Ingress, backups, and for the base a NetworkPolicy and a PodDisruptionBudget
 (with one replica it would only block node drains); the `cluster/` overlay has both.
+
+## Tested (2026-12-10): upgrading a cluster on kind from v0.0.2 to v0.0.3
+
+kind (one arm64 node per worker, three workers), v0.0.2's `cluster/` overlay with its image
+`ddee55c`, then v0.0.3's with `20dba8b`, under a test overlay with `small/`'s sizes. A Collection
+of 3 Shards, one per Node, held 300 documents:
+
+- **The upgrade** replaced the pods in 15 to 18 seconds. Once the last pod ran 0.0.3 the Leader
+  raised the level to 0.0.3 by itself. Searches through the `thoth` Service all along: the same
+  top 5 before, during and after, or 503 `shard_unavailable` while the pod holding a Shard
+  restarted. About once a pod, a search sent as the pod was deleted waited for the client's
+  timeout instead (`thoth-ng-5jsm.3`).
+- **With `raise_cluster_level: manual`** in the same apply as the image, the level stayed
+  `null`, `level_due` `0.0.3`. v0.0.2's manifests applied then set every pod back on v0.0.2,
+  keeping a document written on 0.0.3. Upgraded again, `POST /cluster/level` through a pod that
+  did not lead raised the level, and a second call changed nothing.
+- **v0.0.2 set back after the raise**: its first pod crash-looped (`unknown variant
+  RaiseLevel`), and the rollout stopped there. v0.0.3's manifests applied again and that pod
+  deleted, the cluster was whole, every document kept.
 
 ## Tested (2026-12-04): a cluster on kind
 
