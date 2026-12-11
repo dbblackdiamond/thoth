@@ -18,7 +18,7 @@ use crate::shard_ops::{self, Clauses};
 use crate::shard_service::{FetchedPart, ShardClient};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -217,15 +217,30 @@ fn coverage(missing: &BTreeSet<usize>) -> u64 {
     )
 }
 
+/// Whether each Shard of `ats` is read past its freshness target, as `past` gives it by its
+/// position, through the last that is: none when none is, as for every Collection of one
+/// Replica, whose ops are then as before.
+fn behind(past: &[bool], ats: &[usize]) -> Vec<bool> {
+    let last = ats.iter().rposition(|at| past[*at]).map_or(0, |i| i + 1);
+    ats[..last].iter().map(|at| past[*at]).collect()
+}
+
 /// `answer`, or, for a search with `allow_partial` (`out` set), none once `ats` are added to
-/// `out` when it says they did not answer: unavailable or failed.
+/// `out` when it says they did not answer: unavailable, failed, or past its freshness target.
 fn kept<T>(
     out: &mut Option<&mut BTreeSet<usize>>,
     ats: &[usize],
     answer: Result<T, ApiError>,
 ) -> Result<Option<T>, ApiError> {
     match (answer, out) {
-        (Err(ApiError::ShardUnavailable | ApiError::ShardFailed(_)), Some(out)) => {
+        (
+            Err(
+                ApiError::ShardUnavailable
+                | ApiError::ShardFailed(_)
+                | ApiError::PastFreshnessTarget(_),
+            ),
+            Some(out),
+        ) => {
             out.extend(ats);
             Ok(None)
         }
@@ -625,15 +640,20 @@ impl Coordinator {
         lost: &BTreeSet<usize>,
     ) -> Result<Result<SearchResults, BTreeSet<usize>>, ApiError> {
         let (partial, n) = (request.allow_partial, c.shards.len());
-        // The Node each Shard is read on, by its position, and the Replicas that did not answer.
-        let mut tried = BTreeSet::new();
-        let pick = |at: usize, tried: &BTreeSet<(usize, Uuid)>| {
-            self.search_replica(c, at, (token.replica(at), tried, token.seed))
+        // The Node each Shard is read on, by its position, and whether past its freshness
+        // target; the Replicas that did not answer, and those refused as past it, by their
+        // Indexing lag ([`Coordinator::search_replica`]).
+        let (mut tried, mut lagging, mut past) = (BTreeSet::new(), BTreeMap::new(), vec![false; n]);
+        let pick = |at: usize, tried: &BTreeSet<(usize, Uuid)>, lagging: &BTreeMap<_, _>| {
+            self.search_replica(c, at, (token.replica(at), tried, token.seed), lagging)
         };
         let mut read: Vec<Option<Uuid>> = (0..n)
             .map(|at| match lost.contains(&at) {
                 true => None,
-                false => pick(at, &tried),
+                false => pick(at, &tried, &lagging).map(|(node, behind)| {
+                    past[at] = behind;
+                    node
+                }),
             })
             .collect();
         let ats: Vec<usize> = (0..n).filter(|at| !lost.contains(at)).collect();
@@ -677,15 +697,17 @@ impl Coordinator {
                         .clauses_here(ours.clone(), seeds, clauses.clone(), rerank)
                         .await;
                 };
+                let behind = behind(&past, ats);
                 let lists = match empty {
                     true => {
                         let shards = ats.iter().map(|at| (c.identity(*at), seed(*at))).collect();
-                        let asked = client.search_random(shards, terms(ats), clauses.top_k);
+                        let asked = client.search_random(shards, terms(ats), behind, clauses.top_k);
                         answered_by(clauses_until, (client, "SearchRandom"), asked).await
                     }
                     false => {
                         let shards = ats.iter().map(|at| c.identity(*at)).collect();
-                        let asked = client.search(shards, terms(ats), clauses.clone(), rerank);
+                        let asked =
+                            client.search(shards, terms(ats), behind, clauses.clone(), rerank);
                         answered_by(clauses_until, (client, "Search"), asked).await
                     }
                 };
@@ -707,13 +729,22 @@ impl Coordinator {
                         searched,
                         Err(ApiError::ShardUnavailable
                             | ApiError::ShardFailed(_)
-                            | ApiError::Misrouted(_))
+                            | ApiError::Misrouted(_)
+                            | ApiError::PastFreshnessTarget(_))
                     );
                     if let (true, Some(on)) = (elsewhere, read[at]) {
                         tried.insert((at, on));
-                        let next = pick(at, &tried).filter(|_| Instant::now() < clauses_until);
-                        if next.is_some() {
-                            read[at] = next;
+                        if let Err(ApiError::PastFreshnessTarget(lag)) = &searched {
+                            lagging.insert((at, on), *lag);
+                        } else {
+                            // Read past its target and not answered: not read again.
+                            lagging.remove(&(at, on));
+                        }
+                        let next = pick(at, &tried, &lagging);
+                        if let Some((node, behind)) =
+                            next.filter(|_| Instant::now() < clauses_until)
+                        {
+                            (read[at], past[at]) = (Some(node), behind);
                             again.push(at);
                             continue;
                         }

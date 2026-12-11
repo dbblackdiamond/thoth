@@ -75,6 +75,9 @@ pub const REPLICA_LAG_SECONDS: &str = "thoth_cluster_replica_lag_seconds";
 /// On a Primary Replica's Node, by Collection, the changes of its Shards' In-sync sets it made:
 /// `change` `joined` or `left`, with its `cause` (counter, `replicas.rs`).
 pub const IN_SYNC_CHANGES: &str = "thoth_cluster_in_sync_changes_total";
+/// By Collection, Shard and `role`, `primary` or `secondary`, the Indexing lag of each Replica
+/// this Node holds (gauge, set at each scrape, `ShardHost::report_indexing_lag`).
+pub const REPLICA_INDEXING_LAG_SECONDS: &str = "thoth_cluster_replica_indexing_lag_seconds";
 /// Tests only: the names of the Coordinator and of the Node holding its Shards on the
 /// in-memory network of `server.shard_ops_through_transport`.
 #[doc(hidden)]
@@ -335,6 +338,13 @@ pub enum ApiError {
     /// cluster at level 0.0.4 or above holds.
     #[error("{0}")]
     NoLease(String),
+    /// A search's clauses round refused, for one Shard, by a Secondary Replica past its
+    /// freshness target, its Indexing lag in ms: the caller reads another Replica, or, with
+    /// none fresher answering, the least lagging (clustering design section 9.4,
+    /// `thoth-ng-6xc9.18`). New in 0.0.4: answered only by a Secondary Replica, which only a
+    /// cluster at level 0.0.4 or above holds; to a client, as `shard_unavailable`.
+    #[error("a Shard's Replica is {0} ms behind its writes, past `search.freshness_target`")]
+    PastFreshnessTarget(u64),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1037,6 +1047,14 @@ impl Coordinator {
         let (catalog, down) = (self.catalog(), self.catalog.down_here().unwrap_or_default());
         let voter = |id: &&Uuid| catalog.nodes.get(id).is_some_and(|n| n.voter);
         down.iter().filter(voter).count()
+    }
+
+    /// Sets the Indexing lag series of every Replica this Node holds
+    /// ([`ShardHost::report_indexing_lag`]).
+    pub fn report_indexing_lags(&self) {
+        for host in lock(&self.hosts).values() {
+            host.shards.iter().for_each(|s| s.report_indexing_lag());
+        }
     }
 
     /// Makes this Node the only voter of its cluster, when the voters lost for good leave no
