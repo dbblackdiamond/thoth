@@ -1,7 +1,7 @@
 use super::{Fs, FsError, FsFile, OpKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 /// Wraps any [`Fs`] and injects faults by operation count or at named crash points, while
 /// tracking what a power cut would leave on disk.
@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 /// - [`FaultFs::fail_at`]: the op is not performed and returns [`FsError::Injected`].
 /// - [`FaultFs::crash_at`]: the op is not performed and the power is cut.
 /// - [`FaultFs::tear_append`]: the append writes a prefix, then the power is cut.
+///
+/// Faults under one directory, as a disk under one Shard, last until [`FaultFs::release`]:
+/// [`FaultFs::hold`] makes each append and sync of a file under it wait, and
+/// [`FaultFs::fail_under`] makes each create, open, append and sync of a file under it fail.
 ///
 /// **Durability model.** File bytes become durable on `sync_data`/`sync_all` of that file.
 /// A directory entry (create, rename, remove) becomes durable on `sync_dir` of its parent.
@@ -39,6 +43,8 @@ pub struct FaultFs {
 struct Shared {
     state: Mutex<State>,
     io: RwLock<()>,
+    /// Notified by [`FaultFs::release`].
+    released: Condvar,
 }
 
 impl Shared {
@@ -58,6 +64,19 @@ impl Shared {
     /// Counts the op and returns its fault, if any; the caller holds `io()` across the op.
     fn before(&self, op: OpKind) -> Result<Option<Fault>, FsError> {
         self.state().before(op)
+    }
+
+    /// Waits while [`FaultFs::hold`] holds the files under a directory holding `path`; before
+    /// `io()`, so a power cut meanwhile is not held up.
+    fn wait_unheld(&self, path: &Path) {
+        let mut state = self.state();
+        while state
+            .held
+            .as_deref()
+            .is_some_and(|dir| path.starts_with(dir))
+        {
+            state = (self.released.wait(state)).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
 }
 
@@ -86,6 +105,11 @@ struct State {
     entry_seed: Option<u64>,
     /// Inodes whose sync failed; they never become durable again.
     poisoned: HashSet<usize>,
+    /// The directory whose files' appends and syncs wait, until released.
+    held: Option<PathBuf>,
+    /// The directory whose files fail to be created, opened, appended to or synced, until
+    /// released.
+    failing_under: Option<PathBuf>,
     model: Model,
 }
 
@@ -96,6 +120,23 @@ impl State {
             Err(FsError::Crashed)
         } else {
             Ok(value)
+        }
+    }
+
+    /// [`State::before`] for an op on the file at `path`, which fails under the directory
+    /// [`FaultFs::fail_under`] names.
+    fn before_on(&mut self, op: OpKind, path: &Path) -> Result<Option<Fault>, FsError> {
+        let fault = self.before(op)?;
+        match self
+            .failing_under
+            .as_deref()
+            .is_some_and(|dir| path.starts_with(dir))
+        {
+            true => Err(FsError::Injected {
+                op,
+                nth: self.counts[&op],
+            }),
+            false => Ok(fault),
         }
     }
 
@@ -337,6 +378,26 @@ impl FaultFs {
         self.shared.state().failing.insert(name.to_owned(), nth);
     }
 
+    /// From now until [`FaultFs::release`], each append and sync of a file under `dir` waits,
+    /// by the path it was opened at: a disk that hangs there while the rest of the fs goes on.
+    pub fn hold(&self, dir: &Path) {
+        self.shared.state().held = Some(dir.to_owned());
+    }
+
+    /// From now until [`FaultFs::release`], each create, open, append and sync of a file under
+    /// `dir` fails with [`FsError::Injected`], a sync poisoning its file as any failed sync does:
+    /// a disk that fails there while the rest of the fs goes on.
+    pub fn fail_under(&self, dir: &Path) {
+        self.shared.state().failing_under = Some(dir.to_owned());
+    }
+
+    /// Ends [`FaultFs::hold`] and [`FaultFs::fail_under`]: the operations held go on.
+    pub fn release(&self) {
+        let mut state = self.shared.state();
+        (state.held, state.failing_under) = (None, None);
+        self.shared.released.notify_all();
+    }
+
     /// How many times the crash point `name` has been reached.
     pub fn crash_point_hits(&self, name: &str) -> u64 {
         self.shared
@@ -444,13 +505,26 @@ impl FaultFs {
         run(&mut state)
     }
 
+    /// [`Self::namespace_op`] creating or opening `path`.
+    fn opening(
+        &self,
+        op: OpKind,
+        path: &Path,
+        run: impl FnOnce(&mut State) -> Result<Box<dyn FsFile>, FsError>,
+    ) -> Result<Box<dyn FsFile>, FsError> {
+        let _io = self.shared.io();
+        let mut state = self.shared.state();
+        state.before_on(op, path)?;
+        run(&mut state)
+    }
+
     fn open_with(
         &self,
         op: OpKind,
         path: &Path,
         open: impl FnOnce(&Path) -> Result<Box<dyn FsFile>, FsError>,
     ) -> Result<Box<dyn FsFile>, FsError> {
-        self.namespace_op(op, |state| {
+        self.opening(op, path, |state| {
             self.import(&mut state.model, path)?;
             let file = open(path)?;
             let ino = *state
@@ -458,14 +532,15 @@ impl FaultFs {
                 .volatile
                 .get(path)
                 .expect("an openable path was imported");
-            Ok(self.wrap(file, ino))
+            Ok(self.wrap(file, ino, path))
         })
     }
 
-    fn wrap(&self, file: Box<dyn FsFile>, ino: usize) -> Box<dyn FsFile> {
+    fn wrap(&self, file: Box<dyn FsFile>, ino: usize, path: &Path) -> Box<dyn FsFile> {
         Box::new(FaultFile {
             inner: file,
             ino,
+            path: path.to_owned(),
             shared: Arc::clone(&self.shared),
         })
     }
@@ -473,12 +548,12 @@ impl FaultFs {
 
 impl Fs for FaultFs {
     fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        self.namespace_op(OpKind::Create, |state| {
+        self.opening(OpKind::Create, path, |state| {
             self.import(&mut state.model, path)?;
             let file = self.inner.create(path)?;
             let ino = state.model.add(path, Vec::new(), false);
             state.model.pending.push(NsOp::Link(path.to_owned(), ino));
-            Ok(self.wrap(file, ino))
+            Ok(self.wrap(file, ino, path))
         })
     }
 
@@ -568,6 +643,8 @@ impl Fs for FaultFs {
 struct FaultFile {
     inner: Box<dyn FsFile>,
     ino: usize,
+    /// As it was opened, for [`FaultFs::hold`].
+    path: PathBuf,
     shared: Arc<Shared>,
 }
 
@@ -575,10 +652,11 @@ impl FaultFile {
     /// A sync that fails, injected or real, poisons the inode: later syncs fail and nothing more
     /// of it becomes durable, so the unsafe "retry fsync until it works" pattern cannot pass.
     fn sync(&self, op: OpKind, sync: impl FnOnce() -> Result<(), FsError>) -> Result<(), FsError> {
+        self.shared.wait_unheld(&self.path);
         let _io = self.shared.io();
         {
             let mut state = self.shared.state();
-            match state.before(op) {
+            match state.before_on(op, &self.path) {
                 Err(e @ FsError::Injected { .. }) => {
                     state.poisoned.insert(self.ino);
                     return Err(e);
@@ -610,8 +688,9 @@ impl FsFile for FaultFile {
     }
 
     fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.shared.wait_unheld(&self.path);
         let _io = self.shared.io();
-        let fault = self.shared.before(OpKind::Append)?;
+        let fault = self.shared.state().before_on(OpKind::Append, &self.path)?;
         let at = self.inner.len();
         if let Some(Fault::Tear { keep }) = fault {
             let prefix = &buf[..keep.min(buf.len())];

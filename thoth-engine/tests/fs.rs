@@ -210,6 +210,59 @@ fn fail_at_k_fails_exactly_the_kth_operation_of_each_kind() {
     }
 }
 
+/// A disk under one directory, as under one Shard: held, a file's appends and syncs there wait
+/// until released, a file's elsewhere go on; failing, a file there is neither created, opened,
+/// appended to nor synced until released, its sync failed for good, one elsewhere goes on.
+#[test]
+fn faults_under_a_directory_hold_or_fail_its_files_alone_until_released() {
+    let rig = rig();
+    let (under, elsewhere) = (rig.root.join("shard-1"), rig.root.join("shard-2"));
+    for dir in [&under, &elsewhere] {
+        RealFs.create_dir_all(dir).unwrap();
+    }
+    let mut held = rig.fault.create(&under.join("log")).unwrap();
+    let mut free = rig.fault.create(&elsewhere.join("log")).unwrap();
+    rig.fault.hold(&under);
+    free.append(b"goes on").unwrap();
+    free.sync_data().unwrap();
+    let waiter = std::thread::spawn(move || {
+        held.append(b"waits")?;
+        held.sync_data()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!waiter.is_finished(), "held");
+    rig.fault.release();
+    waiter.join().unwrap().unwrap();
+    assert_eq!(read_all(&RealFs, &under.join("log")), b"waits");
+
+    let mut failing = rig.fault.open_append(&under.join("log")).unwrap();
+    rig.fault.fail_under(&under);
+    assert!(matches!(
+        failing.append(b"!"),
+        Err(FsError::Injected { .. })
+    ));
+    assert!(matches!(failing.sync_data(), Err(FsError::Injected { .. })));
+    free.append(b"!").unwrap();
+    free.sync_data().unwrap();
+    for opened in [
+        rig.fault.open(&under.join("log")),
+        rig.fault.open_append(&under.join("log")),
+        rig.fault.create(&under.join("new")),
+    ] {
+        assert!(
+            matches!(opened, Err(FsError::Injected { .. })),
+            "{:?}",
+            opened.map(drop)
+        );
+    }
+    rig.fault.open(&elsewhere.join("log")).unwrap();
+    rig.fault.release();
+    rig.fault.open(&under.join("log")).unwrap();
+    failing.append(b"!").unwrap();
+    assert!(matches!(failing.sync_data(), Err(FsError::SyncPoisoned)));
+    assert!(!rig.fault.crashed());
+}
+
 #[test]
 fn an_injected_append_failure_writes_nothing() {
     let mut rig = rig();

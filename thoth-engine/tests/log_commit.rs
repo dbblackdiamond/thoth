@@ -384,6 +384,38 @@ fn queued_batches_share_one_sync_and_a_sync_failure_reaches_every_waiter() {
     ));
 }
 
+/// A probe of the writer (clustering design section 9.3) waits behind a group held in its sync,
+/// answering once the sync returns; a writer whose sync failed answers it `Failed`.
+#[test]
+fn a_writer_held_in_a_sync_answers_its_probe_once_the_sync_returns_and_a_failed_one_answers_failed()
+{
+    let h = harness();
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let shard = Arc::new(h.open(gate_fs));
+    let probe = |shard: &Arc<thoth_engine::log::Shard>| {
+        let shard = shard.clone();
+        std::thread::spawn(move || block_on(shard.probe_writer()))
+    };
+    join_within(probe(&shard), "an idle writer's answer").unwrap();
+    for fails in [false, true] {
+        gate.close();
+        let held = spawn_append(&shard, format!("op-{fails}"));
+        gate.wait_for_blocked(1);
+        let probed = probe(&shard);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!probed.is_finished(), "behind the sync held");
+        gate.open(fails);
+        let answer = join_within(probed, "the answer once the sync returns");
+        assert_eq!(held.join().unwrap().is_ok(), !fails);
+        match fails {
+            false => answer.unwrap(),
+            true => assert!(matches!(answer, Err(AppendError::Failed(_))), "{answer:?}"),
+        }
+    }
+    let answer = join_within(probe(&shard), "a failed writer's answer");
+    assert!(matches!(answer, Err(AppendError::Failed(_))), "{answer:?}");
+}
+
 #[test]
 fn a_full_backlog_holds_further_batches_until_the_group_commits() {
     let mut config = small_config();
