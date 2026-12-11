@@ -195,7 +195,9 @@ renewed by a heartbeat between their pods every second: a pod cut off from the s
 answers its Shards' gets 503 `no_lease` within `server.replica_lease` (4 s), retryable. A pod holding a Shard's
 Primary Replica that stops answering the Leader for `server.primary_replica_timeout` (10 s) is
 replaced: the Leader names another Replica of the set the Primary Replica, by a Catalog change,
-and the stopped pod's Replica follows it once back. Meanwhile the Shard's writes and gets are
+and the stopped pod's Replica follows it once back. A pod that answers but whose Shard is stuck,
+its disk hung or failed, has its own Primary Replica replaced the same way, within about the
+same time, and stays in the cluster. Meanwhile the Shard's writes and gets are
 answered 503 with `Retry-After: 1`, and its searches go on;
 `thoth_cluster_primary_replica_changes_total` counts each change. A Shard with Secondary Replicas
 cannot be moved yet.
