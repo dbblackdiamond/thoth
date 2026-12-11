@@ -573,12 +573,13 @@ impl Coordinator {
         }
         if let ShardRequest::Heartbeat {
             node,
+            epoch,
             stamp,
             ref shards,
         } = request
         {
-            let stamp = self.heartbeat_from(node, stamp, shards);
-            return Ok(ShardResponse::Heartbeat { stamp });
+            let (epoch, stamp) = self.heartbeat_from(node, (epoch, stamp), shards);
+            return Ok(ShardResponse::Heartbeat { epoch, stamp });
         }
         if let ShardRequest::MoveProgress { shard, move_id } = request {
             let progress = self.move_progress(move_id);

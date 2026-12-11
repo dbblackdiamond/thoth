@@ -205,12 +205,13 @@ pub enum ShardRequest {
     },
     /// Node `node`'s heartbeat to the Node holding the Primary Replica of each of `shards`, of
     /// which it holds a Secondary Replica: it renews the lease each grants that Primary Replica
-    /// from `stamp`, the one the answer to its last heartbeat carried, 0 for none (clustering
-    /// design section 9.3, CL12). One per pair of Nodes, whatever the Shards. Answered by the
-    /// Coordinator. New in 0.0.4: sent only for Shards of a Collection of more than one Replica,
-    /// which only a cluster at level 0.0.4 or above holds.
+    /// from `stamp` under `epoch`, the ones the answer to its last heartbeat carried, 0 for none
+    /// (clustering design section 9.3, CL12). One per pair of Nodes, whatever the Shards.
+    /// Answered by the Coordinator. New in 0.0.4: sent only for Shards of a Collection of more
+    /// than one Replica, which only a cluster at level 0.0.4 or above holds.
     Heartbeat {
         node: Uuid,
+        epoch: u64,
         stamp: u64,
         shards: Vec<ShardIdentity>,
     },
@@ -347,9 +348,10 @@ pub enum ShardResponse {
         end: u64,
         primary_term: u64,
     },
-    /// The answering Node's clock, in ms since the Unix epoch: the stamp the next heartbeat
-    /// renews from.
+    /// The answering Node's monotonic clock, in ms, and the epoch that names its process's
+    /// readings (`Clock::monotonic_epoch`): the stamp the next heartbeat renews from.
     Heartbeat {
+        epoch: u64,
         stamp: u64,
     },
     /// The Replica's Indexing lag, in ms.
@@ -1273,21 +1275,23 @@ impl ShardClient {
         }
     }
 
-    /// Node `node`'s heartbeat, renewing from `stamp` the lease it grants the Primary Replica of
-    /// each of `shards` here ([`ShardRequest::Heartbeat`]): the stamp to renew from next.
+    /// Node `node`'s heartbeat, renewing from `stamp` under `epoch` the lease it grants the
+    /// Primary Replica of each of `shards` here ([`ShardRequest::Heartbeat`]): the epoch and
+    /// stamp to renew from next.
     pub async fn heartbeat(
         &self,
         node: Uuid,
-        stamp: u64,
+        (epoch, stamp): (u64, u64),
         shards: Vec<ShardIdentity>,
-    ) -> Result<u64, ApiError> {
+    ) -> Result<(u64, u64), ApiError> {
         let request = ShardRequest::Heartbeat {
             node,
+            epoch,
             stamp,
             shards,
         };
         match self.call(&request).await? {
-            ShardResponse::Heartbeat { stamp } => Ok(stamp),
+            ShardResponse::Heartbeat { epoch, stamp } => Ok((epoch, stamp)),
             _ => Err(unexpected()),
         }
     }

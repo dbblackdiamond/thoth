@@ -8,9 +8,9 @@ use common::search::TAG;
 use common::*;
 use std::sync::Arc;
 use std::time::Duration;
-use thoth_engine::clock::Clock;
-use thoth_engine::fs::FaultFs;
-use thoth_engine::log::{AppendError, Engine, ShardIdentity, RESERVED_OP_ID_PREFIX};
+use thoth_engine::clock::{Clock, ManualClock};
+use thoth_engine::fs::{FaultFs, RealFs};
+use thoth_engine::log::{AppendError, Engine, Shard, ShardIdentity, RESERVED_OP_ID_PREFIX};
 use thoth_engine::manifest::{DeleteJobState, ReplicaRole, ReplicaState};
 use thoth_engine::search::{Filter, FilterValue};
 use thoth_engine::visibility::{
@@ -496,15 +496,15 @@ fn a_lease_runs_out_without_renewal_and_a_renewal_extends_it() {
     let h = harness();
     let shard = h.open_real();
     let (a, b, length) = (1, 2, Duration::from_secs(4));
-    let ms = Duration::from_millis(1);
+    let (ms, epoch) = (Duration::from_millis(1), h.clock.monotonic_epoch());
     assert!(
         shard.leased_by([]),
         "an In-sync set of the Primary Replica alone"
     );
     assert!(!shard.leased_by([a]), "none renewed yet");
     assert_eq!(shard.silent_for(a), Duration::ZERO, "silent since its open");
-    let stamp = h.clock.now_ms();
-    shard.renew_lease(a, stamp, length);
+    let stamp = h.clock.monotonic_ms();
+    shard.renew_lease(a, epoch, stamp, length);
     assert!(shard.leased_by([a]));
     assert!(!shard.leased_by([a, b]), "each grantor's");
     h.clock.advance(length - ms);
@@ -514,14 +514,14 @@ fn a_lease_runs_out_without_renewal_and_a_renewal_extends_it() {
     h.clock.advance(Duration::from_secs(1));
     assert_eq!(shard.silent_for(a), Duration::from_secs(1));
     // A stamp too old to extend it, or ahead of the clock, extends nothing, but is heard.
-    shard.renew_lease(a, stamp, length);
-    shard.renew_lease(a, h.clock.now_ms() + 1, length);
+    shard.renew_lease(a, epoch, stamp, length);
+    shard.renew_lease(a, epoch, h.clock.monotonic_ms() + 1, length);
     assert!(!shard.leased_by([a]));
     assert_eq!(shard.silent_for(a), Duration::ZERO);
-    shard.renew_lease(a, h.clock.now_ms(), length);
+    shard.renew_lease(a, epoch, h.clock.monotonic_ms(), length);
     assert!(shard.leased_by([a]), "renewed");
     assert_eq!(shard.silent_for(a), Duration::ZERO);
-    shard.renew_lease(a, stamp, length);
+    shard.renew_lease(a, epoch, stamp, length);
     h.clock.advance(length - ms);
     assert!(shard.leased_by([a]), "an earlier stamp shortens nothing");
     h.clock.advance(ms);
@@ -554,7 +554,8 @@ fn a_replica_restarted_then_named_the_primary_replica_waits_out_the_lease_it_may
     }
     h.clock.advance(Duration::from_secs(1));
     let shard = Arc::new(h.open_real());
-    shard.renew_lease(9, h.clock.now_ms(), Duration::from_secs(3600));
+    let (epoch, stamp) = (h.clock.monotonic_epoch(), h.clock.monotonic_ms());
+    shard.renew_lease(9, epoch, stamp, Duration::from_secs(3600));
     let promotion = promoted(&shard);
     h.clock.advance(span - ms);
     assert!(
@@ -583,4 +584,72 @@ fn a_replica_restarted_then_named_the_primary_replica_waits_out_the_lease_it_may
     assert!(waits(&promotion), "the lease granted last may hold");
     h.clock.advance(ms);
     promotion.join().unwrap();
+}
+
+/// CL12: a lease runs on the Shard's monotonic clock, so a step back of the wall clock does
+/// not stretch a Primary Replica's lease, nor a step forward count its grantor silent.
+#[test]
+fn a_step_of_the_wall_clock_neither_stretches_a_lease_nor_silences_its_grantor() {
+    let (h, a, length) = (harness(), 1, Duration::from_secs(4));
+    let (shard, ms, hour) = (h.open_real(), Duration::from_millis(1), 3_600_000);
+    shard.renew_lease(a, h.clock.monotonic_epoch(), h.clock.monotonic_ms(), length);
+    h.clock.advance(length - ms);
+    h.clock.set(h.clock.now_ms() - hour);
+    assert!(shard.leased_by([a]));
+    h.clock.advance(ms);
+    assert!(!shard.leased_by([a]), "the wall clock stepped back");
+    h.clock.set(h.clock.now_ms() + 2 * hour);
+    assert_eq!(
+        shard.silent_for(a),
+        Duration::ZERO,
+        "the wall clock stepped forward"
+    );
+}
+
+/// CL12: a Secondary Replica named the Primary Replica waits out its last grant on its
+/// monotonic clock, so a step forward of the wall clock does not shorten the wait.
+#[test]
+fn a_step_forward_of_the_wall_clock_does_not_shorten_a_promotion_s_wait() {
+    let (h, span, ms) = (harness(), Duration::from_secs(5), Duration::from_millis(1));
+    let shard = Arc::new(h.open_real());
+    block_on(shard.set_replica(secondary(1))).unwrap();
+    assert!(shard.grant_lease());
+    let promotion = {
+        let shard = Arc::clone(&shard);
+        std::thread::spawn(move || shard.wait_out_lease(span))
+    };
+    h.clock.set(h.clock.now_ms() + 86_400_000);
+    h.clock.advance(span - ms);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !promotion.is_finished(),
+        "the wall clock stepped a day forward"
+    );
+    h.clock.advance(ms);
+    promotion.join().unwrap();
+}
+
+/// CL12: a stamp is a reading of one process's monotonic clock, so one read before its Node
+/// restarted renews no lease after, though it lands in the new clock's past.
+#[test]
+fn a_stamp_read_before_a_restart_renews_no_lease_after_it() {
+    let (h, a, length) = (harness(), 1, Duration::from_secs(4));
+    drop(h.open_real());
+    let before = (h.clock.monotonic_epoch(), h.clock.monotonic_ms());
+    // Had the stamp been the restarted clock's, the lease would hold 3 s more.
+    let restarted = Arc::new(ManualClock::new(before.1 + 1_000));
+    let config = h.config.clone();
+    let shard = Shard::open(
+        Arc::new(RealFs),
+        &h.root,
+        IDENTITY,
+        config,
+        restarted.clone(),
+    );
+    let shard = shard.unwrap();
+    shard.renew_lease(a, before.0, before.1, length);
+    assert!(!shard.leased_by([a]), "a stamp from before the restart");
+    let now = (restarted.monotonic_epoch(), restarted.monotonic_ms());
+    shard.renew_lease(a, now.0, now.1, length);
+    assert!(shard.leased_by([a]));
 }

@@ -5,13 +5,15 @@
 //! Each Node sends a heartbeat, every quarter of `server.replica_lease`, to each Node holding
 //! the Primary Replica of a Shard whose Secondary Replica it holds: one per pair of Nodes,
 //! naming those Shards, whatever their number ([`ShardRequest::Heartbeat`]). The Primary
-//! Replica's Node answers with a reading of its clock, the stamp; the next heartbeat names it
-//! back, and the Primary Replica renews each Shard's lease from it, so it counts the lease from
-//! a time of its own clock before the grant, and neither Node reads the other's clock. The
-//! Secondary Replica grants the lease of each Shard the next heartbeat names as it takes the
-//! stamp, which is after the Primary Replica read it, and a Secondary Replica named the Primary
-//! Replica waits that grant out, the lease's length and the drift bound past it on its own
-//! clock, before it takes the role (`moves.rs`); restarted, it counts one granted at its open.
+//! Replica's Node answers with a reading of its monotonic clock, the one its Shards read, the
+//! stamp, with the epoch naming its process's readings; the next heartbeat names both back, and
+//! the Primary Replica renews each Shard's lease from the stamp, so it counts the lease from a
+//! time of its own clock before the grant, and neither Node reads the other's clock. A stamp of
+//! another epoch, read before the Node restarted, renews nothing. The Secondary Replica grants
+//! the lease of each Shard the next heartbeat names as it takes the stamp, which is after the
+//! Primary Replica read it, and a Secondary Replica named the Primary Replica waits that grant
+//! out, the lease's length and the drift bound past it on its own monotonic clock, before it
+//! takes the role (`moves.rs`); restarted, it counts one granted at its open.
 //!
 //! [`ShardRequest::Heartbeat`]: crate::shard_service::ShardRequest::Heartbeat
 use super::{ApiError, Coordinator};
@@ -20,14 +22,13 @@ use crate::host::ShardHost;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
-use thoth_engine::clock::{Clock, SystemClock};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::manifest::ReplicaRole;
 use uuid::Uuid;
 
-/// By the Node holding their Primary Replicas, the stamp its last answer carried and the Shards
-/// whose lease this Node granted as it took it, which the next heartbeat renews.
-type Granted = HashMap<Uuid, (u64, Vec<ShardIdentity>)>;
+/// By the Node holding their Primary Replicas, the epoch and stamp its last answer carried and
+/// the Shards whose lease this Node granted as it took it, which the next heartbeat renews.
+type Granted = HashMap<Uuid, ((u64, u64), Vec<ShardIdentity>)>;
 
 /// Refuses a get at `host`, the Replica of Shard `at` of `c` its Catalog names the Primary
 /// Replica, unless each other member of the Shard's In-sync set grants it a lease that holds,
@@ -99,19 +100,26 @@ impl Coordinator {
         }
     }
 
-    /// Answers Node `node`'s heartbeat ([`ShardRequest::Heartbeat`]): renews, from `stamp`, for
-    /// `server.replica_lease`, the lease `node` grants each Primary Replica here of `shards`.
-    /// The stamp to renew from next: this Node's clock now, the Shards' own, read first.
+    /// Answers Node `node`'s heartbeat ([`ShardRequest::Heartbeat`]): renews, from `stamp` under
+    /// `epoch`, for `server.replica_lease`, the lease `node` grants each Primary Replica here of
+    /// `shards`. The epoch and stamp to renew from next: this Node's monotonic clock now, the
+    /// one its Shards read, read first.
     ///
     /// [`ShardRequest::Heartbeat`]: crate::shard_service::ShardRequest::Heartbeat
-    pub(super) fn heartbeat_from(&self, node: Uuid, stamp: u64, shards: &[ShardIdentity]) -> u64 {
-        let now = SystemClock.now_ms();
+    pub(super) fn heartbeat_from(
+        &self,
+        node: Uuid,
+        (epoch, stamp): (u64, u64),
+        shards: &[ShardIdentity],
+    ) -> (u64, u64) {
+        let now = (self.clock.monotonic_epoch(), self.clock.monotonic_ms());
+        let length = self.server.replica_lease;
         for identity in shards {
             let Ok(host) = self.service.shard(*identity) else {
                 continue;
             };
             if host.shard.replica().role == ReplicaRole::PrimaryReplica {
-                (host.shard).renew_lease(node.as_u128(), stamp, self.server.replica_lease);
+                (host.shard).renew_lease(node.as_u128(), epoch, stamp, length);
             }
         }
         now
