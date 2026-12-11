@@ -12,7 +12,7 @@
 //! cap but to at most [`START_PERCENT`] of the capacity.
 use super::metrics::LogMetrics;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A throttle starts admitting this percentage of its capacity estimate...
@@ -88,6 +88,11 @@ pub(crate) struct Throttle {
     backlogged: Arc<Backlogged>,
     /// This Shard's key in `backlogged`.
     id: u64,
+    /// The Indexing lag last measured, in ms.
+    lag_ms: AtomicU64,
+    /// The lag passed the target and has not fallen below the resume since: a Secondary
+    /// Replica then serves no searches (ADR-0007, amendment 2026-12-10).
+    past_target: AtomicBool,
 }
 
 impl Drop for Throttle {
@@ -168,7 +173,16 @@ impl Throttle {
             throttled_millis: metrics.throttled_millis.clone(),
             backlogged: Arc::clone(backlogged),
             id: backlogged.join(),
+            lag_ms: AtomicU64::new(0),
+            past_target: AtomicBool::new(false),
         }
+    }
+
+    /// The Indexing lag last measured, in ms, and whether it passed the target and has not
+    /// fallen below the resume since. Relaxed: hints that order no data.
+    pub fn lag(&self) -> (u64, bool) {
+        let lag = self.lag_ms.load(Ordering::Relaxed);
+        (lag, self.past_target.load(Ordering::Relaxed))
     }
 
     pub fn attach(&self) -> Attached {
@@ -413,6 +427,12 @@ impl Throttle {
             s.rate = s.rate.min(CEILING * s.capacity);
         }
         self.on.store(on, Ordering::Release);
+        self.lag_ms.store(lag, Ordering::Relaxed);
+        if lag > self.target_ms {
+            self.past_target.store(true, Ordering::Relaxed);
+        } else if lag < self.resume_ms {
+            self.past_target.store(false, Ordering::Relaxed);
+        }
         let [lag_seconds, throttled, factor, _, capacity] = &self.metrics;
         lag_seconds.set(lag as f64 / 1000.0);
         throttled.set(f64::from(u8::from(on)));
@@ -537,6 +557,37 @@ mod tests {
             poll_once(std::pin::pin!(throttle.admit_taking(540, &clock))),
             Poll::Ready(false)
         );
+    }
+
+    /// What a Secondary Replica's searches read (ADR-0007, amendment 2026-12-10): past the
+    /// target from above it until below the resume, with no throttle engaged.
+    #[test]
+    fn a_lag_past_the_freshness_target_stays_past_it_until_below_the_resume() {
+        let mut config = crate::config::EngineConfig::default();
+        config.search.freshness_target = Duration::from_secs(30);
+        config.search.freshness_resume = Duration::from_secs(10);
+        let identity = crate::log::ShardIdentity {
+            tenant_id: 1,
+            collection_id: 1,
+            shard_id: 1,
+        };
+        let throttle = Throttle::new(&config, &LogMetrics::new(&identity), &Arc::default());
+        let _attached = throttle.attach();
+        for (seq, at) in [(1, 0), (6, 15_000), (9, 25_000)] {
+            throttle.note_commit(seq, at);
+        }
+        // Ten Seqs committed, the oldest unsettled one committed at `at`.
+        let lag = |now, settled| {
+            throttle.update(now, 10, settled, settled, 0);
+            throttle.lag()
+        };
+        assert_eq!(lag(20_000, 0), (20_000, false));
+        assert_eq!(lag(31_000, 0), (31_000, true));
+        assert_eq!(lag(31_000, 5), (16_000, true));
+        assert_eq!(lag(31_000, 8), (6_000, false));
+        assert_eq!(lag(45_000, 8), (20_000, false));
+        assert_eq!(lag(45_000, 10), (0, false));
+        assert!(!throttle.on.load(Ordering::Acquire));
     }
 
     #[test]
