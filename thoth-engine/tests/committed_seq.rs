@@ -15,7 +15,9 @@ use std::task::{Context, Waker};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use thoth_engine::fs::{FaultFs, OpKind};
-use thoth_engine::log::{metric_names, Ack, AppendError, CompactionOutcome, LogError, Shard};
+use thoth_engine::log::{
+    metric_names, Ack, AppendError, CompactionOutcome, LogError, Shard, RESERVED_OP_ID_PREFIX,
+};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use thoth_engine::search::{Filter, FilterValue, Query};
 use thoth_engine::telemetry::Telemetry;
@@ -244,14 +246,11 @@ fn closing_a_shard_fails_its_held_appends_and_the_reopen_holds_their_batches_aga
     let committed = shard.committed_seq();
     let a = append_held(&shard, "a", vec![put("pk-a", b"1")]);
     let a_last = shard.durable_seq();
-    // A promotion's Primary term marker is held as any Batch is.
+    // A promotion's Primary term marker is held as any Batch is; the promotion does not wait
+    // for it (thoth-ng-6xc9.28).
     let promoted = outside(ReplicaRole::PrimaryReplica, 1);
-    let promote = |shard: &Arc<Shard>| {
-        let s = Arc::clone(shard);
-        std::thread::spawn(move || block_on(s.set_replica(promoted)))
-    };
-    let promoting = promote(&shard);
-    eventually("the marker durable", || shard.durable_seq() > a_last);
+    block_on(shard.set_replica(promoted)).unwrap();
+    assert!(shard.durable_seq() > a_last, "the marker durable");
     let marked = shard.durable_seq();
 
     // As the Server closes a Shard: close it, then drop its handle once the calls in flight
@@ -263,17 +262,16 @@ fn closing_a_shard_fails_its_held_appends_and_the_reopen_holds_their_batches_aga
     drop(shard);
     let a = join_within(a, "the held append fails as its Shard closes");
     assert!(matches!(a, Err(AppendError::Closing)), "{a:?}");
-    let marker = join_within(promoting, "the held promotion fails as its Shard closes");
-    assert!(matches!(marker, Err(AppendError::Closing)), "{marker:?}");
     assert!(
         dropped.upgrade().is_none(),
         "the Shard dropped, its writer stopped"
     );
 
-    // Durable, undecided: the reopen holds both again, and a retry of either waits for its
-    // Batch, then resolves with it, appending nothing.
+    // Durable, undecided: the reopen holds both again, and a retry of the append waits for its
+    // Batch, then resolves with it, appending nothing; the promotion made again appends no
+    // other marker.
     let shard = Arc::new(h.open_real());
-    assert_eq!(shard.replica(), held);
+    assert_eq!(shard.replica(), promoted);
     assert_eq!(
         (shard.committed_seq(), shard.durable_seq()),
         (committed, marked)
@@ -281,13 +279,12 @@ fn closing_a_shard_fails_its_held_appends_and_the_reopen_holds_their_batches_aga
     assert!(shard.get(b"pk-a").unwrap().is_none());
     let s = Arc::clone(&shard);
     let retry = std::thread::spawn(move || append(&s, "a", vec![put("pk-a", b"1")]));
-    let promoting = promote(&shard);
+    block_on(shard.set_replica(promoted)).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    assert!(!retry.is_finished() && !promoting.is_finished());
+    assert!(!retry.is_finished());
     assert_eq!(block_on(shard.commit_through(marked)).unwrap(), marked);
     let ack = join_within(retry, "the retry once committed").unwrap();
     assert_eq!(ack.last_seq, a_last);
-    join_within(promoting, "the promotion once committed").unwrap();
     assert_eq!(shard.durable_seq(), marked, "nothing appended twice");
     assert_eq!(shard.replica(), promoted);
     assert!(shard.get(b"pk-a").unwrap().is_some());
@@ -623,6 +620,144 @@ fn shipping_reads_through_the_durable_seq_and_a_shipped_append_continues_from_it
         assert_eq!(at(&to), at(&source));
     }
     assert_eq!(committed(&to), committed(&source));
+}
+
+/// A Secondary Replica and its Primary Replica under the outside commit at Primary term 1, the
+/// Secondary Replica holding a Batch, "a", durable and not committed: both, and the Seq it ends at.
+fn a_held_on_a_secondary_replica() -> (Harness, Arc<Shard>, Harness, Arc<Shard>, u64) {
+    let (hp, hs) = (harness(), harness());
+    let source = Arc::new(hp.open_real());
+    block_on(source.set_replica(outside(ReplicaRole::PrimaryReplica, 1))).unwrap();
+    let to = Arc::new(hs.open_real());
+    block_on(to.set_replica(outside(ReplicaRole::SecondaryReplica, 1))).unwrap();
+    let _a = append_held(&source, "a", vec![put("pk-a", b"1")]);
+    let shipped = source.ship_log(1, u64::MAX).unwrap();
+    let a_last = shipped.last().unwrap().seq;
+    assert_eq!(block_on(to.append_shipped(shipped)).unwrap(), a_last);
+    assert_eq!((to.committed_seq(), to.durable_seq()), (0, a_last));
+    (hp, source, hs, to, a_last)
+}
+
+/// A Secondary Replica named the Primary Replica under the outside commit takes the role at
+/// once: its Primary term marker is durable and held behind the Batches it holds, as any Batch
+/// is, until the outside commits it, with them and the next client Batch, and a retry of a held
+/// Op id waits for it. Named it with no other Replica left in sync, out of the outside commit,
+/// it commits them all at once (CL6, CL7, thoth-ng-6xc9.28).
+#[test]
+fn a_secondary_replica_named_the_primary_replica_takes_the_role_before_its_marker_commits() {
+    for followed in [true, false] {
+        let (_hp, _source, _hs, to, a_last) = a_held_on_a_secondary_replica();
+        let named = ReplicaState {
+            role: ReplicaRole::PrimaryReplica,
+            primary_term: 2,
+            outside_commit: followed,
+        };
+        let promoting = {
+            let to = Arc::clone(&to);
+            std::thread::spawn(move || block_on(to.set_replica(named)))
+        };
+        let last = join_within(promoting, "the promotion").unwrap();
+        assert_eq!(to.replica(), named);
+        assert_eq!(to.durable_seq(), last);
+        assert!(last > a_last, "its marker durable");
+        let to2 = Arc::clone(&to);
+        let retry = std::thread::spawn(move || append(&to2, "a", vec![put("pk-a", b"1")]));
+        if followed {
+            assert_eq!(to.committed_seq(), 0, "held for the In-sync set");
+            let b = append_held(&to, "b", vec![put("pk-b", b"2")]);
+            assert!(!retry.is_finished() && !b.is_finished());
+            let end = to.durable_seq();
+            assert_eq!(block_on(to.commit_through(end)).unwrap(), end);
+            join_within(b, "b once committed").unwrap();
+        } else {
+            assert_eq!(to.committed_seq(), last, "committed at once");
+            append(&to, "b", vec![put("pk-b", b"2")]).unwrap();
+        }
+        let ack = join_within(retry, "the retry of the held Batch").unwrap();
+        assert_eq!(ack.last_seq, a_last, "applied once");
+        let ops: Vec<_> = committed(&to).into_iter().map(|b| b.op_id).collect();
+        let marker = |t: u64| {
+            [
+                RESERVED_OP_ID_PREFIX,
+                format!("primary-term-{t}").as_bytes(),
+            ]
+            .concat()
+        };
+        assert_eq!(ops, [marker(1), b"a".to_vec(), marker(2), b"b".to_vec()]);
+    }
+}
+
+/// A Secondary Replica that takes a Primary term past its own, following a new Primary Replica,
+/// cuts its log back to the committed Seq, so it copies the rest again from the new Primary
+/// Replica rather than keep Batches it may lack or hold others at: the Op ids cut are no longer
+/// held, a reopen finds the log as cut, and one taking the same Primary term again cuts nothing.
+/// So does a Primary Replica named a Secondary Replica under a later Primary term, cutting the
+/// Batches no other Replica acknowledged (thoth-ng-6xc9.7).
+#[test]
+fn a_replica_following_a_new_primary_replica_cuts_its_log_back_to_the_committed_seq() {
+    let (_hp, source, hs, to, a_last) = a_held_on_a_secondary_replica();
+    block_on(source.commit_through(a_last)).unwrap();
+    block_on(to.commit_through(a_last)).unwrap();
+    let _b = append_held(&source, "b", vec![put("pk-b", b"2")]);
+    let shipped = source.ship_log(a_last + 1, u64::MAX).unwrap();
+    let b_last = shipped.last().unwrap().seq;
+    block_on(to.append_shipped(shipped)).unwrap();
+    // The same Primary term again: nothing cut.
+    block_on(to.set_replica(outside(ReplicaRole::SecondaryReplica, 1))).unwrap();
+    assert_eq!(to.durable_seq(), b_last);
+    // The next: "b" cut, copied again from where the log is cut.
+    let last = block_on(to.set_replica(outside(ReplicaRole::SecondaryReplica, 2))).unwrap();
+    assert_eq!(last, a_last);
+    assert_eq!((to.committed_seq(), to.durable_seq()), (a_last, a_last));
+    drop(to);
+    let to = hs.open_real();
+    assert_eq!((to.committed_seq(), to.durable_seq()), (a_last, a_last));
+    assert_eq!(to.replica(), outside(ReplicaRole::SecondaryReplica, 2));
+    let again = source.ship_log(a_last + 1, u64::MAX).unwrap();
+    assert_eq!(block_on(to.append_shipped(again)).unwrap(), b_last);
+    block_on(source.commit_through(b_last)).unwrap();
+    block_on(to.commit_through(b_last)).unwrap();
+    let ops: Vec<_> = committed(&to).into_iter().map(|b| b.op_id).collect();
+    assert_eq!(ops[1..], [b"a".to_vec(), b"b".to_vec()]);
+
+    // The Primary Replica, "c" acknowledged by none: named a Secondary Replica under a later
+    // Primary term, it cuts "c", whose append fails and whose Op id is free again.
+    let committed_there = source.committed_seq();
+    let c = append_held(&source, "c", vec![put("pk-c", b"3")]);
+    block_on(source.set_replica(outside(ReplicaRole::SecondaryReplica, 2))).unwrap();
+    let c = join_within(c, "the held append cut");
+    assert!(matches!(c, Err(AppendError::NotPrimaryReplica)), "{c:?}");
+    assert_eq!(source.durable_seq(), committed_there);
+    block_on(source.set_replica(outside(ReplicaRole::PrimaryReplica, 3))).unwrap();
+    let c = append_held(&source, "c", vec![put("pk-c", b"3")]);
+    block_on(source.commit_through(source.durable_seq())).unwrap();
+    assert!(join_within(c, "c appended anew").unwrap().first_seq > committed_there + 1);
+}
+
+/// A crash once the cut is synced reopens under the Primary term before it, the log ending at
+/// the committed Seq, and the change made again cuts nothing more.
+#[test]
+fn a_crash_after_the_cut_reopens_with_the_log_ending_at_the_committed_seq() {
+    let (hp, hs) = (harness(), harness());
+    let source = Arc::new(hp.open_real());
+    block_on(source.set_replica(outside(ReplicaRole::PrimaryReplica, 1))).unwrap();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let to = hs.open(fault.clone());
+    block_on(to.set_replica(outside(ReplicaRole::SecondaryReplica, 1))).unwrap();
+    let _a = append_held(&source, "a", vec![put("pk-a", b"1")]);
+    let shipped = source.ship_log(1, u64::MAX).unwrap();
+    block_on(to.append_shipped(shipped)).unwrap();
+    fault.arm_crash_point("replica.cut");
+    let cut = block_on(to.set_replica(outside(ReplicaRole::SecondaryReplica, 2)));
+    assert!(fault.crashed() && cut.is_err(), "{cut:?}");
+    drop(to);
+    let to = hs.open(fault.recover());
+    assert_eq!(to.replica(), outside(ReplicaRole::SecondaryReplica, 1));
+    assert_eq!((to.committed_seq(), to.durable_seq()), (0, 0));
+    assert_eq!(
+        block_on(to.set_replica(outside(ReplicaRole::SecondaryReplica, 2))).unwrap(),
+        0
+    );
 }
 
 /// Waiting for a commit is never a stop in the writer's loop (clustering design 9.2): with the

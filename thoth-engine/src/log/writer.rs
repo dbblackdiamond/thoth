@@ -541,7 +541,17 @@ impl Writer {
             return Err(AppendError::Failed(Arc::clone(e)));
         }
         let mode_changes = replica.outside_commit != self.replica.outside_commit;
+        let follows_another = replica.role == ReplicaRole::SecondaryReplica
+            && replica.primary_term > self.replica.primary_term;
         self.take_role(replica)?;
+        if follows_another && !self.uncommitted.is_empty() {
+            if let Err(e) = self.cut_back() {
+                self.fail(e);
+                return Err(AppendError::Failed(Arc::clone(
+                    self.failure.as_ref().unwrap(),
+                )));
+            }
+        }
         if !replica.outside_commit {
             self.commit_through(u64::MAX)?;
         }
@@ -560,6 +570,57 @@ impl Writer {
             }
         }
         Ok(self.next_seq - 1)
+    }
+
+    /// Cuts the active log back to the committed Seq: a Secondary Replica following a new
+    /// Primary Replica, which may lack the Batches past it or hold others at their Seqs, copies
+    /// them again from it. Every Batch the new Primary Replica must hold is committed here or
+    /// was acknowledged by none, and nothing derived, nor a Pack, holds one past the committed
+    /// Seq (CL6), so the cut loses nothing. Their Op ids are no longer held. A crash before the
+    /// cut is synced reopens under the Primary term before it, whose change makes it again.
+    ///
+    /// shortcut: cuts every Batch past the committed Seq, those the new Primary Replica holds
+    /// too; cut only from where the two logs differ, found through the Primary term markers
+    /// (thoth-ng-6xc9.8), if copying them again costs too much.
+    fn cut_back(&mut self) -> Result<(), LogError> {
+        let committed = self.shared.committed_seq();
+        let start =
+            (self.shared.active_index().start_for(committed)).unwrap_or(FileHeader::LEN as u64);
+        let (mut at, mut cut) = (start, None);
+        let path = &self.shared.paths.active;
+        active::scan_frames_from(&*self.file, path, start, self.file.len(), |f| {
+            if f.seq > committed {
+                cut = Some(at);
+                return false;
+            }
+            at += f.bytes.len() as u64;
+            true
+        })?;
+        let cut = cut.ok_or_else(|| {
+            let reason = format!("no frame past the committed Seq {committed} to cut back to");
+            active::inconsistent(path, reason)
+        })?;
+        tracing::info!(
+            committed,
+            durable = self.next_seq - 1,
+            "a Secondary Replica following a new Primary Replica cuts its log back to the committed Seq"
+        );
+        self.file.set_len(cut)?;
+        self.file.sync_data()?;
+        self.shared.fs.crash_point("replica.cut")?;
+        self.next_seq = committed + 1;
+        (self.shared.active_index().entries).retain(|(seq, _)| *seq <= committed);
+        self.shared
+            .set_committed(|c| (c.durable_seq, c.len) = (committed, cut));
+        self.metrics.active_bytes.set(cut as f64);
+        if cut == FileHeader::LEN as u64 {
+            self.first_batch_at = None;
+        }
+        for h in std::mem::take(&mut self.uncommitted) {
+            (self.shared.ops).resolve(&h.prepared.op_id, &Err(AppendError::NotPrimaryReplica));
+        }
+        self.budgets.iter().for_each(Budget::report);
+        Ok(())
     }
 
     /// Commits the durable Batches through `through`, the last whole one at or below it, and

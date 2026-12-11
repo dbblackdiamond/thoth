@@ -1426,27 +1426,43 @@ impl Shard {
             });
         }
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        let mut marker = None;
         if replica.role == ReplicaRole::PrimaryReplica
             && replica.primary_term > current.primary_term
         {
             // Before the publish: a crash between them leaves the marker under the old state,
-            // and the call made again finds the marker's Op id committed and appends no other.
+            // and the call made again finds the marker's Op id committed or held, and appends no
+            // other.
             let name = format!("primary-term-{}", replica.primary_term);
             let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
-            let marker = RecordBody::PrimaryTermMarker {
+            let body = RecordBody::PrimaryTermMarker {
                 primary_term: replica.primary_term,
             };
             let prepared = Prepared {
                 promotes: Some(replica),
-                ..prepare(op_id, vec![marker], true, &[])?
+                ..prepare(op_id, vec![body], true, &[])?
             };
-            append_prepared(&self.shared, tx, prepared).await?;
+            let engine = &self.shared.engine;
+            let bytes = engine.ingest.acquire(prepared.frames.len() as u64).await;
+            let permits = (engine.backlog.acquire(1).await, bytes);
+            // Its first poll hands the marker to the writer, ahead of the change below.
+            let mut submitted = Box::pin(submit(&self.shared, tx, prepared, permits));
+            if let Some(outcome) = ready(submitted.as_mut()) {
+                outcome?;
+            }
+            marker = Some(submitted);
         }
         // Even when the manifest has it already: a change whose publish failed left the writer
         // ahead of the manifest.
         let (reply, rx) = tokio::sync::oneshot::channel();
         (tx.send(writer::Message::Replica { replica, reply })).map_err(|_| writer_gone())?;
         let last = rx.await.unwrap_or_else(|_| Err(writer_gone()))?;
+        // Decided before the change: committed, refused, or, under the outside commit, durable
+        // and held until the In-sync set holds it, which the promotion does not wait for: its
+        // commit waits on the Secondary Replicas that follow this Replica (CL6, thoth-ng-6xc9.28).
+        if let Some(outcome) = marker.and_then(|mut m| ready(m.as_mut())) {
+            outcome?;
+        }
         // A crash from here to the publish reopens under the manifest's state, with the log
         // ending at `last`: the writer committed nothing past it.
         let failed = |e: LogError| AppendError::Failed(Arc::new(e));
@@ -1508,6 +1524,12 @@ impl Shard {
     /// Last committed Seq: every consumer of the log reads through it and no further (CL6).
     pub fn committed_seq(&self) -> u64 {
         self.shared.committed().seq
+    }
+
+    /// How far this Replica's search is behind its committed writes, its Indexing lag, as the
+    /// writer last measured it (ADR-0007): zero while nothing derives it.
+    pub fn indexing_lag(&self) -> Duration {
+        self.shared.throttle.lag()
     }
 
     /// Last durable Seq: the committed Seq, unless an outside commit holds it behind (CL6).
@@ -1900,6 +1922,15 @@ async fn append_prepared(
     let bytes = engine.ingest.acquire(prepared.frames.len() as u64).await;
     let permits = (engine.backlog.acquire(1).await, bytes);
     submit(shared, tx, prepared, permits).await.map(|a| a.ack)
+}
+
+/// `future`'s outcome if it is ready when polled once, now.
+fn ready<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> Option<F::Output> {
+    let waker = std::task::Waker::noop();
+    match future.poll(&mut std::task::Context::from_waker(waker)) {
+        std::task::Poll::Ready(outcome) => Some(outcome),
+        std::task::Poll::Pending => None,
+    }
 }
 
 /// `bytes` of the ingest bytes budget then a backlog unit, as [`append_prepared`] takes them,
