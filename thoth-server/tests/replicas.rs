@@ -3516,10 +3516,11 @@ fn holds_done(primary: &ShardHost, replica: &ShardHost, done: &[Done]) {
     }
 }
 
-/// [`lag_timeout`] and [`failover`].
-fn lag_and_failover(config: &mut Config) {
+/// [`lag_timeout`] and [`lease`], under the default `server.primary_replica_timeout`: under
+/// a loaded machine the least, 3 s, replaces a Primary Replica whose writer is merely slow.
+fn lag_and_lease(config: &mut Config) {
     lag_timeout(config);
-    failover(config);
+    lease(config);
 }
 
 /// CL2, CL6: a Replica added to a Shard holding documents, Packed and in its log, under a
@@ -3530,7 +3531,7 @@ fn lag_and_failover(config: &mut Config) {
 #[test]
 fn a_replica_added_under_a_client_writing_enters_the_in_sync_set_holding_every_acknowledged_write_its_op_ids_and_deletes(
 ) {
-    let mut cluster = Cluster::of(3, lag_and_failover);
+    let mut cluster = Cluster::of(3, lag_and_lease);
     // Node 0 alone votes, so it names another Primary Replica once the other two stop; it
     // holds no Replica until one is added there.
     let body = json!({ "voter_count": 1 }).to_string();
@@ -3906,7 +3907,8 @@ fn an_added_replica_cut_at_each_step_on_its_destination_is_resumed_once_it_resta
 /// Replica lost and replaced, it follows the new one, which admits it to the In-sync set.
 #[test]
 fn an_added_replica_catching_up_follows_a_new_primary_replica_into_the_in_sync_set() {
-    let mut cluster = Cluster::of(3, failover);
+    // The default `server.primary_replica_timeout`, as in `lag_and_lease`.
+    let mut cluster = Cluster::of(3, lease);
     created(&cluster.nodes[0], &replicated(1, 2));
     let c = all_in_sync(&cluster);
     write(&cluster.nodes[0], 0..20);
