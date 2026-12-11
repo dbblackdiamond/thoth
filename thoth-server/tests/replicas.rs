@@ -2298,8 +2298,10 @@ impl Drop for Released {
 #[test]
 fn a_primary_replica_whose_writer_stalls_on_a_node_that_is_up_is_replaced_and_follows_once_it_answers(
 ) {
+    // A probe waits half the timeout: 5 s leaves the look and the change 2 s under load.
     fn timeouts(config: &mut Config) {
         failover(config);
+        config.server.primary_replica_timeout = Duration::from_secs(5);
         short_deadline(config);
     }
     let cluster = Cluster::of(2, timeouts);
