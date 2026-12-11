@@ -1,7 +1,8 @@
 //! Several Server processes on one machine, through the real transport (clustering design
 //! section 14): each is the `thoth-server` binary over a data directory of its own, its three
 //! listeners on loopback ports the system picks, read back from its log. Each is stopped with
-//! SIGTERM, and killed when a test fails first. The processes of a test start together. A file
+//! SIGTERM, or killed with SIGKILL and started again on its data directory, and killed when a
+//! test fails first. The processes of a test start together. A file
 //! is copied from a process that is this test binary serving only a cluster listener
 //! ([`offering_process`]): no Server offers a file of its own yet.
 mod common;
@@ -170,6 +171,14 @@ impl Server {
         self.dir.take().unwrap()
     }
 
+    /// SIGKILL, no clean exit: its data directory, to start it again on, and what it logged.
+    fn kill(mut self) -> (tempfile::TempDir, Vec<String>) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        let log = self.log.lock().unwrap().clone();
+        (self.dir.take().unwrap(), log)
+    }
+
     /// The fields of each line it logged with `message`.
     fn logged(&self, message: &str) -> Vec<Value> {
         let lines = self.log.lock().unwrap();
@@ -197,24 +206,28 @@ fn http(address: &str, method: &str, path: &str, key: Option<&str>, body: &str) 
     http_as(address, (method, path), (key, None), body)
 }
 
-/// [`http`] under the Op id `op_id`, if any.
+/// [`http`] under the Op id `op_id`, if any. Status 0 if no answer came: the connection was
+/// refused, or cut, as by a process killed.
 fn http_as(
     address: &str,
     (method, path): (&str, &str),
     (key, op_id): (Option<&str>, Option<&str>),
     body: &str,
 ) -> (u16, Value) {
-    let mut stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    let key = key.map_or(String::new(), |k| format!("authorization: Bearer {k}\r\n"));
-    let op_id = op_id.map_or(String::new(), |o| format!("op-id: {o}\r\n"));
-    let length = body.len();
-    write!(stream, "{method} {path} HTTP/1.1\r\nhost: {address}\r\n{key}{op_id}content-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}").unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    let answered = || {
+        let mut stream = TcpStream::connect(address).ok()?;
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let key = key.map_or(String::new(), |k| format!("authorization: Bearer {k}\r\n"));
+        let op_id = op_id.map_or(String::new(), |o| format!("op-id: {o}\r\n"));
+        let length = body.len();
+        write!(stream, "{method} {path} HTTP/1.1\r\nhost: {address}\r\n{key}{op_id}content-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}").ok()?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).ok()?;
+        let (head, body) = response.split_once("\r\n\r\n")?;
+        let status = head.split(' ').nth(1)?.parse().ok()?;
+        Some((status, serde_json::from_str(body).unwrap_or(Value::Null)))
+    };
+    answered().unwrap_or((0, Value::Null))
 }
 
 /// Sends the create `body` to the API at `address` until it answers 201, as a client does after
@@ -616,10 +629,14 @@ fn a_joined_server_restarted_on_another_port_is_listed_at_its_new_address_and_se
 
 /// The documents [`a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_acknowledged_write`]
 /// fills its Shard with, 5,000 unless set. Set, the test measures the Move at that scale, and its
-/// Servers have the machine to themselves: run it in a release build.
+/// Servers have the machine to themselves: run it in a release build. Set, too, the documents
+/// [`a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledged_write`]
+/// fills its Collection with first, none unless set, and its clients write for 30 s, not 1 s,
+/// before each kill.
 const MOVE_DOCS: &str = "THOTH_MOVE_DOCS";
 /// The documents of each of its clients' writes during the Move, 10 unless set: raised, the
-/// writes may outrun the destination's catch-up.
+/// writes may outrun the destination's catch-up. And of each write of the kill's clients, 3
+/// unless set.
 const MOVE_BATCH: &str = "THOTH_MOVE_BATCH";
 /// Every Server's `server.move_bytes_per_second`, as the configuration writes it (`0`, `32Mi`),
 /// its default unless set.
@@ -666,7 +683,8 @@ fn batch_of(op_id: &str, docs: u64) -> Value {
 
 /// Sends the batch `body` through the API at `api` under `op_id` until it is acknowledged, again
 /// 20 ms after each 429, 503 or 504, as a client does: its answer, and the statuses it was
-/// refused. `None` once `running` is cleared, its outcome unknown.
+/// refused. `None` once `running` is cleared, its outcome unknown: so a client of a Server
+/// killed, `running` cleared first, gives up on its connection cut.
 fn written(api: &str, op_id: &str, body: &str, running: &AtomicBool) -> Option<(Value, Vec<u16>)> {
     let mut refused = Vec::new();
     loop {
@@ -675,7 +693,11 @@ fn written(api: &str, op_id: &str, body: &str, running: &AtomicBool) -> Option<(
         if status == 200 {
             return Some((answer, refused));
         }
-        assert!(matches!(status, 429 | 503 | 504), "{status}: {answer}");
+        let cut = status == 0 && !running.load(Ordering::SeqCst);
+        assert!(
+            matches!(status, 429 | 503 | 504) || cut,
+            "{status}: {answer}"
+        );
         refused.push(status);
         if !running.load(Ordering::SeqCst) {
             return None;
@@ -717,12 +739,13 @@ struct Acked {
     refused: Vec<u16>,
 }
 
-/// A client writing batches of `docs` new documents through the API at `api` until `running` is
-/// cleared, one after the other, each under an Op id of its own and sent again with it after a
-/// refusal ([`written`]): the batches acknowledged.
+/// A client writing the batches `make` makes of new documents through the API at `api` until
+/// `running` is cleared, one after the other, each under an Op id of its own, `{name}-{i}`, and
+/// sent again with it after a refusal ([`written`]): the batches acknowledged.
 fn writer(
     api: String,
-    (name, docs): (&str, u64),
+    name: &str,
+    make: impl Fn(&str) -> Value + Send + 'static,
     running: Arc<AtomicBool>,
 ) -> JoinHandle<Vec<Acked>> {
     let name = name.to_owned();
@@ -730,7 +753,7 @@ fn writer(
         let mut acked = Vec::new();
         for i in 0.. {
             let op_id = format!("{name}-{i}");
-            let body = batch_of(&op_id, docs).to_string();
+            let body = make(&op_id).to_string();
             let sent = Instant::now();
             let Some((answer, refused)) = written(&api, &op_id, &body, &running) else {
                 break;
@@ -753,7 +776,9 @@ fn writer(
 }
 
 /// A client searching the Collection `notes` through the API at `api` until `running` is
-/// cleared, one search after the other: when each started, how long it took, and its status.
+/// cleared, one search after the other, the next a second after one refused, as the
+/// `Retry-After: 1` of a 503 asks: when each started, how long it took, and its status. A
+/// refusal is printed.
 fn searcher(api: String, running: Arc<AtomicBool>) -> JoinHandle<Vec<(Instant, Duration, u16)>> {
     std::thread::spawn(move || {
         let mut searched = Vec::new();
@@ -764,8 +789,15 @@ fn searcher(api: String, running: Arc<AtomicBool>) -> JoinHandle<Vec<(Instant, D
             let text = json!({ "query": text(i, 2), "fields": [{ "field": "body" }] });
             let query = json!({ "text": text, "top_k": 10 }).to_string();
             let at = Instant::now();
-            let (status, _) = http(&api, "POST", SEARCH, Some(MANAGEMENT_KEY), &query);
+            let (status, answer) = http(&api, "POST", SEARCH, Some(MANAGEMENT_KEY), &query);
             searched.push((at, at.elapsed(), status));
+            if status != 200 {
+                eprintln!(
+                    "a search refused after {:?}: {status} {answer}",
+                    at.elapsed()
+                );
+                std::thread::sleep(Duration::from_secs(1));
+            }
         }
         searched
     })
@@ -891,8 +923,10 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
     }
 
     let running = Arc::new(AtomicBool::new(true));
-    let writers = [(&a, "via-a"), (&b, "via-b")]
-        .map(|(n, name)| writer(n.api.clone(), (name, per_write), Arc::clone(&running)));
+    let writers = [(&a, "via-a"), (&b, "via-b")].map(|(n, name)| {
+        let make = move |op_id: &str| batch_of(op_id, per_write);
+        writer(n.api.clone(), name, make, Arc::clone(&running))
+    });
     let searches = searcher(a.api.clone(), Arc::clone(&running));
     let cpu = cpu_sampler(vec![a.child.id(), b.child.id()], Arc::clone(&running));
     std::thread::sleep(Duration::from_secs(if at_scale() { 30 } else { 1 }));
@@ -1070,6 +1104,323 @@ fn a_shard_moves_between_two_servers_under_writes_and_searches_and_loses_no_ackn
     }
     a.stop();
     b.stop();
+}
+
+/// The batch of `docs` documents a [`writer`] sends to the Shard at `shard` of the Collection
+/// `c`, as a Placement listing lists it, under `op_id`: the first `{op_id}-{j}` it owns
+/// (`Collection::shard_of`).
+fn batch_on(c: &Value, shard: usize, op_id: &str, docs: u64) -> Value {
+    let id: uuid::Uuid = c["id"].as_str().unwrap().parse().unwrap();
+    let range = &c["shards"][shard];
+    let range = range["hash_start"].as_u64().unwrap()..=range["hash_end"].as_u64().unwrap();
+    let owned = |pk: &String| {
+        let mut hasher = blake3::Hasher::new();
+        let digest = hasher
+            .update(id.as_bytes())
+            .update(pk.as_bytes())
+            .finalize();
+        range.contains(&u64::from_be_bytes(
+            digest.as_bytes()[..8].try_into().unwrap(),
+        ))
+    };
+    let pks = (0u64..).map(|j| format!("{op_id}-{j}")).filter(owned);
+    batch(pks.take(usize::try_from(docs).unwrap()))
+}
+
+/// The Collection `notes` as the Placement listing of `server` lists it.
+fn notes_of(server: &Server) -> Value {
+    let (status, placement) = server.call("GET", "/cluster/placement", None, "");
+    assert_eq!(status, 200, "{placement}");
+    placement["collections"][0].clone()
+}
+
+/// Waits, up to `patience`, until each of `servers` lists every Replica of `notes` in its
+/// Shard's In-sync set: the Collection as the first lists it.
+fn in_sync_everywhere(servers: &[Server], patience: Duration) -> Value {
+    let start = Instant::now();
+    let in_sync = |c: &Value| {
+        (c["shards"].as_array().unwrap().iter()).all(|s| s["in_sync"] == s["placement"])
+    };
+    loop {
+        let listed: Vec<Value> = servers.iter().map(notes_of).collect();
+        if listed.iter().all(in_sync) {
+            return listed[0].clone();
+        }
+        assert!(start.elapsed() < patience, "{listed:#?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The positions of the Shards of `c`, as a Placement listing lists it, whose Primary Replica
+/// the Node `id` holds, and of those whose Secondary Replica it holds.
+fn roles(c: &Value, id: &Value) -> (Vec<usize>, Vec<usize>) {
+    let shards = c["shards"].as_array().unwrap();
+    let primary = (0..shards.len()).filter(|&s| shards[s]["primary_replica"] == *id);
+    let secondary = (0..shards.len())
+        .filter(|&s| (shards[s]["secondary_replicas"].as_array().unwrap()).contains(id));
+    (primary.collect(), secondary.collect())
+}
+
+/// The longest time between two of `times`, sorted, that ends after `from` and begins before
+/// `to`: its length and its end. Zero at `from` if none does.
+fn longest_gap(times: &[Instant], from: Instant, to: Instant) -> (Duration, Instant) {
+    (times.windows(2))
+        .filter(|w| w[1] > from && w[0] < to)
+        .map(|w| (w[1] - w[0], w[1]))
+        .max()
+        .unwrap_or((Duration::ZERO, from))
+}
+
+/// Clustering design section 2's target, with the default settings: a Node lost stalls the
+/// writes of a Shard whose Primary Replica it held for about 15 s.
+const LOST_PRIMARY_REPLICA: Duration = Duration::from_secs(15);
+/// And those of a Shard whose Secondary Replica it held for about 5 s: `server.replica_lag_timeout`,
+/// a tenth of it to the next look, and a Catalog change; the bound leaves a loaded machine 2.5 s.
+const LOST_SECONDARY_REPLICA: Duration = Duration::from_secs(8);
+
+/// A kill of [`a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledged_write`]:
+/// the Node, the Shards whose Primary Replica it held and those whose Secondary Replica, and when
+/// it was killed, when it was out of every In-sync set, when it started again, and when it was
+/// back in each.
+struct Kill {
+    node: Value,
+    primary: Vec<usize>,
+    secondary: Vec<usize>,
+    killed: Instant,
+    out: Instant,
+    restarted: Instant,
+    back: Instant,
+}
+
+/// A Node killed with SIGKILL and started again on its data directory (clustering design section
+/// 9.3), in a cluster of three under a client writing to each Shard through each Node and
+/// another searching through the Leader, all along, on the default settings: first a Node holding
+/// a Primary Replica, then, once it is back, a Node holding Secondary Replicas only, which it is
+/// now, its Primary Replica replaced. No acknowledged write is lost; each Shard's writes resume
+/// within section 2's targets; searches are answered throughout, one refused 503 once tried again;
+/// and the Node is back in every In-sync set it held. Printed: for each kill, each Shard's longest
+/// time without an acknowledged write after the kill, and when it ended, and after the restart;
+/// the times to leave every In-sync set and, from the restart, to be back in each; and the
+/// searches refused.
+#[test]
+fn a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledged_write() {
+    let (docs, per_write) = (from_env(MOVE_DOCS, 0), from_env(MOVE_BATCH, 3));
+    let patience = WAIT * (1 + u32::try_from(docs / 100_000).unwrap());
+    let mut servers = Vec::from(start([CLUSTER_KEY; 3]));
+    // B and C join A, which leads.
+    let join = json!({ "address": servers[0].cluster }).to_string();
+    for server in &servers[1..] {
+        let (status, joined) = server.call("POST", "/cluster/join", Some(MANAGEMENT_KEY), &join);
+        assert_eq!(status, 200, "{joined}");
+    }
+    // `replicas` above 1 waits for the cluster level, which the Leader raises once every Node
+    // records its release.
+    let joined = Instant::now();
+    let listing = loop {
+        let listing = same_listing(&servers.iter().collect::<Vec<_>>());
+        if listing["level_due"].is_null() && !listing["level"].is_null() {
+            break listing;
+        }
+        assert!(joined.elapsed() < WAIT, "{listing}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let nodes = listing["nodes"].as_array().unwrap();
+    let ids: Vec<Value> = (servers.iter())
+        .map(|server| {
+            nodes
+                .iter()
+                .find(|n| n["cluster"] == server.cluster)
+                .unwrap()["id"]
+                .clone()
+        })
+        .collect();
+    // Three Shards of two Replicas: each Node holds two, a Primary Replica among them.
+    let notes = json!({ "name": "notes", "shards": 3, "replicas": 2, "fields": { "body": { "text": {} } } });
+    created(&servers[0].api, &notes.to_string());
+    let c = in_sync_everywhere(&servers, WAIT);
+    if docs > 0 {
+        fill(&servers[0].api, docs);
+    }
+
+    // Through each Node, a client writing to each Shard; through A, one searching.
+    let shards = c["shards"].as_array().unwrap().len();
+    let writing = |n: usize, api: &str, running: &Arc<AtomicBool>, round: usize| {
+        let to = |s: usize| {
+            let c = c.clone();
+            let make = move |op_id: &str| batch_on(&c, s, op_id, per_write);
+            let name = format!("via-{n}-{round}-to-{s}");
+            (s, writer(api.to_owned(), &name, make, Arc::clone(running)))
+        };
+        (0..shards).map(to).collect::<Vec<_>>()
+    };
+    let mut running: Vec<_> = (servers.iter())
+        .map(|_| Arc::new(AtomicBool::new(true)))
+        .collect();
+    let mut writers: Vec<(usize, JoinHandle<Vec<Acked>>)> = (servers.iter().enumerate())
+        .flat_map(|(n, server)| writing(n, &server.api, &running[n], 0))
+        .collect();
+    let searching = Arc::new(AtomicBool::new(true));
+    let searches = searcher(servers[0].api.clone(), Arc::clone(&searching));
+    let mut kills = Vec::new();
+    for round in 1..=2 {
+        std::thread::sleep(Duration::from_secs(if at_scale() { 30 } else { 1 }));
+        // The Node killed, as A's Placement listing reads, not A: one holding a Primary
+        // Replica, then one holding Secondary Replicas only.
+        let before = notes_of(&servers[0]);
+        let k = (1..servers.len()).find(|&k| match roles(&before, &ids[k]) {
+            (primary, _) if round == 1 => !primary.is_empty(),
+            (primary, secondary) => primary.is_empty() && !secondary.is_empty(),
+        });
+        let k = k.unwrap_or_else(|| panic!("no Node to kill at round {round}: {before}"));
+        let (primary, secondary) = roles(&before, &ids[k]);
+        running[k].store(false, Ordering::SeqCst);
+        let killed = Instant::now();
+        let (dir, log) = servers.remove(k).kill();
+        // Out of every In-sync set, as A lists it: replaced as a Primary Replica, removed as a
+        // Secondary Replica.
+        let out = loop {
+            let c = notes_of(&servers[0]);
+            let in_sync = |s: &Value| s["in_sync"].as_array().unwrap().contains(&ids[k]);
+            if !c["shards"].as_array().unwrap().iter().any(in_sync) {
+                break Instant::now();
+            }
+            assert!(
+                killed.elapsed() < WAIT,
+                "Node {} stays in sync: {c}",
+                ids[k]
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // The writes go on without it for a moment; then it starts again on its data directory,
+        // and its clients write through it again.
+        std::thread::sleep(Duration::from_secs(2));
+        let restarted = Instant::now();
+        let server = ready(spawn(dir, CLUSTER_KEY));
+        server.log.lock().unwrap().splice(0..0, log);
+        running[k] = Arc::new(AtomicBool::new(true));
+        writers.extend(writing(k, &server.api, &running[k], round));
+        servers.insert(k, server);
+        in_sync_everywhere(&servers, patience);
+        let (node, back) = (ids[k].clone(), Instant::now());
+        kills.push(Kill {
+            node,
+            primary,
+            secondary,
+            killed,
+            out,
+            restarted,
+            back,
+        });
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    for running in running.iter().chain([&searching]) {
+        running.store(false, Ordering::SeqCst);
+    }
+    let end = Instant::now();
+    let (mut acks, mut written) = (vec![vec![end]; shards], Vec::new());
+    for (s, w) in writers {
+        for w in w.join().unwrap() {
+            acks[s].push(w.acked);
+            written.push((s, w));
+        }
+    }
+    acks.iter_mut().for_each(|a| a.sort());
+    let searched = searches.join().unwrap();
+
+    let secs = |d: Duration| d.as_secs_f64();
+    let mut refused = BTreeMap::<u16, usize>::new();
+    for status in written.iter().flat_map(|(_, w)| &w.refused) {
+        *refused.entry(*status).or_default() += 1;
+    }
+    eprintln!(
+        "writes of {per_write} documents acknowledged: {}; refused, by status: {refused:?}",
+        written.len()
+    );
+    // Each Shard's writes after each kill, against its target; one it held no Replica of is held
+    // to the shorter.
+    let mut stalls = Vec::new();
+    for (round, kill) in (1..).zip(&kills) {
+        eprintln!(
+            "kill {round}: Node {} holding the Primary Replica of Shards {:?} and a Secondary Replica of Shards {:?}, out of every In-sync set {:.1} s after the kill; started again {:.1} s after the kill, back in every In-sync set {:.1} s after its start",
+            kill.node,
+            kill.primary,
+            kill.secondary,
+            secs(kill.out - kill.killed),
+            secs(kill.restarted - kill.killed),
+            secs(kill.back - kill.restarted)
+        );
+        for (s, acks) in acks.iter().enumerate() {
+            let (held, target) = match () {
+                () if kill.primary.contains(&s) => ("its Primary Replica", LOST_PRIMARY_REPLICA),
+                () if kill.secondary.contains(&s) => {
+                    ("a Secondary Replica", LOST_SECONDARY_REPLICA)
+                }
+                () => ("no Replica", LOST_SECONDARY_REPLICA),
+            };
+            let (stall, at) = longest_gap(acks, kill.killed, kill.restarted);
+            let (rejoin, _) = longest_gap(acks, kill.restarted, kill.back);
+            eprintln!(
+                "  Shard {s}, of which it held {held}: longest without an acknowledged write {:.1} s, ending {:.1} s after the kill; from its restart to back in sync, longest {:.1} s",
+                secs(stall),
+                secs(at.saturating_duration_since(kill.killed)),
+                secs(rejoin)
+            );
+            stalls.push((round, s, stall, target));
+        }
+    }
+    // Searches, the answered ones by when they ended.
+    let mut answered: Vec<Instant> = (searched.iter())
+        .filter(|s| s.2 == 200)
+        .map(|s| s.0 + s.1)
+        .chain([searched[0].0, end])
+        .collect();
+    answered.sort();
+    let (unanswered, at) = longest_gap(&answered, searched[0].0, end);
+    let mut refusals = BTreeMap::<u16, usize>::new();
+    for search in searched.iter().filter(|s| s.2 != 200) {
+        *refusals.entry(search.2).or_default() += 1;
+    }
+    eprintln!(
+        "searches through A: {} answered; refused, by status, each tried again a second later: {refusals:?}; longest without an answer {:.1} s, ending {:.1} s after the first kill",
+        answered.len() - 2,
+        secs(unanswered),
+        secs(at.saturating_duration_since(kills[0].killed))
+    );
+
+    // Writes resumed within the targets, and searches were answered throughout, a 503 once
+    // tried again.
+    for (round, s, stall, target) in stalls {
+        assert!(
+            stall < target,
+            "kill {round}: Shard {s}'s writes stalled {stall:?}, past {target:?}"
+        );
+    }
+    assert!(refusals.keys().all(|s| *s == 503), "{refusals:?}");
+    assert!(unanswered < LOST_PRIMARY_REPLICA, "{unanswered:?}");
+    // Every write acknowledged is read back, through each Node in turn; and the documents
+    // filled, a hundred of them.
+    let apis: Vec<&str> = servers.iter().map(|s| s.api.as_str()).collect();
+    std::thread::scope(|scope| {
+        for (n, api) in apis.iter().enumerate() {
+            let (c, written, nodes) = (&c, &written, apis.len());
+            scope.spawn(move || {
+                for (s, w) in written.iter().skip(n).step_by(nodes) {
+                    let batch = batch_on(c, *s, &w.op_id, per_write);
+                    for doc in batch["documents"].as_array().unwrap() {
+                        got(api, doc);
+                    }
+                }
+            });
+        }
+    });
+    let every = usize::try_from(docs / 100).unwrap().max(1);
+    for i in (0..docs).step_by(every) {
+        let doc = &batch(std::iter::once(format!("fill-{i}")))["documents"][0];
+        got(apis[i as usize % apis.len()], doc);
+    }
+    for server in servers {
+        server.stop();
+    }
 }
 
 /// A Codebook of four lists, trained once the Shards hold 48 vectors, from Packs sealed within
