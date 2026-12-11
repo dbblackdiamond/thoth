@@ -192,9 +192,13 @@ Shards, `thoth_log_commit_wait_seconds` is how long writes waited on their In-sy
 `thoth_cluster_in_sync_changes_total` each Replica leaving or entering a set. A get is answered
 by the Shard's Primary Replica only while each other Replica of the set grants it a lease,
 renewed by a heartbeat between their pods every second: a pod cut off from the set's others
-answers its Shards' gets 503 `no_lease` within `server.replica_lease` (4 s), retryable. No Node serves the
-Shard from a Secondary Replica while its Primary Replica's Node is down, and such a Shard cannot
-be moved yet.
+answers its Shards' gets 503 `no_lease` within `server.replica_lease` (4 s), retryable. A pod holding a Shard's
+Primary Replica that stops answering the Leader for `server.primary_replica_timeout` (10 s) is
+replaced: the Leader names another Replica of the set the Primary Replica, by a Catalog change,
+and the stopped pod's Replica follows it once back. Meanwhile the Shard's writes and gets are
+answered 503 with `Retry-After: 1`, and its searches go on;
+`thoth_cluster_primary_replica_changes_total` counts each change. A Shard with Secondary Replicas
+cannot be moved yet.
 
 **The image.** The overlay needs an image with clustering: v0.0.2 (`ddee55c`) or later, as
 v0.0.3 (`20dba8b`, the base's pin). v0.0.1 (`3b1af0c`) has none: its Server refuses `cluster_key_file` as an unknown field and
