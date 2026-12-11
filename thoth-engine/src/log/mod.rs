@@ -219,7 +219,8 @@ pub enum AppendError {
     StalePrimaryTerm { primary_term: u64, current: u64 },
     /// Only from [`Shard::append_shipped`]: the records are not whole Batches from this
     /// Replica's next Seq, `next_seq`, or this Replica is not a Secondary Replica (CL10).
-    /// Nothing was appended: ship again from `next_seq`.
+    /// Nothing was appended: ship again from `next_seq`. From [`Shard::cut_back`]: the cut is
+    /// not one a Secondary Replica may make, and nothing was cut.
     #[error("shipped records refused at Seq {next_seq}: {reason}")]
     ShipRefused { next_seq: u64, reason: String },
     /// The Shard is closing under an outside commit ([`Shard::close`], CL6): the Batch was
@@ -1548,6 +1549,21 @@ impl Shard {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
         (tx.send(writer::Message::Commit { through, reply })).map_err(|_| writer_gone())?;
+        rx.await.unwrap_or_else(|_| Err(writer_gone()))
+    }
+
+    /// Cuts this Secondary Replica's log back to Seq `through`, the end of a Batch at or past
+    /// its committed Seq, where it parts from its Primary Replica's, and returns the durable
+    /// Seq, `through`: the next shipment continues from it (CL10, clustering design 9.3). The
+    /// part cut is uncommitted, so nothing derived holds it (CL6); the appends held for it fail
+    /// with [`AppendError::NotPrimaryReplica`] and their Op ids are free again. Refused with
+    /// [`AppendError::ShipRefused`], changing nothing, below the committed Seq, inside a Batch,
+    /// past the log's end, or on a Primary Replica. Durable once it returns; a crash before
+    /// leaves the log whole. `AppendError::Failed` if the writer failed: reopen, and cut again.
+    pub async fn cut_back(&self, through: u64) -> Result<u64, AppendError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        (tx.send(writer::Message::Cut { through, reply })).map_err(|_| writer_gone())?;
         rx.await.unwrap_or_else(|_| Err(writer_gone()))
     }
 
