@@ -12,8 +12,8 @@
 //! The Replica named waits out the lease it last granted, writes its Primary term marker, and
 //! takes writes (`moves.rs`); the Batches it holds that the old one never acknowledged commit
 //! once its In-sync set holds them. The other members follow it under the new Primary term,
-//! each cutting its log back to its committed Seq first (`replicas.rs`), and so does the old
-//! one once its Node is back.
+//! each cutting its log back to where it parts from the new one's (`replicas.rs`), and so does
+//! the old one once its Node is back.
 //!
 //! shortcut: a Primary Replica stalled on a Node that is up keeps its place until its Node is
 //! counted down; give replication a heartbeat of its own if such stalls must be replaced too.

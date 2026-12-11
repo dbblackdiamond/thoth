@@ -9,11 +9,15 @@
 //! Canonical log past the Seq it holds durably ([`ShardRequest::ShipReplica`]), as a Move's
 //! destination does (`catch_up.rs`), and appends the frames as they are, at the Seqs they carry
 //! (CL10), under the Primary term the answer carries: one below its own is refused, appending
-//! nothing (CL5). Its durable Seq is its cursor, so a restart resumes where it stands. The
-//! Primary Replica holds an ask that finds nothing to ship and nothing new committed to tell
-//! for up to [`LONG_POLL`], so a Batch ships as soon as it is durable (`thoth-ng-6xc9.33`).
+//! nothing (CL5). Its durable Seq is its cursor, so a restart resumes where it stands; but past
+//! its committed Seq its log may part from a new Primary Replica's, so after a restart or a new
+//! Primary term it asks from there, keeps what the answers show the two hold alike, and cuts its
+//! log back where they part (`Coordinator::ship_once`, `thoth-ng-6xc9.8`). The Primary Replica
+//! holds an ask that finds nothing to ship and nothing new committed to tell for up to
+//! [`LONG_POLL`], so a Batch ships as soon as it is durable (`thoth-ng-6xc9.33`).
 //!
-//! Each ask tells the Primary Replica the Seq the Secondary Replica holds durably: its pin
+//! Each ask tells the Primary Replica the Seq through which the Secondary Replica holds its log
+//! durably, as far as an answer under its Primary term showed the two alike: its pin
 //! follows it there (CL9), and, for a Replica of its In-sync set, its committed Seq follows the
 //! lowest durable Seq of the set (CL2). The answer carries the committed Seq, which the
 //! Secondary Replica commits through as far as it holds the log, so it learns it without
@@ -49,6 +53,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
+use thoth_format::RecordBody;
 use uuid::Uuid;
 
 /// The wait after an ask that failed, or was not made, doubled after each up to
@@ -532,16 +537,22 @@ impl Coordinator {
     }
 
     /// One ask of the Secondary Replica here of Shard `shard` of Collection `id` to its Primary
-    /// Replica for its log past the Seq it holds durably: it commits through the committed Seq
-    /// the answer carries, as far as it holds the log, then appends the frames under the
-    /// Primary term the answer carries. Whether it asked; none once the Catalog places no such
-    /// Secondary Replica here. The Replica is held only while it is read or appended to, and the
-    /// Coordinator not across the call, which its Primary Replica may hold: a reconcile closing
-    /// the Replica, or the Node stopping, would wait on it.
+    /// Replica for its log past `agreed`, the Seq through which an answer under its Primary
+    /// term showed it holds that Replica's log, its committed Seq when none did: past it, its
+    /// log may part from a new Primary Replica's (clustering design 9.3). It names that Seq as
+    /// the one it holds, so the Primary Replica never commits through a Batch it holds
+    /// otherwise; it keeps what the answer shows the two hold alike, record for record, cuts
+    /// its log back where they part, unless the answer ends first and more follows, commits
+    /// through the committed Seq the answer carries as far as the two agree, then appends the
+    /// rest under the Primary term the answer carries. Whether it asked; none once the Catalog
+    /// places no such Secondary Replica here. The Replica is held only while it is read, cut
+    /// or appended to, and the Coordinator not across the call, which its Primary Replica may
+    /// hold: a reconcile closing the Replica, or the Node stopping, would wait on it.
     fn ship_once(
         self: Arc<Self>,
         rt: &tokio::runtime::Runtime,
         (id, shard): (Uuid, u32),
+        agreed: &mut Option<(u64, u64)>,
     ) -> Result<Option<bool>, String> {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
         let Some((c, at)) = secondary_of(&catalog, (id, shard), here) else {
@@ -553,14 +564,18 @@ impl Coordinator {
         let replica = || self.service.shard(identity).map_err(|e| e.to_string());
         let open = replica()?;
         // Its reconcile has not made it a Secondary Replica under the Catalog's Primary term
-        // yet, which cuts back what a new Primary Replica may lack first (CL5).
+        // yet: an answer under that one would be refused (CL5).
         let state = open.shard.replica();
         if state.role != ReplicaRole::SecondaryReplica
             || state.primary_term < c.shards[at].primary_term
         {
             return Ok(Some(false));
         }
-        let (held, committed) = (open.shard.durable_seq(), open.shard.committed_seq());
+        let (durable, committed) = (open.shard.durable_seq(), open.shard.committed_seq());
+        let held = match *agreed {
+            Some((term, seq)) if term == state.primary_term && seq <= durable => seq,
+            _ => committed,
+        };
         let serves = cannot_lead(c, &open).is_none().then_some(c.version);
         let this = Arc::downgrade(&self);
         let in_touch_until = Instant::now() + self.server.replica_lag_timeout;
@@ -569,32 +584,54 @@ impl Coordinator {
         let asked = rt.block_on(async { tokio::time::timeout(CALL_WAIT, asked).await });
         let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
         let (bytes, end, primary_term) = asked.map_err(|e| format!("the Primary Replica: {e}"))?;
-        let records = records(&bytes)?;
+        let mut records = records(&bytes)?;
         // The Node stopped meanwhile: the next turn finds it so.
         let Some(this) = this.upgrade() else {
             return Ok(Some(true));
         };
         let open = this.service.shard(identity).map_err(|e| e.to_string())?;
         // A Primary Replica named before this Replica's ships nothing, nor commits (CL5); nor
-        // does one named after, until this Replica follows it, its log cut back first.
+        // does one named after, until this Replica follows it; and `held` holds under its own.
         let current = open.shard.replica().primary_term;
-        if primary_term != current {
+        if primary_term != current || current != state.primary_term {
             return Err(format!(
-                "the Primary Replica answers under Primary term {primary_term}, not {current}"
+                "the Primary Replica answers under Primary term {primary_term}, not {}",
+                state.primary_term
             ));
         }
         // It serves searches while in touch (clustering design section 9.4, `route::serves_searches`).
         open.in_touch(in_touch_until);
-        // What its Primary Replica committed, as far as this Replica holds it (CL2).
-        let through = end.min(open.shard.durable_seq());
+        let mut held = held;
+        if open.shard.durable_seq() > held {
+            let own = open.shard.ship_log(held + 1, u64::MAX);
+            let own = own.map_err(|e| format!("reading its own log past Seq {held}: {e}"))?;
+            let same = (own.iter().zip(&records))
+                .take_while(|(a, b)| a == b)
+                .count();
+            let whole =
+                (own[..same].iter().rev()).find(|r| matches!(r.body, RecordBody::BatchCommit(_)));
+            let through = whole.map_or(held, |r| r.seq);
+            let goes_on = same == records.len() && bytes.len() as u64 >= PART_BYTES;
+            if same < own.len() && !goes_on {
+                let cut = rt.block_on(open.shard.cut_back(through));
+                cut.map_err(|e| format!("cutting its log back to Seq {through}: {e}"))?;
+            }
+            records.drain(..(through - held) as usize);
+            held = through;
+        }
+        // What its Primary Replica committed, as far as this Replica holds it alike (CL2).
+        let through = end.min(held);
         if through > open.shard.committed_seq() {
             let committed = rt.block_on(open.shard.commit_through(through));
             committed.map_err(|e| format!("committing the Primary Replica's log: {e}"))?;
         }
         if !records.is_empty() {
             let appended = rt.block_on(open.shard.append_shipped_under(primary_term, records));
-            appended.map_err(|e| format!("appending the Primary Replica's log: {e}"))?;
+            held = appended
+                .map_err(|e| format!("appending the Primary Replica's log: {e}"))?
+                .0;
         }
+        *agreed = Some((current, held));
         Ok(Some(true))
     }
 }
@@ -647,6 +684,8 @@ fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
         .build()
         .expect("a runtime for a Secondary Replica");
     let (mut wait, mut failed) = (FIRST_WAIT, None);
+    // Under which Primary term, and through which Seq, its log is its Primary Replica's.
+    let mut agreed = None;
     loop {
         let Some(this) = this.upgrade() else {
             return;
@@ -655,7 +694,7 @@ fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
             lock(&this.secondaries).remove(&(id, shard));
             return;
         }
-        let slept = match this.ship_once(&rt, (id, shard)) {
+        let slept = match this.ship_once(&rt, (id, shard), &mut agreed) {
             Ok(None) => {
                 let Some(this) = weak.upgrade() else {
                     return;
