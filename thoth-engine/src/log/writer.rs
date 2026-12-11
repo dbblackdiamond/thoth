@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use thoth_format::{
     restamp_frame_seq, BatchCommit, BatchStart, DocKey, FileHeader, LogRecord, RecordBody,
+    RecordKind,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -73,6 +74,12 @@ pub(crate) enum Message {
     /// Under an outside commit, commit the durable Batches through `through`, once every Batch
     /// queued before it is decided; replies with the committed Seq (CL6).
     Commit {
+        through: u64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
+    },
+    /// A Secondary Replica's cut of its log back to `through`, once every Batch queued before
+    /// it is decided; replies with the durable Seq (clustering design 9.3).
+    Cut {
         through: u64,
         reply: tokio::sync::oneshot::Sender<Result<u64, AppendError>>,
     },
@@ -248,6 +255,10 @@ impl Writer {
                                 self.commit_group(std::mem::take(&mut group), true);
                                 let _ = reply.send(self.commit_through(through));
                             }
+                            Message::Cut { through, reply } => {
+                                self.commit_group(std::mem::take(&mut group), false);
+                                let _ = reply.send(self.cut_back(through));
+                            }
                             // The held Batches stay held, durable, for a reopen to decide: only
                             // their callers hear, so none holds the Shard open (CL6).
                             Message::Close => {
@@ -320,6 +331,7 @@ impl Writer {
             | Message::Ship { .. }
             | Message::Replica { .. }
             | Message::Commit { .. }
+            | Message::Cut { .. }
             | Message::Close => unreachable!("served by `serve`"),
             Message::Reserve { .. } => self.sealing && !self.active_empty(),
             Message::Settle { .. } => self.sealing,
@@ -343,6 +355,7 @@ impl Writer {
             | Message::Ship { .. }
             | Message::Replica { .. }
             | Message::Commit { .. }
+            | Message::Cut { .. }
             | Message::Close => unreachable!("served by `serve`"),
         }
     }
@@ -541,17 +554,7 @@ impl Writer {
             return Err(AppendError::Failed(Arc::clone(e)));
         }
         let mode_changes = replica.outside_commit != self.replica.outside_commit;
-        let follows_another = replica.role == ReplicaRole::SecondaryReplica
-            && replica.primary_term > self.replica.primary_term;
         self.take_role(replica)?;
-        if follows_another && !self.uncommitted.is_empty() {
-            if let Err(e) = self.cut_back() {
-                self.fail(e);
-                return Err(AppendError::Failed(Arc::clone(
-                    self.failure.as_ref().unwrap(),
-                )));
-            }
-        }
         if !replica.outside_commit {
             self.commit_through(u64::MAX)?;
         }
@@ -572,55 +575,88 @@ impl Writer {
         Ok(self.next_seq - 1)
     }
 
-    /// Cuts the active log back to the committed Seq: a Secondary Replica following a new
-    /// Primary Replica, which may lack the Batches past it or hold others at their Seqs, copies
-    /// them again from it. Every Batch the new Primary Replica must hold is committed here or
-    /// was acknowledged by none, and nothing derived, nor a Pack, holds one past the committed
-    /// Seq (CL6), so the cut loses nothing. Their Op ids are no longer held. A crash before the
-    /// cut is synced reopens under the Primary term before it, whose change makes it again.
-    ///
-    /// shortcut: cuts every Batch past the committed Seq, those the new Primary Replica holds
-    /// too; cut only from where the two logs differ, found through the Primary term markers
-    /// (thoth-ng-6xc9.8), if copying them again costs too much.
-    fn cut_back(&mut self) -> Result<(), LogError> {
-        let committed = self.shared.committed_seq();
+    /// Cuts a Secondary Replica's log back to Seq `through`, the end of a Batch at or past the
+    /// committed Seq, and replies with the durable Seq: past it the log parts from its Primary
+    /// Replica's, as one deposed or following a new one may, and it copies that one's from there
+    /// (clustering design 9.3). Only the active log holds Batches past the committed Seq, and
+    /// nothing derived, nor a Pack, holds one (CL6), so the cut takes nothing consumed. The
+    /// appends held for the Batches cut fail with `NotPrimaryReplica`, their Op ids no longer
+    /// held; those through `through` stay held for their commit. A cut that would take a
+    /// committed Batch, or end inside a Batch or past the log, or on a Primary Replica, is
+    /// refused with `ShipRefused`, changing nothing. A crash before the cut is synced reopens
+    /// with the log whole.
+    fn cut_back(&mut self, through: u64) -> Result<u64, AppendError> {
+        if let Some(e) = &self.failure {
+            return Err(AppendError::Failed(Arc::clone(e)));
+        }
+        let (durable, committed) = (self.next_seq - 1, self.shared.committed_seq());
+        let refused = |reason: String| {
+            let next_seq = durable + 1;
+            Err(AppendError::ShipRefused { next_seq, reason })
+        };
+        if self.replica.role != ReplicaRole::SecondaryReplica {
+            return refused("the Primary Replica's log is the one its Replicas copy".into());
+        }
+        if through < committed {
+            return refused(format!(
+                "Seq {through} is below the committed Seq {committed}"
+            ));
+        }
+        if through == durable {
+            return Ok(durable);
+        }
+        match self.cut_at(through) {
+            Ok(true) => Ok(through),
+            Ok(false) => refused(format!("Seq {through} ends no Batch of the log")),
+            Err(e) => {
+                self.fail(e);
+                Err(AppendError::Failed(Arc::clone(
+                    self.failure.as_ref().unwrap(),
+                )))
+            }
+        }
+    }
+
+    /// [`Self::cut_back`]'s cut, if a Batch starts at `through + 1`.
+    fn cut_at(&mut self, through: u64) -> Result<bool, LogError> {
         let start =
-            (self.shared.active_index().start_for(committed)).unwrap_or(FileHeader::LEN as u64);
+            (self.shared.active_index().start_for(through)).unwrap_or(FileHeader::LEN as u64);
         let (mut at, mut cut) = (start, None);
         let path = &self.shared.paths.active;
         active::scan_frames_from(&*self.file, path, start, self.file.len(), |f| {
-            if f.seq > committed {
-                cut = Some(at);
+            if f.seq > through {
+                cut = (f.seq == through + 1 && f.kind == RecordKind::BatchStart).then_some(at);
                 return false;
             }
             at += f.bytes.len() as u64;
             true
         })?;
-        let cut = cut.ok_or_else(|| {
-            let reason = format!("no frame past the committed Seq {committed} to cut back to");
-            active::inconsistent(path, reason)
-        })?;
+        let Some(cut) = cut else {
+            return Ok(false);
+        };
+        let durable = self.next_seq - 1;
         tracing::info!(
-            committed,
-            durable = self.next_seq - 1,
-            "a Secondary Replica following a new Primary Replica cuts its log back to the committed Seq"
+            through,
+            durable,
+            "a Secondary Replica cuts its log back to where its Primary Replica's parts from it"
         );
         self.file.set_len(cut)?;
         self.file.sync_data()?;
         self.shared.fs.crash_point("replica.cut")?;
-        self.next_seq = committed + 1;
-        (self.shared.active_index().entries).retain(|(seq, _)| *seq <= committed);
+        self.next_seq = through + 1;
+        (self.shared.active_index().entries).retain(|(seq, _)| *seq <= through);
         self.shared
-            .set_committed(|c| (c.durable_seq, c.len) = (committed, cut));
+            .set_committed(|c| (c.durable_seq, c.len) = (through, cut));
         self.metrics.active_bytes.set(cut as f64);
         if cut == FileHeader::LEN as u64 {
             self.first_batch_at = None;
         }
-        for h in std::mem::take(&mut self.uncommitted) {
+        let kept = (self.uncommitted).partition_point(|h| h.ack.last_seq <= through);
+        for h in self.uncommitted.drain(kept..) {
             (self.shared.ops).resolve(&h.prepared.op_id, &Err(AppendError::NotPrimaryReplica));
         }
         self.budgets.iter().for_each(Budget::report);
-        Ok(())
+        Ok(true)
     }
 
     /// Commits the durable Batches through `through`, the last whole one at or below it, and
@@ -1124,6 +1160,7 @@ fn reply_err(request: Message, error: LogError) {
         | Message::Ship { .. }
         | Message::Replica { .. }
         | Message::Commit { .. }
+        | Message::Cut { .. }
         | Message::Close => unreachable!("served by `serve`"),
     }
 }
