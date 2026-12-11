@@ -9,20 +9,30 @@
 //! which comes due as it takes the role, as each answers within [`LAG_WAIT`], the lowest Node id
 //! breaking ties, and taking it when none answers.
 //!
+//! A Primary Replica stuck on a Node that is up (`thoth-ng-6xc9.49`) is replaced by the same
+//! change, which its own Node proposes, since it alone sees its Shard: each Node probes the
+//! writer of each Primary Replica it holds (`Shard::probe_writer`), and one that does not answer
+//! within half of `server.primary_replica_timeout`, on a disk that hangs or a frozen thread, or
+//! that failed, or whose Shard did not open, gets the member of its In-sync set with the least
+//! Indexing lag of those that answer. The probe waits behind the writer's groups, not behind the
+//! Batches the Ingest throttle holds nor those waiting for the outside commit, so a Shard that is
+//! throttled (ADR-0007) or below `min_in_sync` keeps its Primary Replica.
+//!
 //! The Replica named waits out the lease it last granted, writes its Primary term marker, and
 //! takes writes (`moves.rs`); the Batches it holds that the old one never acknowledged commit
 //! once its In-sync set holds them. The other members follow it under the new Primary term,
 //! each cutting its log back to where it parts from the new one's (`replicas.rs`), and so does
-//! the old one once its Node is back.
-//!
-//! shortcut: a Primary Replica stalled on a Node that is up keeps its place until its Node is
-//! counted down; give replication a heartbeat of its own if such stalls must be replaced too.
-use super::{Coordinator, PRIMARY_REPLICA_CHANGES};
+//! the old one once its Node is back, or its writer answers again.
+use super::route::holds_primary;
+use super::{Coordinator, Stop, PRIMARY_REPLICA_CHANGES};
 use crate::catalog::{CatalogError, Change, Collection, CollectionState, Level};
 use crate::raft::DOWN_AFTER;
+use crate::shard_ops::append_error;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::log::ShardIdentity;
+use thoth_engine::manifest::ReplicaRole;
 use uuid::Uuid;
 
 /// How long the Leader waits for a Replica's Indexing lag: one not answered by then is not
@@ -37,7 +47,11 @@ impl Coordinator {
     /// second to one, for Primary Replicas whose Node has been silent past it
     /// ([`Self::replace_silent`]). A Node that becomes the Leader counts each Node's silence
     /// afresh, so a change of Leader delays a change of Primary Replica and never hastens one.
-    pub(super) fn watch_primary_replicas(self: &std::sync::Arc<Self>) {
+    /// Every Node looks as often for the Primary Replicas it holds that are stuck
+    /// ([`Self::replace_stuck`]), on a thread of its own, as a look may wait on a probe, and
+    /// goes on looking while it stops for a failed Shard, so that the Shard's Primary Replica
+    /// is replaced as the Node goes, not once it is counted down.
+    pub(super) fn watch_primary_replicas(self: &Arc<Self>) {
         let every = (self.server.primary_replica_timeout / 10)
             .clamp(Duration::from_millis(100), Duration::from_secs(1));
         let mut silent = Silent::new();
@@ -49,6 +63,23 @@ impl Coordinator {
                 false => silent.clear(),
             },
         );
+        let coordinator = Arc::downgrade(self);
+        let watch = move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for a Node's looks");
+            while let Some(this) = coordinator.upgrade() {
+                match this.stopping() {
+                    None | Some(Stop::ShardFailed) => this.replace_stuck(&rt),
+                    Some(_) => return,
+                }
+                drop(this);
+                std::thread::sleep(every);
+            }
+        };
+        let thread = std::thread::Builder::new().name("thoth-stuck-replicas".into());
+        thread.spawn(watch).expect("a thread for a Node's looks");
     }
 
     /// One look, on the Leader: each Shard of a Collection of more than one Replica whose
@@ -84,24 +115,84 @@ impl Coordinator {
             let up: BTreeSet<Uuid> = (members.filter(|n| Some(*n) != s.primary_replica))
                 .filter(|n| !down.contains(n))
                 .collect();
-            if up.is_empty() {
+            let Some(first) = up.first().copied() else {
                 continue;
-            }
+            };
             let node = self.least_lagging(rt, &catalog, c.identity(at), &up);
-            self.replace_primary((c, at), node, silent_for);
+            self.replace_primary(
+                (c, at),
+                node.unwrap_or(first),
+                ("node_down", Some(silent_for)),
+            );
+        }
+    }
+
+    /// One look, on any Node, at each Primary Replica it holds of a Collection of more than one
+    /// Replica whose In-sync set holds another member, at cluster level 0.0.4: one whose Shard
+    /// did not open or failed since ([`Coordinator::not_open`]), or whose writer answers its
+    /// probe failed, or not within half of `server.primary_replica_timeout`, all probed at once,
+    /// gets as its Primary Replica the member with the least Indexing lag of those that answer
+    /// ([`Self::replace_primary`]); this Node counts no Node down, so one that does not answer
+    /// is not named. Half: the one named then waits out the lease it granted, which this Node
+    /// renewed meanwhile, so the writes are taken again about the timeout after the stall, as
+    /// after a Node lost. A writer that failed then stops the Server, as a call finding it so
+    /// does. A Replica not open yet, or not made the Primary Replica yet, is its reconcile's.
+    fn replace_stuck(&self, rt: &tokio::runtime::Runtime) {
+        let (catalog, here) = (self.catalog.snapshot(), self.node_id());
+        if !catalog.at_least(Level(0, 0, 4)) {
+            return;
+        }
+        let (wait, not_open) = (self.server.primary_replica_timeout / 2, self.not_open());
+        let active = catalog.collections.iter();
+        let replicated = active.filter(|c| c.state == CollectionState::Active && c.replicas > 1);
+        let led = (replicated.flat_map(|c| (0..c.shards.len()).map(move |at| (c, at)))).filter(
+            |(c, at)| holds_primary(&c.shards[*at], here) && c.shards[*at].in_sync.len() > 1,
+        );
+        let probes = led.map(|(c, at)| {
+            let shard = c.shards[at].shard_id;
+            let failed = (not_open.iter()).any(|n| n.collection_id == c.id && n.shard == shard);
+            let host = (self.service.shard(c.identity(at)).ok())
+                .filter(|h| h.shard.replica().role == ReplicaRole::PrimaryReplica);
+            async move {
+                let stuck = match host {
+                    _ if failed => Some(("shard_failed", None)),
+                    None => None,
+                    Some(host) => match tokio::time::timeout(wait, host.shard.probe_writer()).await
+                    {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(("shard_failed", Some(e))),
+                        Err(_) => Some(("writer_stalled", None)),
+                    },
+                };
+                ((c, at), stuck)
+            }
+        });
+        for ((c, at), stuck) in rt.block_on(futures_util::future::join_all(probes)) {
+            let Some((cause, failure)) = stuck else {
+                continue;
+            };
+            let s = &c.shards[at];
+            let others = (s.in_sync.iter().copied()).filter(|n| *n != here).collect();
+            if let Some(node) = self.least_lagging(rt, &catalog, c.identity(at), &others) {
+                let stalled = (cause == "writer_stalled").then_some(wait);
+                self.replace_primary((c, at), node, (cause, stalled));
+            }
+            if let Some(e) = failure {
+                self.failed(c, at, append_error(e));
+            }
         }
     }
 
     /// Of `members`, Nodes holding an in-sync Replica of Shard `identity`, the one whose
     /// Replica answers the least Indexing lag within [`LAG_WAIT`], the lowest Node id breaking
-    /// ties; the lowest Node id when none answers. All asked at once.
+    /// ties; none when none answers. All asked at once.
     fn least_lagging(
         &self,
         rt: &tokio::runtime::Runtime,
         catalog: &crate::catalog::Catalog,
         identity: ShardIdentity,
         members: &BTreeSet<Uuid>,
-    ) -> Uuid {
+    ) -> Option<Uuid> {
         let asks = members.iter().map(|node| async move {
             let client = self.client(catalog, Some(*node));
             let lag = async { client?.indexing_lag(identity).await };
@@ -112,16 +203,21 @@ impl Coordinator {
             Ok(Ok(lag)) => Some((lag, node)),
             _ => None,
         });
-        let first = *members.first().expect("one member at least");
-        answered.min().map_or(first, |(_, node)| node)
+        answered.min().map(|(_, node)| node)
     }
 
     /// Proposes Node `node`, in the In-sync set of Shard `at` of `c`, as its Primary Replica
-    /// under the next Primary term, the one before silent for `silent_for`. Refused, as when a
-    /// removal from the set committed first, or not known to be committed, the next look
-    /// proposes one again while the Primary Replica's Node is down. The Leader's own reconcile
+    /// under the next Primary term, the one before unavailable for `cause`, for `unavailable`
+    /// if known.
+    /// Refused, as when a removal from the set committed first, or not known to be committed,
+    /// the next look proposes one again while it is unavailable. The Leader's own reconcile
     /// follows the change on its thread, so a promotion here waits out its lease off this one.
-    fn replace_primary(&self, (c, at): (&Collection, usize), node: Uuid, silent_for: Duration) {
+    fn replace_primary(
+        &self,
+        (c, at): (&Collection, usize),
+        node: Uuid,
+        (cause, unavailable): (&'static str, Option<Duration>),
+    ) {
         let s = &c.shards[at];
         let (shard, primary_term) = (s.shard_id, s.primary_term);
         let replaced = s.primary_replica.map(|p| p.to_string()).unwrap_or_default();
@@ -131,22 +227,24 @@ impl Coordinator {
             node,
             primary_term,
         };
-        let silent_ms = silent_for.as_millis() as u64;
+        let why = match cause {
+            "node_down" => "its Node silent past server.primary_replica_timeout",
+            "writer_stalled" => "its writer stalled past half of server.primary_replica_timeout on a Node that is up",
+            _ => "its Shard failed on a Node that is up",
+        };
+        let unavailable_ms = unavailable.map(|d| d.as_millis() as u64);
         match self.catalog.commit(change) {
             Ok(_) => {
                 let primary_term = primary_term + 1;
-                tracing::warn!(collection_id = %c.id, shard, %node, replaced, primary_term, silent_ms, cause = "node_down", "a Shard's Primary Replica, its Node silent past server.primary_replica_timeout, is replaced by a Replica of its In-sync set");
-                let labels = [
-                    ("collection", c.id.to_string()),
-                    ("cause", "node_down".into()),
-                ];
+                tracing::warn!(collection_id = %c.id, shard, %node, replaced, primary_term, unavailable_ms, cause, "a Shard's Primary Replica, {why}, is replaced by a Replica of its In-sync set");
+                let labels = [("collection", c.id.to_string()), ("cause", cause.into())];
                 metrics::counter!(PRIMARY_REPLICA_CHANGES, &labels).increment(1);
             }
             Err(CatalogError::Refused(why)) => {
                 tracing::info!(collection_id = %c.id, shard, %node, replaced, why, "a change of Primary Replica is refused");
             }
             Err(e) => {
-                tracing::warn!(collection_id = %c.id, shard, %node, replaced, cause = %e, "a change of Primary Replica is not known to be committed: proposed again while its Node is down");
+                tracing::warn!(collection_id = %c.id, shard, %node, replaced, cause = %e, "a change of Primary Replica is not known to be committed: proposed again at the next look while its Primary Replica is unavailable");
             }
         }
     }
