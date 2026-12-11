@@ -1496,6 +1496,15 @@ impl Shard {
         self.shared.throttle.refused()
     }
 
+    /// The Indexing lag as the writer last measured it, at most `log.maintenance_interval` ago
+    /// (ADR-0007), 0 with no Deriver attached; and whether it passed `search.freshness_target`
+    /// and has not fallen below `search.freshness_resume` since, which a Secondary Replica
+    /// serves no searches past (ADR-0007, amendment 2026-12-10).
+    pub fn indexing_lag(&self) -> (Duration, bool) {
+        let (lag_ms, past_target) = self.shared.throttle.lag();
+        (Duration::from_millis(lag_ms), past_target)
+    }
+
     /// Last committed Seq: every consumer of the log reads through it and no further (CL6).
     pub fn committed_seq(&self) -> u64 {
         self.shared.committed().seq
