@@ -273,8 +273,12 @@ _Avoid_: Follower, slave, backup, standby (it serves searches), secondary (alone
 A number per Shard that rises each time the Catalog names a Primary Replica for it. A Replica refuses whatever is sent under a lower one. Always two words.
 _Avoid_: Term (alone), epoch, generation
 
+**Change of Primary Replica**:
+The one Catalog change, proposed by the Leader, that names another member of a Shard's In-sync set its Primary Replica under the next Primary term, in place of one whose Node has been silent past `server.primary_replica_timeout`, and takes the silent one out of the set. Of the members whose Node is up, it names the one with the least Indexing lag.
+_Avoid_: Election (that chooses the Catalog's Leader), switchover (that is a Hand-over)
+
 **In-sync set**:
-The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it. A Secondary Replica enters it once caught up, and leaves it only by a Catalog change its Primary Replica proposes once its Replica lag passes `server.replica_lag_timeout`. A Shard whose set is smaller than its Collection's `min_in_sync` refuses writes.
+The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it. A Secondary Replica enters it once caught up, and leaves it only by a Catalog change its Primary Replica proposes once its Replica lag passes `server.replica_lag_timeout`; a Primary Replica leaves it by a Change of Primary Replica. A Shard whose set is smaller than its Collection's `min_in_sync` refuses writes.
 _Avoid_: ISR, quorum, replica set
 
 **Replica lag**:

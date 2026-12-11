@@ -273,7 +273,9 @@ paths:
         The Current revision, or not found if the key was never written or is deleted.
         Reflects every acknowledged write of the key. A Shard of more than one Replica in sync
         answers only while its Primary Replica holds the lease of each other one: else 503
-        `no_lease`, retryable.
+        `no_lease`, retryable. While its Primary Replica's Node is not reached, until another
+        Replica replaces it, a get or a write is held for the ingest wait, then answered 503
+        `shard_unavailable` with `Retry-After`.
       parameters:
         - name: vectors
           in: query
@@ -559,7 +561,7 @@ components:
             - backpressure        # 429
             - overloaded          # 429
             - index_not_ready     # 503: a definition is still building; see Retry-After
-            - shard_unavailable   # 503: a Shard not open, failed, or on a Node not reached
+            - shard_unavailable   # 503: a Shard not open, failed, or on a Node not reached; with Retry-After, its Primary Replica being replaced or moved
             - in_sync_below_min   # 503: a write to a Shard with fewer Replicas in sync than `min_in_sync`; see Retry-After
             - no_lease            # 503: a get at a Primary Replica not holding the lease of every other Replica in sync, as one cut off from them; see Retry-After
             - cluster_unavailable # 503: no Leader commits a change; a placed Node has not opened its Replicas; a search needing a Shard on another Node

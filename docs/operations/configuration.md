@@ -557,6 +557,7 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `replica_lag_timeout` | `5s` | How long a Secondary Replica may lack a Batch its Primary Replica on this Node holds durably before that Primary Replica has it removed from the Shard's In-sync set, by a Catalog change, and acknowledges writes without it (`docs/design/clustering-design.md` section 9.3, CL3 in `INVARIANTS.md`). A write to the Shard waits about this long, plus one Catalog change, when a Node holding one of its Secondary Replicas stops or is cut off; one being admitted to the set is admitted no longer after as long. The Replica enters the set again by itself once it catches up. A Secondary Replica on this Node serves searches only while its Primary Replica answered an ask it sent within this long, so one cut off from it stops serving them after about as long (section 9.4 there). Read only for Collections of more than one Replica. |
 | `replica_lease` | `4s` | How long the lease a Secondary Replica in a Shard's In-sync set grants its Primary Replica holds past each heartbeat that renews it (`docs/design/clustering-design.md` section 9.3, CL12 in `INVARIANTS.md`). The Primary Replica answers gets only while each such lease holds, else 503 `no_lease`, retryable; a Primary Replica cut off from its set stops answering them within this. Each Node heartbeats each Node holding Primary Replicas of its Secondary Replicas every quarter of it, one call however many Shards they share. A Secondary Replica named the Primary Replica waits this, plus `replica_lease_drift`, past the last lease it granted before it takes writes. Read only for Collections of more than one Replica. |
 | `replica_lease_drift` | `500ms` | How far the Nodes' clocks may move apart over a lease, rate drift and steps alike: a Secondary Replica named the Primary Replica waits it on top of `replica_lease`. |
+| `primary_replica_timeout` | `10s` | How long a Shard's Primary Replica's Node may be silent to the Leader before the Leader names another Replica of the Shard's In-sync set the Primary Replica, the one with the least Indexing lag, by a Catalog change that takes the silent one out of the set (`docs/design/clustering-design.md` section 9.3, CL4 in `INVARIANTS.md`). Its silence counts from the Catalog's: the Leader counts a Node down after 3 s without an answer. Writes and gets to such a Shard are held for `ingest_wait`, then answered 503 with `Retry-After: 1`, for about this long; searches go on. Read only on the Leader, and only for Collections of more than one Replica: **set the same value on every Node**, as any Node may lead. |
 
 Constraints:
 
@@ -571,6 +572,8 @@ Constraints:
 - `move_stall_timeout` must be > 0.
 - `replica_lag_timeout` must be > 0.
 - `replica_lease` must be > 0.
+- `primary_replica_timeout` must be at least 3s, the Catalog's election timeout: below it the
+  Catalog would not have counted the Node down yet.
 - `request_bytes` must be at least the larger of `max_document_bytes` and `max_batch_bytes`.
 - `cluster_address` is required when `cluster_bind` binds every interface (`0.0.0.0`), and must
   be `host:port` with a port above 0, as must `api_address` when set. A cluster key file that is
@@ -631,6 +634,13 @@ When to change them:
   has run out by the time a Replica silent that long is removed: a Primary Replica named after
   that wait waits nothing more, and the lease adds no time to it. Keep `replica_lease` plus
   `replica_lease_drift` at or under `replica_lag_timeout` when you change either.
+- **`primary_replica_timeout`**: the write and get stall a lost Primary Replica costs, about
+  this long, against replacing one whose Node is only slow to answer the Leader, as under a
+  long sync or a pause: a replaced Primary Replica's Node catches up again as a Secondary
+  Replica. The default keeps the stall within the 15 s of `docs/design/clustering-design.md`
+  section 9.3; `thoth_cluster_primary_replica_changes_total` counts each change. A lease the
+  Replica named granted still has to run out first, so keep `replica_lease` plus
+  `replica_lease_drift` under it, or the change waits that much longer.
 - **`replica_lease_drift`**: the clocks are the Nodes' wall clocks. Keep NTP slewing them, not
   stepping them, and raise this past any step they may take: a step back on a Primary
   Replica's Node, or forward on a Secondary Replica's, larger than this lets the old Primary
