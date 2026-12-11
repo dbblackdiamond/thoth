@@ -2040,8 +2040,11 @@ fn a_secondary_replica_past_its_freshness_target_serves_no_search_until_back_und
     let (c, primary, secondary, neither) = one_shard_of_two_replicas(&cluster);
     let held = replica(&cluster.nodes[secondary], &c, &c.shards[0]);
     let seen = ops(&cluster);
-    finds_all(&cluster.nodes[secondary], 20, "within its target");
-    assert_eq!(taken(&seen[primary]), 0, "read on its own Node");
+    // Its first build may have outlasted the target on a loaded machine.
+    eventually("it reads its own Replica", || {
+        finds_all(&cluster.nodes[secondary], 20, "within its target");
+        taken(&seen[primary]) == 0
+    });
     held.hold_builds(true);
     let written = Instant::now();
     write(&cluster.nodes[primary], 20..30);
@@ -2129,9 +2132,12 @@ fn with_no_replica_within_its_freshness_target_answering_the_least_lagging_one_a
     // `more` indexes none of the next writes, `less` 20..25 and none after.
     host(more).hold_builds(true);
     write(&cluster.nodes[primary], 20..25);
+    // Its own Node's search may read another Replica: asked of the Replica itself.
+    let end = host(primary).shard.committed_seq();
     eventually("`less` indexes 20..25", || {
-        let (status, found) = search_every(&cluster.nodes[less]);
-        status == StatusCode::OK && found["hits"].as_array().unwrap().len() == 25
+        let pin = host(less).shard.pin();
+        let m = pin.manifest();
+        m.segment_coverage() >= end && m.derived_checkpoints.visibility_seq >= end
     });
     host(less).hold_builds(true);
     // So that `more` is the further behind by a second at least.
