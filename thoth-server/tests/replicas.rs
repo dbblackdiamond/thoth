@@ -20,6 +20,7 @@ use thoth_engine::config::{EngineConfig, Pool};
 use thoth_engine::fs::{FaultFs, Fs, RealFs};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use thoth_engine::telemetry::Telemetry;
+use thoth_format::RecordBody;
 use thoth_server::admin;
 use thoth_server::catalog::{
     replica_holder, Catalog, Collection, ShardRange, SHARDS_BELOW_MIN_IN_SYNC,
@@ -30,6 +31,7 @@ use thoth_server::coordinator::{
     REPLICA_INDEXING_LAG_SECONDS, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS,
 };
 use thoth_server::host::ShardHost;
+use thoth_server::shard_service::{ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -1895,6 +1897,259 @@ fn a_deposed_primary_replica_cut_off_answers_no_get_acknowledges_no_write_and_fo
     }
     write(&cluster.nodes[p], 10..12);
     caught_up(&cluster, &c, 0..12);
+}
+
+/// The calls named `name` that the Node at `at` of `cluster` takes from now on, until it
+/// restarts, are answered nothing.
+fn unanswered(cluster: &Cluster, at: usize, name: &'static str) {
+    cluster
+        .network
+        .wrap(&cluster.nodes[at].address(), move |inner| -> Handler {
+            Arc::new(move |request: Vec<u8>| {
+                if call_name(&request).as_deref() == Some(name) {
+                    return Box::pin(async { Vec::new() });
+                }
+                inner(request)
+            })
+        });
+}
+
+/// The shard op `request` carries, if it carries one.
+fn shard_op(request: &[u8]) -> Option<ShardRequest> {
+    use ciborium::Value;
+    let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
+        return None;
+    };
+    match call.into_iter().next()? {
+        (Value::Text(call), op) if call == "ShardOp" => op.deserialized().ok(),
+        _ => None,
+    }
+}
+
+/// What a Secondary Replica's ask named and what its log held as its Primary Replica took it.
+#[derive(Debug, Clone)]
+struct Seen {
+    /// The Seq the ask named as held.
+    named: u64,
+    /// Its log held the deposed Primary Replica's Batch at that Batch's Seq.
+    holds_it: bool,
+    /// How far its Segments, its visibility generation and its PK directory had gone, and
+    /// whether a get found the Batch's document.
+    derived: (u64, u64, u64, bool),
+}
+
+/// CL2, CL5, CL6 (thoth-ng-6xc9.8), `replicas` 3: the third Replica holds a Batch of the
+/// deposed Primary Replica's, never acknowledged, that the new one lacks. Following the new one
+/// it asks naming only its committed Seq, which the two logs hold alike, so the new one never
+/// commits through that Batch; the answer shows where they part, and it cuts the Batch back
+/// there before it names anything past it. Nothing derived held the Batch. The deposed one,
+/// back, cuts that Batch and one no other Replica received. All three then hold the new one's
+/// log Seq for Seq, and the writes cut, retried with their Op ids, are applied once.
+#[test]
+fn a_replica_holding_a_deposed_primary_replica_s_batch_cuts_it_back_and_the_new_one_never_commits_through_it(
+) {
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        short_deadline(config);
+        // The deposed Primary Replica removes no Replica it does not hear from the In-sync set.
+        config.server.replica_lag_timeout = Duration::from_secs(60);
+    }
+    let mut cluster = Cluster::of(3, timeouts);
+    created(&cluster.nodes[0], &replicated(3, 3));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..30);
+    caught_up(&cluster, &c, 0..30);
+    let (c, at) = led_by(&cluster, 2);
+    let s = c.shards[at].clone();
+    let [third, new, old] = [0, 1, 2].map(|n| cluster.nodes[n].id());
+    // The Leader hears no Indexing lag from Node 0's Replica, so it names Node 1's.
+    unanswered(&cluster, 0, "IndexingLag");
+    let deposed = replica_on(&cluster, old, &c, &s);
+    let held = replica_on(&cluster, third, &c, &s);
+    let before = deposed.shard.durable_seq();
+    // "b" reaches the third Replica and not the next Primary Replica; "c" no other Replica.
+    let address = |n: usize| cluster.nodes[n].address();
+    cluster.network.partition(&address(1), &address(2));
+    let i = doc_on(&c, at, 100);
+    let (status, _, answer) = put_as(&cluster.nodes[0].api, i, "b");
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    let b_last = deposed.shard.durable_seq();
+    assert_eq!(held.shard.durable_seq(), b_last);
+    assert_eq!(held.shard.committed_seq(), before);
+    cluster.network.partition(&address(0), &address(2));
+    let j = doc_on(&c, at, i + 1);
+    let (status, _, answer) = put_as(&cluster.nodes[2].api, j, "c");
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    assert!(deposed.shard.durable_seq() > b_last);
+    let b = deposed.shard.ship_log(before + 1, 1).unwrap()[0].clone();
+    drop(deposed);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (looked, identity, pk) = (Arc::clone(&seen), c.identity(at), format!("doc-{i}"));
+    let third_replica = Arc::clone(&held);
+    cluster.network.wrap(&address(1), move |inner| -> Handler {
+        Arc::new(move |request: Vec<u8>| {
+            if let Some(ShardRequest::ShipReplica {
+                shard, node, held, ..
+            }) = shard_op(&request)
+            {
+                if shard == identity && node == third {
+                    let r = &third_replica.shard;
+                    let at_b = r.ship_log(b.seq, 1).ok().and_then(|l| l.into_iter().next());
+                    let (pin, got) = (r.pin(), r.get(pk.as_bytes()).unwrap().is_some());
+                    let m = pin.manifest();
+                    let derived = m.derived_checkpoints.visibility_seq;
+                    looked.lock().unwrap().push(Seen {
+                        named: held,
+                        holds_it: at_b.as_ref() == Some(&b),
+                        derived: (m.segment_coverage(), derived, r.pk_directory_seq(), got),
+                    });
+                }
+            }
+            inner(request)
+        })
+    });
+    cluster.stop(2);
+    eventually("the next Primary Replica named", || {
+        let catalog = cluster.same();
+        catalog.collection(1, "articles").unwrap().shards[at].primary_term > s.primary_term
+    });
+    let catalog = cluster.same();
+    let replaced = &catalog.collection(1, "articles").unwrap().shards[at];
+    assert_eq!(replaced.primary_replica, Some(new));
+    assert_eq!(replaced.in_sync, BTreeSet::from([new, third]));
+    cluster.network.heal();
+    let primary = replica_on(&cluster, new, &c, &s);
+    eventually(
+        "the third Replica holds the new one's log, committed",
+        || {
+            let end = primary.shard.durable_seq();
+            end >= b_last
+                && held.shard.committed_seq() == end
+                && primary.shard.committed_seq() == end
+        },
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|s| s.holds_it),
+        "it asked holding it: {seen:?}"
+    );
+    for s in &seen {
+        assert!(!s.holds_it || s.named <= before, "{s:?}");
+        let (segments, visibility, pk, got) = s.derived;
+        let consumed = segments.max(visibility).max(pk);
+        assert!(!s.holds_it || (consumed <= before && !got), "{s:?}");
+    }
+
+    cluster.start(2);
+    let c = all_in_sync(&cluster);
+    let back = replica_on(&cluster, old, &c, &s);
+    let log = |r: &ShardHost| r.shard.ship_log(before + 1, u64::MAX).unwrap();
+    eventually("each holds the new one's log, Seq for Seq", || {
+        let end = primary.shard.durable_seq();
+        [&held, &back]
+            .iter()
+            .all(|r| r.shard.committed_seq() == end)
+    });
+    assert_eq!(log(&held), log(&primary));
+    assert_eq!(log(&back), log(&primary));
+    for (k, op) in [(i, "b"), (j, "c")] {
+        let (status, _, first) = put_as(&cluster.nodes[0].api, k, op);
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let (status, _, again) = put_as(&cluster.nodes[0].api, k, op);
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(first["seq"], again["seq"], "applied once");
+        caught_up(&cluster, &c, k..k + 1);
+    }
+    let ops: Vec<_> = (log(&primary).into_iter())
+        .filter_map(|r| match r.body {
+            RecordBody::BatchStart(start) => Some(start.op_id),
+            _ => None,
+        })
+        .filter(|op| op == b"b" || op == b"c")
+        .collect();
+    assert_eq!(ops, [b"b".to_vec(), b"c".to_vec()]);
+}
+
+/// CL4, CL6 (thoth-ng-6xc9.8): a Replica following a new Primary Replica keeps what it holds past
+/// its committed Seq until an answer of that one shows where their logs part. So a write
+/// acknowledged before the change, which it holds without having learnt of the commit, outlives
+/// the loss of the new Primary Replica before the Replica reached it: named the Primary Replica
+/// next, it holds the write. Cut back to its committed Seq as it followed, as before, it lost it.
+#[test]
+fn a_write_acknowledged_before_a_change_of_primary_replica_outlives_the_next_one_lost_before_it_was_reached(
+) {
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        config.server.replica_lag_timeout = Duration::from_secs(60);
+    }
+    let mut cluster = Cluster::of(3, timeouts);
+    // The Leader, Node 0, alone votes, so the Catalog changes with the two others stopped.
+    runtime()
+        .block_on(cluster.nodes[0].coordinator.set_voter_count(1))
+        .unwrap();
+    created(&cluster.nodes[0], &replicated(3, 3));
+    all_in_sync(&cluster);
+    let (c, at) = led_by(&cluster, 2);
+    let s = c.shards[at].clone();
+    let [follower, first, old] = [0, 1, 2].map(|n| cluster.nodes[n].id());
+    // Node 1's Replica named first, as the Leader hears no Indexing lag from Node 0's, and no
+    // Secondary Replica reaches a Primary Replica on either.
+    unanswered(&cluster, 0, "IndexingLag");
+    unanswered(&cluster, 0, "ShipReplica");
+    unanswered(&cluster, 1, "ShipReplica");
+    // The Secondary Replicas hold the next write without learning of its commit: Node 2's
+    // answers that tell one past now are lost.
+    let primary = replica_on(&cluster, old, &c, &s);
+    let told = primary.shard.committed_seq();
+    cluster
+        .network
+        .wrap(&cluster.nodes[2].address(), move |inner| -> Handler {
+            Arc::new(move |request: Vec<u8>| {
+                let answer = inner(request);
+                Box::pin(async move {
+                    let answer = answer.await;
+                    let read = ciborium::from_reader::<Result<ShardResponse, ApiError>, _>;
+                    match read(&answer[..]) {
+                        Ok(Ok(ShardResponse::ShipReplica { end, .. })) if end > told => Vec::new(),
+                        _ => answer,
+                    }
+                })
+            })
+        });
+    let i = doc_on(&c, at, 0);
+    write(&cluster.nodes[0], i..i + 1);
+    let end = primary.shard.committed_seq();
+    let held = replica_on(&cluster, follower, &c, &s);
+    assert!(held.shard.durable_seq() >= end && held.shard.committed_seq() < end);
+    drop(primary);
+    cluster.stop(2);
+    eventually("Node 1's Replica named", || {
+        let catalog = cluster.same();
+        catalog.collection(1, "articles").unwrap().shards[at].primary_replica == Some(first)
+    });
+    let following = ReplicaState {
+        role: ReplicaRole::SecondaryReplica,
+        primary_term: s.primary_term + 1,
+        outside_commit: true,
+    };
+    eventually("Node 0's follows it", || held.shard.replica() == following);
+    assert!(
+        held.shard.durable_seq() >= end,
+        "the acknowledged write kept"
+    );
+    cluster.stop(1);
+    let leader = &cluster.nodes[0];
+    eventually("Node 0's Replica named", || {
+        let catalog = leader.coordinator.catalog();
+        catalog.collection(1, "articles").unwrap().shards[at].primary_replica == Some(follower)
+    });
+    let pk = format!("doc-{i}");
+    eventually("the write read", || {
+        get(&leader.api, &pk).0 != StatusCode::SERVICE_UNAVAILABLE
+    });
+    let (status, _, got) = get(&leader.api, &pk);
+    assert_eq!(status, StatusCode::OK, "{got}");
 }
 
 /// CL12, end to end: a Secondary Replica the Leader names the Primary Replica answers no get and
