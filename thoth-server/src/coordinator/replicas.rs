@@ -124,14 +124,16 @@ fn secondary_of(
 impl Coordinator {
     /// The Primary Replica's answer to its Secondary Replica on Node `node`, which holds the log
     /// through `held` durably and committed through `committed`, and serves the Collection as
-    /// at version `serves`, if it does ([`ShardRequest::ShipReplica`]): its log from Seq `from`,
-    /// whole Batches up to about a part's bytes, as its log stores them (`Shard::ship_frames`),
-    /// its committed Seq, and its Primary term. The ask is heard first ([`Self::heard_from`]),
-    /// committing what it allows; then, with nothing to ship and the committed Seq not past
-    /// `committed`, held until one changes, for up to [`LONG_POLL`]. Refused naming this Node's
-    /// Catalog version unless that Catalog names the Replica here the Primary Replica and `node`
-    /// a Secondary Replica. Neither the Replica nor the Coordinator is held across the wait: a
-    /// reconcile closing the Replica, or a Node stopping, would wait on it.
+    /// at version `serves`, if it does, under Primary term `primary_term`, both `asker`
+    /// ([`ShardRequest::ShipReplica`]): its log from Seq `from`, whole Batches up to about a
+    /// part's bytes, as its log stores them (`Shard::ship_frames`), its committed Seq, and its
+    /// Primary term. The ask is heard first ([`Self::heard_from`]), committing what it allows;
+    /// then, with nothing to ship and the committed Seq not past `committed`, held until one
+    /// changes, for up to [`LONG_POLL`]. Refused naming this Node's Catalog version unless that
+    /// Catalog names the Replica here the Primary Replica and `node` a Secondary Replica, and
+    /// the ask is under the Replica's Primary term. Neither the Replica nor the Coordinator is
+    /// held across the wait: a reconcile closing the Replica, or a Node stopping, would wait on
+    /// it.
     ///
     /// [`ShardRequest::ShipReplica`]: crate::shard_service::ShardRequest::ShipReplica
     pub(super) async fn answer_replica(
@@ -139,12 +141,12 @@ impl Coordinator {
         identity: ShardIdentity,
         node: Uuid,
         (from, held, committed): (u64, u64, u64),
-        serves: Option<u64>,
+        asker: (Option<u64>, u64),
     ) -> Result<(Vec<u8>, u64, u64), ApiError> {
         let internal = |e: tokio::task::JoinError| ApiError::Internal(e.to_string());
         let this = Arc::clone(&self);
         let heard =
-            tokio::task::spawn_blocking(move || this.heard_from(identity, node, held, serves));
+            tokio::task::spawn_blocking(move || this.heard_from(identity, node, held, asker));
         let (host, through) = heard.await.map_err(internal)??;
         if let Some(through) = through.filter(|t| *t > host.shard.committed_seq()) {
             host.shard
@@ -163,16 +165,20 @@ impl Coordinator {
     }
 
     /// Hears the ask of the Secondary Replica on Node `node` of Shard `identity`, which holds the
-    /// log through `held` durably and serves its Collection as at version `serves`: its pin
-    /// follows it, off the ask's path ([`Self::follow_pin`]); it is admitted to the In-sync set
-    /// if it may be ([`Self::admit`]), or no longer if it may not. Returns the Primary Replica
-    /// and the Seq it may commit through, if any ([`Self::commit_target`]). Blocking.
+    /// log through `held` durably and serves its Collection as at version `serves`, under
+    /// `primary_term`: its pin follows it, off the ask's path ([`Self::follow_pin`]); it is
+    /// admitted to the In-sync set if it may be ([`Self::admit`]), or no longer if it may not.
+    /// Returns the Primary Replica and the Seq it may commit through, if any
+    /// ([`Self::commit_target`]). Refused, counting for nothing, under another Primary term than
+    /// the Replica's here: `held` was seen alike with another log than this one, as by a
+    /// Secondary Replica still following this Replica under a Primary term it held before it was
+    /// deposed and named again (CL5). Blocking.
     fn heard_from(
         self: &Arc<Self>,
         identity: ShardIdentity,
         node: Uuid,
         held: u64,
-        serves: Option<u64>,
+        (serves, primary_term): (Option<u64>, u64),
     ) -> Result<(Arc<ShardHost>, Option<u64>), ApiError> {
         let catalog = self.catalog.snapshot();
         let misrouted = || ApiError::Misrouted(catalog.version);
@@ -182,9 +188,14 @@ impl Coordinator {
             return Err(misrouted());
         }
         let host = self.service.shard(identity)?;
+        let replica = host.shard.replica();
         // Its reconcile has not made it the Primary Replica yet.
-        if host.shard.replica().role != ReplicaRole::PrimaryReplica {
+        if replica.role != ReplicaRole::PrimaryReplica {
             return Err(ApiError::ShardUnavailable);
+        }
+        // The asker follows its Catalog first.
+        if replica.primary_term != primary_term {
+            return Err(misrouted());
         }
         let holder = replica_holder(node);
         // Taken by the reconcile here once the Catalog names the Secondary Replica.
@@ -580,7 +591,8 @@ impl Coordinator {
         let this = Arc::downgrade(&self);
         let in_touch_until = Instant::now() + self.server.replica_lag_timeout;
         drop((open, catalog, self));
-        let asked = client.ship_replica(identity, here, (held + 1, held, committed), serves);
+        let asker = (serves, state.primary_term);
+        let asked = client.ship_replica(identity, here, (held + 1, held, committed), asker);
         let asked = rt.block_on(async { tokio::time::timeout(CALL_WAIT, asked).await });
         let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
         let (bytes, end, primary_term) = asked.map_err(|e| format!("the Primary Replica: {e}"))?;

@@ -695,6 +695,7 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
             held: 41,
             committed: 40,
             serves: Some(41),
+            primary_term: 3,
         }),
         Call::ShardOp(ShardRequest::Heartbeat {
             node: node(2),

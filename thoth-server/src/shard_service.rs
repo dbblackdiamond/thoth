@@ -192,9 +192,11 @@ pub enum ShardRequest {
     /// nothing past `held` to ship and has committed nothing past `committed`, for a while.
     /// `serves` is the version of the Collection as the Secondary Replica's Catalog holds it,
     /// if it serves every active definition and Codebook version the Collection names there:
-    /// its admission to the In-sync set checks it (`Change::InSync`). New in 0.0.4: sent only
-    /// for a Collection of more than one Replica, which only a cluster at level 0.0.4 or above
-    /// holds.
+    /// its admission to the In-sync set checks it (`Change::InSync`). `primary_term` is the
+    /// Secondary Replica's: under another than the Primary Replica's own, `held` was seen under
+    /// another log, so the ask is refused, naming the Catalog version, and counts for neither its
+    /// commit nor its admission (CL5). New in 0.0.4: sent only for a Collection of more than one
+    /// Replica, which only a cluster at level 0.0.4 or above holds.
     ShipReplica {
         shard: ShardIdentity,
         node: Uuid,
@@ -202,6 +204,7 @@ pub enum ShardRequest {
         held: u64,
         committed: u64,
         serves: Option<u64>,
+        primary_term: u64,
     },
     /// Node `node`'s heartbeat to the Node holding the Primary Replica of each of `shards`, of
     /// which it holds a Secondary Replica: it renews the lease each grants that Primary Replica
@@ -1244,14 +1247,15 @@ impl ShardClient {
 
     /// The Primary Replica's log from Seq `from` for the Secondary Replica on Node `node`, which
     /// holds it through `held` durably and committed through `committed`, serving the
-    /// Collection as at version `serves` if it does ([`ShardRequest::ShipReplica`]), its hash
-    /// checked: whole Batches, the Primary Replica's committed Seq, and its Primary term.
+    /// Collection as at version `serves` if it does, under `primary_term`
+    /// ([`ShardRequest::ShipReplica`]), its hash checked: whole Batches, the Primary Replica's
+    /// committed Seq, and its Primary term.
     pub async fn ship_replica(
         &self,
         shard: ShardIdentity,
         node: Uuid,
         (from, held, committed): (u64, u64, u64),
-        serves: Option<u64>,
+        (serves, primary_term): (Option<u64>, u64),
     ) -> Result<(Vec<u8>, u64, u64), ApiError> {
         let request = ShardRequest::ShipReplica {
             shard,
@@ -1260,6 +1264,7 @@ impl ShardClient {
             held,
             committed,
             serves,
+            primary_term,
         };
         match self.call(&request).await? {
             ShardResponse::ShipReplica {
@@ -1685,6 +1690,7 @@ mod tests {
                 held: 41,
                 committed: 40,
                 serves: Some(9),
+                primary_term: 3,
             },
         ];
         requests.iter().for_each(round_trip);
