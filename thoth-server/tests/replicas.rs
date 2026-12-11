@@ -2046,6 +2046,14 @@ fn search(node: &Node, request: &Value) -> (StatusCode, Value) {
 /// through its own Node, which reads its own in-sync Replicas.
 fn indexed(cluster: &Cluster, c: &Collection, ids: std::ops::Range<u64>) {
     for node in &cluster.nodes {
+        // Each Replica itself first: its Node's search may be answered by another Replica.
+        for r in node.coordinator.replicas(c.id) {
+            eventually(&format!("{} indexes its Replica", node.id()), || {
+                let (end, pin) = (r.shard.committed_seq(), r.shard.pin());
+                let m = pin.manifest();
+                m.segment_coverage() >= end && m.derived_checkpoints.visibility_seq >= end
+            });
+        }
         let held: BTreeSet<u64> = (node.coordinator.replicas(c.id).iter())
             .map(|r| r.identity.shard_id as u64)
             .collect();
