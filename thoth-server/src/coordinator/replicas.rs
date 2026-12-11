@@ -552,8 +552,12 @@ impl Coordinator {
         let client = client.map_err(|_| "no Primary Replica to ask".to_string())?;
         let replica = || self.service.shard(identity).map_err(|e| e.to_string());
         let open = replica()?;
-        // Its reconcile has not made it a Secondary Replica yet.
-        if open.shard.replica().role != ReplicaRole::SecondaryReplica {
+        // Its reconcile has not made it a Secondary Replica under the Catalog's Primary term
+        // yet, which cuts back what a new Primary Replica may lack first (CL5).
+        let state = open.shard.replica();
+        if state.role != ReplicaRole::SecondaryReplica
+            || state.primary_term < c.shards[at].primary_term
+        {
             return Ok(Some(false));
         }
         let (held, committed) = (open.shard.durable_seq(), open.shard.committed_seq());
@@ -571,11 +575,12 @@ impl Coordinator {
             return Ok(Some(true));
         };
         let open = this.service.shard(identity).map_err(|e| e.to_string())?;
-        // A Primary Replica named before this Replica's ships nothing, nor commits (CL5).
+        // A Primary Replica named before this Replica's ships nothing, nor commits (CL5); nor
+        // does one named after, until this Replica follows it, its log cut back first.
         let current = open.shard.replica().primary_term;
-        if primary_term < current {
+        if primary_term != current {
             return Err(format!(
-                "the Primary Replica answers under Primary term {primary_term}, below {current}"
+                "the Primary Replica answers under Primary term {primary_term}, not {current}"
             ));
         }
         // It serves searches while in touch (clustering design section 9.4, `route::serves_searches`).

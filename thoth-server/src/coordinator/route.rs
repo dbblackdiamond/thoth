@@ -15,6 +15,7 @@ use crate::shard_service::{self, ShardRequest, ShardResponse};
 use crate::transport::{Handler, Network, Transport};
 use std::sync::{OnceLock, Weak};
 use thoth_engine::log::{Appended, ShardIdentity};
+use thoth_engine::manifest::ReplicaRole;
 
 /// Whether Node `node` holds the Primary Replica of Shard `s` as its Catalog places it. A Node
 /// alone in its Catalog too: a single Server's places every Shard on it, and a Shard placed on
@@ -291,9 +292,11 @@ impl Coordinator {
         let identity = c.identity(at);
         let (to, primary_term) = self.primary(catalog, c, at)?;
         if let (To::Here(shard), None) = (&to, self.remote()) {
-            // A Move's source may fence it under the call (its hand-over): through the shard
-            // service, a refusal then is a stale route, held as any other.
-            if !fenced(shard, primary_term) && c.shards[at].moving.is_none() {
+            // A Move's source may fence it under the call (its hand-over), and a Replica named
+            // the Primary Replica takes the role only once its lease has run out: through the
+            // shard service, a refusal then is a stale route, held as any other.
+            let named = shard.shard.replica().role == ReplicaRole::PrimaryReplica;
+            if named && !fenced(shard, primary_term) && c.shards[at].moving.is_none() {
                 takes_writes(c, at)?;
                 let appended = shard_ops::append(shard, primary_term, op_id, mutations, wait);
                 return appended.await.map_err(|e| self.failed(c, at, e));
@@ -333,7 +336,9 @@ impl Coordinator {
     /// catch-up, whose hand-over refuses the Shard's calls until a Catalog names the
     /// destination, it is held instead until nine tenths of the request deadline from `start`,
     /// so a hand-over slower than the ingest wait is waited out too (thoth-ng-yyyx.69). Safe
-    /// for a write: its Op id deduplicates it.
+    /// for a write: its Op id deduplicates it. A Primary Replica of a Collection of more than
+    /// one Replica whose Node is not reached is held as a stale route: the Leader names another
+    /// once that Node has been silent past `server.primary_replica_timeout` (section 9.3).
     pub(crate) async fn served(
         &self,
         (c, at): (&Collection, usize),
@@ -341,11 +346,15 @@ impl Coordinator {
         mut request: ShardRequest,
         start: Instant,
     ) -> Result<ShardResponse, ApiError> {
+        let unreached = |to: &To| matches!(to, To::Node(_)) && c.replicas > 1;
+        let mut lost = unreached(&to);
         let mut answer = self.send((c, at), to, &request, start).await;
         let mut held = None;
         loop {
-            let Err(ApiError::Misrouted(version)) = answer else {
-                return answer;
+            let version = match answer {
+                Err(ApiError::Misrouted(version)) => version,
+                Err(ApiError::ShardUnavailable) if lost => 0,
+                _ => return answer,
             };
             let catalog = self.route_again(&mut held, version, start).await?;
             let (identity, primary_term) = request.primary_term().expect("a Primary Replica's op");
@@ -357,6 +366,7 @@ impl Coordinator {
             }
             let (to, term) = self.primary(&catalog, c, at)?;
             *primary_term = term;
+            lost = unreached(&to);
             answer = self.send((c, at), to, &request, start).await;
         }
     }

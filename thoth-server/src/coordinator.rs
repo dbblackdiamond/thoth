@@ -40,6 +40,7 @@ mod catch_up;
 mod codebooks;
 mod delete_jobs;
 mod dropping;
+mod failover;
 mod hand_over;
 mod leases;
 mod moves;
@@ -78,6 +79,9 @@ pub const IN_SYNC_CHANGES: &str = "thoth_cluster_in_sync_changes_total";
 /// By Collection, Shard and `role`, `primary` or `secondary`, the Indexing lag of each Replica
 /// this Node holds (gauge, set at each scrape, `ShardHost::report_indexing_lag`).
 pub const REPLICA_INDEXING_LAG_SECONDS: &str = "thoth_cluster_replica_indexing_lag_seconds";
+/// On the Leader, by Collection, the changes of its Shards' Primary Replicas it made, with
+/// their `cause`, `node_down` (counter, `failover.rs`).
+pub const PRIMARY_REPLICA_CHANGES: &str = "thoth_cluster_primary_replica_changes_total";
 /// Tests only: the names of the Coordinator and of the Node holding its Shards on the
 /// in-memory network of `server.shard_ops_through_transport`.
 #[doc(hidden)]
@@ -722,6 +726,7 @@ impl Coordinator {
         self.watch_stalls();
         self.watch_lag();
         self.send_heartbeats();
+        self.watch_primary_replicas();
         let this = Arc::downgrade(self);
         // Holds the Coordinator only while it reconciles, not while a change made here holds
         // `changes`, so a Coordinator dropped meanwhile is dropped by its owner.

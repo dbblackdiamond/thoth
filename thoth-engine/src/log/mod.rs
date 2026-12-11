@@ -1526,12 +1526,6 @@ impl Shard {
         self.shared.committed().seq
     }
 
-    /// How far this Replica's search is behind its committed writes, its Indexing lag, as the
-    /// writer last measured it (ADR-0007): zero while nothing derives it.
-    pub fn indexing_lag(&self) -> Duration {
-        self.shared.throttle.lag()
-    }
-
     /// Last durable Seq: the committed Seq, unless an outside commit holds it behind (CL6).
     pub fn durable_seq(&self) -> u64 {
         self.shared.durable_seq()

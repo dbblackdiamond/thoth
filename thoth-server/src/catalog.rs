@@ -364,6 +364,22 @@ pub enum Change {
         node: Uuid,
         primary_term: u64,
     },
+    /// Node `node`, a member of the In-sync set of Shard `shard` of the active Collection `id`,
+    /// becomes its Primary Replica under the Primary term past `primary_term`, the one the
+    /// Leader read, which proposes it once the Primary Replica's Node has been silent past
+    /// `server.primary_replica_timeout` (clustering design section 9.3, CL1, CL4). The Primary
+    /// Replica it replaces leaves the set, and stays a Secondary Replica, catching up once
+    /// back. Made whatever the set's size after it, below the Collection's `min_in_sync` too.
+    /// Refused for a Shard at another Primary term, and for a Node not in the set or its
+    /// Primary Replica: a removal from the set committed first refuses it. New in 0.0.4:
+    /// proposed only for a Collection of more than one Replica, which only a cluster at level
+    /// 0.0.4 or above holds.
+    ReplacePrimaryReplica {
+        id: Uuid,
+        shard: u32,
+        node: Uuid,
+        primary_term: u64,
+    },
 }
 
 /// openraft logs a change by it.
@@ -419,6 +435,9 @@ impl Display for Change {
             Change::RemoveFromInSync {
                 id, shard, node, ..
             } => write!(f, "{node} out of the In-sync set of {id} Shard {shard}"),
+            Change::ReplacePrimaryReplica {
+                id, shard, node, ..
+            } => write!(f, "{node} the Primary Replica of {id} Shard {shard}"),
         }
     }
 }
@@ -1156,6 +1175,35 @@ impl Catalog {
                 if !s.in_sync.remove(&node) {
                     return Err(format!("{node} is not in sync for {id} Shard {shard}"));
                 }
+                c.version = version;
+            }
+            Change::ReplacePrimaryReplica {
+                id,
+                shard,
+                node,
+                primary_term,
+            } => {
+                let c = self.find(id, CollectionState::Active)?;
+                let s = (c.shards.iter_mut())
+                    .find(|s| s.shard_id == shard)
+                    .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+                if s.primary_term != primary_term {
+                    let held = s.primary_term;
+                    return Err(format!("Shard {shard} of {id} is at Primary term {held}"));
+                }
+                if s.primary_replica == Some(node) {
+                    return Err(format!(
+                        "{node} is the Primary Replica of {id} Shard {shard}"
+                    ));
+                }
+                // Any member holds every acknowledged Batch (CL2); one removed does not.
+                if !s.in_sync.contains(&node) {
+                    return Err(format!("{node} is not in sync for {id} Shard {shard}"));
+                }
+                if let Some(replaced) = s.primary_replica.replace(node) {
+                    s.in_sync.remove(&replaced);
+                }
+                s.primary_term += 1;
                 c.version = version;
             }
         }
@@ -3256,6 +3304,93 @@ mod tests {
         );
         let refused = catalog.apply(remove(others[0], 2)).unwrap_err();
         assert!(refused.contains("is not in sync"), "{refused}");
+    }
+
+    /// The Leader names another member of the In-sync set the Primary Replica under the next
+    /// Primary term by one change, which takes the one it replaces out of the set and leaves it
+    /// placed, a Secondary Replica (CL1, CL4). One naming a Node out of the set, the Primary
+    /// Replica, or read at another Primary term is refused, changing nothing: whichever of a
+    /// removal from the set and a change of Primary Replica naming the Replica removed commits
+    /// first, the other is refused, and the Shard keeps one Primary Replica.
+    #[test]
+    fn a_member_of_the_in_sync_set_replaces_the_primary_replica_by_one_change_or_is_refused() {
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: ids.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        let mut c = collection("three");
+        (c.shards, c.replicas, c.min_in_sync) = (shard_ranges(1), 3, 1);
+        catalog.apply(creating(c)).unwrap();
+        let c = catalog.collections[0].clone();
+        let s = &c.shards[0];
+        let (primary, others) = (s.primary_replica.unwrap(), s.secondary_replicas());
+        let others: Vec<Uuid> = others.collect();
+        for node in &others {
+            let version = catalog.collections[0].version;
+            let (id, shard, node, primary_term) = (c.id, 1, *node, s.primary_term);
+            let admitted = Change::InSync {
+                id,
+                shard,
+                node,
+                primary_term,
+                version,
+            };
+            catalog.apply(admitted).unwrap();
+        }
+        let term = s.primary_term;
+        let replace = |node, primary_term| Change::ReplacePrimaryReplica {
+            id: c.id,
+            shard: 1,
+            node,
+            primary_term,
+        };
+        let remove = |node, primary_term| Change::RemoveFromInSync {
+            id: c.id,
+            shard: 1,
+            node,
+            primary_term,
+        };
+        let before = catalog.clone();
+        for (change, why) in [
+            (replace(others[0], term + 1), "at Primary term"),
+            (replace(primary, term), "is the Primary Replica"),
+            (replace(Uuid::from_u128(9), term), "is not in sync"),
+        ] {
+            let refused = catalog.apply(change).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(catalog, before);
+        }
+        // The removal first: the change naming the Replica removed is refused.
+        let mut removed_first = before.clone();
+        removed_first.apply(remove(others[0], term)).unwrap();
+        let after_removal = removed_first.clone();
+        let refused = removed_first.apply(replace(others[0], term)).unwrap_err();
+        assert!(refused.contains("is not in sync"), "{refused}");
+        assert_eq!(removed_first, after_removal);
+        // The change first: the deposed Primary Replica's removal is refused.
+        let version = catalog.apply(replace(others[0], term)).unwrap();
+        let replaced = catalog.clone();
+        let refused = catalog.apply(remove(others[0], term)).unwrap_err();
+        assert!(refused.contains("at Primary term"), "{refused}");
+        assert_eq!(catalog, replaced);
+        let c = &catalog.collections[0];
+        let s = &c.shards[0];
+        assert_eq!(c.version, version);
+        assert_eq!(s.primary_replica, Some(others[0]));
+        assert_eq!(s.primary_term, term + 1);
+        assert_eq!(s.in_sync, BTreeSet::from([others[0], others[1]]));
+        assert_eq!(s.placement, before.collections[0].shards[0].placement);
+        assert!(s.secondary_replicas().any(|n| n == primary));
+        // The same change again is refused: one Primary Replica, one Primary term past it.
+        let refused = catalog.apply(replace(others[0], term)).unwrap_err();
+        assert!(refused.contains("at Primary term"), "{refused}");
     }
 
     #[test]
