@@ -3675,13 +3675,22 @@ fn an_added_replica_is_refused_changing_nothing_on_a_node_out_of_the_cluster_dra
 }
 
 /// How long an added Replica may make no progress before the Leader abandons it, in the tests
-/// of its abandonment (`server.move_stall_timeout`).
-const STALL: Duration = Duration::from_secs(2);
+/// of its abandonment (`server.move_stall_timeout`): its copy, under a loaded machine, may go
+/// 2 s without progress.
+const STALL: Duration = Duration::from_secs(5);
 
-/// [`STALL`], and a request deadline of 2 seconds.
+/// [`STALL`], [`no_failover`], and a request deadline of 2 seconds.
 fn stall(config: &mut Config) {
     config.server.move_stall_timeout = STALL;
+    no_failover(config);
     short_deadline(config);
+}
+
+/// A `server.primary_replica_timeout` of 60 s: a Node restarted, or a writer slowed by a loaded
+/// machine, keeps its Primary Replica, which stays the add's source (a change of it during the
+/// copy is not covered).
+fn no_failover(config: &mut Config) {
+    config.server.primary_replica_timeout = Duration::from_secs(60);
 }
 
 /// What a Node drops of the calls one other Node makes to it, from [`dropped`] on: its
@@ -3831,7 +3840,7 @@ fn add_cut_then_restart(source: bool, (point, nth): (&str, u64)) {
         "{} cut at {point} #{nth}",
         ["D", "the source"][source as usize]
     );
-    let mut cluster = Cluster::of(3, no_change);
+    let mut cluster = Cluster::of(3, no_failover);
     created(&cluster.nodes[0], &replicated(1, 2));
     let c = all_in_sync(&cluster);
     write(&cluster.nodes[0], 0..20);
@@ -3891,4 +3900,41 @@ fn an_added_replica_cut_at_each_step_on_its_destination_is_resumed_once_it_resta
     ] {
         add_cut_then_restart(false, (point, nth));
     }
+}
+
+/// CL4: an added Replica at its catch-up is a Secondary Replica like any other: its Primary
+/// Replica lost and replaced, it follows the new one, which admits it to the In-sync set.
+#[test]
+fn an_added_replica_catching_up_follows_a_new_primary_replica_into_the_in_sync_set() {
+    let mut cluster = Cluster::of(3, failover);
+    created(&cluster.nodes[0], &replicated(1, 2));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..20);
+    caught_up(&cluster, &c, 0..20);
+    let s = c.shards[0].clone();
+    let (primary, d) = (s.primary_replica.unwrap(), outside(&cluster, &s));
+    let other = s.secondary_replicas().next().unwrap();
+    let gates = dropped(&cluster, primary, d);
+    gates.heartbeats.store(true, Ordering::SeqCst);
+    let (status, answer) = add(&cluster.nodes[cluster.at(other)], &c, d);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    eventually("the copy is recorded", || {
+        first(&cluster)
+            .moving
+            .is_some_and(|m| m.step == MoveStep::CatchUp)
+    });
+    let at = cluster.at(primary);
+    cluster.stop(at);
+    eventually("replaced", || {
+        first(&cluster).primary_replica == Some(other)
+    });
+    let c = added(&cluster, d);
+    write(&cluster.nodes[cluster.at(other)], 20..30);
+    let s = &c.shards[0];
+    let (p, held) = (
+        replica_on(&cluster, other, &c, s),
+        replica_on(&cluster, d, &c, s),
+    );
+    // Acknowledged on every member of the In-sync set (CL2).
+    assert!(held.shard.durable_seq() >= p.shard.committed_seq());
 }
