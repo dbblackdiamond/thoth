@@ -61,6 +61,13 @@ pub enum ShardRequest {
         primary_terms: Vec<u64>,
         clauses: Clauses,
         rerank: bool,
+        /// Whether each Shard, in their order, false past its end, is read even from a
+        /// Secondary Replica past its freshness target: the least lagging, the caller having
+        /// found none within it to answer (`thoth-ng-6xc9.18`). New in 0.0.4: sent only for a
+        /// Collection of more than one Replica, which only a cluster at level 0.0.4 or above
+        /// holds; left out when empty, so every other op is encoded as before.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lagging: Vec<bool>,
     },
     /// The empty search: each Shard's random set, drawn from its seed.
     SearchRandom {
@@ -68,6 +75,9 @@ pub enum ShardRequest {
         #[serde(default)]
         primary_terms: Vec<u64>,
         top_k: usize,
+        /// As `Search`'s.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lagging: Vec<bool>,
     },
     /// The rerank of each Shard's keys, by key.
     Rerank {
@@ -650,6 +660,24 @@ fn internal(e: tokio::task::JoinError) -> ApiError {
     ApiError::Internal(e.to_string())
 }
 
+/// The Shards of a search's clauses round read here, each with its part, and each one's
+/// refusal by their order, none for those read ([`ShardService::readable`]).
+type Readable<T> = (Vec<(Arc<ShardHost>, T)>, Vec<Option<ApiError>>);
+
+/// A round's answer for each Shard it names, in their order: its refusal in `refused`, or, for
+/// each Shard read, the next of `searched` ([`ShardService::readable`]).
+fn in_place<T>(
+    refused: Vec<Option<ApiError>>,
+    searched: impl IntoIterator<Item = Result<T, ApiError>>,
+) -> Vec<Result<T, ApiError>> {
+    let mut searched = searched.into_iter();
+    let answer = |refused: Option<ApiError>| match refused {
+        Some(e) => Err(e),
+        None => searched.next().expect("one answer per Shard read"),
+    };
+    refused.into_iter().map(answer).collect()
+}
+
 async fn blocking<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, ApiError> {
@@ -761,41 +789,52 @@ impl ShardService {
 
     /// The hosted Shards of `parts`, each where this Node holds an in-sync Replica of it at the
     /// Primary term `primary_terms` gives it, in their order, 0 past its end; refused otherwise
-    /// (clustering design section 6.2). A search's clauses round (`clauses`) is served only by
-    /// a Replica that serves searches ([`Self::readable`]); its later rounds read what that
-    /// round ranked there, as this Node's own Shards do through views pinned at it, so contact
-    /// lost meanwhile fails none of them (section 9.4).
+    /// (clustering design section 6.2). A search's later rounds read what its clauses round
+    /// ranked there ([`Self::readable`]), as this Node's own Shards do through views pinned at
+    /// it, so contact lost meanwhile fails none of them (section 9.4).
     fn in_sync<T>(
         &self,
         parts: Vec<(ShardIdentity, T)>,
         primary_terms: &[u64],
-        clauses: bool,
     ) -> Result<Vec<(Arc<ShardHost>, T)>, ApiError> {
         let terms = primary_terms.iter().copied().chain(std::iter::repeat(0));
-        let shard = |identity, term| match clauses {
-            true => self.readable(identity, term),
-            false => self.placed(identity, term, holds_in_sync),
-        };
         (parts.into_iter().zip(terms))
-            .map(|((identity, part), term)| Ok((shard(identity, term)?, part)))
+            .map(|((identity, part), term)| Ok((self.placed(identity, term, holds_in_sync)?, part)))
             .collect()
     }
 
-    /// The hosted Shard `identity`, when this Node's Catalog lists it in the In-sync set at
-    /// `primary_term`, refused otherwise naming the Catalog's version, and when it serves
-    /// searches ([`serves_searches`]), refused unavailable otherwise, as a Secondary Replica out
-    /// of touch with its Primary Replica: the caller reads another Replica.
-    fn readable(
+    /// A search's clauses round's `parts` as [`Self::in_sync`] gives them, each served only by
+    /// a Replica that serves searches ([`serves_searches`]), refused unavailable otherwise, as a
+    /// Secondary Replica out of touch with its Primary Replica: the caller reads another
+    /// Replica. But a Secondary Replica past its freshness target that `lagging` does not take,
+    /// by their order, false past its end, is refused alone, naming its Indexing lag in ms
+    /// (`thoth-ng-6xc9.18`), its place in the answer kept.
+    fn readable<T>(
         &self,
-        identity: ShardIdentity,
-        primary_term: u64,
-    ) -> Result<Arc<ShardHost>, ApiError> {
-        let shard = self.placed(identity, primary_term, holds_in_sync)?;
+        parts: Vec<(ShardIdentity, T)>,
+        primary_terms: &[u64],
+        lagging: &[bool],
+    ) -> Result<Readable<T>, ApiError> {
+        let parts = self.in_sync(parts, primary_terms)?;
         let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
         let (catalog, here) = (store.snapshot(), store.id());
-        let serves = locate(&catalog, identity)
-            .is_some_and(|(c, at)| serves_searches(&c.shards[at], here, &shard));
-        serves.then_some(shard).ok_or(ApiError::ShardUnavailable)
+        let lagging = lagging.iter().copied().chain(std::iter::repeat(false));
+        let (mut read, mut refused) = (Vec::new(), Vec::new());
+        for ((shard, part), lagging) in parts.into_iter().zip(lagging) {
+            let s = locate(&catalog, shard.identity).map(|(c, at)| &c.shards[at]);
+            let serves = |lagging| s.is_some_and(|s| serves_searches(s, here, &shard, lagging));
+            if !serves(true) {
+                return Err(ApiError::ShardUnavailable);
+            }
+            if serves(lagging) {
+                read.push((shard, part));
+                refused.push(None);
+            } else {
+                let lag = shard.shard.indexing_lag().0.as_millis() as u64;
+                refused.push(Some(ApiError::PastFreshnessTarget(lag)));
+            }
+        }
+        Ok((read, refused))
     }
 
     /// Each op runs as the Coordinator runs it on its own Shards: the blocking ones off the
@@ -841,16 +880,15 @@ impl ShardService {
                 primary_terms,
                 clauses,
                 rerank,
+                lagging,
             } => {
                 let shards = shards.into_iter().map(|s| (s, ())).collect();
-                let shards: Vec<_> = (self.in_sync(shards, &primary_terms, true)?.into_iter())
-                    .map(|(s, ())| s)
-                    .collect();
+                let (shards, refused) = self.readable(shards, &primary_terms, &lagging)?;
+                let shards: Vec<_> = shards.into_iter().map(|(s, ())| s).collect();
                 let lists = blocking(move || {
                     let searched = shard_ops::search_shards(&engine, &shards, &clauses, rerank);
-                    (searched.into_iter())
-                        .map(|s| s.map(|(_, lists)| lists))
-                        .collect()
+                    let searched = searched.into_iter().map(|s| s.map(|(_, lists)| lists));
+                    in_place(refused, searched)
                 });
                 A::Search {
                     lists: lists.await?,
@@ -860,12 +898,14 @@ impl ShardService {
                 shards,
                 primary_terms,
                 top_k,
+                lagging,
             } => {
-                let shards = self.in_sync(shards, &primary_terms, true)?;
+                let (shards, refused) = self.readable(shards, &primary_terms, &lagging)?;
                 let lists = blocking(move || {
-                    engine.search_each(shards, |(shard, seed)| {
+                    let searched = engine.search_each(shards, |(shard, seed)| {
                         shard_ops::search_random(shard, *seed, top_k).map(|(_, lists)| lists)
-                    })
+                    });
+                    in_place(refused, searched)
                 });
                 A::Search {
                     lists: lists.await?,
@@ -876,7 +916,7 @@ impl ShardService {
                 keys,
                 primary_terms,
             } => {
-                let parts = self.in_sync(keys, &primary_terms, false)?;
+                let parts = self.in_sync(keys, &primary_terms)?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rerank_by_key(shard, clauses.clone(), keys.clone())
@@ -889,7 +929,7 @@ impl ShardService {
                 keys,
                 primary_terms,
             } => {
-                let parts = self.in_sync(keys, &primary_terms, false)?;
+                let parts = self.in_sync(keys, &primary_terms)?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rescore_by_key(shard, clauses.clone(), keys.clone())
@@ -903,7 +943,7 @@ impl ShardService {
                 without_vectors,
             } => {
                 // Each Shard's part at once, as the Coordinator reads its own Shards'.
-                let reads: Vec<_> = (self.in_sync(keys, &primary_terms, false)?.into_iter())
+                let reads: Vec<_> = (self.in_sync(keys, &primary_terms)?.into_iter())
                     .map(|(shard, keys)| {
                         tokio::task::spawn_blocking(move || {
                             let read = thoth_engine::fs::for_search(|| {
@@ -1287,6 +1327,7 @@ impl ShardClient {
         &self,
         shards: Vec<ShardIdentity>,
         primary_terms: Vec<u64>,
+        lagging: Vec<bool>,
         clauses: Clauses,
         rerank: bool,
     ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
@@ -1296,6 +1337,7 @@ impl ShardClient {
             primary_terms,
             clauses,
             rerank,
+            lagging,
         };
         match self.call(&request).await? {
             ShardResponse::Search { lists } => each(asked, lists),
@@ -1307,6 +1349,7 @@ impl ShardClient {
         &self,
         shards: Vec<(ShardIdentity, u64)>,
         primary_terms: Vec<u64>,
+        lagging: Vec<bool>,
         top_k: usize,
     ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
         let asked = shards.len();
@@ -1314,6 +1357,7 @@ impl ShardClient {
             shards,
             primary_terms,
             top_k,
+            lagging,
         };
         match self.call(&request).await? {
             ShardResponse::Search { lists } => each(asked, lists),
@@ -1539,11 +1583,13 @@ mod tests {
                 primary_terms: vec![3, 0],
                 clauses: clauses(),
                 rerank: false,
+                lagging: vec![false, true],
             },
             ShardRequest::SearchRandom {
                 shards: vec![(shard(), 42)],
                 primary_terms: vec![3],
                 top_k: 10,
+                lagging: Vec::new(),
             },
             ShardRequest::Rerank {
                 clauses: clauses(),
@@ -1749,6 +1795,7 @@ mod tests {
             shards: vec![(shard(), 1), (other, 2)],
             primary_terms: Vec::new(),
             top_k: 1,
+            lagging: Vec::new(),
         };
         assert_eq!(random.named(), [shard(), other]);
         let fetch = ShardRequest::Fetch {

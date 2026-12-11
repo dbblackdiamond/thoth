@@ -41,11 +41,21 @@ pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
 /// Whether `shard`, the Replica of Shard `s` on Node `node` as its Catalog places it, serves a
 /// search now (clustering design section 9.4): a member of the In-sync set; a Secondary Replica
 /// only while in touch with its Primary Replica ([`ShardHost::hears_primary`]), since one cut off
-/// from it hears of no removal from the set (`thoth-ng-6xc9.5`). Read where this Node picks its
-/// own Replica for a search ([`Coordinator::search_replica`]) and where it serves another Node's
-/// round (`ShardService::readable`).
-pub(crate) fn serves_searches(s: &ShardRange, node: Uuid, shard: &ShardHost) -> bool {
-    holds_in_sync(s, node) && (holds_primary(s, node) || shard.hears_primary())
+/// from it hears of no removal from the set (`thoth-ng-6xc9.5`), and, unless the search takes
+/// one `lagging`, while its Indexing lag has not passed `search.freshness_target` since it was
+/// last below `search.freshness_resume` (`Shard::indexing_lag`, `thoth-ng-6xc9.18`): the Primary
+/// Replica's throttle bounds its own. Read where this Node picks its own Replica for a search
+/// ([`Coordinator::search_replica`]) and where it serves another Node's round
+/// (`ShardService::readable`).
+pub(crate) fn serves_searches(
+    s: &ShardRange,
+    node: Uuid,
+    shard: &ShardHost,
+    lagging: bool,
+) -> bool {
+    holds_in_sync(s, node)
+        && (holds_primary(s, node)
+            || shard.hears_primary() && (lagging || !shard.shard.indexing_lag().1))
 }
 
 /// The Nodes a search goes to, each with the positions of the Shards it answers for: `None` is
@@ -175,24 +185,30 @@ impl Coordinator {
     /// page's token `named` ([`replica_name`]), so that its pages read the Replicas that ranked
     /// its first; otherwise this Node; otherwise one drawn by `seed`, random for each search, so
     /// that the searches of a Node holding no Replica of the Shard spread evenly over its
-    /// in-sync Replicas with no state kept, where the lowest Node id would take them all. None
-    /// when no member is left.
+    /// in-sync Replicas with no state kept, where the lowest Node id would take them all. With
+    /// none left, the least lagging of the Secondary Replicas past their freshness target
+    /// (`thoth-ng-6xc9.18`), as `lagging` gives each that refused this search by its Indexing
+    /// lag in ms, and this Node's, read here, if it is one not `tried`: the Shard is read
+    /// behind rather than left out, as while its Primary Replica is lost. Each with whether it
+    /// is one such. None when none is left.
     pub(super) fn search_replica(
         &self,
         c: &Collection,
         at: usize,
         (named, tried, seed): (Option<u32>, &BTreeSet<(usize, Uuid)>, u64),
-    ) -> Option<Uuid> {
+        lagging: &BTreeMap<(usize, Uuid), u64>,
+    ) -> Option<(Uuid, bool)> {
         let (s, here) = (&c.shards[at], self.node_id());
-        let serves_here = || {
-            let shard = self.service.shard(c.identity(at));
-            shard.is_ok_and(|shard| serves_searches(s, here, &shard))
+        let shard = self.service.shard(c.identity(at)).ok();
+        let serves_here = |lagging| {
+            let serves = |shard: &Arc<ShardHost>| serves_searches(s, here, shard, lagging);
+            !tried.contains(&(at, here)) && shard.as_ref().is_some_and(serves)
         };
         let members: Vec<Uuid> = (s.in_sync.iter().copied())
-            .filter(|n| !tried.contains(&(at, *n)) && (*n != here || serves_here()))
+            .filter(|n| !tried.contains(&(at, *n)) && (*n != here || serves_here(false)))
             .collect();
         let named = named.and_then(|named| members.iter().find(|n| replica_name(**n) == named));
-        match (named, members.contains(&here)) {
+        let fresh = match (named, members.contains(&here)) {
             (Some(named), _) => Some(*named),
             (None, true) => Some(here),
             (None, false) if members.is_empty() => None,
@@ -200,7 +216,18 @@ impl Coordinator {
                 let drawn = seed.wrapping_add(at as u64) % members.len() as u64;
                 Some(members[drawn as usize])
             }
+        };
+        if let Some(fresh) = fresh {
+            return Some((fresh, false));
         }
+        let lag = |shard: &Arc<ShardHost>| shard.shard.indexing_lag().0.as_millis() as u64;
+        let local = (shard.as_ref().filter(|_| serves_here(true))).map(|s| (lag(s), here));
+        let refused = lagging.iter().filter(|((of, _), _)| *of == at);
+        let least = refused
+            .map(|((_, node), lag)| (*lag, *node))
+            .chain(local)
+            .min();
+        least.map(|(_, node)| (node, true))
     }
 
     /// The Nodes a search sends its Shards `ats` to, in order, as `catalog` places them, each to
@@ -749,7 +776,8 @@ mod tests {
         c.shards[2].in_sync.clear();
         let tried = BTreeSet::new();
         let read: Vec<_> = (0..3)
-            .map(|at| node.search_replica(&c, at, (None, &tried, 0)))
+            .map(|at| node.search_replica(&c, at, (None, &tried, 0), &BTreeMap::new()))
+            .map(|read| read.map(|(node, _)| node))
             .collect();
         let route = |partial| node.search_route(&catalog, (&[0, 1, 2], &read), partial);
         assert_eq!(route(false).err(), Some(ApiError::ShardUnavailable));

@@ -57,11 +57,13 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
 }
 
 /// Every series in the Prometheus text format. The voters down are counted at each scrape:
-/// liveness is in the Leader's memory only.
+/// liveness is in the Leader's memory only; and so are the Replicas' Indexing lags, which
+/// their writers measure.
 fn metrics(telemetry: &Telemetry, started: &Started) -> impl IntoResponse {
     if let Some(c) = started.get() {
         let down = c.voters_down() as f64;
         telemetry.in_scope(|| ::metrics::gauge!(VOTERS_DOWN).set(down));
+        c.report_indexing_lags();
     }
     let text = telemetry.snapshot().prometheus();
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], text)

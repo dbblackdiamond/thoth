@@ -2,7 +2,7 @@
 //! (`thoth-bench/src/soak.rs`), which keeps its own copy.
 use crate::catalog::FieldDecl;
 use crate::codec::Codec;
-use crate::coordinator::SHARD_OPEN;
+use crate::coordinator::{REPLICA_INDEXING_LAG_SECONDS, SHARD_OPEN};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -12,6 +12,7 @@ use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Engine, LogError, Shard, ShardIdentity};
+use thoth_engine::manifest::ReplicaRole;
 use thoth_engine::schema::{IndexState, Schema, SchemaChange};
 use thoth_engine::search::{IndexDefinition, IndexKind, Searcher};
 use thoth_engine::vector::{VectorDefinition, VectorIndex};
@@ -19,7 +20,7 @@ use thoth_engine::vector::{VectorDefinition, VectorIndex};
 /// One Shard with its Searcher, vector indexes and derived worker.
 pub struct ShardHost {
     /// Declared first: dropped before the Shard.
-    _worker: DerivedWorker,
+    worker: DerivedWorker,
     pub identity: ShardIdentity,
     pub shard: Shard,
     pub searcher: Searcher,
@@ -32,12 +33,29 @@ pub struct ShardHost {
     /// it sent the last ask its Primary Replica answered, `server.replica_lag_timeout`
     /// (`coordinator/replicas.rs`); none before the first answer.
     in_touch_until: Mutex<Option<Instant>>,
+    /// Its Indexing lag series as the Primary Replica and as a Secondary Replica
+    /// ([`Self::report_indexing_lag`]); both 0 once closed.
+    indexing_lag: [metrics::Gauge; 2],
 }
 
 /// The `thoth_api_shard_open` series of the Shard `identity`.
 pub(crate) fn shard_open_gauge(identity: ShardIdentity) -> metrics::Gauge {
     let collection = uuid::Uuid::from_u128(identity.collection_id).to_string();
     metrics::gauge!(SHARD_OPEN, "collection" => collection, "shard" => identity.label())
+}
+
+/// The `thoth_cluster_replica_indexing_lag_seconds` series of the Replica of Shard `identity`,
+/// as the Primary Replica and as a Secondary Replica.
+fn indexing_lag_gauges(identity: ShardIdentity) -> [metrics::Gauge; 2] {
+    let collection = uuid::Uuid::from_u128(identity.collection_id).to_string();
+    ["primary", "secondary"].map(|role| {
+        let labels = [
+            ("collection", collection.clone()),
+            ("shard", identity.label()),
+            ("role", role.to_owned()),
+        ];
+        metrics::gauge!(REPLICA_INDEXING_LAG_SECONDS, &labels)
+    })
 }
 
 /// The changes that bring `schema` into line with the Collection: `fields` are its active
@@ -128,14 +146,35 @@ impl ShardHost {
         let open = shard_open_gauge(identity);
         open.set(1.0);
         Ok(Self {
-            _worker: DerivedWorker::start(deriver, config),
+            worker: DerivedWorker::start(deriver, config),
             identity,
             shard,
             searcher,
             vectors: Mutex::new(vectors),
             open,
             in_touch_until: Mutex::new(None),
+            indexing_lag: indexing_lag_gauges(identity),
         })
+    }
+
+    /// Sets its Indexing lag series for the role it holds, the other role's at 0 (clustering
+    /// design section 9.4, `thoth-ng-6xc9.18`): a Node too small for the Segments it builds
+    /// shows in its Secondary Replicas', whose lag no throttle bounds.
+    pub(crate) fn report_indexing_lag(&self) {
+        let secondary = self.shard.replica().role == ReplicaRole::SecondaryReplica;
+        let lag = self.shard.indexing_lag().0.as_secs_f64();
+        self.indexing_lag[usize::from(secondary)].set(lag);
+        self.indexing_lag[usize::from(!secondary)].set(0.0);
+    }
+
+    /// Tests only: holds its Segment builds back, or lets them go on again, so that its
+    /// Indexing lag grows as a Node building slowly lets it.
+    #[doc(hidden)]
+    pub fn hold_builds(&self, held: bool) {
+        match held {
+            true => self.worker.pause(),
+            false => self.worker.resume(),
+        }
     }
 
     /// The Shard failed, or its Schema is not in line with the catalog: it no longer serves.
@@ -212,6 +251,7 @@ impl Drop for ShardHost {
     /// Closed: by a drop, or as the Server stops.
     fn drop(&mut self) {
         self.open.set(0.0);
+        self.indexing_lag.iter().for_each(|lag| lag.set(0.0));
     }
 }
 

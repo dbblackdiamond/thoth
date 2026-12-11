@@ -672,7 +672,9 @@ fn applied_0_0_4() -> Applied {
 }
 
 /// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log,
-/// and a Node's heartbeat to another, renewing the leases its Secondary Replicas grant there.
+/// a Node's heartbeat to another, renewing the leases its Secondary Replicas grant there, and a
+/// search's clauses round that reads a Shard from a Secondary Replica past its freshness
+/// target, and its empty search's.
 fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
     vec![
         Call::ShardOp(ShardRequest::ShipReplica {
@@ -687,6 +689,19 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
             node: node(2),
             stamp: 1_733_900_000_000,
             shards: vec![shard(1), shard(2)],
+        }),
+        Call::ShardOp(ShardRequest::Search {
+            shards: vec![shard(1), shard(2)],
+            primary_terms: vec![3, 0],
+            clauses: clauses(),
+            rerank: false,
+            lagging: vec![false, true],
+        }),
+        Call::ShardOp(ShardRequest::SearchRandom {
+            shards: vec![(shard(2), 42)],
+            primary_terms: vec![3],
+            top_k: 10,
+            lagging: vec![true],
         }),
     ]
 }
@@ -713,6 +728,11 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
         Err(ApiError::NoLease(
             "Shard 2 of `replicated`: its Primary Replica holds no lease from every Replica of its In-sync set, so it answers no get: retry shortly".into(),
         )),
+        // A search's round's Shard refused by a Secondary Replica past its freshness target,
+        // naming its Indexing lag in ms.
+        Ok(ShardResponse::Search {
+            lists: vec![Err(ApiError::PastFreshnessTarget(31_250))],
+        }),
     ]
 }
 
@@ -1008,11 +1028,13 @@ fn shard_requests() -> Vec<Call<ShardRequest>> {
             primary_terms: vec![3, 0],
             clauses: clauses(),
             rerank: true,
+            lagging: Vec::new(),
         },
         ShardRequest::SearchRandom {
             shards: vec![(shard(1), 42)],
             primary_terms: vec![3],
             top_k: 10,
+            lagging: Vec::new(),
         },
         ShardRequest::Rerank {
             clauses: clauses(),
@@ -1585,7 +1607,8 @@ fn a_catalog_of_collections_of_one_replica_encodes_as_0_0_3_wrote_it() {
 
 /// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log, and
 /// its answer, which carries the Primary term; a write's refusal for too few Replicas in sync;
-/// a heartbeat and its answer; and a get's refusal for want of a lease.
+/// a heartbeat and its answer; a get's refusal for want of a lease; and a search's clauses
+/// round reading a Secondary Replica past its freshness target, and its refusal by one.
 #[test]
 fn a_0_0_4_shard_op_and_its_answer_still_decode() {
     let (fixtures, write) = (fixtures(FIXTURES_0_0_4), writing_0_0_4());
