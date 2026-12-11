@@ -355,6 +355,7 @@ fn shards() -> Vec<ShardRange> {
                 source: node(1),
                 destination: node(2),
                 step,
+                adds: false,
             });
         }
     }
@@ -552,8 +553,8 @@ fn replicated() -> Collection {
 }
 
 /// What 0.0.4 adds to the Catalog changes: fields, `replicas` and `min_in_sync`, in a create,
-/// a Secondary Replica's admission to its Shard's In-sync set and its removal from it, and the
-/// change of a Shard's Primary Replica.
+/// a Secondary Replica's admission to its Shard's In-sync set and its removal from it, the
+/// change of a Shard's Primary Replica, and the add of a Replica.
 fn changes_0_0_4() -> Vec<Change> {
     vec![
         Change::Create {
@@ -578,6 +579,11 @@ fn changes_0_0_4() -> Vec<Change> {
             shard: 2,
             node: node(4),
             primary_term: 1,
+        },
+        Change::AddReplica {
+            id: collection_id(3),
+            shard: 2,
+            node: node(3),
         },
     ]
 }
@@ -612,7 +618,8 @@ fn every_change_has_a_fixture(change: &Change) {
         // In [`changes_0_0_4`].
         Change::InSync { .. }
         | Change::RemoveFromInSync { .. }
-        | Change::ReplacePrimaryReplica { .. } => {}
+        | Change::ReplacePrimaryReplica { .. }
+        | Change::AddReplica { .. } => {}
     }
 }
 
@@ -674,7 +681,17 @@ fn applied_0_0_4() -> Applied {
         node.addr.release = Some("0.0.4".into());
     }
     (catalog.level, catalog.version) = (Some(Level(0, 0, 4)), 41);
-    catalog.collections.push(replicated());
+    // Its second Shard adds a Replica on Node 3, copied.
+    let mut c = replicated();
+    c.shards[1].placement.insert(node(3));
+    c.shards[1].moving = Some(Move {
+        id: 40,
+        source: node(1),
+        destination: node(3),
+        step: MoveStep::CatchUp,
+        adds: true,
+    });
+    catalog.collections.push(c);
     Applied {
         last: Some(log_id(5, 70)),
         catalog: Arc::new(catalog),
@@ -1597,7 +1614,8 @@ fn v0_0_2_s_manifest_file_still_reads_and_is_written_the_same() {
 }
 
 /// What 0.0.4 adds to a data directory's cluster files: a create of a Collection of three
-/// Replicas, in a `raft-log`, and a Catalog holding one, in a `raft-snapshot`.
+/// Replicas, in a `raft-log`, and a Catalog holding one, a Replica being added to a Shard of
+/// it, in a `raft-snapshot`.
 #[test]
 fn a_0_0_4_data_directory_s_cluster_files_still_read() {
     let (fixtures, write) = (fixtures(FIXTURES_0_0_4), writing_0_0_4());
