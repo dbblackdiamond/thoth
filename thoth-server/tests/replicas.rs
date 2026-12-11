@@ -2668,6 +2668,205 @@ fn a_partial_search_leaves_a_shard_out_only_when_none_of_its_in_sync_replicas_an
         .all(|shard| *shard != s.shard_id));
 }
 
+// A Replica lost after the clauses round (clustering design section 9.4, thoth-ng-6xc9.42).
+
+/// No Replica cut off falls out of touch while the test searches, and a Codebook of four lists
+/// is trained once the Shards hold 16 vectors, so a vector search of several Shards reranks.
+fn coded(config: &mut Config) {
+    config.server.replica_lag_timeout = Duration::from_secs(60);
+    let v = &mut config.engine.vector;
+    (v.ivf_list_count, v.max_ivf_lists, v.nprobe) = (4, 4, 4);
+    v.training_sample_vectors = 16;
+}
+
+/// The search rounds `seen` holds, in order; it holds none from then on.
+fn rounds(seen: &Mutex<Vec<String>>) -> Vec<String> {
+    let rounds = ["Search", "SearchRandom", "Rerank", "Rescore", "Fetch"];
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    (seen.into_iter())
+        .filter(|op| rounds.contains(&op.as_str()))
+        .collect()
+}
+
+/// A search through a Node holding no Replica of a Shard, whose Replica's Node is cut off from
+/// every other Node as the round `op` reaches it, after it answered the clauses round: the
+/// search reads the Shard again on its other in-sync Replica, from the clauses round, and
+/// answers every Shard within nine tenths of the request deadline, its page ranked as one read
+/// there from the start, as its token, naming that Replica, reads it; with `allow_partial`
+/// too. Both Replicas lost so, the Shard is left out of a partial search, and a search without
+/// the flag answers 503.
+fn a_shard_whose_replica_is_lost_at(op: &'static str, request: Value) {
+    let cluster = Cluster::of(3, coded);
+    let mut decl: Value = serde_json::from_str(&replicated(2, 2)).unwrap();
+    decl["fields"]["tokens"] =
+        json!({ "multi_vector": { "dims": 2, "metric": "inner_product", "max_vectors": 2 } });
+    created(&cluster.nodes[0], &decl.to_string());
+    let c = all_in_sync(&cluster);
+    let documents: Vec<Value> = (0..40)
+        .map(|i| {
+            let mut document = batch_article(i);
+            document["vectors"]["tokens"] = json!([[1.0, i as f64 / 8.0], [(i % 3) as f64, 1.0]]);
+            document
+        })
+        .collect();
+    let path = format!("{COLLECTIONS}/articles/documents");
+    let body = json!({ "documents": documents }).to_string();
+    let (status, written) = runtime().block_on(call(&cluster.nodes[0].api, "POST", &path, &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    caught_up(&cluster, &c, 0..40);
+    indexed(&cluster, &c, 0..40);
+    eventually("every Replica's Segments coded", || {
+        let catalog = cluster.same();
+        let c = catalog.collection(1, "articles").unwrap();
+        let Some(version) = c.codebooks.values().next().map(|named| named.version) else {
+            return false;
+        };
+        let mut replicas = (cluster.nodes.iter()).flat_map(|n| n.coordinator.replicas(c.id));
+        replicas.all(|r| {
+            let view = r.shard.search_view();
+            let m = view.manifest();
+            (m.segments.iter()).all(|segment| {
+                let coded = |i| m.codebook_of(i).is_some_and(|cb| cb.version == version);
+                segment.indexes.iter().any(coded)
+            })
+        })
+    });
+    // The Shard `at` the Node `x` holds no Replica of, read on the two others; `x` holds the
+    // other Shard, read there.
+    let ids: Vec<Uuid> = cluster.nodes.iter().map(Node::id).collect();
+    let (at, x) = (0..2)
+        .find_map(|at| {
+            let x = (0..3).find(|x| !c.shards[at].placement.contains(&ids[*x]));
+            x.map(|x| (at, x))
+        })
+        .unwrap();
+    let held = (c.shards.iter()).filter(|s| s.placement.contains(&ids[x]));
+    assert_eq!(held.count(), 1, "{c:?}");
+    let shard = json!(c.shards[at].shard_id);
+    // Each Node holding the Shard cuts itself off as `op` reaches it while `lose` counts more
+    // to lose, its answer lost.
+    let (lose, cut) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    for holder in (0..3).filter(|n| *n != x) {
+        let (lose, cut, network) = (lose.clone(), cut.clone(), cluster.network.clone());
+        let address = cluster.nodes[holder].address();
+        let others: Vec<String> = (cluster.nodes.iter())
+            .map(Node::address)
+            .filter(|a| *a != address)
+            .collect();
+        cluster
+            .network
+            .wrap(&address.clone(), move |inner| -> Handler {
+                Arc::new(move |request: Vec<u8>| {
+                    let take = |n: usize| n.checked_sub(1);
+                    let lost = call_name(&request).as_deref() == Some(op)
+                        && (lose.try_update(Ordering::SeqCst, Ordering::SeqCst, take)).is_ok();
+                    if !lost {
+                        return inner(request);
+                    }
+                    for other in &others {
+                        network.partition(&address, other);
+                    }
+                    cut.lock().unwrap().push(holder);
+                    Box::pin(async { Vec::new() })
+                })
+            });
+    }
+    let seen = ops(&cluster);
+    let nine_tenths = Config::default().server.request_deadline * 9 / 10;
+    let through = |request: &Value| {
+        let started = Instant::now();
+        let answer = search(&cluster.nodes[x], request);
+        cluster.network.heal();
+        assert!(started.elapsed() < nine_tenths, "{:?}", started.elapsed());
+        answer
+    };
+    let of_shard = |found: &Value| {
+        let hits = found["hits"].as_array().unwrap().iter();
+        hits.filter(|h| h["shard"] == shard).count()
+    };
+    let mut partial = request.clone();
+    partial["allow_partial"] = json!(true);
+    for request in [&request, &partial] {
+        seen.iter().for_each(|s| drop(rounds(s)));
+        lose.store(1, Ordering::SeqCst);
+        let (status, found) = through(request);
+        assert_eq!(status, StatusCode::OK, "{request}: {found}");
+        let hits = found["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 30, "{request}: {found}");
+        assert!(of_shard(&found) > 0, "{request}: {found}");
+        if request["allow_partial"] == true {
+            assert_eq!(found["partial"], false, "{found}");
+            let whole = json!({ "shards_answered": 2, "shards_total": 2 });
+            assert_eq!(found["coverage"], whole, "{found}");
+        }
+        // Every round of the Shard read again on the other Replica, from its clauses round.
+        let lost = std::mem::take(&mut *cut.lock().unwrap());
+        let &[lost] = &lost[..] else {
+            panic!("{lost:?}")
+        };
+        let other = (0..3).find(|n| ![x, lost].contains(n)).unwrap();
+        assert_eq!(rounds(&seen[lost]), ["Search", op], "{request}");
+        assert_eq!(rounds(&seen[other])[..2], ["Search", op], "{request}");
+        let token = found["pagination_token"].as_str().unwrap();
+        assert_eq!(named(&json!(token), &ids)[at], Some(ids[other]), "{token}");
+        // Ranked as the page that read it there from the start: the same request at position
+        // 0 of the token, which reads the Replicas it names.
+        let mut from_start = request.clone();
+        from_start["pagination_token"] = json!(format!("{}00000000{}", &token[..16], &token[24..]));
+        let (status, first) = through(&from_start);
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["hits"], found["hits"], "{request}");
+        assert_eq!(taken(&seen[lost]), 0, "{request}");
+        assert_eq!(first["pagination_token"], found["pagination_token"]);
+    }
+    // Neither Replica answers the round: the Shard left out, or 503.
+    lose.store(2, Ordering::SeqCst);
+    let (status, found) = through(&partial);
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["partial"], true, "{found}");
+    let coverage = json!({ "shards_answered": 1, "shards_total": 2 });
+    assert_eq!(found["coverage"], coverage, "{found}");
+    assert_eq!(of_shard(&found), 0, "{found}");
+    lose.store(2, Ordering::SeqCst);
+    let (status, failed) = through(&request);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    assert_eq!(failed["error"]["code"], "shard_unavailable", "{failed}");
+    assert_eq!(cut.lock().unwrap().len(), 4);
+}
+
+/// [`a_shard_whose_replica_is_lost_at`] the rerank of a vector search of two Shards.
+#[test]
+fn a_shard_whose_replica_is_lost_at_the_rerank_is_read_again_on_another_in_sync_replica() {
+    let near =
+        json!({ "field": "embedding", "values": [0.5, -1.0, 0.25, 2.0, 0.0, 1.5, -0.125, 7.0] });
+    a_shard_whose_replica_is_lost_at(
+        "Rerank",
+        json!({ "vector": near, "top_k": 40, "page_size": 30 }),
+    );
+}
+
+/// [`a_shard_whose_replica_is_lost_at`] the rescore of a text search's window by MaxSim.
+#[test]
+fn a_shard_whose_replica_is_lost_at_the_rescore_is_read_again_on_another_in_sync_replica() {
+    let rescore = json!({ "field": "tokens", "query_vectors": [[1.0, 0.5]], "window": 40 });
+    a_shard_whose_replica_is_lost_at(
+        "Rescore",
+        json!({ "text": { "query": "search" }, "rescore": rescore, "top_k": 40, "page_size": 30 }),
+    );
+}
+
+/// [`a_shard_whose_replica_is_lost_at`] the fetch of a text search's page.
+#[test]
+fn a_shard_whose_replica_is_lost_at_the_fetch_is_read_again_on_another_in_sync_replica() {
+    a_shard_whose_replica_is_lost_at(
+        "Fetch",
+        json!({ "text": { "query": "search" }, "top_k": 40, "page_size": 30 }),
+    );
+}
+
 // Searches within a Replica's freshness target (clustering design section 9.4, thoth-ng-6xc9.18).
 
 /// The `search.freshness_target` of the tests of a Secondary Replica's Indexing lag...
@@ -2780,7 +2979,8 @@ fn a_secondary_replica_past_its_freshness_target_serves_no_search_until_back_und
 /// its Primary Replica is lost, the in-sync Replica with the least Indexing lag answers them,
 /// whichever Node takes them, rather than the Shard being left out: three Replicas over four
 /// Nodes, the Primary Replica refusing every clauses round and both Secondary Replicas past
-/// their target, one further behind. Once the Primary Replica answers again, it reads it.
+/// their target, one further behind; the less lagging lost at the fetch, the other. Once the
+/// Primary Replica answers again, it reads it.
 #[test]
 fn with_no_replica_within_its_freshness_target_answering_the_least_lagging_one_answers() {
     let cluster = Cluster::of(4, freshness);
@@ -2841,6 +3041,28 @@ fn with_no_replica_within_its_freshness_target_answering_the_least_lagging_one_a
     assert_eq!(status, StatusCode::OK, "{found}");
     assert_eq!(found["partial"], false, "{found}");
     assert_eq!(found["hits"].as_array().unwrap().len(), 25, "{found}");
+    // `less` refusing its next fetch unavailable, the search reads the Shard again on `more`,
+    // not on `less` once more (thoth-ng-6xc9.42).
+    let fetches = Arc::new(AtomicUsize::new(1));
+    let unanswered = Arc::clone(&fetches);
+    cluster
+        .network
+        .wrap(&cluster.nodes[less].address(), move |inner| -> Handler {
+            Arc::new(move |request: Vec<u8>| {
+                let take = |n: usize| n.checked_sub(1);
+                let refused = call_name(&request).as_deref() == Some("Fetch")
+                    && (unanswered.try_update(Ordering::SeqCst, Ordering::SeqCst, take)).is_ok();
+                if !refused {
+                    return inner(request);
+                }
+                let mut refusal = Vec::new();
+                let unavailable = Err::<(), _>(ApiError::ShardUnavailable);
+                ciborium::into_writer(&unavailable, &mut refusal).unwrap();
+                Box::pin(async move { refusal })
+            })
+        });
+    finds_all(&cluster.nodes[neither], 20, "`less` lost at the fetch");
+    assert_eq!(fetches.load(Ordering::SeqCst), 0);
     lost.store(false, Ordering::SeqCst);
     for _ in 0..10 {
         finds_all(&cluster.nodes[neither], 30, "read on the Primary Replica");
