@@ -12,7 +12,7 @@ use axum::Router;
 use common::*;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ use thoth_server::coordinator::{
     REPLICA_INDEXING_LAG_SECONDS, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS,
 };
 use thoth_server::host::ShardHost;
-use thoth_server::shard_service::{ShardRequest, ShardResponse};
+use thoth_server::shard_service::{ShardClient, ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -2259,6 +2259,280 @@ fn a_delete_job_under_way_completes_once_across_a_change_of_primary_replica() {
         assert!(gone == (i < 10), "{pk}: {got}");
         assert!(gone || status == StatusCode::OK, "{pk}: {got}");
     }
+}
+
+/// The directory of the Replica of Shard `s` of `c` on the Node at `at` of `cluster`.
+fn shard_dir(cluster: &Cluster, at: usize, c: &Collection, s: &ShardRange) -> PathBuf {
+    let collections = cluster.dirs[at].path().join("collections");
+    (collections.join(c.id.to_string())).join(format!("shard-{}", s.shard_id))
+}
+
+/// The Shard of `c` at `at` as the Node at `node` of `cluster` reads it, once its Primary
+/// term is past `primary_term`.
+fn named_past(cluster: &Cluster, node: usize, at: usize, primary_term: u64) -> ShardRange {
+    let read = || cluster.nodes[node].coordinator.catalog();
+    let shard = || read().collection(1, "articles").unwrap().shards[at].clone();
+    eventually("another Primary Replica named", || {
+        shard().primary_term > primary_term
+    });
+    shard()
+}
+
+/// Ends [`FaultFs::hold`] as it goes, so that a test failing while a disk is held ends too:
+/// its cluster's drop would wait on the writer held.
+struct Released(Arc<FaultFs>);
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// CL4 (thoth-ng-6xc9.49): a Primary Replica whose writer stalls on a Node that is up, its disk
+/// hung under a write, is replaced within `server.primary_replica_timeout` by the in-sync
+/// Replica, under the next Primary term, by one change its own Node makes and counts with its
+/// cause; that Node stays in the cluster and routes writes to the new one. No acknowledged write
+/// is lost. Its disk back, the stuck Replica follows the new Primary Replica as a Secondary
+/// Replica, cuts back the write it took, never acknowledged, and enters the In-sync set again;
+/// no change of Primary Replica follows.
+#[test]
+fn a_primary_replica_whose_writer_stalls_on_a_node_that_is_up_is_replaced_and_follows_once_it_answers(
+) {
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        short_deadline(config);
+    }
+    let cluster = Cluster::of(2, timeouts);
+    created(&cluster.nodes[0], &replicated(2, 2));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..20);
+    caught_up(&cluster, &c, 0..20);
+    let (c, at) = led_by(&cluster, 1);
+    let s = c.shards[at].clone();
+    let (old, new) = (cluster.nodes[1].id(), cluster.nodes[0].id());
+    let timeout = cluster.nodes[1]
+        .coordinator
+        .settings()
+        .primary_replica_timeout;
+    let _released = Released(Arc::clone(&cluster.faults[1]));
+    cluster.faults[1].hold(&shard_dir(&cluster, 1, &c, &s));
+    let (i, api, stalled) = (
+        doc_on(&c, at, 100),
+        cluster.nodes[1].api.clone(),
+        Instant::now(),
+    );
+    let first = std::thread::spawn(move || put_as(&api, i, "held"));
+    let replaced = named_past(&cluster, 1, at, s.primary_term);
+    let named_in = stalled.elapsed();
+    println!("another Primary Replica named {named_in:?} after the writer stalled");
+    assert!(named_in < timeout, "{named_in:?}");
+    assert_eq!(replaced.primary_replica, Some(new));
+    assert_eq!(replaced.primary_term, s.primary_term + 1);
+    assert_eq!(replaced.in_sync, BTreeSet::from([new]));
+    assert_eq!(replaced.placement, s.placement);
+    eventually("the change counted", || {
+        primary_replica_changes(&c, "writer_stalled") == 1
+    });
+    assert_eq!(primary_replica_changes(&c, "node_down"), 0);
+    assert!(cluster.same().nodes.contains_key(&old));
+    // Writes are taken again, through the stuck Replica's Node too, each refused retryably
+    // until then.
+    let j = doc_on(&c, at, i + 1);
+    loop {
+        let (status, headers, answer) = put_as(&cluster.nodes[1].api, j, "after");
+        if status == StatusCode::OK {
+            break;
+        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(headers["retry-after"], "1");
+        assert!(stalled.elapsed() < FAILOVER_TARGET, "{answer}");
+    }
+    println!(
+        "writes taken again {:?} after the writer stalled",
+        stalled.elapsed()
+    );
+    let (status, _, late) = first.join().unwrap();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{late}");
+    let on_shard = (0..20).filter(|k| c.shard_of(format!("doc-{k}").as_bytes()) == at);
+    for k in on_shard {
+        let (status, _, got) = get(&cluster.nodes[0].api, &format!("doc-{k}"));
+        assert_eq!(status, StatusCode::OK, "doc-{k}: {got}");
+    }
+    // Its disk back, the stuck Replica follows the new Primary Replica and enters the set.
+    cluster.faults[1].release();
+    let c = all_in_sync(&cluster);
+    let s = &c.shards[at];
+    assert_eq!(s.primary_replica, Some(new));
+    assert_eq!(s.primary_term, replaced.primary_term);
+    let (status, _, retried) = put_as(&cluster.nodes[0].api, i, "held");
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    caught_up(&cluster, &c, 0..20);
+    let back = replica_on(&cluster, old, &c, s);
+    let primary = replica_on(&cluster, new, &c, s);
+    assert_eq!(back.shard.durable_seq(), primary.shard.durable_seq());
+    for pk in [format!("doc-{i}"), format!("doc-{j}")] {
+        let got = primary.shard.get(pk.as_bytes()).unwrap();
+        assert!(got.is_some(), "{pk}");
+        eventually(&pk, || back.shard.get(pk.as_bytes()).unwrap() == got);
+    }
+    assert_eq!(primary_replica_changes(&c, "writer_stalled"), 1);
+}
+
+/// CL4 (thoth-ng-6xc9.49): a Primary Replica whose Shard fails on a Node that is up, its disk
+/// failing under a write, is replaced by the in-sync Replica under the next Primary term, by
+/// one change its own Node makes as it stops for the failed Shard, counted with its cause,
+/// within `server.primary_replica_timeout` and before that Node is counted down. No
+/// acknowledged write is lost. Restarted with its disk back, the Node holds a Secondary Replica
+/// under the new Primary term, which enters the In-sync set.
+#[test]
+fn a_primary_replica_whose_shard_fails_on_a_node_that_is_up_is_replaced_and_follows_once_restarted()
+{
+    let mut cluster = Cluster::of(2, failover);
+    created(&cluster.nodes[0], &replicated(2, 2));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..20);
+    caught_up(&cluster, &c, 0..20);
+    let (c, at) = led_by(&cluster, 1);
+    let s = c.shards[at].clone();
+    let (old, new) = (cluster.nodes[1].id(), cluster.nodes[0].id());
+    let timeout = cluster.nodes[1]
+        .coordinator
+        .settings()
+        .primary_replica_timeout;
+    cluster.faults[1].fail_under(&shard_dir(&cluster, 1, &c, &s));
+    let (i, failed) = (doc_on(&c, at, 100), Instant::now());
+    let (status, _, answer) = put_as(&cluster.nodes[0].api, i, "failed");
+    assert_ne!(status, StatusCode::OK, "{answer}");
+    let replaced = named_past(&cluster, 0, at, s.primary_term);
+    let named_in = failed.elapsed();
+    println!("another Primary Replica named {named_in:?} after the Shard failed");
+    assert!(named_in < timeout, "{named_in:?}");
+    assert_eq!(
+        cluster.nodes[1].coordinator.stopping(),
+        Some(Stop::ShardFailed)
+    );
+    assert_eq!(replaced.primary_replica, Some(new));
+    assert_eq!(replaced.primary_term, s.primary_term + 1);
+    assert_eq!(replaced.in_sync, BTreeSet::from([new]));
+    eventually("the change counted", || {
+        primary_replica_changes(&c, "shard_failed") == 1
+    });
+    assert_eq!(primary_replica_changes(&c, "node_down"), 0);
+    let j = doc_on(&c, at, i + 1);
+    eventually("writes taken again", || {
+        put_as(&cluster.nodes[0].api, j, "after").0 == StatusCode::OK
+    });
+    let on_shard = (0..20).filter(|k| c.shard_of(format!("doc-{k}").as_bytes()) == at);
+    for k in on_shard {
+        let (status, _, got) = get(&cluster.nodes[0].api, &format!("doc-{k}"));
+        assert_eq!(status, StatusCode::OK, "doc-{k}: {got}");
+    }
+    // Restarted with its disk back, as its supervisor restarts a Node stopped so.
+    cluster.stop(1);
+    cluster.faults[1] = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    cluster.start(1);
+    let c = all_in_sync(&cluster);
+    let s = &c.shards[at];
+    assert_eq!(s.primary_replica, Some(new));
+    caught_up(&cluster, &c, 0..20);
+    let back = replica_on(&cluster, old, &c, s);
+    let primary = replica_on(&cluster, new, &c, s);
+    assert_eq!(back.shard.durable_seq(), primary.shard.durable_seq());
+    let pk = format!("doc-{j}");
+    let got = primary.shard.get(pk.as_bytes()).unwrap();
+    assert!(got.is_some(), "{pk}");
+    eventually(&pk, || back.shard.get(pk.as_bytes()).unwrap() == got);
+}
+
+/// CL4 (thoth-ng-6xc9.49): a Primary Replica whose write waits on an in-sync Replica that does
+/// not answer past `server.primary_replica_timeout`, then whose writes are refused for
+/// `in_sync_below_min` as long again, keeps its place, though another member of its In-sync set
+/// could take it: neither is its fault, and its writer answers.
+#[test]
+fn a_primary_replica_whose_writes_wait_on_its_in_sync_set_or_are_refused_below_min_in_sync_keeps_its_place(
+) {
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        config.server.replica_lag_timeout = Duration::from_secs(5);
+        config.server.request_deadline = Duration::from_secs(12);
+    }
+    let cluster = Cluster::of(3, timeouts);
+    let mut decl: Value = serde_json::from_str(&replicated(1, 3)).unwrap();
+    decl["min_in_sync"] = json!(3);
+    created(&cluster.nodes[0], &decl.to_string());
+    let c = all_in_sync(&cluster);
+    let s = c.shards[0].clone();
+    let primary = s.primary_replica.unwrap();
+    let p = cluster.at(primary);
+    write(&cluster.nodes[p], 0..10);
+    caught_up(&cluster, &c, 0..10);
+    let leader = cluster.nodes[0].id();
+    let silent = s.secondary_replicas().find(|n| *n != leader).unwrap();
+    cut_off(&cluster, silent);
+    let (api, started) = (&cluster.nodes[p].api, Instant::now());
+    let (status, answer) = put(api, 10);
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    let (status, refused) = put(api, 11);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"]["code"], "in_sync_below_min", "{refused}");
+    let timeout = cluster.nodes[p]
+        .coordinator
+        .settings()
+        .primary_replica_timeout;
+    assert!(started.elapsed() > 3 * timeout, "{:?}", started.elapsed());
+    let now = cluster.nodes[p].coordinator.catalog();
+    let led = &now.collection(1, "articles").unwrap().shards[0];
+    assert_eq!(led.primary_replica, Some(primary));
+    assert_eq!(led.in_sync.len(), 2);
+    for cause in ["writer_stalled", "shard_failed", "node_down"] {
+        assert_eq!(primary_replica_changes(&c, cause), 0, "{cause}");
+    }
+}
+
+/// CL5 (thoth-ng-6xc9.52): an ask under another Primary term than its Primary Replica's, as from
+/// a Secondary Replica following that Replica under a term it held before, is refused, naming
+/// the Catalog version, and the Seq it names as held counts for nothing: the write it would let
+/// commit is not acknowledged. The Secondary Replica's own ask, under the Primary term, is.
+#[test]
+fn an_ask_under_another_primary_term_is_refused_and_the_seq_it_names_commits_nothing() {
+    fn timeouts(config: &mut Config) {
+        config.server.replica_lag_timeout = Duration::from_secs(60);
+    }
+    let cluster = Cluster::of(2, timeouts);
+    created(&cluster.nodes[0], &replicated(1, 2));
+    let c = all_in_sync(&cluster);
+    let s = c.shards[0].clone();
+    let (primary, secondary) = (s.primary_replica.unwrap(), s.secondary_replicas().next());
+    let (p, secondary) = (cluster.at(primary), secondary.unwrap());
+    write(&cluster.nodes[p], 0..10);
+    caught_up(&cluster, &c, 0..10);
+    cut_off(&cluster, secondary);
+    let api = cluster.nodes[p].api.clone();
+    let held = std::thread::spawn(move || put(&api, 10));
+    let replica = replica(&cluster.nodes[p], &c, &s);
+    eventually("the write durable, not committed", || {
+        replica.shard.durable_seq() > replica.shard.committed_seq()
+    });
+    let (end, term) = (
+        replica.shard.durable_seq(),
+        replica.shard.replica().primary_term,
+    );
+    let key = Some(blake3::hash(b"cluster-key-for-tests"));
+    let transport = cluster.network.keyed(key).transport("test");
+    let client = ShardClient::new(transport, &cluster.nodes[p].address());
+    let ask = (end + 1, end, replica.shard.committed_seq());
+    let asked = client.ship_replica(c.identity(0), secondary, ask, (Some(c.version), term + 1));
+    let refused = runtime().block_on(asked);
+    assert!(
+        matches!(refused, Err(ApiError::Misrouted(_))),
+        "{refused:?}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(replica.shard.committed_seq() < end, "counted for nothing");
+    assert!(!held.is_finished());
+    cluster.network.heal();
+    let (status, answer) = held.join().unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
 }
 
 // Searches on Secondary Replicas (clustering design section 9.4, thoth-ng-6xc9.4).
