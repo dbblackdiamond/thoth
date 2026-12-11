@@ -882,6 +882,26 @@ fn a_bounded_append_the_throttle_holds_past_its_bound_is_refused_with_an_estimat
     );
 }
 
+/// A throttled Shard's writer answers a probe while a client Batch waits for tokens, so its
+/// Node does not take its Primary Replica for a stuck one (clustering design section 9.3).
+#[test]
+fn a_throttled_shard_s_writer_answers_its_probe_while_a_batch_waits_for_tokens() {
+    let (m, shard) = throttled_shard();
+    let waiter = {
+        let shard = Arc::clone(&shard);
+        std::thread::spawn(move || append_within(&shard, "waits", puts("waits", 10), 60 * SECOND))
+    };
+    m.quiet(0);
+    let probe = {
+        let shard = Arc::clone(&shard);
+        std::thread::spawn(move || block_on(shard.probe_writer()))
+    };
+    join_within(probe, "the probe answered").unwrap();
+    assert!(!waiter.is_finished(), "held while the clock stands still");
+    m.clock.advance(SECOND);
+    waiter.join().unwrap().unwrap();
+}
+
 #[test]
 fn a_bounded_append_the_throttle_admits_within_its_bound_succeeds() {
     let (m, shard) = throttled_shard();

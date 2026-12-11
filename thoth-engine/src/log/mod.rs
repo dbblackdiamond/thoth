@@ -1552,6 +1552,16 @@ impl Shard {
         rx.await.unwrap_or_else(|_| Err(writer_gone()))
     }
 
+    /// Answers at the writer's next turn, behind the Batches queued to it before, but not behind
+    /// those the Ingest throttle or the budgets hold, nor those held for an outside commit: a
+    /// writer that does not answer is stuck, on a disk that hangs or a frozen thread, and its
+    /// Node replaces it as the Primary Replica (clustering design section 9.3).
+    /// `AppendError::Failed` if the writer failed.
+    pub async fn probe_writer(&self) -> Result<(), AppendError> {
+        // A commit through Seq 0 commits nothing.
+        self.commit_through(0).await.map(drop)
+    }
+
     /// Cuts this Secondary Replica's log back to Seq `through`, the end of a Batch at or past
     /// its committed Seq, where it parts from its Primary Replica's, and returns the durable
     /// Seq, `through`: the next shipment continues from it (CL10, clustering design 9.3). The
