@@ -1447,10 +1447,10 @@ impl Shard {
             let permits = (engine.backlog.acquire(1).await, bytes);
             // Its first poll hands the marker to the writer, ahead of the change below.
             let mut submitted = Box::pin(submit(&self.shared, tx, prepared, permits));
-            if let Some(outcome) = ready(submitted.as_mut()) {
-                outcome?;
+            match ready(submitted.as_mut()) {
+                Some(outcome) => drop(outcome?),
+                None => marker = Some(submitted),
             }
-            marker = Some(submitted);
         }
         // Even when the manifest has it already: a change whose publish failed left the writer
         // ahead of the manifest.
