@@ -552,7 +552,8 @@ fn replicated() -> Collection {
 }
 
 /// What 0.0.4 adds to the Catalog changes: fields, `replicas` and `min_in_sync`, in a create,
-/// and a Secondary Replica's admission to its Shard's In-sync set and its removal from it.
+/// a Secondary Replica's admission to its Shard's In-sync set and its removal from it, and the
+/// change of a Shard's Primary Replica.
 fn changes_0_0_4() -> Vec<Change> {
     vec![
         Change::Create {
@@ -570,6 +571,12 @@ fn changes_0_0_4() -> Vec<Change> {
             id: collection_id(3),
             shard: 2,
             node: node(2),
+            primary_term: 1,
+        },
+        Change::ReplacePrimaryReplica {
+            id: collection_id(3),
+            shard: 2,
+            node: node(4),
             primary_term: 1,
         },
     ]
@@ -603,7 +610,9 @@ fn every_change_has_a_fixture(change: &Change) {
         // In [`changes_0_0_3`].
         Change::RaiseLevel { .. } => {}
         // In [`changes_0_0_4`].
-        Change::InSync { .. } | Change::RemoveFromInSync { .. } => {}
+        Change::InSync { .. }
+        | Change::RemoveFromInSync { .. }
+        | Change::ReplacePrimaryReplica { .. } => {}
     }
 }
 
@@ -635,7 +644,9 @@ fn every_shard_op_has_a_fixture(request: &ShardRequest) {
         | ShardRequest::ExportPart { .. }
         | ShardRequest::ShipLog { .. } => {}
         // In [`shard_requests_0_0_4`].
-        ShardRequest::ShipReplica { .. } | ShardRequest::Heartbeat { .. } => {}
+        ShardRequest::ShipReplica { .. }
+        | ShardRequest::Heartbeat { .. }
+        | ShardRequest::IndexingLag { .. } => {}
     }
 }
 
@@ -672,9 +683,9 @@ fn applied_0_0_4() -> Applied {
 }
 
 /// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log,
-/// a Node's heartbeat to another, renewing the leases its Secondary Replicas grant there, and a
+/// a Node's heartbeat to another, renewing the leases its Secondary Replicas grant there, a
 /// search's clauses round that reads a Shard from a Secondary Replica past its freshness
-/// target, and its empty search's.
+/// target, and its empty search's, and the Leader's ask of a Replica's Indexing lag.
 fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
     vec![
         Call::ShardOp(ShardRequest::ShipReplica {
@@ -703,6 +714,7 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
             top_k: 10,
             lagging: vec![true],
         }),
+        Call::ShardOp(ShardRequest::IndexingLag { shard: shard(2) }),
     ]
 }
 
@@ -733,6 +745,7 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
         Ok(ShardResponse::Search {
             lists: vec![Err(ApiError::PastFreshnessTarget(31_250))],
         }),
+        Ok(ShardResponse::IndexingLag { lag_ms: 1_500 }),
     ]
 }
 
@@ -1607,8 +1620,9 @@ fn a_catalog_of_collections_of_one_replica_encodes_as_0_0_3_wrote_it() {
 
 /// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log, and
 /// its answer, which carries the Primary term; a write's refusal for too few Replicas in sync;
-/// a heartbeat and its answer; a get's refusal for want of a lease; and a search's clauses
-/// round reading a Secondary Replica past its freshness target, and its refusal by one.
+/// a heartbeat and its answer; a get's refusal for want of a lease; a search's clauses
+/// round reading a Secondary Replica past its freshness target, and its refusal by one; and the
+/// Leader's ask of a Replica's Indexing lag and its answer.
 #[test]
 fn a_0_0_4_shard_op_and_its_answer_still_decode() {
     let (fixtures, write) = (fixtures(FIXTURES_0_0_4), writing_0_0_4());

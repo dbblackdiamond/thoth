@@ -172,6 +172,9 @@ impl Coordinator {
                 == (ReplicaRole::SecondaryReplica, ReplicaRole::PrimaryReplica);
             if named && c.replicas > 1 {
                 shard.wait_out_lease(self.server.replica_lease + self.server.replica_lease_drift);
+                // What Secondary Replicas told it as a Primary Replica before is stale: its
+                // commit waits for each member to ask it again (CL2).
+                lock(&self.followers).remove(&identity);
             }
             let set = block_on(shard.set_replica(replica));
             set.map_err(|e| format!("making it a {:?}: {e}", replica.role))?;

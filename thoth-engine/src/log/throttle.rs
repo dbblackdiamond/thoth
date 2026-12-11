@@ -84,8 +84,6 @@ pub(crate) struct Throttle {
     /// Commit times are sampled at most this often (`log.maintenance_interval`).
     sample_ms: u64,
     metrics: [::metrics::Gauge; 5],
-    /// The Indexing lag at the last update, in ms.
-    lag_ms: AtomicU64,
     throttled_millis: ::metrics::Counter,
     backlogged: Arc<Backlogged>,
     /// This Shard's key in `backlogged`.
@@ -172,7 +170,6 @@ impl Throttle {
             build_bytes: config.log.seal_size_bytes,
             sample_ms: ms(config.log.maintenance_interval),
             metrics: metrics.throttle.clone(),
-            lag_ms: AtomicU64::new(0),
             throttled_millis: metrics.throttled_millis.clone(),
             backlogged: Arc::clone(backlogged),
             id: backlogged.join(),
@@ -191,11 +188,6 @@ impl Throttle {
     pub fn attach(&self) -> Attached {
         self.derivers.fetch_add(1, Ordering::Relaxed);
         Attached(Arc::clone(&self.derivers))
-    }
-
-    /// The Shard's Indexing lag at the writer's last update: zero with no Deriver attached.
-    pub fn lag(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.lag_ms.load(Ordering::Relaxed))
     }
 
     /// Whether a Deriver is attached. Relaxed: a hint that orders no data, like every read of
@@ -443,7 +435,6 @@ impl Throttle {
         }
         let [lag_seconds, throttled, factor, _, capacity] = &self.metrics;
         lag_seconds.set(lag as f64 / 1000.0);
-        self.lag_ms.store(lag, Ordering::Relaxed);
         throttled.set(f64::from(u8::from(on)));
         factor.set(match (on, s.rising) {
             (false, _) => 1.0,
@@ -529,7 +520,7 @@ mod tests {
         throttle.update(10_000, 2000, 1000, 1000, pack);
         throttle.update(41_000, 2000, 1000, 1000, pack);
         assert!(throttle.on.load(Ordering::Acquire));
-        assert_eq!(throttle.lag(), Duration::from_secs(31), "the Indexing lag");
+        assert_eq!(throttle.lag().0, 31_000, "the Indexing lag");
         assert_eq!(throttle.state().rate, 0.09);
         (throttle, attached, ManualClock::new(41_000))
     }

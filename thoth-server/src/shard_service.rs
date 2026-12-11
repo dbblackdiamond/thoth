@@ -214,6 +214,13 @@ pub enum ShardRequest {
         stamp: u64,
         shards: Vec<ShardIdentity>,
     },
+    /// The Indexing lag of the Replica of `shard` here, which the Leader asks of each in-sync
+    /// Replica it may name the Primary Replica (clustering design section 9.3). New in 0.0.4:
+    /// sent only for a Collection of more than one Replica, which only a cluster at level 0.0.4
+    /// or above holds.
+    IndexingLag {
+        shard: ShardIdentity,
+    },
 }
 
 /// A part of a Move's copy streamed from its source (`coordinator/bootstrap.rs`), up to about
@@ -345,6 +352,10 @@ pub enum ShardResponse {
     Heartbeat {
         stamp: u64,
     },
+    /// The Replica's Indexing lag, in ms.
+    IndexingLag {
+        lag_ms: u64,
+    },
 }
 
 impl ShardRequest {
@@ -441,6 +452,7 @@ impl ShardRequest {
             Self::ShipLog { .. } => "ShipLog",
             Self::ShipReplica { .. } => "ShipReplica",
             Self::Heartbeat { .. } => "Heartbeat",
+            Self::IndexingLag { .. } => "IndexingLag",
         }
     }
 }
@@ -1002,6 +1014,9 @@ impl ShardService {
             Q::IndexStates { shard } => A::IndexStates {
                 states: shard_ops::index_states(&*self.shard(shard)?),
             },
+            Q::IndexingLag { shard } => A::IndexingLag {
+                lag_ms: self.shard(shard)?.shard.indexing_lag().0.as_millis() as u64,
+            },
             Q::SampleVectors {
                 shard,
                 field_id,
@@ -1273,6 +1288,14 @@ impl ShardClient {
         };
         match self.call(&request).await? {
             ShardResponse::Heartbeat { stamp } => Ok(stamp),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// The Indexing lag of the Replica of `shard` there ([`ShardRequest::IndexingLag`]).
+    pub async fn indexing_lag(&self, shard: ShardIdentity) -> Result<Duration, ApiError> {
+        match self.call(&ShardRequest::IndexingLag { shard }).await? {
+            ShardResponse::IndexingLag { lag_ms } => Ok(Duration::from_millis(lag_ms)),
             _ => Err(unexpected()),
         }
     }
