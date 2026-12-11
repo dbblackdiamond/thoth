@@ -137,6 +137,10 @@ impl Coordinator {
         if m.step != MoveStep::CatchUp {
             return Err(refused("it is not at its catch-up".into()));
         }
+        if m.adds {
+            let why = "it adds a Replica: a lost Primary Replica is replaced from the In-sync set";
+            return Err(refused(why.into()));
+        }
         let source = m.source;
         // Out of the cluster, lost by a recovery, which found no connection to it.
         if catalog.nodes.contains_key(&source) {
@@ -344,7 +348,8 @@ impl Coordinator {
                 (*last, *since) = (progress, now);
             }
             let gone = down.contains(&m.source) || !catalog.nodes.contains_key(&m.source);
-            if m.step == MoveStep::CatchUp && gone {
+            // An added Replica is no Shard's only copy.
+            if m.step == MoveStep::CatchUp && gone && !m.adds {
                 *since = now;
             }
             let stalled = now.duration_since(*since);

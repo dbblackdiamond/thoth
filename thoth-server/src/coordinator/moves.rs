@@ -8,7 +8,8 @@
 //! (`hand_over.rs`).
 use super::{holds_primary, lock, ApiError, Coordinator, NotOpen};
 use crate::catalog::{
-    replica_holder, Catalog, CatalogError, Change, Collection, CollectionState, Move, ShardRange,
+    replica_holder, Catalog, CatalogError, Change, Collection, CollectionState, Level, Move,
+    ShardRange,
 };
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -34,13 +35,41 @@ impl Coordinator {
         shard: u32,
         destination: Uuid,
     ) -> Result<(), ApiError> {
+        self.list_move((collection, shard, destination), false)
+            .await
+    }
+
+    /// Adds a Replica of Shard `shard` of the active Collection `collection` on Node `node`
+    /// ([`Change::AddReplica`]), and returns once its source, the Primary Replica, holds it: its
+    /// retention pin taken. Answered, refused and repeated as [`Self::start_move`] is; but a
+    /// Shard with Secondary Replicas takes it, a Collection of `replicas` 1 refuses it, and
+    /// below cluster level 0.0.4 it is refused as [`ApiError::LevelRefused`], nothing proposed.
+    pub async fn add_replica(
+        self: &Arc<Self>,
+        collection: Uuid,
+        shard: u32,
+        node: Uuid,
+    ) -> Result<(), ApiError> {
+        let refused = (self.catalog()).refuses_below_level(Level(0, 0, 4), "an added Replica");
+        if let Some(why) = refused {
+            return Err(ApiError::LevelRefused(why));
+        }
+        self.list_move((collection, shard, node), true).await
+    }
+
+    /// [`Self::start_move`], or, if it `adds`, [`Self::add_replica`].
+    async fn list_move(
+        self: &Arc<Self>,
+        (collection, shard, destination): (Uuid, u32, Uuid),
+        adds: bool,
+    ) -> Result<(), ApiError> {
         let until = Instant::now() + self.server.request_deadline * 9 / 10;
         let this = Arc::clone(self);
         // Commits the change and pins a Shard's Manifest: blocking.
         let started = tokio::task::spawn_blocking(move || {
             let m = {
                 let _change = lock(&this.changes);
-                let m = this.listed_move(collection, shard, destination)?;
+                let m = this.listed_move((collection, shard, destination), adds)?;
                 this.reconcile_placed();
                 m
             };
@@ -60,9 +89,13 @@ impl Coordinator {
             .map_err(|e| ApiError::Internal(e.to_string()))?
     }
 
-    /// The Move of Shard `shard` of Collection `id` to `destination` the Catalog lists: listed
-    /// already, or started by a change this commits.
-    fn listed_move(&self, id: Uuid, shard: u32, destination: Uuid) -> Result<Move, ApiError> {
+    /// The Move of Shard `shard` of Collection `id` to `destination` the Catalog lists, one that
+    /// `adds` or not: listed already, or started by a change this commits.
+    fn listed_move(
+        &self,
+        (id, shard, destination): (Uuid, u32, Uuid),
+        adds: bool,
+    ) -> Result<Move, ApiError> {
         let listed = |catalog: &Catalog| {
             let c = (catalog.collections.iter())
                 .find(|c| c.id == id && c.state == CollectionState::Active)
@@ -74,16 +107,23 @@ impl Coordinator {
                 let why = format!("no Node {destination} in the cluster");
                 return Err(ApiError::NotFound(why));
             }
-            Ok(s.moving.clone().filter(|m| m.destination == destination))
+            Ok((s.moving.clone()).filter(|m| m.destination == destination && m.adds == adds))
         };
         if let Some(m) = listed(&self.catalog.snapshot())? {
             return Ok(m);
         }
         // Applying the change checks the rest, against the Catalog it is applied to.
-        let change = Change::StartMove {
-            id,
-            shard,
-            destination,
+        let change = match adds {
+            true => Change::AddReplica {
+                id,
+                shard,
+                node: destination,
+            },
+            false => Change::StartMove {
+                id,
+                shard,
+                destination,
+            },
         };
         self.catalog.commit(change).map_err(|e| match e {
             CatalogError::Refused(why) => ApiError::MoveRefused(why),
@@ -147,6 +187,7 @@ impl Coordinator {
         (identity, shard): (ShardIdentity, &Shard),
     ) -> Result<(), String> {
         let here = self.node_id();
+        self.admitted_no_longer(identity, s);
         let moving = s.moving.as_ref().filter(|m| m.source == here);
         let held = shard.replica();
         let fenced = moving.is_some() && held.primary_term > s.primary_term;
@@ -735,6 +776,7 @@ mod tests {
             source: ida,
             destination: idb,
             step: MoveStep::Bootstrap,
+            adds: false,
         };
         let held = |shard: &Shard| (shard.replica().role, shard.retention_pins());
         let (role, pins) = held(&source().shard);
@@ -1092,6 +1134,7 @@ mod tests {
             source: ida,
             destination: idb,
             step: MoveStep::CatchUp,
+            adds: false,
         };
         assert_eq!(s.moving.as_ref(), Some(&m));
         assert!(listed.version > started);

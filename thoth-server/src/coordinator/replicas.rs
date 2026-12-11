@@ -284,6 +284,16 @@ impl Coordinator {
         self.hold_commit_mode(identity, host)
     }
 
+    /// Lets go of each Replica being admitted to the In-sync set of Shard `s` (`identity`) that
+    /// `s` no longer names a Secondary Replica, as an added one whose add was abandoned: the
+    /// commit waits on it no more. Under `changes`.
+    pub(super) fn admitted_no_longer(&self, identity: ShardIdentity, s: &ShardRange) {
+        if let Some(f) = lock(&self.followers).get_mut(&identity) {
+            f.admitting
+                .retain(|n| s.secondary_replicas().any(|m| m == *n));
+        }
+    }
+
     /// Whether the Primary Replica here of Shard `s` of `c` (`identity`) commits from outside:
     /// while its In-sync set holds another Replica, or one is being admitted to it, or the set
     /// is smaller than `c`'s `min_in_sync`, when nothing commits ([`Self::commit_target`]). A
@@ -570,6 +580,10 @@ impl Coordinator {
             return Ok(None);
         };
         let identity = c.identity(at);
+        // An added Replica's Move goes on at each answer (`aborts.rs`).
+        let adding = (c.shards[at].moving.as_ref())
+            .filter(|m| m.adds && m.destination == here)
+            .map(|m| m.id);
         let client = self.client(&catalog, c.shards[at].primary_replica);
         let client = client.map_err(|_| "no Primary Replica to ask".to_string())?;
         let replica = || self.service.shard(identity).map_err(|e| e.to_string());
@@ -644,6 +658,9 @@ impl Coordinator {
                 .0;
         }
         *agreed = Some((current, held));
+        if let Some(move_id) = adding {
+            this.progressed(move_id);
+        }
         Ok(Some(true))
     }
 }

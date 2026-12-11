@@ -105,6 +105,9 @@ pub(super) fn waits_for_release(catalog: &Catalog, m: &Move, running: &str) -> O
     ))
 }
 
+/// Why a Move that adds a Replica waits at its catch-up, as the Placement listing says.
+const CATCHES_UP: &str = "it catches up as a Secondary Replica: its Primary Replica admits it to the In-sync set once it holds the log to the committed Seq";
+
 /// How long the Placement listing waits for a Move's destination to say why it waits to lead.
 const WAITING_ASK: Duration = Duration::from_secs(1);
 
@@ -119,10 +122,13 @@ impl Coordinator {
         let catalog = self.catalog.snapshot();
         let id = Uuid::from_u128(identity.collection_id);
         let listed = listed_to(&catalog, (id, identity.shard_id, move_id), self.node_id());
-        let (c, _, step) = listed.filter(|l| l.2 != MoveStep::HandedOver)?;
+        let (c, at, step) = listed.filter(|l| l.2 != MoveStep::HandedOver)?;
         let replica = (step == MoveStep::CatchUp).then(|| self.service.shard(identity).ok());
         let cannot = replica.flatten().and_then(|r| cannot_lead(c, &r));
-        cannot.or_else(|| lock(&self.bootstraps).get(&move_id)?.waiting.clone())
+        let adds = (c.shards[at].moving.as_ref()).is_some_and(|m| m.adds);
+        let catching_up = (adds && step == MoveStep::CatchUp).then(|| CATCHES_UP.to_owned());
+        let waits = || lock(&self.bootstraps).get(&move_id)?.waiting.clone();
+        cannot.or_else(waits).or(catching_up)
     }
 
     /// Why the destination of each Move before its hand-over in `catalog` waits, by the Move's
@@ -183,6 +189,9 @@ impl Coordinator {
                         return Ok(Some(why));
                     }
                 }
+                // A Secondary Replica now, it follows its Primary Replica's log, whose admission
+                // to the In-sync set ends the Move (`replicas.rs`): its progress is each ask.
+                MoveStep::CatchUp if m.adds => return Ok(Some(CATCHES_UP.into())),
                 MoveStep::CatchUp => {
                     if let Some(why) = self.take_over(&catalog, (c, at), m)? {
                         return Ok(Some(why));
@@ -340,8 +349,9 @@ impl Coordinator {
         let (c, at) = locate(&catalog, identity).ok_or_else(misrouted)?;
         let s = &c.shards[at];
         let here = self.node_id();
-        let listed = (s.moving.as_ref())
-            .filter(|m| m.id == move_id && m.source == here && m.step == MoveStep::CatchUp);
+        let listed = (s.moving.as_ref()).filter(|m| {
+            m.id == move_id && m.source == here && m.step == MoveStep::CatchUp && !m.adds
+        });
         let m = listed.ok_or_else(misrouted)?;
         let host = self.service.shard(identity)?;
         // Fenced already, it only finishes: the Shard's writes wait on it.

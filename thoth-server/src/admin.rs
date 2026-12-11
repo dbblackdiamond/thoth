@@ -53,6 +53,10 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
             "/cluster/collections/{id}/shards/{shard_id}/reset",
             post(reset_shard),
         )
+        .route(
+            "/cluster/collections/{id}/shards/{shard_id}/replicas",
+            post(add_replica),
+        )
         .with_state(started)
 }
 
@@ -508,6 +512,40 @@ async fn promote_move(
             answer["promoted"] = json!(promotion.promoted);
             Json(answer).into_response()
         }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The body of `POST /cluster/collections/{id}/shards/{shard_id}/replicas`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplicaIn {
+    /// The Node the Replica is added on.
+    node: Uuid,
+}
+
+/// `POST /cluster/collections/{id}/shards/{shard_id}/replicas`, with a management key: adds a
+/// Replica of Shard `shard_id` of Collection `id` on `node`, which joins its Placement,
+/// catching up, while the Shard serves: a Move from its Primary Replica that adds, listed in
+/// `moving` with `adds`, which copies the Shard to `node` and ends as its Replica enters the
+/// In-sync set; `DELETE /cluster/moves/{id}` abandons it. Answers the Placement once the
+/// Primary Replica holds the Move.
+async fn add_replica(
+    State(started): State<Started>,
+    ApiPath((id, shard)): ApiPath<(Uuid, u32)>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let added = async {
+        management(coordinator, &headers)?;
+        let ReplicaIn { node } = crate::http::parse(body)?;
+        coordinator.add_replica(id, shard, node).await
+    };
+    match added.await {
+        Ok(()) => placed(coordinator).await,
         Err(e) => e.into_response(),
     }
 }
