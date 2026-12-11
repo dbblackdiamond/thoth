@@ -410,7 +410,7 @@ The IVF/PQ index (ADR-0012), its Codebooks (ADR-0015) and how searches probe it 
 | Option | Default | What it does |
 |---|---|---|
 | `rrf_k` | `60` | Reciprocal rank fusion constant for hybrid queries. |
-| `freshness_target` | `30s` | A Shard whose Indexing lag passes it has its appends rate limited to its derive rate: the Ingest throttle (ADR-0007)... |
+| `freshness_target` | `30s` | A Shard whose Indexing lag passes it has its appends rate limited to its derive rate: the Ingest throttle (ADR-0007); a Secondary Replica, which no throttle bounds, serves no searches past it (clustering design section 9.4)... |
 | `freshness_resume` | `10s` | ...until the lag falls below this. |
 
 - `rrf_k` must be > 0. A larger value flattens the weight of the top ranks in a hybrid fusion.
