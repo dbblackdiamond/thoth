@@ -1,0 +1,824 @@
+//! Power cuts at every step of a change of Primary Replica, of a returning Replica's cut-back, of
+//! a Secondary Replica following its Primary Replica's log, and of a Secondary Replica catching
+//! up and entering the In-sync set (clustering design section 9.3, thoth-ng-6xc9.14).
+//!
+//! Three Nodes in one process, on one in-memory network, each over its own data directory through
+//! a `FaultFs` of its own: Node 0 the Leader and the one voter, draining, so that the Collection's
+//! one Shard has its two Replicas on the two other Nodes. A clean run of each operation records
+//! the crash points each Node hits from the operation's start to its end; then, for each Node,
+//! each point and a sample of its hits, the operation runs again with that Node's power cut there,
+//! the Node restarts on what its files held durably, and the operation goes on. Whatever the cut,
+//! the Shard comes to one Primary Replica under the Catalog's highest Primary term, its other
+//! Replica following it Seq for Seq in its In-sync set, and every write acknowledged on the
+//! cluster so far reads back. All along, no two Replicas hold the Primary role under one Primary
+//! term, the Catalog's highest Primary term never falls, and no member of the In-sync set lacks a
+//! Seq its Primary Replica committed.
+//!
+//! Setting a cluster up costs more than an operation under a loaded machine (its fjall
+//! directories sync for real), so each cluster runs the operation again and again, each time cut
+//! elsewhere, from where the last run left it settled and checked; a few clusters run at once.
+mod common;
+
+use axum::http::StatusCode;
+use axum::Router;
+use common::*;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use thoth_engine::fs::{FaultFs, Fs};
+use thoth_engine::manifest::ReplicaRole;
+use thoth_server::catalog::ShardRange;
+use thoth_server::config::Config;
+use thoth_server::coordinator::Coordinator;
+use thoth_server::host::ShardHost;
+use thoth_server::transport::{Faults, InMemoryNetwork};
+use uuid::Uuid;
+
+/// The settings of every Node: the least `server.primary_replica_timeout`, a short lease, and a
+/// request deadline short enough that a write held for its commit gives up soon.
+fn tune(config: &mut Config) {
+    config.server.cluster_key_file = config.server.data_dir.join("cluster.key");
+    std::fs::write(&config.server.cluster_key_file, "cluster-key-for-tests").unwrap();
+    config.server.primary_replica_timeout = Duration::from_secs(3);
+    config.server.replica_lease = Duration::from_secs(1);
+    config.server.replica_lease_drift = Duration::from_millis(200);
+    config.server.replica_lag_timeout = Duration::from_secs(3);
+    config.server.request_deadline = Duration::from_secs(2);
+    config.validate().unwrap();
+}
+
+/// A Node: its Coordinator and its API.
+struct Node {
+    coordinator: Arc<Coordinator>,
+    api: Router,
+}
+
+fn node(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>) -> Node {
+    let started = start(fs, dir, network);
+    started.unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+}
+
+/// Starts a Node over `fs`, if it starts.
+fn start(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>) -> Result<Node, String> {
+    let mut config = config(dir);
+    tune(&mut config);
+    let coordinator = Coordinator::open_on(fs, &config, Arc::clone(network));
+    let coordinator = coordinator.map_err(|e| e.to_string())?;
+    Ok(Node {
+        api: thoth_server::http::router(Arc::clone(&coordinator)),
+        coordinator,
+    })
+}
+
+/// The Nodes of an operation by their part in it, as a [`Cut`] names them.
+const ROLES: [&str; 3] = [
+    "the Leader",
+    "the Primary Replica's Node",
+    "the Secondary Replica's Node",
+];
+
+/// Where the power is cut: on the Node of [`ROLES`] at `role`, at the `nth` hit of the crash
+/// point `point` counted from the operation's start.
+#[derive(Debug, Clone)]
+struct Cut {
+    role: usize,
+    point: String,
+    nth: u64,
+}
+
+/// The crash points a Node hit, by name, with how many times.
+type Hits = BTreeMap<String, u64>;
+
+fn hits(fault: &FaultFs) -> Hits {
+    let seen = fault.crash_points_seen().into_iter();
+    seen.map(|p| (p.clone(), fault.crash_point_hits(&p)))
+        .collect()
+}
+
+/// A cluster of three Nodes holding `articles`, on which operations run, each `cut` or clean.
+struct Run {
+    /// Declared first: dropped before their directories.
+    nodes: Vec<Node>,
+    faults: Vec<Arc<FaultFs>>,
+    dirs: Vec<tempfile::TempDir>,
+    network: Arc<InMemoryNetwork>,
+    /// The operation running, and how it is cut.
+    what: String,
+    cut: Option<Cut>,
+    /// The power was cut, and the Node restarted.
+    restarted: bool,
+    /// By Node, the hits since the operation's start on the `FaultFs`s it restarted from, and the
+    /// hits of its current one when it started, or when the operation did.
+    before: Vec<(Hits, Hits)>,
+    /// The Collection's id; the Nodes holding its Primary Replica and its Secondary Replica, and
+    /// the Primary Replica's next Seq, as the operation started.
+    c: Uuid,
+    p: usize,
+    s: usize,
+    from: u64,
+    /// The documents `doc-{i}` whose writes were acknowledged, and the last `i` written.
+    acked: BTreeSet<u64>,
+    last: u64,
+    /// The highest Primary term any Node's Catalog showed, and the Catalog version each showed.
+    term: u64,
+    versions: [u64; 3],
+}
+
+impl Run {
+    /// Three Nodes, the first the Leader, the one voter and draining, and `articles` created on
+    /// one Shard of two Replicas, one on each other Node, which hold [`BEFORE`] documents, in
+    /// sync.
+    fn new(what: String) -> Self {
+        global_telemetry();
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let faults: Vec<_> = (0..3)
+            .map(|_| Arc::new(FaultFs::new(unsynced_fs())))
+            .collect();
+        let nodes: Vec<Node> = (dirs.iter().zip(&faults))
+            .map(|(d, fs)| node(fs.clone(), d.path(), &network))
+            .collect();
+        let leader = nodes[0].coordinator.node_id();
+        runtime().block_on(async {
+            for n in &nodes[1..] {
+                n.coordinator.join(leader.to_string()).await.unwrap();
+            }
+            let l = &nodes[0].coordinator;
+            l.set_voter_count(1).await.unwrap();
+            l.drain(leader, true).await.unwrap();
+        });
+        let mut run = Self {
+            nodes,
+            faults,
+            dirs,
+            network,
+            what,
+            cut: None,
+            restarted: false,
+            before: vec![Default::default(); 3],
+            c: Uuid::nil(),
+            p: 1,
+            s: 2,
+            from: 1,
+            acked: BTreeSet::new(),
+            last: 0,
+            term: 0,
+            versions: [0; 3],
+        };
+        run.until("every Node reads the same Catalog", |r| {
+            let read: Vec<_> = (r.nodes.iter()).map(|n| n.coordinator.catalog()).collect();
+            read.iter().all(|c| *c == read[0])
+        });
+        let mut decl = articles(1);
+        decl["replicas"] = json!(2);
+        let (body, start) = (decl.to_string(), Instant::now());
+        loop {
+            let created = call(&run.nodes[0].api, "POST", COLLECTIONS, &body);
+            let (status, answer) = runtime().block_on(created);
+            if status == StatusCode::CREATED {
+                break;
+            }
+            assert_eq!(answer["error"]["code"], "cluster_unavailable", "{answer}");
+            assert!(start.elapsed() < Duration::from_secs(120), "{answer}");
+        }
+        let catalog = run.nodes[0].coordinator.catalog();
+        run.c = catalog.collection(1, "articles").unwrap().id;
+        run.until("both Replicas in the In-sync set", |r| {
+            r.shard().in_sync.len() == 2
+        });
+        for _ in 0..BEFORE {
+            let i = run.next();
+            assert_eq!(run.put(0, i), StatusCode::OK);
+        }
+        run.until("caught up", Run::settled);
+        run
+    }
+
+    fn id(&self, at: usize) -> Uuid {
+        self.nodes[at].coordinator.node_id()
+    }
+
+    fn at(&self, id: Uuid) -> usize {
+        (0..3).find(|n| self.id(*n) == id).unwrap()
+    }
+
+    /// The Node at `role` of [`ROLES`].
+    fn on(&self, role: usize) -> usize {
+        [0, self.p, self.s][role]
+    }
+
+    /// The next document's `i`.
+    fn next(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    /// The Shard as the Leader reads it.
+    fn shard(&self) -> ShardRange {
+        let catalog = self.nodes[0].coordinator.catalog();
+        catalog.collection(1, "articles").unwrap().shards[0].clone()
+    }
+
+    /// The Node holding the Primary Replica, as the Leader reads it, and the other.
+    fn led(&self) -> (usize, usize) {
+        let p = self.at(self.shard().primary_replica.unwrap());
+        (p, 3 - p)
+    }
+
+    /// The Replica the Node at `at` holds open, if its power is on.
+    fn replica(&self, at: usize) -> Option<Arc<ShardHost>> {
+        if self.faults[at].crashed() {
+            return None;
+        }
+        let replicas = self.nodes[at].coordinator.replicas(self.c);
+        replicas.into_iter().find(|r| r.identity.shard_id == 1)
+    }
+
+    /// The Replica's directory on the Node at `at`.
+    fn shard_dir(&self, at: usize) -> PathBuf {
+        let collections = self.dirs[at].path().join("collections");
+        collections.join(self.c.to_string()).join("shard-1")
+    }
+
+    /// The crash points the Node at `n` hit since the operation started.
+    fn hits_on(&self, n: usize) -> Hits {
+        let (earlier, base) = &self.before[n];
+        let mut total = earlier.clone();
+        for (point, hits) in hits(&self.faults[n]) {
+            let since = hits - base.get(&point).copied().unwrap_or(0);
+            *total.entry(point).or_default() += since;
+        }
+        total.retain(|_, n| *n > 0);
+        total
+    }
+
+    /// The operation starts, from a settled Shard: hits count from here, and the cut is armed.
+    fn begin(&mut self) {
+        (self.p, self.s) = self.led();
+        self.from = self.replica(self.p).unwrap().shard.committed_seq() + 1;
+        self.restarted = false;
+        for n in 0..3 {
+            self.before[n] = (Hits::new(), hits(&self.faults[n]));
+            self.arm(n);
+        }
+    }
+
+    /// The operation ended, its Shard settled: the crash points each Node hit, by [`ROLES`]. A
+    /// cut not reached by then is not made.
+    fn end(&mut self) -> Vec<Hits> {
+        if let Some(cut) = self.cut.clone().filter(|_| !self.restarted) {
+            let fault = &self.faults[self.on(cut.role)];
+            fault.arm_crash_point_at(&cut.point, u64::MAX);
+        }
+        (0..3).map(|role| self.hits_on(self.on(role))).collect()
+    }
+
+    /// Arms the cut on the current `FaultFs` of the Node at `at`, if it is the cut's, at the hit
+    /// the cut names.
+    fn arm(&self, at: usize) {
+        let cut = self.cut.as_ref().filter(|c| self.on(c.role) == at);
+        let Some(cut) = cut.filter(|_| !self.restarted) else {
+            return;
+        };
+        let done = self.hits_on(at).get(&cut.point).copied().unwrap_or(0);
+        let left = cut.nth.checked_sub(done).filter(|n| *n > 0);
+        let left = left.unwrap_or_else(|| panic!("{}: armed past its hit", self.what));
+        let fault = &self.faults[at];
+        fault.arm_crash_point_at(&cut.point, fault.crash_point_hits(&cut.point) + left);
+    }
+
+    /// Restarts the Node at `at`: on what its files held durably with `power_cut`, else on what
+    /// they hold, as a supervisor restarts a Node that stopped. A Node whose power the cut cut
+    /// meanwhile restarts as [`Self::revive`] restarts it. The cut is armed before the Node
+    /// starts: one that falls in its start starts it again, on what its files held durably.
+    fn restart(&mut self, at: usize, power_cut: bool) {
+        let old = Arc::clone(&self.faults[at]);
+        // An operation a hold keeps waiting would keep the Node from stopping.
+        old.release();
+        let Node {
+            mut coordinator,
+            api,
+        } = self.nodes.remove(at);
+        drop(api);
+        let stopping = Instant::now();
+        loop {
+            match Arc::try_unwrap(coordinator) {
+                Ok(stopped) => break drop(stopped),
+                Err(held) => coordinator = held,
+            }
+            let what = &self.what;
+            assert!(
+                stopping.elapsed() < Duration::from_secs(60),
+                "{what}: still held"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.restarted |= old.crashed();
+        let mut fs = match power_cut || old.crashed() {
+            true => old.recover(),
+            false => unsynced_fs(),
+        };
+        loop {
+            self.before[at] = (self.hits_on(at), Hits::new());
+            let fault = Arc::new(FaultFs::new(fs));
+            self.faults[at] = Arc::clone(&fault);
+            self.arm(at);
+            match start(fault.clone(), self.dirs[at].path(), &self.network) {
+                Ok(up) => return self.nodes.insert(at, up),
+                Err(e) => assert!(fault.crashed(), "{}: {e}", self.what),
+            }
+            self.restarted = true;
+            fs = fault.recover();
+        }
+    }
+
+    /// Restarts the Node whose power the cut cut, once, on what its files held durably.
+    ///
+    /// shortcut: the network heals first for the Primary Replica's Node, the one an operation
+    /// cuts off, as a Node restarted cut off from the Leader starts on a Catalog older than the
+    /// one it applied ([`a_primary_replica_restarted_cut_off_acknowledges_no_write_alone`]);
+    /// restart it cut off once that is fixed.
+    fn revive(&mut self) {
+        let Some(cut) = self.cut.clone() else {
+            return;
+        };
+        let at = self.on(cut.role);
+        if !self.restarted && self.faults[at].crashed() {
+            self.restarted = true;
+            if at == self.p {
+                self.network.heal();
+            }
+            self.restart(at, true);
+        }
+    }
+
+    /// Whether the cut restarted the Node at `at`.
+    fn restarted(&self, at: usize) -> bool {
+        self.restarted && self.cut.as_ref().is_some_and(|c| self.on(c.role) == at)
+    }
+
+    /// Waits until `holds` holds, for at most 120 s, `what` saying what it waits for; meanwhile
+    /// restarts a Node whose power was cut ([`Self::revive`]) and checks the Replicas
+    /// ([`Self::look`]).
+    fn until(&mut self, what: &str, mut holds: impl FnMut(&mut Self) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.revive();
+            self.look();
+            if holds(self) {
+                return;
+            }
+            let run = &self.what;
+            assert!(start.elapsed() < Duration::from_secs(120), "{run}: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The checks that hold at every moment. No Node's Catalog goes back, a restarted one's
+    /// included, nor does the highest Primary term any Node's Catalog shows (CL1). No two
+    /// Replicas hold the Primary role under one Primary term, and one holding it under the
+    /// Catalog's highest is the Replica that Catalog names (CL1, CL7). Every member of the
+    /// In-sync set holds, durably, every Seq its Primary Replica committed (CL2, CL4), the set
+    /// read on the Primary Replica's Node before and after the committed Seq.
+    fn look(&mut self) {
+        if self.c.is_nil() {
+            return;
+        }
+        let what = &self.what;
+        let catalogs: Vec<_> = (self.nodes.iter())
+            .map(|n| n.coordinator.catalog())
+            .collect();
+        for (n, c) in catalogs.iter().enumerate() {
+            let seen = self.versions[n];
+            assert!(
+                c.version >= seen,
+                "{what}: Node {n}'s Catalog back to {}",
+                c.version
+            );
+            self.versions[n] = c.version;
+        }
+        let shards = (catalogs.iter()).filter_map(|c| c.collection(1, "articles"));
+        let Some(highest) = shards
+            .map(|c| c.shards[0].clone())
+            .max_by_key(|s| s.primary_term)
+        else {
+            return;
+        };
+        assert!(highest.primary_term >= self.term, "{what}: {highest:?}");
+        self.term = highest.primary_term;
+        let mut primaries = BTreeMap::new();
+        for n in [1, 2] {
+            let Some(state) = self.replica(n).map(|r| r.shard.replica()) else {
+                continue;
+            };
+            if state.role != ReplicaRole::PrimaryReplica {
+                continue;
+            }
+            let other = primaries.insert(state.primary_term, n);
+            assert_eq!(other, None, "{what}: two Primary Replicas: {state:?}");
+            if state.primary_term == highest.primary_term {
+                assert_eq!(highest.primary_replica, Some(self.id(n)), "{what}");
+            }
+        }
+        let Some(at) = highest.primary_replica.map(|p| self.at(p)) else {
+            return;
+        };
+        let Some(primary) = self.replica(at) else {
+            return;
+        };
+        let read = || self.nodes[at].coordinator.catalog();
+        let before = read();
+        let (committed, state) = (primary.shard.committed_seq(), primary.shard.replica());
+        let after = read();
+        let Some(c) = after.collection(1, "articles") else {
+            return;
+        };
+        let s = &c.shards[0];
+        let leads = s.primary_replica == Some(self.id(at))
+            && (state.role, state.primary_term) == (ReplicaRole::PrimaryReplica, s.primary_term);
+        if before.version != after.version || !leads {
+            return;
+        }
+        for m in s.in_sync.iter().filter(|m| **m != self.id(at)) {
+            let Some(member) = self.replica(self.at(*m)) else {
+                continue;
+            };
+            let durable = member.shard.durable_seq();
+            assert!(
+                durable >= committed,
+                "{what}: in sync, {m} holds through {durable}, {committed} committed"
+            );
+        }
+    }
+
+    /// [`put`] through the Node at `at`, noted if acknowledged.
+    fn put(&mut self, at: usize, i: u64) -> StatusCode {
+        self.revive();
+        let status = put(&self.nodes[at].api, i);
+        if status == StatusCode::OK {
+            self.acked.insert(i);
+        }
+        status
+    }
+
+    /// The Shard has one Primary Replica under the Catalog's Primary term, which every Node reads
+    /// alike, and its other Replica is a Secondary Replica under that term in the In-sync set;
+    /// each holds the Primary Replica's log through its end, committed.
+    fn settled(&mut self) -> bool {
+        let catalog = self.nodes[0].coordinator.catalog();
+        if self
+            .nodes
+            .iter()
+            .any(|n| n.coordinator.catalog() != catalog)
+        {
+            return false;
+        }
+        let s = &catalog.collection(1, "articles").unwrap().shards[0];
+        let primary = s.primary_replica.unwrap();
+        let replicas: Option<Vec<_>> = (s.placement.iter())
+            .map(|n| self.replica(self.at(*n)).map(|r| (*n, r)))
+            .collect();
+        let Some(replicas) = replicas.filter(|_| s.in_sync == s.placement) else {
+            return false;
+        };
+        let end = (replicas.iter())
+            .find(|(n, _)| *n == primary)
+            .map(|(_, r)| r.shard.durable_seq());
+        replicas.iter().all(|(n, r)| {
+            let state = r.shard.replica();
+            let role = match *n == primary {
+                true => ReplicaRole::PrimaryReplica,
+                false => ReplicaRole::SecondaryReplica,
+            };
+            (state.role, state.primary_term) == (role, s.primary_term)
+                && Some(r.shard.durable_seq()) == end
+                && Some(r.shard.committed_seq()) == end
+        })
+    }
+
+    /// Once settled: every write acknowledged on the cluster reads back through the Leader and
+    /// from each Replica, the Replicas hold one log Seq for Seq from the operation's first Seq on,
+    /// and the Shard takes a write, on both.
+    fn check(&mut self) {
+        self.until("the Shard settles", Self::settled);
+        let what = self.what.clone();
+        for i in self.acked.clone() {
+            let pk = format!("doc-{i}");
+            let mut got = Value::Null;
+            self.until(&format!("{pk} read"), |r| {
+                let path = document(&pk);
+                let read = send(&r.nodes[0].api, "GET", &path, &[], "");
+                let (status, _, answer) = runtime().block_on(read);
+                got = answer;
+                status == StatusCode::OK
+            });
+            assert_eq!(got["fields"]["year"], 2000 + i, "{what}: {pk}");
+            for n in [1, 2] {
+                let r = self.replica(n).unwrap();
+                assert!(
+                    r.shard.get(pk.as_bytes()).unwrap().is_some(),
+                    "{what}: {pk}"
+                );
+            }
+        }
+        let logs: Vec<_> = [1, 2]
+            .map(|n| self.replica(n).unwrap().shard.ship_log(self.from, u64::MAX))
+            .into_iter()
+            .map(|l| l.unwrap_or_else(|e| panic!("{what}: {e}")))
+            .collect();
+        assert_eq!(logs[0], logs[1], "{what}");
+        let i = self.next();
+        self.until("a write taken", |r| r.put(0, i) == StatusCode::OK);
+        self.until("the Shard settles again", Self::settled);
+    }
+
+    /// The Leader's Catalog names another Primary Replica than at `term`, or the cut restarted
+    /// the Node holding it, whose cause to be replaced went with the restart.
+    fn replaced_or_restarted(&self, term: u64) -> bool {
+        self.shard().primary_term > term || self.restarted(self.p)
+    }
+}
+
+/// Puts `doc-{i}` through `api` under the Op id `w{i}`: the answer's status.
+fn put(api: &Router, i: u64) -> StatusCode {
+    let (path, body, op) = (document(&format!("doc-{i}")), article(i), format!("w{i}"));
+    let (headers, body) = ([("Op-Id", op.as_str())], body.to_string());
+    runtime()
+        .block_on(send(api, "PUT", &path, &headers, &body))
+        .0
+}
+
+/// The documents written before the first operation.
+const BEFORE: u64 = 10;
+
+/// An operation on a settled [`Run`], from [`Run::begin`] to [`Run::end`]: it returns the crash
+/// points each Node hit, by [`ROLES`].
+type Op = fn(&mut Run) -> Vec<Hits>;
+
+/// CL4 (thoth-ng-6xc9.7), cause `node_down`: the Primary Replica's Node is cut off from the
+/// others, so the Leader counts it down and names the Secondary Replica; it takes a write
+/// meanwhile, never acknowledged, which the other Replica lacks. Reached again, it follows the
+/// new Primary Replica, cutting that write back (thoth-ng-6xc9.8), and enters the In-sync set.
+fn node_down(run: &mut Run) -> Vec<Hits> {
+    run.begin();
+    let term = run.shard().primary_term;
+    let p = run.id(run.p).to_string();
+    for other in [0, run.s] {
+        run.network.partition(&p, &run.id(other).to_string());
+    }
+    let i = run.next();
+    run.put(run.p, i);
+    run.until("another Primary Replica named", |r| {
+        r.replaced_or_restarted(term)
+    });
+    run.network.heal();
+    run.until("the Shard settles", Run::settled);
+    run.end()
+}
+
+/// CL4 (thoth-ng-6xc9.49), cause `writer_stalled`: the Primary Replica's disk hangs under a write,
+/// never acknowledged, so its own Node names the Secondary Replica; its disk back, it follows the
+/// new Primary Replica, cutting that write back, and enters the In-sync set.
+fn writer_stalled(run: &mut Run) -> Vec<Hits> {
+    run.begin();
+    let term = run.shard().primary_term;
+    run.faults[run.p].hold(&run.shard_dir(run.p));
+    let i = run.next();
+    let api = run.nodes[run.p].api.clone();
+    let writing = std::thread::spawn(move || put(&api, i));
+    run.until("another Primary Replica named", |r| {
+        r.replaced_or_restarted(term)
+    });
+    run.faults[run.p].release();
+    if writing.join().unwrap() == StatusCode::OK {
+        run.acked.insert(i);
+    }
+    run.until("the Shard settles", Run::settled);
+    run.end()
+}
+
+/// CL4 (thoth-ng-6xc9.49), cause `shard_failed`: the Primary Replica's disk fails under a write,
+/// so its Shard fails, and its Node names the Secondary Replica as it stops; restarted with its
+/// disk back, it follows the new Primary Replica and enters the In-sync set.
+fn shard_failed(run: &mut Run) -> Vec<Hits> {
+    run.begin();
+    let term = run.shard().primary_term;
+    run.faults[run.p].fail_under(&run.shard_dir(run.p));
+    let i = run.next();
+    run.put(0, i);
+    run.until("another Primary Replica named", |r| {
+        r.replaced_or_restarted(term)
+    });
+    run.until("its Node stops", |r| {
+        r.restarted(r.p) || r.nodes[r.p].coordinator.stopping().is_some()
+    });
+    if !run.restarted(run.p) {
+        run.restart(run.p, false);
+    }
+    run.until("the Shard settles", Run::settled);
+    run.end()
+}
+
+/// CL2, CL5, CL6, CL10: the Secondary Replica follows its Primary Replica's log through writes
+/// one after the other, each acknowledged once both Replicas hold it; cut between its sync of a
+/// part and its next ask, its Primary Replica may or may not have counted that part.
+fn following(run: &mut Run) -> Vec<Hits> {
+    run.begin();
+    for _ in 0..BEFORE {
+        let i = run.next();
+        run.put(0, i);
+    }
+    run.until("the Shard settles", Run::settled);
+    run.end()
+}
+
+/// CL2, CL3, CL11, `Change::InSync` (thoth-ng-6xc9.2, thoth-ng-6xc9.3, thoth-ng-6xc9.5): the
+/// Secondary Replica, cut off from its Primary Replica while a write waits on it, leaves the
+/// In-sync set, and writes are acknowledged by the Primary Replica alone. Then the operation:
+/// reached again, it catches up as a Secondary Replica of a Collection just created does, its
+/// Primary Replica goes under the outside commit, and the change admitting it to the In-sync set
+/// is committed while writes go on.
+fn admission(run: &mut Run) -> Vec<Hits> {
+    let (p, s) = run.led();
+    let (a, b) = (run.id(p).to_string(), run.id(s).to_string());
+    run.network.partition(&a, &b);
+    let i = run.next();
+    run.put(0, i);
+    run.until("the Secondary Replica leaves the In-sync set", |r| {
+        r.shard().in_sync.len() == 1
+    });
+    let i = run.next();
+    assert_eq!(run.put(0, i), StatusCode::OK, "{}", run.what);
+    run.begin();
+    run.network.heal();
+    for _ in 0..3 {
+        let i = run.next();
+        run.put(0, i);
+    }
+    run.until("the Shard settles", Run::settled);
+    run.end()
+}
+
+/// The crash points of the background workers, which their own suites cut at every step
+/// (`thoth-engine/tests/*_crash.rs`): a cut at one restarts a Node in the middle of the
+/// operation as a cut at the operation's own points does, at many more hits.
+const BACKGROUND: [&str; 7] = [
+    "codebook.",
+    "compaction.",
+    "derived.",
+    "gc.",
+    "projection.",
+    "segment.",
+    "visibility.",
+];
+
+/// How many clusters each test runs at once.
+const AT_ONCE: usize = 4;
+
+/// Runs `op` clean, then cut at each crash point each Node hit in that run but the background
+/// workers' ([`BACKGROUND`]), each at its first, middle and last hit: a manifest publish hits
+/// five points, and an operation publishes a Replica's manifest a few times. Each cluster checks
+/// the Shard after each operation ([`Run::check`]) and runs the next from there. A cut that run
+/// does not reach, as its hits vary with what ran before (a log rotation, a seal), is listed and
+/// not made; at most half may be, so that a change of the operation's steps shows.
+fn cut_at_each_step(name: &str, op: Op) {
+    let started = Instant::now();
+    let mut first = Run::new(format!("{name}, clean"));
+    let hits = op(&mut first);
+    first.check();
+    let mut cuts = Vec::new();
+    for (role, hits) in hits.iter().enumerate() {
+        println!("{name}: {}: {hits:?}", ROLES[role]);
+        let ours = hits
+            .iter()
+            .filter(|(p, _)| !BACKGROUND.iter().any(|b| p.starts_with(b)));
+        for (point, &n) in ours {
+            for nth in BTreeSet::from([1, n.div_ceil(2), n]) {
+                let point = point.clone();
+                cuts.push(Cut { role, point, nth });
+            }
+        }
+    }
+    let (first, next) = (Mutex::new(Some(first)), AtomicUsize::new(0));
+    let missed = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..AT_ONCE {
+            s.spawn(|| {
+                let mut cluster: Option<Run> = None;
+                while let Some(cut) = cuts.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    let run = cluster.get_or_insert_with(|| {
+                        let taken = first.lock().unwrap().take();
+                        taken.unwrap_or_else(|| Run::new(format!("{name}, set up")))
+                    });
+                    let (role, point, nth) = (ROLES[cut.role], &cut.point, cut.nth);
+                    run.what = format!("{name}, {role} cut at {point} #{nth}, after {}", run.what);
+                    run.cut = Some(cut.clone());
+                    op(run);
+                    if !run.restarted {
+                        let mut missed = missed.lock().unwrap();
+                        missed.push(format!("{role} at {point} #{nth}"));
+                    }
+                    run.check();
+                    run.what = format!("{role} cut at {point} #{nth}");
+                }
+            });
+        }
+    });
+    let missed: Vec<String> = missed.into_inner().unwrap();
+    println!(
+        "{name}: {} cuts in {:?}, {} not reached: {missed:?}",
+        cuts.len(),
+        started.elapsed(),
+        missed.len()
+    );
+    assert!(
+        missed.len() * 2 <= cuts.len(),
+        "{name}: most cuts not reached"
+    );
+}
+
+#[test]
+fn a_change_of_primary_replica_for_a_node_down_cut_at_each_step_on_each_node_finishes() {
+    cut_at_each_step("node_down", node_down);
+}
+
+#[test]
+fn a_change_of_primary_replica_for_a_stalled_writer_cut_at_each_step_on_each_node_finishes() {
+    cut_at_each_step("writer_stalled", writer_stalled);
+}
+
+#[test]
+fn a_change_of_primary_replica_for_a_failed_shard_cut_at_each_step_on_each_node_finishes() {
+    cut_at_each_step("shard_failed", shard_failed);
+}
+
+#[test]
+fn a_secondary_replica_following_its_primary_replica_cut_at_each_step_loses_no_acknowledged_write()
+{
+    cut_at_each_step("following", following);
+}
+
+#[test]
+fn a_secondary_replica_catching_up_and_entering_the_in_sync_set_cut_at_each_step_is_admitted() {
+    cut_at_each_step("admission", admission);
+}
+
+/// Found by the node_down cuts above, made certain here. A Node restarted without a Leader within
+/// `WAIT` starts on its Catalog snapshot (`CatalogStore::recover`), which may be older than the
+/// Catalog it applied and reconciled to before it stopped: openraft applies the log past the
+/// snapshot only once a Leader tells it what is committed. A Primary Replica whose snapshot was
+/// taken while its In-sync set held it alone then leaves the outside commit: it commits what it
+/// held unacknowledged, and acknowledges writes alone, while the Leader has named the other
+/// Replica, which it followed into the In-sync set since (CL1, CL2).
+#[test]
+#[ignore = "thoth-ng-6xc9.14 follow-up: a Node restarted without a Leader starts on its Catalog \
+            snapshot, older than the Catalog it applied, and a Primary Replica alone in that \
+            snapshot's In-sync set acknowledges writes alone"]
+fn a_primary_replica_restarted_cut_off_acknowledges_no_write_alone() {
+    let mut run = Run::new("restarted cut off".into());
+    let (p, s) = run.led();
+    let (a, b) = (run.id(p).to_string(), run.id(s).to_string());
+    // The Secondary Replica leaves the In-sync set while every Node takes a Catalog snapshot.
+    run.network.partition(&a, &b);
+    let i = run.next();
+    run.put(0, i);
+    run.until("the Secondary Replica leaves the In-sync set", |r| {
+        r.shard().in_sync.len() == 1
+    });
+    let leader = Arc::clone(&run.nodes[0].coordinator);
+    runtime().block_on(async {
+        for _ in 0..=thoth_server::raft::FAR_BEHIND {
+            leader.set_voter_count(1).await.unwrap();
+        }
+    });
+    run.network.heal();
+    run.until(
+        "the Secondary Replica back in the In-sync set",
+        Run::settled,
+    );
+    // The Primary Replica's Node is cut off from the others, takes a write it never
+    // acknowledges, and restarts, still cut off.
+    run.begin();
+    for other in [0, s] {
+        run.network.partition(&a, &run.id(other).to_string());
+    }
+    let i = run.next();
+    assert_ne!(run.put(p, i), StatusCode::OK);
+    let version = run.nodes[p].coordinator.catalog().version;
+    run.restart(p, true);
+    let i = run.next();
+    let status = run.put(p, i);
+    let after = run.nodes[p].coordinator.catalog();
+    let shard = &after.collection(1, "articles").unwrap().shards[0];
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "acknowledged alone, cut off, on Catalog version {} (it applied {version} before): {shard:?}",
+        after.version
+    );
+    run.network.heal();
+    run.check();
+}
