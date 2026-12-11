@@ -258,6 +258,13 @@ type Search<'a> = (
     (Instant, Instant),
 );
 
+/// The Replicas a search read no Shard on, by their Shard's position, and those of them refused
+/// as past their freshness target, by their Indexing lag ([`Coordinator::search_replica`]).
+type Tried<'a> = (
+    &'a mut BTreeSet<(usize, Uuid)>,
+    &'a mut BTreeMap<(usize, Uuid), u64>,
+);
+
 /// The clause lists of a Shard a partial search left out: none.
 fn unanswered() -> ClauseLists {
     ClauseLists {
@@ -517,10 +524,12 @@ impl Coordinator {
     /// [`Coordinator::route_again`] gives, so it waits out a Node one Catalog change behind, as
     /// a Move's hand-over leaves one; held so for the ingest wait, it answers 503 (clustering
     /// design section 6.1). Every round's call to another Node is answered by nine tenths of the
-    /// request deadline, or the search answers 503 ([`answered_by`]). With `allow_partial`, a
-    /// Shard the clauses round does not reach, or whose Node has not answered it by half the
-    /// request deadline, is left out instead, and so is one lost at a later round, the search
-    /// run again without it; the answer says so.
+    /// request deadline, or the search answers 503 ([`answered_by`]). A Shard whose Replica is
+    /// lost at any round is read on another in-sync Replica while one is left and the clauses
+    /// round has time ([`Coordinator::rounds`]). With `allow_partial`, a Shard the clauses round
+    /// does not reach, or whose Node has not answered it by half the request deadline, is left
+    /// out instead, and so is one lost at a later round, the search run again without it; the
+    /// answer says so.
     pub async fn search(
         &self,
         (tenant, collection): (&str, &str),
@@ -597,12 +606,15 @@ impl Coordinator {
     }
 
     /// The rounds of a search of `c`, its Shards as `catalog` places them
-    /// ([`Coordinator::rounds_without`]). With `allow_partial`, Shards lost at the rerank, the
-    /// rescore or the fetch, their candidates already ranked with the others', are left out and
-    /// the search runs again without them, from its clauses round, so that it ranks as a search
-    /// that left them out from the start (clustering design section 6.2). That round's Shards
-    /// have answered it once, so it is bounded as the later rounds are, at nine tenths of the
-    /// request deadline; from then on no search runs again, and it answers 503.
+    /// ([`Coordinator::rounds_without`]). Shards lost at the rerank, the rescore or the fetch
+    /// have had their candidates ranked with the others', so the search runs again from its
+    /// clauses round. Of a Collection of more than one Replica, while the clauses round has time,
+    /// it runs again with each such Shard read on another in-sync Replica not tried by this
+    /// search, so that it ranks as a search that read it there from the start (clustering design
+    /// section 9.4, thoth-ng-6xc9.42). Otherwise, with `allow_partial`, it runs again without
+    /// them, so that it ranks as a search that left them out from the start (section 6.2). That
+    /// round's Shards have answered it once, so it is bounded as the later rounds are, at nine
+    /// tenths of the request deadline; from then on no search runs again, and it answers 503.
     async fn rounds(
         &self,
         catalog: &Catalog,
@@ -610,16 +622,23 @@ impl Coordinator {
         search: Search<'_>,
     ) -> Result<SearchResults, ApiError> {
         let (codec, request, clauses, token, (clauses_until, until)) = search;
-        let mut lost = BTreeSet::new();
+        let (mut lost, mut tried, mut lagging) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
         loop {
             let bounds = match lost.is_empty() {
                 true => (clauses_until, until),
                 false => (until, until),
             };
             let search = (codec, request, clauses, token, bounds);
-            match self.rounds_without(catalog, c, search, &lost).await? {
+            let picked = (&mut tried, &mut lagging);
+            match self
+                .rounds_without(catalog, c, search, &lost, picked)
+                .await?
+            {
                 Ok(found) => return Ok(found),
-                Err(more) if Instant::now() < until => lost.extend(more),
+                // `tried` names the Replicas lost, so each such Shard is read elsewhere.
+                Err(_) if c.replicas > 1 && Instant::now() < clauses_until => {}
+                Err(more) if request.allow_partial && Instant::now() < until => lost.extend(more),
                 Err(_) => return Err(ApiError::ShardUnavailable),
             }
         }
@@ -630,27 +649,28 @@ impl Coordinator {
     /// for, all at once; this Node's Shards are a function call, each through one view pinned
     /// from the clauses to the fetch (clustering design section 6.2). A Node not reached fails
     /// the search, whole; with `allow_partial`, a Shard not routed or not answered in the
-    /// clauses round is left out of every round, and `Ok(Err(lost))` names those lost after it,
-    /// at the first later round that loses some.
+    /// clauses round is left out of every round. `Ok(Err(lost))` names those lost after it, at
+    /// the first later round that loses some, with `allow_partial` or of a Collection of more
+    /// than one Replica, and adds the Replica each was lost on to `tried` ([`Tried`]), which
+    /// holds across the search's runs.
     async fn rounds_without(
         &self,
         catalog: &Catalog,
         c: &Collection,
         (codec, request, clauses, token, (clauses_until, until)): Search<'_>,
         lost: &BTreeSet<usize>,
+        (tried, lagging): Tried<'_>,
     ) -> Result<Result<SearchResults, BTreeSet<usize>>, ApiError> {
         let (partial, n) = (request.allow_partial, c.shards.len());
-        // The Node each Shard is read on, by its position, and whether past its freshness
-        // target; the Replicas that did not answer, and those refused as past it, by their
-        // Indexing lag ([`Coordinator::search_replica`]).
-        let (mut tried, mut lagging, mut past) = (BTreeSet::new(), BTreeMap::new(), vec![false; n]);
+        // The Node each Shard is read on, by its position, and whether past its freshness target.
+        let mut past = vec![false; n];
         let pick = |at: usize, tried: &BTreeSet<(usize, Uuid)>, lagging: &BTreeMap<_, _>| {
             self.search_replica(c, at, (token.replica(at), tried, token.seed), lagging)
         };
         let mut read: Vec<Option<Uuid>> = (0..n)
             .map(|at| match lost.contains(&at) {
                 true => None,
-                false => pick(at, &tried, &lagging).map(|(node, behind)| {
+                false => pick(at, tried, lagging).map(|(node, behind)| {
                     past[at] = behind;
                     node
                 }),
@@ -740,7 +760,7 @@ impl Coordinator {
                             // Read past its target and not answered: not read again.
                             lagging.remove(&(at, on));
                         }
-                        let next = pick(at, &tried, &lagging);
+                        let next = pick(at, tried, lagging);
                         if let Some((node, behind)) =
                             next.filter(|_| Instant::now() < clauses_until)
                         {
@@ -780,8 +800,18 @@ impl Coordinator {
             true => self.failed(c, at, e),
             false => e,
         };
-        // Each later round adds the Shards it loses, and the search runs again without them.
-        let mut lost = BTreeSet::new();
+        // Each later round adds the Shards it loses, and the search runs again, each read on
+        // another in-sync Replica of a Collection of more than one Replica, or left out with
+        // `allow_partial` ([`Coordinator::rounds`]); otherwise a Shard lost fails it.
+        let (again, mut lost) = (partial || c.replicas > 1, BTreeSet::new());
+        let mut gone = |lost: BTreeSet<usize>| {
+            for on in lost.iter().filter_map(|at| Some(*at).zip(read[*at])) {
+                tried.insert(on);
+                // Read past its target and not answered: not read again.
+                lagging.remove(&on);
+            }
+            lost
+        };
         // 2 and 3. Merged per clause, fused once: the window, which is `top_k` without a
         // rescore.
         let window = request.rescore.as_ref().map_or(request.top_k, |r| r.window);
@@ -793,11 +823,11 @@ impl Coordinator {
                     window,
                     views,
                     &mut lists,
-                    (until, partial.then_some(&mut lost)),
+                    (until, again.then_some(&mut lost)),
                 )
                 .await?;
             if !lost.is_empty() {
-                return Ok(Err(lost));
+                return Ok(Err(gone(lost)));
             }
         }
         let rrf_k = self.engine_config.search.rrf_k;
@@ -820,7 +850,7 @@ impl Coordinator {
                     (c, &route, &shards),
                     keys,
                     views,
-                    partial.then_some(&mut lost),
+                    again.then_some(&mut lost),
                     |client, parts, terms| {
                         let asked = client.rescore(clauses.clone(), parts, terms);
                         answered_by(until, (client, "Rescore"), asked)
@@ -832,7 +862,7 @@ impl Coordinator {
                 )
                 .await?;
             if !lost.is_empty() {
-                return Ok(Err(lost));
+                return Ok(Err(gone(lost)));
             }
             ranking = scored.into_iter().flat_map(|(_, hits)| hits).collect();
             ranking.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -895,7 +925,7 @@ impl Coordinator {
             }
         }
         let mut documents = HashMap::new();
-        let mut out = partial.then_some(&mut lost);
+        let mut out = again.then_some(&mut lost);
         for (ats, read) in join_all(sent).await {
             let Some(read) = kept(&mut out, &ats, read)? else {
                 continue;
@@ -911,7 +941,7 @@ impl Coordinator {
             documents.extend(kept(&mut out, &[at], read)?.unwrap_or_default());
         }
         if !lost.is_empty() {
-            return Ok(Err(lost));
+            return Ok(Err(gone(lost)));
         }
         // A page ranked without other Shards than its token's would shift the ranking. Checked
         // once no round can lose another: a page whose clauses round reads a Shard lost later,
@@ -996,7 +1026,7 @@ impl Coordinator {
     /// candidates merged by code distance (comparable, the Collection's Shards sharing one
     /// Codebook, ADR-0015), the best `window` × `vector.rerank_factor` reranked, each into the
     /// vector list of the Shard that found it, a round by key (`by_key`), its calls answered by
-    /// `until`, the Shards it loses added to `lost` with `allow_partial`. Reranked per Shard, a
+    /// `until`, the Shards it loses added to `lost` when set. Reranked per Shard, a
     /// search read and scored that many per Shard (thoth-ng-s2ev.2).
     async fn rerank_once(
         &self,
@@ -1050,7 +1080,7 @@ impl Coordinator {
     /// part (`shards`, those `route` gives it, in order) by `here`, through the view that found
     /// it or by key, as one search in one turn, started first. Each Shard's answer, by its
     /// position; a Shard found failed here stops it. A Node not reached fails the round, unless
-    /// `lost` is set (`allow_partial`): the Shards that do not answer are added to it instead.
+    /// `lost` is set: the Shards that do not answer are added to it instead.
     async fn by_key<'a, T, F>(
         &'a self,
         (c, route, shards): (&Collection, &'a Route, &[Arc<ShardHost>]),
