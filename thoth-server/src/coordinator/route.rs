@@ -560,10 +560,12 @@ impl Coordinator {
             held,
             committed,
             serves,
+            primary_term,
         } = request
         {
             let ask = (from, held, committed);
-            let (bytes, end, primary_term) = self.answer_replica(shard, node, ask, serves).await?;
+            let asker = (serves, primary_term);
+            let (bytes, end, primary_term) = self.answer_replica(shard, node, ask, asker).await?;
             return Ok(ShardResponse::ShipReplica {
                 hash: *blake3::hash(&bytes).as_bytes(),
                 bytes: ciborium::Value::Bytes(bytes),
