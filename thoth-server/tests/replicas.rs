@@ -26,7 +26,8 @@ use thoth_server::catalog::{
 };
 use thoth_server::config::{Config, RaiseClusterLevel};
 use thoth_server::coordinator::{
-    ApiError, Coordinator, Stop, IN_SYNC_CHANGES, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS,
+    ApiError, Coordinator, Stop, IN_SYNC_CHANGES, REPLICA_INDEXING_LAG_SECONDS,
+    REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS,
 };
 use thoth_server::host::ShardHost;
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
@@ -1997,6 +1998,179 @@ fn a_partial_search_leaves_a_shard_out_only_when_none_of_its_in_sync_replicas_an
     assert!(left_out
         .map(|h| &h["shard"])
         .all(|shard| *shard != s.shard_id));
+}
+
+// Searches within a Replica's freshness target (clustering design section 9.4, thoth-ng-6xc9.18).
+
+/// The `search.freshness_target` of the tests of a Secondary Replica's Indexing lag...
+const TARGET: Duration = Duration::from_secs(3);
+/// ...and its `search.freshness_resume`.
+const RESUME: Duration = Duration::from_secs(1);
+
+fn freshness(config: &mut Config) {
+    let search = &mut config.engine.search;
+    (search.freshness_target, search.freshness_resume) = (TARGET, RESUME);
+}
+
+/// The Indexing lag series of the Replica of Shard `at` of `c` on `node` as `role`, as a scrape
+/// of `node` sets it.
+fn indexing_lag(node: &Node, c: &Collection, at: usize, role: &str) -> f64 {
+    let scraped = call_as(&node.admin, None, "GET", "/metrics", &[], "");
+    assert_eq!(runtime().block_on(scraped).0, StatusCode::OK);
+    let (id, shard) = (c.id.to_string(), c.identity(at).label());
+    let labels = [
+        ("collection", id.as_str()),
+        ("shard", &shard),
+        ("role", role),
+    ];
+    let snapshot = global_telemetry().snapshot();
+    snapshot
+        .gauge(REPLICA_INDEXING_LAG_SECONDS, &labels)
+        .unwrap()
+}
+
+/// A Secondary Replica whose Node builds its Segments too slowly serves no search once its
+/// Indexing lag passes `search.freshness_target`, while every Catalog lists it in sync still:
+/// its own Node's searches go to the Primary Replica from then on, and so do those a Node
+/// holding neither sends it, which it refuses. Back below `search.freshness_resume`, it serves
+/// them again. Its Indexing lag is reported by its role, as the Primary Replica's is.
+#[test]
+fn a_secondary_replica_past_its_freshness_target_serves_no_search_until_back_under_its_resume() {
+    let cluster = Cluster::of(3, freshness);
+    let (c, primary, secondary, neither) = one_shard_of_two_replicas(&cluster);
+    let held = replica(&cluster.nodes[secondary], &c, &c.shards[0]);
+    let seen = ops(&cluster);
+    finds_all(&cluster.nodes[secondary], 20, "within its target");
+    assert_eq!(taken(&seen[primary]), 0, "read on its own Node");
+    held.hold_builds(true);
+    let written = Instant::now();
+    write(&cluster.nodes[primary], 20..30);
+    eventually("the Primary Replica indexes the writes", || {
+        let (status, found) = search_every(&cluster.nodes[primary]);
+        status == StatusCode::OK && found["hits"].as_array().unwrap().len() == 30
+    });
+    taken(&seen[primary]);
+    loop {
+        let (status, found) = search_every(&cluster.nodes[secondary]);
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let hits = found["hits"].as_array().unwrap().len();
+        if taken(&seen[primary]) > 0 {
+            assert_eq!(hits, 30, "read on the Primary Replica: {found}");
+            break;
+        }
+        assert_eq!(
+            hits, 20,
+            "read on its own Replica, which indexed none since"
+        );
+        let took = written.elapsed();
+        assert!(took < TARGET + Duration::from_secs(5), "{took:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Its lag runs from its own commit of the writes, after they were sent.
+    let took = written.elapsed();
+    assert!(took >= TARGET, "{took:?}");
+    let lag = indexing_lag(&cluster.nodes[secondary], &c, 0, "secondary");
+    assert!(lag > TARGET.as_secs_f64(), "{lag}");
+    let lag = indexing_lag(&cluster.nodes[primary], &c, 0, "primary");
+    assert!(lag < TARGET.as_secs_f64(), "{lag}");
+    taken(&seen[secondary]);
+    for _ in 0..10 {
+        finds_all(&cluster.nodes[secondary], 30, "past its target");
+    }
+    for _ in 0..20 {
+        finds_all(
+            &cluster.nodes[neither],
+            30,
+            "through the Node holding neither",
+        );
+    }
+    assert_eq!(
+        taken(&seen[primary]),
+        30,
+        "every search read the Primary Replica"
+    );
+    assert!(
+        taken(&seen[secondary]) > 0,
+        "never sent to the Secondary Replica"
+    );
+    for node in &cluster.nodes {
+        assert_eq!(in_sync(node), c.shards[0].placement, "no Catalog change");
+    }
+    held.hold_builds(false);
+    eventually("it serves its Node's searches again", || {
+        finds_all(&cluster.nodes[secondary], 30, "back under its resume");
+        taken(&seen[primary]) == 0
+    });
+    let lag = indexing_lag(&cluster.nodes[secondary], &c, 0, "secondary");
+    assert!(lag < RESUME.as_secs_f64(), "{lag}");
+}
+
+/// With no Replica of a Shard within `search.freshness_target` answering its searches, as while
+/// its Primary Replica is lost, the in-sync Replica with the least Indexing lag answers them,
+/// whichever Node takes them, rather than the Shard being left out: three Replicas over four
+/// Nodes, the Primary Replica refusing every clauses round and both Secondary Replicas past
+/// their target, one further behind. Once the Primary Replica answers again, it reads it.
+#[test]
+fn with_no_replica_within_its_freshness_target_answering_the_least_lagging_one_answers() {
+    let cluster = Cluster::of(4, freshness);
+    created(&cluster.nodes[0], &replicated(1, 3));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..20);
+    caught_up(&cluster, &c, 0..20);
+    indexed(&cluster, &c, 0..20);
+    let s = &c.shards[0];
+    let primary = cluster.at(s.primary_replica.unwrap());
+    let behind: Vec<usize> = s.secondary_replicas().map(|n| cluster.at(n)).collect();
+    let (less, more) = (behind[0], behind[1]);
+    let neither = (0..4)
+        .find(|at| !s.placement.contains(&cluster.nodes[*at].id()))
+        .unwrap();
+    let host = |at: usize| replica(&cluster.nodes[at], &c, s);
+    // `more` indexes none of the next writes, `less` 20..25 and none after.
+    host(more).hold_builds(true);
+    write(&cluster.nodes[primary], 20..25);
+    eventually("`less` indexes 20..25", || {
+        let (status, found) = search_every(&cluster.nodes[less]);
+        status == StatusCode::OK && found["hits"].as_array().unwrap().len() == 25
+    });
+    host(less).hold_builds(true);
+    // So that `more` is the further behind by a second at least.
+    std::thread::sleep(Duration::from_secs(1));
+    write(&cluster.nodes[primary], 25..30);
+    eventually("both Secondary Replicas pass their target", || {
+        host(less).shard.indexing_lag().1 && host(more).shard.indexing_lag().1
+    });
+    // The Primary Replica refuses every clauses round while `lost`.
+    let lost = Arc::new(AtomicBool::new(true));
+    let mut refusal = Vec::new();
+    ciborium::into_writer(&Err::<(), _>(ApiError::ShardUnavailable), &mut refusal).unwrap();
+    let on = Arc::clone(&lost);
+    cluster
+        .network
+        .wrap(&cluster.nodes[primary].address(), move |inner| -> Handler {
+            Arc::new(move |request: Vec<u8>| {
+                if !on.load(Ordering::SeqCst) || call_name(&request).as_deref() != Some("Search") {
+                    return inner(request);
+                }
+                let refusal = refusal.clone();
+                Box::pin(async move { refusal })
+            })
+        });
+    for through in [neither, less, more] {
+        for _ in 0..5 {
+            finds_all(&cluster.nodes[through], 25, "read on the least lagging");
+        }
+    }
+    let partial = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 100,
+        "allow_partial": true });
+    let (status, found) = search(&cluster.nodes[neither], &partial);
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["partial"], false, "{found}");
+    assert_eq!(found["hits"].as_array().unwrap().len(), 25, "{found}");
+    lost.store(false, Ordering::SeqCst);
+    for _ in 0..10 {
+        finds_all(&cluster.nodes[neither], 30, "read on the Primary Replica");
+    }
 }
 
 /// Write latency with one Replica and with two, one write at a time through the Primary
