@@ -6,7 +6,7 @@ use crate::coordinator::{REPLICA_INDEXING_LAG_SECONDS, SHARD_OPEN};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use thoth_engine::clock::SystemClock;
+use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
 use thoth_engine::fields::FieldDictionaryStore;
@@ -106,18 +106,19 @@ pub fn align(
 }
 
 impl ShardHost {
-    /// Opens the Shard at `root` (an empty root creates it), brings its Schema into line with
-    /// the declared `fields` and `definitions` and the `active` ones ([`align`]) and starts its
-    /// derived worker. The error is the cause, for the readiness probe.
+    /// Opens the Shard at `root` (an empty root creates it) on `clock`, brings its Schema into
+    /// line with the declared `fields` and `definitions` and the `active` ones ([`align`]) and
+    /// starts its derived worker. The error is the cause, for the readiness probe.
     pub fn open(
         engine: &Engine,
         config: &EngineConfig,
         fs: Arc<dyn Fs>,
+        clock: Arc<dyn Clock>,
         root: &Path,
         identity: ShardIdentity,
         (fields, definitions, active): (&[u16], Vec<IndexDefinition>, &[IndexDefinition]),
     ) -> Result<Self, String> {
-        let shard = match engine.open_shard(fs, root, identity, Arc::new(SystemClock)) {
+        let shard = match engine.open_shard(fs, root, identity, clock) {
             Ok(shard) => shard,
             // Only an active Collection's Shards are opened, so the catalog and the Engine
             // disagree. The mark is for good: the Shard is not hosted and never retried.

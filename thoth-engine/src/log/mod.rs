@@ -1123,7 +1123,7 @@ impl Shard {
             None => (None, None),
         };
         let vis_applied = crate::visibility::applied_at_open(&slot.keyspaces.vis)?;
-        let opened_ms = clock.now_ms();
+        let opened_ms = clock.monotonic_ms();
         let shared = Arc::new(Shared {
             fs,
             paths,

@@ -2,6 +2,7 @@
 //! (thoth-ng-yyyx.38).
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use thoth_engine::clock::SystemClock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::RealFs;
 use thoth_engine::log::{Engine, ShardIdentity};
@@ -32,6 +33,7 @@ fn a_shards_sample_is_at_most_what_one_training_draws() {
         &engine,
         &config,
         Arc::new(RealFs),
+        Arc::new(SystemClock),
         &root,
         identity,
         (&[1], vec![definition], &[]),

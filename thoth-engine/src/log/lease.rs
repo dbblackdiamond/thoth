@@ -1,7 +1,7 @@
-//! A Replica's leases, on its Shard's clock (clustering design section 9.3, CL12): those the
-//! other members of its In-sync set grant it as the Primary Replica, which it answers gets
-//! under, and the last one it granted as a Secondary Replica, which it waits out before it
-//! becomes the Primary Replica.
+//! A Replica's leases, on its Shard's monotonic clock (clustering design section 9.3, CL12):
+//! those the other members of its In-sync set grant it as the Primary Replica, which it answers
+//! gets under, and the last one it granted as a Secondary Replica, which it waits out before it
+//! becomes the Primary Replica. A step of the wall clock moves none of them.
 use super::Shard;
 use crate::manifest::ReplicaRole;
 use std::collections::HashMap;
@@ -45,15 +45,16 @@ impl Shard {
     }
 
     /// Renews the lease `grantor` grants this Replica, the Primary Replica: it runs out `length`
-    /// past `stamp`, a reading of this Shard's clock taken before the grantor granted it. One
-    /// that runs out later is kept, and a stamp ahead of the clock, which stepped back since,
-    /// extends nothing; the grantor is heard from all the same ([`Self::silent_for`]).
-    pub fn renew_lease(&self, grantor: u128, stamp: u64, length: Duration) {
-        let now = self.shared.clock.now_ms();
+    /// past `stamp`, a monotonic reading of this Shard's clock under `epoch`, taken before the
+    /// grantor granted it. One that runs out later is kept; a stamp of another epoch, as one
+    /// read before a restart, or ahead of the clock extends nothing. The grantor is heard from
+    /// all the same ([`Self::silent_for`]).
+    pub fn renew_lease(&self, grantor: u128, epoch: u64, stamp: u64, length: Duration) {
+        let now = self.shared.clock.monotonic_ms();
         let mut leases = self.leases();
         let held = leases.held.entry(grantor).or_default();
         held.renewed = now;
-        if stamp <= now {
+        if epoch == self.shared.clock.monotonic_epoch() && stamp <= now {
             held.until = held
                 .until
                 .max(stamp.saturating_add(length.as_millis() as u64));
@@ -61,9 +62,9 @@ impl Shard {
     }
 
     /// Whether each of `grantors` grants this Replica a lease that has not run out, by this
-    /// Shard's clock: the Primary Replica answers gets only then. None asked, it is.
+    /// Shard's monotonic clock: the Primary Replica answers gets only then. None asked, it is.
     pub fn leased_by(&self, grantors: impl IntoIterator<Item = u128>) -> bool {
-        let now = self.shared.clock.now_ms();
+        let now = self.shared.clock.monotonic_ms();
         let leases = self.leases();
         let holds = |g: u128| leases.held.get(&g).is_some_and(|h| now < h.until);
         grantors.into_iter().all(holds)
@@ -73,7 +74,7 @@ impl Shard {
     /// else since it ran out or `grantor` last renewed it, whichever is later, or since this
     /// Replica opened or became the Primary Replica if it renewed none since.
     pub fn silent_for(&self, grantor: u128) -> Duration {
-        let now = self.shared.clock.now_ms();
+        let now = self.shared.clock.monotonic_ms();
         let leases = self.leases();
         let held = leases.held.get(&grantor);
         let heard = held.map_or(leases.since, |h| h.until.max(h.renewed));
@@ -86,15 +87,15 @@ impl Shard {
         let mut leases = self.leases();
         let grants = !leases.promoting && self.replica().role == ReplicaRole::SecondaryReplica;
         if grants {
-            leases.granted = leases.granted.max(self.shared.clock.now_ms());
+            leases.granted = leases.granted.max(self.shared.clock.monotonic_ms());
         }
         grants
     }
 
     /// Waits until the last lease this Replica granted has run out: `span`, its length and the
-    /// drift bound, past when it granted it, by this Shard's clock, or past its open if it
-    /// granted none since, as it may have granted one just before. It grants none from then
-    /// until [`Self::set_replica`] makes it a Secondary Replica again. Blocking.
+    /// drift bound, past when it granted it, by this Shard's monotonic clock, or past its open
+    /// if it granted none since, as it may have granted one just before. It grants none from
+    /// then until [`Self::set_replica`] makes it a Secondary Replica again. Blocking.
     pub fn wait_out_lease(&self, span: Duration) {
         let until = {
             let mut leases = self.leases();
@@ -103,7 +104,7 @@ impl Shard {
         };
         // Polled, so a test's clock moved by hand ends it too.
         loop {
-            let now = self.shared.clock.now_ms();
+            let now = self.shared.clock.monotonic_ms();
             if now >= until {
                 return;
             }
@@ -119,7 +120,7 @@ impl Shard {
             (_, ReplicaRole::SecondaryReplica) => leases.promoting = false,
             (ReplicaRole::SecondaryReplica, ReplicaRole::PrimaryReplica) => {
                 leases.held.clear();
-                leases.since = self.shared.clock.now_ms();
+                leases.since = self.shared.clock.monotonic_ms();
             }
             (ReplicaRole::PrimaryReplica, ReplicaRole::PrimaryReplica) => {}
         }

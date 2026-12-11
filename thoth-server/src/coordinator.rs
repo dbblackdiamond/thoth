@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use thoth_engine::clock::{Clock, SystemClock};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
@@ -383,6 +384,8 @@ pub struct Coordinator {
     server: ServerConfig,
     engine_config: EngineConfig,
     fs: Arc<dyn Fs>,
+    /// The clock of every Shard here, which the lease's heartbeat stamps from too (CL12).
+    clock: Arc<dyn Clock>,
     engine: Engine,
     catalog: Arc<CatalogStore>,
     /// The cluster the Node was opened on: its network, and the files it offers the other Nodes
@@ -660,6 +663,7 @@ impl Coordinator {
             server: config.server.clone(),
             engine_config: config.engine.clone(),
             fs,
+            clock: Arc::new(SystemClock),
             engine,
             catalog,
             cluster: kept,
@@ -1287,6 +1291,7 @@ impl Coordinator {
                         &self.engine,
                         &self.engine_config,
                         Arc::clone(&self.fs),
+                        Arc::clone(&self.clock),
                         &self.shard_root(c.id, range.shard_id),
                         identity,
                         (ids, c.definitions(ids), &c.active),

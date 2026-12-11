@@ -698,7 +698,8 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
         }),
         Call::ShardOp(ShardRequest::Heartbeat {
             node: node(2),
-            stamp: 1_733_900_000_000,
+            epoch: 0x9E37_79B9_7F4A_7C15,
+            stamp: 86_400_000,
             shards: vec![shard(1), shard(2)],
         }),
         Call::ShardOp(ShardRequest::Search {
@@ -734,7 +735,8 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
             "Shard 2 of `replicated` has 1 Replicas in its In-sync set, fewer than its `min_in_sync` of 2".into(),
         )),
         Ok(ShardResponse::Heartbeat {
-            stamp: 1_733_900_000_250,
+            epoch: 0x9E37_79B9_7F4A_7C15,
+            stamp: 86_400_250,
         }),
         // A get's refusal, by a Primary Replica cut off from its In-sync set.
         Err(ApiError::NoLease(
