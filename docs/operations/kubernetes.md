@@ -418,6 +418,33 @@ kept: delete the claim first (Scale a cluster down, step 6).
   (`docs/design/clustering-design.md` section 13.3) carry each Node's own time, and the exact gets of
   replication, a later stage, will bound the drift between Nodes as a requirement.
 
+### A Collection's Replicas: raise, lower, replace a lost one
+
+From cluster level 0.0.4, through any pod, with the management key (`docs/design/api-layer-design.md`
+sections 6.8 and 6.10):
+
+- **Raise `replicas`**: `PATCH /v1/tenants/{tenant}/collections/{name}` with
+  `{ "replicas": 2 }`, from 1 as well. It is refused, 503 `cluster_unavailable`, with fewer Nodes
+  not draining than asked, so scale up first. It answers at once; the Leader then adds a Replica to
+  each Shard, on the Node holding the fewest, copied from the Primary Replica while the Shard
+  serves. Watch `GET /cluster/placement`: each add shows in the Shard's `moving`, `adds` `true`,
+  and is done once the Node is in its `in_sync`. A copy reads about 3 KB per document from the
+  Primary Replica's Node, at `server.move_bytes_per_second`; every Shard copies at once.
+- **Lower `replicas`**: the same call, `{ "replicas": 1 }` (with `min_in_sync` too if it would
+  exceed `replicas`, else 400). Each Shard loses a Secondary Replica at once, one outside the
+  In-sync set first, never its Primary Replica, and the Node it was on removes its files.
+- **Raise `min_in_sync`**: `{ "min_in_sync": 2 }`. A Shard whose In-sync set is smaller refuses
+  writes, 503 `in_sync_below_min`, until enough Replicas caught up: raise `replicas` first and wait
+  for the adds.
+- **Replace a lost Replica**, a Secondary Replica whose Node is gone for good (its Primary Replica
+  lost is replaced by the Leader, on its own, from the In-sync set): add one on another Node,
+  `POST /cluster/collections/{id}/shards/{shard_id}/replicas` with `{ "node": "<id>" }`, wait until
+  that Node is in the Shard's `in_sync`, then remove the lost one,
+  `DELETE /cluster/collections/{id}/shards/{shard_id}/replicas/{lost node id}`. The removal is
+  refused, 409 `remove_refused`, for the Primary Replica, for a Replica the In-sync set needs for
+  `min_in_sync`, and while it would leave the Shard fewer Replicas than `replicas`: add first. A
+  Node removed while down removes its files when it comes back.
+
 ### A Node lost for good
 
 When a pod's volume is gone for good (its disk, or its claim deleted):
