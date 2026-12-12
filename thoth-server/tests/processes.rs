@@ -1174,9 +1174,10 @@ fn longest_gap(times: &[Instant], from: Instant, to: Instant) -> (Duration, Inst
 /// Clustering design section 2's target, with the default settings: a Node lost stalls the
 /// writes of a Shard whose Primary Replica it held for about 15 s.
 const LOST_PRIMARY_REPLICA: Duration = Duration::from_secs(15);
-/// And those of a Shard whose Secondary Replica it held for about 5 s: `server.replica_lag_timeout`,
-/// a tenth of it to the next look, and a Catalog change; the bound leaves a loaded machine 2.5 s.
-const LOST_SECONDARY_REPLICA: Duration = Duration::from_secs(8);
+/// And those of a Shard whose Secondary Replica it held for about 7 s: `server.replica_lag_timeout`,
+/// a tenth of it to the next look, a Catalog change, and the wait past the removal (1.5 s, CL13);
+/// the bound leaves a loaded machine 2.5 s.
+const LOST_SECONDARY_REPLICA: Duration = Duration::from_secs(10);
 
 /// A kill of [`a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledged_write`]:
 /// the Node, the Shards whose Primary Replica it held and those whose Secondary Replica, and when
