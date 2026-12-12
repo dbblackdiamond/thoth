@@ -250,13 +250,21 @@ fn replica(cluster: &Cluster, at: usize, c: &Collection) -> Arc<ShardHost> {
 }
 
 /// Waits, reading every 2 ms, until the Node at `at` reads Node `out` out of the first Shard's
-/// In-sync set, and with `placed` false out of its Placement too: when it did.
+/// In-sync set, and with `placed` false out of its Placement too: when it first read it out of
+/// the set since it last read it in, which a removal for its lag on a loaded machine may do
+/// before it is taken out.
 fn removal(cluster: &Cluster, at: usize, out: Uuid, placed: bool) -> Instant {
-    let start = Instant::now();
+    let (start, mut left) = (Instant::now(), None);
     loop {
         let s = cluster.nodes[at].shard();
-        if !s.in_sync.contains(&out) && s.placement.contains(&out) == placed {
-            return Instant::now();
+        match s.in_sync.contains(&out) {
+            true => left = None,
+            false => {
+                let left = *left.get_or_insert_with(Instant::now);
+                if s.placement.contains(&out) == placed {
+                    return left;
+                }
+            }
         }
         assert!(start.elapsed() < Duration::from_secs(120), "{s:#?}");
         std::thread::sleep(Duration::from_millis(2));
@@ -458,8 +466,12 @@ fn taken_out_while_in_touch(
     cluster.partition(r, 0);
     let cut = Instant::now();
     std::thread::sleep(WINDOW + Duration::from_millis(500));
-    take_out(&cluster, &c, id);
-    let removed = removal(&cluster, p, id, false);
+    // Read from before the call, which answers once the Leader has reconciled too.
+    let removed = std::thread::scope(|scope| {
+        let removed = scope.spawn(|| removal(&cluster, p, id, false));
+        take_out(&cluster, &c, id);
+        removed.join().unwrap()
+    });
     missed_nothing(watch, &held, (cut, removed));
 }
 
