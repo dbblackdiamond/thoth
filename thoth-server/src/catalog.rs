@@ -2183,6 +2183,9 @@ struct Group {
     /// The entry written last to `raft::COMMITTED`, and the Catalog applied through it, which
     /// [`CatalogStore::snapshot`] returns.
     held: Arc<Mutex<(Option<raft::LogId>, Arc<Catalog>)>>,
+    /// When this Node last heard its Leader with its Catalog applied through all it had said
+    /// is committed ([`CatalogStore::current_within`]).
+    heard: Arc<Mutex<raft::Heard>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2253,6 +2256,7 @@ impl Local {
             raft,
             applied,
             held,
+            heard: Arc::default(),
         })
     }
 
@@ -2598,8 +2602,11 @@ impl CatalogStore {
     /// lost ([`raft::holds_current`]).
     pub fn current_within(&self, within: Duration) -> bool {
         let within = self.current_window(within);
-        let metrics = self.raft().metrics();
-        let current = raft::holds_current(&metrics.borrow_watched(), within);
+        let (metrics, heard) = {
+            let group = lock(&self.group);
+            (group.raft.metrics(), Arc::clone(&group.heard))
+        };
+        let current = raft::holds_current(&metrics.borrow_watched(), within, &mut lock(&heard));
         current
     }
 
