@@ -69,7 +69,11 @@ pub(crate) fn refuses_searches(
         return Some("not in its In-sync set");
     }
     if holds_primary(s, node) {
-        let others = || (s.in_sync.iter()).filter(|n| **n != node).map(|n| n.as_u128());
+        let others = || {
+            (s.in_sync.iter())
+                .filter(|n| **n != node)
+                .map(|n| n.as_u128())
+        };
         // A Move's fenced source, or a Replica named waiting out its lease, holds none.
         let primary = shard.shard.replica().role == ReplicaRole::PrimaryReplica;
         let leased = others().next().is_none() || (primary && shard.shard.leased_by(others()));

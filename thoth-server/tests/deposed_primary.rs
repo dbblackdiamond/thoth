@@ -306,10 +306,15 @@ fn missed_nothing(cluster: &Cluster, (p, r): (usize, usize), watch: Watch, cut: 
     std::thread::sleep(WINDOW + Duration::from_secs(3));
     let deposed_read = cluster.nodes[p].shard().primary_replica == Some(id);
     let (acked, searched) = watch.stop();
-    let first = acked.into_iter().find(|at| *at > cut + Duration::from_secs(1));
+    let first = acked
+        .into_iter()
+        .find(|at| *at > cut + Duration::from_secs(1));
     let first = first.expect("no write acknowledged by the Replica named");
     let answered = searched.iter().filter(|(_, s)| *s == StatusCode::OK);
-    let last = answered.map(|(at, _)| *at).max().expect("it answered no search");
+    let last = answered
+        .map(|(at, _)| *at)
+        .max()
+        .expect("it answered no search");
     println!(
         "the change read on the Leader {:?} past the cut, the first write acknowledged {:?} past that, the deposed one's last search answered {:?} past the cut, its Node read the change: {deposed_read}",
         changed - cut,
@@ -379,5 +384,9 @@ fn a_deposed_primary_replica_whose_node_hears_the_leader_serves_no_search_missin
     let cut = Instant::now();
     missed_nothing(&cluster, (p, r), watch, cut);
     let id = cluster.nodes[r].id();
-    assert_eq!(cluster.nodes[p].shard().primary_replica, Some(id), "its Node hears the Leader");
+    assert_eq!(
+        cluster.nodes[p].shard().primary_replica,
+        Some(id),
+        "its Node hears the Leader"
+    );
 }
