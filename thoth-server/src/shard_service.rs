@@ -11,8 +11,8 @@
 //! of it there.
 use crate::catalog::{CatalogStore, CollectionState, ShardRange};
 use crate::coordinator::{
-    answers_gets, fenced, holds_in_sync, holds_primary, locate, serves_searches, takes_writes,
-    ApiError,
+    answers_gets, catalog_current, fenced, holds_in_sync, holds_primary, locate, serves_searches,
+    takes_writes, ApiError,
 };
 use crate::file_copy::Offered;
 use crate::host::{CollectionHost, ShardHost};
@@ -708,6 +708,9 @@ pub struct ShardService {
     pub config: EngineConfig,
     /// This Node's Catalog, which an op its Shard's Primary Replica serves is checked against.
     pub catalog: Weak<CatalogStore>,
+    /// `server.replica_lag_timeout`, which bounds how long a Secondary Replica out of touch with
+    /// its Primary Replica serves searches ([`serves_searches`]).
+    pub replica_lag_timeout: Duration,
 }
 
 impl ShardService {
@@ -835,11 +838,13 @@ impl ShardService {
         let parts = self.in_sync(parts, primary_terms)?;
         let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
         let (catalog, here) = (store.snapshot(), store.id());
+        let current = || catalog_current(&store, self.replica_lag_timeout);
         let lagging = lagging.iter().copied().chain(std::iter::repeat(false));
         let (mut read, mut refused) = (Vec::new(), Vec::new());
         for ((shard, part), lagging) in parts.into_iter().zip(lagging) {
             let s = locate(&catalog, shard.identity).map(|(c, at)| &c.shards[at]);
-            let serves = |lagging| s.is_some_and(|s| serves_searches(s, here, &shard, lagging));
+            let serves =
+                |lagging| s.is_some_and(|s| serves_searches(s, here, &shard, lagging, current));
             if !serves(true) {
                 return Err(ApiError::ShardUnavailable);
             }

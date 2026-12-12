@@ -2450,6 +2450,17 @@ impl CatalogStore {
         metrics.current_leader.map(Uuid::from_u128)
     }
 
+    /// Whether this Node's Catalog holds every change committed until `within` ago, taken at
+    /// most the Catalog's least election timeout, past which a follower takes its Leader to be
+    /// lost ([`raft::holds_current`]).
+    pub fn current_within(&self, within: Duration) -> bool {
+        let raft = self.raft();
+        let least = Duration::from_millis(raft.config().election_timeout_min);
+        let metrics = raft.metrics();
+        let current = raft::holds_current(&metrics.borrow_watched(), within.min(least));
+        current
+    }
+
     /// Whether this Node's Catalog holds every entry its Raft log does, so every Collection it
     /// ever applied: not while it applies what it appended, nor after a start that met no
     /// Leader, which holds its last snapshot's Catalog.

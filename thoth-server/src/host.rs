@@ -29,9 +29,10 @@ pub struct ShardHost {
     /// Its `thoth_api_shard_open` series: 1 while hosted and serving, 0 from a failure or the
     /// close on.
     open: metrics::Gauge,
-    /// As a Secondary Replica, until when it is in touch with its Primary Replica: from the time
-    /// it sent the last ask its Primary Replica answered, `server.replica_lag_timeout`
-    /// (`coordinator/replicas.rs`); none before the first answer.
+    /// As a Secondary Replica, until when it is in touch with its Primary Replica:
+    /// `server.replica_lag_timeout` past the time it sent an ask its Primary Replica heard when
+    /// it lacked nothing that one held durably: one answered with nothing to ship, or one whose
+    /// whole answer a later answered ask names all of (`Coordinator::ship_once`); none before.
     in_touch_until: Mutex<Option<Instant>>,
     /// Its Indexing lag series as the Primary Replica and as a Secondary Replica
     /// ([`Self::report_indexing_lag`]); both 0 once closed.

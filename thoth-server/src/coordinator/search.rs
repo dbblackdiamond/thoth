@@ -677,6 +677,11 @@ impl Coordinator {
             })
             .collect();
         let ats: Vec<usize> = (0..n).filter(|at| !lost.contains(at)).collect();
+        // Named, with why, rather than the bare 503 of a Collection of one Replica.
+        let none = ats.iter().find(|at| read[**at].is_none());
+        if let Some(&at) = none.filter(|_| !partial && c.replicas > 1) {
+            return Err(self.unserved(c, at, tried, lagging));
+        }
         let (mut route, mut missing) = self.search_route(catalog, (&ats, &read), partial)?;
         missing.extend(lost);
         let terms = |ats: &[usize]| -> Vec<u64> {
@@ -769,6 +774,14 @@ impl Coordinator {
                             continue;
                         }
                     }
+                    let searched = match searched {
+                        Err(ApiError::ShardUnavailable | ApiError::PastFreshnessTarget(_))
+                            if !partial && c.replicas > 1 =>
+                        {
+                            Err(self.unserved(c, at, tried, lagging))
+                        }
+                        searched => searched,
+                    };
                     if let Some(searched) = kept(&mut left_out, &[at], searched)? {
                         (views[at], lists[at]) = searched;
                     }

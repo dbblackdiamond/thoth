@@ -48,7 +48,7 @@ use crate::catalog::{
 use crate::file_copy::CALL_WAIT;
 use crate::host::ShardHost;
 use crate::shard_ops::append_error;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use thoth_engine::log::ShardIdentity;
@@ -569,11 +569,15 @@ impl Coordinator {
     /// places no such Secondary Replica here. The Replica is held only while it is read, cut
     /// or appended to, and the Coordinator not across the call, which its Primary Replica may
     /// hold: a reconcile closing the Replica, or the Node stopping, would wait on it.
+    /// `caught_up` keeps, for each recent ask whose answer held its Primary Replica's whole log,
+    /// the Primary term, when it was sent, and the Seq this Replica held once it appended it:
+    /// an answer to an ask naming that much keeps it in touch from then (`ShardHost::in_touch`).
     fn ship_once(
         self: Arc<Self>,
         rt: &tokio::runtime::Runtime,
         (id, shard): (Uuid, u32),
         agreed: &mut Option<(u64, u64)>,
+        caught_up: &mut VecDeque<(u64, Instant, u64)>,
     ) -> Result<Option<bool>, String> {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
         let Some((c, at)) = secondary_of(&catalog, (id, shard), here) else {
@@ -603,7 +607,7 @@ impl Coordinator {
         };
         let serves = cannot_lead(c, &open).is_none().then_some(c.version);
         let this = Arc::downgrade(&self);
-        let in_touch_until = Instant::now() + self.server.replica_lag_timeout;
+        let (sent, lag_timeout) = (Instant::now(), self.server.replica_lag_timeout);
         drop((open, catalog, self));
         let asker = (serves, state.primary_term);
         let asked = client.ship_replica(identity, here, (held + 1, held, committed), asker);
@@ -625,8 +629,25 @@ impl Coordinator {
                 state.primary_term
             ));
         }
-        // It serves searches while in touch (clustering design section 9.4, `route::serves_searches`).
-        open.in_touch(in_touch_until);
+        // It serves searches while in touch (clustering design section 9.4, `route::refuses_searches`).
+        // Its Primary Replica heard this ask, naming all it held durably when it answered, if it
+        // shipped nothing, or all the latest whole answer the ask covers shipped: so it sees it
+        // lack only Seqs durable after that ask's sending, and removes it no sooner than the
+        // timeout past it (`Followers::lag`).
+        caught_up.retain(|(term, ..)| *term == current);
+        if bytes.is_empty() {
+            caught_up.push_back((current, sent, held));
+        }
+        while caught_up
+            .get(1)
+            .is_some_and(|(_, _, through)| *through <= held)
+        {
+            caught_up.pop_front();
+        }
+        if let Some((_, sent, _)) = caught_up.front().filter(|(.., through)| *through <= held) {
+            open.in_touch(*sent + lag_timeout);
+        }
+        let (whole, shipped) = ((bytes.len() as u64) < PART_BYTES, !bytes.is_empty());
         let mut held = held;
         if open.shard.durable_seq() > held {
             let own = open.shard.ship_log(held + 1, u64::MAX);
@@ -658,6 +679,13 @@ impl Coordinator {
                 .0;
         }
         *agreed = Some((current, held));
+        if whole && shipped {
+            // shortcut: the oldest dropped past 1024, which only shortens being in touch.
+            if caught_up.len() >= 1024 {
+                caught_up.pop_front();
+            }
+            caught_up.push_back((current, sent, held));
+        }
         if let Some(move_id) = adding {
             this.progressed(move_id);
         }
@@ -715,6 +743,8 @@ fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
     let (mut wait, mut failed) = (FIRST_WAIT, None);
     // Under which Primary term, and through which Seq, its log is its Primary Replica's.
     let mut agreed = None;
+    // When it sent its recent asks whose whole answers it appended ([`Coordinator::ship_once`]).
+    let mut caught_up = VecDeque::new();
     loop {
         let Some(this) = this.upgrade() else {
             return;
@@ -723,7 +753,7 @@ fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
             lock(&this.secondaries).remove(&(id, shard));
             return;
         }
-        let slept = match this.ship_once(&rt, (id, shard), &mut agreed) {
+        let slept = match this.ship_once(&rt, (id, shard), &mut agreed, &mut caught_up) {
             Ok(None) => {
                 let Some(this) = weak.upgrade() else {
                     return;

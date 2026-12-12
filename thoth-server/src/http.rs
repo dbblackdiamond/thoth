@@ -169,9 +169,8 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         | ApiError::ShardFailed(_)
         | ApiError::Misrouted(_)
         | ApiError::NoPrimaryReplica
-        | ApiError::PastFreshnessTarget(_) => {
-            (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
-        }
+        | ApiError::PastFreshnessTarget(_)
+        | ApiError::SearchUnserved(_) => (StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable"),
         ApiError::InSyncBelowMin(_) => (StatusCode::SERVICE_UNAVAILABLE, "in_sync_below_min"),
         ApiError::NoLease(_) => (StatusCode::SERVICE_UNAVAILABLE, "no_lease"),
         ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
@@ -199,6 +198,7 @@ fn retry_after(error: &ApiError) -> Option<u64> {
         | ApiError::TooManySearches
         | ApiError::IndexNotReady(_)
         | ApiError::NoPrimaryReplica
+        | ApiError::SearchUnserved(_)
         | ApiError::InSyncBelowMin(_)
         | ApiError::NoLease(_) => Some(1),
         _ => None,
