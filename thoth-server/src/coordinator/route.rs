@@ -96,7 +96,16 @@ pub(crate) fn serves_searches(
 /// heartbeat before the cut, so first while it lags by up to two thirds, 3.5 s with the
 /// defaults, where a Secondary Replica keeping up lags by an ask or two.
 pub(crate) fn catalog_current(store: &CatalogStore, lag_timeout: Duration) -> bool {
-    store.current_within(lag_timeout / 3)
+    store.current_within(current_window(store, lag_timeout))
+}
+
+/// How long past its Leader's last word a Catalog stays current ([`catalog_current`]): a third of
+/// `lag_timeout`, at most the Catalog's least election timeout. A Primary Replica waits that long
+/// past applying a member's removal from its In-sync set before it acknowledges a write that
+/// member lacks (CL13, `Followers::waits_on_left`): by then its Node has applied the removal too,
+/// or its Catalog is current no more.
+pub(crate) fn current_window(store: &CatalogStore, lag_timeout: Duration) -> Duration {
+    store.current_window(lag_timeout / 3)
 }
 
 /// The Nodes a search goes to, each with the positions of the Shards it answers for: `None` is
