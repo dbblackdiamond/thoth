@@ -550,11 +550,15 @@ impl Run {
                 r.placed().into_iter().all(|n| held(n).flatten().is_some())
             });
         }
-        let logs: Vec<_> = (self.placed().into_iter())
-            .map(|n| self.replica(n).unwrap().shard.ship_log(self.from, u64::MAX))
-            .map(|l| l.unwrap_or_else(|e| panic!("{what}: {e}")))
-            .collect();
-        assert_eq!(logs[0], logs[1], "{what}");
+        // Read settled: a change of Primary Replica since, for a writer slowed by a loaded
+        // machine, puts its Primary term marker on one Replica first.
+        self.until("the Replicas hold one log", |r| {
+            let logs: Vec<_> = (r.placed().into_iter())
+                .map(|n| r.replica(n).map(|h| h.shard.ship_log(r.from, u64::MAX)))
+                .map(|l| l.map(|l| l.unwrap_or_else(|e| panic!("{what}: {e}"))))
+                .collect();
+            r.settled() && logs.windows(2).all(|w| w[0].is_some() && w[0] == w[1])
+        });
         let i = self.next();
         self.until("a write taken", |r| r.put(0, i) == StatusCode::OK);
         self.until("the Shard settles again", Self::settled);

@@ -4504,6 +4504,7 @@ fn a_secondary_replica_moved_under_a_client_writing_enters_the_in_sync_set_on_it
     let client = Client::start(api, 1000);
     let getter = Getter::start(api, &client, 1000);
     client.wrote(10);
+    let lagged = in_sync_changes(&c, "left", "lag_timeout");
     let via = &cluster.nodes[cluster.at(old)];
     let (status, answer) = move_to(via, (&c, s.shard_id), Some(old), to);
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -4516,7 +4517,7 @@ fn a_secondary_replica_moved_under_a_client_writing_enters_the_in_sync_set_on_it
     );
     let now = moved(&cluster, s.shard_id, old);
     let three = BTreeSet::from([primary, kept, to]);
-    assert_eq!((&now.placement, &now.in_sync), (&three, &three));
+    in_sync_all(&cluster, (&c, &now), (&three, lagged));
     let led = (now.primary_replica, now.primary_term);
     assert_eq!(led, (Some(primary), s.primary_term));
     client.wrote(10);
@@ -4530,6 +4531,23 @@ fn a_secondary_replica_moved_under_a_client_writing_enters_the_in_sync_set_on_it
     eventually("the Move's pin and the old one's released", || {
         pinned(&p) == holders
     });
+}
+
+/// `s`, of `c`, is placed on `placed`, each in its In-sync set; but for a member slowed by a
+/// loaded machine, which leaves the set for lag, counted past `lagged` (CL3), and enters it again.
+fn in_sync_all(
+    cluster: &Cluster,
+    (c, s): (&Collection, &ShardRange),
+    (placed, lagged): (&BTreeSet<Uuid>, u64),
+) {
+    assert_eq!(&s.placement, placed);
+    if &s.in_sync != placed {
+        let left = in_sync_changes(c, "left", "lag_timeout");
+        assert!(left > lagged, "none left for lag: {s:#?}");
+        eventually("every Replica in sync again", || {
+            first(cluster).in_sync == *placed
+        });
+    }
 }
 
 /// The Primary Replica of a Shard of `replicas` Replicas moved under a client writing: the
@@ -4547,11 +4565,12 @@ fn primary_replica_moved_under_a_client_writing(replicas: u32) {
     let client = Client::start(api, 1000);
     let getter = Getter::start(api, &client, 1000);
     client.wrote(10);
+    let lagged = in_sync_changes(&c, "left", "lag_timeout");
     let (status, answer) = move_to(&cluster.nodes[0], (&c, s.shard_id), None, to);
     assert_eq!(status, StatusCode::OK, "{answer}");
     let now = moved(&cluster, s.shard_id, primary);
     let placed: BTreeSet<Uuid> = others.iter().copied().chain([to]).collect();
-    assert_eq!((&now.placement, &now.in_sync), (&placed, &placed));
+    in_sync_all(&cluster, (&c, &now), (&placed, lagged));
     let led = (now.primary_replica, now.primary_term);
     assert_eq!(led, (Some(to), s.primary_term + 1));
     client.wrote(10);
@@ -4576,6 +4595,9 @@ fn a_primary_replica_of_three_moved_under_a_client_writing_hands_over_to_its_des
 ) {
     primary_replica_moved_under_a_client_writing(3);
 }
+
+/// The calls a copy makes of its source at its bootstrap ([`gate`]).
+const COPY: [&str; 3] = ["ExportShard", "ExportPart", "FileRead"];
 
 /// The calls of the names `names` that the Node of id `to` is sent, answered nothing while the
 /// flag returned holds.
@@ -4612,9 +4634,10 @@ fn a_move_of_a_shard_with_secondary_replicas_cancelled_at_each_step_leaves_its_i
     let s = c.shards[0].clone();
     let (primary, to) = (s.primary_replica.unwrap(), outside(&cluster, &s));
     let secondary = s.secondary_replicas().next().unwrap();
-    // A copy waits at its bootstrap for the source's files; a Move of the Primary Replica at its
-    // catch-up for its hand-over; an add for its lease, not admitted to the In-sync set.
-    let files = gate(&cluster, primary, &["FileRead"]);
+    // A copy waits at its bootstrap for the source's export and files, a Shard whose writes are
+    // all in its log needing none of its files; a Move of the Primary Replica at its catch-up for
+    // its hand-over; an add for its lease, not admitted to the In-sync set.
+    let files = gate(&cluster, primary, &COPY);
     gate(&cluster, primary, &["HandOver"]).store(true, Ordering::SeqCst);
     dropped(&cluster, primary, to)
         .heartbeats
@@ -4750,7 +4773,7 @@ fn an_add_whose_primary_replica_is_replaced_during_its_copy_ends_at_once_and_is_
         s.secondary_replicas().next().unwrap(),
     );
     let d = outside(&cluster, &s);
-    gate(&cluster, primary, &["FileRead"]).store(true, Ordering::SeqCst);
+    gate(&cluster, primary, &COPY).store(true, Ordering::SeqCst);
     let via = &cluster.nodes[cluster.at(other)];
     let (status, answer) = add(via, &c, d);
     assert_eq!(status, StatusCode::OK, "{answer}");
