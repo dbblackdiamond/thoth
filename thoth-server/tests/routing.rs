@@ -644,11 +644,13 @@ fn stalls(config: &mut Config) {
 
 /// Three Nodes, a Collection with a Shard on each; writes and gets of a few keys through random
 /// Nodes, among partitions, lost and delayed messages, Node restarts and power cuts, and with
-/// `moves`, Moves of a Shard to another Node, some cancelled, all drawn from `seed`. Every get
-/// must read what [`Model`] allows; at the end, with every Node up and reached, every Move
-/// ended, every key reads through every Node, and no Node holds a Replica the Catalog does not
-/// place there or a retention pin. Returns how many Moves it started.
-fn simulate(seed: u64, moves: bool) -> usize {
+/// `moves`, Moves of a Shard to another Node, some cancelled, all drawn from `seed`: then the
+/// Collection has two Replicas of each Shard, and a Move moves one or the other
+/// (`thoth-ng-6xc9.21`). Every get must read what [`Model`] allows; at the end, with every Node
+/// up and reached, every Move ended, every key reads through every Node, and no Node holds a
+/// Replica the Catalog does not place there or a Move's retention pin. Returns how many Moves it
+/// started, and how many of them moved a Secondary Replica.
+fn simulate(seed: u64, moves: bool) -> (usize, usize) {
     let mut rng = Rng::new(seed);
     let network = InMemoryNetwork::new(seed, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -667,10 +669,11 @@ fn simulate(seed: u64, moves: bool) -> usize {
             .unwrap();
     }
     same(&nodes);
-    created(
-        &nodes[0],
-        &json!({ "name": "articles", "shards": 3, "fields": { "year": {} } }).to_string(),
-    );
+    let mut decl = json!({ "name": "articles", "shards": 3, "fields": { "year": {} } });
+    if moves {
+        decl["replicas"] = json!(2);
+    }
+    created(&nodes[0], &decl.to_string());
     let ids: Vec<String> = nodes
         .iter()
         .map(|n| n.coordinator.node_id().to_string())
@@ -681,7 +684,7 @@ fn simulate(seed: u64, moves: bool) -> usize {
     };
     network.set_faults(lossy);
     let (mut model, mut written, mut restarts) = (Model::default(), 0, 0);
-    let mut started = 0;
+    let (mut started, mut secondaries) = (0, 0);
     let rt = runtime();
     for step in 0..STEPS {
         let what = format!("seed {seed}, step {step}");
@@ -724,9 +727,9 @@ fn simulate(seed: u64, moves: bool) -> usize {
                 network.partition(&ids[a], &ids[b]);
             }
             90..=95 => network.heal(),
-            // A Move of a random Shard to a random Node, back to one it left or one a Move of it
-            // cancelled or abandoned left too, or the Move listed cancelled, through a random
-            // Node.
+            // A Move of a random Replica of a random Shard to a random Node, back to one it left
+            // or one a Move of it cancelled or abandoned left too, or the Move listed cancelled,
+            // through a random Node.
             100.. => {
                 let (at, n) = (rng.below(3) as usize, rng.below(3) as usize);
                 let to = Uuid::parse_str(&ids[rng.below(3) as usize]).unwrap();
@@ -742,10 +745,15 @@ fn simulate(seed: u64, moves: bool) -> usize {
                     Some(_) => {}
                     None => {
                         let shard = c.shards[at].shard_id;
-                        let _ = rt.block_on(coordinator.start_move(c.id, shard, to));
+                        let placed: Vec<Uuid> = c.shards[at].placement.iter().copied().collect();
+                        let source = placed[rng.below(placed.len() as u64) as usize];
+                        let moved = coordinator.move_replica((c.id, shard), Some(source), to);
+                        let _ = rt.block_on(moved);
                         let catalog = coordinator.catalog();
                         let s = &catalog.collection(1, "articles").unwrap().shards[at];
-                        started += s.moving.as_ref().is_some_and(|m| m.destination == to) as usize;
+                        let listed = s.moving.as_ref().filter(|m| m.destination == to);
+                        started += listed.is_some() as usize;
+                        secondaries += listed.is_some_and(|m| m.adds) as usize;
                     }
                 }
             }
@@ -811,7 +819,7 @@ fn simulate(seed: u64, moves: bool) -> usize {
             );
         }
     }
-    // Each Node hosts the Replicas the Catalog places on it, and holds no retention pin.
+    // Each Node hosts the Replicas the Catalog places on it, and holds no Move's retention pin.
     let c = catalog.collection(1, "articles").unwrap();
     for node in &nodes {
         let here = node.coordinator.node_id();
@@ -823,9 +831,8 @@ fn simulate(seed: u64, moves: bool) -> usize {
         loop {
             let replicas = node.coordinator.replicas(c.id);
             let hosted: BTreeSet<u32> = replicas.iter().map(|r| r.identity.shard_id).collect();
-            let pinned = replicas
-                .iter()
-                .any(|r| !r.shard.retention_pins().is_empty());
+            let pins = replicas.iter().flat_map(|r| r.shard.retention_pins());
+            let pinned = pins.into_iter().any(|p| !p.holder.starts_with("replica-"));
             if hosted == placed && !pinned {
                 break;
             }
@@ -843,7 +850,7 @@ fn simulate(seed: u64, moves: bool) -> usize {
         .values()
         .filter(|(acknowledged, _)| acknowledged.is_some());
     assert!(held.count() >= KEYS as usize / 2, "seed {seed}");
-    started
+    (started, secondaries)
 }
 
 #[test]
@@ -856,8 +863,15 @@ fn no_acknowledged_write_is_lost_under_partitions_lost_messages_restarts_and_pow
 #[test]
 fn no_acknowledged_write_is_lost_across_moves_some_cancelled_under_partitions_lost_messages_restarts_and_power_cuts(
 ) {
-    let started: usize = MOVE_SEEDS.iter().map(|seed| simulate(*seed, true)).sum();
-    assert!(started > 0);
+    let runs: Vec<_> = MOVE_SEEDS
+        .iter()
+        .map(|seed| simulate(*seed, true))
+        .collect();
+    let (started, secondaries): (usize, usize) = (
+        runs.iter().map(|r| r.0).sum(),
+        runs.iter().map(|r| r.1).sum(),
+    );
+    assert!(started > secondaries && secondaries > 0, "{runs:?}");
 }
 
 fn search_path(collection: &str) -> String {

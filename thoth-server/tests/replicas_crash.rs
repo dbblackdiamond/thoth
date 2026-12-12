@@ -1,10 +1,12 @@
 //! Power cuts at every step of a change of Primary Replica, of a returning Replica's cut-back, of
 //! a Secondary Replica following its Primary Replica's log, and of a Secondary Replica catching
-//! up and entering the In-sync set (clustering design section 9.3, thoth-ng-6xc9.14).
+//! up and entering the In-sync set (clustering design section 9.3, thoth-ng-6xc9.14), and of a
+//! Move of either Replica to a fourth Node (section 8, thoth-ng-6xc9.21).
 //!
-//! Three Nodes in one process, on one in-memory network, each over its own data directory through
-//! a `FaultFs` of its own: Node 0 the Leader and the one voter, draining, so that the Collection's
-//! one Shard has its two Replicas on the two other Nodes. A clean run of each operation records
+//! Three Nodes, or four for a Move, in one process, on one in-memory network, each over its own
+//! data directory through a `FaultFs` of its own: Node 0 the Leader and the one voter, draining,
+//! so that the Collection's one Shard has its two Replicas on two other Nodes, and a Move's
+//! destination is the one left. A clean run of each operation records
 //! the crash points each Node hits from the operation's start to its end; then, for each Node,
 //! each point and a sample of its hits, the operation runs again with that Node's power cut there,
 //! the Node restarts on what its files held durably, and the operation goes on. Whatever the cut,
@@ -73,11 +75,13 @@ fn start(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>) -> Result<
     })
 }
 
-/// The Nodes of an operation by their part in it, as a [`Cut`] names them.
-const ROLES: [&str; 3] = [
+/// The Nodes of an operation by their part in it, as a [`Cut`] names them: the last only in a
+/// cluster of four, a Move's destination.
+const ROLES: [&str; 4] = [
     "the Leader",
     "the Primary Replica's Node",
     "the Secondary Replica's Node",
+    "the Node holding no Replica",
 ];
 
 /// Where the power is cut: on the Node of [`ROLES`] at `role`, at the `nth` hit of the crash
@@ -98,7 +102,8 @@ fn hits(fault: &FaultFs) -> Hits {
         .collect()
 }
 
-/// A cluster of three Nodes holding `articles`, on which operations run, each `cut` or clean.
+/// A cluster of three or four Nodes holding `articles`, on which operations run, each `cut` or
+/// clean.
 struct Run {
     /// Declared first: dropped before their directories.
     nodes: Vec<Node>,
@@ -113,29 +118,30 @@ struct Run {
     /// By Node, the hits since the operation's start on the `FaultFs`s it restarted from, and the
     /// hits of its current one when it started, or when the operation did.
     before: Vec<(Hits, Hits)>,
-    /// The Collection's id; the Nodes holding its Primary Replica and its Secondary Replica, and
-    /// the Primary Replica's next Seq, as the operation started.
+    /// The Collection's id; the Nodes holding its Primary Replica and its Secondary Replica, the
+    /// one holding neither (0 in a cluster of three), and the Primary Replica's next Seq, as the
+    /// operation started.
     c: Uuid,
     p: usize,
     s: usize,
+    d: usize,
     from: u64,
     /// The documents `doc-{i}` whose writes were acknowledged, and the last `i` written.
     acked: BTreeSet<u64>,
     last: u64,
     /// The highest Primary term any Node's Catalog showed, and the Catalog version each showed.
     term: u64,
-    versions: [u64; 3],
+    versions: Vec<u64>,
 }
 
 impl Run {
-    /// Three Nodes, the first the Leader, the one voter and draining, and `articles` created on
-    /// one Shard of two Replicas, one on each other Node, which hold [`BEFORE`] documents, in
-    /// sync.
-    fn new(what: String) -> Self {
+    /// `n` Nodes, the first the Leader, the one voter and draining, and `articles` created on
+    /// one Shard of two Replicas, each on another Node, which hold [`BEFORE`] documents, in sync.
+    fn new(what: String, n: usize) -> Self {
         global_telemetry();
         let network = InMemoryNetwork::new(0, Faults::default());
-        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        let faults: Vec<_> = (0..3)
+        let dirs: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
+        let faults: Vec<_> = (0..n)
             .map(|_| Arc::new(FaultFs::new(unsynced_fs())))
             .collect();
         let nodes: Vec<Node> = (dirs.iter().zip(&faults))
@@ -158,15 +164,16 @@ impl Run {
             what,
             cut: None,
             restarted: false,
-            before: vec![Default::default(); 3],
+            before: vec![Default::default(); n],
             c: Uuid::nil(),
             p: 1,
             s: 2,
+            d: 0,
             from: 1,
             acked: BTreeSet::new(),
             last: 0,
             term: 0,
-            versions: [0; 3],
+            versions: vec![0; n],
         };
         run.until("every Node reads the same Catalog", |r| {
             let read: Vec<_> = (r.nodes.iter()).map(|n| n.coordinator.catalog()).collect();
@@ -202,12 +209,17 @@ impl Run {
     }
 
     fn at(&self, id: Uuid) -> usize {
-        (0..3).find(|n| self.id(*n) == id).unwrap()
+        (0..self.dirs.len()).find(|n| self.id(*n) == id).unwrap()
     }
 
     /// The Node at `role` of [`ROLES`].
     fn on(&self, role: usize) -> usize {
-        [0, self.p, self.s][role]
+        [0, self.p, self.s, self.d][role]
+    }
+
+    /// The roles of [`ROLES`] its Nodes hold.
+    fn roles(&self) -> usize {
+        self.dirs.len().min(ROLES.len())
     }
 
     /// The next document's `i`.
@@ -222,10 +234,19 @@ impl Run {
         catalog.collection(1, "articles").unwrap().shards[0].clone()
     }
 
-    /// The Node holding the Primary Replica, as the Leader reads it, and the other.
+    /// The Node holding the Primary Replica, as the Leader reads it, and another placed.
     fn led(&self) -> (usize, usize) {
-        let p = self.at(self.shard().primary_replica.unwrap());
-        (p, 3 - p)
+        let s = self.shard();
+        let p = self.at(s.primary_replica.unwrap());
+        let other = (s.placement.iter().map(|n| self.at(*n))).find(|n| *n != p);
+        (p, other.unwrap())
+    }
+
+    /// The Nodes the Leader's Catalog places the Shard on.
+    fn placed(&self) -> Vec<usize> {
+        (self.shard().placement.iter())
+            .map(|n| self.at(*n))
+            .collect()
     }
 
     /// The Replica the Node at `at` holds open, if its power is on.
@@ -258,9 +279,13 @@ impl Run {
     /// The operation starts, from a settled Shard: hits count from here, and the cut is armed.
     fn begin(&mut self) {
         (self.p, self.s) = self.led();
+        let placed = self.placed();
+        self.d = (1..self.dirs.len())
+            .find(|n| !placed.contains(n))
+            .unwrap_or(0);
         self.from = self.replica(self.p).unwrap().shard.committed_seq() + 1;
         self.restarted = false;
-        for n in 0..3 {
+        for n in 0..self.dirs.len() {
             self.before[n] = (Hits::new(), hits(&self.faults[n]));
             self.arm(n);
         }
@@ -273,7 +298,9 @@ impl Run {
             let fault = &self.faults[self.on(cut.role)];
             fault.arm_crash_point_at(&cut.point, u64::MAX);
         }
-        (0..3).map(|role| self.hits_on(self.on(role))).collect()
+        (0..self.roles())
+            .map(|role| self.hits_on(self.on(role)))
+            .collect()
     }
 
     /// Arms the cut on the current `FaultFs` of the Node at `at`, if it is the cut's, at the hit
@@ -411,7 +438,7 @@ impl Run {
         assert!(highest.primary_term >= self.term, "{what}: {highest:?}");
         self.term = highest.primary_term;
         let mut primaries = BTreeMap::new();
-        for n in [1, 2] {
+        for n in 1..self.dirs.len() {
             let Some(state) = self.replica(n).map(|r| r.shard.replica()) else {
                 continue;
             };
@@ -520,12 +547,11 @@ impl Run {
             // A Secondary Replica's PK directory takes a Batch just after its commit.
             self.until(&format!("{pk} on each Replica"), |r| {
                 let held = |n| r.replica(n).map(|r| r.shard.get(pk.as_bytes()).unwrap());
-                [1, 2].into_iter().all(|n| held(n).flatten().is_some())
+                r.placed().into_iter().all(|n| held(n).flatten().is_some())
             });
         }
-        let logs: Vec<_> = [1, 2]
+        let logs: Vec<_> = (self.placed().into_iter())
             .map(|n| self.replica(n).unwrap().shard.ship_log(self.from, u64::MAX))
-            .into_iter()
             .map(|l| l.unwrap_or_else(|e| panic!("{what}: {e}")))
             .collect();
         assert_eq!(logs[0], logs[1], "{what}");
@@ -706,6 +732,45 @@ fn resized(run: &mut Run) -> Vec<Hits> {
     run.end()
 }
 
+/// Clustering design section 8 (thoth-ng-6xc9.21): the Replica on the Secondary Replica's Node
+/// if `secondary`, else the Primary Replica, moves to the Node holding none, a write taken right
+/// after the call; the call made again, as an operator does, while the Catalog lists no Move and
+/// none ended. Whatever the cut, the Move finishes, its source out of the Placement, or is
+/// undone, as a change of Primary Replica naming the Secondary Replica, for a source cut off past
+/// `server.primary_replica_timeout`, undoes a Move copying from it.
+fn moved(run: &mut Run, secondary: bool) -> Vec<Hits> {
+    run.begin();
+    let (source, to) = (run.id([run.p, run.s][secondary as usize]), run.id(run.d));
+    let term = run.shard().primary_term;
+    run.until("the Move listed, or ended", |r| {
+        let s = r.shard();
+        if s.moving.is_some() || s.placement.contains(&to) || s.primary_term != term {
+            return true;
+        }
+        // Unanswered when a cut leaves it uncommitted, or its source not holding it.
+        let call = r.nodes[0]
+            .coordinator
+            .move_replica((r.c, 1), Some(source), to);
+        let _ = runtime().block_on(call);
+        false
+    });
+    for _ in 0..3 {
+        let i = run.next();
+        run.put(0, i);
+    }
+    run.until("the Move ends", |r| r.shard().moving.is_none());
+    run.until("the Shard settles", Run::settled);
+    run.end()
+}
+
+fn primary_moved(run: &mut Run) -> Vec<Hits> {
+    moved(run, false)
+}
+
+fn secondary_moved(run: &mut Run) -> Vec<Hits> {
+    moved(run, true)
+}
+
 /// The crash points of the background workers, which their own suites cut at every step
 /// (`thoth-engine/tests/*_crash.rs`): a cut at one restarts a Node in the middle of the
 /// operation as a cut at the operation's own points does, at many more hits.
@@ -728,9 +793,9 @@ const AT_ONCE: usize = 4;
 /// the Shard after each operation ([`Run::check`]) and runs the next from there. A cut that run
 /// does not reach, as its hits vary with what ran before (a log rotation, a seal), is listed and
 /// not made; at most three quarters may be, so that a change of the operation's steps shows.
-fn cut_at_each_step(name: &str, op: Op) {
+fn cut_at_each_step(name: &str, (op, n): (Op, usize)) {
     let started = Instant::now();
-    let mut first = Run::new(format!("{name}, clean"));
+    let mut first = Run::new(format!("{name}, clean"), n);
     let hits = op(&mut first);
     first.check();
     let mut cuts = Vec::new();
@@ -755,7 +820,7 @@ fn cut_at_each_step(name: &str, op: Op) {
                 while let Some(cut) = cuts.get(next.fetch_add(1, Ordering::SeqCst)) {
                     let run = cluster.get_or_insert_with(|| {
                         let taken = first.lock().unwrap().take();
-                        taken.unwrap_or_else(|| Run::new(format!("{name}, set up")))
+                        taken.unwrap_or_else(|| Run::new(format!("{name}, set up"), n))
                     });
                     let (role, point, nth) = (ROLES[cut.role], &cut.point, cut.nth);
                     run.what = format!("{name}, {role} cut at {point} #{nth}, after {}", run.what);
@@ -786,33 +851,43 @@ fn cut_at_each_step(name: &str, op: Op) {
 
 #[test]
 fn a_change_of_primary_replica_for_a_node_down_cut_at_each_step_on_each_node_finishes() {
-    cut_at_each_step("node_down", node_down);
+    cut_at_each_step("node_down", (node_down, 3));
 }
 
 #[test]
 fn a_change_of_primary_replica_for_a_stalled_writer_cut_at_each_step_on_each_node_finishes() {
-    cut_at_each_step("writer_stalled", writer_stalled);
+    cut_at_each_step("writer_stalled", (writer_stalled, 3));
 }
 
 #[test]
 fn a_change_of_primary_replica_for_a_failed_shard_cut_at_each_step_on_each_node_finishes() {
-    cut_at_each_step("shard_failed", shard_failed);
+    cut_at_each_step("shard_failed", (shard_failed, 3));
 }
 
 #[test]
 fn a_secondary_replica_following_its_primary_replica_cut_at_each_step_loses_no_acknowledged_write()
 {
-    cut_at_each_step("following", following);
+    cut_at_each_step("following", (following, 3));
 }
 
 #[test]
 fn a_secondary_replica_catching_up_and_entering_the_in_sync_set_cut_at_each_step_is_admitted() {
-    cut_at_each_step("admission", admission);
+    cut_at_each_step("admission", (admission, 3));
+}
+
+#[test]
+fn a_move_of_a_primary_replica_cut_at_each_step_on_each_node_finishes_or_is_undone() {
+    cut_at_each_step("primary_moved", (primary_moved, 4));
+}
+
+#[test]
+fn a_move_of_a_secondary_replica_cut_at_each_step_on_each_node_finishes_or_is_undone() {
+    cut_at_each_step("secondary_moved", (secondary_moved, 4));
 }
 
 #[test]
 fn replicas_lowered_then_raised_cut_at_each_step_on_each_node_removes_then_adds_the_replica() {
-    cut_at_each_step("resized", resized);
+    cut_at_each_step("resized", (resized, 3));
 }
 
 /// Found by the node_down cuts above, made certain here. A Node restarted without a Leader within
@@ -827,7 +902,7 @@ fn replicas_lowered_then_raised_cut_at_each_step_on_each_node_removes_then_adds_
             snapshot, older than the Catalog it applied, and a Primary Replica alone in that \
             snapshot's In-sync set acknowledges writes alone"]
 fn a_primary_replica_restarted_cut_off_acknowledges_no_write_alone() {
-    let mut run = Run::new("restarted cut off".into());
+    let mut run = Run::new("restarted cut off".into(), 3);
     let (p, s) = run.led();
     let (a, b) = (run.id(p).to_string(), run.id(s).to_string());
     // The Secondary Replica leaves the In-sync set while every Node takes a Catalog snapshot.
