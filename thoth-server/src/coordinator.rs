@@ -53,7 +53,8 @@ mod search;
 pub use aborts::Promotion;
 pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
-pub(crate) use leases::answers_gets;
+pub(crate) use failover::failing_over;
+pub(crate) use leases::{answers_gets, taken_over};
 pub use reset::Reset;
 use route::To;
 pub(crate) use route::{
@@ -358,6 +359,15 @@ pub enum ApiError {
     /// cluster at level 0.0.4 or above holds; to a client, as `shard_unavailable`.
     #[error("a Shard's Replica is {0} ms behind its writes, past `search.freshness_target`")]
     PastFreshnessTarget(u64),
+    /// A write or a get to a Shard of a Collection of more than one Replica whose Primary
+    /// Replica is lost or being replaced, as the Node answering knows it: its Node not reached
+    /// by the call, or counted down by this Node as the Leader, with another member of its
+    /// In-sync set to take its place; or the Replica named in its place still waiting out its
+    /// lease, which that Replica's Node answers (clustering design section 9.3,
+    /// `thoth-ng-6xc9.84`). Retryable. New in 0.0.4: answered only for a Collection of more
+    /// than one Replica, which only a cluster at level 0.0.4 or above holds.
+    #[error("{0}")]
+    Failover(String),
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -3828,7 +3828,7 @@ mod tests {
             text_clauses("disk"),
             true,
         );
-        let mut lists = rt.block_on(round).unwrap();
+        let (mut lists, _) = rt.block_on(round).unwrap();
         let text = lists.pop().unwrap().unwrap().text.unwrap();
         assert!(text.len() >= 14, "{text:?}");
         let notes = "/v1/tenants/default/collections/notes";

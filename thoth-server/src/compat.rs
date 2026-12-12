@@ -762,6 +762,12 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
 
 /// The answer to each of [`shard_requests_0_0_4`].
 fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
+    let read = (shard_responses().into_iter())
+        .find_map(|r| match r {
+            Ok(ShardResponse::Search { lists, .. }) => lists.into_iter().next()?.ok(),
+            _ => None,
+        })
+        .expect("a Shard's clause lists");
     let bytes = vec![1, 2, 3];
     let hash = *blake3::hash(&bytes).as_bytes();
     vec![
@@ -787,8 +793,20 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
         // naming its Indexing lag in ms.
         Ok(ShardResponse::Search {
             lists: vec![Err(ApiError::PastFreshnessTarget(31_250))],
+            failover: Vec::new(),
         }),
         Ok(ShardResponse::IndexingLag { lag_ms: 1_500 }),
+        // A write's or a get's refusal by the Replica named the Primary Replica in place of a
+        // lost one, waiting out its lease (thoth-ng-6xc9.84).
+        Err(ApiError::Failover(
+            "Shard 2 of `replicated` is failing over: the Replica named its Primary Replica in place of a lost one, on Node 01931a2b-3c4d-7e5f-8a6b-7c8d9e0f1a02, takes writes and gets once it has waited out the lease it granted that one: retry shortly, a write with the same Op id".into(),
+        )),
+        // A search's round's Shards, the second read on a Secondary Replica whose Primary
+        // Replica is lost (thoth-ng-6xc9.84).
+        Ok(ShardResponse::Search {
+            lists: vec![Err(ApiError::PastFreshnessTarget(31_250)), Ok(read)],
+            failover: vec![false, true],
+        }),
     ]
 }
 
@@ -1376,6 +1394,7 @@ fn shard_responses() -> Vec<Result<ShardResponse, ApiError>> {
         ShardResponse::Get { revision: None },
         ShardResponse::Search {
             lists: vec![Ok(lists), Err(ApiError::IndexNotReady("building".into()))],
+            failover: Vec::new(),
         },
         ShardResponse::Rerank {
             hits: vec![Ok(vec![(key(1), 0.25)])],
@@ -1665,8 +1684,9 @@ fn a_catalog_of_collections_of_one_replica_encodes_as_0_0_3_wrote_it() {
 /// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log, and
 /// its answer, which carries the Primary term; a write's refusal for too few Replicas in sync;
 /// a heartbeat and its answer; a get's refusal for want of a lease; a search's clauses
-/// round reading a Secondary Replica past its freshness target, and its refusal by one; and the
-/// Leader's ask of a Replica's Indexing lag and its answer.
+/// round reading a Secondary Replica past its freshness target, and its refusal by one; the
+/// Leader's ask of a Replica's Indexing lag and its answer; and a write's or a get's refusal by
+/// a Shard failing over, and a clauses round's answer flagging a Shard read so.
 #[test]
 fn a_0_0_4_shard_op_and_its_answer_still_decode() {
     let (fixtures, write) = (fixtures(FIXTURES_0_0_4), writing_0_0_4());

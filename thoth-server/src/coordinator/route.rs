@@ -312,8 +312,12 @@ impl Coordinator {
             true => "its In-sync set is empty".to_owned(),
             false => members.join("; "),
         };
+        // Its Primary Replica tried and not read, or counted down here (thoth-ng-6xc9.84).
+        let tried_primary = s.primary_replica.is_some_and(|p| tried.contains(&(at, p)));
+        let failover = (self.lost_primary((c, at), tried_primary))
+            .map_or(String::new(), |why| format!("; failover: {why}"));
         ApiError::SearchUnserved(format!(
-            "Shard {} of `{}` has no in-sync Replica that serves this search now: {members}; retry shortly",
+            "Shard {} of `{}` has no in-sync Replica that serves this search now: {members}{failover}; retry shortly",
             s.shard_id, c.name
         ))
     }
@@ -425,7 +429,11 @@ impl Coordinator {
     /// so a hand-over slower than the ingest wait is waited out too (thoth-ng-yyyx.69). Safe
     /// for a write: its Op id deduplicates it. A Primary Replica of a Collection of more than
     /// one Replica whose Node is not reached is held as a stale route: the Leader names another
-    /// once that Node has been silent past `server.primary_replica_timeout` (section 9.3).
+    /// once that Node has been silent past `server.primary_replica_timeout` (section 9.3); so is
+    /// the one named in its place while it waits out its lease, refused `failover`. A hold that
+    /// met either, or the Primary Replica's Node counted down by this Node as the Leader, ends
+    /// `failover` rather than `NoPrimaryReplica` ([`Coordinator::lost_primary`],
+    /// `thoth-ng-6xc9.84`).
     pub(crate) async fn served(
         &self,
         (c, at): (&Collection, usize),
@@ -436,14 +444,21 @@ impl Coordinator {
         let unreached = |to: &To| matches!(to, To::Node(_)) && c.replicas > 1;
         let mut lost = unreached(&to);
         let mut answer = self.send((c, at), to, &request, start).await;
+        let mut failover = self.failover_of((c, at), &answer, lost);
         let mut held = None;
         loop {
             let version = match answer {
                 Err(ApiError::Misrouted(version)) => version,
                 Err(ApiError::ShardUnavailable) if lost => 0,
+                Err(ApiError::Failover(_)) => 0,
                 _ => return answer,
             };
-            let catalog = self.route_again(&mut held, version, start).await?;
+            let catalog = match self.route_again(&mut held, version, start).await {
+                Err(ApiError::NoPrimaryReplica) => {
+                    return Err(failover.unwrap_or(ApiError::NoPrimaryReplica))
+                }
+                catalog => catalog?,
+            };
             let (identity, primary_term) = request.primary_term().expect("a Primary Replica's op");
             let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
             let moving = c.shards[at].moving.as_ref();
@@ -455,6 +470,7 @@ impl Coordinator {
             *primary_term = term;
             lost = unreached(&to);
             answer = self.send((c, at), to, &request, start).await;
+            failover = self.failover_of((c, at), &answer, lost).or(failover);
         }
     }
 
