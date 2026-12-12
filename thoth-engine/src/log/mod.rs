@@ -1589,15 +1589,26 @@ impl Shard {
 
     /// The Current revision of `pk`, or `None` if it was never written or is deleted. Reflects
     /// every acknowledged Batch: the PK directory applies a group before it is acknowledged,
-    /// and a Delete job's `DeleteJobDone` retires its keys from it (ds2.39).
+    /// and a Delete job's `DeleteJobDone` retires its keys from it (ds2.39). A compaction that
+    /// drops the Put the lookup found, its key deleted or written again since, is met by a
+    /// second lookup (`Shared::read_current`).
     pub fn get(&self, pk: &[u8]) -> Result<Option<Revision>, LogError> {
         let started = Instant::now();
-        let revision = match self.shared.pk.get(pk)? {
-            Some(doc_key) => Some(self.shared.read_revision(doc_key)?),
-            None => None,
-        };
+        let revision = self.shared.read_current(pk, self.shared.pk.get(pk)?)?;
         self.get_seconds.record(started.elapsed().as_secs_f64());
         Ok(revision)
+    }
+
+    /// [`Self::get`] of `pk` whose PK directory lookup found `found`: for tests of a get whose
+    /// lookup ran before the Shard changed.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn get_found(
+        &self,
+        pk: &[u8],
+        found: Option<thoth_format::DocKey>,
+    ) -> Result<Option<Revision>, LogError> {
+        self.shared.read_current(pk, found)
     }
 
     /// Seq covered by the PK directory's durable runs (`pk_directory_seq`, ADR-0004).

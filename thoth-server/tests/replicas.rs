@@ -2062,8 +2062,11 @@ fn a_replica_holding_a_deposed_primary_replica_s_batch_cuts_it_back_and_the_new_
                 if shard == identity && node == third {
                     let r = &third_replica.shard;
                     let at_b = r.ship_log(b.seq, 1).ok().and_then(|l| l.into_iter().next());
-                    // A get here, on no path of its Node's, has failed on a file gone under it on
-                    // a loaded machine: that ask is not looked at.
+                    // No file of an open Shard goes while a get reads it: the view's pin keeps
+                    // its Packs (M5), fjall a table or keyspace while a handle holds it. Its
+                    // NotFound came from `Cluster`, which drops `dirs` before `nodes`, at the
+                    // test's end or a failure's unwind, while this Node still asks: such an
+                    // ask is not looked at (thoth-ng-6xc9.97).
                     if let (pin, Ok(got)) = (r.pin(), r.get(pk.as_bytes())) {
                         let m = pin.manifest();
                         let derived = m.derived_checkpoints.visibility_seq;
