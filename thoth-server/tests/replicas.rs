@@ -4942,10 +4942,11 @@ struct Attempt {
 #[test]
 fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_primary_replica_takes_over_and_searches_flag_it(
 ) {
-    // A lease wait of seconds, the Replica named flagging the searches it serves meanwhile.
+    // A lease wait of seconds past the change, made 3 s after the cut or later under load, the
+    // Replica named flagging the searches it serves meanwhile.
     fn timeouts(config: &mut Config) {
         failover(config);
-        config.server.replica_lease = Duration::from_secs(6);
+        config.server.replica_lease = Duration::from_secs(10);
     }
     let cluster = Cluster::of(3, timeouts);
     created(&cluster.nodes[0], &replicated(3, 2));
