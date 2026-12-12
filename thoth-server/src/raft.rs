@@ -28,7 +28,8 @@ use openraft::raft::{
 };
 use openraft::storage::{EntryResponder, IOFlushed, LogState, RaftStateMachine, Snapshot};
 use openraft::type_config::alias::{
-    EntryOf, LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+    EntryOf, InstantOf, LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
+    VoteOf,
 };
 use openraft::{
     ChangeMembers, EntryPayload, Instant, LogIdOptionExt, OptionalSend, Precondition,
@@ -1626,36 +1627,44 @@ pub fn down(raft: &Raft) -> Option<BTreeSet<NodeId>> {
     )
 }
 
+/// The Leader a Node last heard with its Catalog applied through all that Leader had said is
+/// committed, and when it heard it so ([`holds_current`]).
+pub type Heard = Option<(NodeId, InstantOf<Types>)>;
+
 /// Whether the Catalog of the Node whose metrics `m` are holds every change committed until
-/// `within` ago, as far as its Raft group can tell (clustering design section 9.4): it applied
-/// all its Leader last said is committed, and either leads and heard a quorum of its voters
-/// within `within`, the only voter needing none, or heard within `within` from a Leader that
-/// makes a majority of the voters with this Node, so that no other Leader is elected and commits
-/// without it: the only voter, or one of three with this Node a voter. A Leader cut off from its
-/// quorum goes on sending heartbeats to the Nodes it reaches until it steps down
-/// ([`QUORUM_LOST_AFTER`]), so a Node that is not such a majority with it cannot tell its
-/// heartbeats from a Leader's. A Node restarted has heard from no Leader, so the Catalog it
-/// starts on, the one it read before it stopped ([`COMMITTED`]), which may lack what was
-/// committed since, is not current until one reaches it and it applied what that one says is
-/// committed.
-pub fn holds_current(m: &RaftMetrics<Types>, within: Duration) -> bool {
-    let index = |l: Option<&LogId>| l.map(|l| l.index());
-    if index(m.last_applied.as_ref()) < index(m.cluster_committed.as_ref()) {
-        return false;
-    }
+/// `within` ago, as far as its Raft group can tell (clustering design section 9.4): it heard,
+/// within `within`, from a Leader that makes a majority of the voters with this Node, so that no
+/// other Leader is elected and commits without it (the only voter, or one of three with this Node
+/// a voter), or leads and heard a quorum of its voters within `within`, the only voter needing
+/// none; and it had applied all that Leader had said is committed when it heard it so. `heard`
+/// keeps the last time it did, from one call to the next, so the instant between a commit it is
+/// told of and its apply leaves it current on the word before (`thoth-ng-6xc9.95`): it holds every
+/// change committed before that word was sent. A Leader cut off from its quorum goes on sending
+/// heartbeats to the Nodes it reaches until it steps down ([`QUORUM_LOST_AFTER`]), so a Node that
+/// is not such a majority with it cannot tell its heartbeats from a Leader's. A Node restarted
+/// has heard from no Leader, so the Catalog it starts on, the one it read before it stopped
+/// ([`COMMITTED`]), which may lack what was committed since, is not current until one reaches it
+/// and it applied what that one says is committed.
+pub fn holds_current(m: &RaftMetrics<Types>, within: Duration, heard: &mut Heard) -> bool {
     let voters: BTreeSet<NodeId> = m.membership_config.membership().voter_ids().collect();
-    let lately = |elapsed: Option<Duration>| elapsed.is_some_and(|e| e < within);
-    match m.current_leader {
-        Some(leader) if leader == m.id => {
-            voters.len() == 1 || lately(m.last_quorum_acked.as_ref().map(|at| at.elapsed()))
-        }
+    let word = match m.current_leader {
+        Some(leader) if leader == m.id && voters.len() == 1 => Some(InstantOf::<Types>::now()),
+        Some(leader) if leader == m.id => m.last_quorum_acked.as_ref().map(|at| **at),
         Some(leader) => {
             let with_it = [leader, m.id].iter().filter(|n| voters.contains(n)).count();
-            2 * with_it > voters.len()
-                && lately(m.last_leader_contact.as_ref().map(|at| at.elapsed()))
+            let contact = m.last_leader_contact.as_ref().map(|at| **at);
+            contact.filter(|_| 2 * with_it > voters.len())
         }
-        None => false,
+        None => None,
+    };
+    let (Some(leader), Some(word)) = (m.current_leader, word) else {
+        return false;
+    };
+    let index = |l: Option<&LogId>| l.map(|l| l.index());
+    if index(m.last_applied.as_ref()) >= index(m.cluster_committed.as_ref()) {
+        *heard = Some((leader, word));
     }
+    heard.is_some_and(|(l, at)| l == leader && at.elapsed() < within)
 }
 
 /// Sends `message` to the Leader `raft` knows of, itself included, through `transport`, and
@@ -1943,7 +1952,7 @@ mod tests {
                 }
                 m
             };
-        let current = |m: &RaftMetrics<Types>| holds_current(m, within);
+        let current = |m: &RaftMetrics<Types>| holds_current(m, within, &mut None);
         // One of three voters, the Leader heard a moment ago: current; long ago, or never, as
         // since a restart, not.
         assert!(current(&metrics(2, &[1, 2, 3], Some(1), Some(100))));
@@ -1954,6 +1963,25 @@ mod tests {
         let mut behind = metrics(2, &[1, 2, 3], Some(1), Some(100));
         behind.cluster_committed = Some(log_id(1, 8));
         assert!(!current(&behind));
+        // But one told of a commit it is applying stays current on the Leader's word before,
+        // while it is recent and that Leader's (thoth-ng-6xc9.95).
+        let mut heard = None;
+        assert!(holds_current(
+            &metrics(2, &[1, 2, 3], Some(1), Some(100)),
+            within,
+            &mut heard
+        ));
+        assert!(holds_current(&behind, within, &mut heard));
+        let mut other = metrics(2, &[1, 2, 3], Some(3), Some(100));
+        other.cluster_committed = Some(log_id(1, 8));
+        assert!(!holds_current(&other, within, &mut heard.clone()));
+        let mut long_ago = None;
+        assert!(!holds_current(
+            &metrics(2, &[1, 2, 3], Some(1), Some(2_000)),
+            within,
+            &mut long_ago
+        ));
+        assert!(!holds_current(&behind, within, &mut long_ago));
         // A Node that makes no majority with its Leader cannot tell a deposed one from it: not
         // voting among three, or one of five.
         assert!(!current(&metrics(4, &[1, 2, 3], Some(1), Some(100))));
