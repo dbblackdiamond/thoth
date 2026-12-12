@@ -39,7 +39,7 @@
 use super::catch_up::{records, PART_BYTES};
 use super::hand_over::cannot_lead;
 use super::moves::block_on;
-use super::route::locate;
+use super::route::{current_window, locate};
 use super::{holds_primary, lock, ApiError, Coordinator};
 use super::{IN_SYNC_CHANGES, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS};
 use crate::catalog::{
@@ -78,9 +78,75 @@ pub(super) struct Followers {
     /// By Node, a Seq durable here that its Secondary Replica lacked when this Replica last
     /// looked, and since when it has seen it lacking it ([`Followers::lag`]).
     behind: HashMap<Uuid, (u64, Instant)>,
+    /// The Primary term and the other members of the In-sync set as this Replica's commit last
+    /// read them ([`Followers::waits_on_left`]).
+    members: (u64, BTreeSet<Uuid>),
+    /// By Node, a member that left the set lately, which the commit still waits on.
+    left: HashMap<Uuid, Left>,
+    /// By Node, when this Replica last took an ask of its Secondary Replica, in ms of this Node's
+    /// monotonic clock.
+    asked: HashMap<Uuid, u64>,
+}
+
+/// A member of the In-sync set its Primary Replica saw leave it, in ms of that Node's monotonic
+/// clock ([`Followers::waits_on_left`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Left {
+    /// When this Replica first saw it out of the set.
+    at: u64,
+    /// When this Replica first refused it an ask since, as placed in its Shard no more.
+    told: Option<u64>,
 }
 
 impl Followers {
+    /// The members of the In-sync set of Shard `s`, whose Primary Replica is here on Node
+    /// `here`, that left it lately and that its commit still waits on, at `now`, `window` the
+    /// time a Catalog stays current ([`route::current_window`]) and `timeout`
+    /// `server.replica_lag_timeout`, all in ms of this Node's monotonic clock (CL13). A Replica
+    /// that left the set may not know it yet and serve searches on: its Node's Catalog, which
+    /// still lists it, while current, until `window` past this Replica's apply of the change,
+    /// as its Node hears of it from the same Leader; or being in touch with this Replica. Placed
+    /// still, removed for its lag (CL3), it lost touch before its removal; taken out of the
+    /// Shard, its asks answered until the change, it is in touch until `timeout` past the last
+    /// ask this Replica took, or until it hears this Replica refuse one (`Coordinator::ship_once`),
+    /// given `window` to hear it. A member is seen to leave only between two reads under one
+    /// Primary term: a change of Primary Replica takes the old one out under the next, and no
+    /// wait here bounds the searches a deposed Primary Replica serves (RT2, CL13).
+    ///
+    /// [`route::current_window`]: super::route::current_window
+    fn waits_on_left(
+        &mut self,
+        s: &ShardRange,
+        here: Uuid,
+        now: u64,
+        (window, timeout): (u64, u64),
+    ) -> BTreeSet<Uuid> {
+        let members: BTreeSet<Uuid> = (s.in_sync.iter())
+            .filter(|n| **n != here)
+            .copied()
+            .collect();
+        if self.members.0 == s.primary_term {
+            for n in self.members.1.difference(&members) {
+                self.left.entry(*n).or_insert(Left {
+                    at: now,
+                    told: None,
+                });
+            }
+        }
+        self.left.retain(|n, l| {
+            let in_touch = match s.secondary_replicas().any(|m| m == *n) {
+                true => 0,
+                false => {
+                    let asked = self.asked.get(n).map_or(0, |a| a + timeout);
+                    l.told.map_or(asked, |told| asked.min(told + window))
+                }
+            };
+            !members.contains(n) && now < (l.at + window).max(in_touch)
+        });
+        self.members = (s.primary_term, members);
+        self.left.keys().copied().collect()
+    }
+
     /// How far the Secondary Replica on Node `node` is behind its Primary Replica here, durable
     /// through `durable` and committed through `committed`, at `now`: the Seqs it lacks, and how
     /// long it has lacked one, to within a look. One that has not asked since this Node started
@@ -185,6 +251,15 @@ impl Coordinator {
         let (c, at) = locate(&catalog, identity).ok_or_else(misrouted)?;
         let s = &c.shards[at];
         if !holds_primary(s, self.node_id()) || !s.secondary_replicas().any(|n| n == node) {
+            // A member taken out of the Shard is told so: it is out of touch from then on.
+            let now = self.clock.monotonic_ms();
+            let mut followers = lock(&self.followers);
+            if let Some(l) = followers
+                .get_mut(&identity)
+                .and_then(|f| f.left.get_mut(&node))
+            {
+                l.told.get_or_insert(now);
+            }
             return Err(misrouted());
         }
         let host = self.service.shard(identity)?;
@@ -206,6 +281,7 @@ impl Coordinator {
             let mut followers = lock(&self.followers);
             let f = followers.entry(identity).or_default();
             f.held.insert(node, held);
+            f.asked.insert(node, self.clock.monotonic_ms());
             let keeps_up = f.admitting.contains(&node)
                 || f.whole_to.get(&node).is_some_and(|whole| held >= *whole);
             let may = !s.in_sync.contains(&node) && keeps_up && serves == Some(c.version);
@@ -295,18 +371,33 @@ impl Coordinator {
     }
 
     /// Whether the Primary Replica here of Shard `s` of `c` (`identity`) commits from outside:
-    /// while its In-sync set holds another Replica, or one is being admitted to it, or the set
-    /// is smaller than `c`'s `min_in_sync`, when nothing commits ([`Self::commit_target`]). A
-    /// Collection of one Replica never does.
+    /// while its In-sync set holds another Replica, or one is being admitted to it, or one left
+    /// it lately ([`Followers::waits_on_left`]), or the set is smaller than `c`'s `min_in_sync`,
+    /// when nothing commits ([`Self::commit_target`]). A Collection of one Replica never does,
+    /// but for the wait after a lowered `replicas` took its last Secondary Replica out.
     pub(super) fn commits_outside(
         &self,
         identity: ShardIdentity,
         (c, s): (&Collection, &ShardRange),
     ) -> bool {
-        let admitting = lock(&self.followers)
-            .get(&identity)
-            .is_some_and(|f| !f.admitting.is_empty());
-        s.in_sync.len() > 1 || admitting || (c.replicas > 1 && c.short_of_in_sync(s))
+        let (admitting, left) = {
+            let mut followers = lock(&self.followers);
+            let f = followers.entry(identity).or_default();
+            (
+                !f.admitting.is_empty(),
+                !self.waits_on_left(f, s).is_empty(),
+            )
+        };
+        s.in_sync.len() > 1 || admitting || left || (c.replicas > 1 && c.short_of_in_sync(s))
+    }
+
+    /// [`Followers::waits_on_left`] of `f`, the Primary Replica here of Shard `s`, now.
+    fn waits_on_left(&self, f: &mut Followers, s: &ShardRange) -> BTreeSet<Uuid> {
+        let timeout = self.server.replica_lag_timeout;
+        let window = current_window(&self.catalog, timeout);
+        let ms = |d: Duration| d.as_millis() as u64;
+        let now = self.clock.monotonic_ms();
+        f.waits_on_left(s, self.node_id(), now, (ms(window), ms(timeout)))
     }
 
     /// Puts the Primary Replica `host` of Shard `identity` under the outside commit, or takes it
@@ -330,10 +421,11 @@ impl Coordinator {
     }
 
     /// The Seq the Primary Replica of Shard `s` of `c` (`identity`), durable through `durable`,
-    /// may commit through: the lowest durable Seq of its In-sync set and of the Replicas being
-    /// admitted to it, as each last told it (CL2); none while one has not told it since this
-    /// Node started, nor while the set is smaller than `c`'s `min_in_sync`: a write is never
-    /// acknowledged on fewer Replicas, one taken before a removal shrank the set included.
+    /// may commit through: the lowest durable Seq of its In-sync set, of the Replicas being
+    /// admitted to it, and of those that left it lately ([`Followers::waits_on_left`], CL13), as
+    /// each last told it (CL2); none while one has not told it since this Node started, nor
+    /// while the set is smaller than `c`'s `min_in_sync`: a write is never acknowledged on fewer
+    /// Replicas, one taken before a removal shrank the set included.
     fn commit_target(
         &self,
         identity: ShardIdentity,
@@ -344,18 +436,16 @@ impl Coordinator {
             return None;
         }
         let here = self.node_id();
-        let followers = lock(&self.followers);
-        let f = followers.get(&identity);
-        let admitting = f.into_iter().flat_map(|f| &f.admitting);
-        let members: BTreeSet<&Uuid> = s
-            .in_sync
-            .iter()
-            .filter(|n| **n != here)
-            .chain(admitting)
+        let mut followers = lock(&self.followers);
+        let f = followers.entry(identity).or_default();
+        let left = self.waits_on_left(f, s);
+        let members: BTreeSet<&Uuid> = (s.in_sync.iter().filter(|n| **n != here))
+            .chain(&f.admitting)
+            .chain(&left)
             .collect();
         let target = members
             .into_iter()
-            .try_fold(durable, |t, n| Some(t.min(*f?.held.get(n)?)));
+            .try_fold(durable, |t, n| Some(t.min(*f.held.get(n)?)));
         target
     }
 
@@ -386,10 +476,14 @@ impl Coordinator {
         let mut seen = HashSet::new();
         for c in (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active) {
             for (at, s) in c.shards.iter().enumerate() {
-                if !holds_primary(s, here) || s.secondary_replicas().next().is_none() {
+                if !holds_primary(s, here) {
                     continue;
                 }
                 let identity = c.identity(at);
+                self.settle((c, s), identity);
+                if s.secondary_replicas().next().is_none() {
+                    continue;
+                }
                 let Ok(host) = self.service.shard(identity) else {
                     continue;
                 };
@@ -464,6 +558,22 @@ impl Coordinator {
             let (collection_id, shard) =
                 (Uuid::from_u128(identity.collection_id), identity.shard_id);
             tracing::warn!(%collection_id, shard, cause = %e, "the Primary Replica's commit mode is not set: set again at its next change");
+        }
+    }
+
+    /// Sets the commit mode of the Primary Replica here of Shard `s` of `c` (`identity`) as
+    /// [`Self::commits_outside`] says, if it differs: once the wait after a member left the
+    /// In-sync set is over, so that a Primary Replica left alone in it commits what it holds
+    /// (CL13). The Replica is not held while `changes` is taken. Blocking.
+    fn settle(&self, (c, s): (&Collection, &ShardRange), identity: ShardIdentity) {
+        let differs = self.service.shard(identity).is_ok_and(|host| {
+            let replica = host.shard.replica();
+            replica.role == ReplicaRole::PrimaryReplica
+                && replica.outside_commit != self.commits_outside(identity, (c, s))
+        });
+        if differs {
+            let _changes = lock(&self.changes);
+            self.set_commit_mode(identity);
         }
     }
 
@@ -613,6 +723,15 @@ impl Coordinator {
         let asked = client.ship_replica(identity, here, (held + 1, held, committed), asker);
         let asked = rt.block_on(async { tokio::time::timeout(CALL_WAIT, asked).await });
         let asked = asked.map_err(|_| format!("no part of the log within {CALL_WAIT:?}"))?;
+        // Refused by a Primary Replica whose Catalog takes it out of the Shard, or follows another
+        // Catalog: out of touch from now (`Followers::waits_on_left`).
+        if let Err(ApiError::Misrouted(_)) = &asked {
+            caught_up.clear();
+            let open = this.upgrade().map(|this| this.service.shard(identity));
+            if let Some(Ok(open)) = open {
+                open.in_touch(Instant::now());
+            }
+        }
         let (bytes, end, primary_term) = asked.map_err(|e| format!("the Primary Replica: {e}"))?;
         let mut records = records(&bytes)?;
         // The Node stopped meanwhile: the next turn finds it so.
@@ -783,5 +902,77 @@ fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
             wait = (wait * 2).min(LONGEST_WAIT);
         }
         std::thread::sleep(slept);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CL13, on readings of a monotonic clock in ms, a 1.5 s window and a 5 s timeout: a member
+    /// that left the In-sync set is waited on for the window past the read that saw it go;
+    /// taken out of the Shard too, until the timeout past its last ask taken, or the window past
+    /// its first refusal if sooner; never once back in the set, nor across a Primary term.
+    #[test]
+    fn a_member_that_left_the_in_sync_set_is_waited_on_until_it_may_serve_no_more() {
+        let [p, r, s] = [1, 2, 3].map(Uuid::from_u128);
+        let shard = |term, placement: &[Uuid], in_sync: &[Uuid]| ShardRange {
+            shard_id: 1,
+            hash_start: 0,
+            hash_end: u64::MAX,
+            placement: placement.iter().copied().collect(),
+            primary_replica: Some(p),
+            primary_term: term,
+            in_sync: in_sync.iter().copied().collect(),
+            moving: None,
+            reset: None,
+        };
+        let waits =
+            |f: &mut Followers, at: &ShardRange, now| f.waits_on_left(at, p, now, (1_500, 5_000));
+        let (all, none, just_r) = (
+            shard(1, &[p, r, s], &[p, r, s]),
+            BTreeSet::new(),
+            BTreeSet::from([r]),
+        );
+
+        // Removed for its lag, placed still: the window past the read that saw it go.
+        let mut f = Followers::default();
+        assert_eq!(waits(&mut f, &all, 0), none);
+        let lagged = shard(1, &[p, r, s], &[p, s]);
+        assert_eq!(waits(&mut f, &lagged, 100), just_r);
+        assert_eq!(waits(&mut f, &lagged, 1_599), just_r);
+        assert_eq!(waits(&mut f, &lagged, 1_600), none);
+        // Back in the set, it is a member again; out again, waited on again from then.
+        assert_eq!(waits(&mut f, &all, 1_700), none);
+        assert_eq!(waits(&mut f, &lagged, 1_800), just_r);
+        assert_eq!(waits(&mut f, &all, 1_900), none);
+        assert!(f.left.is_empty());
+
+        // Taken out of the Shard, its last ask taken at 50: the timeout past it.
+        let out = shard(1, &[p, s], &[p, s]);
+        let taken_out = |told| {
+            let mut f = Followers::default();
+            f.asked.insert(r, 50);
+            waits(&mut f, &all, 0);
+            assert_eq!(waits(&mut f, &out, 100), just_r);
+            f.left.get_mut(&r).unwrap().told = told;
+            f
+        };
+        let mut f = taken_out(None);
+        assert_eq!(waits(&mut f, &out, 5_049), just_r);
+        assert_eq!(waits(&mut f, &out, 5_050), none);
+        // Refused at 300: the window past that.
+        let mut f = taken_out(Some(300));
+        assert_eq!(waits(&mut f, &out, 1_799), just_r);
+        assert_eq!(waits(&mut f, &out, 1_800), none);
+        // Refused at once: the window past the read still.
+        let mut f = taken_out(Some(100));
+        assert_eq!(waits(&mut f, &out, 1_599), just_r);
+        assert_eq!(waits(&mut f, &out, 1_600), none);
+
+        // A change of Primary Replica comes with the next Primary term: no wait.
+        let mut f = Followers::default();
+        waits(&mut f, &all, 0);
+        assert_eq!(waits(&mut f, &shard(2, &[p, r, s], &[p, s]), 100), none);
     }
 }
