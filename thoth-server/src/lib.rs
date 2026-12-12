@@ -219,6 +219,9 @@ impl Server {
             served = cluster => Ok(served.map_err(std::io::Error::other)??),
             () = async {
                 tokio::select! {
+                    // Blocks this future, not a worker, while it has its Primary Replicas
+                    // replaced (up to 5 s): calls in flight go on meanwhile, and the Shards close
+                    // only once it is done.
                     _ = sigterm.recv() => coordinator.stop(Stop::Terminated),
                     () = coordinator.stopped() => {}
                 }
