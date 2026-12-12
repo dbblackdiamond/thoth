@@ -82,10 +82,11 @@ impl Coordinator {
     }
 
     /// Why this Node takes Shard `at` of `c` to be failing over (`thoth-ng-6xc9.84`), if it
-    /// does: of a Collection of more than one Replica, its Primary Replica's Node, as `c` places
-    /// it, `unreached` by a call, or counted down by this Node as the Leader, while its In-sync
-    /// set holds another member to take its place ([`Self::replace_silent`]). A Shard whose set
-    /// holds none waits for that Node: no failover.
+    /// does: of a Collection of more than one Replica, its Primary Replica, as `c` places it,
+    /// `unreached` by a call, its Node not reached or answering the Shard unavailable (failed or
+    /// not open, which that Node's probe replaces, `thoth-ng-6xc9.49`), or its Node counted down
+    /// by this Node as the Leader, while its In-sync set holds another member to take its place
+    /// ([`Self::replace_silent`]). A Shard whose set holds none waits for that Node: no failover.
     pub(super) fn lost_primary(
         &self,
         (c, at): (&Collection, usize),
@@ -98,7 +99,7 @@ impl Coordinator {
         let down = || self.catalog.down_here().is_some_and(|d| d.contains(&lost));
         (c.replicas > 1 && (unreached || down())).then(|| {
             format!(
-                "its Primary Replica's Node {lost} is not reached, and another Replica of its In-sync set takes its place within about {} s of its loss (`server.primary_replica_timeout`)",
+                "its Primary Replica, on Node {lost}, is not reached or does not serve, and another Replica of its In-sync set takes its place within about {} s of its loss (`server.primary_replica_timeout`)",
                 self.server.primary_replica_timeout.as_secs()
             )
         })
