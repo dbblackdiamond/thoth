@@ -4957,11 +4957,21 @@ fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_prima
     let named = s.secondary_replicas().next().unwrap();
     let taking = replica_on(&cluster, named, &c, &s);
     let others: Vec<usize> = (0..3).filter(|n| *n != lost).collect();
-    let flagged = |n: usize| {
+    // During the failover a loaded machine may leave the Secondary Replica's Catalog not current
+    // for a moment, so no Replica serves (`thoth-ng-6xc9.47`): that refusal names the failover.
+    let unserved = std::cell::Cell::new(0);
+    let search = |n: usize, during: bool| {
         let (status, found) = search_every(&cluster.nodes[n]);
+        if during && status == StatusCode::SERVICE_UNAVAILABLE {
+            let message = found["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("failover: "), "{found}");
+            unserved.set(unserved.get() + 1);
+            return false;
+        }
         assert_eq!(status, StatusCode::OK, "{found}");
         failover_flag(&found, s.shard_id).expect("the Shard answered")
     };
+    let flagged = |n: usize| search(n, false);
     for n in &others {
         assert!(!flagged(*n), "no failover yet");
     }
@@ -5010,7 +5020,7 @@ fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_prima
     let mut flags = 0;
     loop {
         for n in &others {
-            if flagged(*n) && taking.shard.replica().role != ReplicaRole::PrimaryReplica {
+            if search(*n, true) && taking.shard.replica().role != ReplicaRole::PrimaryReplica {
                 flags += 1;
             }
         }
@@ -5053,8 +5063,9 @@ fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_prima
         "none refused through the other Node while the Replica named waited out its lease: {refused:#?}"
     );
     println!(
-        "{} writes and gets refused `failover`, {flags} searches flagged, until {:?} after the cut",
+        "{} writes and gets refused `failover`, {flags} searches flagged, {} unserved naming the failover, until {:?} after the cut",
         refused.len(),
+        unserved.get(),
         cut.elapsed()
     );
     assert!(flags > 0, "no search flagged during the failover");
