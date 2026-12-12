@@ -142,6 +142,12 @@ pub struct ShardFreshness {
     pub indexed_seq: u64,
     pub committed_seq: u64,
     pub visibility_seq: u64,
+    /// Read on a Secondary Replica while its Primary Replica is lost or being replaced
+    /// ([`super::failing_over`], `thoth-ng-6xc9.84`): it may lack the writes acknowledged just
+    /// before the loss until the change of Primary Replica ends (`thoth-ng-6xc9.76`). Left out
+    /// when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub failover: bool,
 }
 
 /// Where a page starts, for the request of `fingerprint`; `seed` is the empty search's, and
@@ -700,6 +706,9 @@ impl Coordinator {
         let mut views: Vec<Option<SearchView>> = (0..n).map(|_| None).collect();
         let mut lists = vec![unanswered(); n];
         let mut hosts: Vec<Option<Arc<ShardHost>>> = vec![None; n];
+        // Whether each Shard was read on a Replica whose Primary Replica is lost or being
+        // replaced, as the Node holding it says.
+        let mut failing = vec![false; n];
         // A Shard whose Replica is not reached, refuses it or fails is sent on to another of its
         // in-sync Replicas while one is left and the round has time (clustering design section
         // 9.4); a Shard that answered is sent nowhere again.
@@ -718,9 +727,12 @@ impl Coordinator {
             let rounds = (route.iter()).map(|(node, ats)| async {
                 let Some(client) = node.as_ref().or(self.remote()) else {
                     let seeds = empty.then(|| ats.iter().map(|at| seed(*at)).collect());
-                    return self
-                        .clauses_here(ours.clone(), seeds, clauses.clone(), rerank)
-                        .await;
+                    let here = self.node_id();
+                    let failover = (ats.iter().zip(&ours))
+                        .map(|(at, host)| super::failing_over(c, *at, here, host))
+                        .collect();
+                    let searched = self.clauses_here(ours.clone(), seeds, clauses.clone(), rerank);
+                    return Ok::<(Searched, Vec<bool>), ApiError>((searched.await?, failover));
                 };
                 let behind = behind(&past, ats);
                 let lists = match empty {
@@ -736,16 +748,20 @@ impl Coordinator {
                         answered_by(clauses_until, (client, "Search"), asked).await
                     }
                 };
-                Ok::<Searched, _>((lists?.into_iter()).map(|l| l.map(|l| (None, l))).collect())
+                let (lists, failover) = lists?;
+                let lists = lists.into_iter().map(|l| l.map(|l| (None, l))).collect();
+                Ok((lists, failover))
             });
             let (found, mut again) = (join_all(rounds).await, Vec::new());
             let mut left_out = partial.then_some(&mut missing);
             for ((node, ats), found) in route.iter().zip(found) {
-                let found: Searched = match found {
+                let (found, failover): (Searched, Vec<bool>) = match found {
                     Ok(found) => found,
-                    Err(e) => ats.iter().map(|_| Err(e.clone())).collect(),
+                    Err(e) => (ats.iter().map(|_| Err(e.clone())).collect(), Vec::new()),
                 };
-                for (at, searched) in ats.iter().copied().zip(found) {
+                let failover = failover.into_iter().chain(std::iter::repeat(false));
+                for ((at, searched), failover) in ats.iter().copied().zip(found).zip(failover) {
+                    failing[at] = failover;
                     let searched = searched.map_err(|e| match node.is_none() {
                         true => self.failed(c, at, e),
                         false => e,
@@ -994,11 +1010,12 @@ impl Coordinator {
             incomplete: lists.iter().any(|l| l.incomplete),
             freshness: (c.shards.iter().zip(&lists).enumerate())
                 .filter(|(at, _)| !missing.contains(at))
-                .map(|(_, (s, l))| ShardFreshness {
+                .map(|(at, (s, l))| ShardFreshness {
                     shard: s.shard_id,
                     indexed_seq: l.freshness.indexed_seq,
                     committed_seq: l.freshness.committed_seq,
                     visibility_seq: l.freshness.visibility_seq,
+                    failover: failing[at],
                 })
                 .collect(),
             partial: partial.then_some(!missing.is_empty()),

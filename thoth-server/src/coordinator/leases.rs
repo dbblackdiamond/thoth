@@ -30,19 +30,36 @@ use uuid::Uuid;
 /// the Shards whose lease this Node granted as it took it, which the next heartbeat renews.
 type Granted = HashMap<Uuid, ((u64, u64), Vec<ShardIdentity>)>;
 
+/// Refuses a write or a get at `host`, the Replica of Shard `at` of `c` its Catalog names the
+/// Primary Replica, of a Collection of more than one Replica, until it has taken the role: a
+/// Secondary Replica named the Primary Replica in place of a lost one waits out the lease it
+/// granted first (`moves.rs`), so the Shard is failing over (`thoth-ng-6xc9.84`). A Move's
+/// destination takes the role before a Catalog names it. Retryable.
+pub(crate) fn taken_over(c: &Collection, at: usize, host: &ShardHost) -> Result<(), ApiError> {
+    let s = &c.shards[at];
+    match c.replicas > 1 && host.shard.replica().role != ReplicaRole::PrimaryReplica {
+        false => Ok(()),
+        true => Err(ApiError::Failover(format!(
+            "Shard {} of `{}` is failing over: the Replica named its Primary Replica in place of a lost one, on Node {}, takes writes and gets once it has waited out the lease it granted that one: retry shortly, a write with the same Op id",
+            s.shard_id,
+            c.name,
+            s.primary_replica.map(|n| n.to_string()).unwrap_or_default()
+        ))),
+    }
+}
+
 /// Refuses a get at `host`, the Replica of Shard `at` of `c` its Catalog names the Primary
-/// Replica, unless each other member of the Shard's In-sync set grants it a lease that holds,
-/// and, for a Collection of more than one Replica, it has taken the role: a Secondary Replica
-/// named the Primary Replica waits out the lease it granted first; and it has committed through
-/// its Primary term marker, or what it held at its open (`ShardHost::gets_from`), so it lacks no
-/// Batch acknowledged before. Retryable. A Shard whose set is its Primary Replica alone needs no
+/// Replica, until it has taken the role ([`taken_over`]), then unless each other member of the
+/// Shard's In-sync set grants it a lease that holds and it has committed through its Primary
+/// term marker, or what it held at its open (`ShardHost::gets_from`), so it lacks no Batch
+/// acknowledged before. Retryable. A Shard whose set is its Primary Replica alone needs no
 /// lease.
 pub(crate) fn answers_gets(c: &Collection, at: usize, host: &ShardHost) -> Result<(), ApiError> {
+    taken_over(c, at, host)?;
     let s = &c.shards[at];
     let others = s.in_sync.iter().filter(|n| Some(**n) != s.primary_replica);
     let leased = host.shard.leased_by(others.map(|n| n.as_u128()));
-    let named = c.replicas < 2 || host.shard.replica().role == ReplicaRole::PrimaryReplica;
-    match leased && named && host.committed_its_term() {
+    match leased && host.committed_its_term() {
         true => Ok(()),
         false => Err(ApiError::NoLease(format!(
             "Shard {} of `{}`: its Primary Replica holds no lease from every Replica of its In-sync set, so it answers no get: retry shortly",

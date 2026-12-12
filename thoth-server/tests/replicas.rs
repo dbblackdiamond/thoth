@@ -2132,7 +2132,8 @@ fn a_write_acknowledged_before_a_change_of_primary_replica_outlives_the_next_one
 
 /// CL12, end to end: a Secondary Replica the Leader names the Primary Replica answers no get and
 /// takes no write until the lease it last granted has run out, `server.replica_lease` and
-/// `server.replica_lease_drift` past it, though the change naming it came well before.
+/// `server.replica_lease_drift` past it, though the change naming it came well before. Each get
+/// refused meanwhile, before the change and after it, is 503 `failover` (thoth-ng-6xc9.84).
 #[test]
 fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_lease_it_granted_ran_out(
 ) {
@@ -2164,11 +2165,13 @@ fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_le
             let s = &catalog.collection(1, "articles").unwrap().shards[at];
             named_at = (s.primary_replica == Some(named)).then(|| cut.elapsed());
         }
-        let (status, _, got) = get(&cluster.nodes[n].api, &pk);
+        let (status, headers, got) = get(&cluster.nodes[n].api, &pk);
         if status == StatusCode::OK {
             break cut.elapsed();
         }
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{got}");
+        assert_eq!(got["error"]["code"], "failover", "{got}");
+        assert_eq!(headers["retry-after"], "1");
         assert_ne!(held.shard.replica().role, ReplicaRole::PrimaryReplica);
         assert!(cut.elapsed() < Duration::from_secs(60), "never answered");
         std::thread::sleep(Duration::from_millis(20));
@@ -4889,4 +4892,271 @@ fn a_replica_named_the_primary_replica_answers_no_get_until_it_commits_its_prima
         status != StatusCode::SERVICE_UNAVAILABLE
     });
     assert_eq!(got.0, StatusCode::OK, "{pk}: {}", got.1);
+}
+
+// Telling a client that a failover is under way (thoth-ng-6xc9.84).
+
+/// Whether Shard `shard` of a search's answer `found` was read during a failover, as its
+/// `freshness` flags it; none when the Shard did not answer.
+fn failover_flag(found: &Value, shard: u32) -> Option<bool> {
+    let each = found["freshness"].as_array()?;
+    let freshness = each.iter().find(|f| f["shard"] == shard)?;
+    Some(freshness.get("failover").is_some_and(|f| *f == true))
+}
+
+/// A Node of `cluster`, by its place, that does not lead, holding a Shard's Primary Replica of
+/// `articles`; that Collection as `cluster` reads it, and the Shard's place.
+fn led_elsewhere(cluster: &Cluster) -> (usize, Collection, usize) {
+    let c = cluster.same().collection(1, "articles").unwrap().clone();
+    let leads = |at: &usize| {
+        let id = cluster.nodes[*at].id();
+        c.shards.iter().any(|s| s.primary_replica == Some(id))
+    };
+    let lost = (1..3)
+        .find(leads)
+        .expect("a Primary Replica on a Node that does not lead");
+    let (c, at) = led_by(cluster, lost);
+    (lost, c, at)
+}
+
+/// One write or get of a client during a failover: through which Node, by its place; whether
+/// that Node's Catalog named the new Primary Replica as it was sent, and whether that Replica had
+/// taken the role once it was answered; its status, code and `Retry-After`.
+#[derive(Debug)]
+struct Attempt {
+    through: usize,
+    named: bool,
+    taken: bool,
+    status: StatusCode,
+    code: Value,
+    retry_after: Option<String>,
+}
+
+/// A Collection of two Replicas, its Primary Replica's Node cut off, a client writing and one
+/// getting through each other Node in turn: each write and get refused, before the change of
+/// Primary Replica and while the Replica named waits out its lease, through its Node and the
+/// other, is 503 `failover` with `Retry-After: 1`, never another code; both are answered once it
+/// has taken the role. Searches through either Node answer 200 throughout, the Shard flagged
+/// `failover` while read on the Secondary Replica out of touch or waiting out its lease, and not
+/// once it has taken over.
+#[test]
+fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_primary_replica_takes_over_and_searches_flag_it(
+) {
+    // A lease wait of seconds, the Replica named flagging the searches it serves meanwhile.
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        config.server.replica_lease = Duration::from_secs(6);
+    }
+    let cluster = Cluster::of(3, timeouts);
+    created(&cluster.nodes[0], &replicated(3, 2));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..30);
+    caught_up(&cluster, &c, 0..30);
+    let (lost, c, at) = led_elsewhere(&cluster);
+    let s = c.shards[at].clone();
+    let named = s.secondary_replicas().next().unwrap();
+    let taking = replica_on(&cluster, named, &c, &s);
+    let others: Vec<usize> = (0..3).filter(|n| *n != lost).collect();
+    let flagged = |n: usize| {
+        let (status, found) = search_every(&cluster.nodes[n]);
+        assert_eq!(status, StatusCode::OK, "{found}");
+        failover_flag(&found, s.shard_id).expect("the Shard answered")
+    };
+    for n in &others {
+        assert!(!flagged(*n), "no failover yet");
+    }
+    let (i, j) = (doc_on(&c, at, 0), doc_on(&c, at, 100));
+    let met = Arc::new(Mutex::new(Vec::<(&str, Attempt)>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let client = |kind: &'static str| {
+        let nodes: Vec<(usize, Router, Arc<Coordinator>)> = (others.iter())
+            .map(|n| {
+                let node = &cluster.nodes[*n];
+                (*n, node.api.clone(), Arc::clone(&node.coordinator))
+            })
+            .collect();
+        let (met, done, taking) = (Arc::clone(&met), Arc::clone(&done), Arc::clone(&taking));
+        std::thread::spawn(move || {
+            for k in 0.. {
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                let (through, api, coordinator) = &nodes[k % nodes.len()];
+                let catalog = coordinator.catalog();
+                let s = &catalog.collection(1, "articles").unwrap().shards[at];
+                let named = s.primary_replica == Some(named);
+                let (status, headers, answer) = match kind {
+                    "write" => put_as(api, j, &format!("write-{k}")),
+                    _ => get(api, &format!("doc-{i}")),
+                };
+                let attempt = Attempt {
+                    through: *through,
+                    named,
+                    taken: taking.shard.replica().role == ReplicaRole::PrimaryReplica,
+                    status,
+                    code: answer["error"]["code"].clone(),
+                    retry_after: (headers.get("retry-after"))
+                        .map(|v| v.to_str().unwrap().to_owned()),
+                };
+                met.lock().unwrap().push((kind, attempt));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    cut_off(&cluster, cluster.nodes[lost].id());
+    let cut = Instant::now();
+    let clients = [client("write"), client("get")];
+    // Until each client is answered through each Node once the new Primary Replica took over.
+    let mut flags = 0;
+    loop {
+        for n in &others {
+            if flagged(*n) && taking.shard.replica().role != ReplicaRole::PrimaryReplica {
+                flags += 1;
+            }
+        }
+        let answered = |kind: &str, n: usize| {
+            (met.lock().unwrap().iter())
+                .any(|(k, a)| *k == kind && a.through == n && a.taken && a.status == StatusCode::OK)
+        };
+        let kinds = ["write", "get"];
+        if (kinds.iter()).all(|kind| others.iter().all(|n| answered(kind, *n))) {
+            break;
+        }
+        assert!(
+            cut.elapsed() < Duration::from_secs(60),
+            "{:#?}",
+            met.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    done.store(true, Ordering::SeqCst);
+    for client in clients {
+        client.join().unwrap();
+    }
+    let met = met.lock().unwrap();
+    let refused: Vec<_> = (met.iter())
+        .filter(|(_, a)| a.status != StatusCode::OK)
+        .collect();
+    for (kind, a) in &refused {
+        assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {a:?}");
+        assert_eq!(a.code, "failover", "{kind}: {a:?}");
+        assert_eq!(a.retry_after.as_deref(), Some("1"), "{kind}: {a:?}");
+    }
+    for kind in ["write", "get"] {
+        assert!(refused.iter().any(|(k, _)| *k == kind), "no {kind} refused");
+    }
+    // The other Node's calls cross to the Replica named, which answers `failover` itself.
+    let other = (others.iter().copied()).find(|n| cluster.nodes[*n].id() != named);
+    let waited = |(_, a): &&(&str, Attempt)| a.named && !a.taken && Some(a.through) == other;
+    assert!(
+        refused.iter().any(waited),
+        "none refused through the other Node while the Replica named waited out its lease: {refused:#?}"
+    );
+    println!(
+        "{} writes and gets refused `failover`, {flags} searches flagged, until {:?} after the cut",
+        refused.len(),
+        cut.elapsed()
+    );
+    assert!(flags > 0, "no search flagged during the failover");
+    for n in &others {
+        assert!(
+            !flagged(*n),
+            "flagged once the new Primary Replica took over"
+        );
+    }
+    cluster.network.heal();
+    all_in_sync(&cluster);
+}
+
+/// A Collection of one Replica has no failover: a write or a get to a Shard whose Node stopped
+/// is refused as before, 503 `shard_unavailable`, through each other Node, the Leader among
+/// them counting that Node down meanwhile; never `failover` (thoth-ng-6xc9.84).
+#[test]
+fn a_shard_of_one_replica_whose_node_stops_is_unavailable_not_failing_over() {
+    let mut cluster = Cluster::of(3, failover);
+    created(&cluster.nodes[0], &articles(3).to_string());
+    let (lost, c, at) = led_elsewhere(&cluster);
+    let i = doc_on(&c, at, 0);
+    write(&cluster.nodes[0], i..i + 1);
+    cluster.stop(lost);
+    // Past `raft::DOWN_AFTER`, 3 s, when the Leader counts it down.
+    let stopped = Instant::now();
+    while stopped.elapsed() < Duration::from_secs(5) {
+        for node in &cluster.nodes {
+            let (status, _, answer) = put_as(&node.api, i, "lost");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            assert_eq!(answer["error"]["code"], "shard_unavailable", "{answer}");
+            let (status, _, answer) = get(&node.api, &format!("doc-{i}"));
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            assert_eq!(answer["error"]["code"], "shard_unavailable", "{answer}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A Shard of two Replicas whose `min_in_sync` is 2, its Primary Replica's Node cut off: through
+/// the Node holding neither Replica, a write is refused `failover` before the change of Primary
+/// Replica, then `in_sync_below_min` from it on, the Replica named waiting out its lease or not:
+/// the Shard is below `min_in_sync`, which no failover ends (thoth-ng-6xc9.84).
+#[test]
+fn a_shard_left_below_min_in_sync_by_its_change_of_primary_replica_refuses_writes_in_sync_below_min(
+) {
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        config.server.replica_lease = Duration::from_secs(8);
+    }
+    let cluster = Cluster::of(3, timeouts);
+    let mut decl: Value = serde_json::from_str(&replicated(3, 2)).unwrap();
+    decl["min_in_sync"] = json!(2);
+    created(&cluster.nodes[0], &decl.to_string());
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..30);
+    caught_up(&cluster, &c, 0..30);
+    let (lost, c, at) = led_elsewhere(&cluster);
+    let s = c.shards[at].clone();
+    let named = s.secondary_replicas().next().unwrap();
+    let taking = replica_on(&cluster, named, &c, &s);
+    let through = (0..3).find(|n| !s.placement.contains(&cluster.nodes[*n].id()));
+    let node = &cluster.nodes[through.expect("a Node holding neither Replica")];
+    let j = doc_on(&c, at, 100);
+    cut_off(&cluster, cluster.nodes[lost].id());
+    let cut = Instant::now();
+    let (mut before, mut waiting) = (0, 0);
+    let taken = || taking.shard.replica().role == ReplicaRole::PrimaryReplica;
+    while !taken() {
+        let catalog = node.coordinator.catalog();
+        let changed = catalog.collection(1, "articles").unwrap().shards[at].primary_replica;
+        let (status, headers, answer) = put_as(&node.api, j, "below");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(headers["retry-after"], "1");
+        let code = answer["error"]["code"].as_str().unwrap();
+        match changed == Some(named) {
+            true => {
+                assert_eq!(code, "in_sync_below_min", "{answer}");
+                waiting += usize::from(!taken());
+            }
+            false => {
+                assert!(
+                    code == "failover" || code == "in_sync_below_min",
+                    "{answer}"
+                );
+                before += usize::from(code == "failover");
+            }
+        }
+        assert!(cut.elapsed() < Duration::from_secs(60), "never taken over");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(before > 0, "no write refused `failover` before the change");
+    assert!(
+        waiting > 0,
+        "no write refused while the Replica named waited out its lease"
+    );
+    let (status, _, answer) = put_as(&node.api, j, "below");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["error"]["code"], "in_sync_below_min", "{answer}");
+    cluster.network.heal();
+    all_in_sync(&cluster);
+    eventually("a write taken once the set is whole again", || {
+        put_as(&node.api, j, "whole").0 == StatusCode::OK
+    });
 }

@@ -11,8 +11,8 @@
 //! of it there.
 use crate::catalog::{CatalogStore, CollectionState, ShardRange};
 use crate::coordinator::{
-    answers_gets, catalog_current, fenced, holds_in_sync, holds_primary, locate, serves_searches,
-    takes_writes, ApiError,
+    answers_gets, catalog_current, failing_over, fenced, holds_in_sync, holds_primary, locate,
+    serves_searches, taken_over, takes_writes, ApiError,
 };
 use crate::file_copy::Offered;
 use crate::host::{CollectionHost, ShardHost};
@@ -267,6 +267,12 @@ pub enum ShardResponse {
     /// To `Search` and `SearchRandom`.
     Search {
         lists: Vec<Result<ClauseLists, ApiError>>,
+        /// Whether each Shard, in the order of `lists`, was read on a Replica whose Primary
+        /// Replica is lost or being replaced ([`failing_over`], `thoth-ng-6xc9.84`); empty when
+        /// none was. New in 0.0.4: set only for a Collection of more than one Replica, which
+        /// only a cluster at level 0.0.4 or above holds.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failover: Vec<bool>,
     },
     Rerank {
         hits: Vec<Result<Vec<(DocKey, f32)>, ApiError>>,
@@ -467,7 +473,7 @@ impl ShardResponse {
     /// the order the request named them ([`ShardRequest::named`]); none for an op of one Shard.
     pub fn refusals(&self) -> Vec<Option<&ApiError>> {
         match self {
-            Self::Search { lists } => lists.iter().map(|l| l.as_ref().err()).collect(),
+            Self::Search { lists, .. } => lists.iter().map(|l| l.as_ref().err()).collect(),
             Self::Rerank { hits } => hits.iter().map(|h| h.as_ref().err()).collect(),
             Self::Rescore { hits } => hits.iter().map(|h| h.as_ref().err()).collect(),
             Self::Fetch { revisions } => revisions.iter().map(|r| r.as_ref().err()).collect(),
@@ -677,9 +683,10 @@ fn internal(e: tokio::task::JoinError) -> ApiError {
     ApiError::Internal(e.to_string())
 }
 
-/// The Shards of a search's clauses round read here, each with its part, and each one's
-/// refusal by their order, none for those read ([`ShardService::readable`]).
-type Readable<T> = (Vec<(Arc<ShardHost>, T)>, Vec<Option<ApiError>>);
+/// The Shards of a search's clauses round read here, each with its part, each one's refusal by
+/// their order, none for those read, and whether each read is one whose Primary Replica is lost
+/// or being replaced, empty when none is ([`ShardService::readable`]).
+type Readable<T> = (Vec<(Arc<ShardHost>, T)>, Vec<Option<ApiError>>, Vec<bool>);
 
 /// A round's answer for each Shard it names, in their order: its refusal in `refused`, or, for
 /// each Shard read, the next of `searched` ([`ShardService::readable`]).
@@ -785,6 +792,15 @@ impl ShardService {
         locate(&catalog, identity).map_or(Ok(()), |(c, at)| answers_gets(c, at, host))
     }
 
+    /// Refuses a write at the Primary Replica `host` of Shard `identity` until it has taken the
+    /// role, as this Node's Catalog gives the Shard ([`taken_over`]): its writer would refuse
+    /// it, and the routing Node holds it as it holds a stale route, answering `failover`.
+    fn taken_over(&self, identity: ShardIdentity, host: &ShardHost) -> Result<(), ApiError> {
+        let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
+        let catalog = store.snapshot();
+        locate(&catalog, identity).map_or(Ok(()), |(c, at)| taken_over(c, at, host))
+    }
+
     /// The hosted Shard `identity`, when this Node's Catalog holds its Collection active and, at
     /// `primary_term`, places here the Replica `holds` names; refused otherwise, naming the
     /// Catalog's version.
@@ -828,7 +844,8 @@ impl ShardService {
     /// Secondary Replica out of touch with its Primary Replica: the caller reads another
     /// Replica. But a Secondary Replica past its freshness target that `lagging` does not take,
     /// by their order, false past its end, is refused alone, naming its Indexing lag in ms
-    /// (`thoth-ng-6xc9.18`), its place in the answer kept.
+    /// (`thoth-ng-6xc9.18`), its place in the answer kept. Each Shard read is flagged when its
+    /// Primary Replica is lost or being replaced ([`failing_over`]).
     fn readable<T>(
         &self,
         parts: Vec<(ShardIdentity, T)>,
@@ -840,23 +857,29 @@ impl ShardService {
         let (catalog, here) = (store.snapshot(), store.id());
         let current = || catalog_current(&store, self.replica_lag_timeout);
         let lagging = lagging.iter().copied().chain(std::iter::repeat(false));
-        let (mut read, mut refused) = (Vec::new(), Vec::new());
+        let (mut read, mut refused, mut failover) = (Vec::new(), Vec::new(), Vec::new());
         for ((shard, part), lagging) in parts.into_iter().zip(lagging) {
-            let s = locate(&catalog, shard.identity).map(|(c, at)| &c.shards[at]);
+            let located = locate(&catalog, shard.identity);
+            let s = located.map(|(c, at)| &c.shards[at]);
             let serves =
                 |lagging| s.is_some_and(|s| serves_searches(s, here, &shard, lagging, current));
             if !serves(true) {
                 return Err(ApiError::ShardUnavailable);
             }
             if serves(lagging) {
+                failover.push(located.is_some_and(|(c, at)| failing_over(c, at, here, &shard)));
                 read.push((shard, part));
                 refused.push(None);
             } else {
                 let lag = shard.shard.indexing_lag().0.as_millis() as u64;
                 refused.push(Some(ApiError::PastFreshnessTarget(lag)));
+                failover.push(false);
             }
         }
-        Ok((read, refused))
+        if !failover.contains(&true) {
+            failover.clear();
+        }
+        Ok((read, refused, failover))
     }
 
     /// Each op runs as the Coordinator runs it on its own Shards: the blocking ones off the
@@ -874,7 +897,9 @@ impl ShardService {
                 wait,
             } => {
                 self.takes_writes(shard)?;
-                let shard = self.primary(shard, primary_term)?;
+                let host = self.primary(shard, primary_term)?;
+                self.taken_over(shard, &host)?;
+                let shard = host;
                 let decoded = mutations.into_iter().map(|frame| {
                     let record = LogRecord::decode_owned(frame);
                     record.map(|r| r.body).map_err(|e| {
@@ -905,7 +930,8 @@ impl ShardService {
                 lagging,
             } => {
                 let shards = shards.into_iter().map(|s| (s, ())).collect();
-                let (shards, refused) = self.readable(shards, &primary_terms, &lagging)?;
+                let (shards, refused, failover) =
+                    self.readable(shards, &primary_terms, &lagging)?;
                 let shards: Vec<_> = shards.into_iter().map(|(s, ())| s).collect();
                 let lists = blocking(move || {
                     let searched = shard_ops::search_shards(&engine, &shards, &clauses, rerank);
@@ -914,6 +940,7 @@ impl ShardService {
                 });
                 A::Search {
                     lists: lists.await?,
+                    failover,
                 }
             }
             Q::SearchRandom {
@@ -922,7 +949,8 @@ impl ShardService {
                 top_k,
                 lagging,
             } => {
-                let (shards, refused) = self.readable(shards, &primary_terms, &lagging)?;
+                let (shards, refused, failover) =
+                    self.readable(shards, &primary_terms, &lagging)?;
                 let lists = blocking(move || {
                     let searched = engine.search_each(shards, |(shard, seed)| {
                         shard_ops::search_random(shard, *seed, top_k).map(|(_, lists)| lists)
@@ -931,6 +959,7 @@ impl ShardService {
                 });
                 A::Search {
                     lists: lists.await?,
+                    failover,
                 }
             }
             Q::Rerank {
@@ -992,7 +1021,9 @@ impl ShardService {
                 wait,
             } => {
                 self.takes_writes(shard)?;
-                let shard = self.primary(shard, primary_term)?;
+                let host = self.primary(shard, primary_term)?;
+                self.taken_over(shard, &host)?;
+                let shard = host;
                 let config = &self.config;
                 let submitted = shard_ops::submit_delete_job(&shard, config, job_id, &filter, wait);
                 submitted.await.map_err(|e| self.stale(e))?;
@@ -1091,6 +1122,11 @@ fn each<T>(asked: usize, outcomes: Vec<T>) -> Result<Vec<T>, ApiError> {
 }
 
 type Parts = Vec<(ShardIdentity, Vec<DocKey>)>;
+
+/// A search's clauses round's answer for each Shard it names, and whether each was read on a
+/// Replica whose Primary Replica is lost or being replaced, empty when none was
+/// ([`ShardResponse::Search`]).
+pub type Searched = (Vec<Result<ClauseLists, ApiError>>, Vec<bool>);
 
 /// A shard op's call to another Node, logged at DEBUG when it ends, however it ends.
 struct Ended<'a> {
@@ -1367,7 +1403,7 @@ impl ShardClient {
         lagging: Vec<bool>,
         clauses: Clauses,
         rerank: bool,
-    ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
+    ) -> Result<Searched, ApiError> {
         let asked = shards.len();
         let request = ShardRequest::Search {
             shards,
@@ -1377,7 +1413,7 @@ impl ShardClient {
             lagging,
         };
         match self.call(&request).await? {
-            ShardResponse::Search { lists } => each(asked, lists),
+            ShardResponse::Search { lists, failover } => Ok((each(asked, lists)?, failover)),
             _ => Err(unexpected()),
         }
     }
@@ -1388,7 +1424,7 @@ impl ShardClient {
         primary_terms: Vec<u64>,
         lagging: Vec<bool>,
         top_k: usize,
-    ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
+    ) -> Result<Searched, ApiError> {
         let asked = shards.len();
         let request = ShardRequest::SearchRandom {
             shards,
@@ -1397,7 +1433,7 @@ impl ShardClient {
             lagging,
         };
         match self.call(&request).await? {
-            ShardResponse::Search { lists } => each(asked, lists),
+            ShardResponse::Search { lists, failover } => Ok((each(asked, lists)?, failover)),
             _ => Err(unexpected()),
         }
     }
@@ -1726,6 +1762,7 @@ mod tests {
             },
             ShardResponse::Search {
                 lists: vec![Ok(lists()), Err(ApiError::IndexNotReady("building".into()))],
+                failover: Vec::new(),
             },
             ShardResponse::Rerank {
                 hits: vec![Ok(vec![(key(1), 0.25)]), Err(failed.clone())],
@@ -1857,6 +1894,7 @@ mod tests {
         let failed = ApiError::ShardFailed("the log's sync failed".into());
         let answer = ShardResponse::Search {
             lists: vec![Ok(lists()), Err(failed.clone())],
+            failover: Vec::new(),
         };
         assert_eq!(answer.refusals(), [None, Some(&failed)]);
     }

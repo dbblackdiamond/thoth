@@ -24,8 +24,9 @@
 //! each cutting its log back to where it parts from the new one's (`replicas.rs`), and so does
 //! the old one once its Node is back, or its writer answers again.
 use super::route::holds_primary;
-use super::{Coordinator, Stop, PRIMARY_REPLICA_CHANGES};
+use super::{ApiError, Coordinator, Stop, PRIMARY_REPLICA_CHANGES};
 use crate::catalog::{CatalogError, Change, Collection, CollectionState, Level};
+use crate::host::ShardHost;
 use crate::raft::DOWN_AFTER;
 use crate::shard_ops::append_error;
 use std::collections::{BTreeSet, HashMap};
@@ -42,7 +43,67 @@ const LAG_WAIT: Duration = Duration::from_secs(1);
 /// By Node, when this Node, the Leader, first counted it down since it last became the Leader.
 type Silent = HashMap<Uuid, Instant>;
 
+/// Whether `shard`, the Replica of Shard `at` of `c` on Node `node` as its Catalog places it,
+/// read by a search, is one whose Primary Replica is lost or being replaced
+/// (`thoth-ng-6xc9.84`): of a Collection of more than one Replica, a Secondary Replica by its
+/// role that is out of touch with its Primary Replica ([`ShardHost::hears_primary`]), or that
+/// the Catalog names the Primary Replica and that still waits out its lease. Until the change of
+/// Primary Replica ends, it may lack the writes acknowledged in its last round trip with the one
+/// lost (`thoth-ng-6xc9.76`).
+pub(crate) fn failing_over(c: &Collection, at: usize, node: Uuid, shard: &ShardHost) -> bool {
+    let secondary = shard.shard.replica().role == ReplicaRole::SecondaryReplica;
+    c.replicas > 1 && secondary && (holds_primary(&c.shards[at], node) || !shard.hears_primary())
+}
+
 impl Coordinator {
+    /// Whether `answer`, to a Primary Replica's op for Shard `at` of `c` sent where `c` places
+    /// it, says the Shard is failing over, and so how a hold of the op ends
+    /// ([`Coordinator::served`]): refused `failover` by the Replica named in place of a lost one
+    /// ([`super::taken_over`]), or refused on a route `lost`, to another Node, unreached or not
+    /// ([`Self::lost_primary`]).
+    pub(super) fn failover_of(
+        &self,
+        (c, at): (&Collection, usize),
+        answer: &Result<crate::shard_service::ShardResponse, ApiError>,
+        lost: bool,
+    ) -> Option<ApiError> {
+        let lost = match answer {
+            Err(e @ ApiError::Failover(_)) => return Some(e.clone()),
+            Err(ApiError::ShardUnavailable) if lost => self.lost_primary((c, at), true),
+            Err(ApiError::Misrouted(_)) => self.lost_primary((c, at), false),
+            _ => None,
+        };
+        lost.map(|why| {
+            ApiError::Failover(format!(
+                "Shard {} of `{}` is failing over: {why}: retry shortly, a write with the same Op id",
+                c.shards[at].shard_id, c.name
+            ))
+        })
+    }
+
+    /// Why this Node takes Shard `at` of `c` to be failing over (`thoth-ng-6xc9.84`), if it
+    /// does: of a Collection of more than one Replica, its Primary Replica's Node, as `c` places
+    /// it, `unreached` by a call, or counted down by this Node as the Leader, while its In-sync
+    /// set holds another member to take its place ([`Self::replace_silent`]). A Shard whose set
+    /// holds none waits for that Node: no failover.
+    pub(super) fn lost_primary(
+        &self,
+        (c, at): (&Collection, usize),
+        unreached: bool,
+    ) -> Option<String> {
+        let s = &c.shards[at];
+        let lost = s
+            .primary_replica
+            .filter(|p| s.in_sync.iter().any(|n| n != p))?;
+        let down = || self.catalog.down_here().is_some_and(|d| d.contains(&lost));
+        (c.replicas > 1 && (unreached || down())).then(|| {
+            format!(
+                "its Primary Replica's Node {lost} is not reached, and another Replica of its In-sync set takes its place within about {} s of its loss (`server.primary_replica_timeout`)",
+                self.server.primary_replica_timeout.as_secs()
+            )
+        })
+    }
+
     /// Looks, on the Leader, every tenth of `server.primary_replica_timeout`, from a tenth of a
     /// second to one, for Primary Replicas whose Node has been silent past it
     /// ([`Self::replace_silent`]). A Node that becomes the Leader counts each Node's silence
