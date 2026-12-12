@@ -83,8 +83,8 @@ pub const IN_SYNC_CHANGES: &str = "thoth_cluster_in_sync_changes_total";
 /// this Node holds (gauge, set at each scrape, `ShardHost::report_indexing_lag`).
 pub const REPLICA_INDEXING_LAG_SECONDS: &str = "thoth_cluster_replica_indexing_lag_seconds";
 /// By Collection, the changes of its Shards' Primary Replicas this Node made, with their
-/// `cause`: `node_down` on the Leader, `writer_stalled` or `shard_failed` on the Primary
-/// Replica's own Node (counter, `failover.rs`).
+/// `cause`: `node_down` on the Leader, `writer_stalled`, `shard_failed` or `node_stopping` on
+/// the Primary Replica's own Node (counter, `failover.rs`).
 pub const PRIMARY_REPLICA_CHANGES: &str = "thoth_cluster_primary_replica_changes_total";
 /// Tests only: the names of the Coordinator and of the Node holding its Shards on the
 /// in-memory network of `server.shard_ops_through_transport`.
@@ -448,6 +448,10 @@ pub struct Coordinator {
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
     stop: watch::Sender<Option<Stop>>,
+    /// Held by [`Coordinator::stop`] from the moment it sets `stop` until it has had this Node's
+    /// Primary Replicas replaced, so that no Shard closes before, by another stop or by
+    /// [`Coordinator::close`].
+    replacing: Mutex<()>,
     /// The places held in the search cap, [`Coordinator::search_cap`]: without a cap a burst
     /// parks a blocking thread per waiting search and Shard.
     searches: AtomicUsize,
@@ -701,6 +705,7 @@ impl Coordinator {
             followers: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
+            replacing: Mutex::default(),
             stats,
         };
         // Every Collection: one no longer placed here may have left a Replica to remove.
@@ -1166,16 +1171,29 @@ impl Coordinator {
         tenant == self.server.tenant.name
     }
 
-    /// Stops serving: readiness fails from now on and [`Coordinator::stopped`] resolves. Each
-    /// Shard begins closing: a write waiting for its In-sync set hears so at once, retryably,
-    /// rather than at the request deadline; others go on as before (CL6).
+    /// Stops serving: readiness fails from now on and [`Coordinator::stopped`] resolves. The
+    /// first stop, for SIGTERM or a failed Shard, then names another Primary Replica for each
+    /// this Node holds, for up to 5 s ([`Coordinator::replace_stopping`], `thoth-ng-6xc9.56`),
+    /// while their Shards still take writes. Then each Shard begins closing: a write waiting
+    /// for its In-sync set hears so at once, retryably, rather than at the request deadline;
+    /// others go on as before (CL6). Blocking.
     pub fn stop(&self, why: Stop) {
+        let replacing = lock(&self.replacing);
+        // A Node that cannot follow its Catalog, or runs a release below its level, proposes
+        // nothing on it.
+        let replaces = matches!(why, Stop::Terminated | Stop::ShardFailed);
+        let mut first = false;
         // A failure outranks a clean stop: the exit status must say what failed.
         self.stop.send_modify(|stop| {
+            first = stop.is_none();
             if matches!(stop, None | Some(Stop::Terminated)) {
                 *stop = Some(why);
             }
         });
+        if first && replaces {
+            self.replace_stopping();
+        }
+        drop(replacing);
         let hosts = lock(&self.hosts);
         (hosts.values().flat_map(|h| &h.shards)).for_each(|s| s.shard.close());
     }
@@ -1191,11 +1209,13 @@ impl Coordinator {
         let _ = stop.wait_for(Option::is_some).await;
     }
 
-    /// Drops every host, so each Shard's writer drains its queue. A call still in flight keeps
+    /// Drops every host, so each Shard's writer drains its queue, once the changes of Primary
+    /// Replica a stop proposes have ended ([`Coordinator::stop`]). A call still in flight keeps
     /// its host until it ends, one waiting for an outside commit hearing the Shard closing
     /// (CL6); a Move's pin publish under way ends first, and no other starts (`catch_up.rs`).
     /// Blocking.
     pub fn close(&self) {
+        drop(lock(&self.replacing));
         let hosts = std::mem::take(&mut *lock(&self.hosts));
         (hosts.values().flat_map(|h| &h.shards)).for_each(|s| s.shard.close());
         drop(hosts);

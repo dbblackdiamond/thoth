@@ -2547,6 +2547,13 @@ impl CatalogStore {
     /// change fails until the Server is restarted; a failed write of `raft::COMMITTED` fails
     /// the call too, the snapshot not holding the change ([`CatalogStore::snapshot`]). Blocking.
     pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
+        self.commit_within(change, WAIT)
+    }
+
+    /// [`CatalogStore::commit`], failing [`CatalogError::Unavailable`] once `wait` has passed
+    /// rather than [`WAIT`]: a Node that stops waits no longer for the changes it proposes then
+    /// (`Coordinator::replace_stopping`). Blocking.
+    pub fn commit_within(&self, change: Change, wait: Duration) -> Result<u64, CatalogError> {
         let (raft, transport) = (self.raft(), self.transport());
         let applied = Arc::clone(&lock(&self.group).applied);
         let committed = async {
@@ -2568,7 +2575,7 @@ impl CatalogStore {
             Ok(outcome)
         };
         let late = || CatalogError::Unavailable("no Leader committed the change in time".into());
-        let outcome = (self.local).block_on(async { tokio::time::timeout(WAIT, committed).await });
+        let outcome = (self.local).block_on(async { tokio::time::timeout(wait, committed).await });
         let version = outcome
             .map_err(|_| late())??
             .map_err(CatalogError::Refused)?;
