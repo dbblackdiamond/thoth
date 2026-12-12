@@ -2738,59 +2738,229 @@ fn a_search_whose_replica_is_not_reached_or_refuses_it_is_answered_by_another_in
     assert_eq!(s.in_sync, c.shards[0].in_sync);
 }
 
-/// A Secondary Replica that no longer hears from its Primary Replica stops serving searches
-/// within about `server.replica_lag_timeout`, while every Catalog lists it in sync still, as
-/// one cut off from it does, not told of its removal from the set (thoth-ng-6xc9.5): its own
-/// Node's searches go to the Primary Replica from then on, and those it is sent another Node
-/// reads there too. In touch again, it serves them again.
+/// A search of every document through `node`: its status, headers and answer.
+fn search_every_with_headers(node: &Node) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 100 });
+    let path = format!("{COLLECTIONS}/articles/search");
+    runtime().block_on(send(&node.api, "POST", &path, &[], &every.to_string()))
+}
+
+/// thoth-ng-6xc9.60: a Secondary Replica that no longer hears from its Primary Replica serves
+/// searches while its Node's Catalog, current, lists it in sync: a member of the In-sync set of
+/// the latest Catalog holds every acknowledged write (CL2, CL3). On an idle Shard, which removes
+/// no one, it serves them past `server.replica_lag_timeout`, the set unchanged. Cut off from its
+/// Primary Replica and from the Leader both, it may never hear of its removal from the set
+/// (thoth-ng-6xc9.5), so it stops on its own: the timeout past an ask it sent before the cut,
+/// at most a third of it past the last it heard of the Leader; so before its
+/// Primary Replica, under a writer, has it removed and acknowledges a write without it, one past
+/// what it holds (CL2). Its
+/// Node's searches are answered by it until then and refused after, 503 with `Retry-After`,
+/// naming the Shard and why each of its Replicas does not serve them (thoth-ng-6xc9.61). Reached
+/// again, it serves them again. Its Node may lead: then a quorum's answers keep its Catalog
+/// current, not a Leader's heartbeats.
 #[test]
-fn a_secondary_replica_out_of_touch_with_its_primary_replica_serves_no_search_past_the_lag_timeout()
-{
-    let cluster = Cluster::of(3, lag_timeout);
+fn a_secondary_replica_out_of_touch_serves_searches_while_its_catalog_is_current_and_cut_off_from_the_leader_too_stops_before_its_removal(
+) {
+    let cluster = Cluster::of(3, no_change);
+    let timeout = Config::default().server.replica_lag_timeout;
     let (c, primary, secondary, neither) = one_shard_of_two_replicas(&cluster);
-    let asks = asks(&cluster);
-    let seen = ops(&cluster);
-    finds_all(&cluster.nodes[secondary], 20, "in touch");
-    assert_eq!(taken(&seen[primary]), 0, "read on its own Node");
+    let ids: Vec<Uuid> = cluster.nodes.iter().map(Node::id).collect();
+    let (placement, asks, seen) = (c.shards[0].placement.clone(), asks(&cluster), ops(&cluster));
+    // Out of touch past the timeout, its Node hearing the Leader: it serves its Node's
+    // searches, and another's.
     asks.gated.store(true, Ordering::SeqCst);
     let gated = Instant::now();
-    loop {
-        finds_all(&cluster.nodes[secondary], 20, "falling out of touch");
-        if taken(&seen[primary]) > 0 {
-            break;
-        }
-        assert!(gated.elapsed() < LAG_TIMEOUT * 5, "{:?}", gated.elapsed());
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // Its last answered ask was sent before the gate, by as long as its Primary Replica held it
-    // and a loaded machine's delays, so only the upper bound holds.
-    let took = gated.elapsed();
-    assert!(took < LAG_TIMEOUT + Duration::from_secs(2), "{took:?}");
-    // An ask sent before the gate and answered late puts it back in touch until the timeout
-    // past its sending, so past the gate plus the timeout it is out for good.
-    std::thread::sleep((gated + LAG_TIMEOUT).saturating_duration_since(Instant::now()));
-    taken(&seen[primary]);
-    for _ in 0..10 {
-        finds_all(&cluster.nodes[secondary], 20, "out of touch");
+    let mut through_neither = 0;
+    while gated.elapsed() < timeout + Duration::from_secs(1) {
+        finds_all(
+            &cluster.nodes[secondary],
+            20,
+            "out of touch, its Catalog current",
+        );
         finds_all(
             &cluster.nodes[neither],
             20,
             "through the Node holding neither",
         );
+        through_neither += 1;
+        std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(
-        taken(&seen[primary]),
-        20,
-        "every search read the Primary Replica"
-    );
     for node in &cluster.nodes {
-        assert_eq!(in_sync(node), c.shards[0].placement, "no Catalog change");
+        assert_eq!(in_sync(node), placement, "no Catalog change");
     }
+    let (on_primary, on_secondary) = (taken(&seen[primary]), taken(&seen[secondary]));
+    assert_eq!(on_primary + on_secondary, through_neither);
+    assert!(on_secondary > 0, "the Node holding neither never read it");
+    // In touch again, under a writer through the Primary Replica's Node, each write's
+    // acknowledgement timed.
     asks.gated.store(false, Ordering::SeqCst);
+    let (writing, acked) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let writer = {
+        let api = cluster.nodes[primary].api.clone();
+        let (writing, acked) = (Arc::clone(&writing), Arc::clone(&acked));
+        std::thread::spawn(move || {
+            for i in 100.. {
+                if !writing.load(Ordering::SeqCst) {
+                    return;
+                }
+                let (status, answer) = put(&api, i);
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                let seq = answer["seq"].as_u64().unwrap();
+                acked.lock().unwrap().push((Instant::now(), seq));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    eventually("writes acknowledged", || acked.lock().unwrap().len() >= 10);
+    // Cut off from both: a write waits on it until its removal, past the timeout; meanwhile it
+    // serves its Node's searches for a while, then none.
+    let replica = replica_on(&cluster, ids[secondary], &c, &c.shards[0]);
+    cut_off(&cluster, ids[secondary]);
+    let cut = Instant::now();
+    let mut searched = Vec::new();
+    let without = loop {
+        let started = Instant::now();
+        let (status, headers, answer) = search_every_with_headers(&cluster.nodes[secondary]);
+        searched.push((started, status, headers, answer));
+        // A write acknowledged past what it held once acknowledged was so without it.
+        let acked = acked.lock().unwrap();
+        let holds = replica.shard.durable_seq();
+        let past = acked.iter().filter(|(_, seq)| *seq > holds);
+        let without = past.map(|(at, _)| *at).min();
+        drop(acked);
+        if let Some(without) = without.filter(|at| at.elapsed() > Duration::from_secs(2)) {
+            break without;
+        }
+        assert!(
+            cut.elapsed() < Duration::from_secs(60),
+            "no write acknowledged without it"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    writing.store(false, Ordering::SeqCst);
+    writer.join().unwrap();
+    drop(replica);
+    // Every search it answered started before the timeout past the cut, and before the first
+    // write acknowledged without it; then none was answered.
+    let served = searched.iter().filter(|s| s.1 == StatusCode::OK);
+    let last = (served.clone().map(|s| s.0).max()).expect("none answered after the cut");
+    for (_, _, _, answer) in served {
+        assert!(answer["hits"].as_array().unwrap().len() >= 20, "{answer}");
+    }
+    let (last, without) = (last - cut, without - cut);
+    println!("its Node's searches answered until {last:?} past the cut, a write acknowledged without it {without:?} past it");
+    assert!(
+        last < without,
+        "answered {last:?} past the cut, {without:?}"
+    );
+    assert!(last < timeout, "answered {last:?} past the cut");
+    let refused: Vec<_> = searched.iter().filter(|s| s.0 > cut + last).collect();
+    assert!(!refused.is_empty());
+    for (_, status, headers, answer) in refused {
+        assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(answer["error"]["code"], "shard_unavailable", "{answer}");
+        assert_eq!(headers["retry-after"], "1");
+        let message = answer["error"]["message"].as_str().unwrap();
+        for named in [
+            "Shard 1 of `articles`".to_owned(),
+            format!("the Primary Replica on Node {}: not reached", ids[primary]),
+            format!("a Secondary Replica on Node {}, this one: out of touch with its Primary Replica, its Node's Catalog not known current", ids[secondary]),
+        ] {
+            assert!(message.contains(&named), "{message}");
+        }
+    }
+    // It never heard of its removal; reached again, it serves its Node's searches again.
+    assert_eq!(in_sync(&cluster.nodes[secondary]), placement);
+    let alone = BTreeSet::from([ids[primary]]);
+    eventually("removed", || in_sync(&cluster.nodes[primary]) == alone);
+    cluster.network.heal();
+    all_in_sync(&cluster);
+    taken(&seen[primary]);
     eventually("it serves its Node's searches again", || {
-        finds_all(&cluster.nodes[secondary], 20, "in touch again");
-        taken(&seen[primary]) == 0
+        let (status, _) = search_every(&cluster.nodes[secondary]);
+        status == StatusCode::OK && taken(&seen[primary]) == 0
     });
+}
+
+/// thoth-ng-6xc9.60, clustering design section 2 (while a Shard has no Primary Replica, searches
+/// go on, on any in-sync Replica): from the loss of a Primary Replica's Node, stopped or cut off,
+/// through its change, searches through each other Node are answered whole, none refused, on the
+/// default settings. Its Secondary Replica is out of touch with it from about
+/// `server.replica_lag_timeout` after the loss to the change, at `primary_replica_timeout`:
+/// its Node's Catalog, current, stands for that contact.
+#[test]
+fn searches_go_on_on_the_secondary_replica_from_the_loss_of_its_primary_replica_s_node_through_its_change(
+) {
+    let mut cluster = Cluster::of(3, no_change);
+    created(&cluster.nodes[0], &replicated(3, 2));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..30);
+    caught_up(&cluster, &c, 0..30);
+    indexed(&cluster, &c, 0..30);
+    let ids: Vec<Uuid> = cluster.nodes.iter().map(Node::id).collect();
+    let timeout = Config::default().server.replica_lag_timeout;
+    // A Node that does not lead, holding a Primary Replica: stopped, then, back, cut off.
+    for stopped in [true, false] {
+        let c = cluster.same().collection(1, "articles").unwrap().clone();
+        let holds = |at: &usize| c.shards.iter().any(|s| s.primary_replica == Some(ids[*at]));
+        let lost = (1..3)
+            .find(holds)
+            .expect("a Primary Replica on a Node that does not lead");
+        let (c, at) = led_by(&cluster, lost);
+        let s = c.shards[at].clone();
+        let others: Vec<Uuid> = ids.iter().copied().filter(|id| *id != ids[lost]).collect();
+        let since = Instant::now();
+        match stopped {
+            true => cluster.stop(lost),
+            false => cut_off(&cluster, ids[lost]),
+        }
+        let changed = |cluster: &Cluster| {
+            others.iter().all(|id| {
+                let catalog = cluster.nodes[cluster.at(*id)].coordinator.catalog();
+                let now = &catalog.collection(1, "articles").unwrap().shards[at];
+                now.primary_term > s.primary_term
+            })
+        };
+        let mut searches = 0;
+        let mut search = |cluster: &Cluster| {
+            for id in &others {
+                let what = format!("{:?} after the loss, through {id}", since.elapsed());
+                finds_all(&cluster.nodes[cluster.at(*id)], 30, &what);
+                searches += 1;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        while !changed(&cluster) {
+            search(&cluster);
+            assert!(
+                since.elapsed() < Duration::from_secs(60),
+                "no change of Primary Replica"
+            );
+        }
+        let took = since.elapsed();
+        let changed = Instant::now();
+        while changed.elapsed() < Duration::from_secs(2) {
+            search(&cluster);
+        }
+        let on = match s.secondary_replicas().next() == Some(ids[0]) {
+            true => "the Leader's Node",
+            false => "a follower's",
+        };
+        let how = if stopped { "stopped" } else { "cut off" };
+        println!("{searches} searches answered, the Primary Replica's Node {how}, its Secondary Replica on {on}, the change {took:?} after");
+        assert!(
+            took > timeout + Duration::from_secs(1),
+            "{took:?}: no window to cover"
+        );
+        match stopped {
+            true => cluster.start(lost),
+            false => cluster.network.heal(),
+        }
+        all_in_sync(&cluster);
+    }
 }
 
 /// The Nodes `ids` holds that `token` names, by the position of the Shard each answered for
