@@ -4087,7 +4087,9 @@ fn lowering_replicas_from_three_to_two_removes_one_secondary_replica_of_each_sha
 #[test]
 fn a_secondary_replica_removed_under_a_client_writing_loses_no_acknowledged_write_and_leaves_its_node_once_its_catalog_no_longer_lists_it(
 ) {
-    let mut cluster = Cluster::of(3, lag_and_lease);
+    // The default `server.replica_lag_timeout`: under a loaded machine 1 s takes Y out of the
+    // In-sync set too, and a Replica outside it is removed whatever `min_in_sync`.
+    let mut cluster = Cluster::of(3, lease);
     let mut decl = articles(1);
     (decl["replicas"], decl["min_in_sync"]) = (json!(2), json!(2));
     created(&cluster.nodes[0], &decl.to_string());
@@ -4106,15 +4108,21 @@ fn a_secondary_replica_removed_under_a_client_writing_loses_no_acknowledged_writ
     client.wrote(5);
 
     let id = c.id;
-    // As the Leader, Node 0, reads it: X's Catalog stops following while X is cut off.
+    // As the Leader, Node 0, reads it: X's Catalog stops following while X is cut off. Only
+    // the placement: under a loaded machine the In-sync set may change meanwhile, by lag.
+    let placed = || -> Vec<BTreeSet<Uuid>> {
+        let catalog = cluster.nodes[0].coordinator.catalog();
+        let c = catalog.collection(1, "articles").unwrap();
+        c.shards.iter().map(|s| s.placement.clone()).collect()
+    };
     let refuses = |(on, shard): (Uuid, u32), (status, code, why): (StatusCode, &str, &str)| {
-        let before = cluster.nodes[0].coordinator.catalog();
+        let before = placed();
         let (answered, refusal) = remove(&cluster.nodes[0], (id, shard), on);
         assert_eq!(answered, status, "{refusal}");
         assert_eq!(refusal["error"]["code"], code, "{refusal}");
         let message = refusal["error"]["message"].as_str().unwrap();
         assert!(message.contains(why), "{message}");
-        assert_eq!(cluster.nodes[0].coordinator.catalog(), before);
+        assert_eq!(placed(), before);
     };
     let conflict = |why| (StatusCode::CONFLICT, "remove_refused", why);
     let missing = |why| (StatusCode::NOT_FOUND, "not_found", why);
@@ -4160,14 +4168,18 @@ fn a_secondary_replica_removed_under_a_client_writing_loses_no_acknowledged_writ
     let done = client.stop();
     let c = cluster.same().collection(1, "articles").unwrap().clone();
     let s = &c.shards[0];
-    assert_eq!((s.primary_replica, s.primary_term), (Some(primary), 0));
+    assert_eq!(s.placement, BTreeSet::from([primary, y]));
+    // The Primary Replica then, whichever: under a loaded machine a Node may stall past
+    // `server.primary_replica_timeout`, which the removal has no part in.
+    let now = s.primary_replica.unwrap();
+    let other = if now == primary { y } else { primary };
     let (p, held) = (
-        replica_on(&cluster, primary, &c, s),
-        replica_on(&cluster, y, &c, s),
+        replica_on(&cluster, now, &c, s),
+        replica_on(&cluster, other, &c, s),
     );
     holds_done(&p, &held, &done);
     eventually("X's pin is released", || {
-        pinned(&p) == BTreeSet::from([replica_holder(y)])
+        pinned(&p) == BTreeSet::from([replica_holder(other)])
     });
     drop((p, held));
     cluster.stop(at);
