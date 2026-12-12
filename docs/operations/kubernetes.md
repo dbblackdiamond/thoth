@@ -198,7 +198,16 @@ replaced: the Leader names another Replica of the set the Primary Replica, by a 
 and the stopped pod's Replica follows it once back. A pod that answers but whose Shard is stuck,
 its disk hung or failed, has its own Primary Replica replaced the same way, within about the
 same time, and stays in the cluster. Meanwhile the Shard's writes and gets are
-answered 503 with `Retry-After: 1`, and its searches go on;
+answered 503 `failover` with `Retry-After: 1`, through every pod, from the moment its Primary
+Replica's pod is not reached until the Replica named in its place takes over, once the lease it
+granted the lost one has run out (`server.replica_lease`, which with the defaults has by then):
+about 10 s in all with the defaults, which a client retries through, writes with the same Op id.
+A code other than `failover` is not a failover: `in_sync_below_min`, for one, lasts until a
+Replica catches up. Its searches go on, answered 200 by its other Replica, the Shard
+flagged `"failover": true` in `freshness` while that Replica is out of touch with its Primary
+Replica or waiting out its lease: such a search may miss the writes acknowledged just before the
+loss until the new Primary Replica takes over. A Collection of one Replica has no failover: its
+Shard on a pod not reached answers 503 `shard_unavailable`, until the pod is back;
 `thoth_cluster_primary_replica_changes_total` counts each change. A Shard with Secondary Replicas
 cannot be moved yet.
 
