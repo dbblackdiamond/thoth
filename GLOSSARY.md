@@ -286,7 +286,7 @@ How far a Secondary Replica is behind its Primary Replica: the Seqs the Primary 
 _Avoid_: Indexing lag (that is a Shard's search behind its writes), lagging (as a state, that is Catching up)
 
 **Lease**:
-What each other member of a Shard's In-sync set grants its Primary Replica, for `server.replica_lease` from a heartbeat: the Primary Replica answers gets only while every one holds, and a Secondary Replica named the Primary Replica first waits out the one it granted. Renewed by one heartbeat per pair of Nodes, whatever the Shards; the Leader grants none.
+What each other member of a Shard's In-sync set grants its Primary Replica, for `server.replica_lease` from a heartbeat: the Primary Replica answers gets only while every one holds, and searches only while every one holds or its Node's Catalog is current; a Secondary Replica named the Primary Replica first waits out the one it granted. Renewed by one heartbeat per pair of Nodes, whatever the Shards; the Leader grants none.
 _Avoid_: Lock, Pin (that is a Manifest's), leader lease (the Leader takes no part)
 
 **Catching up**:

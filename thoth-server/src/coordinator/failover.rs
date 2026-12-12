@@ -25,10 +25,10 @@
 //!
 //! The Replica named waits out the lease it last granted and a Catalog window past the change,
 //! by when the one it replaces serves searches no more (`thoth-ng-6xc9.95`), writes its Primary
-//! term marker, and takes writes (`moves.rs`); the Batches it holds that the old one never acknowledged commit
-//! once its In-sync set holds them. The other members follow it under the new Primary term,
-//! each cutting its log back to where it parts from the new one's (`replicas.rs`), and so does
-//! the old one once its Node is back, or its writer answers again.
+//! term marker, and takes writes (`moves.rs`); the Batches it holds that the old one never
+//! acknowledged commit once its In-sync set holds them. The other members follow it under the
+//! new Primary term, each cutting its log back to where it parts from the new one's
+//! (`replicas.rs`), and so does the old one once its Node is back, or its writer answers again.
 use super::route::holds_primary;
 use super::{ApiError, Coordinator, Stop, PRIMARY_REPLICA_CHANGES};
 use crate::catalog::{CatalogError, Change, Collection, CollectionState, Level, WAIT};
