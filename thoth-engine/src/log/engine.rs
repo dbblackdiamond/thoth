@@ -963,7 +963,8 @@ mod tests {
             0,
             "the close kept its entries: the state is still alive"
         );
-        assert_eq!(shared.read_revision(doc_key).unwrap().payload, payload);
+        let late = shared.read_current(b"k", Some(doc_key)).unwrap();
+        assert_eq!(late.unwrap().payload, payload);
         assert!(
             cached() > 0,
             "the late read cached under the closed Shard's tag"

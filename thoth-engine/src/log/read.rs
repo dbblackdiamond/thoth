@@ -320,11 +320,31 @@ fn corrupt(path: &Path, offset: u64, error: FormatError) -> LogError {
 const DIR_HANDLE: u64 = 1 << 63;
 
 impl Shared {
-    /// The Put at `doc_key`, which the PK directory named, so it is committed.
-    pub(crate) fn read_revision(&self, doc_key: DocKey) -> Result<Revision, LogError> {
-        let seq = doc_key.put_seq;
-        self.read_put(doc_key)?
-            .ok_or_else(|| inconsistent(&self.paths.segments, format!("no Pack holds Seq {seq}")))
+    /// The Current revision of `pk`: the Put at `found`, which the PK directory named for it. If
+    /// no Pack holds that Put any more, a compaction published since the lookup dropped it, as
+    /// it does only once its key was deleted or written again (CC4): `pk` is looked up again,
+    /// and the get answers as of then (thoth-ng-6xc9.97). A key still naming a Put no Pack
+    /// holds is `Inconsistent`.
+    pub(crate) fn read_current(
+        &self,
+        pk: &[u8],
+        mut found: Option<DocKey>,
+    ) -> Result<Option<Revision>, LogError> {
+        while let Some(doc_key) = found {
+            if let Some(revision) = self.read_put(doc_key)? {
+                return Ok(Some(revision));
+            }
+            let again = self.pk.get(pk)?;
+            if again == found {
+                let seq = doc_key.put_seq;
+                return Err(inconsistent(
+                    &self.paths.segments,
+                    format!("no Pack holds Seq {seq}"),
+                ));
+            }
+            found = again;
+        }
+        Ok(None)
     }
 
     /// The Put at a sealed or committed `doc_key`, `None` when no Pack holds it any more: no

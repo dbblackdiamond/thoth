@@ -237,6 +237,31 @@ fn a_delete_by_id_is_carried_unless_the_oldest_pack_is_in_the_merge_and_a_rebuil
     assert_gapless(&shard.packs(), shard.committed_seq());
 }
 
+/// thoth-ng-6xc9.97: a get's PK directory lookup, then its key deleted or written again and a
+/// compaction that drops the Put it found, published before the get reads that Put: the get
+/// answers as of a lookup after the publish, never `Inconsistent` for a Put no Pack holds.
+#[test]
+fn a_get_whose_put_a_compaction_drops_after_its_lookup_answers_the_key_as_it_is_now() {
+    let h = harness_with(compaction_config());
+    let shard = h.open_real();
+    append(&shard, "g", vec![put("deleted", b"first")]).unwrap();
+    append(&shard, "m", vec![put("rewritten", b"first")]).unwrap();
+    age_seal(&h, &shard);
+    let found = |pk: &str| Some(shard.get(pk.as_bytes()).unwrap().unwrap().doc_key);
+    let (deleted, rewritten) = (found("deleted"), found("rewritten"));
+    append(&shard, "d", vec![delete("deleted")]).unwrap();
+    append(&shard, "r", vec![put("rewritten", b"second")]).unwrap();
+    age_seal(&h, &shard);
+    flush_for_compaction(&shard, &h.config);
+    let report = compacted(shard.compact_packs(&[shard.packs()[0].pack_id]));
+    assert_eq!(report.dead_puts, 2, "{report:?}");
+
+    assert_eq!(shard.get_found(b"deleted", deleted).unwrap(), None);
+    let now = shard.get_found(b"rewritten", rewritten).unwrap().unwrap();
+    assert_eq!(now.payload, cbor_payload(b"second"));
+    assert_eq!(Some(now.doc_key), found("rewritten"));
+}
+
 #[test]
 fn inputs_past_pk_directory_seq_or_not_seq_adjacent_are_refused() {
     let h = harness_with(compaction_config());
