@@ -24,8 +24,9 @@ spec:
         prometheus.io/port: "8081"
         prometheus.io/path: /metrics
     spec:
-      # The preStop hook's 5 s, then the Server lets requests in flight finish for up to
-      # server.request_deadline (30 s), then each Shard's writer drains its queue.
+      # The preStop hook's 5 s, then, in a cluster, up to 5 s for the Server to have its Primary
+      # Replicas replaced, then it lets requests in flight finish for up to server.request_deadline
+      # (30 s), then each Shard's writer drains its queue.
       terminationGracePeriodSeconds: 60
       automountServiceAccountToken: false
       securityContext:

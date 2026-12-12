@@ -97,9 +97,11 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   Only then does the API router serve.
   `/livez` passes from the first moment, `/readyz` only once the Coordinator is open and every
   Shard is open.
-- **Stop.** On SIGTERM the Coordinator records `Stop::Terminated`; readiness fails, the API
-  listener stops accepting, requests in flight get up to `server.request_deadline`, then
-  `Coordinator::close` drops every host so each Shard's writer drains its queue. Exit 0.
+- **Stop.** On SIGTERM the Coordinator records `Stop::Terminated`; readiness fails; in a cluster
+  it replaces its Primary Replicas, for at most 5 s (`Coordinator::replace_stopping`, clustering
+  design section 9.3); the API listener stops accepting, requests in flight get up to
+  `server.request_deadline`, then `Coordinator::close` drops every host so each Shard's writer
+  drains its queue. Exit 0.
 - **A failed Shard.** A shard op that meets a failed writer (`ApiError::ShardFailed`) records
   `Stop::ShardFailed` (`Coordinator::failed`): the Server stops as on SIGTERM and exits non-zero,
   so its supervisor restarts it and the engine's open path recovers the Shard. The Server never
