@@ -484,7 +484,11 @@ cluster's admin calls, above; `docs/design/clustering-design.md` section 13.2 ha
 2. **Mark it draining**: `POST /cluster/nodes/{id}/drain`. Nothing new is placed on it.
 3. **Move each of its Shards** to another Node, `POST /cluster/moves`, and wait until
    `GET /cluster/placement` names it in no Placement. The Shards take writes and searches
-   throughout but for each Move's hand-over.
+   throughout but for each Move's hand-over. For a Collection of more than one Replica, name
+   the Node in each call, `"source": "<its id>"`: it may hold a Shard's Primary Replica, which
+   the Move hands over, or a Secondary Replica, which the Move replaces by a Replica on the
+   destination, copied from the Primary Replica, the Node leaving once that one is in sync. Pick
+   a destination that holds no Replica of the Shard.
 4. **Remove it from the cluster**, through another pod: `DELETE /cluster/nodes/{id}`. A 409
    `remove_refused` names the Shards still on it, or says it leads: stop it, and remove it once
    another Node leads.
