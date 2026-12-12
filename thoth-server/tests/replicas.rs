@@ -1581,28 +1581,6 @@ fn a_dropped_collection_s_secondary_replicas_are_removed_on_every_node() {
     }
 }
 
-#[test]
-fn a_move_of_a_shard_with_secondary_replicas_is_refused_changing_nothing() {
-    let cluster = Cluster::of(3, no_change);
-    created(&cluster.nodes[0], &replicated(1, 2));
-    all_in_sync(&cluster);
-    let before = cluster.same();
-    let c = before.collection(1, "articles").unwrap();
-    let s = &c.shards[0];
-    let destination = (before.nodes.keys())
-        .find(|n| !s.placement.contains(n))
-        .unwrap();
-    let body = json!({ "collection": c.id, "shard": s.shard_id, "destination": destination });
-    let body = body.to_string();
-    let start = call(&cluster.nodes[1].admin, "POST", "/cluster/moves", &body);
-    let (status, refusal) = runtime().block_on(start);
-    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
-    assert_eq!(refusal["error"]["code"], "move_refused", "{refusal}");
-    let message = refusal["error"]["message"].as_str().unwrap();
-    assert!(message.contains("Secondary Replicas"), "{message}");
-    assert_eq!(cluster.same(), before);
-}
-
 // Changes of Primary Replica (clustering design section 9.3, thoth-ng-6xc9.7).
 
 /// How long a Shard's writes may stall on the loss of its Primary Replica's Node, with the
@@ -4402,4 +4380,490 @@ fn an_alter_of_replicas_is_refused_changing_nothing_above_the_nodes_not_draining
     created(&cluster.nodes[0], &articles(1).to_string());
     let level = (StatusCode::CONFLICT, "level_refused");
     refuses(&cluster, json!({ "replicas": 2 }), level);
+}
+
+// Moves of a Shard with Secondary Replicas (clustering design section 8, thoth-ng-6xc9.21).
+
+/// [`no_failover`] and [`lease`], with a request deadline of 20 s: a write a hand-over holds
+/// waits for it.
+fn moving(config: &mut Config) {
+    no_failover(config);
+    lease(config);
+    config.server.request_deadline = Duration::from_secs(20);
+}
+
+/// Asks `node` to move the Replica on Node `source` of Shard `shard` of `c`, its Primary
+/// Replica's when none, to Node `to` (`POST /cluster/moves`): the answer.
+fn move_to(
+    node: &Node,
+    (c, shard): (&Collection, u32),
+    source: Option<Uuid>,
+    to: Uuid,
+) -> (StatusCode, Value) {
+    let mut body = json!({ "collection": c.id, "shard": shard, "destination": to });
+    if let Some(source) = source {
+        body["source"] = json!(source);
+    }
+    let path = "/cluster/moves";
+    runtime().block_on(call(&node.admin, "POST", path, &body.to_string()))
+}
+
+/// Waits until every Node of `cluster` reads Shard `shard` of `articles` listing no Move, and
+/// the Node of id `left` holds nothing of it, no Replica open and no file; returns the Shard.
+fn moved(cluster: &Cluster, shard: u32, left: Uuid) -> ShardRange {
+    let read = || {
+        let catalog = cluster.same();
+        let c = catalog.collection(1, "articles").unwrap().clone();
+        let s = (c.shards.iter().find(|s| s.shard_id == shard))
+            .unwrap()
+            .clone();
+        (c, s)
+    };
+    let start = Instant::now();
+    while read().1.moving.is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "{:#?}",
+            read().1
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (c, s) = read();
+    let at = cluster.at(left);
+    let dir = shard_dir(cluster, at, &c, &s);
+    eventually(&format!("{left} holds nothing of Shard {shard}"), || {
+        let open = cluster.nodes[at].coordinator.replicas(c.id);
+        !open.iter().any(|r| r.identity.shard_id == shard) && !dir.exists()
+    });
+    s
+}
+
+/// Gets, through a Node's API, all along until stopped, the documents a [`Client`] writing from
+/// `from` on wrote once their last write is acknowledged: one put and never written again,
+/// `doc-{from + 3k}`, is found; one whose delete was acknowledged is not. A get refused
+/// retryably is sent again. Its count of gets answered, on stop.
+struct Getter {
+    running: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<u64>,
+}
+
+impl Getter {
+    fn start(api: &Router, client: &Client, from: u64) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let (api, go, done) = (api.clone(), Arc::clone(&running), Arc::clone(&client.done));
+        let thread = std::thread::spawn(move || {
+            let mut answered = 0;
+            while go.load(Ordering::SeqCst) {
+                let settled: Vec<(u64, bool)> = (done.lock().unwrap().iter())
+                    .filter_map(|d| match (d.delete, (d.i - from) % 3) {
+                        (true, _) => Some((d.i, false)),
+                        (false, 0) => Some((d.i, true)),
+                        _ => None,
+                    })
+                    .collect();
+                // The latest first, which a Replica just named is likeliest to lack.
+                for (i, found) in settled.into_iter().rev().take(4) {
+                    let (status, _, got) = get(&api, &format!("doc-{i}"));
+                    match status {
+                        StatusCode::OK => assert!(found, "doc-{i}, deleted, read: {got}"),
+                        StatusCode::NOT_FOUND => assert!(!found, "doc-{i} not found: {got}"),
+                        StatusCode::SERVICE_UNAVAILABLE => continue,
+                        s => panic!("doc-{i}: {s} {got}"),
+                    }
+                    answered += 1;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            answered
+        });
+        Self { running, thread }
+    }
+
+    fn stop(self) -> u64 {
+        self.running.store(false, Ordering::SeqCst);
+        self.thread.join().unwrap()
+    }
+}
+
+/// A Secondary Replica moved under a client writing, by an add that replaces it, enters the
+/// In-sync set on its new Node holding every acknowledged write, and its old Node leaves the
+/// Placement and the In-sync set by the same change, then holds nothing of it; the Primary
+/// Replica, its Primary term and the other Secondary Replica are kept, the Move's pin and the old
+/// Replica's released, and gets read every acknowledged write all along.
+#[test]
+fn a_secondary_replica_moved_under_a_client_writing_enters_the_in_sync_set_on_its_new_node_and_leaves_its_old_one_the_primary_replica_kept(
+) {
+    let cluster = Cluster::of(4, moving);
+    created(&cluster.nodes[0], &replicated(1, 3));
+    let c = all_in_sync(&cluster);
+    let s = c.shards[0].clone();
+    let (primary, to) = (s.primary_replica.unwrap(), outside(&cluster, &s));
+    let mut secondaries = s.secondary_replicas();
+    let (old, kept) = (secondaries.next().unwrap(), secondaries.next().unwrap());
+    let api = &cluster.nodes[cluster.at(kept)].api;
+    let client = Client::start(api, 1000);
+    let getter = Getter::start(api, &client, 1000);
+    client.wrote(10);
+    let via = &cluster.nodes[cluster.at(old)];
+    let (status, answer) = move_to(via, (&c, s.shard_id), Some(old), to);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let listed = &answer["collections"][0]["shards"][0]["moving"];
+    let named = [&listed["adds"], &listed["replaces"], &listed["source"]];
+    assert_eq!(
+        named,
+        [&json!(true), &json!(old), &json!(primary)],
+        "{listed}"
+    );
+    let now = moved(&cluster, s.shard_id, old);
+    let three = BTreeSet::from([primary, kept, to]);
+    assert_eq!((&now.placement, &now.in_sync), (&three, &three));
+    let led = (now.primary_replica, now.primary_term);
+    assert_eq!(led, (Some(primary), s.primary_term));
+    client.wrote(10);
+    let done = client.stop();
+    assert!(getter.stop() > 0);
+    let p = replica_on(&cluster, primary, &c, &now);
+    for n in [kept, to] {
+        holds_done(&p, &replica_on(&cluster, n, &c, &now), &done);
+    }
+    let holders = BTreeSet::from([kept, to].map(replica_holder));
+    eventually("the Move's pin and the old one's released", || {
+        pinned(&p) == holders
+    });
+}
+
+/// The Primary Replica of a Shard of `replicas` Replicas moved under a client writing: the
+/// destination is named the Primary Replica under the next Primary term, taking the source's
+/// place in the In-sync set, every other member kept and following it; the source holds nothing
+/// of it then. Every acknowledged write is held on every Replica, and gets read each all along.
+fn primary_replica_moved_under_a_client_writing(replicas: u32) {
+    let cluster = Cluster::of(replicas as usize + 1, moving);
+    created(&cluster.nodes[0], &replicated(1, replicas));
+    let c = all_in_sync(&cluster);
+    let s = c.shards[0].clone();
+    let (primary, to) = (s.primary_replica.unwrap(), outside(&cluster, &s));
+    let others: Vec<Uuid> = s.secondary_replicas().collect();
+    let api = &cluster.nodes[cluster.at(others[0])].api;
+    let client = Client::start(api, 1000);
+    let getter = Getter::start(api, &client, 1000);
+    client.wrote(10);
+    let (status, answer) = move_to(&cluster.nodes[0], (&c, s.shard_id), None, to);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let now = moved(&cluster, s.shard_id, primary);
+    let placed: BTreeSet<Uuid> = others.iter().copied().chain([to]).collect();
+    assert_eq!((&now.placement, &now.in_sync), (&placed, &placed));
+    let led = (now.primary_replica, now.primary_term);
+    assert_eq!(led, (Some(to), s.primary_term + 1));
+    client.wrote(10);
+    let done = client.stop();
+    assert!(getter.stop() > 0);
+    let p = replica_on(&cluster, to, &c, &now);
+    for n in &others {
+        holds_done(&p, &replica_on(&cluster, *n, &c, &now), &done);
+    }
+    let holders: BTreeSet<String> = others.iter().map(|n| replica_holder(*n)).collect();
+    eventually("a pin for each Secondary Replica", || pinned(&p) == holders);
+}
+
+#[test]
+fn a_primary_replica_moved_under_a_client_writing_hands_over_to_its_destination_its_secondary_replica_kept_in_sync(
+) {
+    primary_replica_moved_under_a_client_writing(2);
+}
+
+#[test]
+fn a_primary_replica_of_three_moved_under_a_client_writing_hands_over_to_its_destination_both_secondary_replicas_kept_in_sync(
+) {
+    primary_replica_moved_under_a_client_writing(3);
+}
+
+/// The calls of the names `names` that the Node of id `to` is sent, answered nothing while the
+/// flag returned holds.
+fn gate(cluster: &Cluster, to: Uuid, names: &'static [&'static str]) -> Arc<AtomicBool> {
+    let gated = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&gated);
+    let address = cluster.nodes[cluster.at(to)].address();
+    cluster.network.wrap(&address, move |inner| -> Handler {
+        let flag = Arc::clone(&flag);
+        Arc::new(move |request: Vec<u8>| {
+            let named = call_name(&request).is_some_and(|n| names.contains(&n.as_str()));
+            if named && flag.load(Ordering::SeqCst) {
+                return Box::pin(async { Vec::new() });
+            }
+            inner(request)
+        })
+    });
+    gated
+}
+
+/// A Move of a Shard of three Replicas, of its Primary Replica or of a Secondary Replica,
+/// cancelled at its bootstrap or at its catch-up while the Shard takes writes, leaves the Shard's
+/// Placement, In-sync set and Primary Replica as they were, under the Primary term an abort of a
+/// Move of the Primary Replica at its catch-up raises past the hand-over's, and nothing of it on
+/// its destination.
+#[test]
+fn a_move_of_a_shard_with_secondary_replicas_cancelled_at_each_step_leaves_its_in_sync_set_as_it_was_but_for_the_destination(
+) {
+    let cluster = Cluster::of(4, moving);
+    created(&cluster.nodes[0], &replicated(1, 3));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..20);
+    caught_up(&cluster, &c, 0..20);
+    let s = c.shards[0].clone();
+    let (primary, to) = (s.primary_replica.unwrap(), outside(&cluster, &s));
+    let secondary = s.secondary_replicas().next().unwrap();
+    // A copy waits at its bootstrap for the source's files; a Move of the Primary Replica at its
+    // catch-up for its hand-over; an add for its lease, not admitted to the In-sync set.
+    let files = gate(&cluster, primary, &["FileRead"]);
+    gate(&cluster, primary, &["HandOver"]).store(true, Ordering::SeqCst);
+    dropped(&cluster, primary, to)
+        .heartbeats
+        .store(true, Ordering::SeqCst);
+    let mut n = 20;
+    for source in [None, Some(secondary)] {
+        for step in [MoveStep::Bootstrap, MoveStep::CatchUp] {
+            let what = format!("the Move of {source:?}'s Replica cancelled at {step:?}");
+            let before = first(&cluster);
+            files.store(step == MoveStep::Bootstrap, Ordering::SeqCst);
+            let (status, answer) = move_to(&cluster.nodes[1], (&c, s.shard_id), source, to);
+            assert_eq!(status, StatusCode::OK, "{what}: {answer}");
+            eventually(&what, || {
+                first(&cluster).moving.is_some_and(|m| m.step == step)
+            });
+            write(&cluster.nodes[0], n..n + 5);
+            // A copy at its catch-up commits what its source committed, which the In-sync set
+            // holds, and no more (CL6).
+            if source.is_none() && step == MoveStep::CatchUp {
+                let p = replica_on(&cluster, primary, &c, &s);
+                let copy = replica_on(&cluster, to, &c, &s);
+                let state = copy.shard.replica();
+                assert_eq!(state.role, ReplicaRole::SecondaryReplica, "{what}");
+                assert!(state.outside_commit, "{what}");
+                let committed = p.shard.committed_seq();
+                eventually(&what, || copy.shard.committed_seq() >= committed);
+                assert!(
+                    copy.shard.committed_seq() <= p.shard.committed_seq(),
+                    "{what}"
+                );
+            }
+            let move_id = first(&cluster).moving.unwrap().id;
+            let path = format!("/cluster/moves/{move_id}");
+            let cancel = call(&cluster.nodes[2].admin, "DELETE", &path, "");
+            let (status, answer) = runtime().block_on(cancel);
+            assert_eq!(status, StatusCode::OK, "{what}: {answer}");
+            let after = moved(&cluster, s.shard_id, to);
+            let raised = 2 * u64::from(source.is_none() && step == MoveStep::CatchUp);
+            let expected = ShardRange {
+                primary_term: before.primary_term + raised,
+                ..before
+            };
+            assert_eq!(after, expected, "{what}");
+            write(&cluster.nodes[0], n + 5..n + 10);
+            n += 10;
+        }
+    }
+    files.store(false, Ordering::SeqCst);
+    let c = all_in_sync(&cluster);
+    caught_up(&cluster, &c, 0..n);
+}
+
+/// Each acknowledged write of `done` reads through `api` as written or deleted, once the Shard
+/// holding it answers gets.
+fn reads_done(api: &Router, done: &[Done]) {
+    let deleted: BTreeSet<u64> = (done.iter().filter(|d| d.delete)).map(|d| d.i).collect();
+    for d in done.iter().filter(|d| !d.delete) {
+        let pk = format!("doc-{}", d.i);
+        let mut status = StatusCode::SERVICE_UNAVAILABLE;
+        eventually(&pk, || {
+            status = get(api, &pk).0;
+            status != StatusCode::SERVICE_UNAVAILABLE
+        });
+        let expected = match deleted.contains(&d.i) {
+            true => StatusCode::NOT_FOUND,
+            false => StatusCode::OK,
+        };
+        assert_eq!(status, expected, "{pk}");
+    }
+}
+
+/// Clustering design section 13.2: a draining Node holding Primary and Secondary Replicas is
+/// emptied by a Move of each, naming it the source, under a client writing; once no Placement
+/// names it, it is removed from the cluster, and every Shard's Replicas are in sync, holding
+/// every acknowledged write.
+#[test]
+fn a_draining_node_holding_primary_and_secondary_replicas_is_emptied_by_moves_and_then_removed() {
+    let mut cluster = Cluster::of(4, moving);
+    created(&cluster.nodes[0], &replicated(4, 3));
+    let c = all_in_sync(&cluster);
+    // Not the Leader, which cannot be removed.
+    let holds = |id: Uuid, primary: bool| {
+        (c.shards.iter())
+            .any(|s| s.placement.contains(&id) && (s.primary_replica == Some(id)) == primary)
+    };
+    let drained = (cluster.nodes[1..].iter().map(Node::id))
+        .find(|id| holds(*id, true) && holds(*id, false))
+        .expect("a Node holding a Primary Replica and a Secondary Replica");
+    let drain = format!("/cluster/nodes/{drained}/drain");
+    let body = json!({ "draining": true }).to_string();
+    let drained_ = runtime().block_on(call(&cluster.nodes[0].admin, "POST", &drain, &body));
+    assert_eq!(drained_.0, StatusCode::OK, "{}", drained_.1);
+    let client = Client::start(&cluster.nodes[0].api, 1000);
+    client.wrote(10);
+    for s in c.shards.iter().filter(|s| s.placement.contains(&drained)) {
+        let to = outside(&cluster, s);
+        let (status, answer) = move_to(&cluster.nodes[0], (&c, s.shard_id), Some(drained), to);
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        client.wrote(3);
+        let now = moved(&cluster, s.shard_id, drained);
+        assert!(!now.placement.contains(&drained) && now.placement.contains(&to));
+    }
+    let path = format!("/cluster/nodes/{drained}");
+    let removed = runtime().block_on(call(&cluster.nodes[0].admin, "DELETE", &path, ""));
+    assert_eq!(removed.0, StatusCode::OK, "{}", removed.1);
+    client.wrote(10);
+    let done = client.stop();
+    let at = cluster.at(drained);
+    cluster.stop(at);
+    eventually("the Node is removed", || {
+        !cluster.same().nodes.contains_key(&drained)
+    });
+    all_in_sync(&cluster);
+    reads_done(&cluster.nodes[0].api, &done);
+}
+
+/// thoth-ng-6xc9.64: an add whose source, the Primary Replica, is replaced during its copy ends
+/// with the change of Primary Replica, not at the stall timeout, as its copy may end where the
+/// new Primary Replica's log is not whole; made again, it copies from the new one and enters the
+/// In-sync set.
+#[test]
+fn an_add_whose_primary_replica_is_replaced_during_its_copy_ends_at_once_and_is_made_again_from_the_new_one(
+) {
+    // The default `server.move_stall_timeout`, 10 minutes, and `server.primary_replica_timeout`.
+    let mut cluster = Cluster::of(3, lease);
+    created(&cluster.nodes[0], &replicated(1, 2));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..20);
+    caught_up(&cluster, &c, 0..20);
+    let s = c.shards[0].clone();
+    let (primary, other) = (
+        s.primary_replica.unwrap(),
+        s.secondary_replicas().next().unwrap(),
+    );
+    let d = outside(&cluster, &s);
+    gate(&cluster, primary, &["FileRead"]).store(true, Ordering::SeqCst);
+    let via = &cluster.nodes[cluster.at(other)];
+    let (status, answer) = add(via, &c, d);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(first(&cluster).moving.unwrap().step, MoveStep::Bootstrap);
+    let at = cluster.at(primary);
+    cluster.stop(at);
+    eventually("replaced, the add ended", || {
+        let s = first(&cluster);
+        s.primary_replica == Some(other) && s.moving.is_none()
+    });
+    let now = first(&cluster);
+    assert!(!now.placement.contains(&d), "{now:#?}");
+    let via = &cluster.nodes[cluster.at(other)];
+    let (status, answer) = add(via, &c, d);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let c = added(&cluster, d);
+    write(via, 20..30);
+    let (p, held) = (
+        replica_on(&cluster, other, &c, &c.shards[0]),
+        replica_on(&cluster, d, &c, &c.shards[0]),
+    );
+    assert!(held.shard.durable_seq() >= p.shard.committed_seq());
+}
+
+/// CL12 (thoth-ng-6xc9.21): a Secondary Replica named the Primary Replica answers no get until
+/// it commits its Primary term marker. `replicas` 3: the In-sync set acknowledged a write whose
+/// commit neither Secondary Replica heard of before the Primary Replica's Node stopped; the one
+/// named holds it uncommitted, its PK directory without it. While the other's asks go
+/// unanswered its marker does not commit, and a get of that write is refused retryably, though
+/// the other grants it its lease; once they are answered, the get finds it.
+#[test]
+fn a_replica_named_the_primary_replica_answers_no_get_until_it_commits_its_primary_term_marker() {
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        config.server.replica_lag_timeout = Duration::from_secs(60);
+    }
+    let mut cluster = Cluster::of(3, timeouts);
+    created(&cluster.nodes[0], &replicated(1, 3));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..10);
+    caught_up(&cluster, &c, 0..10);
+    let s = c.shards[0].clone();
+    let primary = s.primary_replica.unwrap();
+    let before = replica_on(&cluster, primary, &c, &s).shard.durable_seq();
+    // The answers to asks of the Primary Replica past `before` are lost, the asks taken; while
+    // `held_back`, asks of any other Node are answered nothing.
+    let held_back = Arc::new(AtomicBool::new(false));
+    for node in &cluster.nodes {
+        let (to_primary, held_back) = (node.id() == primary, Arc::clone(&held_back));
+        cluster
+            .network
+            .wrap(&node.address(), move |inner| -> Handler {
+                let held_back = Arc::clone(&held_back);
+                Arc::new(move |request: Vec<u8>| {
+                    let Some(ShardRequest::ShipReplica { from, .. }) = shard_op(&request) else {
+                        return inner(request);
+                    };
+                    if to_primary && from > before + 1 {
+                        let taken = inner(request);
+                        return Box::pin(async move {
+                            drop(taken.await);
+                            Vec::new()
+                        });
+                    }
+                    match !to_primary && held_back.load(Ordering::SeqCst) {
+                        true => Box::pin(async { Vec::new() }),
+                        false => inner(request),
+                    }
+                })
+            });
+    }
+    let i = doc_on(&c, 0, 100);
+    let via = &cluster.nodes[cluster.at(s.secondary_replicas().next().unwrap())];
+    let (status, _, answer) = put_as(&via.api, i, "w");
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    for n in s.secondary_replicas() {
+        let held = replica_on(&cluster, n, &c, &s);
+        assert!(held.shard.durable_seq() > before);
+        assert!(held.shard.committed_seq() <= before);
+    }
+    held_back.store(true, Ordering::SeqCst);
+    let at = cluster.at(primary);
+    cluster.stop(at);
+    eventually("another Primary Replica named", || {
+        first(&cluster).primary_replica != Some(primary)
+    });
+    let named = first(&cluster).primary_replica.unwrap();
+    let other = (first(&cluster).in_sync.into_iter()).find(|n| *n != named);
+    let other = other.expect("the other Secondary Replica in sync");
+    let (node, host) = (
+        &cluster.nodes[cluster.at(named)],
+        replica_on(&cluster, named, &c, &s),
+    );
+    let pk = format!("doc-{i}");
+    // Until it holds its lease and the role, and past.
+    let start = Instant::now();
+    let mut leased_since = None;
+    while leased_since.is_none_or(|t: Instant| t.elapsed() < LEASE) {
+        let (status, _, got) = get(&node.api, &pk);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{pk}: {got}");
+        let leads = host.shard.replica().role == ReplicaRole::PrimaryReplica;
+        if leads && host.shard.leased_by([other.as_u128()]) {
+            leased_since.get_or_insert_with(Instant::now);
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "no lease");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    held_back.store(false, Ordering::SeqCst);
+    let mut got = (StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+    eventually(&pk, || {
+        let (status, _, answer) = get(&node.api, &pk);
+        got = (status, answer);
+        status != StatusCode::SERVICE_UNAVAILABLE
+    });
+    assert_eq!(got.0, StatusCode::OK, "{pk}: {}", got.1);
 }
