@@ -554,7 +554,8 @@ fn replicated() -> Collection {
 
 /// What 0.0.4 adds to the Catalog changes: fields, `replicas` and `min_in_sync`, in a create,
 /// a Secondary Replica's admission to its Shard's In-sync set and its removal from it, the
-/// change of a Shard's Primary Replica, and the add of a Replica.
+/// change of a Shard's Primary Replica, the add of a Replica, an alter of `replicas` and
+/// `min_in_sync`, and the removal of a Replica.
 fn changes_0_0_4() -> Vec<Change> {
     vec![
         Change::Create {
@@ -584,6 +585,16 @@ fn changes_0_0_4() -> Vec<Change> {
             id: collection_id(3),
             shard: 2,
             node: node(3),
+        },
+        Change::AlterReplicas {
+            id: collection_id(3),
+            replicas: 2,
+            min_in_sync: 1,
+        },
+        Change::RemoveReplica {
+            id: collection_id(3),
+            shard: 1,
+            node: node(4),
         },
     ]
 }
@@ -619,7 +630,9 @@ fn every_change_has_a_fixture(change: &Change) {
         Change::InSync { .. }
         | Change::RemoveFromInSync { .. }
         | Change::ReplacePrimaryReplica { .. }
-        | Change::AddReplica { .. } => {}
+        | Change::AddReplica { .. }
+        | Change::AlterReplicas { .. }
+        | Change::RemoveReplica { .. } => {}
     }
 }
 

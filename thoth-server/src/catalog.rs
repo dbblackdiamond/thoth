@@ -389,6 +389,26 @@ pub enum Change {
     /// [`Change::StartMove`] is, but for a Shard with Secondary Replicas, and for a Collection of
     /// `replicas` 1. New in 0.0.4: proposed only at cluster level 0.0.4 or above.
     AddReplica { id: Uuid, shard: u32, node: Uuid },
+    /// The active Collection `id`'s `replicas` and `min_in_sync`, by an alter (clustering design
+    /// section 9.1). Lowered, each Shard holding more Replicas loses the one a Move adds to it,
+    /// then Secondary Replicas, outside the In-sync set first, then on a Node leaving, then on
+    /// the Node holding the most Replicas, the highest id breaking ties
+    /// ([`ShardRange::shrink`]); never its Primary Replica. Raised, nothing more: the Leader
+    /// then adds a Replica to each Shard short of it ([`Change::AddReplica`]). Refused for
+    /// `replicas` 0, a `min_in_sync` outside 1 to `replicas`, and a `replicas` raised past the
+    /// Nodes that are not draining. New in 0.0.4: proposed only at cluster level 0.0.4 or above.
+    AlterReplicas {
+        id: Uuid,
+        replicas: u32,
+        min_in_sync: u32,
+    },
+    /// Node `node`'s Secondary Replica of Shard `shard` of the active Collection `id` leaves the
+    /// Shard's Placement and In-sync set, by an operator; its Node then removes it (CL8).
+    /// Refused for the Primary Replica, a Node holding no Secondary Replica of the Shard, a
+    /// Move's Node, a member of the In-sync set whose removal leaves it below `min_in_sync`
+    /// ([`ShardRange::remove_replica`]), and a removal leaving the Shard fewer Replicas than
+    /// `replicas`. New in 0.0.4: proposed only at cluster level 0.0.4 or above.
+    RemoveReplica { id: Uuid, shard: u32, node: Uuid },
 }
 
 /// openraft logs a change by it.
@@ -449,6 +469,14 @@ impl Display for Change {
             } => write!(f, "{node} the Primary Replica of {id} Shard {shard}"),
             Change::AddReplica { id, shard, node } => {
                 write!(f, "add a Replica of {id} Shard {shard} on {node}")
+            }
+            Change::AlterReplicas {
+                id,
+                replicas,
+                min_in_sync,
+            } => write!(f, "{id}: replicas {replicas}, min_in_sync {min_in_sync}"),
+            Change::RemoveReplica { id, shard, node } => {
+                write!(f, "remove the Replica of {id} Shard {shard} on {node}")
             }
         }
     }
@@ -641,6 +669,66 @@ impl ShardRange {
         (self.placement.iter())
             .filter(move |n| Some(**n) != self.primary_replica && !moving(n))
             .copied()
+    }
+
+    /// Takes the Secondary Replica on `node` out of its Placement and In-sync set, whose Node
+    /// then removes it (CL8). Refused, changing nothing, for its Primary Replica, a Node holding
+    /// no Secondary Replica of it, a Node of its Move, which the Move's own changes end, and a
+    /// member of the In-sync set whose removal leaves fewer than `min_in_sync` there: one
+    /// outside it leaves the set as it is.
+    pub fn remove_replica(&mut self, node: Uuid, min_in_sync: u32) -> Result<(), String> {
+        if self.primary_replica == Some(node) {
+            return Err(format!(
+                "Node {node} holds the Primary Replica: change the Primary Replica first"
+            ));
+        }
+        let moving = self.moving.as_ref();
+        if let Some(m) = moving.filter(|m| m.source == node || m.destination == node) {
+            return Err(format!(
+                "Node {node} is a Node of Move {}: cancel it or let it end first",
+                m.id
+            ));
+        }
+        if !self.secondary_replicas().any(|n| n == node) {
+            return Err(format!("Node {node} holds no Secondary Replica"));
+        }
+        if self.in_sync.contains(&node) && self.in_sync.len() <= min_in_sync as usize {
+            return Err(format!(
+                "Node {node} is in the In-sync set, which would hold fewer than `min_in_sync`, {min_in_sync}"
+            ));
+        }
+        self.placement.remove(&node);
+        self.in_sync.remove(&node);
+        Ok(())
+    }
+
+    /// The Replicas it holds, as `replicas` counts them: its Placement, where a Move proper's
+    /// source and destination count as one, its Shard's copy going from one to the other.
+    pub fn replicas_held(&self) -> usize {
+        let proper = self.moving.as_ref().is_some_and(|m| !m.adds);
+        self.placement.len() - usize::from(proper)
+    }
+
+    /// Takes Replicas out until it holds `replicas` ([`Self::replicas_held`]): first the one a
+    /// Move adds, ending the Move, then Secondary Replicas, outside its In-sync set first, then
+    /// the one of the highest `rank` (a Node leaving, then the Replicas it holds), the highest
+    /// id breaking ties. Never its Primary Replica, nor a Move proper's Nodes.
+    fn shrink<R: Ord>(&mut self, replicas: u32, rank: impl Fn(&Uuid) -> R) {
+        let over = |s: &Self| s.replicas_held() > replicas as usize;
+        if let Some(m) = (self.moving.clone()).filter(|m| m.adds && over(self)) {
+            self.placement.remove(&m.destination);
+            self.in_sync.remove(&m.destination);
+            self.moving = None;
+        }
+        while over(self) {
+            let out = self.secondary_replicas().max_by_key(|n| {
+                let outside = !self.in_sync.contains(n);
+                (outside, rank(n), *n)
+            });
+            let Some(out) = out else { return };
+            self.placement.remove(&out);
+            self.in_sync.remove(&out);
+        }
     }
 }
 
@@ -950,6 +1038,55 @@ impl Catalog {
             } => self.start_move(version, (id, shard, destination), false)?,
             Change::AddReplica { id, shard, node } => {
                 self.start_move(version, (id, shard, node), true)?
+            }
+            Change::AlterReplicas {
+                id,
+                replicas,
+                min_in_sync,
+            } => {
+                let up = (self.nodes.values()).filter(|n| n.state == NodeState::Active);
+                let up = up.count();
+                let mut held = BTreeMap::<Uuid, usize>::new();
+                for s in (self.collections.iter()).flat_map(|c| &c.shards) {
+                    for node in &s.placement {
+                        *held.entry(*node).or_default() += 1;
+                    }
+                }
+                let nodes = &self.nodes;
+                let leaves = |n: &Uuid| nodes.get(n).is_none_or(|n| n.state != NodeState::Active);
+                let c = (self.collections.iter_mut())
+                    .find(|c| c.id == id && c.state == CollectionState::Active)
+                    .ok_or_else(|| format!("no active Collection {id}"))?;
+                if replicas == 0 || !(1..=replicas).contains(&min_in_sync) {
+                    return Err(format!(
+                        "`replicas` {replicas} and `min_in_sync` {min_in_sync}: `min_in_sync` is 1 to `replicas`"
+                    ));
+                }
+                if replicas > c.replicas && up < replicas as usize {
+                    return Err(format!(
+                        "{replicas} Replicas of each Shard need as many Nodes that are not draining: the cluster has {up}"
+                    ));
+                }
+                for s in &mut c.shards {
+                    s.shrink(replicas, |n| (leaves(n), held.get(n).copied()));
+                }
+                (c.replicas, c.min_in_sync, c.version) = (replicas, min_in_sync, version);
+            }
+            Change::RemoveReplica { id, shard, node } => {
+                let c = self.find(id, CollectionState::Active)?;
+                let (replicas, min_in_sync) = (c.replicas, c.min_in_sync);
+                let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
+                    .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+                let mut removed = s.clone();
+                removed.remove_replica(node, min_in_sync)?;
+                // The Leader would add one back (`coordinator/resize.rs`).
+                if removed.replicas_held() < replicas as usize {
+                    return Err(format!(
+                        "Shard {shard} would hold fewer Replicas than `replicas`, {replicas}: add one first, or lower `replicas`"
+                    ));
+                }
+                *s = removed;
+                c.version = version;
             }
             Change::Codebook {
                 id,
@@ -1328,21 +1465,7 @@ impl Catalog {
     /// the change places alike. Without a Node, places none; the create refuses a `c` with more
     /// Replicas than active Nodes.
     fn place(&self, c: &mut Collection) {
-        let active = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.state == NodeState::Active);
-        // By Node, the Replicas and the Primary Replicas it holds.
-        let mut held: BTreeMap<Uuid, (usize, usize)> =
-            active.map(|(id, _)| (*id, (0, 0))).collect();
-        for s in self.collections.iter().flat_map(|c| &c.shards) {
-            for id in &s.placement {
-                if let Some((n, primaries)) = held.get_mut(id) {
-                    *n += 1;
-                    *primaries += usize::from(s.primary_replica == Some(*id));
-                }
-            }
-        }
+        let mut held = self.held();
         for shard in &mut c.shards {
             for replica in 0..c.replicas.max(1) {
                 // The first of the fewest, in id order, not holding this Shard yet.
@@ -1365,6 +1488,30 @@ impl Catalog {
                 }
             }
         }
+    }
+
+    /// By active Node, the Replicas and the Primary Replicas it holds.
+    fn held(&self) -> BTreeMap<Uuid, (usize, usize)> {
+        let active = (self.nodes.iter()).filter(|(_, n)| n.state == NodeState::Active);
+        let mut held: BTreeMap<Uuid, (usize, usize)> =
+            active.map(|(id, _)| (*id, (0, 0))).collect();
+        for s in self.collections.iter().flat_map(|c| &c.shards) {
+            for id in &s.placement {
+                if let Some((n, primaries)) = held.get_mut(id) {
+                    *n += 1;
+                    *primaries += usize::from(s.primary_replica == Some(*id));
+                }
+            }
+        }
+        held
+    }
+
+    /// The Node the Placement rule adds a Replica of Shard `s` on: of the active Nodes holding
+    /// none of it, but `out`, the one holding the fewest Replicas, the lowest id breaking ties.
+    pub fn adds_on(&self, s: &ShardRange, out: &BTreeSet<Uuid>) -> Option<Uuid> {
+        let held = self.held().into_iter();
+        let free = held.filter(|(id, _)| !s.placement.contains(id) && !out.contains(id));
+        free.min_by_key(|(_, (n, _))| *n).map(|(id, _)| id)
     }
 
     /// Takes out each `dropping` Collection no Placement of which names a Node of the cluster:
@@ -4234,6 +4381,221 @@ mod tests {
         assert_eq!(s.in_sync, joined);
         assert_eq!(s.placement.len(), 3);
         assert_eq!(catalog.collections[0].replicas, 2);
+    }
+
+    /// Five active Nodes, ids 1 to 5, then a Collection `three` of two Shards of three Replicas,
+    /// `min_in_sync` 2, every Replica in sync, and a Collection `one` of one Replica.
+    fn three_and_one() -> Catalog {
+        let node = NodeRecord {
+            addr: released(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: (1..=5)
+                .map(|id| (Uuid::from_u128(id), node.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        let mut three = collection("three");
+        (three.shards, three.replicas, three.min_in_sync) = (shard_ranges(2), 3, 2);
+        catalog.apply(creating(three)).unwrap();
+        catalog.apply(creating(collection("one"))).unwrap();
+        for s in &mut catalog.collections[0].shards {
+            s.in_sync = s.placement.clone();
+        }
+        catalog
+    }
+
+    fn refuses(catalog: &mut Catalog, change: Change, why: &str) {
+        let unchanged = catalog.clone();
+        let refused = catalog.apply(change).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        assert_eq!(*catalog, unchanged);
+    }
+
+    /// One change alters `replicas` and `min_in_sync`. Raised, it places nothing: the Leader
+    /// adds each Replica, where `adds_on` says; lowered, each Shard loses the Replica a Move
+    /// adds, then Secondary Replicas, outside the In-sync set first, never its Primary
+    /// Replica nor its Primary term. Refused, it changes nothing.
+    #[test]
+    fn replicas_are_altered_by_one_change_lowering_takes_out_secondary_replicas_only_or_it_is_refused_changing_nothing(
+    ) {
+        let mut catalog = three_and_one();
+        let (three, one) = (
+            catalog.collections[0].clone(),
+            catalog.collections[1].clone(),
+        );
+        let alter = |id, replicas, min_in_sync| Change::AlterReplicas {
+            id,
+            replicas,
+            min_in_sync,
+        };
+        let draining = Uuid::from_u128(5);
+        catalog
+            .apply(Change::Drain {
+                node: draining,
+                draining: true,
+            })
+            .unwrap();
+        for (change, why) in [
+            (alter(three.id, 0, 1), "`min_in_sync` is 1 to `replicas`"),
+            (alter(three.id, 2, 0), "`min_in_sync` is 1 to `replicas`"),
+            (alter(three.id, 2, 3), "`min_in_sync` is 1 to `replicas`"),
+            (alter(three.id, 5, 2), "the cluster has 4"),
+            (alter(Uuid::from_u128(9), 2, 1), "no active Collection"),
+        ] {
+            refuses(&mut catalog, change, why);
+        }
+
+        // Raised from 1: nothing placed, and the Replica is then added as to any Collection
+        // of more, on the active Node holding the fewest Replicas, none of the Shard.
+        let version = catalog.apply(alter(one.id, 2, 1)).unwrap();
+        let raised = &catalog.collections[1];
+        assert_eq!((raised.replicas, raised.min_in_sync), (2, 1));
+        assert_eq!(raised.version, version);
+        assert_eq!(raised.shards, one.shards);
+        let s = &raised.shards[0];
+        assert_eq!(s.replicas_held(), 1);
+        let none = BTreeSet::new();
+        let on = catalog.adds_on(s, &none).unwrap();
+        assert!(!s.placement.contains(&on) && on != draining);
+        let fewest = catalog.held()[&on].0;
+        assert!(catalog.held().values().all(|(n, _)| *n >= fewest));
+        assert_ne!(catalog.adds_on(s, &BTreeSet::from([on])), Some(on));
+        let add = Change::AddReplica {
+            id: one.id,
+            shard: 1,
+            node: on,
+        };
+        catalog.apply(add).unwrap();
+        assert_eq!(catalog.collections[1].shards[0].replicas_held(), 2);
+
+        // Lowered from 3 to 2: Shard 1, all in sync, loses the Secondary Replica on the Node
+        // holding the most Replicas, the highest id breaking ties; Shard 2 the one outside its
+        // In-sync set.
+        let outside = three.shards[1].secondary_replicas().next().unwrap();
+        catalog.collections[0].shards[1].in_sync.remove(&outside);
+        let shards = || catalog.collections.iter().flat_map(|c| &c.shards);
+        let held = |n: &Uuid| shards().filter(|s| s.placement.contains(n)).count();
+        let most = (catalog.collections[0].shards[0].secondary_replicas())
+            .max_by_key(|n| (*n == draining, held(n), *n))
+            .unwrap();
+        let before = catalog.collections[0].clone();
+        let version = catalog.apply(alter(three.id, 2, 2)).unwrap();
+        let lowered = &catalog.collections[0];
+        assert_eq!((lowered.replicas, lowered.min_in_sync), (2, 2));
+        assert_eq!(lowered.version, version);
+        let gone = [most, outside];
+        for ((s, was), gone) in lowered.shards.iter().zip(&before.shards).zip(gone) {
+            let mut kept = was.placement.clone();
+            kept.remove(&gone);
+            assert_eq!(s.placement, kept);
+            assert!(!s.in_sync.contains(&gone));
+            assert_eq!(s.in_sync.len(), 2);
+            assert_eq!(
+                (s.primary_replica, s.primary_term),
+                (was.primary_replica, 0)
+            );
+        }
+
+        // A Replica being added goes first, ending its Move; then down to the Primary Replica.
+        let s = &catalog.collections[0].shards[0];
+        let on = catalog.adds_on(s, &none).unwrap();
+        let add = Change::AddReplica {
+            id: three.id,
+            shard: 1,
+            node: on,
+        };
+        catalog.apply(add).unwrap();
+        let before = catalog.collections[0].shards[0].clone();
+        catalog.apply(alter(three.id, 2, 1)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(s.moving, None);
+        let mut kept = before.placement.clone();
+        kept.remove(&on);
+        assert_eq!((&s.placement, &s.in_sync), (&kept, &before.in_sync));
+        catalog.apply(alter(three.id, 1, 1)).unwrap();
+        for (s, was) in catalog.collections[0].shards.iter().zip(&three.shards) {
+            let primary = was.primary_replica.unwrap();
+            assert_eq!(s.placement, BTreeSet::from([primary]));
+            assert_eq!(s.in_sync, BTreeSet::from([primary]));
+            assert_eq!(s.primary_replica, Some(primary));
+        }
+    }
+
+    /// One change removes a Secondary Replica a Shard holds past `replicas`, leaving its roles
+    /// and Primary term; refused, changing nothing, for the Primary Replica, a Node holding no
+    /// Secondary Replica, a Move's Node, an In-sync set left below `min_in_sync`, and a Shard
+    /// left fewer Replicas than `replicas`.
+    #[test]
+    fn a_secondary_replica_is_removed_by_one_change_or_is_refused_changing_nothing() {
+        let mut catalog = three_and_one();
+        let (id, one) = (&catalog.collections[0], &catalog.collections[1]);
+        let one_primary = one.shards[0].primary_replica.unwrap();
+        let (id, one) = (id.id, one.id);
+        // Shard 1 adds a fourth Replica.
+        let s = catalog.collections[0].shards[0].clone();
+        let (primary, secondaries) = (s.primary_replica.unwrap(), s.secondary_replicas());
+        let secondaries: Vec<Uuid> = secondaries.collect();
+        let on = catalog.adds_on(&s, &BTreeSet::new()).unwrap();
+        let add = Change::AddReplica {
+            id,
+            shard: 1,
+            node: on,
+        };
+        catalog.apply(add).unwrap();
+        let remove = |id, shard, node| Change::RemoveReplica { id, shard, node };
+        let outside = Uuid::from_u128(6);
+        for (change, why) in [
+            (remove(id, 1, primary), "change the Primary Replica first"),
+            (remove(id, 1, on), "Move"),
+            (remove(id, 1, outside), "holds no Secondary Replica"),
+            (remove(id, 3, secondaries[0]), "no Shard 3"),
+            (
+                remove(one, 1, one_primary),
+                "change the Primary Replica first",
+            ),
+        ] {
+            refuses(&mut catalog, change, why);
+        }
+        let alter = Change::AlterReplicas {
+            id,
+            replicas: 2,
+            min_in_sync: 1,
+        };
+        catalog.apply(alter).unwrap();
+        // The add is taken out by the alter, and a Secondary Replica: Shard 1 holds `replicas`.
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(s.replicas_held(), 2);
+        let kept = s.secondary_replicas().next().unwrap();
+        refuses(
+            &mut catalog,
+            remove(id, 1, kept),
+            "fewer Replicas than `replicas`",
+        );
+
+        // Three again, two in sync: the one in sync stays while `min_in_sync` needs it.
+        let c = &mut catalog.collections[0];
+        c.min_in_sync = 2;
+        c.shards[0].placement.extend(secondaries.iter().copied());
+        c.shards[0].in_sync = BTreeSet::from([primary, secondaries[0]]);
+        let before = catalog.clone();
+        refuses(
+            &mut catalog,
+            remove(id, 1, secondaries[0]),
+            "`min_in_sync`, 2",
+        );
+        let version = catalog.apply(remove(id, 1, secondaries[1])).unwrap();
+        let (c, was) = (&catalog.collections[0], &before.collections[0]);
+        assert_eq!(c.version, version);
+        let s = &c.shards[0];
+        assert_eq!(s.placement, BTreeSet::from([primary, secondaries[0]]));
+        assert_eq!(s.in_sync, was.shards[0].in_sync);
+        let roles = |s: &ShardRange| (s.primary_replica, s.primary_term, s.moving.clone());
+        assert_eq!(roles(s), roles(&was.shards[0]));
+        assert_eq!(c.shards[1], was.shards[1]);
     }
 
     #[test]
