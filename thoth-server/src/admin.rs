@@ -57,6 +57,10 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
             "/cluster/collections/{id}/shards/{shard_id}/replicas",
             post(add_replica),
         )
+        .route(
+            "/cluster/collections/{id}/shards/{shard_id}/replicas/{node}",
+            delete(remove_replica),
+        )
         .with_state(started)
 }
 
@@ -545,6 +549,30 @@ async fn add_replica(
         coordinator.add_replica(id, shard, node).await
     };
     match added.await {
+        Ok(()) => placed(coordinator).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `DELETE /cluster/collections/{id}/shards/{shard_id}/replicas/{node}`, with a management
+/// key: Node `node`'s Secondary Replica of Shard `shard_id` of Collection `id` leaves its
+/// Placement and In-sync set, and the Node then removes it. Refused for the Primary Replica,
+/// a Node of a Move of the Shard, and a removal leaving the In-sync set below `min_in_sync`
+/// or the Shard fewer Replicas than `replicas`. Answers the Placement once the change is
+/// committed; a Node holding no Replica of the Shard, as removed.
+async fn remove_replica(
+    State(started): State<Started>,
+    ApiPath((id, shard, node)): ApiPath<(Uuid, u32, Uuid)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let removed = async {
+        management(coordinator, &headers)?;
+        coordinator.remove_replica(id, shard, node).await
+    };
+    match removed.await {
         Ok(()) => placed(coordinator).await,
         Err(e) => e.into_response(),
     }

@@ -47,6 +47,7 @@ mod leases;
 mod moves;
 mod replicas;
 mod reset;
+mod resize;
 mod route;
 mod search;
 pub use aborts::Promotion;
@@ -732,6 +733,7 @@ impl Coordinator {
         self.watch_lag();
         self.send_heartbeats();
         self.watch_primary_replicas();
+        self.watch_replica_counts();
         let this = Arc::downgrade(self);
         // Holds the Coordinator only while it reconciles, not while a change made here holds
         // `changes`, so a Coordinator dropped meanwhile is dropped by its owner.
