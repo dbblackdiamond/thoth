@@ -6,6 +6,7 @@
 //! reconcile releases every pin no Move listed from this Node names. The destination then
 //! copies the Shard (`bootstrap.rs`), follows its log (`catch_up.rs`) and takes it over
 //! (`hand_over.rs`).
+use super::route::current_window;
 use super::{holds_primary, lock, ApiError, Coordinator, NotOpen};
 use crate::catalog::{
     replica_holder, Catalog, CatalogError, Change, Collection, CollectionState, Level, Move,
@@ -16,7 +17,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use uuid::Uuid;
 
@@ -253,7 +254,13 @@ impl Coordinator {
             let named = (held.role, replica.role)
                 == (ReplicaRole::SecondaryReplica, ReplicaRole::PrimaryReplica);
             if named && c.replicas > 1 {
+                // And a Catalog window past the change: the Replica deposed serves searches until
+                // its Node applies it, heard of from the same Leader (thoth-ng-6xc9.95).
+                let window = current_window(&self.catalog, self.server.replica_lag_timeout);
+                let until = self.clock.monotonic_ms() + window.as_millis() as u64;
                 shard.wait_out_lease(self.server.replica_lease + self.server.replica_lease_drift);
+                let left = until.saturating_sub(self.clock.monotonic_ms());
+                std::thread::sleep(Duration::from_millis(left));
                 // What Secondary Replicas told it as a Primary Replica before is stale: its
                 // commit waits for each member to ask it again (CL2).
                 lock(&self.followers).remove(&identity);

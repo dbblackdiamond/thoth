@@ -80,7 +80,7 @@ struct State {
     faults: Faults,
     /// Each Node's handler, with the hash of the cluster key it holds.
     nodes: HashMap<String, (Option<blake3::Hash>, Handler)>,
-    /// Pairs of Nodes that do not reach each other, either way.
+    /// Pairs of Nodes, the first's messages to the second lost.
     cut: HashSet<(String, String)>,
     /// Tests only: how long a call over a new connection waits for its answer.
     wait: Option<Duration>,
@@ -125,7 +125,14 @@ impl InMemoryNetwork {
 
     /// Messages between `a` and `b` are lost, either way, until [`Self::heal`].
     pub fn partition(&self, a: &str, b: &str) {
-        self.state().cut.insert((a.to_owned(), b.to_owned()));
+        self.cut_one_way(a, b);
+        self.cut_one_way(b, a);
+    }
+
+    /// Messages from `from` to `to` are lost, requests and answers alike, until [`Self::heal`]:
+    /// `to` reaches `from`, and hears nothing back.
+    pub fn cut_one_way(&self, from: &str, to: &str) {
+        self.state().cut.insert((from.to_owned(), to.to_owned()));
     }
 
     /// Every partition ends.
@@ -166,8 +173,7 @@ impl InMemoryNetwork {
         let lost = s.rng.below(SCALE) < (s.faults.drop * SCALE as f64) as u64;
         let nanos = u64::try_from(s.faults.max_delay.as_nanos()).unwrap_or(u64::MAX);
         let delay = Duration::from_nanos(s.rng.below(nanos.saturating_add(1)));
-        let (a, b) = (from.to_owned(), to.to_owned());
-        let cut = s.cut.contains(&(a.clone(), b.clone())) || s.cut.contains(&(b, a));
+        let cut = s.cut.contains(&(from.to_owned(), to.to_owned()));
         (!lost && !cut).then_some(delay)
     }
 }
