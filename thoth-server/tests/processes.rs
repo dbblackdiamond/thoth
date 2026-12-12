@@ -1197,11 +1197,12 @@ struct Kill {
 /// another searching through the Leader, all along, on the default settings: first a Node holding
 /// a Primary Replica, then, once it is back, a Node holding Secondary Replicas only, which it is
 /// now, its Primary Replica replaced. No acknowledged write is lost; each Shard's writes resume
-/// within section 2's targets; searches are answered throughout, one refused 503 once tried again;
-/// and the Node is back in every In-sync set it held. Printed: for each kill, each Shard's longest
-/// time without an acknowledged write after the kill, and when it ended, and after the restart;
-/// the times to leave every In-sync set and, from the restart, to be back in each; and the
-/// searches refused.
+/// within section 2's targets; searches are answered throughout, none refused: a Shard whose
+/// Primary Replica is lost is read on its Secondary Replica until the change of Primary Replica
+/// (thoth-ng-6xc9.60); and the Node is back in every In-sync set it held. Printed: for each
+/// kill, each Shard's longest time without an acknowledged write after the kill, and when it
+/// ended, and after the restart; the times to leave every In-sync set and, from the restart, to
+/// be back in each; and the searches refused, and the longest time without an answered one.
 #[test]
 fn a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledged_write() {
     let (docs, per_write) = (from_env(MOVE_DOCS, 0), from_env(MOVE_BATCH, 3));
@@ -1387,15 +1388,14 @@ fn a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledg
         secs(at.saturating_duration_since(kills[0].killed))
     );
 
-    // Writes resumed within the targets, and searches were answered throughout, a 503 once
-    // tried again.
+    // Writes resumed within the targets, and searches were answered throughout, none refused.
     for (round, s, stall, target) in stalls {
         assert!(
             stall < target,
             "kill {round}: Shard {s}'s writes stalled {stall:?}, past {target:?}"
         );
     }
-    assert!(refusals.keys().all(|s| *s == 503), "{refusals:?}");
+    assert!(refusals.is_empty(), "{refusals:?}");
     assert!(unanswered < LOST_PRIMARY_REPLICA, "{unanswered:?}");
     // Every write acknowledged is read back, through each Node in turn; and the documents
     // filled, a hundred of them.
