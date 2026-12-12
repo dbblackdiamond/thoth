@@ -81,10 +81,10 @@ impl CatalogStore {
         if !joining.dropped {
             let stopped = self.local.block_on(self.raft().shutdown());
             stopped.map_err(raft_error)?;
-            // The log first: a snapshot without its log opens, a purged log without its
-            // snapshot does not.
+            // The entry the log is applied through first, then the log: a snapshot without its
+            // log opens, a purged log without its snapshot does not, nor that entry without it.
             let names = fs.list(dir)?;
-            for name in [raft::LOG, raft::SNAPSHOT] {
+            for name in [raft::COMMITTED, raft::LOG, raft::SNAPSHOT] {
                 if names.iter().any(|n| n == name) {
                     fs.remove(&dir.join(name))?;
                 }

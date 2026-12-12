@@ -2180,6 +2180,9 @@ struct Local {
 struct Group {
     raft: Raft,
     applied: Arc<Mutex<Applied>>,
+    /// The entry written last to `raft::COMMITTED`, and the Catalog applied through it, which
+    /// [`CatalogStore::snapshot`] returns.
+    held: Arc<Mutex<(Option<raft::LogId>, Arc<Catalog>)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2209,6 +2212,19 @@ impl Local {
         );
         let raft = self.block_on(Runtime::scope(seed, raft));
         let raft = raft.map_err(raft_error)?;
+        // openraft applied the log again through `raft::COMMITTED`, and may have applied on.
+        let held = {
+            let applied = lock(&applied);
+            (applied.last, Arc::clone(&applied.catalog))
+        };
+        if held.0 > log.committed {
+            raft::save(
+                &*self.fs,
+                &self.dir,
+                (raft::COMMITTED, "committed"),
+                &held.0,
+            )?;
+        }
         let raises = self.raise == RaiseClusterLevel::Auto;
         let seat = raft::seat_voters(raft.clone(), Arc::clone(&applied), raises);
         let runtime = self.runtime.as_ref().expect("taken only on drop");
@@ -2232,7 +2248,12 @@ impl Local {
         let offers = Arc::clone(&self.cluster.offers);
         let handler = file_copy::handler(Arc::clone(&self.fs), offers, handler);
         self.cluster.network.serve(&name, handler);
-        Ok(Group { raft, applied })
+        let held = Arc::new(Mutex::new(held));
+        Ok(Group {
+            raft,
+            applied,
+            held,
+        })
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -2488,10 +2509,31 @@ impl CatalogStore {
         lock(&self.group).raft.clone()
     }
 
+    /// The Catalog this Node applied, once the entry it was applied through is durable in
+    /// `raft::COMMITTED`, through which a start applies the log again: so the Node acts on no
+    /// Catalog a restart takes back, a Leader heard or not (`thoth-ng-6xc9.68`). The first read
+    /// of each newly applied Catalog writes it, off the Raft core's thread, and the reads meanwhile
+    /// wait for it; a failed write leaves the Node reading the Catalog held before.
     pub fn snapshot(&self) -> Arc<Catalog> {
-        let applied = Arc::clone(&lock(&self.group).applied);
-        let catalog = Arc::clone(&lock(&applied).catalog);
-        catalog
+        let (applied, held) = {
+            let group = lock(&self.group);
+            (Arc::clone(&group.applied), Arc::clone(&group.held))
+        };
+        let (catalog, last) = {
+            let applied = lock(&applied);
+            (Arc::clone(&applied.catalog), applied.last)
+        };
+        let mut held = lock(&held);
+        if last > held.0 {
+            let (fs, dir) = (&*self.local.fs, &self.local.dir);
+            match raft::save(fs, dir, (raft::COMMITTED, "committed"), &last) {
+                Ok(()) => *held = (last, catalog),
+                Err(e) => {
+                    tracing::error!(error = %e, "the Catalog applied is not held durably: the Node reads the one before")
+                }
+            }
+        }
+        Arc::clone(&held.1)
     }
 
     /// Commits `change` and returns the version it made, once applied: the snapshot holds it
@@ -2502,7 +2544,8 @@ impl CatalogStore {
     /// nothing; and when this Node is not in the cluster, as a removed one: the Leader refuses
     /// it, changing nothing. The change is committed once its log write is durable, so a call
     /// that fails may have committed it. A failed write stops the Raft group, and every later
-    /// change fails until the Server is restarted. Blocking.
+    /// change fails until the Server is restarted; a failed write of `raft::COMMITTED` fails
+    /// the call too, the snapshot not holding the change ([`CatalogStore::snapshot`]). Blocking.
     pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
         let (raft, transport) = (self.raft(), self.transport());
         let applied = Arc::clone(&lock(&self.group).applied);
@@ -2526,7 +2569,15 @@ impl CatalogStore {
         };
         let late = || CatalogError::Unavailable("no Leader committed the change in time".into());
         let outcome = (self.local).block_on(async { tokio::time::timeout(WAIT, committed).await });
-        outcome.map_err(|_| late())??.map_err(CatalogError::Refused)
+        let version = outcome
+            .map_err(|_| late())??
+            .map_err(CatalogError::Refused)?;
+        // As a failed log write fails the call, so does the write that lets it be read (RG5).
+        if self.snapshot().version < version {
+            let why = "the Catalog applied is not held durably";
+            return Err(CatalogError::Unavailable(why.into()));
+        }
+        Ok(version)
     }
 
     /// The Leader as this Node knows it.
@@ -2548,7 +2599,8 @@ impl CatalogStore {
 
     /// Whether this Node's Catalog holds every entry its Raft log does, so every Collection it
     /// ever applied: not while it applies what it appended, nor after a start that met no
-    /// Leader, which holds its last snapshot's Catalog.
+    /// Leader, which holds the Catalog it read before it stopped (`raft::COMMITTED`), not the
+    /// entries its log holds past it.
     pub fn holds_its_log(&self) -> bool {
         let metrics = self.raft().metrics().borrow_watched().clone();
         metrics.last_applied.map(|l| l.index()) >= metrics.last_log_index
@@ -5200,7 +5252,7 @@ mod tests {
         drop(store);
         assert_eq!(
             RealFs.list(dir.path()).unwrap(),
-            ["node-id", "raft-log"],
+            ["node-id", "raft-committed", "raft-log"],
             "no catalog file"
         );
         // The log names the Node that wrote it: without its id the directory is refused.
@@ -5290,7 +5342,10 @@ mod tests {
         drop(store);
         let mut names = RealFs.list(dir.path()).unwrap();
         names.sort();
-        assert_eq!(names, ["node-id", "raft-log", "raft-snapshot"]);
+        assert_eq!(
+            names,
+            ["node-id", "raft-committed", "raft-log", "raft-snapshot"]
+        );
         // Once: the restart is applied from the log, not from a catalog file.
         let store = open(Arc::new(RealFs), dir.path()).unwrap();
         assert_eq!(store.snapshot().version, 3);

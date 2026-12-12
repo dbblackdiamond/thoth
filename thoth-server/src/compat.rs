@@ -100,8 +100,9 @@ const FILES_0_0_3: [&str; 3] = ["api-errors.cbor", "data/raft-log", "data/raft-s
 const FIXTURES_0_0_4: &str = "tests/fixtures/v0.0.4";
 
 /// Every file of [`FIXTURES_0_0_4`], each read by a test below.
-const FILES_0_0_4: [&str; 6] = [
+const FILES_0_0_4: [&str; 7] = [
     "MANIFEST-000012",
+    "data/raft-committed",
     "data/raft-log",
     "data/raft-snapshot",
     "pagination-tokens",
@@ -1657,12 +1658,14 @@ fn v0_0_2_s_manifest_file_still_reads_and_is_written_the_same() {
 
 /// What 0.0.4 adds to a data directory's cluster files: a create of a Collection of three
 /// Replicas, in a `raft-log`, and a Catalog holding one, a Replica being added to a Shard of
-/// it, in a `raft-snapshot`.
+/// it, in a `raft-snapshot`; and the entry the Node's Catalog was read at, which a start
+/// applies the log through, in a `raft-committed` (`thoth-ng-6xc9.68`).
 #[test]
 fn a_0_0_4_data_directory_s_cluster_files_still_read() {
     let (fixtures, write) = (fixtures(FIXTURES_0_0_4), writing_0_0_4());
     file_in(&fixtures, write, "raft-log", &log_0_0_4());
     file_in(&fixtures, write, "raft-snapshot", &applied_0_0_4());
+    file_in(&fixtures, write, "raft-committed", &Some(log_id(5, 70)));
 }
 
 /// A Collection of one Replica leaves `replicas` out: a Catalog of 0.0.3 is written byte for

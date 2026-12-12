@@ -107,7 +107,8 @@ fn a_crash_at_every_step_of_every_commit_keeps_the_old_or_the_new_version() {
             .collect();
         (points, counts)
     };
-    // The Node's id, then the Raft log: its first writes at the open, then one per commit.
+    // The Node's id, then the Raft log: its first writes at the open, then one per commit; then
+    // the entry the Catalog read is applied through, at the first read of each (RG5).
     let names: Vec<&str> = points.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(
         names,
@@ -117,11 +118,19 @@ fn a_crash_at_every_step_of_every_commit_keeps_the_old_or_the_new_version() {
             "node.dir_synced",
             "catalog.synced",
             "catalog.renamed",
-            "catalog.dir_synced"
+            "catalog.dir_synced",
+            "committed.synced",
+            "committed.renamed",
+            "committed.dir_synced"
         ]
     );
     let hits: Vec<u64> = points.iter().map(|(_, n)| *n).collect();
-    assert!(hits[..3] == [1; 3] && hits[3..].iter().all(|n| *n == hits[3]) && hits[3] > 3);
+    let same = |h: &[u64]| h.iter().all(|n| *n == h[0]);
+    assert!(
+        hits[..3] == [1; 3] && same(&hits[3..6]) && hits[3] > 3,
+        "{points:?}"
+    );
+    assert!(same(&hits[6..]) && hits[6] > 0, "{points:?}");
     for seed in 0..3u64 {
         let fault_fs = || Arc::new(FaultFs::with_partial_dir_entries(unsynced_fs(), seed));
         for (point, n) in &points {

@@ -363,12 +363,8 @@ impl Run {
         }
     }
 
-    /// Restarts the Node whose power the cut cut, once, on what its files held durably.
-    ///
-    /// shortcut: the network heals first for the Primary Replica's Node, the one an operation
-    /// cuts off, as a Node restarted cut off from the Leader starts on a Catalog older than the
-    /// one it applied ([`a_primary_replica_restarted_cut_off_acknowledges_no_write_alone`]);
-    /// restart it cut off once that is fixed.
+    /// Restarts the Node whose power the cut cut, once, on what its files held durably, cut off
+    /// still if the operation cut it off.
     fn revive(&mut self) {
         let Some(cut) = self.cut.clone() else {
             return;
@@ -376,9 +372,6 @@ impl Run {
         let at = self.on(cut.role);
         if !self.restarted && self.faults[at].crashed() {
             self.restarted = true;
-            if at == self.p {
-                self.network.heal();
-            }
             self.restart(at, true);
         }
     }
@@ -894,17 +887,16 @@ fn replicas_lowered_then_raised_cut_at_each_step_on_each_node_removes_then_adds_
     cut_at_each_step("resized", (resized, 3));
 }
 
-/// Found by the node_down cuts above, made certain here. A Node restarted without a Leader within
-/// `WAIT` starts on its Catalog snapshot (`CatalogStore::recover`), which may be older than the
-/// Catalog it applied and reconciled to before it stopped: openraft applies the log past the
-/// snapshot only once a Leader tells it what is committed. A Primary Replica whose snapshot was
-/// taken while its In-sync set held it alone then leaves the outside commit: it commits what it
-/// held unacknowledged, and acknowledges writes alone, while the Leader has named the other
-/// Replica, which it followed into the In-sync set since (CL1, CL2).
+/// Found by the node_down cuts above (`thoth-ng-6xc9.68`). A Node restarted without a Leader
+/// within `WAIT` started on its Catalog snapshot (`CatalogStore::recover`), older than the
+/// Catalog it applied and reconciled to before it stopped: openraft applied the log past the
+/// snapshot only once a Leader told it what is committed. A Primary Replica whose snapshot was
+/// taken while its In-sync set held it alone then left the outside commit: it committed what it
+/// held unacknowledged, and acknowledged writes alone, while the Leader had named the other
+/// Replica, which it followed into the In-sync set since (CL1, CL2). Now the entry its Catalog
+/// was applied through is durable before the Node reads that Catalog, and a start applies the
+/// log through it again (RG5).
 #[test]
-#[ignore = "thoth-ng-6xc9.14 follow-up: a Node restarted without a Leader starts on its Catalog \
-            snapshot, older than the Catalog it applied, and a Primary Replica alone in that \
-            snapshot's In-sync set acknowledges writes alone"]
 fn a_primary_replica_restarted_cut_off_acknowledges_no_write_alone() {
     let mut run = Run::new("restarted cut off".into(), 3);
     let (p, s) = run.led();
@@ -947,6 +939,63 @@ fn a_primary_replica_restarted_cut_off_acknowledges_no_write_alone() {
         "acknowledged alone, cut off, on Catalog version {} (it applied {version} before): {shard:?}",
         after.version
     );
+    run.network.heal();
+    run.check();
+}
+
+/// The search path of `thoth-ng-6xc9.68`: a deposed Primary Replica that follows the new one into
+/// the In-sync set, its Node's Catalog snapshot taken while it led, is restarted cut off from
+/// both other Nodes. On that snapshot it would be the Primary Replica, which serves searches
+/// whatever it hears, from a log that lacks the writes acknowledged since. It starts on the
+/// Catalog it read, a Secondary Replica out of touch whose Catalog is not current, and serves
+/// none (RT2, RG5).
+#[test]
+fn a_secondary_replica_restarted_cut_off_serves_no_search_on_an_older_catalog() {
+    let mut run = Run::new("restarted cut off, searched".into(), 3);
+    let (p, s) = run.led();
+    let a = run.id(p).to_string();
+    let cut_off = |run: &Run| {
+        for other in [0, s] {
+            run.network.partition(&a, &run.id(other).to_string());
+        }
+    };
+    // Every Node takes a Catalog snapshot naming `p` the Primary Replica.
+    let leader = Arc::clone(&run.nodes[0].coordinator);
+    runtime().block_on(async {
+        for _ in 0..=thoth_server::raft::FAR_BEHIND {
+            leader.set_voter_count(1).await.unwrap();
+        }
+    });
+    let term = run.shard().primary_term;
+    cut_off(&run);
+    run.until("the Secondary Replica named", |r| {
+        r.shard().primary_term > term
+    });
+    run.network.heal();
+    run.until("the deposed one in the In-sync set again", Run::settled);
+    run.begin();
+    cut_off(&run);
+    let i = run.next();
+    run.until("a write taken without it", |r| {
+        r.put(0, i) == StatusCode::OK
+    });
+    let version = run.nodes[p].coordinator.catalog().version;
+    run.restart(p, true);
+    let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 100 });
+    let (path, every) = (format!("{COLLECTIONS}/articles/search"), every.to_string());
+    let searched = call(&run.nodes[p].api, "POST", &path, &every);
+    let (status, answer) = runtime().block_on(searched);
+    let after = run.nodes[p].coordinator.catalog();
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "searched, cut off, on Catalog version {} (it applied {version}): {answer}",
+        after.version
+    );
+    let message = answer["error"]["message"].as_str().unwrap();
+    let why =
+        "this one: out of touch with its Primary Replica, its Node's Catalog not known current";
+    assert!(message.contains(why), "{message}");
     run.network.heal();
     run.check();
 }
