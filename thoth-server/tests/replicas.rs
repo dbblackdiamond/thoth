@@ -1015,7 +1015,10 @@ fn a_stop_fails_writes_waiting_on_their_in_sync_set_at_once() {
     let (status, answer) = writer.join().unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     let code = &answer["error"]["code"];
-    assert!(code == "shard_unavailable" || code == "failover", "{answer}");
+    assert!(
+        code == "shard_unavailable" || code == "failover",
+        "{answer}"
+    );
 }
 
 #[test]
