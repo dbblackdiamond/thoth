@@ -539,6 +539,19 @@ impl Run {
     fn replaced_or_restarted(&self, term: u64) -> bool {
         self.shard().primary_term > term || self.restarted(self.p)
     }
+
+    /// Alters `articles`' `replicas` to `n` through the Leader, again until its Catalog says
+    /// `n`: a cut may leave the alter unanswered, made or not.
+    fn resize(&mut self, n: u32) {
+        let path = format!("{COLLECTIONS}/articles");
+        let body = json!({ "replicas": n }).to_string();
+        self.until(&format!("`replicas` {n}"), |r| {
+            let altered = call(&r.nodes[0].api, "PATCH", &path, &body);
+            let _ = runtime().block_on(altered);
+            let catalog = r.nodes[0].coordinator.catalog();
+            catalog.collection(1, "articles").unwrap().replicas == n
+        });
+    }
 }
 
 /// Puts `doc-{i}` through `api` under the Op id `w{i}`: the answer's status.
@@ -666,6 +679,33 @@ fn admission(run: &mut Run) -> Vec<Hits> {
     run.end()
 }
 
+/// CL2, CL8, MV6, `Change::AlterReplicas`, `Change::AddReplica` (thoth-ng-6xc9.9,
+/// thoth-ng-6xc9.19): `replicas` lowered to 1 takes the Secondary Replica out of the Shard, and
+/// its Node removes it, files and keyspaces, while the Primary Replica takes writes alone; raised
+/// to 2 again, the Leader adds a Replica on that Node, which copies the Shard from the Primary
+/// Replica, catches up under writes and enters the In-sync set. A cut leaves each change made or
+/// not, the removal resumed at the Node's start, and the add resumed or made again.
+fn resized(run: &mut Run) -> Vec<Hits> {
+    run.begin();
+    run.resize(1);
+    run.until("the Secondary Replica removed", |r| {
+        r.shard().placement.len() == 1 && r.replica(r.s).is_none() && !r.shard_dir(r.s).exists()
+    });
+    let i = run.next();
+    run.until("a write taken by the Primary Replica alone", |r| {
+        r.put(0, i) == StatusCode::OK
+    });
+    run.resize(2);
+    for _ in 0..3 {
+        let i = run.next();
+        run.put(0, i);
+    }
+    run.until("the Replica added settles", |r| {
+        r.shard().placement.len() == 2 && r.settled()
+    });
+    run.end()
+}
+
 /// The crash points of the background workers, which their own suites cut at every step
 /// (`thoth-engine/tests/*_crash.rs`): a cut at one restarts a Node in the middle of the
 /// operation as a cut at the operation's own points does, at many more hits.
@@ -768,6 +808,11 @@ fn a_secondary_replica_following_its_primary_replica_cut_at_each_step_loses_no_a
 #[test]
 fn a_secondary_replica_catching_up_and_entering_the_in_sync_set_cut_at_each_step_is_admitted() {
     cut_at_each_step("admission", admission);
+}
+
+#[test]
+fn replicas_lowered_then_raised_cut_at_each_step_on_each_node_removes_then_adds_the_replica() {
+    cut_at_each_step("resized", resized);
 }
 
 /// Found by the node_down cuts above, made certain here. A Node restarted without a Leader within

@@ -3940,3 +3940,274 @@ fn an_added_replica_catching_up_follows_a_new_primary_replica_into_the_in_sync_s
     // Acknowledged on every member of the In-sync set (CL2).
     assert!(held.shard.durable_seq() >= p.shard.committed_seq());
 }
+
+// Altering `replicas` and `min_in_sync`, and removing a Replica (clustering design section 9.1,
+// thoth-ng-6xc9.9).
+
+/// Asks `node` to alter `articles` with `body`: the answer.
+fn alter(node: &Node, body: Value) -> (StatusCode, Value) {
+    let path = format!("{COLLECTIONS}/articles");
+    runtime().block_on(call(&node.api, "PATCH", &path, &body.to_string()))
+}
+
+/// Asks `node` to remove the Replica on Node `on` of Shard `shard` of the Collection `id`: the
+/// answer.
+fn remove(node: &Node, (id, shard): (Uuid, u32), on: Uuid) -> (StatusCode, Value) {
+    let path = format!("/cluster/collections/{id}/shards/{shard}/replicas/{on}");
+    runtime().block_on(call(&node.admin, "DELETE", &path, ""))
+}
+
+/// Waits until every Node reads each Shard of `articles` with `n` Replicas, all in sync, and no
+/// Move listed; returns the Collection.
+fn holding(cluster: &Cluster, n: usize) -> Collection {
+    let start = Instant::now();
+    loop {
+        let catalog = cluster.same();
+        let c = catalog.collection(1, "articles").unwrap();
+        let held = |s: &ShardRange| s.placement.len() == n && s.in_sync == s.placement;
+        if c.shards.iter().all(|s| held(s) && s.moving.is_none()) {
+            return c.clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{c:#?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits until the Node at `at` holds nothing of Shard `s` of `c`: no Replica open, no files.
+fn gone_from(cluster: &Cluster, at: usize, c: &Collection, s: &ShardRange) {
+    let dir = shard_dir(cluster, at, c, s);
+    eventually(&format!("{} is removed", dir.display()), || {
+        let open = cluster.nodes[at].coordinator.replicas(c.id);
+        !open.iter().any(|r| r.identity.shard_id == s.shard_id) && !dir.exists()
+    });
+}
+
+/// CL2, CL4, CL12: a Collection of one Replica, holding documents Packed and in its log, raised
+/// to two Replicas under a client writing and deleting. The alter answers at once; the Leader
+/// then adds the Replica, which enters the In-sync set holding every acknowledged write, the
+/// Primary Replica and its Primary term unchanged. From then on the Primary Replica commits
+/// from outside, and answers gets only under the added Replica's lease.
+#[test]
+fn a_collection_of_one_replica_raised_to_two_under_a_client_writing_ends_with_two_in_sync_replicas_holding_every_acknowledged_write(
+) {
+    let cluster = Cluster::of(2, lag_and_lease);
+    created(&cluster.nodes[0], &articles(1).to_string());
+    let c = cluster.same().collection(1, "articles").unwrap().clone();
+    let s = c.shards[0].clone();
+    let (primary, d) = (s.primary_replica.unwrap(), outside(&cluster, &s));
+    let p = replica_on(&cluster, primary, &c, &s);
+    let before = Client::start(&cluster.nodes[0].api, 0);
+    before.wrote(30);
+    let mut done = before.stop();
+    eventually("the Shard seals its log into Packs", || {
+        !p.shard.packs().is_empty()
+    });
+    let client = Client::start(&cluster.nodes[0].api, 1000);
+    client.wrote(5);
+    let (status, answer) = alter(&cluster.nodes[1], json!({ "replicas": 2 }));
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["replicas"], 2, "{answer}");
+    let c = added(&cluster, d);
+    assert_eq!((c.replicas, c.min_in_sync), (2, 1));
+    let s = &c.shards[0];
+    assert_eq!(s.placement, BTreeSet::from([primary, d]));
+    assert_eq!((s.primary_replica, s.primary_term), (Some(primary), 0));
+    client.wrote(5);
+    done.extend(client.stop());
+    let held = replica_on(&cluster, d, &c, s);
+    holds_done(&p, &held, &done);
+    assert!(p.shard.replica().outside_commit);
+    eventually("the add's pin is released", || {
+        pinned(&p) == BTreeSet::from([replica_holder(d)])
+    });
+
+    // Gets wait on the added Replica's lease: none, none answered; renewed, answered again.
+    let api = &cluster.nodes[cluster.at(primary)].api;
+    assert_eq!(get(api, "doc-0").0, StatusCode::OK);
+    let gates = dropped(&cluster, primary, d);
+    gates.heartbeats.store(true, Ordering::SeqCst);
+    eventually("gets wait for a lease", || {
+        get(api, "doc-0").2["error"]["code"] == "no_lease"
+    });
+    gates.heartbeats.store(false, Ordering::SeqCst);
+    eventually("gets are answered again", || {
+        get(api, "doc-0").0 == StatusCode::OK
+    });
+}
+
+/// Lowering `replicas` from 3 to 2 takes one Secondary Replica out of each Shard: never its
+/// Primary Replica, whose Primary term stays. Each Node taken out removes its Replica, and the
+/// Primary Replica its pin; writes go on, acknowledged by the two Replicas left.
+#[test]
+fn lowering_replicas_from_three_to_two_removes_one_secondary_replica_of_each_shard_and_changes_no_primary_replica(
+) {
+    let cluster = Cluster::of(3, no_change);
+    created(&cluster.nodes[0], &replicated(2, 3));
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..20);
+    caught_up(&cluster, &c, 0..20);
+    let (status, answer) = alter(&cluster.nodes[1], json!({ "replicas": 2 }));
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["replicas"], 2, "{answer}");
+    let lowered = holding(&cluster, 2);
+    assert_eq!(lowered.replicas, 2);
+    for (s, was) in lowered.shards.iter().zip(&c.shards) {
+        assert_eq!(
+            (s.primary_replica, s.primary_term),
+            (was.primary_replica, was.primary_term)
+        );
+        assert!(s.placement.is_subset(&was.placement));
+        let gone = *was.placement.difference(&s.placement).next().unwrap();
+        gone_from(&cluster, cluster.at(gone), &c, s);
+        let p = replica_on(&cluster, s.primary_replica.unwrap(), &c, s);
+        let holders: BTreeSet<String> = s.secondary_replicas().map(replica_holder).collect();
+        eventually("the pin of the Replica taken out is released", || {
+            pinned(&p) == holders
+        });
+    }
+    write(&cluster.nodes[2], 20..40);
+    caught_up(&cluster, &lowered, 0..40);
+}
+
+/// The remove call takes a Secondary Replica out of its Shard under a client writing, losing no
+/// acknowledged write. Refusals change nothing: the Primary Replica, an In-sync set left below
+/// `min_in_sync`, a Shard left fewer Replicas than `replicas`, and what the Catalog does not
+/// list. A Replica taken out while its Node is cut off from the others stays there, as its
+/// Catalog lists it (CL8), and goes once that Node reads the change, leaving nothing.
+#[test]
+fn a_secondary_replica_removed_under_a_client_writing_loses_no_acknowledged_write_and_leaves_its_node_once_its_catalog_no_longer_lists_it(
+) {
+    let mut cluster = Cluster::of(3, lag_and_lease);
+    let mut decl = articles(1);
+    (decl["replicas"], decl["min_in_sync"]) = (json!(2), json!(2));
+    created(&cluster.nodes[0], &decl.to_string());
+    let c = all_in_sync(&cluster);
+    let s = c.shards[0].clone();
+    let (primary, d) = (s.primary_replica.unwrap(), outside(&cluster, &s));
+    let (status, answer) = add(&cluster.nodes[0], &c, d);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let c = added(&cluster, d);
+    let leader = cluster.nodes[0].id();
+    // A Secondary Replica on a Node other than the Leader, cut off later, and the other.
+    let mut secondaries: Vec<Uuid> = c.shards[0].secondary_replicas().collect();
+    secondaries.sort_by_key(|n| *n == leader);
+    let (x, y) = (secondaries[0], secondaries[1]);
+    let client = Client::start(&cluster.nodes[0].api, 0);
+    client.wrote(5);
+
+    let id = c.id;
+    // As the Leader, Node 0, reads it: X's Catalog stops following while X is cut off.
+    let refuses = |(on, shard): (Uuid, u32), (status, code, why): (StatusCode, &str, &str)| {
+        let before = cluster.nodes[0].coordinator.catalog();
+        let (answered, refusal) = remove(&cluster.nodes[0], (id, shard), on);
+        assert_eq!(answered, status, "{refusal}");
+        assert_eq!(refusal["error"]["code"], code, "{refusal}");
+        let message = refusal["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why), "{message}");
+        assert_eq!(cluster.nodes[0].coordinator.catalog(), before);
+    };
+    let conflict = |why| (StatusCode::CONFLICT, "remove_refused", why);
+    let missing = |why| (StatusCode::NOT_FOUND, "not_found", why);
+    refuses((primary, 1), conflict("change the Primary Replica first"));
+    refuses((Uuid::from_u128(9), 1), missing("no Node"));
+    refuses((x, 2), missing("no Shard 2"));
+    let (status, refusal) = remove(&cluster.nodes[0], (Uuid::from_u128(9), 1), x);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refusal}");
+
+    // X cut off leaves the In-sync set: Y, in it, is then needed by `min_in_sync`.
+    cut_off(&cluster, x);
+    eventually("X leaves the In-sync set", || {
+        !in_sync(&cluster.nodes[0]).contains(&x)
+    });
+    refuses((y, 1), conflict("`min_in_sync`, 2"));
+    let (status, answer) = remove(&cluster.nodes[0], (id, 1), x);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let placed = answer["collections"][0]["shards"][0]["placement"].clone();
+    assert_eq!(placed, json!(BTreeSet::from([primary, y])), "{answer}");
+    // Again: answered as removed.
+    let (status, answer) = remove(&cluster.nodes[0], (id, 1), x);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    // Two Replicas, `replicas`: Y stays, `min_in_sync` lowered or not.
+    refuses((y, 1), conflict("`min_in_sync`, 2"));
+    let (status, answer) = alter(&cluster.nodes[0], json!({ "min_in_sync": 1 }));
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    refuses((y, 1), conflict("fewer Replicas than `replicas`"));
+    client.wrote(5);
+
+    // X's Catalog lists its Replica: it keeps it, and removes it once it reads the change.
+    let at = cluster.at(x);
+    let dir = shard_dir(&cluster, at, &c, &s);
+    std::thread::sleep(Duration::from_secs(1));
+    let read = cluster.nodes[at].coordinator.catalog();
+    assert!(read.collection(1, "articles").unwrap().shards[0]
+        .placement
+        .contains(&x));
+    assert!(dir.exists());
+    assert_eq!(cluster.nodes[at].coordinator.replicas(id).len(), 1);
+    cluster.network.heal();
+    gone_from(&cluster, at, &c, &s);
+    client.wrote(5);
+    let done = client.stop();
+    let c = cluster.same().collection(1, "articles").unwrap().clone();
+    let s = &c.shards[0];
+    assert_eq!((s.primary_replica, s.primary_term), (Some(primary), 0));
+    let (p, held) = (
+        replica_on(&cluster, primary, &c, s),
+        replica_on(&cluster, y, &c, s),
+    );
+    holds_done(&p, &held, &done);
+    eventually("X's pin is released", || {
+        pinned(&p) == BTreeSet::from([replica_holder(y)])
+    });
+    drop((p, held));
+    cluster.stop(at);
+    nothing_left(cluster.dirs[at].path(), id, 1, "after the removal");
+}
+
+/// An alter of `replicas` or `min_in_sync` is refused changing nothing, its fields' part
+/// included: `replicas` 0 or a `min_in_sync` outside 1 to `replicas` (400), `replicas` raised
+/// past the Nodes that are not draining (503), and either changed below cluster level 0.0.4
+/// (409). The same values again change nothing.
+#[test]
+fn an_alter_of_replicas_is_refused_changing_nothing_above_the_nodes_not_draining_for_min_in_sync_above_replicas_and_below_level_0_0_4(
+) {
+    let cluster = Cluster::of(2, no_change);
+    created(&cluster.nodes[0], &articles(1).to_string());
+    let refuses = |cluster: &Cluster, body: Value, (status, code): (StatusCode, &str)| {
+        let before = cluster.same();
+        let (answered, refusal) = alter(&cluster.nodes[1], body.clone());
+        assert_eq!(answered, status, "{body}: {refusal}");
+        assert_eq!(refusal["error"]["code"], code, "{body}: {refusal}");
+        assert_eq!(cluster.same(), before, "{body}");
+    };
+    let invalid = (StatusCode::BAD_REQUEST, "invalid_request");
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "cluster_unavailable");
+    refuses(&cluster, json!({ "min_in_sync": 2 }), invalid);
+    refuses(
+        &cluster,
+        json!({ "replicas": 2, "min_in_sync": 3 }),
+        invalid,
+    );
+    refuses(&cluster, json!({ "replicas": 0 }), invalid);
+    refuses(&cluster, json!({ "replicas": 3 }), unavailable);
+    let put = json!({ "put_fields": { "extra": {} }, "replicas": 3 });
+    refuses(&cluster, put, unavailable);
+    let unchanged = cluster.same();
+    let (status, answer) = alter(
+        &cluster.nodes[1],
+        json!({ "replicas": 1, "min_in_sync": 1 }),
+    );
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(cluster.same(), unchanged);
+    let drain = format!("/cluster/nodes/{}/drain", cluster.nodes[1].id());
+    let body = json!({ "draining": true }).to_string();
+    let drained = runtime().block_on(call(&cluster.nodes[0].admin, "POST", &drain, &body));
+    assert_eq!(drained.0, StatusCode::OK, "{}", drained.1);
+    refuses(&cluster, json!({ "replicas": 2 }), unavailable);
+
+    // Below 0.0.4: 409 `level_refused`, nothing proposed.
+    let cluster = Cluster::of(2, manual_level);
+    created(&cluster.nodes[0], &articles(1).to_string());
+    let level = (StatusCode::CONFLICT, "level_refused");
+    refuses(&cluster, json!({ "replicas": 2 }), level);
+}
