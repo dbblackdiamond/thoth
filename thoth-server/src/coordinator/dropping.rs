@@ -513,17 +513,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        let log = dir.path().join("log");
-        let file = Arc::new(std::fs::File::create(&log).unwrap());
-        let logs = crate::json_logs(file, crate::log_filter(None).unwrap());
-        tracing::subscriber::with_default(logs, || {
-            Coordinator::finish_drop(|| Some(Arc::clone(&c)), &notes)
-        });
-        let logged = std::fs::read_to_string(&log).unwrap();
-        assert!(
-            logged.contains("Collection dropped on this Node"),
-            "{logged}"
-        );
-        assert!(!logged.contains("ERROR"), "{logged}");
+        // The steps `finish_drop` takes, not the line it logs: a subscriber of this thread alone
+        // misses a line whose callsite another thread reaches first while it is set, as this
+        // Node's own drop task logging its end, late on a loaded machine: tracing-core 0.1 keeps
+        // that thread's want of none (thoth-ng-6xc9.89). Both done, it logs that the drop
+        // finished, and no error.
+        assert_eq!(c.drop_steps(&notes), Ok(()));
+        let held = || Some(Arc::clone(&c));
+        assert_eq!(Coordinator::report_dropped(&held, &notes), Ok(()));
     }
 }

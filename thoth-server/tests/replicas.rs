@@ -752,8 +752,11 @@ fn a_write_waits_on_an_in_sync_secondary_replica_that_does_not_answer_until_the_
 /// acknowledged only once its Secondary Replica holds the write, wait about one round trip to
 /// it beyond their local time, not one each. A round trip is one ask of the Secondary Replica,
 /// held `WAIT` on its way: a write waits for one to ship it, unless one waits at the Primary
-/// Replica already, and for one telling it held; writes landing after the first shipment, for
-/// one more. One to three in all, against ten one after the other.
+/// Replica already, and for one telling it held. Of the asks that come while it is durable on
+/// its Primary Replica and not committed, each write waits on one or two, against up to ten one
+/// after the other. Counted for each write, not timed nor counted in all: a loaded machine
+/// slows the writes' local part and spreads them out, not the round trips each waits on
+/// (thoth-ng-6xc9.51).
 #[test]
 fn concurrent_writers_to_one_shard_wait_about_one_round_trip_to_its_secondary_replica_not_one_each()
 {
@@ -764,7 +767,8 @@ fn concurrent_writers_to_one_shard_wait_about_one_round_trip_to_its_secondary_re
     let c = all_in_sync(&cluster);
     let p = cluster.at(c.shards[0].primary_replica.unwrap());
     let asks = asks(&cluster);
-    // `WRITERS` writes at once from `first` on: how long until each is acknowledged.
+    // `WRITERS` writes at once from `first` on: how long until each is acknowledged, and their
+    // seqs.
     let together = |first: u64| {
         let started = Instant::now();
         let writers: Vec<_> = (first..first + WRITERS)
@@ -773,25 +777,58 @@ fn concurrent_writers_to_one_shard_wait_about_one_round_trip_to_its_secondary_re
                 std::thread::spawn(move || put(&api, i))
             })
             .collect();
-        for writer in writers {
-            let (status, answer) = writer.join().unwrap();
-            assert_eq!(status, StatusCode::OK, "{answer}");
-        }
-        started.elapsed()
+        let seqs: Vec<u64> = (writers.into_iter())
+            .map(|writer| {
+                let (status, answer) = writer.join().unwrap();
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                answer["seq"].as_u64().unwrap()
+            })
+            .collect();
+        (started.elapsed(), seqs)
     };
-    let local = together(100);
+    let (local, _) = together(100);
     asks.delay_ms
         .store(WAIT.as_millis() as u64, Ordering::SeqCst);
     write(&cluster.nodes[p], 200..201);
-    let took = together(0);
+    // What the Primary Replica held durable and committed as each ask came.
+    let came = Arc::new(Mutex::new(Vec::new()));
+    let (seen, primary) = (
+        Arc::clone(&came),
+        replica(&cluster.nodes[p], &c, &c.shards[0]),
+    );
+    cluster
+        .network
+        .wrap(&cluster.nodes[p].address(), move |inner| -> Handler {
+            Arc::new(move |request: Vec<u8>| {
+                if call_name(&request).as_deref() == Some("ShipReplica") {
+                    let shard = &primary.shard;
+                    let held = (shard.durable_seq(), shard.committed_seq());
+                    seen.lock().unwrap().push(held);
+                }
+                inner(request)
+            })
+        });
+    let (took, seqs) = together(0);
     assert!(
         took >= WAIT,
         "acknowledged before the Secondary Replica held them: {took:?}"
     );
-    let one_each = WAIT * WRITERS as u32;
+    let came = came.lock().unwrap();
+    let waited_on = |seq: u64| {
+        let pending = came
+            .iter()
+            .filter(|(durable, committed)| *durable >= seq && *committed < seq);
+        pending.count()
+    };
+    let most = seqs.into_iter().map(waited_on).max().unwrap();
+    println!(
+        "{most} round trips at most for a write, {} asks in {took:?}, {local:?} with no wait",
+        came.len()
+    );
+    // One of room.
     assert!(
-        took < local + WAIT * 3,
-        "{took:?}, {local:?} with no wait, {one_each:?} one each"
+        most <= 3,
+        "a write waited on {most} round trips, {WRITERS} one each"
     );
 }
 
@@ -1671,8 +1708,10 @@ fn a_primary_replica_whose_node_stops_is_replaced_by_an_in_sync_replica_and_no_a
 ) {
     // A write held for its commit holds its Primary Replica's Node from stopping: its client
     // gives up first, and its Secondary Replica is not removed from the In-sync set meanwhile.
+    // 5 s: a write or a get held for the 1 s ingest wait, then refused, outlasted 2 s on a
+    // loaded machine, a 504 (thoth-ng-6xc9.69).
     fn timeouts(config: &mut Config) {
-        short_deadline(config);
+        config.server.request_deadline = Duration::from_secs(5);
         config.server.replica_lag_timeout = Duration::from_secs(60);
     }
     let mut cluster = Cluster::of(2, timeouts);
@@ -1707,6 +1746,15 @@ fn a_primary_replica_whose_node_stops_is_replaced_by_an_in_sync_replica_and_no_a
     let (status, _, late) = first.join().unwrap();
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{late}");
     drop(p);
+    // Each Primary Replica on the stopped Node is replaced, by one change counted: a loaded
+    // machine may have moved the other Shard's there before (thoth-ng-6xc9.69).
+    let catalog = cluster.nodes[0].coordinator.catalog();
+    let shards = &catalog.collection(1, "articles").unwrap().shards;
+    let lost = shards
+        .iter()
+        .filter(|s| s.primary_replica == Some(old))
+        .count() as u64;
+    let counted = primary_replica_changes(&c, "node_down");
     let stopped = Instant::now();
     cluster.stop(1);
     let (k, asked) = (doc_on(&c, at, 0), Instant::now());
@@ -1717,7 +1765,9 @@ fn a_primary_replica_whose_node_stops_is_replaced_by_an_in_sync_replica_and_no_a
         asked.elapsed() >= Duration::from_secs(1),
         "held for the ingest wait"
     );
-    // Writes are taken again within the target, each refused retryably until then.
+    // Writes are taken again within the target, each refused retryably until then. 5 s more:
+    // 11 to 13 s alone, a loaded machine's Leader had named no Replica 15 s after the stop
+    // (thoth-ng-6xc9.69); a second timeout waited is still past it.
     let j = doc_on(&c, at, i + 1);
     loop {
         let (status, headers, answer) = put_as(&cluster.nodes[0].api, j, "after");
@@ -1726,7 +1776,11 @@ fn a_primary_replica_whose_node_stops_is_replaced_by_an_in_sync_replica_and_no_a
         }
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
         assert_eq!(headers["retry-after"], "1");
-        assert!(stopped.elapsed() < FAILOVER_TARGET, "{answer}");
+        let took = stopped.elapsed();
+        assert!(
+            took < FAILOVER_TARGET + Duration::from_secs(5),
+            "{took:?}: {answer}"
+        );
     }
     let took = stopped.elapsed();
     println!("writes taken again {took:?} after the Primary Replica's Node stopped");
@@ -1736,7 +1790,10 @@ fn a_primary_replica_whose_node_stops_is_replaced_by_an_in_sync_replica_and_no_a
     assert_eq!(replaced.primary_term, s.primary_term + 1);
     assert_eq!(replaced.in_sync, BTreeSet::from([new]));
     assert_eq!(replaced.placement, s.placement);
-    assert_eq!(primary_replica_changes(&c, "node_down"), 1);
+    eventually(
+        "each Primary Replica on the stopped Node replaced once",
+        || primary_replica_changes(&c, "node_down") == counted + lost,
+    );
     let promoted = ReplicaState {
         role: ReplicaRole::PrimaryReplica,
         primary_term: s.primary_term + 1,
@@ -1784,7 +1841,18 @@ fn a_primary_replica_whose_node_stops_is_replaced_by_an_in_sync_replica_and_no_a
 /// and gets answered under the lease it grants.
 #[test]
 fn with_three_replicas_the_third_follows_the_new_primary_replica_and_stays_in_the_in_sync_set() {
-    let mut cluster = Cluster::of(3, failover);
+    // The stopped Node's Replicas of the other Shards, silent, would leave their sets for lag
+    // some seconds after the stop, which a loaded machine reaches: none leaves, so a removal
+    // counted is the third Replica's (thoth-ng-6xc9.69). One that did not follow would hold
+    // every write until it left, past the minute a write is waited for. The default
+    // `primary_replica_timeout`: at the least, 3 s, a loaded machine changes Primary Replicas
+    // the test does not.
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        config.server.replica_lag_timeout = Duration::from_secs(60);
+        config.server.primary_replica_timeout = Duration::from_secs(10);
+    }
+    let mut cluster = Cluster::of(3, timeouts);
     created(&cluster.nodes[0], &replicated(3, 3));
     let c = all_in_sync(&cluster);
     write(&cluster.nodes[0], 0..30);
@@ -1937,6 +2005,9 @@ fn a_replica_holding_a_deposed_primary_replica_s_batch_cuts_it_back_and_the_new_
         short_deadline(config);
         // The deposed Primary Replica removes no Replica it does not hear from the In-sync set.
         config.server.replica_lag_timeout = Duration::from_secs(60);
+        // The default: at the least, 3 s, a loaded machine's slow disk or silent Node changed a
+        // Primary Replica before the test made one (thoth-ng-6xc9.69).
+        config.server.primary_replica_timeout = Duration::from_secs(10);
     }
     let mut cluster = Cluster::of(3, timeouts);
     created(&cluster.nodes[0], &replicated(3, 3));
@@ -1954,17 +2025,28 @@ fn a_replica_holding_a_deposed_primary_replica_s_batch_cuts_it_back_and_the_new_
     // "b" reaches the third Replica and not the next Primary Replica; "c" no other Replica.
     let address = |n: usize| cluster.nodes[n].address();
     cluster.network.partition(&address(1), &address(2));
+    // On a loaded machine a write may reach its disk only after its deadline, or not at all,
+    // dropped before: sent again under its Op id until the deposed one holds it.
+    let unacknowledged = |through: usize, k: u64, op: &str, past: u64| {
+        let (mut sent, what) = (0, format!("the deposed Primary Replica holds \"{op}\""));
+        eventually(&what, || {
+            let (status, _, answer) = put_as(&cluster.nodes[through].api, k, op);
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+            sent += 1;
+            deposed.shard.durable_seq() > past
+        });
+        println!("\"{op}\" sent {sent} times");
+    };
     let i = doc_on(&c, at, 100);
-    let (status, _, answer) = put_as(&cluster.nodes[0].api, i, "b");
-    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
+    unacknowledged(0, i, "b", before);
     let b_last = deposed.shard.durable_seq();
-    assert_eq!(held.shard.durable_seq(), b_last);
+    eventually("the third Replica holds \"b\"", || {
+        held.shard.durable_seq() == b_last
+    });
     assert_eq!(held.shard.committed_seq(), before);
     cluster.network.partition(&address(0), &address(2));
     let j = doc_on(&c, at, i + 1);
-    let (status, _, answer) = put_as(&cluster.nodes[2].api, j, "c");
-    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{answer}");
-    assert!(deposed.shard.durable_seq() > b_last);
+    unacknowledged(2, j, "c", b_last);
     let b = deposed.shard.ship_log(before + 1, 1).unwrap()[0].clone();
     drop(deposed);
 
@@ -1980,14 +2062,22 @@ fn a_replica_holding_a_deposed_primary_replica_s_batch_cuts_it_back_and_the_new_
                 if shard == identity && node == third {
                     let r = &third_replica.shard;
                     let at_b = r.ship_log(b.seq, 1).ok().and_then(|l| l.into_iter().next());
-                    let (pin, got) = (r.pin(), r.get(pk.as_bytes()).unwrap().is_some());
-                    let m = pin.manifest();
-                    let derived = m.derived_checkpoints.visibility_seq;
-                    looked.lock().unwrap().push(Seen {
-                        named: held,
-                        holds_it: at_b.as_ref() == Some(&b),
-                        derived: (m.segment_coverage(), derived, r.pk_directory_seq(), got),
-                    });
+                    // A get here, on no path of its Node's, has failed on a file gone under it on
+                    // a loaded machine: that ask is not looked at.
+                    if let (pin, Ok(got)) = (r.pin(), r.get(pk.as_bytes())) {
+                        let m = pin.manifest();
+                        let derived = m.derived_checkpoints.visibility_seq;
+                        looked.lock().unwrap().push(Seen {
+                            named: held,
+                            holds_it: at_b.as_ref() == Some(&b),
+                            derived: (
+                                m.segment_coverage(),
+                                derived,
+                                r.pk_directory_seq(),
+                                got.is_some(),
+                            ),
+                        });
+                    }
                 }
             }
             inner(request)
@@ -2037,11 +2127,21 @@ fn a_replica_holding_a_deposed_primary_replica_s_batch_cuts_it_back_and_the_new_
     });
     assert_eq!(log(&held), log(&primary));
     assert_eq!(log(&back), log(&primary));
+    // Each sent again past the deadline a loaded machine may take its commit beyond.
+    let acknowledged = |k: u64, op: &str| {
+        let mut answer = Value::Null;
+        eventually(&format!("\"{op}\" acknowledged"), || {
+            let (status, _, got) = put_as(&cluster.nodes[0].api, k, op);
+            if status != StatusCode::OK {
+                assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{got}");
+            }
+            answer = got;
+            status == StatusCode::OK
+        });
+        answer
+    };
     for (k, op) in [(i, "b"), (j, "c")] {
-        let (status, _, first) = put_as(&cluster.nodes[0].api, k, op);
-        assert_eq!(status, StatusCode::OK, "{first}");
-        let (status, _, again) = put_as(&cluster.nodes[0].api, k, op);
-        assert_eq!(status, StatusCode::OK, "{again}");
+        let (first, again) = (acknowledged(k, op), acknowledged(k, op));
         assert_eq!(first["seq"], again["seq"], "applied once");
         caught_up(&cluster, &c, k..k + 1);
     }
@@ -2143,7 +2243,9 @@ fn a_write_acknowledged_before_a_change_of_primary_replica_outlives_the_next_one
 #[test]
 fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_lease_it_granted_ran_out(
 ) {
-    const LONG_LEASE: Duration = Duration::from_secs(8);
+    // 12 s, not 8: a loaded machine named the Replica 9.2 s after the cut, its lease out by
+    // then (thoth-ng-6xc9.54).
+    const LONG_LEASE: Duration = Duration::from_secs(12);
     fn timeouts(config: &mut Config) {
         failover(config);
         config.server.replica_lease = LONG_LEASE;
@@ -2151,7 +2253,8 @@ fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_le
     let cluster = Cluster::of(3, timeouts);
     created(&cluster.nodes[0], &replicated(3, 2));
     all_in_sync(&cluster);
-    let (c, at) = led_by(&cluster, 1);
+    // Not Node 1's Shard alone: a loaded machine may have moved it before the cut.
+    let (_, c, at) = led_elsewhere(&cluster);
     let s = c.shards[at].clone();
     let (old, named) = (s.primary_replica.unwrap(), s.secondary_replicas().next());
     let named = named.unwrap();
@@ -2160,6 +2263,8 @@ fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_le
     caught_up(&cluster, &c, i..i + 1);
     let n = cluster.at(named);
     let held = replica(&cluster.nodes[n], &c, &s);
+    // The Primary Replica cut off, which answers gets while the lease it holds of `named` does.
+    let deposed = replica(&cluster.nodes[cluster.at(old)], &c, &s);
     let drift = cluster.nodes[n].coordinator.settings().replica_lease_drift;
     cut_off(&cluster, old);
     let cut = Instant::now();
@@ -2171,6 +2276,8 @@ fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_le
             let s = &catalog.collection(1, "articles").unwrap().shards[at];
             named_at = (s.primary_replica == Some(named)).then(|| cut.elapsed());
         }
+        // Read before the get: the role may be taken between its refusal and a read after.
+        let role = held.shard.replica().role;
         let (status, headers, got) = get(&cluster.nodes[n].api, &pk);
         if status == StatusCode::OK {
             break cut.elapsed();
@@ -2178,16 +2285,19 @@ fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_le
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{got}");
         assert_eq!(got["error"]["code"], "failover", "{got}");
         assert_eq!(headers["retry-after"], "1");
-        assert_ne!(held.shard.replica().role, ReplicaRole::PrimaryReplica);
+        assert_ne!(role, ReplicaRole::PrimaryReplica, "{got}");
         assert!(cut.elapsed() < Duration::from_secs(60), "never answered");
         std::thread::sleep(Duration::from_millis(20));
     };
     let named_at = named_at.expect("named before it answers");
-    println!("named the Primary Replica {named_at:?} after the cut, answers gets {promoted_at:?}");
-    // Its last grant was at most a heartbeat, a quarter of the lease, before the cut.
+    // When that lease ran out, on the clock both Nodes read here, from the last heartbeat
+    // before the cut, however late a loaded machine sent it (thoth-ng-6xc9.54).
+    let silent = deposed.shard.silent_for(named.as_u128());
+    let ran_out = (Instant::now() - silent).duration_since(cut);
+    println!("named the Primary Replica {named_at:?} after the cut, the lease it granted out {ran_out:?}, answers gets {promoted_at:?}");
     assert!(
-        promoted_at >= LONG_LEASE + drift - LONG_LEASE / 4,
-        "{promoted_at:?}"
+        promoted_at >= ran_out + drift,
+        "{promoted_at:?}, the lease it granted out {ran_out:?}"
     );
     assert!(
         named_at + Duration::from_secs(2) < promoted_at,
@@ -2202,9 +2312,15 @@ fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_le
 /// deleting nothing more.
 #[test]
 fn a_delete_job_under_way_completes_once_across_a_change_of_primary_replica() {
+    // The default `primary_replica_timeout`: at the least, 3 s, a loaded machine changed a
+    // Primary Replica before the test made one, and the submit was refused (thoth-ng-6xc9.69).
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        config.server.primary_replica_timeout = Duration::from_secs(10);
+    }
     // No visibility worker runs the job before the change of Primary Replica.
     fn stopped_workers(config: &mut Config) {
-        failover(config);
+        timeouts(config);
         config.engine.visibility.interval = Duration::ZERO;
     }
     let mut cluster = Cluster::of(2, stopped_workers);
@@ -2224,7 +2340,7 @@ fn a_delete_job_under_way_completes_once_across_a_change_of_primary_replica() {
     assert_eq!(state(&cluster.nodes[0])["state"], "pending");
     cluster.stop(1);
     // The Node left runs its workers again.
-    cluster.tune = failover;
+    cluster.tune = timeouts;
     cluster.stop(0);
     cluster.start(0);
     let node = &cluster.nodes[0];
@@ -2376,7 +2492,13 @@ fn a_primary_replica_whose_writer_stalls_on_a_node_that_is_up_is_replaced_and_fo
 #[test]
 fn a_primary_replica_whose_shard_fails_on_a_node_that_is_up_is_replaced_and_follows_once_restarted()
 {
-    let mut cluster = Cluster::of(2, failover);
+    // The default timeout, not the least: its Node's change took 3.15 s on a loaded machine, and
+    // the Leader counts that Node down no sooner (thoth-ng-6xc9.69).
+    fn timeouts(config: &mut Config) {
+        failover(config);
+        config.server.primary_replica_timeout = Duration::from_secs(10);
+    }
+    let mut cluster = Cluster::of(2, timeouts);
     created(&cluster.nodes[0], &replicated(2, 2));
     let c = all_in_sync(&cluster);
     write(&cluster.nodes[0], 0..20);
@@ -2802,9 +2924,17 @@ fn a_secondary_replica_out_of_touch_serves_searches_while_its_catalog_is_current
         })
     };
     eventually("writes acknowledged", || acked.lock().unwrap().len() >= 10);
+    let replica = replica_on(&cluster, ids[secondary], &c, &c.shards[0]);
+    // In its set and holding every write acknowledged: on a loaded machine its first ask past
+    // the gate came after the first write had waited the timeout on it, and it left the set
+    // (thoth-ng-6xc9.47).
+    all_in_sync(&cluster);
+    let so_far = acked.lock().unwrap().last().unwrap().1;
+    eventually("it holds every write acknowledged", || {
+        replica.shard.durable_seq() >= so_far
+    });
     // Cut off from both: a write waits on it until its removal, past the timeout; meanwhile it
     // serves its Node's searches for a while, then none.
-    let replica = replica_on(&cluster, ids[secondary], &c, &c.shards[0]);
     cut_off(&cluster, ids[secondary]);
     let cut = Instant::now();
     let mut searched = Vec::new();
@@ -3374,8 +3504,12 @@ fn a_secondary_replica_past_its_freshness_target_serves_no_search_until_back_und
     assert!(took >= TARGET, "{took:?}");
     let lag = indexing_lag(&cluster.nodes[secondary], &c, 0, "secondary");
     assert!(lag > TARGET.as_secs_f64(), "{lag}");
-    let lag = indexing_lag(&cluster.nodes[primary], &c, 0, "primary");
-    assert!(lag < TARGET.as_secs_f64(), "{lag}");
+    // The Primary Replica's own, its builds not held, is back under the target once they end,
+    // which a loaded machine may take past it (thoth-ng-6xc9.53).
+    eventually(
+        "the Primary Replica's Indexing lag under its target",
+        || indexing_lag(&cluster.nodes[primary], &c, 0, "primary") < TARGET.as_secs_f64(),
+    );
     taken(&seen[secondary]);
     for _ in 0..10 {
         finds_all(&cluster.nodes[secondary], 30, "past its target");
@@ -4959,6 +5093,9 @@ fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_prima
     let c = all_in_sync(&cluster);
     write(&cluster.nodes[0], 0..30);
     caught_up(&cluster, &c, 0..30);
+    // A Secondary Replica that left its set for lag under those writes on a loaded machine is
+    // back in: cut off alone in its set, the Primary Replica has no one to fail over to.
+    all_in_sync(&cluster);
     let (lost, c, at) = led_elsewhere(&cluster);
     let s = c.shards[at].clone();
     let named = s.secondary_replicas().next().unwrap();
