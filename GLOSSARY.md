@@ -274,7 +274,7 @@ A number per Shard that rises each time the Catalog names a Primary Replica for 
 _Avoid_: Term (alone), epoch, generation
 
 **Change of Primary Replica**:
-The one Catalog change that names another member of a Shard's In-sync set its Primary Replica under the next Primary term, and takes the old one out of the set: proposed by the Leader in place of one whose Node has been silent past `server.primary_replica_timeout`, or by the Node holding it in place of one stuck on that Node, its writer not answering or its Shard failed. Of the members that can take it, it names the one with the least Indexing lag.
+The one Catalog change that names another member of a Shard's In-sync set its Primary Replica under the next Primary term, and takes the old one out of the set: proposed by the Leader in place of one whose Node has been silent past `server.primary_replica_timeout`, or by the Node holding it in place of one stuck on that Node, its writer not answering or its Shard failed, or as that Node stops. Of the members that can take it, it names the one with the least Indexing lag.
 _Avoid_: Election (that chooses the Catalog's Leader), switchover (that is a Hand-over)
 
 **In-sync set**:

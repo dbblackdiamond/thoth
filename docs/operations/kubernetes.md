@@ -58,13 +58,15 @@ during 9 pod restarts, in windows up to 0.7 s long (Tested, below).
 So the thoth container has a `preStop` hook, `sleep 5`, and the Server gets SIGTERM only after
 it: it keeps taking requests for those 5 seconds, by which time the endpoints have dropped the
 pod, then stops as before. The 5 seconds count in `terminationGracePeriodSeconds` (60): the hook,
-then up to `server.request_deadline` (30 s) of requests in flight, then the Shards' close.
+then, in a cluster, the change of each of the pod's Primary Replicas (at most 5 s, usually well
+under a second; A cluster of several Nodes, below), then up to `server.request_deadline` (30 s) of
+requests in flight, then the Shards' close.
 
 - **A rollout takes 5 seconds longer per pod**: 32 seconds for the `cluster/` overlay's three
   pods on kind, against 18 without the hook.
 - **Raise the sleep** where the endpoints take longer to reach every client, as behind a cloud
-  load balancer or in a cluster with many Services; keep it and `server.request_deadline` under
-  the grace period.
+  load balancer or in a cluster with many Services; keep it, those 5 s and
+  `server.request_deadline` under the grace period.
 - **With one replica** the pod is the Service's last endpoint, and Kubernetes keeps sending it
   connections while it stops: the Server answers them through the hook, and for a fraction of a
   second after it exits a connection can still wait (on kind, at 10 searches a second, 1 or 2
@@ -202,6 +204,16 @@ answered 503 `failover` with `Retry-After: 1`, through every pod, from the momen
 Replica's pod is not reached until the Replica named in its place takes over, once the lease it
 granted the lost one has run out (`server.replica_lease`, which with the defaults has by then):
 about 10 s in all with the defaults, which a client retries through, writes with the same Op id.
+A pod that stops cleanly, on SIGTERM as at a rollout, or for a failed Shard, does not wait for
+the Leader: before its Shards close it names another Replica of each set the Primary Replica of
+each Shard it leads, the same change, so the Shard answers `failover` only until that Replica's
+lease has run out, about `server.replica_lease` (4 s; 3.7 to 4.4 s measured), not 10 s after the
+pod has exited. It logs each change at WARN (`cause` `node_stopping`), then `the Node stopping
+had its Primary Replicas replaced, its Shards close now` at INFO with how many (`replaced`,
+`of`) and how long (`seconds`, at most 5). A change not made by then, as with no Leader reached, is
+left to the Leader as for a pod lost. A Shard whose Secondary Replica the pod holds still holds
+its writes about `server.replica_lag_timeout` (5 s), a second or three more when the pod
+stopping is the Leader.
 A code other than `failover` is not a failover: `in_sync_below_min`, for one, lasts until a
 Replica catches up. Its searches go on, answered 200 by its other Replica, the Shard
 flagged `"failover": true` in `freshness` while that Replica is out of touch with its Primary
@@ -318,7 +330,10 @@ name to finish the join.
   ordinal first, each once the one before is ready, each serving 5 seconds more before it stops
   (Why a pod waits 5 seconds to stop, above). Each pod's Shards are unavailable while it
   restarts: about 5 seconds a pod on kind with little data (Tested, below), longer with more
-  Shards to open.
+  Shards to open. A Shard with Secondary Replicas stays available: the pod replaces its Primary
+  Replicas as it stops, so their writes are answered `failover` for about a lease, the
+  writes of those whose Secondary Replica it holds are held about `server.replica_lag_timeout`,
+  and searches go on (No high availability, above).
 - **Moves and an upgrade.** Finish or cancel the Moves under way (`GET /cluster/placement`,
   `DELETE /cluster/moves/{id}`) before a new image upgrades a Node in one. A Move between Nodes of
   different releases is refused (409 `move_refused`), or, under way when a Node in it restarts

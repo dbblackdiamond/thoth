@@ -633,7 +633,9 @@ When to change them:
   The default sits a little under `replica_lag_timeout`, so that with `replica_lease_drift` it
   has run out by the time a Replica silent that long is removed: a Primary Replica named after
   that wait waits nothing more, and the lease adds no time to it. Keep `replica_lease` plus
-  `replica_lease_drift` at or under `replica_lag_timeout` when you change either.
+  `replica_lease_drift` at or under `replica_lag_timeout` when you change either. A Node that
+  stops cleanly names another Primary Replica for each it holds before it exits, and the
+  Replica it names waits that lease out: it is about the write stall a rolling restart costs each such Shard.
 - **`primary_replica_timeout`**: the write and get stall a lost Primary Replica costs, about
   this long, against replacing one whose Node is only slow to answer the Leader, as under a
   long sync or a pause, or whose writer is only slow to answer its Node, held half of it by a
