@@ -1,6 +1,8 @@
 //! The lease a Primary Replica holds from each other member of its Shard's In-sync set, for
 //! gets (clustering design section 9.3, CL12, `thoth-ng-6xc9.6`). A Primary Replica cut off from
-//! its set may have been replaced, so it answers a get only while each member's lease holds.
+//! its set may have been replaced, so it answers a get only while each member's lease holds,
+//! and a search only while each holds or its Node's Catalog is current
+//! (`route::refuses_searches`, `thoth-ng-6xc9.95`).
 //!
 //! Each Node sends a heartbeat, every quarter of `server.replica_lease`, to each Node holding
 //! the Primary Replica of a Shard whose Secondary Replica it holds: one per pair of Nodes,

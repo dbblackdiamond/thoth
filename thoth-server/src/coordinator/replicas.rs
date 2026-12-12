@@ -110,8 +110,9 @@ impl Followers {
     /// Shard, its asks answered until the change, it is in touch until `timeout` past the last
     /// ask this Replica took, or until it hears this Replica refuse one (`Coordinator::ship_once`),
     /// given `window` to hear it. A member is seen to leave only between two reads under one
-    /// Primary term: a change of Primary Replica takes the old one out under the next, and no
-    /// wait here bounds the searches a deposed Primary Replica serves (RT2, CL13).
+    /// Primary term: a change of Primary Replica takes the old one out under the next, and the
+    /// Replica named bounds the searches the deposed one serves by its own wait
+    /// (`Coordinator::hold_move`, RT2).
     ///
     /// [`route::current_window`]: super::route::current_window
     fn waits_on_left(

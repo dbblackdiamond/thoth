@@ -211,7 +211,9 @@ impl Coordinator {
     /// is smaller than `c`'s `min_in_sync` (CL2, CL3, CL6); a Replica the Catalog names neither
     /// keeps its mode. A Secondary Replica of a Collection of more than one Replica that the
     /// Catalog names the Primary Replica takes the role only once the lease it last granted has
-    /// run out, its length and the drift bound past it (CL12): the reconcile waits for it. A
+    /// run out, its length and the drift bound past it (CL12), and a Catalog window
+    /// (`route::current_window`) past the reconcile's read of the change, by when the Replica
+    /// deposed serves searches no more (RT2, `thoth-ng-6xc9.95`): the reconcile waits for both. A
     /// Move's copy of a Shard of more than one Replica, not promoted, is a Secondary Replica
     /// under the outside commit: it commits only what its source committed, which the In-sync set
     /// holds (CL6, `catch_up.rs`). A Replica made the Primary Replica answers gets only once it
