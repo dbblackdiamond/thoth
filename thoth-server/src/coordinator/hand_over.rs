@@ -307,8 +307,13 @@ impl Coordinator {
             primary_term: s.primary_term + 1,
             ..replica.shard.replica()
         };
+        // What Secondary Replicas told it as a Primary Replica before is stale: its commit waits
+        // for each member to ask it again (CL2).
+        lock(&self.followers).remove(&identity);
         let promoted = block_on(replica.shard.set_replica(primary));
-        promoted.map_err(|e| format!("making the Replica here the Primary Replica: {e}"))?;
+        let marker =
+            promoted.map_err(|e| format!("making the Replica here the Primary Replica: {e}"))?;
+        replica.gets_from(marker);
         self.progressed(m.id);
         drop(replica);
         let cut = self.fs.crash_point("hand_over.promoted");
@@ -349,9 +354,11 @@ impl Coordinator {
         let (c, at) = locate(&catalog, identity).ok_or_else(misrouted)?;
         let s = &c.shards[at];
         let here = self.node_id();
+        // A source no longer the Primary Replica holds no log the Shard's writes went to.
         let listed = (s.moving.as_ref()).filter(|m| {
             m.id == move_id && m.source == here && m.step == MoveStep::CatchUp && !m.adds
         });
+        let listed = listed.filter(|_| s.primary_replica == Some(here));
         let m = listed.ok_or_else(misrouted)?;
         let host = self.service.shard(identity)?;
         // Fenced already, it only finishes: the Shard's writes wait on it.

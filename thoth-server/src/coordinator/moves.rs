@@ -11,12 +11,12 @@ use crate::catalog::{
     replica_holder, Catalog, CatalogError, Change, Collection, CollectionState, Level, Move,
     ShardRange,
 };
+use crate::host::ShardHost;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
-use thoth_engine::log::{Shard, ShardIdentity};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use uuid::Uuid;
 
@@ -35,8 +35,35 @@ impl Coordinator {
         shard: u32,
         destination: Uuid,
     ) -> Result<(), ApiError> {
-        self.list_move((collection, shard, destination), false)
+        self.list_move((collection, shard, destination), (false, None))
             .await
+    }
+
+    /// Moves the Replica on Node `source` of Shard `shard` of the active Collection `collection`
+    /// to Node `destination` (`POST /cluster/moves`): its Primary Replica by
+    /// [`Self::start_move`], `source` none or naming it; a Secondary Replica by an add that
+    /// replaces it ([`Change::AddReplica`]), refused below cluster level 0.0.4 as
+    /// [`Self::add_replica`] is, and as a Move is otherwise: its Node leaves the Placement as the
+    /// destination enters the In-sync set (clustering design section 8, `thoth-ng-6xc9.21`).
+    pub async fn move_replica(
+        self: &Arc<Self>,
+        (collection, shard): (Uuid, u32),
+        source: Option<Uuid>,
+        destination: Uuid,
+    ) -> Result<(), ApiError> {
+        let catalog = self.catalog();
+        let primary = (catalog.collections.iter())
+            .find(|c| c.id == collection && c.state == CollectionState::Active)
+            .and_then(|c| c.shards.iter().find(|s| s.shard_id == shard))
+            .and_then(|s| s.primary_replica);
+        let Some(secondary) = source.filter(|s| Some(*s) != primary) else {
+            return self.start_move(collection, shard, destination).await;
+        };
+        let refused = catalog.refuses_below_level(Level(0, 0, 4), "a Move of a Secondary Replica");
+        if let Some(why) = refused {
+            return Err(ApiError::LevelRefused(why));
+        }
+        (self.list_move((collection, shard, destination), (true, Some(secondary)))).await
     }
 
     /// Adds a Replica of Shard `shard` of the active Collection `collection` on Node `node`
@@ -54,14 +81,16 @@ impl Coordinator {
         if let Some(why) = refused {
             return Err(ApiError::LevelRefused(why));
         }
-        self.list_move((collection, shard, node), true).await
+        self.list_move((collection, shard, node), (true, None))
+            .await
     }
 
-    /// [`Self::start_move`], or, if it `adds`, [`Self::add_replica`].
+    /// [`Self::start_move`], or, if it `adds`, [`Self::add_replica`], one that `replaces` a
+    /// Secondary Replica too ([`Self::move_replica`]).
     async fn list_move(
         self: &Arc<Self>,
         (collection, shard, destination): (Uuid, u32, Uuid),
-        adds: bool,
+        adds: (bool, Option<Uuid>),
     ) -> Result<(), ApiError> {
         let until = Instant::now() + self.server.request_deadline * 9 / 10;
         let this = Arc::clone(self);
@@ -90,11 +119,12 @@ impl Coordinator {
     }
 
     /// The Move of Shard `shard` of Collection `id` to `destination` the Catalog lists, one that
-    /// `adds` or not: listed already, or started by a change this commits.
+    /// `adds` or not, and `replaces` a Secondary Replica or not: listed already, or started by a
+    /// change this commits.
     fn listed_move(
         &self,
         (id, shard, destination): (Uuid, u32, Uuid),
-        adds: bool,
+        (adds, replaces): (bool, Option<Uuid>),
     ) -> Result<Move, ApiError> {
         let listed = |catalog: &Catalog| {
             let c = (catalog.collections.iter())
@@ -107,7 +137,9 @@ impl Coordinator {
                 let why = format!("no Node {destination} in the cluster");
                 return Err(ApiError::NotFound(why));
             }
-            Ok((s.moving.clone()).filter(|m| m.destination == destination && m.adds == adds))
+            let alike =
+                |m: &Move| (m.destination, m.adds, m.replaces) == (destination, adds, replaces);
+            Ok(s.moving.clone().filter(alike))
         };
         if let Some(m) = listed(&self.catalog.snapshot())? {
             return Ok(m);
@@ -118,6 +150,7 @@ impl Coordinator {
                 id,
                 shard,
                 node: destination,
+                replaces,
             },
             false => Change::StartMove {
                 id,
@@ -146,7 +179,7 @@ impl Coordinator {
             let Some(s) = c.shards.iter().find(|s| s.shard_id == shard_id) else {
                 continue;
             };
-            let Err(cause) = self.hold_move((c, s), (shard.identity, &shard.shard)) else {
+            let Err(cause) = self.hold_move((c, s), shard) else {
                 continue;
             };
             tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard_id, cause, "the Shard is not held as its Move asks");
@@ -177,23 +210,31 @@ impl Coordinator {
     /// is smaller than `c`'s `min_in_sync` (CL2, CL3, CL6); a Replica the Catalog names neither
     /// keeps its mode. A Secondary Replica of a Collection of more than one Replica that the
     /// Catalog names the Primary Replica takes the role only once the lease it last granted has
-    /// run out, its length and the drift bound past it (CL12): the reconcile waits for it.
+    /// run out, its length and the drift bound past it (CL12): the reconcile waits for it. A
+    /// Move's copy of a Shard of more than one Replica, not promoted, is a Secondary Replica
+    /// under the outside commit: it commits only what its source committed, which the In-sync set
+    /// holds (CL6, `catch_up.rs`). A Replica made the Primary Replica answers gets only once it
+    /// commits its Primary term marker (`ShardHost::gets_from`).
     ///
     /// shortcut: every change on this Node waits out a promotion's lease with it; take the
     /// wait off the reconcile if a Node's other Shards must follow changes meanwhile.
     fn hold_move(
         &self,
         (c, s): (&Collection, &ShardRange),
-        (identity, shard): (ShardIdentity, &Shard),
+        host: &ShardHost,
     ) -> Result<(), String> {
+        let (identity, shard) = (host.identity, &host.shard);
         let here = self.node_id();
         self.admitted_no_longer(identity, s);
         let moving = s.moving.as_ref().filter(|m| m.source == here);
         let held = shard.replica();
         let fenced = moving.is_some() && held.primary_term > s.primary_term;
+        let copy = (s.moving.as_ref()).is_some_and(|m| m.destination == here && !m.adds)
+            && c.replicas > 1
+            && held.role == ReplicaRole::SecondaryReplica;
         let role = match holds_primary(s, here) {
             true if !fenced => Some(ReplicaRole::PrimaryReplica),
-            false if s.secondary_replicas().any(|n| n == here) => {
+            false if copy || s.secondary_replicas().any(|n| n == here) => {
                 Some(ReplicaRole::SecondaryReplica)
             }
             _ => None,
@@ -218,11 +259,17 @@ impl Coordinator {
                 lock(&self.followers).remove(&identity);
             }
             let set = block_on(shard.set_replica(replica));
-            set.map_err(|e| format!("making it a {:?}: {e}", replica.role))?;
+            let through = set.map_err(|e| format!("making it a {:?}: {e}", replica.role))?;
+            // Taking the role, or a Primary term, it may lack Batches acknowledged before.
+            let new_term = (held.role, held.primary_term) != (replica.role, replica.primary_term);
+            if replica.role == ReplicaRole::PrimaryReplica && new_term {
+                host.gets_from(through);
+            }
         }
         let holder = moving.map(Move::holder);
         let mut holders: BTreeSet<String> = holder.iter().cloned().collect();
-        if holds_primary(s, here) {
+        // A copy keeps the log its Secondary Replicas will ask of it once it is handed over.
+        if holds_primary(s, here) || copy {
             holders.extend(s.secondary_replicas().map(replica_holder));
         }
         let pins = shard.retention_pins();
@@ -293,7 +340,9 @@ mod tests {
     use std::time::{Duration, SystemTime};
     use thoth_engine::config::Pool;
     use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
-    use thoth_engine::log::{importing, metric_names, Appended, Directory, Engine, Revision};
+    use thoth_engine::log::{
+        importing, metric_names, Appended, Directory, Engine, Revision, Shard,
+    };
     use thoth_engine::search::{FieldBoost, TextQuery};
     use thoth_engine::telemetry::Telemetry;
     use thoth_format::{DocKey, LogRecord, RecordBody};
@@ -777,6 +826,7 @@ mod tests {
             destination: idb,
             step: MoveStep::Bootstrap,
             adds: false,
+            replaces: None,
         };
         let held = |shard: &Shard| (shard.replica().role, shard.retention_pins());
         let (role, pins) = held(&source().shard);
@@ -1135,6 +1185,7 @@ mod tests {
             destination: idb,
             step: MoveStep::CatchUp,
             adds: false,
+            replaces: None,
         };
         assert_eq!(s.moving.as_ref(), Some(&m));
         assert!(listed.version > started);

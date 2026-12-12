@@ -66,7 +66,12 @@ impl Coordinator {
             let Some(node) = s.and_then(|s| catalog.adds_on(s, &down)) else {
                 continue;
             };
-            match self.catalog.commit(Change::AddReplica { id, shard, node }) {
+            match self.catalog.commit(Change::AddReplica {
+                id,
+                shard,
+                node,
+                replaces: None,
+            }) {
                 Ok(version) => {
                     refused.remove(&(id, shard));
                     tracing::info!(collection_id = %id, shard, node = %node, move_id = version, "a Replica is added to a Shard short of its Collection's `replicas`");
