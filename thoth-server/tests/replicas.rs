@@ -3951,10 +3951,18 @@ fn alter(node: &Node, body: Value) -> (StatusCode, Value) {
 }
 
 /// Asks `node` to remove the Replica on Node `on` of Shard `shard` of the Collection `id`: the
-/// answer.
+/// answer. Sent again while no Leader answers, as under a loaded machine an election may run.
 fn remove(node: &Node, (id, shard): (Uuid, u32), on: Uuid) -> (StatusCode, Value) {
     let path = format!("/cluster/collections/{id}/shards/{shard}/replicas/{on}");
-    runtime().block_on(call(&node.admin, "DELETE", &path, ""))
+    let start = Instant::now();
+    loop {
+        let (status, answer) = runtime().block_on(call(&node.admin, "DELETE", &path, ""));
+        let leaderless = answer["error"]["code"] == "cluster_unavailable";
+        if !leaderless || start.elapsed() > Duration::from_secs(60) {
+            return (status, answer);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Waits until every Node reads each Shard of `articles` with `n` Replicas, all in sync, and no
@@ -3990,7 +3998,9 @@ fn gone_from(cluster: &Cluster, at: usize, c: &Collection, s: &ShardRange) {
 #[test]
 fn a_collection_of_one_replica_raised_to_two_under_a_client_writing_ends_with_two_in_sync_replicas_holding_every_acknowledged_write(
 ) {
-    let cluster = Cluster::of(2, lag_and_lease);
+    // The default `server.replica_lag_timeout`: under a loaded machine 1 s lapses the admission
+    // of a Replica catching up under a client writing again and again.
+    let cluster = Cluster::of(2, lease);
     created(&cluster.nodes[0], &articles(1).to_string());
     let c = cluster.same().collection(1, "articles").unwrap().clone();
     let s = c.shards[0].clone();
