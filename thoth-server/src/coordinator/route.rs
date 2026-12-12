@@ -52,7 +52,12 @@ pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
 /// lacked nothing that one held durably ([`ShardHost::in_touch`]). And, unless the search takes it `lagging`, while its
 /// Indexing lag has not passed `search.freshness_target` since it was last below
 /// `search.freshness_resume` (`Shard::indexing_lag`, `thoth-ng-6xc9.18`): the Primary Replica's
-/// throttle bounds its own. `current` is read only for a Secondary Replica out of touch.
+/// throttle bounds its own. The Primary Replica of a set holding other members serves one while
+/// it holds, as the Primary Replica, a lease from each (CL12), or its Node's Catalog is current
+/// (`thoth-ng-6xc9.95`): a change of Primary Replica its Node has not applied deposed it no
+/// sooner than either ends, as the Replica named waits out the lease it granted and a Catalog
+/// window past the change (`Coordinator::hold_move`). `current` is read only when contact is
+/// out.
 pub(crate) fn refuses_searches(
     s: &ShardRange,
     node: Uuid,
@@ -64,7 +69,12 @@ pub(crate) fn refuses_searches(
         return Some("not in its In-sync set");
     }
     if holds_primary(s, node) {
-        return None;
+        let others = || (s.in_sync.iter()).filter(|n| **n != node).map(|n| n.as_u128());
+        // A Move's fenced source, or a Replica named waiting out its lease, holds none.
+        let primary = shard.shard.replica().role == ReplicaRole::PrimaryReplica;
+        let leased = others().next().is_none() || (primary && shard.shard.leased_by(others()));
+        let refused = "holding no lease from every other member of its In-sync set, its Node's Catalog not known current";
+        return (!leased && !current()).then_some(refused);
     }
     if !shard.hears_primary() && !current() {
         return Some("out of touch with its Primary Replica, its Node's Catalog not known current");
@@ -102,8 +112,9 @@ pub(crate) fn catalog_current(store: &CatalogStore, lag_timeout: Duration) -> bo
 /// How long past its Leader's last word a Catalog stays current ([`catalog_current`]): a third of
 /// `lag_timeout`, at most the Catalog's least election timeout. A Primary Replica waits that long
 /// past applying a member's removal from its In-sync set before it acknowledges a write that
-/// member lacks (CL13, `Followers::waits_on_left`): by then its Node has applied the removal too,
-/// or its Catalog is current no more.
+/// member lacks (CL13, `Followers::waits_on_left`), and a Replica named the Primary Replica past
+/// the change before it takes writes (`Coordinator::hold_move`): by then the Node of the Replica
+/// left out has applied the change too, or its Catalog is current no more.
 pub(crate) fn current_window(store: &CatalogStore, lag_timeout: Duration) -> Duration {
     store.current_window(lag_timeout / 3)
 }
