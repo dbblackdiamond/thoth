@@ -424,11 +424,16 @@ struct MoveIn {
     shard: u32,
     /// The Node it moves to.
     destination: Uuid,
+    /// The Node whose Replica moves: the Primary Replica's when absent; a Secondary Replica's
+    /// moves by an add that replaces it (`thoth-ng-6xc9.21`).
+    #[serde(default)]
+    source: Option<Uuid>,
 }
 
-/// `POST /cluster/moves`, with a management key: starts a Move of the Shard to `destination`,
-/// which joins its Placement, catching up, while its source refuses the Shard's writes. Answers
-/// the Placement once the source holds the Move.
+/// `POST /cluster/moves`, with a management key: starts a Move of the Shard's Replica on
+/// `source`, its Primary Replica's by default, to `destination`, which joins its Placement,
+/// catching up, while the Shard serves. Answers the Placement once the Primary Replica holds the
+/// Move.
 async fn start_move(
     State(started): State<Started>,
     headers: HeaderMap,
@@ -443,8 +448,9 @@ async fn start_move(
             collection,
             shard,
             destination,
+            source,
         } = crate::http::parse(body)?;
-        coordinator.start_move(collection, shard, destination).await
+        (coordinator.move_replica((collection, shard), source, destination)).await
     };
     match moved.await {
         Ok(()) => placed(coordinator).await,

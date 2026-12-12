@@ -142,6 +142,11 @@ impl Coordinator {
             return Err(refused(why.into()));
         }
         let source = m.source;
+        // Applying the change refuses it alike; checked here for a call not confirmed too.
+        if let Some(n) = (c.shards[at].in_sync.iter()).find(|n| **n != source) {
+            let why = format!("Node {n} is in its Shard's In-sync set, holding every acknowledged write: a change of Primary Replica replaces a lost source, losing nothing");
+            return Err(refused(why));
+        }
         // Out of the cluster, lost by a recovery, which found no connection to it.
         if catalog.nodes.contains_key(&source) {
             let down = self.down().await;

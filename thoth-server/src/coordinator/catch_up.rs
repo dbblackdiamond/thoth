@@ -146,8 +146,9 @@ impl Coordinator {
         }
         let failed =
             |e: String| ApiError::Internal(format!("shipping the log for Move {move_id}: {e}"));
-        // What it ships through, held for an outside commit or not: the fence's last Seq.
-        let end = host.shard.durable_seq();
+        // Its committed Seq, which a copy under the outside commit commits through (CL6): the
+        // durable one but under an outside commit, whose In-sync set may lack the rest yet.
+        let end = host.shard.committed_seq();
         let frames = host.shard.ship_frames(from, PART_BYTES);
         let held = held.min(from.saturating_sub(1));
         self.follow_pin((identity, &host.shard), m.holder(), held);
@@ -295,6 +296,17 @@ impl Coordinator {
             let append = async move {
                 let appended = shard.shard.append_shipped_timed(records).await;
                 let appended = appended.map_err(|e| format!("appending the source's log: {e}"));
+                // A copy under the outside commit commits what its source did, which its
+                // source's In-sync set holds (CL6).
+                let committing = shard.shard.replica().outside_commit;
+                let appended = match appended {
+                    Ok((seq, took)) if committing && end.min(seq) > shard.shard.committed_seq() => {
+                        let committed = shard.shard.commit_through(end.min(seq)).await;
+                        let committed = committed.map_err(|e| format!("committing it: {e}"));
+                        committed.map(|_| (seq, took))
+                    }
+                    appended => appended,
+                };
                 (appended, Instant::now())
             };
             let ((appended, done), next_at);

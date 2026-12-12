@@ -356,6 +356,7 @@ fn shards() -> Vec<ShardRange> {
                 destination: node(2),
                 step,
                 adds: false,
+                replaces: None,
             });
         }
     }
@@ -585,6 +586,14 @@ fn changes_0_0_4() -> Vec<Change> {
             id: collection_id(3),
             shard: 2,
             node: node(3),
+            replaces: None,
+        },
+        // A Move of a Secondary Replica (thoth-ng-6xc9.21).
+        Change::AddReplica {
+            id: collection_id(3),
+            shard: 2,
+            node: node(3),
+            replaces: Some(node(2)),
         },
         Change::AlterReplicas {
             id: collection_id(3),
@@ -703,6 +712,7 @@ fn applied_0_0_4() -> Applied {
         destination: node(3),
         step: MoveStep::CatchUp,
         adds: true,
+        replaces: Some(node(2)),
     });
     catalog.collections.push(c);
     Applied {

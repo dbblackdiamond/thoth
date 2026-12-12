@@ -4,6 +4,7 @@ use crate::catalog::FieldDecl;
 use crate::codec::Codec;
 use crate::coordinator::{REPLICA_INDEXING_LAG_SECONDS, SHARD_OPEN};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use thoth_engine::clock::Clock;
@@ -37,6 +38,9 @@ pub struct ShardHost {
     /// Its Indexing lag series as the Primary Replica and as a Secondary Replica
     /// ([`Self::report_indexing_lag`]); both 0 once closed.
     indexing_lag: [metrics::Gauge; 2],
+    /// As the Primary Replica, the Seq its committed Seq must reach before it answers gets
+    /// ([`Self::gets_from`]).
+    gets_from: AtomicU64,
 }
 
 /// The `thoth_api_shard_open` series of the Shard `identity`.
@@ -147,6 +151,11 @@ impl ShardHost {
             .map_err(|e| e.to_string())?;
         let open = shard_open_gauge(identity);
         open.set(1.0);
+        // Reopened, it may hold acknowledged Batches uncommitted until its In-sync set confirms
+        // them (clustering design section 9.2).
+        let replica = shard.replica();
+        let primary = replica.role == ReplicaRole::PrimaryReplica && replica.outside_commit;
+        let gets_from = AtomicU64::new(if primary { shard.durable_seq() } else { 0 });
         Ok(Self {
             worker: DerivedWorker::start(deriver, config),
             identity,
@@ -156,7 +165,20 @@ impl ShardHost {
             open,
             in_touch_until: Mutex::new(None),
             indexing_lag: indexing_lag_gauges(identity),
+            gets_from,
         })
+    }
+
+    /// Made the Primary Replica through Seq `seq`, its Primary term marker's: it answers gets only
+    /// once it commits through it (CL12). Until then its committed Seq, which its In-sync set
+    /// moves, may lack a Batch acknowledged before its term, which the marker follows.
+    pub(crate) fn gets_from(&self, seq: u64) {
+        self.gets_from.fetch_max(seq, Ordering::Relaxed);
+    }
+
+    /// Whether it has committed through the Seq it took the role at ([`Self::gets_from`]).
+    pub(crate) fn committed_its_term(&self) -> bool {
+        self.shard.committed_seq() >= self.gets_from.load(Ordering::Relaxed)
     }
 
     /// Sets its Indexing lag series for the role it holds, the other role's at 0 (clustering

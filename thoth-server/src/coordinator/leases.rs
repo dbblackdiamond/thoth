@@ -33,14 +33,16 @@ type Granted = HashMap<Uuid, ((u64, u64), Vec<ShardIdentity>)>;
 /// Refuses a get at `host`, the Replica of Shard `at` of `c` its Catalog names the Primary
 /// Replica, unless each other member of the Shard's In-sync set grants it a lease that holds,
 /// and, for a Collection of more than one Replica, it has taken the role: a Secondary Replica
-/// named the Primary Replica waits out the lease it granted first. Retryable. A Shard whose set
-/// is its Primary Replica alone needs no lease.
+/// named the Primary Replica waits out the lease it granted first; and it has committed through
+/// its Primary term marker, or what it held at its open (`ShardHost::gets_from`), so it lacks no
+/// Batch acknowledged before. Retryable. A Shard whose set is its Primary Replica alone needs no
+/// lease.
 pub(crate) fn answers_gets(c: &Collection, at: usize, host: &ShardHost) -> Result<(), ApiError> {
     let s = &c.shards[at];
     let others = s.in_sync.iter().filter(|n| Some(**n) != s.primary_replica);
     let leased = host.shard.leased_by(others.map(|n| n.as_u128()));
     let named = c.replicas < 2 || host.shard.replica().role == ReplicaRole::PrimaryReplica;
-    match leased && named {
+    match leased && named && host.committed_its_term() {
         true => Ok(()),
         false => Err(ApiError::NoLease(format!(
             "Shard {} of `{}`: its Primary Replica holds no lease from every Replica of its In-sync set, so it answers no get: retry shortly",
