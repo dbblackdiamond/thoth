@@ -57,7 +57,7 @@ pub(crate) use leases::answers_gets;
 pub use reset::Reset;
 use route::To;
 pub(crate) use route::{
-    fenced, holds_in_sync, holds_primary, locate, serves_searches, takes_writes,
+    catalog_current, fenced, holds_in_sync, holds_primary, locate, serves_searches, takes_writes,
 };
 #[cfg(test)]
 pub(crate) use search::Token;
@@ -293,6 +293,12 @@ pub enum ApiError {
     /// the search is coordinated, never sent between Nodes.
     #[error("the Shards answering this search differ from those its pagination token's page was ranked over; search again from the first page")]
     CoverageChanged,
+    /// A search of a Collection of more than one Replica that no in-sync Replica of a Shard
+    /// serves now: the Shard, and why each does not, as this Node knows it (clustering design
+    /// section 9.4, thoth-ng-6xc9.61). Answered where the search is coordinated, never sent
+    /// between Nodes.
+    #[error("{0}")]
+    SearchUnserved(String),
     #[error("no valid key: send `Authorization: Bearer <key>`")]
     Unauthenticated,
     #[error("this call needs a management key")]
@@ -645,6 +651,7 @@ impl Coordinator {
             engine: engine.clone(),
             config: config.engine.clone(),
             catalog: Arc::downgrade(&catalog),
+            replica_lag_timeout: config.server.replica_lag_timeout,
         });
         let remote = config.server.shard_ops_through_transport.then(|| {
             // Each message held up to a millisecond, so concurrent ones reorder.

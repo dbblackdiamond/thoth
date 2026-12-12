@@ -1605,6 +1605,37 @@ pub fn down(raft: &Raft) -> Option<BTreeSet<NodeId>> {
     )
 }
 
+/// Whether the Catalog of the Node whose metrics `m` are holds every change committed until
+/// `within` ago, as far as its Raft group can tell (clustering design section 9.4): it applied
+/// all its Leader last said is committed, and either leads and heard a quorum of its voters
+/// within `within`, the only voter needing none, or heard within `within` from a Leader that
+/// makes a majority of the voters with this Node, so that no other Leader is elected and commits
+/// without it: the only voter, or one of three with this Node a voter. A Leader cut off from its
+/// quorum goes on sending heartbeats to the Nodes it reaches until it steps down
+/// ([`QUORUM_LOST_AFTER`]), so a Node that is not such a majority with it cannot tell its
+/// heartbeats from a Leader's. A Node restarted has heard from no Leader, so the Catalog it
+/// starts on, which may be older than the one it applied before it stopped, is not current
+/// until one reaches it and it applied what that one says is committed.
+pub fn holds_current(m: &RaftMetrics<Types>, within: Duration) -> bool {
+    let index = |l: Option<&LogId>| l.map(|l| l.index());
+    if index(m.last_applied.as_ref()) < index(m.cluster_committed.as_ref()) {
+        return false;
+    }
+    let voters: BTreeSet<NodeId> = m.membership_config.membership().voter_ids().collect();
+    let lately = |elapsed: Option<Duration>| elapsed.is_some_and(|e| e < within);
+    match m.current_leader {
+        Some(leader) if leader == m.id => {
+            voters.len() == 1 || lately(m.last_quorum_acked.as_ref().map(|at| at.elapsed()))
+        }
+        Some(leader) => {
+            let with_it = [leader, m.id].iter().filter(|n| voters.contains(n)).count();
+            2 * with_it > voters.len()
+                && lately(m.last_leader_contact.as_ref().map(|at| at.elapsed()))
+        }
+        None => false,
+    }
+}
+
 /// Sends `message` to the Leader `raft` knows of, itself included, through `transport`, and
 /// waits `wait` at most for its answer.
 async fn to_leader<T: DeserializeOwned>(
@@ -1859,6 +1890,59 @@ mod tests {
 
     fn log_id(term: u64, index: u64) -> LogId {
         LogId::new(Vote::new_committed(term, 1).leader_id, index)
+    }
+
+    /// thoth-ng-6xc9.60: a Node's Catalog stands for a Secondary Replica's contact with its
+    /// Primary Replica only while it is current, as its Raft group tells: applied through what
+    /// its Leader says is committed, and that Leader heard lately, by a Node that makes a majority
+    /// of the voters with it, or leading with a quorum's answer lately.
+    #[test]
+    fn a_catalog_is_current_applied_through_the_commit_and_heard_lately_from_a_leader_it_makes_a_majority_with(
+    ) {
+        use openraft::metrics::SerdeInstant;
+        let within = Duration::from_millis(1_500);
+        let ago = |ms: u64| {
+            let now = openraft::type_config::alias::InstantOf::<Types>::now();
+            Some(SerdeInstant::new(now - Duration::from_millis(ms)))
+        };
+        // Node `me` of voters `voters` and Nodes 1 to 6, led by `leader`, last heard `heard` ms
+        // ago (a quorum's answer, as the Leader), applied through 7 of what is committed to 7.
+        let metrics =
+            |me: NodeId, voters: &[NodeId], leader: Option<NodeId>, heard: Option<u64>| {
+                let mut m = RaftMetrics::<Types>::new_initial(me);
+                let voters = BTreeSet::from_iter(voters.iter().copied());
+                let membership = MembershipOf::<Types>::new_with_defaults(vec![voters], 1..=6);
+                m.membership_config = Arc::new(StoredMembership::new(None, membership));
+                m.current_leader = leader;
+                (m.last_applied, m.cluster_committed) = (Some(log_id(1, 7)), Some(log_id(1, 7)));
+                match leader == Some(me) {
+                    true => m.last_quorum_acked = heard.and_then(ago),
+                    false => m.last_leader_contact = heard.and_then(ago),
+                }
+                m
+            };
+        let current = |m: &RaftMetrics<Types>| holds_current(m, within);
+        // One of three voters, the Leader heard a moment ago: current; long ago, or never, as
+        // since a restart, not.
+        assert!(current(&metrics(2, &[1, 2, 3], Some(1), Some(100))));
+        assert!(!current(&metrics(2, &[1, 2, 3], Some(1), Some(2_000))));
+        assert!(!current(&metrics(2, &[1, 2, 3], Some(1), None)));
+        assert!(!current(&metrics(2, &[1, 2, 3], None, None)));
+        // Behind what the Leader says is committed, as a Node restarted on an older Catalog.
+        let mut behind = metrics(2, &[1, 2, 3], Some(1), Some(100));
+        behind.cluster_committed = Some(log_id(1, 8));
+        assert!(!current(&behind));
+        // A Node that makes no majority with its Leader cannot tell a deposed one from it: not
+        // voting among three, or one of five.
+        assert!(!current(&metrics(4, &[1, 2, 3], Some(1), Some(100))));
+        assert!(!current(&metrics(2, &[1, 2, 3, 4, 5], Some(1), Some(100))));
+        // But it can with the only voter.
+        assert!(current(&metrics(4, &[1], Some(1), Some(100))));
+        // The Leader: by its quorum's last answer; the only voter needs none.
+        assert!(current(&metrics(1, &[1, 2, 3], Some(1), Some(100))));
+        assert!(!current(&metrics(1, &[1, 2, 3], Some(1), Some(2_000))));
+        assert!(!current(&metrics(1, &[1, 2, 3], Some(1), None)));
+        assert!(current(&metrics(1, &[1], Some(1), None)));
     }
 
     #[test]

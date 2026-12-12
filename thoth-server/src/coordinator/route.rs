@@ -39,24 +39,64 @@ pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
     s.in_sync.contains(&node)
 }
 
-/// Whether `shard`, the Replica of Shard `s` on Node `node` as its Catalog places it, serves a
-/// search now (clustering design section 9.4): a member of the In-sync set; a Secondary Replica
-/// only while in touch with its Primary Replica ([`ShardHost::hears_primary`]), since one cut off
-/// from it hears of no removal from the set (`thoth-ng-6xc9.5`), and, unless the search takes
-/// one `lagging`, while its Indexing lag has not passed `search.freshness_target` since it was
-/// last below `search.freshness_resume` (`Shard::indexing_lag`, `thoth-ng-6xc9.18`): the Primary
-/// Replica's throttle bounds its own. Read where this Node picks its own Replica for a search
-/// ([`Coordinator::search_replica`]) and where it serves another Node's round
-/// (`ShardService::readable`).
+/// Why `shard`, the Replica of Shard `s` on Node `node` as its Catalog places it, serves no
+/// search now; `None` if it serves one (clustering design section 9.4). Only a member of the
+/// In-sync set serves one. A Secondary Replica serves one while in touch with its Primary Replica
+/// ([`ShardHost::hears_primary`]), or while its Node's Catalog is `current` ([`catalog_current`]):
+/// by CL2 and CL3 a member of the In-sync set of the latest Catalog holds every acknowledged
+/// write, and a current Catalog misses only the changes of the last moments. So it serves while
+/// its Primary Replica's Node is lost, until the change of Primary Replica (`thoth-ng-6xc9.60`);
+/// cut off from both, it may never hear of its removal from the set (`thoth-ng-6xc9.5`), and
+/// stops before its Primary Replica could have it removed: being in touch ends
+/// `server.replica_lag_timeout` past the sending of an ask its Primary Replica heard when it
+/// lacked nothing that one held durably ([`ShardHost::in_touch`]). And, unless the search takes it `lagging`, while its
+/// Indexing lag has not passed `search.freshness_target` since it was last below
+/// `search.freshness_resume` (`Shard::indexing_lag`, `thoth-ng-6xc9.18`): the Primary Replica's
+/// throttle bounds its own. `current` is read only for a Secondary Replica out of touch.
+pub(crate) fn refuses_searches(
+    s: &ShardRange,
+    node: Uuid,
+    shard: &ShardHost,
+    lagging: bool,
+    current: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if !holds_in_sync(s, node) {
+        return Some("not in its In-sync set");
+    }
+    if holds_primary(s, node) {
+        return None;
+    }
+    if !shard.hears_primary() && !current() {
+        return Some("out of touch with its Primary Replica, its Node's Catalog not known current");
+    }
+    (!lagging && shard.shard.indexing_lag().1).then_some("past its freshness target")
+}
+
+/// Whether `shard` serves a search now ([`refuses_searches`]). Read where this Node picks its
+/// own Replica for a search ([`Coordinator::search_replica`]) and where it serves another Node's
+/// round (`ShardService::readable`).
 pub(crate) fn serves_searches(
     s: &ShardRange,
     node: Uuid,
     shard: &ShardHost,
     lagging: bool,
+    current: impl FnOnce() -> bool,
 ) -> bool {
-    holds_in_sync(s, node)
-        && (holds_primary(s, node)
-            || shard.hears_primary() && (lagging || !shard.shard.indexing_lag().1))
+    refuses_searches(s, node, shard, lagging, current).is_none()
+}
+
+/// Whether this Node's Catalog, `store`'s, is current enough to stand for a Secondary Replica's
+/// contact with its Primary Replica ([`refuses_searches`]): it holds every change committed until
+/// a third of `lag_timeout`, `server.replica_lag_timeout`, ago, at most the Catalog's least
+/// election timeout, 1.5 s, past which Raft takes its Leader to be lost
+/// (`CatalogStore::current_within`): three of its heartbeats. A third, so that a Secondary
+/// Replica cut off from both at once stops before its Primary Replica could have it removed,
+/// which is no sooner than the timeout past the moment the oldest Seq it lacks became durable
+/// there (`Followers::lag`): the Catalog's contact ends a third of the timeout past the last
+/// heartbeat before the cut, so first while it lags by up to two thirds, 3.5 s with the
+/// defaults, where a Secondary Replica keeping up lags by an ask or two.
+pub(crate) fn catalog_current(store: &CatalogStore, lag_timeout: Duration) -> bool {
+    store.current_within(lag_timeout / 3)
 }
 
 /// The Nodes a search goes to, each with the positions of the Shards it answers for: `None` is
@@ -201,8 +241,9 @@ impl Coordinator {
     ) -> Option<(Uuid, bool)> {
         let (s, here) = (&c.shards[at], self.node_id());
         let shard = self.service.shard(c.identity(at)).ok();
+        let current = || catalog_current(&self.catalog, self.server.replica_lag_timeout);
         let serves_here = |lagging| {
-            let serves = |shard: &Arc<ShardHost>| serves_searches(s, here, shard, lagging);
+            let serves = |shard: &Arc<ShardHost>| serves_searches(s, here, shard, lagging, current);
             !tried.contains(&(at, here)) && shard.as_ref().is_some_and(serves)
         };
         let members: Vec<Uuid> = (s.in_sync.iter().copied())
@@ -229,6 +270,52 @@ impl Coordinator {
             .chain(local)
             .min();
         least.map(|(_, node)| (node, true))
+    }
+
+    /// The refusal of a search of `c`, a Collection of more than one Replica, that no in-sync
+    /// Replica of its Shard `at` serves now (thoth-ng-6xc9.61): it names the Shard, and each
+    /// member of its In-sync set as this Node's Catalog holds it with why it did not answer, as
+    /// far as this Node knows: its own Replica's reason ([`refuses_searches`]); another's, past
+    /// its freshness target by the lag its refusal named (`lagging`), or not reached or refusing
+    /// the search as unavailable, as the search `tried` it, which another Node does not explain.
+    pub(super) fn unserved(
+        &self,
+        c: &Collection,
+        at: usize,
+        tried: &BTreeSet<(usize, Uuid)>,
+        lagging: &BTreeMap<(usize, Uuid), u64>,
+    ) -> ApiError {
+        let (s, here) = (&c.shards[at], self.node_id());
+        let current = || catalog_current(&self.catalog, self.server.replica_lag_timeout);
+        let why = |node: Uuid| -> String {
+            let role = match holds_primary(s, node) {
+                true => "the Primary Replica",
+                false => "a Secondary Replica",
+            };
+            let open = self.service.shard(c.identity(at));
+            let why = match (lagging.get(&(at, node)), open) {
+                (Some(lag), _) => format!("past its freshness target, {lag} ms behind"),
+                (None, Err(_)) if node == here => "not open".into(),
+                (None, Ok(shard)) if node == here => {
+                    let refused = refuses_searches(s, here, &shard, false, current);
+                    refused.unwrap_or("did not answer this search").into()
+                }
+                // Another Node's refusal does not say why.
+                _ if tried.contains(&(at, node)) => "not reached, or refused it unavailable".into(),
+                _ => "not tried in the time the search had".into(),
+            };
+            let this = if node == here { ", this one" } else { "" };
+            format!("{role} on Node {node}{this}: {why}")
+        };
+        let members: Vec<String> = s.in_sync.iter().map(|n| why(*n)).collect();
+        let members = match members.is_empty() {
+            true => "its In-sync set is empty".to_owned(),
+            false => members.join("; "),
+        };
+        ApiError::SearchUnserved(format!(
+            "Shard {} of `{}` has no in-sync Replica that serves this search now: {members}; retry shortly",
+            s.shard_id, c.name
+        ))
     }
 
     /// The Nodes a search sends its Shards `ats` to, in order, as `catalog` places them, each to
