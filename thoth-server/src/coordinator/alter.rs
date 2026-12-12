@@ -2,9 +2,10 @@
 //! write to the Catalog's log; each Node's reconcile then applies it to the Schema of each
 //! Replica it holds and swaps the Collection's host for one whose codec knows the new fields.
 //! A new definition serves once the Catalog activates it: when every Node holding a Replica has
-//! reported it `Active` on each (clustering design section 7.2).
+//! reported it `Active` on each (clustering design section 7.2). Its `replicas` and
+//! `min_in_sync` change in a Catalog change of their own (`resize.rs`).
 use super::{lock, ApiError, CollectionDecl, CollectionInfo, Coordinator, NotOpen};
-use crate::catalog::{Change, Collection, CollectionState, FieldDecl};
+use crate::catalog::{Change, Collection, CollectionState, FieldDecl, Level, NodeState};
 use crate::codec::Codec;
 use crate::host::{align, CollectionHost};
 use serde::Deserialize;
@@ -12,13 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use thoth_format::limits::MAX_FIELD_IDS;
 
-/// An alter Collection request: the fields to declare or to declare anew, and the fields to
-/// drop.
+/// An alter Collection request: the fields to declare or to declare anew, the fields to drop,
+/// and the Collection's `replicas` and `min_in_sync`, each left as it is when absent.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CollectionAlter {
     pub put_fields: BTreeMap<String, FieldDecl>,
     pub drop_fields: BTreeSet<String>,
+    pub replicas: Option<u32>,
+    pub min_in_sync: Option<u32>,
 }
 
 impl Coordinator {
@@ -28,7 +31,8 @@ impl Coordinator {
     /// with the change committed ([`Coordinator::placed_open`]). A new definition is then built
     /// by Backfill while the Collection keeps serving; the returned `index_state` and each later
     /// get report it. An alter that changes nothing returns the Collection as it is, once every
-    /// Replica's Schema is.
+    /// Replica's Schema is. A `replicas` raised is answered before the Leader adds the Replicas
+    /// (`resize.rs`).
     pub async fn alter_collection(
         self: &Arc<Self>,
         tenant: &str,
@@ -105,20 +109,28 @@ impl Coordinator {
                 "the Collection has used its {MAX_FIELD_IDS} field names, dropped ones included"
             ));
         }
-        if altered == *current {
+        let resized = self.resized(current, (alter.replicas, alter.min_in_sync))?;
+        if altered == *current && resized.is_none() {
             // Its Replicas here may wait for this Node's reconcile of a change another made.
             self.reconcile_placed();
             self.serving(tenant)?;
             return self.applied_collection(altered.id);
         }
-        // The change is committed by its write to the Catalog's log; the reconcile after it is
-        // finished at the next start if the process stops first.
-        let change = Change::Alter {
-            id: altered.id,
-            fields: altered.fields,
-            dropped_fields: altered.dropped_fields,
-        };
-        let id = self.applied(altered.id, change)?.id;
+        let id = altered.id;
+        // Each change is committed by its write to the Catalog's log; the reconcile after it is
+        // finished at the next start if the process stops first. Both are checked first, so
+        // either is refused only by a Catalog changed meanwhile.
+        if let Some(change) = resized {
+            self.commit(change)?;
+        }
+        if altered != *current {
+            let change = Change::Alter {
+                id,
+                fields: altered.fields,
+                dropped_fields: altered.dropped_fields,
+            };
+            self.commit(change)?;
+        }
         // Reports what its Replicas here hold Active already, as on a Collection without
         // documents: alone, the Node activates it before the alter returns.
         self.reconcile_placed();
@@ -126,6 +138,46 @@ impl Coordinator {
         let altered = self.applied_collection(id)?;
         tracing::info!(collection = %altered.name, collection_id = %altered.id, version = altered.version, "Collection altered");
         Ok(altered)
+    }
+
+    /// The change of `current`'s `replicas` and `min_in_sync` to `asked`, each as it is when
+    /// absent; none when it changes neither. Refused as a create refuses them: `replicas` 0 and
+    /// a `min_in_sync` outside 1 to `replicas` (400), either changed below cluster level 0.0.4
+    /// (`level_refused`), a `replicas` raised past the Nodes that are not draining (503).
+    fn resized(
+        &self,
+        current: &Collection,
+        asked: (Option<u32>, Option<u32>),
+    ) -> Result<Option<Change>, ApiError> {
+        let replicas = asked.0.unwrap_or(current.replicas);
+        let min_in_sync = asked.1.unwrap_or(current.min_in_sync);
+        let refuse = |why: &str| Err(ApiError::InvalidRequest(why.into()));
+        if replicas == 0 {
+            return refuse("`replicas` must be 1 or more");
+        }
+        if !(1..=replicas).contains(&min_in_sync) {
+            return refuse("`min_in_sync` must be 1 to `replicas`");
+        }
+        if (replicas, min_in_sync) == (current.replicas, current.min_in_sync) {
+            return Ok(None);
+        }
+        let catalog = self.catalog();
+        let what = "a change of `replicas` or `min_in_sync`";
+        if let Some(why) = catalog.refuses_below_level(Level(0, 0, 4), what) {
+            return Err(ApiError::LevelRefused(why));
+        }
+        let up = (catalog.nodes.values()).filter(|n| n.state == NodeState::Active);
+        let up = up.count();
+        if replicas > current.replicas && up < replicas as usize {
+            return Err(ApiError::ClusterUnavailable(format!(
+                "{replicas} Replicas of each Shard need as many Nodes that are not draining: the cluster has {up}"
+            )));
+        }
+        Ok(Some(Change::AlterReplicas {
+            id: current.id,
+            replicas,
+            min_in_sync,
+        }))
     }
 
     /// The reconcile of a Collection that is hosted already: writes its field dictionary's

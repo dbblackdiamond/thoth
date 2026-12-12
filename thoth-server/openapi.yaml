@@ -107,7 +107,13 @@ paths:
         (`field_dropped`). A vector definition cannot be added to a field, changed or removed
         (`vector_fixed`): a new embedding goes in a new field. Documents already stored are
         not checked against the new declaration; the values that do not fit a new definition
-        are not indexed by it. An alter that changes nothing returns the Collection as it is.
+        are not indexed by it. `replicas` and `min_in_sync` are checked as a create checks
+        them, before anything changes: `replicas` 0 or a `min_in_sync` outside 1 to `replicas`
+        is refused (`invalid_request`), either changed below cluster level 0.0.4
+        (`level_refused`), and `replicas` raised past the Nodes that are not draining
+        (`cluster_unavailable`). Raised, the answer comes at once and the cluster then adds a
+        Replica to each Shard short of it; lowered, each Shard loses Secondary Replicas, never
+        its Primary Replica. An alter that changes nothing returns the Collection as it is.
       requestBody:
         required: true
         content:
@@ -658,6 +664,16 @@ components:
             Names of fields to drop. Dropping a field that was dropped already changes nothing.
           items:
             type: string
+        replicas:
+          type: integer
+          description: >
+            The Replicas of each Shard, as at creation; left as it is when absent. Above 1, or
+            changed, only at cluster level 0.0.4 or above.
+        min_in_sync:
+          type: integer
+          description: >
+            The In-sync set each Shard needs to take writes, 1 to `replicas`; left as it is
+            when absent.
     FieldDecl:
       type: object
       description: >
