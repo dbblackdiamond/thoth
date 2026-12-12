@@ -217,7 +217,9 @@ fn a_data_directory_of_before_keeps_its_collections_and_is_converted_once() {
     let catalog = coordinator.catalog();
     drop((coordinator, router));
     // What a Server of before left for the same Collections: no Raft state, and its catalog
-    // as a file, its CRC-32C on a line then its JSON.
+    // as a file, its CRC-32C on a line then its JSON. `raft-committed` is left: it names an
+    // entry of no log here, as after a join by a release that knew no such file, and the start
+    // applies no log through it (RG5).
     for name in ["node-id", "raft-log", "raft-snapshot"] {
         let _ = std::fs::remove_file(dir.path().join(name));
     }

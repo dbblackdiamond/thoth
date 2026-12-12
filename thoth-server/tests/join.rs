@@ -834,6 +834,8 @@ fn a_leader_cut_between_an_add_and_the_promotion_promotes_after_its_restart() {
         let [b, c] = [1, 2].map(|i| store(unsynced_fs(), dirs[i].path(), &network));
         let to = address(&a);
         b.join(&to).unwrap();
+        let before = a.snapshot();
+        assert_eq!((before.nodes.len(), voters_of(&before)), (2, 1), "{point}");
         // The Leader's next log writes: the change that adds C, then the promotion's first.
         fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 2);
         std::thread::scope(|s| {
@@ -843,18 +845,17 @@ fn a_leader_cut_between_an_add_and_the_promotion_promotes_after_its_restart() {
                 assert!(start.elapsed() < Duration::from_secs(10), "{point}");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            // Cut between the two: A applied the add, and only A votes.
-            let cut = a.snapshot();
-            assert_eq!((cut.nodes.len(), voters_of(&cut)), (3, 1), "{point}");
+            // Cut between the two: A applied the add, and only A votes. Not read on A: cut, it
+            // cannot make the Catalog it applied durable as read, and reads the one before (RG5).
             drop(a);
             let a = store(fault.recover(), dirs[0].path(), &network);
             joining
                 .join()
                 .unwrap()
                 .unwrap_or_else(|e| panic!("{point}: {e}"));
-            // The Leader after the restart promotes B and C, in one version.
+            // The Leader after the restart promotes B and C, in one version after the add.
             let catalog = settled(&[&a, &b, &c], 3);
-            assert_eq!(catalog.version, cut.version + 1, "{point}");
+            assert_eq!(catalog.version, before.version + 2, "{point}");
         });
     }
 }
@@ -942,23 +943,26 @@ fn a_leader_cut_between_the_voter_count_and_the_seats_seats_them_after_its_resta
         c.join(&to).unwrap();
         settled(&[&a, &b, &c], 3);
         a.set_voter_count(1).unwrap();
-        settled(&[&a, &b, &c], 1);
+        let before = settled(&[&a, &b, &c], 1);
         // The Leader's next log writes: the count, then the promotion's first.
         fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 2);
-        a.commit(Change::VoterCount(3)).unwrap();
+        // Answered, or not if A's power is cut before A reads the count (RG5).
+        if let Err(e) = a.commit(Change::VoterCount(3)) {
+            assert!(fault.crashed(), "{point}: {e}");
+        }
         let start = Instant::now();
         while !fault.crashed() {
             assert!(start.elapsed() < Duration::from_secs(10), "{point}");
             std::thread::sleep(Duration::from_millis(10));
         }
-        // Cut between the two: A applied the count, and only A votes.
-        let cut = a.snapshot();
-        assert_eq!((cut.voter_count, voters_of(&cut)), (3, 1), "{point}");
+        // Cut between the two: A applied the count, as its commit answered, and only A votes.
+        // Not read on A: cut, it cannot make the Catalog it applied durable as read, and reads
+        // the one before (RG5).
         drop(a);
         let a = store(fault.recover(), dirs[0].path(), &network);
-        // The Leader after the restart seats B and C, in one version.
+        // The Leader after the restart seats B and C, in one version after the count.
         let catalog = settled(&[&a, &b, &c], 3);
-        assert_eq!(catalog.version, cut.version + 1, "{point}");
+        assert_eq!(catalog.version, before.version + 2, "{point}");
     }
 }
 

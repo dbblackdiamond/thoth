@@ -64,12 +64,18 @@ openraft::declare_raft_types!(
 pub type Raft = openraft::Raft<Types, StateMachine>;
 /// A Node's id, its UUIDv7 as a number (`Uuid::as_u128`).
 pub type NodeId = u128;
-type LogId = LogIdOf<Types>;
+pub(crate) type LogId = LogIdOf<Types>;
 type Vote = VoteOf<Types>;
 type Entry = EntryOf<Types>;
 
 pub(crate) const LOG: &str = "raft-log";
 pub(crate) const SNAPSHOT: &str = "raft-snapshot";
+/// The entry the Catalog this Node reads was applied through, written durably before the Node
+/// reads it (`CatalogStore::snapshot`), so before it acts on it; a start applies the log through
+/// it again, a Leader heard or not, so a Node never starts on a Catalog older than one it acted
+/// on (`thoth-ng-6xc9.68`). A file of its own, not in `raft-log`: the Raft core writes that one,
+/// and a write more on its thread at each commit is a write more in a follower's answer.
+pub(crate) const COMMITTED: &str = "raft-committed";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -207,6 +213,8 @@ pub struct LogStore {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
     log: Arc<Mutex<Log>>,
+    /// What [`COMMITTED`] held at the open.
+    pub(crate) committed: Option<LogId>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -219,11 +227,17 @@ pub(crate) struct Log {
 impl LogStore {
     pub fn open(fs: Arc<dyn Fs>, dir: &Path) -> io::Result<Self> {
         fs.create_dir_all(dir).map_err(io)?;
-        let log = load(&*fs, dir, LOG)?.unwrap_or_default();
+        let log: Log = load(&*fs, dir, LOG)?.unwrap_or_default();
+        // Only an entry this log holds, or purged into its snapshot: a release that knew no
+        // `raft-committed` leaves it behind when it joins another group, naming none of its log.
+        let committed = load(&*fs, dir, COMMITTED)?.flatten().filter(|c: &LogId| {
+            log.purged >= Some(*c) || log.entries.get(&c.index).is_some_and(|e| e.log_id == *c)
+        });
         Ok(Self {
             fs,
             dir: dir.to_owned(),
             log: Arc::new(Mutex::new(log)),
+            committed,
         })
     }
 
@@ -270,6 +284,12 @@ impl openraft::storage::RaftLogStorage<Types> for LogStore {
 
     async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         self.change(|log| log.vote = Some(*vote))
+    }
+
+    /// [`COMMITTED`], which openraft applies the log through at its start: an entry applied, so
+    /// committed, which the log holds or its snapshot does. `save_committed` writes nothing.
+    async fn read_committed(&mut self) -> io::Result<Option<LogId>> {
+        Ok(self.committed)
     }
 
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types>) -> io::Result<()>
@@ -385,7 +405,8 @@ impl Applied {
 }
 
 /// The Catalog, applied from the log. Its state is in memory only: a restart takes it back to
-/// its snapshot in `raft-snapshot`, and openraft applies the log again from there. A data
+/// its snapshot in `raft-snapshot`, and openraft applies the log again from there, at once
+/// through the entry [`COMMITTED`] names, then on as a Leader tells it what is committed. A data
 /// directory converted from catalog files starts from a snapshot of none of the log
 /// (`Applied::last` is `None`).
 pub struct StateMachine {
@@ -1614,8 +1635,9 @@ pub fn down(raft: &Raft) -> Option<BTreeSet<NodeId>> {
 /// quorum goes on sending heartbeats to the Nodes it reaches until it steps down
 /// ([`QUORUM_LOST_AFTER`]), so a Node that is not such a majority with it cannot tell its
 /// heartbeats from a Leader's. A Node restarted has heard from no Leader, so the Catalog it
-/// starts on, which may be older than the one it applied before it stopped, is not current
-/// until one reaches it and it applied what that one says is committed.
+/// starts on, the one it read before it stopped ([`COMMITTED`]), which may lack what was
+/// committed since, is not current until one reaches it and it applied what that one says is
+/// committed.
 pub fn holds_current(m: &RaftMetrics<Types>, within: Duration) -> bool {
     let index = |l: Option<&LogId>| l.map(|l| l.index());
     if index(m.last_applied.as_ref()) < index(m.cluster_committed.as_ref()) {
