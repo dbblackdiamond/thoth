@@ -474,7 +474,10 @@ sections 6.8 and 6.10):
 When a pod's volume is gone for good (its disk, or its claim deleted):
 
 - **Its Shards' documents are gone.** They answer 503, and so does every search of their
-  Collections.
+  Collections. Not a Shard of a Collection of `replicas` 2 or more with a Replica in sync on
+  another Node: the Leader makes that one its Primary Replica, its reset is refused, and its
+  lost Replica is replaced as above (Replace a lost Replica). A Shard reset onto one Node is
+  given the other Replicas of its `replicas` by the Leader, on Nodes up that hold none of it.
 - **The StatefulSet starts the pod again** on a new, empty volume, at the same name. Its join is
   refused, 409 `join_refused` (the lost Node still holds the address), and it stays unready.
 - **If the voters left are a majority** (one lost of three), the cluster has a Leader. The lost

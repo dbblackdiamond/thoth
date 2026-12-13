@@ -8,7 +8,11 @@
 //! by the Leader and reached by no connection, or another Node answering at its address, as the
 //! promotion of a Move's copy tells a lost source (`aborts.rs`). A lost Node that returns on its data directory, placed nowhere, removes
 //! its Replica ([`Coordinator::retire`]). Unconfirmed, the call makes the same checks and stops
-//! before the change, answering what it would make.
+//! before the change, answering what it would make. Of a Collection of `replicas` above 1
+//! (`thoth-ng-6xc9.32`), a Shard whose In-sync set holds a Replica on a Node that is up is never
+//! reset: that Replica holds every write the Shard acknowledged, and a change of Primary
+//! Replica replaces a Primary Replica lost (`failover.rs`); a reset Shard holds one Replica,
+//! and the Leader adds the others (`resize.rs`).
 use super::dropping::remove_tree;
 use super::{lock, ApiError, Coordinator};
 use crate::catalog::{CatalogError, Change, Collection, CollectionState, NodeState, ShardRange};
@@ -39,7 +43,9 @@ impl Coordinator {
     /// a Shard with a Move listed, a draining Node, one the Leader counts down, and a Shard
     /// placed on a Node of the cluster that the Leader does not count down, or a connection to
     /// whose cluster address is made within [`crate::raft::ASK_WAIT`], over one made for the
-    /// ask, whether it answers or not, but for another Node answering there: its copy may live. 503, nothing changed, when no Leader
+    /// ask, whether it answers or not, but for another Node answering there: its copy may live,
+    /// one of the In-sync set of a Collection of `replicas` above 1 holding every write the
+    /// Shard acknowledged, as the refusal says. 503, nothing changed, when no Leader
     /// answers; when no Leader commits the change; and when `node` does not hold it within nine
     /// tenths of the request deadline, the Shard reset.
     pub async fn reset_shard(
@@ -79,7 +85,14 @@ impl Coordinator {
         }
         for &placed in &s.placement {
             if let Some(why) = self.runs(&catalog, &down, placed, identity).await {
-                return Err(refused(format!("Node {placed}, which holds it, {why}")));
+                // CL2: it holds every write the Shard acknowledged.
+                let kept = match c.replicas > 1 && s.in_sync.contains(&placed) {
+                    true => "; its Replica is in the In-sync set, holding every write the Shard acknowledged: a change of Primary Replica, never a reset, replaces a Primary Replica lost",
+                    false => "",
+                };
+                return Err(refused(format!(
+                    "Node {placed}, which holds it, {why}{kept}"
+                )));
             }
         }
         let reset = Reset {
@@ -120,19 +133,22 @@ impl Coordinator {
     }
 
     /// Clears the way for the Replica of Shard `s` of `c` this Node is about to open. A Shard the
-    /// Catalog places here as its Primary Replica, no Move listed, whose identity this Node
-    /// retired ([`Coordinator::retire`]) was reset onto it ([`Change::ResetShard`]): what the
-    /// retire left is not a Shard, so its files are removed, then its keyspaces and retired
-    /// mark, and it opens empty. Any other is left as it is: a retired one opens only once a
-    /// Move's import claims it. A cut leaves the identity retired, or its files gone too, and
-    /// the Node's next start goes on.
+    /// Catalog places here as its Primary Replica, no Move listed but one adding a Replica
+    /// elsewhere (the Leader's add, after a reset of a Shard of `replicas` above 1, may come
+    /// first: `thoth-ng-6xc9.32`), whose identity this Node retired ([`Coordinator::retire`])
+    /// was reset onto it ([`Change::ResetShard`]): what the retire left is not a Shard, so its
+    /// files are removed, then its keyspaces and retired mark, and it opens empty. Any other is
+    /// left as it is: a retired one opens only once a Move's import claims it. A cut leaves the
+    /// identity retired, or its files gone too, and the Node's next start goes on.
     pub(super) fn make_way(
         &self,
         c: &Collection,
         s: &ShardRange,
         identity: ShardIdentity,
     ) -> Result<(), String> {
-        let reset = s.primary_replica == Some(self.node_id()) && s.moving.is_none();
+        let primary = s.primary_replica == Some(self.node_id());
+        // An add copies from the Primary Replica, which imports nothing.
+        let reset = primary && s.moving.as_ref().is_none_or(|m| m.adds);
         let retired = self.engine.retired(identity).map_err(|e| e.to_string())?;
         if !reset || !retired {
             return Ok(());
