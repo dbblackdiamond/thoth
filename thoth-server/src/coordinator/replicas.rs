@@ -112,7 +112,8 @@ impl Followers {
     /// given `window` to hear it. A member is seen to leave only between two reads under one
     /// Primary term: a change of Primary Replica takes the old one out under the next, and the
     /// Replica named bounds the searches the deposed one serves by its own wait
-    /// (`Coordinator::hold_move`, RT2).
+    /// (`Coordinator::hold_move`, RT2), as a Move's destination bounds its fenced source's
+    /// (`ShardHost::writes_from`).
     ///
     /// [`route::current_window`]: super::route::current_window
     fn waits_on_left(

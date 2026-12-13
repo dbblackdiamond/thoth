@@ -56,8 +56,11 @@ pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
 /// it holds, as the Primary Replica, a lease from each (CL12), or its Node's Catalog is current
 /// (`thoth-ng-6xc9.95`): a change of Primary Replica its Node has not applied deposed it no
 /// sooner than either ends, as the Replica named waits out the lease it granted and a Catalog
-/// window past the change (`Coordinator::hold_move`). `current` is read only when contact is
-/// out.
+/// window past the change (`Coordinator::hold_move`). A Move's source that handed over
+/// ([`fenced`]) serves one only while its Node's Catalog is current, alone in its set too
+/// (`thoth-ng-6xc9.103`): its destination takes writes a Catalog window past the change
+/// (`ShardHost::writes_from`), by when the source's Node has applied it or its Catalog is current
+/// no more. `current` is read only when contact is out.
 pub(crate) fn refuses_searches(
     s: &ShardRange,
     node: Uuid,
@@ -74,10 +77,15 @@ pub(crate) fn refuses_searches(
                 .filter(|n| **n != node)
                 .map(|n| n.as_u128())
         };
-        // A Move's fenced source, or a Replica named waiting out its lease, holds none.
+        // A Move's fenced source, or a Replica named waiting out its lease, holds none; a fenced
+        // source alone in its set serves on its Catalog alone too (thoth-ng-6xc9.103).
         let primary = shard.shard.replica().role == ReplicaRole::PrimaryReplica;
-        let leased = others().next().is_none() || (primary && shard.shard.leased_by(others()));
-        let refused = "holding no lease from every other member of its In-sync set, its Node's Catalog not known current";
+        let (fenced, alone) = (fenced(shard, s.primary_term), others().next().is_none());
+        let leased = !fenced && (alone || (primary && shard.shard.leased_by(others())));
+        let refused = match fenced {
+            true => "handed over to its Move's destination, its Node's Catalog not known current",
+            false => "holding no lease from every other member of its In-sync set, its Node's Catalog not known current",
+        };
         return (!leased && !current()).then_some(refused);
     }
     if !shard.hears_primary() && !current() {

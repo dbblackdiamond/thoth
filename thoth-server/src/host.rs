@@ -6,7 +6,7 @@ use crate::coordinator::{REPLICA_INDEXING_LAG_SECONDS, SHARD_OPEN};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
@@ -41,6 +41,9 @@ pub struct ShardHost {
     /// As the Primary Replica, the Seq its committed Seq must reach before it answers gets
     /// ([`Self::gets_from`]).
     gets_from: AtomicU64,
+    /// As a Move's destination, the Primary term its hand-over took, the Catalog window it waits
+    /// before a write under it, and when that wait ends, once known ([`Self::writes_from`]).
+    handed_over: Mutex<Option<(u64, Duration, Option<Instant>)>>,
 }
 
 /// The `thoth_api_shard_open` series of the Shard `identity`.
@@ -166,6 +169,7 @@ impl ShardHost {
             in_touch_until: Mutex::new(None),
             indexing_lag: indexing_lag_gauges(identity),
             gets_from,
+            handed_over: Mutex::new(None),
         })
     }
 
@@ -179,6 +183,26 @@ impl ShardHost {
     /// Whether it has committed through the Seq it took the role at ([`Self::gets_from`]).
     pub(crate) fn committed_its_term(&self) -> bool {
         self.shard.committed_seq() >= self.gets_from.load(Ordering::Relaxed)
+    }
+
+    /// Made the Primary Replica under `primary_term` by a Move's hand-over, before any Catalog
+    /// names it so: it takes a write under that term only `window` past the first time it is
+    /// asked when ([`Self::writes_from`]), once a Catalog names it so (RT2, `thoth-ng-6xc9.103`).
+    pub(crate) fn handed_over(&self, primary_term: u64, window: Duration) {
+        *self.handed_over.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((primary_term, window, None));
+    }
+
+    /// When it takes writes, asked once its Node's Catalog names it the Primary Replica under the
+    /// Primary term it holds: a Move's destination under the one its hand-over took, the window
+    /// past the first ask ([`Self::handed_over`]), by when the fenced source's Node has applied
+    /// the change or its Catalog is current no more, so it serves no search missing the write;
+    /// `None` for any other.
+    pub(crate) fn writes_from(&self) -> Option<Instant> {
+        let mut handed_over = self.handed_over.lock().unwrap_or_else(|p| p.into_inner());
+        let (term, window, from) = handed_over.as_mut()?;
+        let named = *term == self.shard.replica().primary_term;
+        named.then(|| *from.get_or_insert_with(|| Instant::now() + *window))
     }
 
     /// Sets its Indexing lag series for the role it holds, the other role's at 0 (clustering
