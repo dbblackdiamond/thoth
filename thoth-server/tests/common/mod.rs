@@ -94,6 +94,36 @@ pub fn config(dir: &Path) -> Config {
     config
 }
 
+/// Drops `coordinator` once nothing else holds it, waiting at most `within`: whether it was
+/// dropped, its Shards and Raft group stopped. A test cluster stops each Node so before its data
+/// directory goes, else its background work fails on the files removed under it (thoth-ng-6xc9.101).
+pub fn stopped(mut coordinator: Arc<Coordinator>, within: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        match Arc::try_unwrap(coordinator) {
+            Ok(stopped) => {
+                drop(stopped);
+                return true;
+            }
+            Err(held) => coordinator = held,
+        }
+        if start.elapsed() > within {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// [`stopped`] for each of `nodes`, every other handle of theirs dropped first, within 60 s in
+/// all, failing nothing: a test cluster's teardown, which may run in a failure's unwind.
+pub fn stop_all(nodes: impl IntoIterator<Item = Arc<Coordinator>>) {
+    let nodes: Vec<_> = nodes.into_iter().collect();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for node in nodes {
+        stopped(node, deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -154,14 +184,22 @@ pub fn open(config: &Config) -> (Arc<Coordinator>, Router) {
         assert!(start.elapsed() < Duration::from_secs(120), "the Nodes join");
         std::thread::sleep(Duration::from_millis(10));
     }
-    // Dropped in order: the Nodes, then their directories.
-    let others = Arc::new((nodes[1..].to_vec(), dirs));
+    let others = Arc::new(Others(nodes[1..].to_vec(), dirs));
     let router = http::router(Arc::clone(&nodes[0])).layer(axum::Extension(others));
     let router = match replicas {
         true => router.layer(from_fn_with_state(Arc::clone(&nodes[0]), replicated)),
         false => router,
     };
     (Arc::clone(&nodes[0]), router)
+}
+
+/// The Nodes [`open`] starts besides the first, and their directories: the Nodes stopped first.
+struct Others(Vec<Arc<Coordinator>>, Vec<tempfile::TempDir>);
+
+impl Drop for Others {
+    fn drop(&mut self) {
+        stop_all(self.0.drain(..));
+    }
 }
 
 /// The Replicas of each Shard of a Collection created in a `*_replicas` binary, and its Nodes.

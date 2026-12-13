@@ -577,6 +577,14 @@ impl Run {
     }
 }
 
+impl Drop for Run {
+    /// Stops every Node before its directory goes, at a test's end or a failure's unwind.
+    fn drop(&mut self) {
+        (self.faults.iter()).for_each(|f| f.release());
+        stop_all(self.nodes.drain(..).map(|n| n.coordinator));
+    }
+}
+
 /// Puts `doc-{i}` through `api` under the Op id `w{i}`: the answer's status.
 fn put(api: &Router, i: u64) -> StatusCode {
     let (path, body, op) = (document(&format!("doc-{i}")), article(i), format!("w{i}"));

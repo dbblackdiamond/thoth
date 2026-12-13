@@ -82,7 +82,8 @@ fn node(
 }
 
 /// A cluster: its network, its Nodes' directories, and its Nodes, each over its own, its files
-/// through a [`FaultFs`] of its own, so that its power can be cut.
+/// through a [`FaultFs`] of its own, so that its power can be cut. Dropped, it stops its Nodes
+/// before their directories go.
 struct Cluster {
     network: Arc<InMemoryNetwork>,
     dirs: Vec<tempfile::TempDir>,
@@ -145,21 +146,10 @@ impl Cluster {
 
     /// Stops the Node at `at`, and returns once its Coordinator is dropped.
     fn stop(&mut self, at: usize) {
-        let Node {
-            mut coordinator,
-            api,
-            admin,
-        } = self.nodes.remove(at);
-        drop((api, admin));
-        let start = Instant::now();
-        loop {
-            match Arc::try_unwrap(coordinator) {
-                Ok(stopped) => return drop(stopped),
-                Err(held) => coordinator = held,
-            }
-            assert!(start.elapsed() < Duration::from_secs(60), "still held");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let node = self.nodes.remove(at);
+        drop((node.api, node.admin));
+        let dropped = stopped(node.coordinator, Duration::from_secs(60));
+        assert!(dropped, "still held");
     }
 
     /// Starts again the Node stopped at `at`, over the `at`th directory: [`Self::stop`] and
@@ -177,6 +167,13 @@ impl Cluster {
         self.faults[at] = Arc::new(FaultFs::new(durable));
         self.stop(at);
         self.start(at);
+    }
+}
+
+impl Drop for Cluster {
+    /// Stops every Node before `dirs` goes, at a test's end or a failure's unwind.
+    fn drop(&mut self) {
+        stop_all(self.nodes.drain(..).map(|n| n.coordinator));
     }
 }
 
@@ -1986,8 +1983,8 @@ struct Seen {
     /// Its log held the deposed Primary Replica's Batch at that Batch's Seq.
     holds_it: bool,
     /// How far its Segments, its visibility generation and its PK directory had gone, and
-    /// whether a get found the Batch's document.
-    derived: (u64, u64, u64, bool),
+    /// whether a get found the Batch's document, or how it failed.
+    derived: (u64, u64, u64, Result<bool, String>),
 }
 
 /// CL2, CL5, CL6 (thoth-ng-6xc9.8), `replicas` 3: the third Replica holds a Batch of the
@@ -2062,25 +2059,18 @@ fn a_replica_holding_a_deposed_primary_replica_s_batch_cuts_it_back_and_the_new_
                 if shard == identity && node == third {
                     let r = &third_replica.shard;
                     let at_b = r.ship_log(b.seq, 1).ok().and_then(|l| l.into_iter().next());
-                    // No file of an open Shard goes while a get reads it: the view's pin keeps
-                    // its Packs (M5), fjall a table or keyspace while a handle holds it. Its
-                    // NotFound came from `Cluster`, which drops `dirs` before `nodes`, at the
-                    // test's end or a failure's unwind, while this Node still asks: such an
-                    // ask is not looked at (thoth-ng-6xc9.97).
-                    if let (pin, Ok(got)) = (r.pin(), r.get(pk.as_bytes())) {
-                        let m = pin.manifest();
-                        let derived = m.derived_checkpoints.visibility_seq;
-                        looked.lock().unwrap().push(Seen {
-                            named: held,
-                            holds_it: at_b.as_ref() == Some(&b),
-                            derived: (
-                                m.segment_coverage(),
-                                derived,
-                                r.pk_directory_seq(),
-                                got.is_some(),
-                            ),
-                        });
-                    }
+                    // A get failing here fails the test: no file of an open Shard goes while
+                    // a get reads it (M5), and `Cluster` stops its Nodes before their
+                    // directories go (thoth-ng-6xc9.97, thoth-ng-6xc9.101).
+                    let (pin, got) = (r.pin(), r.get(pk.as_bytes()));
+                    let got = got.map(|g| g.is_some()).map_err(|e| e.to_string());
+                    let m = pin.manifest();
+                    let derived = m.derived_checkpoints.visibility_seq;
+                    looked.lock().unwrap().push(Seen {
+                        named: held,
+                        holds_it: at_b.as_ref() == Some(&b),
+                        derived: (m.segment_coverage(), derived, r.pk_directory_seq(), got),
+                    });
                 }
             }
             inner(request)
@@ -2113,8 +2103,9 @@ fn a_replica_holding_a_deposed_primary_replica_s_batch_cuts_it_back_and_the_new_
     );
     for s in &seen {
         assert!(!s.holds_it || s.named <= before, "{s:?}");
-        let (segments, visibility, pk, got) = s.derived;
+        let (segments, visibility, pk, got) = s.derived.clone();
         let consumed = segments.max(visibility).max(pk);
+        let got = got.unwrap_or_else(|e| panic!("the get failed: {e}: {s:?}"));
         assert!(!s.holds_it || (consumed <= before && !got), "{s:?}");
     }
 

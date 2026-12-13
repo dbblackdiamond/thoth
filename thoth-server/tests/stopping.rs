@@ -127,22 +127,11 @@ impl Cluster {
     /// Ends the Node at `at` as its process ends once stopped: its Shards closed, then its
     /// Coordinator dropped.
     fn exit(&mut self, at: usize) {
-        let Node {
-            mut coordinator,
-            api,
-            admin,
-        } = self.nodes.remove(at);
-        drop((api, admin));
-        coordinator.close();
-        let start = Instant::now();
-        loop {
-            match Arc::try_unwrap(coordinator) {
-                Ok(stopped) => return drop(stopped),
-                Err(held) => coordinator = held,
-            }
-            assert!(start.elapsed() < Duration::from_secs(60), "still held");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let node = self.nodes.remove(at);
+        drop((node.api, node.admin));
+        node.coordinator.close();
+        let dropped = stopped(node.coordinator, Duration::from_secs(60));
+        assert!(dropped, "still held");
     }
 
     /// Starts again the Node ended at `at`, over the `at`th directory.
@@ -150,6 +139,13 @@ impl Cluster {
         let fs = self.faults[at].clone();
         let up = node(fs, self.dirs[at].path(), &self.network, self.tune);
         self.nodes.insert(at, up);
+    }
+}
+
+impl Drop for Cluster {
+    /// Stops every Node before `dirs` goes, at a test's end or a failure's unwind.
+    fn drop(&mut self) {
+        stop_all(self.nodes.drain(..).map(|n| n.coordinator));
     }
 }
 
