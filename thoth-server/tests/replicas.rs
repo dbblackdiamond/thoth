@@ -3082,7 +3082,6 @@ fn a_secondary_replica_out_of_touch_serves_searches_while_its_catalog_is_current
 /// `server.replica_lag_timeout` after the loss to the change, at `primary_replica_timeout`:
 /// its Node's Catalog, current, stands for that contact.
 #[test]
-#[ignore = "thoth-ng-6xc9.98: at the change, a search whose Catalog is one version behind reads its own Replica, Misrouted, then the lost Primary Replica, unavailable, and answers 503 rather than routing again (Coordinator::rounds keeps the last error)"]
 fn searches_go_on_on_the_secondary_replica_from_the_loss_of_its_primary_replica_s_node_through_its_change(
 ) {
     let mut cluster = Cluster::of(3, no_change);

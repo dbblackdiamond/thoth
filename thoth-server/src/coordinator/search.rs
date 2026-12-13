@@ -264,12 +264,30 @@ type Search<'a> = (
     (Instant, Instant),
 );
 
-/// The Replicas a search read no Shard on, by their Shard's position, and those of them refused
-/// as past their freshness target, by their Indexing lag ([`Coordinator::search_replica`]).
+/// The Replicas a search read no Shard on, by their Shard's position, those of them refused as
+/// past their freshness target, by their Indexing lag ([`Coordinator::search_replica`]), and the
+/// newest Catalog version a member of each Shard refused it with as misrouted, by its position.
 type Tried<'a> = (
     &'a mut BTreeSet<(usize, Uuid)>,
     &'a mut BTreeMap<(usize, Uuid), u64>,
+    &'a mut BTreeMap<usize, u64>,
 );
+
+/// The answer of a search giving up its Shards `ats` while its clauses round has time, by
+/// `until`, when a member of one refused it as misrouted, `misrouted` naming the newest Catalog
+/// version each such Shard's did: `Misrouted` at the newest, so the search routes again on that
+/// Catalog rather than answer 503 or leave the Shard out because a later member was not reached
+/// (thoth-ng-6xc9.110).
+fn routed_again(
+    misrouted: &BTreeMap<usize, u64>,
+    ats: &[usize],
+    until: Instant,
+) -> Option<ApiError> {
+    let newest = ats.iter().filter_map(|at| misrouted.get(at)).max();
+    newest
+        .filter(|_| Instant::now() < until)
+        .map(|v| ApiError::Misrouted(*v))
+}
 
 /// The clause lists of a Shard a partial search left out: none.
 fn unanswered() -> ClauseLists {
@@ -628,15 +646,19 @@ impl Coordinator {
         search: Search<'_>,
     ) -> Result<SearchResults, ApiError> {
         let (codec, request, clauses, token, (clauses_until, until)) = search;
-        let (mut lost, mut tried, mut lagging) =
-            (BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
+        let (mut lost, mut tried, mut lagging, mut misrouted) = (
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         loop {
             let bounds = match lost.is_empty() {
                 true => (clauses_until, until),
                 false => (until, until),
             };
             let search = (codec, request, clauses, token, bounds);
-            let picked = (&mut tried, &mut lagging);
+            let picked = (&mut tried, &mut lagging, &mut misrouted);
             match self
                 .rounds_without(catalog, c, search, &lost, picked)
                 .await?
@@ -665,7 +687,7 @@ impl Coordinator {
         c: &Collection,
         (codec, request, clauses, token, (clauses_until, until)): Search<'_>,
         lost: &BTreeSet<usize>,
-        (tried, lagging): Tried<'_>,
+        (tried, lagging, misrouted): Tried<'_>,
     ) -> Result<Result<SearchResults, BTreeSet<usize>>, ApiError> {
         let (partial, n) = (request.allow_partial, c.shards.len());
         // The Node each Shard is read on, by its position, and whether past its freshness target.
@@ -683,8 +705,16 @@ impl Coordinator {
             })
             .collect();
         let ats: Vec<usize> = (0..n).filter(|at| !lost.contains(at)).collect();
+        let none: Vec<usize> = ats
+            .iter()
+            .copied()
+            .filter(|at| read[*at].is_none())
+            .collect();
+        if let Some(e) = routed_again(misrouted, &none, clauses_until) {
+            return Err(e);
+        }
         // Named, with why, rather than the bare 503 of a Collection of one Replica.
-        let none = ats.iter().find(|at| read[**at].is_none());
+        let none = none.first();
         if let Some(&at) = none.filter(|_| !partial && c.replicas > 1) {
             return Err(self.unserved(c, at, tried, lagging));
         }
@@ -711,7 +741,8 @@ impl Coordinator {
         let mut failing = vec![false; n];
         // A Shard whose Replica is not reached, refuses it or fails is sent on to another of its
         // in-sync Replicas while one is left and the round has time (clustering design section
-        // 9.4); a Shard that answered is sent nowhere again.
+        // 9.4); a Shard that answered is sent nowhere again. One that a member refused as
+        // misrouted, with none left, routes the search again ([`routed_again`]).
         loop {
             let ours: Vec<Arc<ShardHost>> = match route.first() {
                 Some((None, ats)) => (ats.iter())
@@ -773,6 +804,10 @@ impl Coordinator {
                             | ApiError::Misrouted(_)
                             | ApiError::PastFreshnessTarget(_))
                     );
+                    if let Err(ApiError::Misrouted(version)) = &searched {
+                        let newest = misrouted.entry(at).or_default();
+                        *newest = (*newest).max(*version);
+                    }
                     if let (true, Some(on)) = (elsewhere, read[at]) {
                         tried.insert((at, on));
                         if let Err(ApiError::PastFreshnessTarget(lag)) = &searched {
@@ -790,13 +825,14 @@ impl Coordinator {
                             continue;
                         }
                     }
-                    let searched = match searched {
-                        Err(ApiError::ShardUnavailable | ApiError::PastFreshnessTarget(_))
+                    let searched = match (searched, routed_again(misrouted, &[at], clauses_until)) {
+                        (Err(_), Some(e)) if elsewhere => Err(e),
+                        (Err(ApiError::ShardUnavailable | ApiError::PastFreshnessTarget(_)), _)
                             if !partial && c.replicas > 1 =>
                         {
                             Err(self.unserved(c, at, tried, lagging))
                         }
-                        searched => searched,
+                        (searched, _) => searched,
                     };
                     if let Some(searched) = kept(&mut left_out, &[at], searched)? {
                         (views[at], lists[at]) = searched;
