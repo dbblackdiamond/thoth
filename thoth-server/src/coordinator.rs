@@ -23,6 +23,7 @@ use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Ack, Engine, LogError, Revision, ShardIdentity, RESERVED_OP_ID_PREFIX};
+use thoth_engine::manifest::ReplicaRole;
 use thoth_engine::schema::IndexState;
 use thoth_engine::search::IndexDefinition;
 use thoth_format::limits::{
@@ -1322,6 +1323,7 @@ impl Coordinator {
         let fields =
             fields.and_then(|fields| (self.local_dictionary(c, &fields)).map(|ids| (fields, ids)));
         let mut shards = hosted.map(|h| h.shards.clone()).unwrap_or_default();
+        let window = route::current_window(&self.catalog, self.server.replica_lag_timeout);
         for (at, range) in placed {
             let identity = c.identity(at);
             let opened = match &fields {
@@ -1339,7 +1341,15 @@ impl Coordinator {
                 }),
             };
             match opened {
-                Ok(host) => shards.push(Arc::new(host)),
+                Ok(host) => {
+                    // Its hand-over may have named it within a window before it stopped, its
+                    // fenced source serving still (RT2, thoth-ng-6xc9.107): term 0 had none.
+                    let held = host.shard.replica();
+                    if held.role == ReplicaRole::PrimaryReplica && held.primary_term > 0 {
+                        host.handed_over(held.primary_term, window);
+                    }
+                    shards.push(Arc::new(host))
+                }
                 Err(cause) => {
                     crate::host::shard_open_gauge(identity).set(0.0);
                     tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard did not open");

@@ -217,7 +217,9 @@ impl Coordinator {
     /// Move's copy of a Shard of more than one Replica, not promoted, is a Secondary Replica
     /// under the outside commit: it commits only what its source committed, which the In-sync set
     /// holds (CL6, `catch_up.rs`). A Replica made the Primary Replica answers gets only once it
-    /// commits its Primary term marker (`ShardHost::gets_from`).
+    /// commits its Primary term marker (`ShardHost::gets_from`). A Replica named the Primary
+    /// Replica under the Primary term it holds starts here the window its hand-over or its reopen
+    /// left it to wait before a write (`ShardHost::writes_from`, `thoth-ng-6xc9.107`).
     ///
     /// shortcut: every change on this Node waits out a promotion's lease with it; take the
     /// wait off the reconcile if a Node's other Shards must follow changes meanwhile.
@@ -274,6 +276,10 @@ impl Coordinator {
             if replica.role == ReplicaRole::PrimaryReplica && new_term {
                 host.gets_from(through);
             }
+        }
+        // Read named so: a hand-over's or a reopen's window runs from here (`writes_from`).
+        if holds_primary(s, here) && s.primary_term == shard.replica().primary_term {
+            host.writes_from();
         }
         let holder = moving.map(Move::holder);
         let mut holders: BTreeSet<String> = holder.iter().cloned().collect();
