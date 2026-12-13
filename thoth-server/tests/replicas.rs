@@ -2439,16 +2439,16 @@ impl Drop for Released {
 }
 
 /// CL4 (thoth-ng-6xc9.49): a Primary Replica whose writer stalls on a Node that is up, its disk
-/// hung under a write, is replaced within `server.primary_replica_timeout` by the in-sync
-/// Replica, under the next Primary term, by one change its own Node makes and counts with its
-/// cause; that Node stays in the cluster and routes writes to the new one. No acknowledged write
-/// is lost. Its disk back, the stuck Replica follows the new Primary Replica as a Secondary
+/// hung under a write, is replaced `server.primary_replica_timeout` after its last step by the
+/// in-sync Replica, under the next Primary term, by one change its own Node makes and counts
+/// with its cause; that Node stays in the cluster and routes writes to the new one. No
+/// acknowledged write is lost. Its disk back, the stuck Replica follows the new Primary Replica as a Secondary
 /// Replica, cuts back the write it took, never acknowledged, and enters the In-sync set again;
 /// no change of Primary Replica follows.
 #[test]
 fn a_primary_replica_whose_writer_stalls_on_a_node_that_is_up_is_replaced_and_follows_once_it_answers(
 ) {
-    // The default timeout: a probe waits half of it, and at 5 s a loaded machine's writer,
+    // The default timeout: at 5 s, when a probe waited half of it, a loaded machine's writer,
     // slow but not stuck, outlasted the probe's 2.5 s and was replaced before the stall, while
     // the look and the change outlasted the 2.5 s left after it. A request deadline of 5 s, as
     // one of 2 s ran out on writes routed to the new Primary Replica (thoth-ng-6xc9.98).
@@ -2480,10 +2480,11 @@ fn a_primary_replica_whose_writer_stalls_on_a_node_that_is_up_is_replaced_and_fo
     let replaced = named_past(&cluster, 1, at, s.primary_term);
     let named_in = stalled.elapsed();
     println!("another Primary Replica named {named_in:?} after the writer stalled");
-    // Within the timeout, but for a loaded machine's slack: its look and change took 5.1 s
-    // past the probe's half of it (thoth-ng-6xc9.98).
-    let slack = Duration::from_secs(5);
-    assert!(named_in < timeout + slack, "{named_in:?}");
+    // The timeout past the writer's last step and a look's period (1 s), but for a loaded
+    // machine's slack: its look and change took 5.1 s past the stall's detection
+    // (thoth-ng-6xc9.98, thoth-ng-6xc9.99).
+    let (slack, seen) = (Duration::from_secs(5), timeout + Duration::from_secs(1));
+    assert!(named_in < seen + slack, "{named_in:?}");
     assert_eq!(replaced.primary_replica, Some(new));
     assert_eq!(replaced.primary_term, s.primary_term + 1);
     assert_eq!(replaced.in_sync, BTreeSet::from([new]));
@@ -2503,7 +2504,7 @@ fn a_primary_replica_whose_writer_stalls_on_a_node_that_is_up_is_replaced_and_fo
         }
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
         assert_eq!(headers["retry-after"], "1");
-        assert!(stalled.elapsed() < timeout + 2 * slack, "{answer}");
+        assert!(stalled.elapsed() < seen + 2 * slack, "{answer}");
     }
     println!(
         "writes taken again {:?} after the writer stalled",

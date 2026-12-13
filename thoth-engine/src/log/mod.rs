@@ -322,6 +322,9 @@ pub(crate) struct Shared {
     /// One lock per vector Index definition, held across a Codebook install and the staging
     /// sweep at open, by every handle of this Shard.
     install_locks: Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
+    /// When the writer last finished a step, if it is not waiting for a message
+    /// ([`Shard::since_writer_progress`]).
+    writer_progress: Mutex<Option<Instant>>,
 }
 
 impl Drop for Shared {
@@ -339,6 +342,13 @@ impl Shared {
             .current()
             .map(|m| m.replica)
             .unwrap_or_default()
+    }
+
+    /// The writer finished a step, `busy` if it goes on to another and not if it waits for a
+    /// message ([`Shard::since_writer_progress`]).
+    fn writer_progressed(&self, busy: bool) {
+        let mut progress = (self.writer_progress.lock()).unwrap_or_else(|p| p.into_inner());
+        *progress = busy.then(Instant::now);
     }
 
     /// Refuses an append on a Replica that is not its Shard's Primary Replica (CL7).
@@ -1153,6 +1163,7 @@ impl Shard {
             clock,
             engine: Arc::clone(&engine),
             install_locks: Mutex::default(),
+            writer_progress: Mutex::default(),
         });
         ops::catch_up(
             &shared,
@@ -1553,13 +1564,25 @@ impl Shard {
     }
 
     /// Answers at the writer's next turn, behind the Batches queued to it before, but not behind
-    /// those the Ingest throttle or the budgets hold, nor those held for an outside commit: a
-    /// writer that does not answer is stuck, on a disk that hangs or a frozen thread, and its
-    /// Node replaces it as the Primary Replica (clustering design section 9.3).
-    /// `AppendError::Failed` if the writer failed.
+    /// those the Ingest throttle or the budgets hold, nor those held for an outside commit:
+    /// `AppendError::Failed` if the writer failed, and its Node replaces it as the Primary
+    /// Replica (clustering design section 9.3). A writer slow to answer may be busy, not stuck:
+    /// [`Self::since_writer_progress`] tells.
     pub async fn probe_writer(&self) -> Result<(), AppendError> {
         // A commit through Seq 0 commits nothing.
         self.commit_through(0).await.map(drop)
+    }
+
+    /// How long the writer has gone without finishing a step: a group's appends, its sync, the
+    /// directories' record of it, a message served, or one call of its maintenance (a rotation,
+    /// a seal waited for, a memtable rotated, a GC, a sweep). Zero while it waits for a
+    /// message. A writer finishing steps, however slowly, is making progress; one held in a
+    /// step, on a disk that hangs or a frozen thread, is stuck, and its Node replaces it as the
+    /// Primary Replica once this reaches `server.primary_replica_timeout` (clustering design
+    /// section 9.3).
+    pub fn since_writer_progress(&self) -> Duration {
+        let progress = (self.shared.writer_progress.lock()).unwrap_or_else(|p| p.into_inner());
+        progress.map_or(Duration::ZERO, |at| at.elapsed())
     }
 
     /// Cuts this Secondary Replica's log back to Seq `through`, the end of a Batch at or past
