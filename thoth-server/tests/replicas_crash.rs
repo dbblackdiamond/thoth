@@ -34,7 +34,7 @@ use thoth_engine::fs::{FaultFs, Fs};
 use thoth_engine::manifest::ReplicaRole;
 use thoth_server::catalog::ShardRange;
 use thoth_server::config::Config;
-use thoth_server::coordinator::Coordinator;
+use thoth_server::coordinator::{ApiError, Coordinator};
 use thoth_server::host::ShardHost;
 use thoth_server::transport::{Faults, InMemoryNetwork};
 use uuid::Uuid;
@@ -134,6 +134,28 @@ struct Run {
     versions: Vec<u64>,
 }
 
+/// `call`'s answer, an idempotent change, made again while the cluster knows no Leader or its
+/// Leader changed under it, as during an election the joins of a loaded machine set off
+/// (thoth-ng-6xc9.98), for up to a minute.
+async fn led<T, F: std::future::Future<Output = Result<T, ApiError>>>(
+    mut call: impl FnMut() -> F,
+) -> T {
+    let start = Instant::now();
+    let electing = |why: &str| {
+        why.contains("no Leader is known") || why.contains("discarded on leader change")
+    };
+    loop {
+        match call().await {
+            Err(ApiError::ClusterUnavailable(why))
+                if electing(&why) && start.elapsed() < Duration::from_secs(60) =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            answer => return answer.unwrap(),
+        }
+    }
+}
+
 impl Run {
     /// `n` Nodes, the first the Leader, the one voter and draining, and `articles` created on
     /// one Shard of two Replicas, each on another Node, which hold [`BEFORE`] documents, in sync.
@@ -153,8 +175,8 @@ impl Run {
                 n.coordinator.join(leader.to_string()).await.unwrap();
             }
             let l = &nodes[0].coordinator;
-            l.set_voter_count(1).await.unwrap();
-            l.drain(leader, true).await.unwrap();
+            led(|| l.set_voter_count(1)).await;
+            led(|| l.drain(leader, true)).await;
         });
         let mut run = Self {
             nodes,
@@ -829,6 +851,11 @@ fn cut_at_each_step(name: &str, (op, n): (Op, usize)) {
                     });
                     let (role, point, nth) = (ROLES[cut.role], &cut.point, cut.nth);
                     run.what = format!("{name}, {role} cut at {point} #{nth}, after {}", run.what);
+                    // A loaded machine's spurious change of Primary Replica since the last
+                    // operation settled leaves the Replica it replaced out of the In-sync set,
+                    // none to name if the new one is lost: it settles again first, its cut
+                    // disarmed (thoth-ng-6xc9.98).
+                    run.until("the Shard settles before the operation", Run::settled);
                     run.cut = Some(cut.clone());
                     op(run);
                     if !run.restarted {
