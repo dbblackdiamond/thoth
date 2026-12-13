@@ -41,8 +41,9 @@ pub struct ShardHost {
     /// As the Primary Replica, the Seq its committed Seq must reach before it answers gets
     /// ([`Self::gets_from`]).
     gets_from: AtomicU64,
-    /// As a Move's destination, the Primary term its hand-over took, the Catalog window it waits
-    /// before a write under it, and when that wait ends, once known ([`Self::writes_from`]).
+    /// As a Move's destination, the Primary term its hand-over took, or as a Replica reopened as
+    /// the Primary Replica, the one it holds; the Catalog window it waits before a write under
+    /// it, and when that wait ends, once known ([`Self::writes_from`]).
     handed_over: Mutex<Option<(u64, Duration, Option<Instant>)>>,
 }
 
@@ -186,18 +187,20 @@ impl ShardHost {
     }
 
     /// Made the Primary Replica under `primary_term` by a Move's hand-over, before any Catalog
-    /// names it so: it takes a write under that term only `window` past the first time it is
-    /// asked when ([`Self::writes_from`]), once a Catalog names it so (RT2, `thoth-ng-6xc9.103`).
+    /// names it so, or reopened as the Primary Replica under it: it takes a write under that term
+    /// only `window` past the first time it is asked when ([`Self::writes_from`]), once a Catalog
+    /// names it so (RT2, `thoth-ng-6xc9.103`, `thoth-ng-6xc9.107`).
     pub(crate) fn handed_over(&self, primary_term: u64, window: Duration) {
         *self.handed_over.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((primary_term, window, None));
     }
 
     /// When it takes writes, asked once its Node's Catalog names it the Primary Replica under the
-    /// Primary term it holds: a Move's destination under the one its hand-over took, the window
-    /// past the first ask ([`Self::handed_over`]), by when the fenced source's Node has applied
-    /// the change or its Catalog is current no more, so it serves no search missing the write;
-    /// `None` for any other.
+    /// Primary term it holds, by a write or by the reconcile that reads it so: a Move's
+    /// destination under the one its hand-over took, or a Replica reopened as the Primary Replica
+    /// under the one it holds, the window past the first ask ([`Self::handed_over`]), by when the
+    /// fenced source's Node has applied the change or its Catalog is current no more, so it serves
+    /// no search missing the write; `None` for any other.
     pub(crate) fn writes_from(&self) -> Option<Instant> {
         let mut handed_over = self.handed_over.lock().unwrap_or_else(|p| p.into_inner());
         let (term, window, from) = handed_over.as_mut()?;
