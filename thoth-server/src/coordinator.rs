@@ -445,6 +445,9 @@ pub struct Coordinator {
     /// What each Secondary Replica of a Primary Replica here last told it, by Shard
     /// (`replicas.rs`).
     followers: Mutex<HashMap<ShardIdentity, replicas::Followers>>,
+    /// The changes of role the reconcile left to a thread of their own, by Shard, one at a time
+    /// ([`Coordinator::run_roles`]).
+    roles: Mutex<HashMap<ShardIdentity, moves::Aside>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -704,6 +707,7 @@ impl Coordinator {
             pins: Mutex::default(),
             secondaries: Mutex::default(),
             followers: Mutex::default(),
+            roles: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             replacing: Mutex::default(),
@@ -818,6 +822,7 @@ impl Coordinator {
                             }
                             this.run_moves();
                             this.run_replicas();
+                            this.run_roles();
                         }
                         change.is_some()
                     };

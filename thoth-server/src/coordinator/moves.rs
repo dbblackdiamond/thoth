@@ -15,7 +15,7 @@ use crate::catalog::{
 use crate::host::ShardHost;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
@@ -180,18 +180,44 @@ impl Coordinator {
             let Some(s) = c.shards.iter().find(|s| s.shard_id == shard_id) else {
                 continue;
             };
-            let Err(cause) = self.hold_move((c, s), shard) else {
-                continue;
-            };
-            tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard_id, cause, "the Shard is not held as its Move asks");
-            shard.not_open();
-            lock(&self.not_open).push(NotOpen {
-                collection: c.name.clone(),
-                collection_id: c.id,
-                shard: shard_id,
-                cause,
-            });
+            if let Err(cause) = self.hold_move((c, s), shard) {
+                self.not_held(c, shard, cause);
+            }
         }
+    }
+
+    /// `shard`, of `c`, stops serving until the next start: it is not held as its Catalog asks,
+    /// for `cause`.
+    fn not_held(&self, c: &Collection, shard: &ShardHost, cause: String) {
+        let shard_id = shard.identity.shard_id;
+        tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard_id, cause, "the Shard is not held as its Move asks");
+        shard.not_open();
+        lock(&self.not_open).push(NotOpen {
+            collection: c.name.clone(),
+            collection_id: c.id,
+            shard: shard_id,
+            cause,
+        });
+    }
+
+    /// Starts a thread for each change of role [`Self::hold_move`] left due ([`change_role`]).
+    /// Run under `changes`.
+    pub(super) fn run_roles(self: &Arc<Self>) {
+        lock(&self.roles).retain(|_, aside| {
+            let Aside::Due(host, replica, until) = aside else {
+                return true;
+            };
+            // Retired meanwhile: nothing to change.
+            let Some(host) = host.upgrade() else {
+                return false;
+            };
+            let (this, replica, until) = (Arc::clone(self), *replica, *until);
+            let task = std::thread::Builder::new().name("thoth-role".into());
+            let change = move || change_role(this, host, (replica, until));
+            task.spawn(change).expect("a thread for a change of role");
+            *aside = Aside::Running(replica);
+            true
+        });
     }
 
     /// Holds `shard`, the Replica here of Shard `s`, as `s`'s Move asks. A Move from here takes
@@ -213,22 +239,36 @@ impl Coordinator {
     /// Catalog names the Primary Replica takes the role only once the lease it last granted has
     /// run out, its length and the drift bound past it (CL12), and a Catalog window
     /// (`route::current_window`) past the reconcile's read of the change, by when the Replica
-    /// deposed serves searches no more (RT2, `thoth-ng-6xc9.95`): the reconcile waits for both. A
+    /// deposed serves searches no more (RT2, `thoth-ng-6xc9.95`): both waited on a thread of its
+    /// own ([`change_role`], `thoth-ng-6xc9.46`), its pins held meanwhile, then the reconcile
+    /// that thread runs takes the role if the Catalog still names it so. A Primary Replica the
+    /// Catalog deposes becomes a Secondary Replica on a thread of its own too, its writer, and
+    /// its disk, maybe stuck (`thoth-ng-6xc9.57`): the Shard is left to it until it ends. So no
+    /// change of role that may wait holds the reconcile, which follows the Catalog for the Node's
+    /// other Shards meanwhile; one change of role at a time runs for a Shard. A
     /// Move's copy of a Shard of more than one Replica, not promoted, is a Secondary Replica
     /// under the outside commit: it commits only what its source committed, which the In-sync set
     /// holds (CL6, `catch_up.rs`). A Replica made the Primary Replica answers gets only once it
     /// commits its Primary term marker (`ShardHost::gets_from`). A Replica named the Primary
     /// Replica under the Primary term it holds starts here the window its hand-over or its reopen
     /// left it to wait before a write (`ShardHost::writes_from`, `thoth-ng-6xc9.107`).
-    ///
-    /// shortcut: every change on this Node waits out a promotion's lease with it; take the
-    /// wait off the reconcile if a Node's other Shards must follow changes meanwhile.
     fn hold_move(
         &self,
         (c, s): (&Collection, &ShardRange),
-        host: &ShardHost,
+        host: &Arc<ShardHost>,
     ) -> Result<(), String> {
         let (identity, shard) = (host.identity, &host.shard);
+        let (waited, under_way) = {
+            let mut roles = lock(&self.roles);
+            if let Some(Aside::Waited(_)) = roles.get(&identity) {
+                (roles.remove(&identity).map(|a| a.replica()), None)
+            } else {
+                (None, roles.get(&identity).map(Aside::replica))
+            }
+        };
+        if under_way.is_some_and(|r| r.role == ReplicaRole::SecondaryReplica) {
+            return Ok(());
+        }
         let here = self.node_id();
         self.admitted_no_longer(identity, s);
         let moving = s.moving.as_ref().filter(|m| m.source == here);
@@ -252,19 +292,38 @@ impl Coordinator {
                 ReplicaRole::PrimaryReplica => self.commits_outside(identity, (c, s)),
             },
         });
-        if let Some(replica) = replica.filter(|r| *r != held) {
-            // A Secondary Replica named the Primary Replica first waits out the lease it may
-            // have granted the one before, which may still answer gets (CL12, `leases.rs`).
-            let named = (held.role, replica.role)
-                == (ReplicaRole::SecondaryReplica, ReplicaRole::PrimaryReplica);
-            if named && c.replicas > 1 {
-                // And a Catalog window past the change: the Replica deposed serves searches until
-                // its Node applies it, heard of from the same Leader (thoth-ng-6xc9.95).
+        let replica = replica.filter(|r| *r != held);
+        // A Secondary Replica named the Primary Replica first waits out the lease it may have
+        // granted the one before, which may still answer gets (CL12, `leases.rs`).
+        let named = |r: &ReplicaState| {
+            (held.role, r.role) == (ReplicaRole::SecondaryReplica, ReplicaRole::PrimaryReplica)
+                && c.replicas > 1
+        };
+        // Another named under a later Primary term. A Replica opened fresh holds the Primary role
+        // under the Catalog's Primary term, and becomes a Secondary Replica here at once.
+        let deposed = |r: &ReplicaState| {
+            (held.role, r.role) == (ReplicaRole::PrimaryReplica, ReplicaRole::SecondaryReplica)
+                && r.primary_term > held.primary_term
+        };
+        // Waited out under this Primary term, whatever its commit mode now.
+        let term = |r: Option<ReplicaState>| r.map(|r| (r.role, r.primary_term));
+        let aside = replica.filter(|r| (named(r) && term(waited) != term(Some(*r))) || deposed(r));
+        if let Some(replica) = aside {
+            if under_way.is_none() {
+                // And a Catalog window past the change: the Replica deposed serves searches
+                // until its Node applies it, heard of from the same Leader (thoth-ng-6xc9.95).
                 let window = current_window(&self.catalog, self.server.replica_lag_timeout);
                 let until = self.clock.monotonic_ms() + window.as_millis() as u64;
-                shard.wait_out_lease(self.server.replica_lease + self.server.replica_lease_drift);
-                let left = until.saturating_sub(self.clock.monotonic_ms());
-                std::thread::sleep(Duration::from_millis(left));
+                let until = named(&replica).then_some(until);
+                let due = Aside::Due(Arc::downgrade(host), replica, until);
+                lock(&self.roles).insert(identity, due);
+            }
+            // Its writer, and its disk, may be stuck: its pins wait for the change too.
+            if deposed(&replica) {
+                return Ok(());
+            }
+        } else if let Some(replica) = replica {
+            if named(&replica) {
                 // What Secondary Replicas told it as a Primary Replica before is stale: its
                 // commit waits for each member to ask it again (CL2).
                 lock(&self.followers).remove(&identity);
@@ -304,6 +363,79 @@ impl Coordinator {
             }
         }
         Ok(())
+    }
+}
+
+/// A change of role of a Replica here that [`Coordinator::hold_move`] leaves to a thread of its
+/// own, as it may wait ([`change_role`]).
+#[derive(Debug)]
+pub(super) enum Aside {
+    /// To start on the Replica here: a deposed Primary Replica made a Secondary Replica, or a
+    /// Secondary Replica named the Primary Replica, its Catalog window ending at the time, by the
+    /// Coordinator's clock.
+    Due(Weak<ShardHost>, ReplicaState, Option<u64>),
+    Running(ReplicaState),
+    /// A promotion whose waits are over: the reconcile makes it, if the Catalog still asks it.
+    Waited(ReplicaState),
+}
+
+impl Aside {
+    fn replica(&self) -> ReplicaState {
+        match self {
+            Self::Due(_, r, _) | Self::Running(r) | Self::Waited(r) => *r,
+        }
+    }
+}
+
+/// The change of role to `replica` of `host`, off the reconcile: a promotion waits out the lease
+/// its Replica granted and its Catalog window, to `until` by the Coordinator's clock; a demotion
+/// waits for the writer, which may be stuck (`thoth-ng-6xc9.57`). Neither holds `changes`
+/// meanwhile, so the Node follows its Catalog; both hold the Coordinator, as the reconcile did,
+/// so a Node's stop waits for them, the Shard closed only once nothing holds it. Then, under
+/// `changes`, a promotion is left to the reconcile, and the Shard is held again as the Catalog
+/// says now ([`Coordinator::reconcile`]): only the reconcile changes a Replica's role while its
+/// Catalog may have moved on. A demotion that failed stops the Shard serving, as the
+/// reconcile's would. Its Replica refused writes and gets meanwhile, as its Catalog's route
+/// (RT1, CL12).
+fn change_role(
+    this: Arc<Coordinator>,
+    host: Arc<ShardHost>,
+    (replica, until): (ReplicaState, Option<u64>),
+) {
+    let identity = host.identity;
+    let set = match until {
+        Some(until) => {
+            let lease = this.server.replica_lease + this.server.replica_lease_drift;
+            host.shard.wait_out_lease(lease);
+            let left = until.saturating_sub(this.clock.monotonic_ms());
+            std::thread::sleep(Duration::from_millis(left));
+            None
+        }
+        None => Some(block_on(host.shard.set_replica(replica))),
+    };
+    // Let go before `changes`: a retire under it waits for the Shard's last holder.
+    let host = {
+        let held = Arc::downgrade(&host);
+        drop(host);
+        held
+    };
+    let _change = lock(&this.changes);
+    let hosted =
+        (this.service.shard(identity).ok()).filter(|h| std::ptr::eq(Arc::as_ptr(h), host.as_ptr()));
+    match set {
+        None if hosted.is_some() => lock(&this.roles).insert(identity, Aside::Waited(replica)),
+        _ => lock(&this.roles).remove(&identity),
+    };
+    let catalog = this.catalog.snapshot();
+    let Some((c, _)) = super::locate(&catalog, identity) else {
+        return;
+    };
+    if let (Some(Err(e)), Some(hosted)) = (set, hosted) {
+        this.not_held(c, &hosted, format!("making it a {:?}: {e}", replica.role));
+    }
+    if this.stopping().is_none() && lock(&this.not_open).is_empty() {
+        this.reconcile(c);
+        this.run_roles();
     }
 }
 

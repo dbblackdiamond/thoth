@@ -73,7 +73,9 @@ type Seen = BTreeMap<u64, (Option<u64>, Instant)>;
 
 impl Coordinator {
     /// Abandons Move `move_id` (`DELETE /cluster/moves/{id}`) and returns once its source holds
-    /// the abort: the Shard's writes taken, the Move's pin released. 404 for a Move this
+    /// the abort: the Shard's writes taken, or, by a source fenced of a Collection of more than
+    /// one Replica, taken once it has waited out its lease (`hold_move`), the Move's pin
+    /// released. 404 for a Move this
     /// Node's Catalog does not list; [`ApiError::MoveRefused`] for one handed over, which only
     /// finishes; 503 when no Leader commits the change, or the source does not report it within
     /// nine tenths of the request deadline, the Move abandoned.
@@ -115,9 +117,11 @@ impl Coordinator {
     /// (`POST /cluster/moves/{id}/promote`, clustering design section 13.3), and returns the Seq
     /// its destination held, every write the source acknowledged through it kept and every one
     /// past it lost, and when the destination last appended a part of the log, once the
-    /// destination holds the promotion. Unless `confirm`, it makes every check below and asks
-    /// the destination alike, then stops before the change: the same refusal, or what the
-    /// promotion would keep, nothing changed. 404 for a Move this Node's Catalog does not list;
+    /// destination holds the promotion: a copy of a Shard of more than one Replica takes writes
+    /// once it has waited out its lease then (`hold_move`). Unless `confirm`, it makes every
+    /// check below and asks the destination alike, then stops before the change: the same
+    /// refusal, or what the promotion would keep, nothing changed. 404 for a Move this Node's
+    /// Catalog does not list;
     /// [`ApiError::MoveRefused`], nothing changed, for one not at its catch-up, and for one whose
     /// source the Catalog lists and the Leader does not count down, or a connection to whose
     /// cluster address is made within [`raft::ASK_WAIT`], over one made for the ask, whether it
