@@ -20,15 +20,17 @@
 //! its Replica and removes its keyspaces and files, as a drop does ([`Coordinator::retire`]).
 //! Meanwhile a write or a get routed to the source is refused there and held by the Coordinator
 //! that routed it until its Catalog names the destination ([`Coordinator::served`]): the
-//! Shard's writes wait for the tail and one Catalog change. Searches go on, on the source until
-//! the hand-over's change, then on the destination.
+//! Shard's writes wait for the tail and one Catalog change, then a Catalog window at the
+//! destination (`ShardHost::writes_from`). Searches go on, on the source until its Node applies
+//! the hand-over's change, or while its Catalog is current, then on the destination: by the
+//! window's end the source serves none (RT2, `thoth-ng-6xc9.103`).
 //!
 //! [`ShardRequest::HandOver`]: crate::shard_service::ShardRequest::HandOver
 //! [`fenced`]: super::fenced
 use super::bootstrap::source_address;
 use super::dropping::remove_tree;
 use super::moves::block_on;
-use super::route::locate;
+use super::route::{current_window, locate};
 use super::{lock, ApiError, Coordinator};
 use crate::catalog::{Catalog, CatalogError, Change, Collection, CollectionState, Move, MoveStep};
 use crate::host::{CollectionHost, ShardHost};
@@ -234,15 +236,16 @@ impl Coordinator {
     /// names the last Seq it committed, through which the Replica here ships the rest; the
     /// Replica becomes the Primary Replica under the next Primary term, its Primary term marker
     /// its first record (CL7), before any Catalog names it so, and [`Change::MoveHandedOver`]
-    /// does. The promotion and the change are made under `changes`, only while this Node's
-    /// Catalog still lists the Move at its catch-up: an abort applied before is not raced, and one
-    /// applied after refuses the change, the Replica promoted being removed here unnamed. `None`
-    /// to look at the Catalog again at once; why the hand-over waits while the Replica here is not
-    /// open or cannot lead, or the source refuses to fence for the Move's releases
-    /// ([`waits_for_release`]), a look at one that cannot lead, or refused so, raising the Move's
-    /// progress (`thoth-ng-yyyx.64`): the Leader abandons a destination stuck, not one that
-    /// builds or waits for a release. The fence answered, the tail appended and the promotion
-    /// each raise it too, an empty tail appending nothing (`thoth-ng-yyyx.107`).
+    /// does; it takes writes a Catalog window past this Node's read of the change
+    /// (`ShardHost::handed_over`). The promotion and the change are made under `changes`, only
+    /// while this Node's Catalog still lists the Move at its catch-up: an abort applied before is
+    /// not raced, and one applied after refuses the change, the Replica promoted being removed
+    /// here unnamed. `None` to look at the Catalog again at once; why the hand-over waits while
+    /// the Replica here is not open or cannot lead, or the source refuses to fence for the Move's
+    /// releases ([`waits_for_release`]), a look at one that cannot lead, or refused so, raising
+    /// the Move's progress (`thoth-ng-yyyx.64`): the Leader abandons a destination stuck, not one
+    /// that builds or waits for a release. The fence answered, the tail appended and the
+    /// promotion each raise it too, an empty tail appending nothing (`thoth-ng-yyyx.107`).
     fn take_over(
         &self,
         catalog: &Catalog,
@@ -314,6 +317,10 @@ impl Coordinator {
         let marker =
             promoted.map_err(|e| format!("making the Replica here the Primary Replica: {e}"))?;
         replica.gets_from(marker);
+        // The source serves searches until its Node applies the change, or while its Catalog is
+        // current: writes wait a Catalog window past it (RT2, thoth-ng-6xc9.103).
+        let window = current_window(&self.catalog, self.server.replica_lag_timeout);
+        replica.handed_over(primary.primary_term, window);
         self.progressed(m.id);
         drop(replica);
         let cut = self.fs.crash_point("hand_over.promoted");
@@ -326,7 +333,10 @@ impl Coordinator {
         self.move_on(handed_over)
             .map_err(|e| format!("recording the hand-over: {e}"))?;
         let (tail, waited_ms) = (through.saturating_sub(close), fenced.elapsed().as_millis());
-        tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, primary_term = primary.primary_term, through, tail, waited_ms, "a Move handed its Shard over to this Node");
+        // Its window runs from here, this Node holding the change, unless a write started it.
+        let from = (self.service.shard(identity).ok()).and_then(|r| r.writes_from());
+        let writes_from_ms = from.map(|f| f.saturating_duration_since(fenced).as_millis());
+        tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, move_id = m.id, primary_term = primary.primary_term, through, tail, waited_ms, writes_from_ms, "a Move handed its Shard over to this Node");
         Ok(None)
     }
 

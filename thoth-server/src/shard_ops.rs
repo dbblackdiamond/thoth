@@ -16,10 +16,19 @@ use thoth_engine::search::{
 use thoth_engine::visibility::{self, VisibilityError};
 use thoth_format::{DocKey, RecordBody};
 
+/// Waits, at a Move's destination, until it takes writes under its hand-over's Primary term
+/// (`ShardHost::writes_from`): called once its Node's Catalog names it so, as the Coordinator's
+/// route and the shard service check before a write or a Delete job's submit.
+async fn hand_over_waited(shard: &ShardHost) {
+    if let Some(from) = shard.writes_from() {
+        tokio::time::sleep_until(from.into()).await;
+    }
+}
+
 /// Appends one Batch under the caller's `primary_term` (CL5) and returns once it is in the
 /// Committed prefix, saying whether this call appended it or its Op id had. A Batch still
 /// waiting on the Ingest throttle or an ingest budget after `wait` is refused, with nothing
-/// appended.
+/// appended. At a Move's destination, it first waits out the hand-over's window.
 pub async fn append(
     shard: &ShardHost,
     primary_term: u64,
@@ -27,6 +36,7 @@ pub async fn append(
     mutations: Vec<RecordBody>,
     wait: Duration,
 ) -> Result<Appended, ApiError> {
+    hand_over_waited(shard).await;
     let appended = (shard.shard).append_batch_under(primary_term, op_id, mutations, wait);
     appended.await.map_err(append_error)
 }
@@ -312,6 +322,7 @@ pub async fn submit_delete_job(
     filter: &Filter,
     wait: Duration,
 ) -> Result<(), ApiError> {
+    hand_over_waited(shard).await;
     let submitted =
         visibility::submit_delete_job_within(&shard.shard, config, job_id, filter, wait).await;
     submitted.map(drop).map_err(|e| match e {
