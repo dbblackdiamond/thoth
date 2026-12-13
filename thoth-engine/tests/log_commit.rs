@@ -416,6 +416,40 @@ fn a_writer_held_in_a_sync_answers_its_probe_once_the_sync_returns_and_a_failed_
     assert!(matches!(answer, Err(AppendError::Failed(_))), "{answer:?}");
 }
 
+/// A writer waiting for a message owes no progress; one held in a sync has made none since the
+/// step before it, for as long as it is held; its sync returned, it makes progress again
+/// (`Shard::since_writer_progress`, clustering design section 9.3, thoth-ng-6xc9.99).
+#[test]
+fn a_writer_held_in_a_sync_makes_no_progress_until_it_returns_and_an_idle_one_owes_none() {
+    use std::time::{Duration, Instant};
+    let h = harness();
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let shard = Arc::new(h.open(gate_fs));
+    let eventually = |what: &str, holds: &dyn Fn(Duration) -> bool| {
+        let start = Instant::now();
+        while !holds(shard.since_writer_progress()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    eventually("an idle writer owes none", &|since| since.is_zero());
+    gate.close();
+    let held = spawn_append(&shard, "op-held".to_string());
+    gate.wait_for_blocked(1);
+    let blocked = Instant::now();
+    std::thread::sleep(Duration::from_millis(300));
+    let since = shard.since_writer_progress();
+    assert!(
+        since >= blocked.elapsed() - Duration::from_millis(1),
+        "{since:?}"
+    );
+    gate.open(false);
+    held.join().unwrap().unwrap();
+    eventually("progress once the sync returns", &|since| {
+        since < Duration::from_millis(250)
+    });
+}
+
 #[test]
 fn a_full_backlog_holds_further_batches_until_the_group_commits() {
     let mut config = small_config();

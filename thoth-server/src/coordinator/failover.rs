@@ -7,16 +7,19 @@
 //! Primary term, the silent one out of the set ([`Change::ReplacePrimaryReplica`]). Any member
 //! holds every acknowledged Batch (CL2); the one named is the one with the least Indexing lag,
 //! which comes due as it takes the role, as each answers within [`LAG_WAIT`], the lowest Node id
-//! breaking ties, and taking it when none answers.
+//! breaking ties. When none answers, a sole member is named; of several, none is named and the
+//! next look asks again, until the silence passes twice the timeout, then the lowest Node id.
 //!
 //! A Primary Replica stuck on a Node that is up (`thoth-ng-6xc9.49`) is replaced by the same
 //! change, which its own Node proposes, since it alone sees its Shard: each Node probes the
-//! writer of each Primary Replica it holds (`Shard::probe_writer`), and one that does not answer
-//! within half of `server.primary_replica_timeout`, on a disk that hangs or a frozen thread, or
-//! that failed, or whose Shard did not open, gets the member of its In-sync set with the least
-//! Indexing lag of those that answer. The probe waits behind the writer's groups, not behind the
-//! Batches the Ingest throttle holds nor those waiting for the outside commit, so a Shard that is
-//! throttled (ADR-0007) or below `min_in_sync` keeps its Primary Replica.
+//! writer of each Primary Replica it holds (`Shard::probe_writer`), and one that failed, or whose
+//! Shard did not open, or that does not answer and has finished no step for
+//! `server.primary_replica_timeout` (`Shard::since_writer_progress`), on a disk that hangs or a
+//! frozen thread, gets the member of its In-sync set with the least Indexing lag of those that
+//! answer. A writer slow under load is making progress, and keeps its place (`thoth-ng-6xc9.99`);
+//! so does one whose Batches the Ingest throttle holds or that wait for the outside commit, as
+//! they wait outside the writer: a Shard that is throttled (ADR-0007) or below `min_in_sync`
+//! keeps its Primary Replica.
 //!
 //! A Node that stops, for SIGTERM or a failed Shard, proposes the same change for each Primary
 //! Replica it holds before its Shards close (`thoth-ng-6xc9.56`,
@@ -148,7 +151,7 @@ impl Coordinator {
                 .expect("a runtime for a Node's looks");
             while let Some(this) = coordinator.upgrade() {
                 match this.stopping() {
-                    None | Some(Stop::ShardFailed) => this.replace_stuck(&rt),
+                    None | Some(Stop::ShardFailed) => this.replace_stuck(&rt, every),
                     Some(_) => return,
                 }
                 drop(this);
@@ -162,8 +165,10 @@ impl Coordinator {
     /// One look, on the Leader: each Shard of a Collection of more than one Replica whose
     /// Primary Replica's Node has been silent past `server.primary_replica_timeout`, counted
     /// from [`DOWN_AFTER`] before this Node first counted it down, and whose In-sync set holds a
-    /// member on a Node that is up, gets that member as its Primary Replica
-    /// ([`Self::replace_primary`]). A Shard whose set holds none waits for its Node.
+    /// member on a Node that is up, gets as its Primary Replica the member with the least
+    /// Indexing lag of those that answer ([`Self::replace_primary`]). A Shard whose set holds
+    /// none waits for its Node. Of several members none answering, none is named until the
+    /// silence passes twice the timeout, then the lowest Node id; a sole member needs no answer.
     fn replace_silent(&self, rt: &tokio::runtime::Runtime, silent: &mut Silent) {
         let Some(down) = self.catalog.down_here() else {
             return;
@@ -195,13 +200,20 @@ impl Coordinator {
             let Some(first) = up.first().copied() else {
                 continue;
             };
-            let node = self.least_lagging(rt, &catalog, c.identity(at), &up);
-            self.replace_primary(
-                (c, at),
-                node.unwrap_or(first),
-                ("node_down", Some(silent_for)),
-                WAIT,
-            );
+            // Of several members none answering, the lowest Node id may be the one that does
+            // not, while another is only slow under load: the next look asks again, until the
+            // silence passes twice the timeout (`thoth-ng-6xc9.99`). A sole member is the choice.
+            let timeout = self.server.primary_replica_timeout;
+            let node = match self.least_lagging(rt, &catalog, c.identity(at), &up) {
+                Some(node) => node,
+                None if up.len() == 1 || silent_for >= 2 * timeout => first,
+                None => {
+                    let shard = s.shard_id;
+                    tracing::info!(collection_id = %c.id, shard, "a change of Primary Replica waits: no member of the In-sync set answered its Indexing lag, asked again at the next look");
+                    continue;
+                }
+            };
+            self.replace_primary((c, at), node, ("node_down", Some(silent_for)), WAIT);
         }
     }
 
@@ -271,21 +283,26 @@ impl Coordinator {
     }
 
     /// One look, on any Node, at each Primary Replica it holds of a Collection of more than one
-    /// Replica whose In-sync set holds another member, at cluster level 0.0.4: one whose Shard
-    /// did not open or failed since ([`Coordinator::not_open`]), or whose writer answers its
-    /// probe failed, or not within half of `server.primary_replica_timeout`, all probed at once,
-    /// gets as its Primary Replica the member with the least Indexing lag of those that answer
-    /// ([`Self::replace_primary`]); this Node counts no Node down, so one that does not answer
-    /// is not named. Half: the one named then waits out the lease it granted, which this Node
-    /// renewed meanwhile, so the writes are taken again about the timeout after the stall, as
-    /// after a Node lost. A writer that failed then stops the Server, as a call finding it so
-    /// does. A Replica not open yet, or not made the Primary Replica yet, is its reconcile's.
-    fn replace_stuck(&self, rt: &tokio::runtime::Runtime) {
+    /// Replica whose In-sync set holds another member, at cluster level 0.0.4, all probed at
+    /// once: one whose Shard did not open or failed since ([`Coordinator::not_open`]), or whose
+    /// writer answers its probe failed, has failed; one whose writer does not answer it within
+    /// `every`, the looks' period, and has finished no step for `server.primary_replica_timeout`
+    /// (`Shard::since_writer_progress`) has stalled. Either gets as its Primary Replica the
+    /// member with the least Indexing lag of those that answer ([`Self::replace_primary`]);
+    /// this Node counts no Node down, so one that does not answer is not named. A writer slow to
+    /// answer, its syncs slow under load or many steps queued before the probe, is making
+    /// progress, and keeps its place (`thoth-ng-6xc9.99`). The whole timeout, as for a Node
+    /// silent to the Leader, not half of it: on a loaded machine one sync took up to 5 s. The
+    /// one named then waits out the lease it granted, which this Node renewed meanwhile, so the
+    /// writes are taken again about the timeout and a lease after the stall. A writer that
+    /// failed then stops the Server, as a call finding it so does. A Replica not open yet, or
+    /// not made the Primary Replica yet, is its reconcile's.
+    fn replace_stuck(&self, rt: &tokio::runtime::Runtime, every: Duration) {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
         if !catalog.at_least(Level(0, 0, 4)) {
             return;
         }
-        let (wait, not_open) = (self.server.primary_replica_timeout / 2, self.not_open());
+        let (timeout, not_open) = (self.server.primary_replica_timeout, self.not_open());
         let active = catalog.collections.iter();
         let replicated = active.filter(|c| c.state == CollectionState::Active && c.replicas > 1);
         let led = (replicated.flat_map(|c| (0..c.shards.len()).map(move |at| (c, at)))).filter(
@@ -297,27 +314,35 @@ impl Coordinator {
             let host = (self.service.shard(c.identity(at)).ok())
                 .filter(|h| h.shard.replica().role == ReplicaRole::PrimaryReplica);
             async move {
+                let stalled = |host: &ShardHost| {
+                    let stalled = host.shard.since_writer_progress();
+                    (stalled >= timeout).then_some(("writer_stalled", Some(stalled), None))
+                };
                 let stuck = match host {
-                    _ if failed => Some(("shard_failed", None)),
+                    _ if failed => Some(("shard_failed", None, None)),
                     None => None,
-                    Some(host) => match tokio::time::timeout(wait, host.shard.probe_writer()).await
-                    {
-                        Ok(Ok(())) => None,
-                        Ok(Err(e)) => Some(("shard_failed", Some(e))),
-                        Err(_) => Some(("writer_stalled", None)),
-                    },
+                    // Seen stalled before the probe's wait or after it, so within a period. Stalled
+                    // already, the probe waits for nothing: it only tells a writer gone, which
+                    // answers it at once, failed, from one stuck.
+                    Some(host) => {
+                        let wait = stalled(&host).map_or(every, |_| Duration::ZERO);
+                        match tokio::time::timeout(wait, host.shard.probe_writer()).await {
+                            Ok(Ok(())) => None,
+                            Ok(Err(e)) => Some(("shard_failed", None, Some(e))),
+                            Err(_) => stalled(&host),
+                        }
+                    }
                 };
                 ((c, at), stuck)
             }
         });
         for ((c, at), stuck) in rt.block_on(futures_util::future::join_all(probes)) {
-            let Some((cause, failure)) = stuck else {
+            let Some((cause, stalled, failure)) = stuck else {
                 continue;
             };
             let s = &c.shards[at];
             let others = (s.in_sync.iter().copied()).filter(|n| *n != here).collect();
             if let Some(node) = self.least_lagging(rt, &catalog, c.identity(at), &others) {
-                let stalled = (cause == "writer_stalled").then_some(wait);
                 self.replace_primary((c, at), node, (cause, stalled), WAIT);
             }
             if let Some(e) = failure {
@@ -374,7 +399,7 @@ impl Coordinator {
         let why = match cause {
             "node_down" => "its Node silent past server.primary_replica_timeout",
             "node_stopping" => "its Node stopping",
-            "writer_stalled" => "its writer stalled past half of server.primary_replica_timeout on a Node that is up",
+            "writer_stalled" => "its writer finished no step for server.primary_replica_timeout on a Node that is up",
             _ => "its Shard failed on a Node that is up",
         };
         let next = match cause {

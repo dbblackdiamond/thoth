@@ -237,9 +237,18 @@ impl Writer {
         }
     }
 
+    /// The writer finished a step and goes on to the next (`Shard::since_writer_progress`).
+    fn progressed(&self) {
+        self.shared.writer_progressed(true);
+    }
+
     fn serve(&mut self, rx: &Receiver<Message>) {
         loop {
-            match rx.recv_timeout(self.config.log.maintenance_interval) {
+            // Waiting for a message, it is stuck in nothing.
+            self.shared.writer_progressed(false);
+            let received = rx.recv_timeout(self.config.log.maintenance_interval);
+            self.progressed();
+            match received {
                 Ok(first) => {
                     let (mut group, mut requests) = (Vec::new(), Vec::new());
                     for m in std::iter::once(first).chain(rx.try_iter()) {
@@ -250,14 +259,17 @@ impl Writer {
                             Message::Replica { replica, reply } => {
                                 self.commit_group(std::mem::take(&mut group), false);
                                 let _ = reply.send(self.change_role(replica));
+                                self.progressed();
                             }
                             Message::Commit { through, reply } => {
                                 self.commit_group(std::mem::take(&mut group), true);
                                 let _ = reply.send(self.commit_through(through));
+                                self.progressed();
                             }
                             Message::Cut { through, reply } => {
                                 self.commit_group(std::mem::take(&mut group), false);
                                 let _ = reply.send(self.cut_back(through));
+                                self.progressed();
                             }
                             // The held Batches stay held, durable, for a reopen to decide: only
                             // their callers hear, so none holds the Shard open (CL6).
@@ -276,6 +288,7 @@ impl Writer {
                     // Deferred Batches go once a commit emptied the hold.
                     if !group.is_empty() || !self.deferred.is_empty() {
                         self.commit_group(group, true);
+                        self.progressed();
                     }
                     for r in requests {
                         match r {
@@ -284,6 +297,7 @@ impl Writer {
                             }
                             r => self.serve_compaction(r),
                         }
+                        self.progressed();
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -817,7 +831,9 @@ impl Writer {
         }
         fs.crash_point("commit.appended")?;
         times.write = lap();
+        self.progressed();
         self.file.sync_data()?;
+        self.progressed();
         let took = lap();
         times.sync = took;
         self.metrics.sync_seconds.record(took.as_secs_f64());
@@ -904,6 +920,7 @@ impl Writer {
         let (ops, pk, engine) = (&self.shared.ops, &self.shared.pk, &self.shared.engine);
         times.pk += lap();
         engine.wait_for_room()?;
+        self.progressed();
         times.room = lap();
         let mut batch = ops.database().batch();
         ops.stage(&mut batch, &outcomes, seq);
@@ -912,6 +929,7 @@ impl Writer {
         pk.stage(&mut batch, &mut writes, jobs, seq)?;
         times.pk += lap();
         ops.commit(batch)?;
+        self.progressed();
         engine.note_batch();
         pk.note_committed(seq);
         self.report_pk(seq);
@@ -944,8 +962,10 @@ impl Writer {
         self.shared.pk.poll_durable();
         self.report_pk(self.shared.committed().seq);
         self.poll_seal()?;
+        self.progressed();
         if !self.sealing {
             self.serve_parked();
+            self.progressed();
         }
         let now = self.shared.clock.now_ms();
         let log = self.config.log.clone();
@@ -953,10 +973,13 @@ impl Writer {
         // reservation's rotation (which also empties the full log) is never overtaken.
         if self.sealing && self.file.len() >= log.seal_size_bytes {
             self.wait_for_seal()?;
+            self.progressed();
             self.serve_parked();
+            self.progressed();
         }
         if self.rotation_due() {
             self.rotate(0)?;
+            self.progressed();
         }
         // A Shard quiet for `seal_age` flushes its directory memtables, or they hold their share
         // of the memtable pool until writes resume (thoth-ng-4dk). Once per quiet period.
@@ -974,7 +997,9 @@ impl Writer {
         {
             self.quiet.1 = None;
             self.shared.pk.rotate()?;
+            self.progressed();
             self.shared.vis.rotate_memtable()?;
+            self.progressed();
             self.releasing = true;
         }
         // fjall keeps a flushed memtable's heap until its next rotation of any keyspace, which a
@@ -985,6 +1010,7 @@ impl Writer {
             self.releasing = false;
             if self.shared.engine.holds_inactive_memtables() {
                 self.shared.ops.rotate_to_release()?;
+                self.progressed();
             }
         }
         let gc_every = self.config.manifest.gc_interval.as_millis() as u64;
@@ -993,6 +1019,7 @@ impl Writer {
             if let Err(error) = self.shared.gc() {
                 tracing::warn!(%error, "manifest GC failed");
             }
+            self.progressed();
             self.last_gc = now;
         }
         let due =
@@ -1001,7 +1028,9 @@ impl Writer {
             // One bounded batch per tick, so a large expiry backlog never stalls a group commit.
             let limit = log.op_id_sweep_batch_entries as usize;
             self.shared.engine.wait_for_room()?;
+            self.progressed();
             let (swept, examined) = self.shared.ops.sweep(now, limit)?;
+            self.progressed();
             self.shared.engine.note_batch();
             self.metrics.ops_swept.increment(swept as u64);
             if examined > 0 {
@@ -1055,6 +1084,7 @@ impl Writer {
         // An empty active log is only replaced: no second sealing log, so no wait.
         if !empty {
             self.wait_for_seal()?;
+            self.progressed();
         }
         let committed = shared.committed();
         // So the next log's first Seq records a commit through the one before it, which a
@@ -1075,6 +1105,7 @@ impl Writer {
         } else {
             active::rotate(fs, &shared.paths.docs, &next)?
         };
+        self.progressed();
         // Reserved ids need the new active Pack id published before any of them can name a file
         // (CC3). Otherwise the seal publishes it with the Pack, whose id the manifest's active
         // one still covers, so GC leaves the Pack alone meanwhile (M6).
