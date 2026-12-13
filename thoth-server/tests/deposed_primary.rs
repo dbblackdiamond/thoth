@@ -135,6 +135,13 @@ impl Cluster {
     }
 }
 
+impl Drop for Cluster {
+    /// Stops every Node before its directory goes, at a test's end or a failure's unwind.
+    fn drop(&mut self) {
+        stop_all(self.nodes.drain(..).map(|n| n.coordinator));
+    }
+}
+
 /// Waits until `holds` holds, for at most 60 s, `what` saying what it waits for.
 fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
     let start = Instant::now();
