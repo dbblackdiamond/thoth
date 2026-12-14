@@ -263,10 +263,15 @@ fn replica_on(cluster: &Cluster, id: Uuid, c: &Collection, s: &ShardRange) -> Ar
 }
 
 /// Waits until `holds` holds, for at most 60 s, `what` saying what it waits for.
-fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
+fn eventually(what: &str, holds: impl FnMut() -> bool) {
+    eventually_within(Duration::from_secs(60), what, holds);
+}
+
+/// [`eventually`], for at most `bound`.
+fn eventually_within(bound: Duration, what: &str, mut holds: impl FnMut() -> bool) {
     let start = Instant::now();
     while !holds() {
-        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        assert!(start.elapsed() < bound, "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1569,10 +1574,11 @@ fn a_primary_replica_cut_off_from_its_in_sync_set_stops_answering_gets_once_its_
     }
     let (sent, back) = refused.expect("a get refused");
     println!("the first get refused was sent {sent:?} after the cut, answered {back:?} after it");
-    // Not at once: the lease renewed by the last heartbeat holds a while. And refused soon
-    // after it runs out: a liveness bound, 2 s past it for a loaded machine.
+    // Not at once: the lease renewed by the last heartbeat holds a while. Refused once it runs
+    // out: the last get, sent past the lease and the drift, was refused, or the loop failed.
+    // When the first refused one was sent is no bound: it follows the answer to the get before,
+    // which a loaded machine delayed 4 s (thoth-ng-6xc9.113).
     assert!(back >= LEASE / 4, "{back:?}");
-    assert!(sent < LEASE + drift + Duration::from_secs(2), "{sent:?}");
     assert_eq!(
         in_sync(&cluster.nodes[cluster.at(primary)]),
         c.shards[0].placement
@@ -4995,6 +5001,7 @@ fn a_secondary_replica_moved_under_a_client_writing_enters_the_in_sync_set_on_it
     let cluster = Cluster::of(4, moving);
     created(&cluster.nodes[0], &replicated(1, 3));
     let c = all_in_sync(&cluster);
+    let lagged = in_sync_changes(&c, "left", "lag_timeout");
     let s = c.shards[0].clone();
     let (primary, to) = (s.primary_replica.unwrap(), outside(&cluster, &s));
     let mut secondaries = s.secondary_replicas();
@@ -5003,7 +5010,6 @@ fn a_secondary_replica_moved_under_a_client_writing_enters_the_in_sync_set_on_it
     let client = Client::start(api, 1000);
     let getter = Getter::start(api, &client, 1000);
     client.wrote(10);
-    let lagged = in_sync_changes(&c, "left", "lag_timeout");
     let via = &cluster.nodes[cluster.at(old)];
     let (status, answer) = move_to(via, (&c, s.shard_id), Some(old), to);
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -5034,6 +5040,8 @@ fn a_secondary_replica_moved_under_a_client_writing_enters_the_in_sync_set_on_it
 
 /// `s`, of `c`, is placed on `placed`, each in its In-sync set; but for a member slowed by a
 /// loaded machine, which leaves the set for lag, counted past `lagged` (CL3), and enters it again.
+/// `lagged` is read once the set was whole, before the client writes: a member that left for lag
+/// under its first writes was counted before a later read (thoth-ng-6xc9.113).
 fn in_sync_all(
     cluster: &Cluster,
     (c, s): (&Collection, &ShardRange),
@@ -5057,6 +5065,7 @@ fn primary_replica_moved_under_a_client_writing(replicas: u32) {
     let cluster = Cluster::of(replicas as usize + 1, moving);
     created(&cluster.nodes[0], &replicated(1, replicas));
     let c = all_in_sync(&cluster);
+    let lagged = in_sync_changes(&c, "left", "lag_timeout");
     let s = c.shards[0].clone();
     let (primary, to) = (s.primary_replica.unwrap(), outside(&cluster, &s));
     let others: Vec<Uuid> = s.secondary_replicas().collect();
@@ -5064,7 +5073,6 @@ fn primary_replica_moved_under_a_client_writing(replicas: u32) {
     let client = Client::start(api, 1000);
     let getter = Getter::start(api, &client, 1000);
     client.wrote(10);
-    let lagged = in_sync_changes(&c, "left", "lag_timeout");
     let (status, answer) = move_to(&cluster.nodes[0], (&c, s.shard_id), None, to);
     assert_eq!(status, StatusCode::OK, "{answer}");
     let now = moved(&cluster, s.shard_id, primary);
@@ -5155,7 +5163,9 @@ fn a_move_of_a_shard_with_secondary_replicas_cancelled_at_each_step_leaves_its_i
             files.store(step == MoveStep::Bootstrap, Ordering::SeqCst);
             let (status, answer) = move_to(&cluster.nodes[1], (&c, s.shard_id), source, to);
             assert_eq!(status, StatusCode::OK, "{what}: {answer}");
-            eventually(&what, || {
+            // A copy's whole time, as a Move's ([`MOVE_WAIT`]): a loaded machine's copy reached
+            // the catch-up past 60 s (thoth-ng-6xc9.113).
+            eventually_within(MOVE_WAIT, &what, || {
                 first(&cluster).moving.is_some_and(|m| m.step == step)
             });
             write(&cluster.nodes[0], n..n + 5);
@@ -5168,7 +5178,8 @@ fn a_move_of_a_shard_with_secondary_replicas_cancelled_at_each_step_leaves_its_i
                 assert_eq!(state.role, ReplicaRole::SecondaryReplica, "{what}");
                 assert!(state.outside_commit, "{what}");
                 let committed = p.shard.committed_seq();
-                eventually(&what, || copy.shard.committed_seq() >= committed);
+                let copied = format!("{what}: the copy commits what its source did");
+                eventually(&copied, || copy.shard.committed_seq() >= committed);
                 assert!(
                     copy.shard.committed_seq() <= p.shard.committed_seq(),
                     "{what}"
@@ -5478,11 +5489,13 @@ fn led_elsewhere(cluster: &Cluster) -> (usize, Collection, usize) {
     (lost, c, at)
 }
 
-/// One write or get of a client during a failover: through which Node, by its place; whether
-/// that Node's Catalog named the new Primary Replica as it was sent, and whether that Replica had
-/// taken the role once it was answered; its status, code and `Retry-After`.
+/// One write or get of a client during a failover: when it was sent, past the cut; through
+/// which Node, by its place; whether that Node's Catalog named the new Primary Replica as it was
+/// sent, and whether that Replica had taken the role once it was answered; its status, code and
+/// `Retry-After`.
 #[derive(Debug)]
 struct Attempt {
+    sent: Duration,
     through: usize,
     named: bool,
     taken: bool,
@@ -5502,10 +5515,12 @@ struct Attempt {
 fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_primary_replica_takes_over_and_searches_flag_it(
 ) {
     // A lease wait of seconds past the change, made 3 s after the cut or later under load, the
-    // Replica named flagging the searches it serves meanwhile.
+    // Replica named flagging the searches it serves meanwhile. 20 s, not 10, a test-only
+    // setting: a loaded machine made the change 10 s after the cut, the lease out by then, so
+    // no client met the wait (thoth-ng-6xc9.113).
     fn timeouts(config: &mut Config) {
         failover(config);
-        config.server.replica_lease = Duration::from_secs(10);
+        config.server.replica_lease = Duration::from_secs(20);
     }
     let cluster = Cluster::of(3, timeouts);
     created(&cluster.nodes[0], &replicated(3, 2));
@@ -5545,7 +5560,7 @@ fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_prima
     let (i, j) = (doc_on(&c, at, 0), doc_on(&c, at, 100));
     let met = Arc::new(Mutex::new(Vec::<(&str, Attempt)>::new()));
     let done = Arc::new(AtomicBool::new(false));
-    let client = |kind: &'static str| {
+    let client = |kind: &'static str, cut: Instant| {
         let nodes: Vec<(usize, Router, Arc<Coordinator>)> = (others.iter())
             .map(|n| {
                 let node = &cluster.nodes[*n];
@@ -5561,12 +5576,13 @@ fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_prima
                 let (through, api, coordinator) = &nodes[k % nodes.len()];
                 let catalog = coordinator.catalog();
                 let s = &catalog.collection(1, "articles").unwrap().shards[at];
-                let named = s.primary_replica == Some(named);
+                let (named, sent) = (s.primary_replica == Some(named), cut.elapsed());
                 let (status, headers, answer) = match kind {
                     "write" => put_as(api, j, &format!("write-{k}")),
                     _ => get(api, &format!("doc-{i}")),
                 };
                 let attempt = Attempt {
+                    sent,
                     through: *through,
                     named,
                     taken: taking.shard.replica().role == ReplicaRole::PrimaryReplica,
@@ -5582,7 +5598,7 @@ fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_prima
     };
     cut_off(&cluster, cluster.nodes[lost].id());
     let cut = Instant::now();
-    let clients = [client("write"), client("get")];
+    let clients = [client("write", cut), client("get", cut)];
     // Until each client is answered through each Node once the new Primary Replica took over.
     let mut flags = 0;
     loop {
@@ -5625,12 +5641,15 @@ fn writes_and_gets_through_another_node_are_refused_failover_until_the_new_prima
     // The other Node's calls cross to the Replica named, which answers `failover` itself.
     let other = (others.iter().copied()).find(|n| cluster.nodes[*n].id() != named);
     let waited = |(_, a): &&(&str, Attempt)| a.named && !a.taken && Some(a.through) == other;
+    let named_at = (met.iter().filter(|(_, a)| a.named))
+        .map(|(_, a)| a.sent)
+        .min();
     assert!(
         refused.iter().any(waited),
-        "none refused through the other Node while the Replica named waited out its lease: {refused:#?}"
+        "none refused through the other Node while the Replica named, first seen {named_at:?} after the cut, waited out its lease: {refused:#?}"
     );
     println!(
-        "{} writes and gets refused `failover`, {flags} searches flagged, {} unserved, until {:?} after the cut",
+        "{} writes and gets refused `failover`, {flags} searches flagged, {} unserved, the Replica named {named_at:?} after the cut, until {:?}",
         refused.len(),
         unserved.get(),
         cut.elapsed()

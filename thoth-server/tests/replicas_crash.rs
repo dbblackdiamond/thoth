@@ -444,7 +444,11 @@ impl Run {
                 return;
             }
             let run = &self.what;
-            assert!(start.elapsed() < Duration::from_secs(120), "{run}: {what}");
+            if start.elapsed() >= Duration::from_secs(120) {
+                let catalog = self.nodes[0].coordinator.catalog();
+                let s = catalog.collection(1, "articles").map(|c| &c.shards[0]);
+                panic!("{run}: {what}; the Leader's Shard: {s:#?}");
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
