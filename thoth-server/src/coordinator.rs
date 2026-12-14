@@ -1354,6 +1354,10 @@ impl Coordinator {
                     if held.role == ReplicaRole::PrimaryReplica && held.primary_term > 0 {
                         host.handed_over(held.primary_term, window);
                     }
+                    // It may have proposed an admission whose outcome it never learnt (CL2).
+                    if held.role == ReplicaRole::PrimaryReplica && held.outside_commit {
+                        self.reopened(identity, (c, range));
+                    }
                     shards.push(Arc::new(host))
                 }
                 Err(cause) => {
