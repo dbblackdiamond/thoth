@@ -1039,7 +1039,8 @@ fn a_delete_job_runs_once_per_shard_and_its_records_reach_every_in_sync_replica(
 /// A Server that stops fails at once, retryably, the writes waiting on their In-sync set, rather
 /// than at the request deadline. It first names the other Replica the Primary Replica, for up to
 /// 5 s (`thoth-ng-6xc9.56`), so a write through the shard transport reads that change and answers
-/// `failover`.
+/// `failover`, or, routed again to the Replica named, which takes writes at once as the Node
+/// stopping gave its lease up (`thoth-ng-6xc9.91`), is acknowledged there.
 #[test]
 fn a_stop_fails_writes_waiting_on_their_in_sync_set_at_once() {
     let cluster = Cluster::of(2, no_change);
@@ -1064,6 +1065,15 @@ fn a_stop_fails_writes_waiting_on_their_in_sync_set_at_once() {
         stopped.elapsed()
     );
     let (status, answer) = writer.join().unwrap();
+    if status == StatusCode::OK {
+        let other = &cluster.nodes[1 - at].api;
+        assert_eq!(
+            get(other, "doc-1").0,
+            StatusCode::OK,
+            "acknowledged: {answer}"
+        );
+        return;
+    }
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     let code = &answer["error"]["code"];
     assert!(
