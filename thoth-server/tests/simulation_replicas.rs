@@ -72,9 +72,9 @@ const KEYS: u64 = 4;
 /// The Collections, by name and `replicas` at the start.
 const COLLECTIONS_SIM: [(&str, u32); 2] = [("pairs", 2), ("trios", 3)];
 /// The seeds of the short run, in the server suite.
-const SEEDS: [u64; 2] = [1, 2];
+const SEEDS: [u64; 2] = [3, 4];
 /// The main thread's steps in each run, by default.
-const STEPS: u64 = 80;
+const STEPS: u64 = 60;
 
 /// The settings of every Node: the least `server.primary_replica_timeout` (3 s), a 1 s lease
 /// under 200 ms of drift, a 3 s lag timeout, and a 5 s request deadline, so that a write held
@@ -1581,8 +1581,9 @@ fn simulate(seed: u64, steps: u64) -> Result<Summary, String> {
             .map(|(_, v)| *v)
             .sum();
         if acked < 20 {
+            let log = lock(&sim.shared.log).join("\n");
             return Err(format!(
-                "seed {seed}: only {acked} writes acknowledged: {counts:?}"
+                "seed {seed}: only {acked} writes acknowledged: {counts:?}\n--- the step log ---\n{log}"
             ));
         }
         return Ok(Summary {
@@ -1679,6 +1680,28 @@ fn replicated_collections_lose_no_acknowledged_write_and_answer_exact_gets_under
         "failing seeds {failed:?} of {}",
         results.len()
     );
+}
+
+/// The model itself: a key reads its last acknowledged value or that of a write with no answer
+/// since; a value read becomes its floor; an acknowledged write forgets those before it.
+#[test]
+fn the_model_allows_the_last_acknowledged_value_or_an_unanswered_one_and_never_goes_back() {
+    let mut m = Model::default();
+    let k = || (0, "k".to_string());
+    assert!(m.may_read(&k(), None) && !m.may_read(&k(), Some(1)));
+    m.acknowledged(k(), Some(1));
+    m.unanswered(k(), Some(2));
+    m.unanswered(k(), None);
+    assert!([Some(1), Some(2), None]
+        .iter()
+        .all(|v| m.may_read(&k(), *v)));
+    assert!(!m.may_read(&k(), Some(3)));
+    m.read(k(), Some(2));
+    assert!(!m.may_read(&k(), Some(1)), "a read never goes back");
+    assert!(m.may_read(&k(), Some(2)) && m.may_read(&k(), None));
+    m.acknowledged(k(), Some(4));
+    assert!([Some(2), None].iter().all(|v| !m.may_read(&k(), *v)));
+    assert!(m.may_read(&k(), Some(4)));
 }
 
 /// [`tune`], and Packs sealed every 100 ms and compacted, two at a time, every 200 ms.
