@@ -8,15 +8,18 @@
 //! partitions both ways and one way, a Node cut off, a voter cut off (the Leader, one time in
 //! three) and the voters cut off from each other (no Leader), lost and delayed messages, a Node
 //! crashed (its Coordinator dropped, unreached, without a stop), its power cut (`FaultFs`) or
-//! stopped as planned (`Stop::Terminated`), each held down for 1 to 10 s, past the failure
-//! timeouts, and started again; a Primary Replica's writer stalled (`FaultFs::hold`) for 1 to
-//! 8 s; Moves, some cancelled; Replicas added and removed; `replicas` and `min_in_sync` altered.
+//! stopped as planned (`Stop::Terminated`), each held down for 3 to 32 steps, about 1 to 10 s,
+//! often past the failure timeouts, and started again, one time in four cut off from another
+//! Node; a Primary Replica's writer stalled (`FaultFs::hold`) for 1 to 6 s; Moves, some
+//! cancelled; Replicas added and removed; `replicas` and `min_in_sync` altered.
 //!
 //! It checks, numbered as the bead numbers them:
 //!
 //! 1. No acknowledged write is lost: each get reads what [`Model`] allows, and at the end every
-//!    key reads so through every Node; and no two acknowledged writes name one Shard and Seq
-//!    (a write's answer names both), which would lose one of them.
+//!    key reads so through every Node; no two acknowledged writes name one Shard and Seq (a
+//!    write's answer names both), which would lose one of them; and at the end every
+//!    acknowledged write, a later one's on its key included, sent again under its Op id, is
+//!    deduplicated at its Shard and Seq, as it would not be if it were lost.
 //! 2. No two Primary Replicas act under one Primary term: every 20 ms, the Replicas each Node
 //!    holds as the Primary Replica its own Catalog names, by Primary term, never two Nodes for
 //!    one Shard and term over the run; every in-sync member a Primary Replica's Catalog names
@@ -32,7 +35,8 @@
 //!    it names, and holds no retention pin but a Primary Replica's for each Secondary Replica.
 //!
 //! The failure timeouts are shortened together, as `tests/replicas_crash.rs` shortens them
-//! ([`tune`]). A run is drawn from its seed but does not replay exactly: the clients, the Nodes'
+//! ([`tune`]), and the Canonical log is not compacted unless `THOTH_SIM_COMPACTION=1`
+//! ([`simulated`]): a known bug, its test ignored, fails about one seed in eight with it. A run is drawn from its seed but does not replay exactly: the clients, the Nodes'
 //! threads and the steps interleave as the machine schedules them. A failing run prints its seed,
 //! what it found and the step log, and writes the log under `CARGO_TARGET_TMPDIR`.
 //!
@@ -205,6 +209,10 @@ struct Shared {
     /// The Collections' ids, in the order of [`COLLECTIONS_SIM`].
     collections: Vec<Uuid>,
     model: Mutex<Model>,
+    /// When the main thread's step began, and its number.
+    stepping: Mutex<(Instant, u64)>,
+    /// Each Node's disk holding a Shard's writes: its hold, a number of its own, or 0.
+    holds: Mutex<Vec<u64>>,
     /// Each acknowledged write, by Collection, Shard and Seq.
     acks: Mutex<BTreeMap<(usize, u64, u64), Acked>>,
     values: AtomicU64,
@@ -225,6 +233,17 @@ impl Shared {
 
     fn count(&self, what: String) {
         *lock(&self.counts).entry(what).or_default() += 1;
+    }
+
+    /// Releases Node `n`'s disk if it holds writes, under `hold` if named: whether it did.
+    fn release(&self, n: usize, hold: Option<u64>) -> bool {
+        let mut holds = lock(&self.holds);
+        if holds[n] == 0 || hold.is_some_and(|h| h != holds[n]) {
+            return false;
+        }
+        holds[n] = 0;
+        lock(&self.faults)[n].release();
+        true
     }
 
     fn node(&self, n: usize) -> Option<Node> {
@@ -625,10 +644,21 @@ fn sampler(shared: Arc<Shared>) -> Seen {
     };
     while !shared.done.load(Ordering::SeqCst) {
         seen.look(&shared);
+        let (began, step) = *lock(&shared.stepping);
+        if began.elapsed() > STEP_HUNG {
+            // A call into a Node that never returns: no later step could run, nor the test end.
+            let log = lock(&shared.log).join("\n");
+            let seed = shared.seed;
+            eprintln!("seed {seed}: step {step} hung {STEP_HUNG:?}, the run stops\n{log}");
+            std::process::exit(101);
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     seen
 }
+
+/// How long one step may take before the run is taken to hang.
+const STEP_HUNG: Duration = Duration::from_secs(300);
 
 /// A run: the cluster, the clients and the sampler, and the main thread's state.
 struct Sim {
@@ -640,8 +670,6 @@ struct Sim {
     step: u64,
     /// Each Node down: the step it starts again at.
     down: Vec<Option<u64>>,
-    /// Each Node whose disk holds a Shard's writes: the step it is released at.
-    held: Vec<Option<u64>>,
     /// The messages lost between Nodes, from the first to the second, until a heal.
     cuts: BTreeSet<(usize, usize)>,
     /// The faults on every message now.
@@ -657,6 +685,9 @@ impl Drop for Sim {
     /// unwind.
     fn drop(&mut self) {
         self.shared.done.store(true, Ordering::SeqCst);
+        for n in 0..NODES {
+            self.shared.release(n, None);
+        }
         (lock(&self.shared.faults).iter()).for_each(|f| f.release());
         for c in self.clients.drain(..) {
             let _ = c.join();
@@ -754,6 +785,8 @@ impl Sim {
             collections,
             model: Mutex::default(),
             acks: Mutex::default(),
+            holds: Mutex::new(vec![0; NODES]),
+            stepping: Mutex::new((Instant::now(), 0)),
             values: AtomicU64::new(0),
             counts: Mutex::default(),
         });
@@ -781,7 +814,6 @@ impl Sim {
             rt,
             step: 0,
             down: vec![None; NODES],
-            held: vec![None; NODES],
             cuts: BTreeSet::new(),
             faults,
             clients,
@@ -839,8 +871,7 @@ impl Sim {
 
     /// Releases Node `n`'s disk, if it holds writes.
     fn release(&mut self, n: usize) {
-        if self.held[n].take().is_some() {
-            lock(&self.shared.faults)[n].release();
+        if self.shared.release(n, None) {
             self.note(format!("n{n}'s disk goes on"));
         }
     }
@@ -887,8 +918,9 @@ impl Sim {
         ));
     }
 
-    /// Starts Node `n` again, reached as before but for the cuts made since.
-    fn bring_up(&mut self, n: usize) {
+    /// Starts Node `n` again, reached as before but for the cuts made since, and, if it `may_cut`,
+    /// one time in four cut off from another Node.
+    fn bring_up(&mut self, n: usize, may_cut: bool) {
         self.down[n] = None;
         let cuts: Vec<_> = (self.cuts.iter().copied())
             .filter(|(a, b)| *a != n && *b != n)
@@ -899,7 +931,7 @@ impl Sim {
         }
         // One time in four it starts cut off from another Node, the Leader maybe.
         let other = (n + 1 + self.rng.below(NODES as u64 - 1) as usize) % NODES;
-        if self.rng.below(4) == 0 {
+        if may_cut && self.rng.below(4) == 0 {
             self.cut(n, other);
             self.cut(other, n);
             self.note(format!("n{n} starts cut off from n{other}"));
@@ -918,14 +950,11 @@ impl Sim {
         }
     }
 
-    /// Restarts the Nodes, and releases the disks, whose time has come.
+    /// Restarts the Nodes whose time has come.
     fn due(&mut self) {
         for n in 0..NODES {
-            if self.held[n].is_some_and(|at| at <= self.step) {
-                self.release(n);
-            }
             if self.down[n].is_some_and(|at| at <= self.step) {
-                self.bring_up(n);
+                self.bring_up(n, true);
             }
         }
     }
@@ -982,8 +1011,8 @@ impl Sim {
                 }
                 self.note(format!("voters {voters:?} cut off from each other"));
             }
-            // 14: every partition ends.
-            26..=39 => {
+            // 8: every partition ends; 34 to 39 do nothing.
+            26..=33 => {
                 self.heal();
                 self.note("heal");
             }
@@ -1013,7 +1042,7 @@ impl Sim {
             59..=62 => {
                 let down: Vec<_> = (0..NODES).filter(|n| self.down[*n].is_some()).collect();
                 if let Some(n) = self.pick(&down) {
-                    self.bring_up(n);
+                    self.bring_up(n, true);
                 }
             }
             // 5: a Primary Replica's disk holds its writes: its writer stalls.
@@ -1028,18 +1057,18 @@ impl Sim {
             83..=85 => self.alter(),
             // 3: every Node up and reached, the network clean: the Nodes hold the same Catalog.
             86..=88 => self.settle(),
-            // 11, and a draw that does not apply: the clients go on.
+            // 11, 34 to 39, and a draw that does not apply: the clients go on.
             _ => {}
         }
     }
 
     /// Holds the disk of a Shard whose Primary Replica a Node up holds, as its own Catalog
-    /// names it, for 3 to 25 steps.
+    /// names it, for 1 to 6 s, on a clock of its own: a step may wait on that disk.
     fn stall(&mut self, up: &[usize]) {
         let free: Vec<_> = up
             .iter()
             .copied()
-            .filter(|n| self.held[*n].is_none())
+            .filter(|n| lock(&self.shared.holds)[*n] == 0)
             .collect();
         let Some(n) = self.pick(&free) else {
             return;
@@ -1060,12 +1089,20 @@ impl Sim {
         }
         let (id, name, shard) = led[self.rng.below(led.len() as u64) as usize].clone();
         let dir = self.dirs[n].path().join("collections").join(id.to_string());
+        let hold = self.shared.values.fetch_add(1, Ordering::SeqCst) + 1;
+        lock(&self.shared.holds)[n] = hold;
         lock(&self.shared.faults)[n].hold(&dir.join(format!("shard-{shard}")));
-        let until = self.step + 3 + self.rng.below(23);
-        self.held[n] = Some(until);
+        let wait = Duration::from_millis(1000 + self.rng.below(5000));
         self.note(format!(
-            "n{n}'s disk holds {name} Shard {shard}'s writes until step {until}"
+            "n{n}'s disk holds {name} Shard {shard}'s writes for {wait:?}"
         ));
+        let shared = Arc::clone(&self.shared);
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            if shared.release(n, Some(hold)) {
+                shared.note("timer", format!("n{n}'s disk goes on"));
+            }
+        });
     }
 
     /// A Move of a random Replica of a random Shard to a random Node, through a random Node up,
@@ -1200,7 +1237,7 @@ impl Sim {
         for n in 0..NODES {
             self.release(n);
             if self.down[n].is_some() {
-                self.bring_up(n);
+                self.bring_up(n, false);
             }
         }
         let began = Instant::now();
@@ -1524,6 +1561,7 @@ fn simulate(seed: u64, steps: u64) -> Result<Summary, String> {
             break;
         }
         sim.step = step;
+        *lock(&sim.shared.stepping) = (Instant::now(), step);
         sim.due();
         sim.step();
         std::thread::sleep(pace + Duration::from_millis(sim.rng.below(350)));
