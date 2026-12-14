@@ -77,6 +77,14 @@ pub const REPLICA_LAG_SEQS: &str = "thoth_cluster_replica_lag_seqs";
 /// Beside [`REPLICA_LAG_SEQS`], how long the Secondary Replica has lacked a Seq durable there,
 /// to within a look (gauge).
 pub const REPLICA_LAG_SECONDS: &str = "thoth_cluster_replica_lag_seconds";
+/// On a Primary Replica's Node, by Collection, Shard and Node, how long the retention pin held
+/// for the Secondary Replica on that Node has held back the oldest Pack past it, from that
+/// Pack's last commit; 0 when it holds none back (gauge, `replicas.rs`). Past
+/// `server.replica_pin_timeout`, for a Replica outside the In-sync set, the pin is raised.
+pub const REPLICA_PIN_AGE: &str = "thoth_cluster_replica_pin_age_seconds";
+/// Beside [`REPLICA_PIN_AGE`], the bytes of the Packs past that pin, which compaction may not
+/// take while it holds them back (CL9).
+pub const REPLICA_PIN_HELD_BACK: &str = "thoth_cluster_replica_pin_held_back_bytes";
 /// On a Primary Replica's Node, by Collection, the changes of its Shards' In-sync sets it made:
 /// `change` `joined` or `left`, with its `cause`; and on a Node stopping, `left` `node_stopping`
 /// for each set its Secondary Replicas leave (counter, `replicas.rs`).

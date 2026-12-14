@@ -1082,6 +1082,7 @@ mod tests {
             step: MoveStep::Bootstrap,
             adds: false,
             replaces: None,
+            clears: false,
         };
         let held = |shard: &Shard| (shard.replica().role, shard.retention_pins());
         let (role, pins) = held(&source().shard);
@@ -1441,6 +1442,7 @@ mod tests {
             step: MoveStep::CatchUp,
             adds: false,
             replaces: None,
+            clears: false,
         };
         assert_eq!(s.moving.as_ref(), Some(&m));
         assert!(listed.version > started);

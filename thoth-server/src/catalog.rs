@@ -441,6 +441,27 @@ pub enum Change {
     /// ([`ShardRange::remove_replica`]), and a removal leaving the Shard fewer Replicas than
     /// `replicas`. New in 0.0.4: proposed only at cluster level 0.0.4 or above.
     RemoveReplica { id: Uuid, shard: u32, node: Uuid },
+    /// Node `node`'s Secondary Replica of Shard `shard` of the active Collection `id`, outside
+    /// its In-sync set, asked its Primary Replica for a Seq that Replica's log no longer holds
+    /// as frames (CL9): it is added again in place, by a Move from the Primary Replica that adds
+    /// ([`Change::AddReplica`]) to that Node, which stays placed and clears what it holds of the
+    /// Shard first ([`Move::clears`]), then copies it as an added Replica's Node does
+    /// (`thoth-ng-6xc9.20`). Proposed by the Primary Replica under its Primary term
+    /// `primary_term`. Refused for a Shard at another Primary term, a Node holding no Secondary
+    /// Replica of it or in its In-sync set, and as [`Change::AddReplica`] is otherwise, between
+    /// Nodes of different releases included ([`Catalog::refuses_move`]). New in 0.0.4: proposed
+    /// only at cluster level 0.0.4 or above.
+    AddReplicaAgain {
+        id: Uuid,
+        shard: u32,
+        node: Uuid,
+        primary_term: u64,
+    },
+    /// The destination of Move `move_id` of Shard `shard` of the active Collection `id`, added
+    /// again in place ([`Change::AddReplicaAgain`]), removed what it held of the Shard: it
+    /// copies the Shard from here on. Refused for a Move not listed, or that clears nothing. New
+    /// in 0.0.4, as the change that lists such a Move.
+    MoveCleared { id: Uuid, shard: u32, move_id: u64 },
 }
 
 /// openraft logs a change by it.
@@ -518,6 +539,12 @@ impl Display for Change {
             } => write!(f, "{id}: replicas {replicas}, min_in_sync {min_in_sync}"),
             Change::RemoveReplica { id, shard, node } => {
                 write!(f, "remove the Replica of {id} Shard {shard} on {node}")
+            }
+            Change::AddReplicaAgain {
+                id, shard, node, ..
+            } => write!(f, "add the Replica of {id} Shard {shard} on {node} again"),
+            Change::MoveCleared { id, shard, move_id } => {
+                write!(f, "Move {move_id} of {id} Shard {shard} cleared")
             }
         }
     }
@@ -650,6 +677,12 @@ pub struct Move {
     /// none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<Uuid>,
+    /// One that adds a Replica again in place ([`Change::AddReplicaAgain`]): its destination
+    /// holds a Replica of the Shard that cannot follow the log, which it removes before the
+    /// copy, and [`Change::MoveCleared`] records that, taking this off; until then nothing is
+    /// copied. New in 0.0.4, absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clears: bool,
 }
 
 impl Move {
@@ -1088,13 +1121,45 @@ impl Catalog {
                 id,
                 shard,
                 destination,
-            } => self.start_move(version, (id, shard, destination), (false, None))?,
+            } => self.start_move(version, (id, shard, destination), (false, None, false))?,
             Change::AddReplica {
                 id,
                 shard,
                 node,
                 replaces,
-            } => self.start_move(version, (id, shard, node), (true, replaces))?,
+            } => self.start_move(version, (id, shard, node), (true, replaces, false))?,
+            Change::AddReplicaAgain {
+                id,
+                shard,
+                node,
+                primary_term,
+            } => {
+                let c = self.find(id, CollectionState::Active)?;
+                let s = (c.shards.iter().find(|s| s.shard_id == shard))
+                    .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+                if s.primary_term != primary_term {
+                    let held = s.primary_term;
+                    return Err(format!("Shard {shard} of {id} is at Primary term {held}"));
+                }
+                // A member holds the log through the committed Seq, which its pin keeps (CL9).
+                if s.in_sync.contains(&node) {
+                    return Err(format!("{node} is in sync for {id} Shard {shard}"));
+                }
+                if s.moving.is_none() && !s.secondary_replicas().any(|n| n == node) {
+                    return Err(format!(
+                        "{node} holds no Secondary Replica of {id} Shard {shard}"
+                    ));
+                }
+                self.start_move(version, (id, shard, node), (true, None, true))?
+            }
+            Change::MoveCleared { id, shard, move_id } => {
+                let (c, s, m) = self.listed_move(id, shard, move_id)?;
+                if !m.clears {
+                    return Err(format!("Move {move_id} clears nothing"));
+                }
+                s.moving = Some(Move { clears: false, ..m });
+                *c = version;
+            }
             Change::AlterReplicas {
                 id,
                 replicas,
@@ -1178,6 +1243,10 @@ impl Catalog {
                 let (c, s, m) = self.listed_move(id, shard, move_id)?;
                 if m.step != MoveStep::Bootstrap {
                     return Err(format!("Move {move_id} is past its bootstrap"));
+                }
+                // What it holds is no copy (CL9): it is removed first (`thoth-ng-6xc9.20`).
+                if m.clears {
+                    return Err(format!("Move {move_id} clears its destination first"));
                 }
                 s.moving = Some(Move {
                     step: MoveStep::CatchUp,
@@ -1661,12 +1730,13 @@ impl Catalog {
     /// Lists a Move of Shard `shard` of the active Collection `id` from its Primary Replica to
     /// Node `destination`, which joins the Placement, under id `version`: a Move proper
     /// ([`Change::StartMove`]), or one that `adds` a Replica ([`Change::AddReplica`]), which a
-    /// Collection of `replicas` 1 refuses, and that `replaces` the Secondary Replica on a Node.
+    /// Collection of `replicas` 1 refuses, and that `replaces` the Secondary Replica on a Node,
+    /// or `clears` the one on `destination`, placed already ([`Change::AddReplicaAgain`]).
     fn start_move(
         &mut self,
         version: u64,
         (id, shard, destination): (Uuid, u32, Uuid),
-        (adds, replaces): (bool, Option<Uuid>),
+        (adds, replaces, clears): (bool, Option<Uuid>, bool),
     ) -> Result<(), String> {
         let state = self.nodes.get(&destination).map(|n| n.state);
         // A Move copies files, keyspaces and log records its destination's release may not
@@ -1704,7 +1774,7 @@ impl Catalog {
                 "Collection {id} has `replicas` 1: a Replica is added only to a Collection of more"
             ))
             }
-            _ if s.placement.contains(&destination) => {
+            _ if s.placement.contains(&destination) && !clears => {
                 return Err(format!("Node {destination} holds a Replica of {named}"))
             }
             (_, Some(source), _) => source,
@@ -1721,6 +1791,7 @@ impl Catalog {
             step: MoveStep::Bootstrap,
             adds,
             replaces,
+            clears,
         });
         c.version = version;
         Ok(())
@@ -4223,6 +4294,7 @@ mod tests {
             step: MoveStep::Bootstrap,
             adds: false,
             replaces: None,
+            clears: false,
         };
         assert_eq!(s.moving.as_ref(), Some(&listed));
         assert_eq!(listed.holder(), format!("move-{version}"));
@@ -4474,6 +4546,7 @@ mod tests {
             step: MoveStep::Bootstrap,
             adds: true,
             replaces: None,
+            clears: false,
         };
         let added = &catalog.collections[0];
         let s = &added.shards[0];
@@ -4592,6 +4665,107 @@ mod tests {
         let refused = catalog.apply(change).unwrap_err();
         assert!(refused.contains(why), "{refused}");
         assert_eq!(*catalog, unchanged);
+    }
+
+    /// A Secondary Replica outside the In-sync set is added again in place by one change, under
+    /// its Shard's Primary term (`thoth-ng-6xc9.20`): placed still, it is copied anew, which
+    /// waits for its Node to record what it held removed ([`Change::MoveCleared`]), then ends as
+    /// any add does. Refused as an add is, between Nodes of different releases too, changing
+    /// nothing.
+    #[test]
+    fn a_replica_outside_the_in_sync_set_is_added_again_in_place_clearing_what_it_held_first() {
+        let mut catalog = three_and_one();
+        let c = catalog.collections[0].clone();
+        let s = c.shards[0].clone();
+        let (primary, term) = (s.primary_replica.unwrap(), s.primary_term);
+        let secondary = s.secondary_replicas().next().unwrap();
+        let outside = (1..=5)
+            .map(Uuid::from_u128)
+            .find(|n| !s.placement.contains(n));
+        let again = |shard, node, primary_term| Change::AddReplicaAgain {
+            id: c.id,
+            shard,
+            node,
+            primary_term,
+        };
+        // In sync, it holds the log through the committed Seq, which its pin keeps (CL9).
+        refuses(&mut catalog, again(1, secondary, term), "is in sync");
+        refuses(&mut catalog, again(1, primary, term), "is in sync");
+        let removed = Change::RemoveFromInSync {
+            id: c.id,
+            shard: 1,
+            node: secondary,
+            primary_term: term,
+        };
+        catalog.apply(removed).unwrap();
+        for (change, why) in [
+            (again(1, secondary, term + 1), "Primary term"),
+            (
+                again(1, outside.unwrap(), term),
+                "holds no Secondary Replica",
+            ),
+            (again(3, secondary, term), "no Shard 3"),
+        ] {
+            refuses(&mut catalog, change, why);
+        }
+        let mut mixed = catalog.clone();
+        mixed.nodes.get_mut(&secondary).unwrap().addr.release = Some("99.0.0".into());
+        refuses(
+            &mut mixed,
+            again(1, secondary, term),
+            "before or after the upgrade",
+        );
+
+        // Added again: placed still, copying, so no Secondary Replica; the roles unchanged.
+        let move_id = catalog.apply(again(1, secondary, term)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        let listed = Move {
+            id: move_id,
+            source: primary,
+            destination: secondary,
+            step: MoveStep::Bootstrap,
+            adds: true,
+            replaces: None,
+            clears: true,
+        };
+        assert_eq!(s.moving.as_ref(), Some(&listed));
+        assert_eq!(
+            (&s.placement, s.primary_term),
+            (&c.shards[0].placement, term)
+        );
+        assert!(!s.hosted_on(secondary));
+        assert!(s.secondary_replicas().all(|n| n != secondary));
+        assert_eq!(s.replicas_held(), 3);
+        let (id, shard) = (c.id, 1);
+        let cleared = Change::MoveCleared { id, shard, move_id };
+        let bootstrapped = Change::MoveBootstrapped { id, shard, move_id };
+        refuses(&mut catalog, again(1, secondary, term), "moving already");
+        refuses(
+            &mut catalog,
+            bootstrapped.clone(),
+            "clears its destination first",
+        );
+        // Its Node removed what it held: copied from here on, then as any add.
+        catalog.apply(cleared.clone()).unwrap();
+        refuses(&mut catalog, cleared, "clears nothing");
+        catalog.apply(bootstrapped).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.hosted_on(secondary) && s.secondary_replicas().any(|n| n == secondary));
+        let version = catalog.collections[0].version;
+        let in_sync = Change::InSync {
+            id,
+            shard,
+            node: secondary,
+            primary_term: term,
+            version,
+        };
+        catalog.apply(in_sync).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(s.moving, None);
+        assert_eq!(
+            (&s.in_sync, &s.placement),
+            (&c.shards[0].in_sync, &c.shards[0].placement)
+        );
     }
 
     /// One change alters `replicas` and `min_in_sync`. Raised, it places nothing: the Leader
@@ -4989,6 +5163,7 @@ mod tests {
             step: MoveStep::Bootstrap,
             adds: true,
             replaces: Some(b),
+            clears: false,
         };
         assert_eq!(shard(&catalog).moving, Some(listed));
         let step = |change: fn(Uuid, u32, u64) -> Change| change(id, 1, move_id);

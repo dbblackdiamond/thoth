@@ -425,7 +425,7 @@ impl Coordinator {
     /// then its files; and the Collection's files here once none of its Shards is placed here.
     /// Its identity is marked retired, not dropped: it opens here again only once a Move's
     /// import has copied it anew (`Engine::retire_shard_keyspaces`).
-    fn remove_replicas(&self, c: &Collection, gone: &[u32]) -> Result<(), String> {
+    pub(super) fn remove_replicas(&self, c: &Collection, gone: &[u32]) -> Result<(), String> {
         let mut hosts = lock(&self.hosts);
         let host = hosts.get(&c.id).cloned();
         let (leaving, staying): (Vec<_>, Vec<_>) = (host.iter().flat_map(|h| h.shards.clone()))

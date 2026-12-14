@@ -368,7 +368,9 @@ impl Coordinator {
     /// One attempt at Move `m`'s bootstrap of Shard `shard` of Collection `id` here: copies the
     /// Shard unless its directory holds a finished import, then records it, unless the Move is
     /// no longer listed at its bootstrap. Why it waits, if the source refuses its export for
-    /// the Move's releases.
+    /// the Move's releases. A Move that adds the Replica here again ([`Move::clears`]) first
+    /// removes the one held here, which cannot follow the log, and records that: only an
+    /// import writes there from then on (CL8, `thoth-ng-6xc9.20`).
     pub(super) fn bootstrap_once(
         &self,
         id: Uuid,
@@ -380,6 +382,20 @@ impl Coordinator {
         let Some((c, at, MoveStep::Bootstrap)) = listed else {
             return Ok(None);
         };
+        // Read from the Catalog, not the Move claimed: its removal is recorded since, maybe.
+        if (c.shards[at].moving.as_ref()).is_some_and(|m| m.clears) {
+            let _change = lock(&self.changes);
+            self.remove_replicas(c, &[shard])?;
+            self.progressed(m.id);
+            let cleared = Change::MoveCleared {
+                id,
+                shard,
+                move_id: m.id,
+            };
+            // The next attempt copies, as the Catalog lists it.
+            let recorded = self.move_on(cleared).map(|()| None);
+            return recorded.map_err(|e| format!("recording the removal: {e}"));
+        }
         let (fs, root, identity) = (&*self.fs, self.shard_root(id, shard), c.identity(at));
         // Only an import writes there while the Move is at its bootstrap, its marker first; a
         // Replica retired here before, whose removal was cut, left files and no marker.
