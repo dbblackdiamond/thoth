@@ -760,9 +760,17 @@ fn a_write_waits_on_an_in_sync_secondary_replica_that_does_not_answer_until_the_
     cluster.stop(at);
     cluster.start(at);
     caught_up(&cluster, &c, 0..20);
+    // And it is in the In-sync set again, its Primary Replica committing from outside: a loaded
+    // machine's restart outlasted the lag timeout, and the Primary Replica restarted before the
+    // Replica was admitted again committed alone, as it should (thoth-ng-6xc9.113).
+    let p = cluster.at(primary);
+    all_in_sync(&cluster);
+    eventually("the Primary Replica commits from outside", || {
+        let replica = replica(&cluster.nodes[p], &c, &s);
+        replica.shard.replica().outside_commit
+    });
     // The Primary Replica's Node restarted, a pin no Secondary Replica names, as one the
     // Catalog no longer lists, is released; the listed one is held still.
-    let p = cluster.at(primary);
     let stray = replica_holder(Uuid::now_v7());
     replica(&cluster.nodes[p], &c, &s)
         .shard
@@ -772,7 +780,8 @@ fn a_write_waits_on_an_in_sync_secondary_replica_that_does_not_answer_until_the_
     cluster.start(p);
     let held = replica_on(&cluster, primary, &c, &s);
     assert_eq!(held.shard.replica().role, ReplicaRole::PrimaryReplica);
-    assert!(held.shard.replica().outside_commit);
+    let listed = first(&cluster);
+    assert!(held.shard.replica().outside_commit, "{listed:#?}");
     assert_eq!(pinned(&held), BTreeSet::from([replica_holder(secondary)]));
     write(&cluster.nodes[p], 20..30);
     caught_up(&cluster, &c, 0..30);
