@@ -32,7 +32,9 @@
 //! ([`Change::RemoveFromInSync`], `thoth-ng-6xc9.5`): the Primary Replica proposes it under its
 //! own Primary term, and acknowledges without it only once the change is applied on its Node
 //! (CL3). One being admitted is admitted no longer, which needs no change (`thoth-ng-6xc9.34`),
-//! once its admission cannot be in the Catalog (`thoth-ng-6xc9.125`).
+//! once its admission cannot be in the Catalog (`thoth-ng-6xc9.125`); a Primary Replica reopened
+//! under the outside commit counts so each Secondary Replica outside the set, as its admission
+//! may have been proposed before the restart (`thoth-ng-6xc9.128`).
 //! Either way it catches up again, and is admitted again as any other. Below `min_in_sync`
 //! nothing commits, so no write is acknowledged on fewer Replicas than the Collection asks.
 //!
@@ -78,7 +80,9 @@ pub(super) struct Followers {
     admitting: BTreeSet<Uuid>,
     /// By Node, the Collection version its [`Change::InSync`] named, whose outcome is not known:
     /// the Leader may have committed it, so it is admitted still while this Node's Catalog holds
-    /// the Collection at that version, the only one it applies at ([`Followers::let_go`]).
+    /// the Collection at that version, the only one it applies at ([`Followers::let_go`]). At
+    /// this Node's start, the version its Catalog held, for each that may have had one
+    /// ([`Coordinator::reopened`]).
     proposed: HashMap<Uuid, u64>,
     /// By Node, a Seq durable here that its Secondary Replica lacked when this Replica last
     /// looked, and since when it has seen it lacking it ([`Followers::lag`]).
@@ -402,6 +406,30 @@ impl Coordinator {
         self.hold_commit_mode(identity, host)
     }
 
+    /// The Replica here of Shard `s` of `c` (`identity`) opened as the Primary Replica under the
+    /// outside commit, as at this Node's start: before, it may have proposed [`Change::InSync`]
+    /// for a Secondary Replica and not learnt the outcome, which [`Followers::proposed`] kept in
+    /// memory only; the committed Catalog may list that Replica in sync, this Node's not, and
+    /// the Leader name it the Primary Replica (CL2, CL4, `thoth-ng-6xc9.128`). An admission puts
+    /// the Primary Replica under the outside commit, durably, before it is proposed, and keeps
+    /// it there while its outcome is unknown, so one opened out of it proposed none. So each
+    /// Secondary Replica `s` places outside the In-sync set is counted as one whose admission's
+    /// outcome is unknown, at the Collection's version here, which is at least the one any such
+    /// change named (RG5), the only one it applies at: let go of as [`Followers::let_go`] says,
+    /// or at its lapse ([`Self::lapse`]), which comes at the first look for one that has not
+    /// asked since this Node started.
+    pub(super) fn reopened(&self, identity: ShardIdentity, (c, s): (&Collection, &ShardRange)) {
+        if !holds_primary(s, self.node_id()) {
+            return;
+        }
+        let mut followers = lock(&self.followers);
+        let f = followers.entry(identity).or_default();
+        for node in s.secondary_replicas().filter(|n| !s.in_sync.contains(n)) {
+            f.admitting.insert(node);
+            f.proposed.insert(node, c.version);
+        }
+    }
+
     /// Lets go of each Replica being admitted to the In-sync set of Shard `s` (`identity`) that
     /// `s` no longer names a Secondary Replica, as an added one whose add was abandoned: the
     /// commit waits on it no more. Under `changes`.
@@ -516,7 +544,9 @@ impl Coordinator {
     /// `server.replica_lag_timeout`, silent or stuck, or, in the In-sync set, whose lease has
     /// been out that long, silent on an idle Shard too (CL12): it keeps up no longer until a
     /// shipment brings it the whole log again; being admitted, it is admitted no longer
-    /// ([`Self::lapse`]); in sync, its removal is proposed ([`Self::remove_lagging`]). Blocking.
+    /// ([`Self::lapse`]), as is one counted for an admission proposed before this Node started,
+    /// maybe, that has not asked since ([`Self::reopened`]); in sync, its removal is proposed
+    /// ([`Self::remove_lagging`]). Blocking.
     ///
     /// shortcut: the removals are proposed one after the other, each waiting for its change;
     /// propose them together if a Node holding many Primary Replicas loses one holding their
@@ -560,7 +590,10 @@ impl Coordinator {
                         metrics::gauge!(REPLICA_LAG_SECONDS, &labels).set(since.as_secs_f64());
                         seen.insert((identity, node));
                         let since = since.max(silent.get(&node).copied().unwrap_or_default());
-                        if since > timeout {
+                        // Counted for an admission proposed before this Node started, maybe
+                        // (`Self::reopened`), and silent since: its removal is proposed at once.
+                        let forgot = f.proposed.contains_key(&node) && !f.held.contains_key(&node);
+                        if since > timeout || forgot {
                             f.whole_to.remove(&node);
                             late.push((node, since, f.admitting.contains(&node)));
                         }
@@ -633,7 +666,7 @@ impl Coordinator {
         drop(followers);
         let (collection_id, shard) = (Uuid::from_u128(identity.collection_id), identity.shard_id);
         let lag_ms = since.as_millis() as u64;
-        tracing::warn!(%collection_id, shard, %node, lag_ms, cause = "lag_timeout", "a Secondary Replica being admitted to the In-sync set lags past server.replica_lag_timeout: admitted no longer, the writes wait on it no more");
+        tracing::warn!(%collection_id, shard, %node, lag_ms, cause = "lag_timeout", "a Secondary Replica being admitted to the In-sync set lags past server.replica_lag_timeout, or has not asked since this Node started: admitted no longer, the writes wait on it no more");
         self.set_commit_mode(identity);
     }
 
