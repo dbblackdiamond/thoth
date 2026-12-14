@@ -756,6 +756,8 @@ impl Coordinator {
                     f.unshippable.remove(&node);
                     drop(followers);
                     tracing::warn!(collection_id = %id, shard, %node, move_id, "a Secondary Replica asked for a Seq the log no longer holds: it is added again, copied anew from files");
+                    // One reconcile at a time: two would release one pin twice.
+                    let _changes = lock(&this.changes);
                     this.reconcile_placed();
                 }
                 Err(e) => {
