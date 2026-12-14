@@ -23,7 +23,7 @@ use thoth_engine::telemetry::Telemetry;
 use thoth_format::RecordBody;
 use thoth_server::admin;
 use thoth_server::catalog::{
-    replica_holder, Catalog, Collection, MoveStep, ShardRange, SHARDS_BELOW_MIN_IN_SYNC,
+    replica_holder, Catalog, Collection, MoveStep, ShardRange, RELEASE, SHARDS_BELOW_MIN_IN_SYNC,
 };
 use thoth_server::config::{Config, RaiseClusterLevel};
 use thoth_server::coordinator::{
@@ -526,6 +526,11 @@ fn in_sync_changes(c: &Collection, change: &str, cause: &str) -> u64 {
 fn each_secondary_replica_opens_as_one_follows_its_primary_replica_s_log_and_enters_the_in_sync_set(
 ) {
     let cluster = Cluster::of(3, no_change);
+    // Read once the Leader has raised the cluster level the joins made due: on a loaded machine
+    // that change came between this read and the create (thoth-ng-6xc9.113).
+    eventually("the cluster level raised", || {
+        cluster.same().level_due(RELEASE).is_none()
+    });
     let before = cluster.same();
     // Through a Node that is not the Leader: one change, each Shard on every Node.
     let collection = created(&cluster.nodes[2], &replicated(2, 3));
@@ -2414,7 +2419,10 @@ fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_le
         named_at + Duration::from_secs(2) < promoted_at,
         "{named_at:?}"
     );
-    write(&cluster.nodes[n], i + 1..i + 2);
+    // A write to this Shard: `doc-{i + 1}` may be on another, which a loaded machine had failed
+    // over too, its Replica named then waiting out its lease (thoth-ng-6xc9.113).
+    let j = doc_on(&c, at, i + 1);
+    write(&cluster.nodes[n], j..j + 1);
 }
 
 /// A Delete job under way when its Shard's Primary Replica's Node stops completes once: its
@@ -3293,11 +3301,17 @@ fn a_page_whose_replica_left_the_in_sync_set_reads_another_in_sync_replica() {
     let cluster = Cluster::of(3, lag_timeout);
     let (_, primary, secondary, neither) = one_shard_of_two_replicas(&cluster);
     let every = json!({ "filter": { "range": { "field": "year", "gte": 0 } }, "top_k": 20, "page_size": 5 });
-    let (status, first) = search(&cluster.nodes[secondary], &every);
-    assert_eq!(status, StatusCode::OK, "{first}");
     let ids: Vec<Uuid> = cluster.nodes.iter().map(Node::id).collect();
-    let token = first["pagination_token"].clone();
-    assert_eq!(named(&token, &ids), [Some(ids[secondary])]);
+    // A first page read on the Secondary Replica: a loaded machine's, its last ask caught up sent
+    // over the 1 s lag timeout ago, its Node's Catalog not current within a third of it, had its
+    // Node read the Primary Replica (thoth-ng-6xc9.113).
+    let mut token = Value::Null;
+    eventually("a first page read on the Secondary Replica", || {
+        let (status, first) = search(&cluster.nodes[secondary], &every);
+        assert_eq!(status, StatusCode::OK, "{first}");
+        token = first["pagination_token"].clone();
+        named(&token, &ids) == [Some(ids[secondary])]
+    });
     // Its asks unanswered, it lags past the timeout on a write and leaves the set.
     let asks = asks(&cluster);
     asks.gated.store(true, Ordering::SeqCst);
@@ -3898,6 +3912,12 @@ fn outside(cluster: &Cluster, s: &ShardRange) -> Uuid {
     ids.find(|n| !s.placement.contains(n)).unwrap()
 }
 
+/// How long a Move or an add may take, at most. 300 s, not 120: on a loaded machine a Move's
+/// copy took 54 to 75 s for 13 to 52 files of 2 to 12 KB, two at a time, each synced with its
+/// directory (3 to 11 s a file, the syncs queued behind the other test processes'), and its
+/// catch-up began 107 to 164 s past its start (thoth-ng-6xc9.113).
+const MOVE_WAIT: Duration = Duration::from_secs(300);
+
 /// Waits until every Node reads the first Shard of `articles` with `node` in its In-sync set
 /// and no Move listed; returns the Collection.
 fn added(cluster: &Cluster, node: Uuid) -> Collection {
@@ -3907,9 +3927,12 @@ fn added(cluster: &Cluster, node: Uuid) -> Collection {
         let c = catalog.collection(1, "articles").unwrap();
         let s = &c.shards[0];
         if s.in_sync.contains(&node) && s.moving.is_none() {
+            if start.elapsed() > Duration::from_secs(60) {
+                println!("added after {:?}", start.elapsed());
+            }
             return c.clone();
         }
-        assert!(start.elapsed() < Duration::from_secs(120), "{s:#?}");
+        assert!(start.elapsed() < MOVE_WAIT, "{s:#?}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -4608,7 +4631,9 @@ fn a_collection_of_one_replica_raised_to_two_under_a_client_writing_ends_with_tw
 #[test]
 fn lowering_replicas_from_three_to_two_removes_one_secondary_replica_of_each_shard_and_changes_no_primary_replica(
 ) {
-    let cluster = Cluster::of(3, no_change);
+    // No failover, a test-only setting: a loaded machine's Primary Replica was replaced at the
+    // default 10 s, which the lowering does not do (thoth-ng-6xc9.113).
+    let cluster = Cluster::of(3, no_failover);
     created(&cluster.nodes[0], &replicated(2, 3));
     let c = all_in_sync(&cluster);
     write(&cluster.nodes[0], 0..20);
@@ -4864,12 +4889,11 @@ fn moved(cluster: &Cluster, shard: u32, left: Uuid) -> ShardRange {
     };
     let start = Instant::now();
     while read().1.moving.is_some() {
-        assert!(
-            start.elapsed() < Duration::from_secs(120),
-            "{:#?}",
-            read().1
-        );
+        assert!(start.elapsed() < MOVE_WAIT, "{:#?}", read().1);
         std::thread::sleep(Duration::from_millis(20));
+    }
+    if start.elapsed() > Duration::from_secs(60) {
+        println!("Shard {shard} moved after {:?}", start.elapsed());
     }
     let (c, s) = read();
     let at = cluster.at(left);
@@ -5379,9 +5403,14 @@ fn failover_flag(found: &Value, shard: u32) -> Option<bool> {
 /// naming a Primary Replica seconds late, and their Catalogs are not current meanwhile
 /// (thoth-ng-6xc9.113). That Node's place.
 fn one_voter(cluster: &Cluster) -> usize {
-    runtime()
-        .block_on(cluster.nodes[0].coordinator.set_voter_count(1))
-        .unwrap();
+    // Set again while no Leader is known: a loaded machine's election under way.
+    eventually("the voter count set to 1", || {
+        match runtime().block_on(cluster.nodes[0].coordinator.set_voter_count(1)) {
+            Ok(()) => true,
+            Err(ApiError::ClusterUnavailable(_)) => false,
+            Err(e) => panic!("{e}"),
+        }
+    });
     let mut voter = None;
     eventually("one Node alone votes", || {
         voter = sole_voter(cluster);
