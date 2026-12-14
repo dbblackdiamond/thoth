@@ -1,7 +1,8 @@
 //! Power cuts at every step of a change of Primary Replica, of a returning Replica's cut-back, of
 //! a Secondary Replica following its Primary Replica's log, and of a Secondary Replica catching
-//! up and entering the In-sync set (clustering design section 9.3, thoth-ng-6xc9.14), and of a
-//! Move of either Replica to a fourth Node (section 8, thoth-ng-6xc9.21).
+//! up and entering the In-sync set (clustering design section 9.3, thoth-ng-6xc9.14), of a
+//! Move of either Replica to a fourth Node (section 8, thoth-ng-6xc9.21), and of a Secondary
+//! Replica added again in place, copied anew (section 9.2, thoth-ng-6xc9.20).
 //!
 //! Three Nodes, or four for a Move, in one process, on one in-memory network, each over its own
 //! data directory through a `FaultFs` of its own: Node 0 the Leader and the one voter, draining,
@@ -31,8 +32,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs};
+use thoth_engine::log::LogError;
 use thoth_engine::manifest::ReplicaRole;
-use thoth_server::catalog::ShardRange;
+use thoth_server::catalog::{replica_holder, ShardRange};
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator};
 use thoth_server::host::ShardHost;
@@ -831,6 +833,84 @@ fn moved(run: &mut Run, secondary: bool) -> Vec<Hits> {
     run.end()
 }
 
+/// [`tune`], and a retention pin held for a Secondary Replica outside the In-sync set raised once
+/// it has held the log back a second (`server.replica_pin_timeout`).
+fn short_pin(config: &mut Config) {
+    tune(config);
+    config.server.replica_pin_timeout = Duration::from_secs(1);
+}
+
+/// Writes the documents of [`BEFORE`] again through the Node at 0, one batch under an Op id of
+/// its own, until acknowledged: their revisions before go dead, for compaction to drop. Their
+/// fields as written first, so what was acknowledged reads as it did.
+fn written_again(run: &mut Run) {
+    static ROUNDS: AtomicUsize = AtomicUsize::new(0);
+    let op = format!("again-{}", ROUNDS.fetch_add(1, Ordering::SeqCst));
+    let documents: Vec<Value> = (1..=BEFORE).map(batch_article).collect();
+    let body = json!({ "documents": documents }).to_string();
+    let (path, headers) = (
+        format!("{COLLECTIONS}/articles/documents"),
+        [("Op-Id", &*op)],
+    );
+    run.until("the documents written again", |r| {
+        let sent = send(&r.nodes[0].api, "POST", &path, &headers, &body);
+        runtime().block_on(sent).0 == StatusCode::OK
+    });
+}
+
+/// CL8, CL9, `Change::AddReplicaAgain`, `Change::MoveCleared` (thoth-ng-6xc9.20): the Secondary
+/// Replica, cut off from its Primary Replica, leaves the In-sync set; the documents are written
+/// again and again meanwhile, its pin is raised past `server.replica_pin_timeout`, and compaction
+/// takes Seqs it lacks. Then the operation: reached again, it asks for a Seq the log no longer
+/// holds, and its Primary Replica has it added again in place: its Node removes what it holds,
+/// records that, copies the Shard anew from files, catches up and enters the In-sync set, which
+/// ends the Move. A cut leaves each change made or not, the removal resumed at the Node's start,
+/// the copy only once the Catalog records the removal, resumed or made again.
+fn readded(run: &mut Run) -> Vec<Hits> {
+    let (p, s) = run.led();
+    let (a, b) = (run.id(p).to_string(), run.id(s).to_string());
+    run.network.partition(&a, &b);
+    let i = run.next();
+    run.put(0, i);
+    run.until("the Secondary Replica leaves the In-sync set", |r| {
+        r.shard().in_sync.len() == 1
+    });
+    let asks = run.replica(s).unwrap().shard.committed_seq() + 1;
+    for _ in 0..4 {
+        written_again(run);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let holder = replica_holder(run.id(s));
+    run.until("compaction takes Seqs the Secondary Replica lacks", |r| {
+        let Some(primary) = r.replica(p) else {
+            return false;
+        };
+        let pins = primary.shard.retention_pins();
+        let raised = pins
+            .iter()
+            .find(|q| q.holder == holder)
+            .map_or(0, |q| q.seq);
+        let packs = primary.shard.packs().into_iter();
+        let past = packs.filter(|q| q.last_seq >= asks && q.last_seq <= raised);
+        let ids: Vec<u64> = past.map(|q| q.pack_id).collect();
+        if ids.len() > 1 {
+            let _ = primary.shard.compact_packs(&ids);
+        }
+        let shipped = primary.shard.ship_frames(asks, 1 << 20);
+        matches!(shipped, Err(LogError::NotShippable { .. }))
+    });
+    run.begin();
+    run.network.heal();
+    for _ in 0..3 {
+        let i = run.next();
+        run.put(0, i);
+    }
+    run.until("the Replica added again settles", |r| {
+        r.shard().moving.is_none() && r.settled()
+    });
+    run.end()
+}
+
 fn primary_moved(run: &mut Run) -> Vec<Hits> {
     moved(run, false)
 }
@@ -861,9 +941,14 @@ const AT_ONCE: usize = 4;
 /// the Shard after each operation ([`Run::check`]) and runs the next from there. A cut that run
 /// does not reach, as its hits vary with what ran before (a log rotation, a seal), is listed and
 /// not made; at most three quarters may be, so that a change of the operation's steps shows.
-fn cut_at_each_step(name: &str, (op, n): (Op, usize)) {
+fn cut_at_each_step(name: &str, op: (Op, usize)) {
+    cut_at_each_step_tuned(name, op, tune);
+}
+
+/// [`cut_at_each_step`], its Nodes' settings `tune`d.
+fn cut_at_each_step_tuned(name: &str, (op, n): (Op, usize), tune: Tune) {
     let started = Instant::now();
-    let mut first = Run::new(format!("{name}, clean"), n);
+    let mut first = Run::tuned(format!("{name}, clean"), n, tune);
     let hits = op(&mut first);
     first.check();
     let mut cuts = Vec::new();
@@ -888,7 +973,7 @@ fn cut_at_each_step(name: &str, (op, n): (Op, usize)) {
                 while let Some(cut) = cuts.get(next.fetch_add(1, Ordering::SeqCst)) {
                     let run = cluster.get_or_insert_with(|| {
                         let taken = first.lock().unwrap().take();
-                        taken.unwrap_or_else(|| Run::new(format!("{name}, set up"), n))
+                        taken.unwrap_or_else(|| Run::tuned(format!("{name}, set up"), n, tune))
                     });
                     let (role, point, nth) = (ROLES[cut.role], &cut.point, cut.nth);
                     run.what = format!("{name}, {role} cut at {point} #{nth}, after {}", run.what);
@@ -961,6 +1046,11 @@ fn a_move_of_a_secondary_replica_cut_at_each_step_on_each_node_finishes_or_is_un
 #[test]
 fn replicas_lowered_then_raised_cut_at_each_step_on_each_node_removes_then_adds_the_replica() {
     cut_at_each_step("resized", (resized, 3));
+}
+
+#[test]
+fn a_secondary_replica_added_again_in_place_cut_at_each_step_on_each_node_is_copied_anew() {
+    cut_at_each_step_tuned("readded", (readded, 3), short_pin);
 }
 
 /// Found by the node_down cuts above (`thoth-ng-6xc9.68`). A Node restarted without a Leader
