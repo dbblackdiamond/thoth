@@ -310,16 +310,22 @@ fn caught_up(cluster: &Cluster, c: &Collection, ids: std::ops::Range<u64>) {
 }
 
 /// Waits until every Replica of every Shard of `articles` is in its Shard's In-sync set, as
-/// every Node reads it; returns the Collection.
+/// every Node reads it, for at most 120 s; returns the Collection. Not 60: each admission is
+/// refused once another Shard's change lands first, so a loaded machine admitted the eight
+/// Secondary Replicas of a Collection just created over 37 s, past 60 at a higher load
+/// (thoth-ng-6xc9.113).
 fn all_in_sync(cluster: &Cluster) -> Collection {
     let start = Instant::now();
     loop {
         let catalog = cluster.same();
         let c = catalog.collection(1, "articles").unwrap();
         if c.shards.iter().all(|s| s.in_sync == s.placement) {
+            if start.elapsed() > Duration::from_secs(30) {
+                println!("every Replica in sync after {:?}", start.elapsed());
+            }
             return c.clone();
         }
-        assert!(start.elapsed() < Duration::from_secs(60), "{c:#?}");
+        assert!(start.elapsed() < Duration::from_secs(120), "{c:#?}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1319,6 +1325,13 @@ fn a_secondary_replica_whose_node_stops_leaves_the_in_sync_set_and_once_back_ent
     assert_eq!(in_sync(&cluster.nodes[p]), BTreeSet::from([primary]));
     cluster.stop(p);
     cluster.start(p);
+    // Written once its reconcile made it the Primary Replica again: on a loaded machine that
+    // outlasted the 1 s ingest wait, the write refused 503 (thoth-ng-6xc9.113).
+    let back = replica_on(&cluster, primary, &c, &s);
+    eventually("the restarted Replica is the Primary Replica again", || {
+        back.shard.replica().role == ReplicaRole::PrimaryReplica
+    });
+    drop(back);
     write(&cluster.nodes[p], 30..40);
     // Reached again, it catches up and enters the set again.
     cluster.network.heal();
@@ -1509,23 +1522,40 @@ fn a_primary_replica_cut_off_from_its_in_sync_set_stops_answering_gets_once_its_
     eventually("a get answered under its lease", || {
         get(&api, "doc-0").0 == StatusCode::OK
     });
+    let drift = cluster.nodes[0].coordinator.settings().replica_lease_drift;
     cut_off(&cluster, primary);
     let cut = Instant::now();
-    let (status, headers, refused) = loop {
-        let got = get(&api, "doc-0");
-        if got.0 != StatusCode::OK {
-            break got;
+    // The safety property, on when each get was sent, not when its answer came back, which a
+    // loaded machine delays: none sent once the lease and the drift bound have run out is
+    // answered (thoth-ng-6xc9.113). Gets go on until one sent past that is answered.
+    let mut refused = None;
+    loop {
+        let sent = cut.elapsed();
+        let (status, headers, got) = get(&api, "doc-0");
+        let back = cut.elapsed();
+        if status == StatusCode::OK {
+            assert!(
+                sent < LEASE + drift,
+                "a get sent {sent:?} after the cut answered: {got}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{got}");
+            assert_eq!(got["error"]["code"], "no_lease", "{got}");
+            assert_eq!(headers["retry-after"], "1");
+            refused.get_or_insert((sent, back));
+        }
+        if sent >= LEASE + drift {
+            break;
         }
         assert!(cut.elapsed() < Duration::from_secs(60), "never refused");
         std::thread::sleep(Duration::from_millis(10));
-    };
-    let took = cut.elapsed();
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
-    assert_eq!(refused["error"]["code"], "no_lease", "{refused}");
-    assert_eq!(headers["retry-after"], "1");
-    // Not at once: the lease renewed by the last heartbeat holds a while.
-    assert!(took >= LEASE / 4, "{took:?}");
-    assert!(took < LEASE + Duration::from_secs(2), "{took:?}");
+    }
+    let (sent, back) = refused.expect("a get refused");
+    println!("the first get refused was sent {sent:?} after the cut, answered {back:?} after it");
+    // Not at once: the lease renewed by the last heartbeat holds a while. And refused soon
+    // after it runs out: a liveness bound, 2 s past it for a loaded machine.
+    assert!(back >= LEASE / 4, "{back:?}");
+    assert!(sent < LEASE + drift + Duration::from_secs(2), "{sent:?}");
     assert_eq!(
         in_sync(&cluster.nodes[cluster.at(primary)]),
         c.shards[0].placement
@@ -1580,8 +1610,11 @@ fn gets_go_on_while_the_voters_have_no_majority() {
 #[test]
 fn an_idle_shard_keeps_its_lease_by_one_heartbeat_per_pair_of_nodes_not_one_per_shard() {
     const SHARDS: u32 = 8;
+    // No failover: a loaded machine's Node silent 10 s had its Primary Replicas replaced during
+    // the window, which left the other Node none to take heartbeats for (thoth-ng-6xc9.113).
     fn shards(config: &mut Config) {
         lease(config);
+        no_failover(config);
         config.server.max_shards_per_collection = SHARDS;
         config.server.replica_lag_timeout = Duration::from_secs(2);
     }
@@ -1621,6 +1654,16 @@ fn an_idle_shard_keeps_its_lease_by_one_heartbeat_per_pair_of_nodes_not_one_per_
         "each lease renewed without a write"
     );
     // Lost: the gets are refused, then the silent Replicas removed, and the gets answered.
+    // Counted from a moment each is in sync, none taken out since: a loaded machine may have
+    // taken one out for its lag past the 2 s timeout before, and admitted it again, or just
+    // before the count (thoth-ng-6xc9.113). One out from then on stays out: none is heard.
+    let lagged = loop {
+        let lagged = in_sync_changes(&c, "left", "lag_timeout");
+        all_in_sync(&cluster);
+        if in_sync_changes(&c, "left", "lag_timeout") == lagged {
+            break lagged;
+        }
+    };
     beats.lost.store(true, Ordering::SeqCst);
     eventually("a get refused for want of a lease", || {
         let (status, _, got) = get(&cluster.nodes[0].api, &format!("doc-{}", ids[0]));
@@ -1636,7 +1679,8 @@ fn an_idle_shard_keeps_its_lease_by_one_heartbeat_per_pair_of_nodes_not_one_per_
         let c = catalog.collection(1, "articles").unwrap();
         c.shards.iter().all(|s| s.in_sync.len() == 1)
     });
-    assert_eq!(in_sync_changes(&c, "left", "lag_timeout"), SHARDS as u64);
+    let left = in_sync_changes(&c, "left", "lag_timeout") - lagged;
+    assert_eq!(left, SHARDS as u64);
     assert!(every_get(StatusCode::OK), "no lease needed alone");
     // Heard again: admitted, holding their leases.
     beats.lost.store(false, Ordering::SeqCst);
@@ -2229,22 +2273,21 @@ fn a_write_acknowledged_before_a_change_of_primary_replica_outlives_the_next_one
         config.server.replica_lag_timeout = Duration::from_secs(60);
     }
     let mut cluster = Cluster::of(3, timeouts);
-    // The Leader, Node 0, alone votes, so the Catalog changes with the two others stopped.
-    runtime()
-        .block_on(cluster.nodes[0].coordinator.set_voter_count(1))
-        .unwrap();
+    // The Leader alone votes, so the Catalog changes with the two others stopped: Node 0 but
+    // where a loaded machine's election had moved the lead before (thoth-ng-6xc9.113).
+    let leader = one_voter(&cluster);
     created(&cluster.nodes[0], &replicated(3, 3));
     all_in_sync(&cluster);
     // A Shard led by a Node that does not lead, whichever: a loaded machine may have moved
     // Node 2's Primary Replicas before (thoth-ng-6xc9.98). The other such Node is `next`.
     let (lost, c, at) = led_elsewhere(&cluster);
-    let next = 3 - lost;
+    let next = 3 - lost - leader;
     let s = c.shards[at].clone();
-    let [follower, first, old] = [0, next, lost].map(|n| cluster.nodes[n].id());
-    // The Replica on `next` named first, as the Leader hears no Indexing lag from Node 0's,
+    let [follower, first, old] = [leader, next, lost].map(|n| cluster.nodes[n].id());
+    // The Replica on `next` named first, as the Leader hears no Indexing lag from its own,
     // and no Secondary Replica reaches a Primary Replica on either.
-    unanswered(&cluster, 0, "IndexingLag");
-    unanswered(&cluster, 0, "ShipReplica");
+    unanswered(&cluster, leader, "IndexingLag");
+    unanswered(&cluster, leader, "ShipReplica");
     unanswered(&cluster, next, "ShipReplica");
     // The Secondary Replicas hold the next write without learning of its commit: the lost
     // Node's answers that tell one past now are lost.
@@ -2307,14 +2350,18 @@ fn a_write_acknowledged_before_a_change_of_primary_replica_outlives_the_next_one
 #[test]
 fn a_secondary_replica_named_the_primary_replica_takes_the_role_only_once_the_lease_it_granted_ran_out(
 ) {
-    // 12 s, not 8: a loaded machine named the Replica 9.2 s after the cut, its lease out by
-    // then (thoth-ng-6xc9.54).
-    const LONG_LEASE: Duration = Duration::from_secs(12);
+    // 16 s, not 8: a loaded machine named the Replica 9.2 s after the cut, its lease out by
+    // then (thoth-ng-6xc9.54), and 10.4 s, under 2 s before it ran out (thoth-ng-6xc9.113). A
+    // test-only setting: the test checks the role waits for the lease, however long.
+    const LONG_LEASE: Duration = Duration::from_secs(16);
     fn timeouts(config: &mut Config) {
         failover(config);
         config.server.replica_lease = LONG_LEASE;
     }
     let cluster = Cluster::of(3, timeouts);
+    // The Node cut off never leads: a loaded machine's election had made it the Leader, and
+    // the Replica named 8.6 to 12.8 s after the cut, against 3.1 to 4.1 s (thoth-ng-6xc9.113).
+    one_voter(&cluster);
     created(&cluster.nodes[0], &replicated(3, 2));
     all_in_sync(&cluster);
     // Not Node 1's Shard alone: a loaded machine may have moved it before the cut.
@@ -3103,6 +3150,9 @@ fn a_secondary_replica_out_of_touch_serves_searches_while_its_catalog_is_current
 fn searches_go_on_on_the_secondary_replica_from_the_loss_of_its_primary_replica_s_node_through_its_change(
 ) {
     let mut cluster = Cluster::of(3, no_change);
+    // The Node lost never leads: a loaded machine's election had made it the Leader, and the
+    // others' Catalogs were not current through the election that followed (thoth-ng-6xc9.113).
+    let leader = one_voter(&cluster);
     created(&cluster.nodes[0], &replicated(3, 2));
     let c = all_in_sync(&cluster);
     write(&cluster.nodes[0], 0..30);
@@ -3114,7 +3164,8 @@ fn searches_go_on_on_the_secondary_replica_from_the_loss_of_its_primary_replica_
     for stopped in [true, false] {
         let c = cluster.same().collection(1, "articles").unwrap().clone();
         let holds = |at: &usize| c.shards.iter().any(|s| s.primary_replica == Some(ids[*at]));
-        let lost = (1..3)
+        let lost = (0..3)
+            .filter(|at| *at != leader)
             .find(holds)
             .expect("a Primary Replica on a Node that does not lead");
         let (c, at) = led_by(&cluster, lost);
@@ -3153,7 +3204,7 @@ fn searches_go_on_on_the_secondary_replica_from_the_loss_of_its_primary_replica_
         while changed.elapsed() < Duration::from_secs(2) {
             search(&cluster);
         }
-        let on = match s.secondary_replicas().next() == Some(ids[0]) {
+        let on = match s.secondary_replicas().next() == Some(ids[leader]) {
             true => "the Leader's Node",
             false => "a follower's",
         };
@@ -3781,11 +3832,21 @@ fn add(node: &Node, c: &Collection, on: Uuid) -> (StatusCode, Value) {
 /// deadline pass first, the Move abandoned all the same (thoth-ng-6xc9.98). Sent again while
 /// the Leader changes under it; one committed unknown to it leaves no Move to cancel again.
 fn cancel(node: &Node, move_id: u64, what: &str) {
+    let listed = cancel_unless_ended(node, move_id, what);
+    assert!(listed, "{what}: the Catalog lists no Move {move_id}");
+}
+
+/// [`cancel`], save that the Move may have ended before the cancel: whether the Catalog still
+/// listed it.
+fn cancel_unless_ended(node: &Node, move_id: u64, what: &str) -> bool {
     let path = format!("/cluster/moves/{move_id}");
     let (start, mut unknown) = (Instant::now(), false);
     loop {
         let (status, answer) = runtime().block_on(call(&node.admin, "DELETE", &path, ""));
         let message = answer["error"]["message"].as_str().unwrap_or_default();
+        if message.ends_with(&format!("lists no Move {move_id}")) {
+            return false;
+        }
         let late = status == StatusCode::SERVICE_UNAVAILABLE
             && message.contains(&format!("Move {move_id} is abandoned"));
         let electing = message == "no Leader is known" || message.contains("on leader change");
@@ -3796,7 +3857,7 @@ fn cancel(node: &Node, move_id: u64, what: &str) {
         }
         let gone = unknown && status == StatusCode::NOT_FOUND;
         assert!(status == StatusCode::OK || late || gone, "{what}: {answer}");
-        return;
+        return true;
     }
 }
 
@@ -3804,21 +3865,31 @@ fn cancel(node: &Node, move_id: u64, what: &str) {
 /// by its source yet, as its message asks: on a loaded machine the source's reconcile may
 /// outlast nine tenths of the request deadline (thoth-ng-6xc9.98). Made again too while no
 /// Leader is known, as during an election a loaded machine sets off: nothing was proposed; and
-/// while its change was discarded by one, its outcome unknown.
+/// while its change was discarded by one, or not committed in time, its outcome unknown
+/// (thoth-ng-6xc9.113).
 fn again_while_unheld(mut call: impl FnMut() -> (StatusCode, Value)) -> (StatusCode, Value) {
     let start = Instant::now();
     loop {
         let (status, answer) = call();
         let message = answer["error"]["message"].as_str().unwrap_or_default();
-        // A Move listed already is returned: asking again after an unknown outcome is safe.
+        // An add listed already is returned, a Move answered by its caller ([`move_to`]):
+        // asking again after an unknown outcome is safe.
         let again = message.contains("the same call, made again, returns once it does")
             || message == "no Leader is known"
-            || message.contains("discarded on leader change");
+            || message.contains("has to forward request to: None, None")
+            || outcome_unknown(message);
         if !again || start.elapsed() > Duration::from_secs(120) {
             return (status, answer);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Whether a Catalog change refused with `message` may have been made all the same: discarded
+/// by a change of Leader, or not committed in time.
+fn outcome_unknown(message: &str) -> bool {
+    message.contains("discarded on leader change")
+        || message.contains("no Leader committed the change in time")
 }
 
 /// The Node of `cluster` holding no Replica of `s`.
@@ -3958,11 +4029,11 @@ fn holds_done(primary: &ShardHost, replica: &ShardHost, done: &[Done]) {
     }
 }
 
-/// [`lag_timeout`] and [`lease`], under the default `server.primary_replica_timeout`: under
-/// a loaded machine the least, 3 s, replaces a Primary Replica whose writer is merely slow.
-fn lag_and_lease(config: &mut Config) {
-    lag_timeout(config);
-    lease(config);
+/// Packs sealed at the default `log.seal_age`, not every tenth of a second, for a Move's tests:
+/// a Move copies its Shard file by file, and a loaded machine took 70 s over the 90 Packs a
+/// client writing for a minute had sealed, past the minutes the tests wait (thoth-ng-6xc9.113).
+fn sealed_at_default(config: &mut Config) {
+    config.engine.log.seal_age = EngineConfig::default().log.seal_age;
 }
 
 /// CL2, CL6: a Replica added to a Shard holding documents, Packed and in its log, under a
@@ -3976,9 +4047,13 @@ fn a_replica_added_under_a_client_writing_enters_the_in_sync_set_holding_every_a
     // No failover: a loaded machine's writer, slow under the client, outlasted half the
     // default timeout and its Replica was replaced, ending the add (thoth-ng-6xc9.98). The
     // other two Nodes stop as for SIGTERM below, naming another Primary Replica themselves.
+    // The default `server.replica_lag_timeout`, as in the raised test: under a loaded machine
+    // 1 s lapsed the admission of the Replica catching up under the client again and again
+    // (thoth-ng-6xc9.113).
     fn timeouts(config: &mut Config) {
-        lag_and_lease(config);
+        lease(config);
         no_failover(config);
+        sealed_at_default(config);
     }
     let mut cluster = Cluster::of(3, timeouts);
     // Node 0 alone votes, so the Catalog changes once the other two stop; it holds no Replica
@@ -4271,11 +4346,19 @@ fn an_added_replica_catching_up_is_listed_kept_while_it_follows_then_abandoned_w
     gates.asks.store(true, Ordering::SeqCst);
     nothing_added(&cluster, (&s, d, &p), "abandoned for no progress");
 
-    // Added again, and cancelled at its catch-up.
+    // Added again, and cancelled at its catch-up. Added again while the Move ended before the
+    // cancel came: on a loaded machine the Leader had abandoned it first (thoth-ng-6xc9.113).
+    // Closing the asks gate would not hold it: without progress it is abandoned after STALL.
     gates.asks.store(false, Ordering::SeqCst);
-    added_to_catch_up(&cluster);
-    let move_id = first(&cluster).moving.unwrap().id;
-    cancel(&cluster.nodes[2], move_id, "cancelled");
+    for attempt in 1.. {
+        let answer = added_to_catch_up(&cluster);
+        let move_id = answer["collections"][0]["shards"][0]["moving"]["id"].as_u64();
+        if cancel_unless_ended(&cluster.nodes[2], move_id.unwrap(), "cancelled") {
+            break;
+        }
+        assert!(attempt < 5, "each add ended before its cancel");
+        nothing_added(&cluster, (&s, d, &p), "ended before its cancel");
+    }
     nothing_added(&cluster, (&s, d, &p), "cancelled");
     drop(p);
     let at = cluster.at(d);
@@ -4362,7 +4445,8 @@ fn an_added_replica_cut_at_each_step_on_its_destination_is_resumed_once_it_resta
 /// Replica lost and replaced, it follows the new one, which admits it to the In-sync set.
 #[test]
 fn an_added_replica_catching_up_follows_a_new_primary_replica_into_the_in_sync_set() {
-    // The default `server.primary_replica_timeout`, as in `lag_and_lease`.
+    // The default `server.primary_replica_timeout`: under a loaded machine the least, 3 s,
+    // replaces a Primary Replica whose writer is merely slow.
     let mut cluster = Cluster::of(3, lease);
     created(&cluster.nodes[0], &replicated(1, 2));
     let c = all_in_sync(&cluster);
@@ -4406,14 +4490,17 @@ fn alter(node: &Node, body: Value) -> (StatusCode, Value) {
 }
 
 /// Asks `node` to remove the Replica on Node `on` of Shard `shard` of the Collection `id`: the
-/// answer. Sent again while no Leader answers, as under a loaded machine an election may run.
+/// answer. Sent again while no Leader answers, as under a loaded machine an election may run,
+/// and after a 504, its outcome unknown: a loaded machine's removal outlasted the request
+/// deadline, and a Replica removed is answered as removed (thoth-ng-6xc9.113).
 fn remove(node: &Node, (id, shard): (Uuid, u32), on: Uuid) -> (StatusCode, Value) {
     let path = format!("/cluster/collections/{id}/shards/{shard}/replicas/{on}");
     let start = Instant::now();
     loop {
         let (status, answer) = runtime().block_on(call(&node.admin, "DELETE", &path, ""));
         let leaderless = answer["error"]["code"] == "cluster_unavailable";
-        if !leaderless || start.elapsed() > Duration::from_secs(60) {
+        let late = status == StatusCode::GATEWAY_TIMEOUT;
+        if !(leaderless || late) || start.elapsed() > Duration::from_secs(60) {
             return (status, answer);
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -4459,6 +4546,7 @@ fn a_collection_of_one_replica_raised_to_two_under_a_client_writing_ends_with_tw
     fn timeouts(config: &mut Config) {
         lease(config);
         no_failover(config);
+        sealed_at_default(config);
     }
     let cluster = Cluster::of(2, timeouts);
     created(&cluster.nodes[0], &articles(1).to_string());
@@ -4565,34 +4653,37 @@ fn a_secondary_replica_removed_under_a_client_writing_loses_no_acknowledged_writ
         no_failover(config);
     }
     let mut cluster = Cluster::of(3, timeouts);
+    // The Leader, the one voter, is never cut off, and called: a loaded machine's elections
+    // with X cut off had no Leader commit a removal for a minute (thoth-ng-6xc9.113).
+    let l = one_voter(&cluster);
     let mut decl = articles(1);
     (decl["replicas"], decl["min_in_sync"]) = (json!(2), json!(2));
-    created(&cluster.nodes[0], &decl.to_string());
+    created(&cluster.nodes[l], &decl.to_string());
     let c = all_in_sync(&cluster);
     let s = c.shards[0].clone();
     let (primary, d) = (s.primary_replica.unwrap(), outside(&cluster, &s));
-    let (status, answer) = add(&cluster.nodes[0], &c, d);
+    let (status, answer) = add(&cluster.nodes[l], &c, d);
     assert_eq!(status, StatusCode::OK, "{answer}");
     let c = added(&cluster, d);
-    let leader = cluster.nodes[0].id();
+    let leader = cluster.nodes[l].id();
     // A Secondary Replica on a Node other than the Leader, cut off later, and the other.
     let mut secondaries: Vec<Uuid> = c.shards[0].secondary_replicas().collect();
     secondaries.sort_by_key(|n| *n == leader);
     let (x, y) = (secondaries[0], secondaries[1]);
-    let client = Client::start(&cluster.nodes[0].api, 0);
+    let client = Client::start(&cluster.nodes[l].api, 0);
     client.wrote(5);
 
     let id = c.id;
-    // As the Leader, Node 0, reads it: X's Catalog stops following while X is cut off. Only
+    // As the Leader reads it: X's Catalog stops following while X is cut off. Only
     // the placement: under a loaded machine the In-sync set may change meanwhile, by lag.
     let placed = || -> Vec<BTreeSet<Uuid>> {
-        let catalog = cluster.nodes[0].coordinator.catalog();
+        let catalog = cluster.nodes[l].coordinator.catalog();
         let c = catalog.collection(1, "articles").unwrap();
         c.shards.iter().map(|s| s.placement.clone()).collect()
     };
     let refuses = |(on, shard): (Uuid, u32), (status, code, why): (StatusCode, &str, &str)| {
         let before = placed();
-        let (answered, refusal) = remove(&cluster.nodes[0], (id, shard), on);
+        let (answered, refusal) = remove(&cluster.nodes[l], (id, shard), on);
         assert_eq!(answered, status, "{refusal}");
         assert_eq!(refusal["error"]["code"], code, "{refusal}");
         let message = refusal["error"]["message"].as_str().unwrap();
@@ -4604,25 +4695,38 @@ fn a_secondary_replica_removed_under_a_client_writing_loses_no_acknowledged_writ
     refuses((primary, 1), conflict("change the Primary Replica first"));
     refuses((Uuid::from_u128(9), 1), missing("no Node"));
     refuses((x, 2), missing("no Shard 2"));
-    let (status, refusal) = remove(&cluster.nodes[0], (Uuid::from_u128(9), 1), x);
+    let (status, refusal) = remove(&cluster.nodes[l], (Uuid::from_u128(9), 1), x);
     assert_eq!(status, StatusCode::NOT_FOUND, "{refusal}");
 
-    // X cut off leaves the In-sync set: Y, in it, is then needed by `min_in_sync`.
+    // X cut off leaves the In-sync set: Y, in it, is then needed by `min_in_sync`. In it once
+    // more if a loaded machine took it out for lag meanwhile, as one out is removed whatever
+    // `min_in_sync` (thoth-ng-6xc9.113).
     cut_off(&cluster, x);
-    eventually("X leaves the In-sync set", || {
-        !in_sync(&cluster.nodes[0]).contains(&x)
+    eventually("X leaves the In-sync set, Y in it", || {
+        let set = in_sync(&cluster.nodes[l]);
+        !set.contains(&x) && set.contains(&y)
     });
     refuses((y, 1), conflict("`min_in_sync`, 2"));
-    let (status, answer) = remove(&cluster.nodes[0], (id, 1), x);
+    let (status, answer) = remove(&cluster.nodes[l], (id, 1), x);
     assert_eq!(status, StatusCode::OK, "{answer}");
     let placed = answer["collections"][0]["shards"][0]["placement"].clone();
     assert_eq!(placed, json!(BTreeSet::from([primary, y])), "{answer}");
     // Again: answered as removed.
-    let (status, answer) = remove(&cluster.nodes[0], (id, 1), x);
+    let (status, answer) = remove(&cluster.nodes[l], (id, 1), x);
     assert_eq!(status, StatusCode::OK, "{answer}");
-    // Two Replicas, `replicas`: Y stays, `min_in_sync` lowered or not.
-    refuses((y, 1), conflict("`min_in_sync`, 2"));
-    let (status, answer) = alter(&cluster.nodes[0], json!({ "min_in_sync": 1 }));
+    // Two Replicas, `replicas`: Y stays, `min_in_sync` lowered or not. Taken out of the
+    // In-sync set for lag meanwhile, as the comment above has it, it is refused for `replicas`
+    // alone (thoth-ng-6xc9.113).
+    let (status, refusal) = remove(&cluster.nodes[l], (id, 1), y);
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["error"]["code"], "remove_refused", "{refusal}");
+    let message = refusal["error"]["message"].as_str().unwrap();
+    let why = ["`min_in_sync`, 2", "fewer Replicas than `replicas`"];
+    assert!(why.iter().any(|w| message.contains(w)), "{message}");
+    let catalog = cluster.nodes[l].coordinator.catalog();
+    let now = &catalog.collection(1, "articles").unwrap().shards[0];
+    assert_eq!(now.placement, BTreeSet::from([primary, y]));
+    let (status, answer) = alter(&cluster.nodes[l], json!({ "min_in_sync": 1 }));
     assert_eq!(status, StatusCode::OK, "{answer}");
     refuses((y, 1), conflict("fewer Replicas than `replicas`"));
     client.wrote(5);
@@ -4711,16 +4815,19 @@ fn an_alter_of_replicas_is_refused_changing_nothing_above_the_nodes_not_draining
 
 // Moves of a Shard with Secondary Replicas (clustering design section 8, thoth-ng-6xc9.21).
 
-/// [`no_failover`] and [`lease`], with a request deadline of 20 s: a write a hand-over holds
-/// waits for it.
+/// [`no_failover`], [`lease`] and [`sealed_at_default`], with a request deadline of 20 s: a
+/// write a hand-over holds waits for it.
 fn moving(config: &mut Config) {
     no_failover(config);
     lease(config);
+    sealed_at_default(config);
     config.server.request_deadline = Duration::from_secs(20);
 }
 
 /// Asks `node` to move the Replica on Node `source` of Shard `shard` of `c`, its Primary
-/// Replica's when none, to Node `to` (`POST /cluster/moves`): the answer.
+/// Replica's when none, to Node `to` (`POST /cluster/moves`): the answer. Made again after an
+/// outcome unknown, it finds the Move made, refused as moving already to `to`: answered as the
+/// first call would have been, the Placement (thoth-ng-6xc9.113).
 fn move_to(
     node: &Node,
     (c, shard): (&Collection, u32),
@@ -4732,7 +4839,16 @@ fn move_to(
         body["source"] = json!(source);
     }
     let (path, body) = ("/cluster/moves", body.to_string());
-    again_while_unheld(|| runtime().block_on(call(&node.admin, "POST", path, &body)))
+    let (mut unknown, made) = (false, format!("to Node {to}"));
+    again_while_unheld(|| {
+        let (status, answer) = runtime().block_on(call(&node.admin, "POST", path, &body));
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        if unknown && message.contains("is moving already") && message.ends_with(&made) {
+            return (StatusCode::OK, placement(node));
+        }
+        unknown |= outcome_unknown(message);
+        (status, answer)
+    })
 }
 
 /// Waits until every Node of `cluster` reads Shard `shard` of `articles` listing no Move, and
@@ -5257,15 +5373,44 @@ fn failover_flag(found: &Value, shard: u32) -> Option<bool> {
     Some(freshness.get("failover").is_some_and(|f| *f == true))
 }
 
+/// The voter count set to 1: the Node seated, the Leader, leads the Catalog from then on, so no
+/// election a loaded machine sets off moves the Leader onto a Node a test stops or cuts off.
+/// Such a Leader lost has the others elect another, which counts each Node's silence afresh,
+/// naming a Primary Replica seconds late, and their Catalogs are not current meanwhile
+/// (thoth-ng-6xc9.113). That Node's place.
+fn one_voter(cluster: &Cluster) -> usize {
+    runtime()
+        .block_on(cluster.nodes[0].coordinator.set_voter_count(1))
+        .unwrap();
+    let mut voter = None;
+    eventually("one Node alone votes", || {
+        voter = sole_voter(cluster);
+        voter.is_some()
+    });
+    voter.unwrap()
+}
+
+/// The place of the one Node of `cluster` that votes, if one alone does.
+fn sole_voter(cluster: &Cluster) -> Option<usize> {
+    let catalog = cluster.same();
+    let mut voters = catalog.nodes.iter().filter(|(_, n)| n.voter);
+    match (voters.next(), voters.next()) {
+        (Some((id, _)), None) => Some(cluster.at(*id)),
+        _ => None,
+    }
+}
+
 /// A Node of `cluster`, by its place, that does not lead, holding a Shard's Primary Replica of
-/// `articles`; that Collection as `cluster` reads it, and the Shard's place.
+/// `articles`; that Collection as `cluster` reads it, and the Shard's place. The Leader is the
+/// one voter if one alone votes ([`one_voter`]), else Node 0, which the cluster started on.
 fn led_elsewhere(cluster: &Cluster) -> (usize, Collection, usize) {
+    let leader = sole_voter(cluster).unwrap_or(0);
     let c = cluster.same().collection(1, "articles").unwrap().clone();
     let leads = |at: &usize| {
         let id = cluster.nodes[*at].id();
-        c.shards.iter().any(|s| s.primary_replica == Some(id))
+        *at != leader && c.shards.iter().any(|s| s.primary_replica == Some(id))
     };
-    let lost = (1..3)
+    let lost = (0..cluster.nodes.len())
         .find(leads)
         .expect("a Primary Replica on a Node that does not lead");
     let (c, at) = led_by(cluster, lost);
