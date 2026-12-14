@@ -373,10 +373,15 @@ pub enum ShardResponse {
         primary_term: u64,
     },
     /// The answering Node's monotonic clock, in ms, and the epoch that names its process's
-    /// readings (`Clock::monotonic_epoch`): the stamp the next heartbeat renews from.
+    /// readings (`Clock::monotonic_epoch`): the stamp the next heartbeat renews from. And the
+    /// Shards, their Primary Replica on the answering Node and a Secondary Replica on the
+    /// asking one, whose lease the asking Node is not to grant, their Primary Replica's writer
+    /// stuck (`thoth-ng-6xc9.115`); left out when empty.
     Heartbeat {
         epoch: u64,
         stamp: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        withheld: Vec<ShardIdentity>,
     },
     /// The Replica's Indexing lag, in ms.
     IndexingLag {
@@ -1341,13 +1346,13 @@ impl ShardClient {
 
     /// Node `node`'s heartbeat, renewing from `stamp` under `epoch` the lease it grants the
     /// Primary Replica of each of `shards` here ([`ShardRequest::Heartbeat`]): the epoch and
-    /// stamp to renew from next.
+    /// stamp to renew from next, and the Shards whose lease not to grant.
     pub async fn heartbeat(
         &self,
         node: Uuid,
         (epoch, stamp): (u64, u64),
         shards: Vec<ShardIdentity>,
-    ) -> Result<(u64, u64), ApiError> {
+    ) -> Result<((u64, u64), Vec<ShardIdentity>), ApiError> {
         let request = ShardRequest::Heartbeat {
             node,
             epoch,
@@ -1355,7 +1360,11 @@ impl ShardClient {
             shards,
         };
         match self.call(&request).await? {
-            ShardResponse::Heartbeat { epoch, stamp } => Ok((epoch, stamp)),
+            ShardResponse::Heartbeat {
+                epoch,
+                stamp,
+                withheld,
+            } => Ok(((epoch, stamp), withheld)),
             _ => Err(unexpected()),
         }
     }

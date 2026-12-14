@@ -334,8 +334,10 @@ impl Coordinator {
     /// answer, its syncs slow under load or many steps queued before the probe, is making
     /// progress, and keeps its place (`thoth-ng-6xc9.99`). The whole timeout, as for a Node
     /// silent to the Leader, not half of it: on a loaded machine one sync took up to 5 s. The
-    /// one named then waits out the lease it granted, which this Node renewed meanwhile, so the
-    /// writes are taken again about the timeout and a lease after the stall. A writer that
+    /// one named waits out the lease it granted, which this Node stopped having it grant once
+    /// the writer had finished no step for the timeout less a lease and the drift bound
+    /// (`Self::heartbeat_from`, `thoth-ng-6xc9.115`): out by now, so the writes are taken again
+    /// about the timeout after the stall, and a Catalog window. A writer that
     /// failed then stops the Server, as a call finding it so does. A Replica not open yet, or
     /// not made the Primary Replica yet, is its reconcile's.
     fn replace_stuck(&self, rt: &tokio::runtime::Runtime, every: Duration) {
