@@ -197,7 +197,9 @@ none) and marked `"below_replicas": true` in `GET /cluster/placement`. `/readyz`
 the pod serves the Shard as before, and taking it out of the Service would only reduce redundancy
 further. Every pod reports both series from its own Catalog, the same values: alert on one pod's
 value or the maximum, not the sum. `thoth_log_commit_wait_seconds` is how long writes waited on
-their In-sync set, `thoth_cluster_replica_lag_seconds` how long each Secondary Replica has lacked a write, and
+their In-sync set, `thoth_cluster_replica_lag_seconds` how long each Secondary Replica has lacked a write,,
+`thoth_cluster_replica_pin_held_back_bytes` the log kept for it from compaction, which a pod down past
+`server.replica_pin_timeout` (12 h) no longer holds back: back, it is copied anew from files, and
 `thoth_cluster_in_sync_changes_total` each Replica leaving or entering a set. A get is answered
 by the Shard's Primary Replica only while each other Replica of the set grants it a lease,
 renewed by a heartbeat between their pods every second: a pod cut off from the set's others
