@@ -54,6 +54,10 @@ pub const VOTERS_DOWN: &str = "thoth_cluster_voters_down";
 /// By Collection (`collection`, its id), its Shards whose In-sync set is smaller than its
 /// `min_in_sync`, which refuse writes; 0 once it is dropping (gauge, clustering design 9.2).
 pub const SHARDS_BELOW_MIN_IN_SYNC: &str = "thoth_cluster_shards_below_min_in_sync";
+/// By Collection (`collection`, its id), its Shards whose In-sync set is smaller than its
+/// `replicas`: their redundancy is reduced ([`Collection::below_replicas`]; gauge,
+/// `thoth-ng-6xc9.10`).
+pub const SHARDS_BELOW_REPLICAS: &str = "thoth_cluster_shards_below_replicas";
 
 /// Sets the gauges read from the catalog the Server serves.
 pub(crate) fn publish(catalog: &Catalog) {
@@ -68,6 +72,9 @@ pub(crate) fn publish(catalog: &Catalog) {
             0
         };
         let collection = c.id.to_string();
+        let short = (c.shards.iter()).filter(|s| c.below_replicas(s)).count();
+        metrics::gauge!(SHARDS_BELOW_REPLICAS, "collection" => collection.clone())
+            .set(short as f64);
         metrics::gauge!(SHARDS_BELOW_MIN_IN_SYNC, "collection" => collection).set(below as f64);
     }
 }
@@ -1823,6 +1830,13 @@ impl Collection {
     /// Whether its Shard `s` has an In-sync set smaller than `min_in_sync`: it refuses writes.
     pub fn short_of_in_sync(&self, s: &ShardRange) -> bool {
         s.in_sync.len() < self.min_in_sync as usize
+    }
+
+    /// Whether its Shard `s`, the Collection active, has an In-sync set smaller than `replicas`:
+    /// it survives the loss of fewer Nodes than asked, as while a Replica is cut off, catching
+    /// up or being added.
+    pub fn below_replicas(&self, s: &ShardRange) -> bool {
+        self.state == CollectionState::Active && s.in_sync.len() < self.replicas as usize
     }
 
     /// Every declared Index definition, once the field dictionary gave the declared fields

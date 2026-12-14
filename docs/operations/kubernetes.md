@@ -189,8 +189,15 @@ that stops answering, its pod restarting or cut off, holds the Shard's writes fo
 itself once back and caught up. `"min_in_sync": 2` makes a Shard refuse writes, 503
 `in_sync_below_min`, while fewer Replicas are in sync, so with `"replicas": 2` a pod restart
 refuses its Shards' writes until it is back: `thoth_cluster_shards_below_min_in_sync` counts such
-Shards, `thoth_log_commit_wait_seconds` is how long writes waited on their In-sync set,
-`thoth_cluster_replica_lag_seconds` how long each Secondary Replica has lacked a write, and
+Shards. Any Shard whose `in_sync` set is smaller than its Collection's `replicas`, its redundancy
+reduced while a Replica is out of the set (cut off, restarting, catching up or being added), is
+counted by `thoth_cluster_shards_below_replicas{collection}`, named under `below_replicas` in
+`/readyz`'s body (its `count`, and the first 10 by Collection and Shard; left out while there is
+none) and marked `"below_replicas": true` in `GET /cluster/placement`. `/readyz` stays 200 for it:
+the pod serves the Shard as before, and taking it out of the Service would only reduce redundancy
+further. Every pod reports both series from its own Catalog, the same values: alert on one pod's
+value or the maximum, not the sum. `thoth_log_commit_wait_seconds` is how long writes waited on
+their In-sync set, `thoth_cluster_replica_lag_seconds` how long each Secondary Replica has lacked a write, and
 `thoth_cluster_in_sync_changes_total` each Replica leaving or entering a set. A get is answered
 by the Shard's Primary Replica only while each other Replica of the set grants it a lease,
 renewed by a heartbeat between their pods every second: a pod cut off from the set's others
