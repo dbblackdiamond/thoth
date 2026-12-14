@@ -8,21 +8,25 @@
 //!
 //! Three Nodes in one process, on one in-memory network, the Leader first and drained as the
 //! Collection is created, so that the Shard's two Replicas are on the others; the Secondary
-//! Replica's asks are dropped until it is to be admitted.
+//! Replica's asks are dropped until it is to be admitted. The pause tests of a restart with a
+//! Secondary Replica far behind and asking (thoth-ng-6xc9.144) run four, for three Replicas.
 mod common;
 
 use axum::http::StatusCode;
 use axum::Router;
 use common::*;
 use serde_json::json;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::RealFs;
+use thoth_engine::manifest::ReplicaRole;
 use thoth_server::catalog::{Catalog, Change};
-use thoth_server::coordinator::Coordinator;
-use thoth_server::shard_service::ShardRequest;
+use thoth_server::config::Config;
+use thoth_server::coordinator::{ApiError, Coordinator};
+use thoth_server::shard_service::{ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -80,10 +84,11 @@ enum AtInSync {
     Lost,
 }
 
-/// Three Nodes, the first the Leader and the others joined to it. Each Node as first started
-/// drops the Secondary Replicas' asks it takes while `asks_dropped`, counts those it answers in
-/// `asked` and those it holds in `in_flight`, and does to the first `Change::InSync` it takes
-/// what `at_in_sync` says; a Node restarted does none of it.
+/// Nodes, the first the Leader and the others joined to it. Each Node as first started drops
+/// the Secondary Replicas' asks it takes while `asks_dropped`, counts those it answers in
+/// `asked` and those it holds in `in_flight`, records in `changes` each Catalog change proposed
+/// to it, when it took it, and does to the first `Change::InSync` it takes what `at_in_sync`
+/// says; a Node restarted does none of it.
 struct Cluster {
     network: Arc<InMemoryNetwork>,
     dirs: Vec<tempfile::TempDir>,
@@ -91,14 +96,19 @@ struct Cluster {
     asks_dropped: Arc<AtomicBool>,
     asked: Arc<AtomicU64>,
     in_flight: Arc<AtomicU64>,
+    changes: Arc<Mutex<Vec<(Instant, Change)>>>,
     at_in_sync: Arc<Mutex<Option<AtInSync>>>,
 }
 
 impl Cluster {
     fn of_three() -> Self {
+        Self::of(3)
+    }
+
+    fn of(n: usize) -> Self {
         global_telemetry();
         let network = InMemoryNetwork::new(0, Faults::default());
-        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let dirs: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
         let nodes: Vec<Node> = dirs.iter().map(|d| node(d.path(), &network)).collect();
         let leader = nodes[0].id().to_string();
         runtime().block_on(async {
@@ -108,12 +118,14 @@ impl Cluster {
         });
         let asks_dropped = Arc::new(AtomicBool::new(false));
         let (asked, in_flight) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let changes: Arc<Mutex<Vec<(Instant, Change)>>> = Arc::default();
         let at_in_sync: Arc<Mutex<Option<AtInSync>>> = Arc::default();
         for node in &nodes {
-            let (dropped, asked, in_flight, at) = (
+            let (dropped, asked, in_flight, proposed, at) = (
                 Arc::clone(&asks_dropped),
                 Arc::clone(&asked),
                 Arc::clone(&in_flight),
+                Arc::clone(&changes),
                 Arc::clone(&at_in_sync),
             );
             // Held weakly: the network holds this handler.
@@ -126,8 +138,15 @@ impl Cluster {
                     if ask && dropped.load(Ordering::SeqCst) {
                         return Box::pin(async { Vec::new() });
                     }
+                    let change = change(&request);
+                    if let Some(change) = &change {
+                        proposed
+                            .lock()
+                            .unwrap()
+                            .push((Instant::now(), change.clone()));
+                    }
                     let mut cut = None;
-                    if in_sync_change(&request) {
+                    if matches!(change, Some(Change::InSync { .. })) {
                         match at.lock().unwrap().take() {
                             Some(AtInSync::Lost) => {
                                 dropped.store(true, Ordering::SeqCst);
@@ -164,6 +183,7 @@ impl Cluster {
             asks_dropped,
             asked,
             in_flight,
+            changes,
             at_in_sync,
         };
         cluster.same();
@@ -207,11 +227,19 @@ impl Cluster {
     /// Restarts the Node at `at` on what its files hold, as a supervisor restarts a Node that
     /// stopped: it serves the network with its handler as it is, none of the above.
     fn restart(&mut self, at: usize) {
+        self.restart_with(at, || ());
+    }
+
+    /// [`Self::restart`], running `between` once the Node has stopped, before it starts again:
+    /// what it returns.
+    fn restart_with<T>(&mut self, at: usize, between: impl FnOnce() -> T) -> T {
         let Node { coordinator, api } = self.nodes.remove(at);
         drop(api);
         assert!(stopped(coordinator, Duration::from_secs(60)), "still held");
+        let between = between();
         let up = node(self.dirs[at].path(), &self.network);
         self.nodes.insert(at, up);
+        between
     }
 }
 
@@ -250,20 +278,20 @@ fn shard_op(request: &[u8]) -> Option<ShardRequest> {
     }
 }
 
-/// Whether a call between Nodes proposes a `Change::InSync` to the Leader.
-fn in_sync_change(request: &[u8]) -> bool {
+/// The Catalog change a call between Nodes proposes to the Leader, if it is one.
+fn change(request: &[u8]) -> Option<Change> {
     use ciborium::Value;
     let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
-        return false;
+        return None;
     };
     let Some((Value::Text(name), Value::Map(fields))) = call.into_iter().next() else {
-        return false;
+        return None;
     };
     let change = fields
         .into_iter()
         .find(|(k, _)| k.as_text() == Some("change"));
     let change = change.and_then(|(_, c)| c.deserialized::<Change>().ok());
-    name == "Change" && matches!(change, Some(Change::InSync { .. }))
+    change.filter(|_| name == "Change")
 }
 
 /// Waits until `holds` holds, for at most 60 s, `what` saying what it waits for.
@@ -437,4 +465,353 @@ fn a_primary_replica_restarted_with_its_admission_s_outcome_unknown_takes_writes
     println!("doc-100 answered {answered:?} {paused:?} after the Primary Replica's Node restarted");
     assert_eq!(answered, Some(StatusCode::OK));
     assert!(paused < Duration::from_secs(4), "{paused:?}");
+}
+
+/// The documents written while the Secondary Replica A is cut off from its Primary Replica, its
+/// removal from the In-sync set included: what it lacks as the Primary Replica's Node restarts.
+/// Tunable; A is shipped the log in parts of up to 4 MiB (`file_copy::CHUNK_BYTES`).
+const BACKLOG: u64 = 5_000;
+/// The documents of each batch the backlog is written in, one Batch each.
+const BATCH: u64 = 100;
+/// The writes sent after the first one once the Primary Replica's Node restarted.
+const AFTER: u64 = 5;
+
+/// Whether the pause budgets themselves are asserted, as on a quiet machine:
+/// `THOTH_TEST_BUDGETS=1`.
+fn budgets() -> bool {
+    std::env::var_os("THOTH_TEST_BUDGETS").is_some()
+}
+
+/// The Seq through which the Replica of Collection `id`'s one Shard on `node` holds its log
+/// durably.
+fn durable(node: &Coordinator, id: Uuid) -> u64 {
+    node.replicas(id)[0].shard.durable_seq()
+}
+
+/// Puts `doc-{i}` for each `i` of `ids` through `api` in one batch, one Batch, under the Op id
+/// `batch-{first}`: its last Seq, if acknowledged within the request deadline.
+fn put_batch(api: &Router, ids: Range<u64>) -> Option<u64> {
+    let documents: Vec<_> = ids.clone().map(batch_article).collect();
+    let body = json!({ "documents": documents }).to_string();
+    let (path, op) = (
+        format!("{COLLECTIONS}/articles/documents"),
+        format!("batch-{}", ids.start),
+    );
+    runtime().block_on(async {
+        let (status, _, answer) = send(api, "POST", &path, &[("Op-Id", &op)], &body).await;
+        let last = answer["shards"][0]["last_seq"].as_u64();
+        last.filter(|_| status == StatusCode::OK)
+    })
+}
+
+/// [`put`] of `doc-{i}`, sent again after each 429 `backpressure` as [`send`] does, given up
+/// after `within`: its status and the 429s it took, if answered.
+fn put_counted(api: &Router, i: u64, within: Duration) -> Option<(StatusCode, u32)> {
+    let (path, body, op) = (
+        document(&format!("doc-{i}")),
+        article(i).to_string(),
+        format!("doc-{i}"),
+    );
+    let headers = [("Op-Id", op.as_str())];
+    let sent = async {
+        let mut held = 0;
+        loop {
+            let key = Some(MANAGEMENT_KEY);
+            let (status, headers, answer) =
+                send_once_as(api, key, "PUT", &path, &headers, &body).await;
+            if status != StatusCode::TOO_MANY_REQUESTS || answer["error"]["code"] != "backpressure"
+            {
+                return (status, held);
+            }
+            held += 1;
+            let secs = headers["retry-after"].to_str().unwrap().parse().unwrap();
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+        }
+    };
+    runtime().block_on(async { tokio::time::timeout(within, sent).await.ok() })
+}
+
+/// Whether a shard op's answer ships the log, the ask taken.
+fn shipped(answer: &[u8]) -> bool {
+    let answer = ciborium::from_reader::<Result<ShardResponse, ApiError>, _>(answer);
+    matches!(answer, Ok(Ok(ShardResponse::ShipReplica { .. })))
+}
+
+/// The Node-restart pause with a Secondary Replica far behind and asking (thoth-ng-6xc9.144):
+/// `articles` of `replicas` 3 on the three Nodes besides the Leader, drained as it is created.
+/// The Secondary Replica C stays in sync, so the Primary Replica stays under the outside commit;
+/// A is cut off from the Primary Replica's Node, leaves the In-sync set past
+/// `server.replica_lag_timeout`, and lacks [`BACKLOG`] documents acknowledged without it. The
+/// Primary Replica's Node restarts, unplanned, no hand-over (a drop); A is reconnected as it
+/// stops, so A lacks the whole backlog at the restart and asks from then on, every second, as
+/// after its cut. Reopened under the outside commit, the Primary Replica counts A as an
+/// admission of unknown outcome (`Coordinator::reopened`): its commit waits on A until A holds
+/// each write or is let go of. A Replica that has not asked by a lag look is let go of at once
+/// (the silent case, a removal's round trip); the restarted Node looks first as it opens, before
+/// it takes any ask, so the test keeps its messages to the Leader lost until it takes A's first
+/// ask, its removals of A reaching no Leader until then: A asking, it is let go of at its lapse
+/// only, `server.replica_lag_timeout` past the first look, unless it catches up first (the
+/// asking case). Any removal of A reaching the Leader sooner than that past the restart is the
+/// silent case's, and fails the test. `slow` delays the restarted Node's answers to A's asks it
+/// took, so that A cannot catch up within the timeout. Prints the lines `RESTART PAUSE:`.
+fn restart_with_a_far_behind(variant: &str, slow: Option<Duration>) {
+    let mut cluster = Cluster::of(4);
+    cluster.drain(true);
+    let mut decl = articles(1);
+    decl["replicas"] = json!(3);
+    let body = decl.to_string();
+    eventually("the Collection is created", || {
+        let created = runtime().block_on(call(&cluster.nodes[0].api, "POST", COLLECTIONS, &body));
+        created.0 == StatusCode::CREATED
+    });
+    cluster.drain(false);
+    let collection = cluster.same().collection(1, "articles").unwrap().clone();
+    let (id, s) = (collection.id, &collection.shards[0]);
+    let p = cluster.at(s.primary_replica.unwrap());
+    let mut secondaries = s.secondary_replicas().map(|n| cluster.at(n));
+    let (a, c) = (secondaries.next().unwrap(), secondaries.next().unwrap());
+    assert!(![p, a, c].contains(&0), "{collection:#?}");
+    let (p_id, a_id, c_id) = (
+        cluster.nodes[p].id(),
+        cluster.nodes[a].id(),
+        cluster.nodes[c].id(),
+    );
+    let start = Instant::now();
+    eventually("both Secondary Replicas are in sync", || {
+        cluster.nodes[p].lists_in_sync(a_id) && cluster.nodes[p].lists_in_sync(c_id)
+    });
+    println!("both Secondary Replicas in sync in {:?}", start.elapsed());
+
+    // A cut off: the first batch waits for its removal from the In-sync set.
+    let (leader_at, p_at, a_at) = (
+        cluster.nodes[0].address(),
+        cluster.nodes[p].address(),
+        cluster.nodes[a].address(),
+    );
+    cluster.network.partition(&a_at, &p_at);
+    let a_cut = durable(&cluster.nodes[a].coordinator, id);
+    let (start, mut batches) = (Instant::now(), Vec::new());
+    for first in (0..BACKLOG).step_by(BATCH as usize) {
+        let ids = first..(first + BATCH).min(BACKLOG);
+        let last = put_batch(&cluster.nodes[p].api, ids.clone());
+        let last = last.unwrap_or_else(|| panic!("the batch from doc-{first} is not acknowledged"));
+        batches.push((last, ids.end - ids.start));
+        if first == 0 {
+            println!(
+                "A removed from the In-sync set, the first batch acknowledged without it, in {:?}",
+                start.elapsed()
+            );
+            assert!(!cluster.nodes[p].lists_in_sync(a_id));
+        }
+    }
+    println!(
+        "{BACKLOG} documents acknowledged without A in {:?}",
+        start.elapsed()
+    );
+    assert_eq!(durable(&cluster.nodes[a].coordinator, id), a_cut);
+
+    // The restart, A reconnected as the Primary Replica's Node stops. The restarted Node's
+    // messages to the Leader are lost until it takes A's first ask (its wrapper, below).
+    let term = s.primary_term;
+    let (network, a_node) = (
+        Arc::clone(&cluster.network),
+        Arc::clone(&cluster.nodes[a].coordinator),
+    );
+    let p_durable = durable(&cluster.nodes[p].coordinator, id);
+    let start = Instant::now();
+    let (opened_from, a_durable) = cluster.restart_with(p, || {
+        network.heal();
+        network.cut_one_way(&p_at, &leader_at);
+        (Instant::now(), durable(&a_node, id))
+    });
+    drop(a_node);
+    // Each ask of A the restarted Node took: when, and its answer's bytes; the first heals the
+    // network, its removals of A proposed from then on reaching the Leader. `slow` delays the
+    // answer, the ask taken.
+    let taken: Arc<Mutex<Vec<(Instant, usize)>>> = Arc::default();
+    let (took, weak) = (Arc::clone(&taken), Arc::downgrade(&cluster.network));
+    cluster.network.wrap(&p_at, move |inner| -> Handler {
+        Arc::new(move |request: Vec<u8>| {
+            let from_a = matches!(shard_op(&request), Some(ShardRequest::ShipReplica { node, .. }) if node == a_id);
+            let (inner, took, weak) = (Arc::clone(&inner), Arc::clone(&took), weak.clone());
+            Box::pin(async move {
+                let answer = inner(request).await;
+                if from_a && shipped(&answer) {
+                    let first = {
+                        let mut took = took.lock().unwrap();
+                        took.push((Instant::now(), answer.len()));
+                        took.len() == 1
+                    };
+                    if let Some(network) = weak.upgrade().filter(|_| first) {
+                        network.heal();
+                    }
+                    if let Some(slow) = slow {
+                        tokio::time::sleep(slow).await;
+                    }
+                }
+                answer
+            })
+        })
+    });
+    let restarted = Instant::now();
+    println!(
+        "the Primary Replica's Node restarted in {:?}",
+        restarted - start
+    );
+    let api = cluster.nodes[p].api.clone();
+    let writes = std::thread::spawn(move || {
+        let writes = BACKLOG..=BACKLOG + AFTER;
+        (writes.map(|i| {
+            let sent = Instant::now();
+            let answered = put_counted(&api, i, Duration::from_secs(30));
+            (i, answered, sent.elapsed())
+        }))
+        .collect::<Vec<_>>()
+    });
+
+    // It measures the Primary Replica it restarted, under the outside commit.
+    let catalog = cluster.nodes[p].coordinator.catalog();
+    let held = &catalog.collection(1, "articles").unwrap().shards[0];
+    assert_eq!(
+        held.primary_replica,
+        Some(p_id),
+        "measured something else: the restarted Node does not hold the Primary Replica"
+    );
+    let replica = cluster.nodes[p].coordinator.replicas(id)[0].shard.replica();
+    assert!(
+        replica.role == ReplicaRole::PrimaryReplica && replica.outside_commit,
+        "measured something else: the Primary Replica reopened {replica:?}, not under the outside commit"
+    );
+    let start = Instant::now();
+    eventually("the restarted Node takes A's first ask", || {
+        !taken.lock().unwrap().is_empty()
+    });
+    println!(
+        "A's first ask taken {:?} after the restart",
+        start.elapsed()
+    );
+    let writes = writes.join().unwrap();
+    let timeout = Config::default().server.replica_lag_timeout;
+    let first_ask = taken.lock().unwrap()[0];
+    let asked = first_ask.0.saturating_duration_since(opened_from);
+    // When the Leader took each change of A's since the restarted Node began to open.
+    let of_a = |removal: bool| -> Vec<Duration> {
+        (cluster.changes.lock().unwrap().iter())
+            .filter(|(at, change)| {
+                *at >= opened_from
+                    && match change {
+                        Change::RemoveFromInSync { node, .. } => removal && *node == a_id,
+                        Change::InSync { node, .. } => !removal && *node == a_id,
+                        _ => false,
+                    }
+            })
+            .map(|(at, _)| *at - opened_from)
+            .collect()
+    };
+    let (removals, admissions) = (of_a(true), of_a(false));
+    let silent = removals.iter().any(|at| *at < timeout);
+    let lag = p_durable - a_durable;
+    let documents: u64 = (batches.iter())
+        .filter(|(last, _)| *last > a_durable)
+        .map(|(_, n)| n)
+        .sum();
+
+    let says = |line: String| println!("RESTART PAUSE: ({variant}) {line}");
+    says(format!(
+        "variant: {}, backlog {BACKLOG} documents in batches of {BATCH}",
+        match slow {
+            None => "realistic backlog, no delay".to_string(),
+            Some(slow) => format!("slow link, the restarted Node's answers to A delayed {slow:?}"),
+        }
+    ));
+    says(format!(
+        "A's lag at the restart: {lag} Seqs, {documents} documents (the Primary Replica durable through Seq {p_durable}, A through {a_durable})"
+    ));
+    says(format!(
+        "case: {}; A's first ask taken {asked:?} after the restarted Node began to open ({:?} after it was up), its answer {} bytes, {} asks taken; at the Leader since it began to open, A's removals {removals:?}, admissions {admissions:?}",
+        match silent {
+            true => "SILENT (A let go of at a lag look before it asked)",
+            false => "asking (A asked before any lag look let it go)",
+        },
+        first_ask.0.saturating_duration_since(restarted),
+        first_ask.1,
+        taken.lock().unwrap().len()
+    ));
+    let answered = |answered: &Option<(StatusCode, u32)>| match answered {
+        Some((status, held)) => format!("{status} after {held} 429 backpressure"),
+        None => "unanswered".into(),
+    };
+    let (first, after) = writes.split_first().unwrap();
+    says(format!(
+        "first write, doc-{}: paused {:?}, {}",
+        first.0,
+        first.2,
+        answered(&first.1)
+    ));
+    for (i, got, paused) in after {
+        says(format!(
+            "write after, doc-{i}: paused {paused:?}, {}",
+            answered(got)
+        ));
+    }
+
+    assert!(!silent, "measured the silent case, not the asking one: A was let go of before it asked, its removals at the Leader {removals:?} after the restart");
+    assert!(
+        asked + Duration::from_secs(1) < timeout,
+        "could not establish the asking case: A first asked {asked:?} after the restart, near its lapse"
+    );
+    if slow.is_some() {
+        assert!(
+            !removals.is_empty(),
+            "measured something else: A, its answers slowed, caught up within server.replica_lag_timeout"
+        );
+    }
+    let now = cluster.nodes[0].coordinator.catalog();
+    let now = &now.collection(1, "articles").unwrap().shards[0];
+    assert_eq!(
+        (now.primary_replica, now.primary_term),
+        (Some(p_id), term),
+        "measured something else: the Primary Replica failed over"
+    );
+    // Every write acknowledged within 30 s, and none lost: each is on the Primary Replica.
+    for (i, answered, _) in &writes {
+        assert_eq!(
+            answered.map(|(status, _)| status),
+            Some(StatusCode::OK),
+            "doc-{i} is not acknowledged within 30 s"
+        );
+    }
+    let rt = runtime();
+    for i in 0..=BACKLOG + AFTER {
+        let path = document(&format!("doc-{i}"));
+        let mut got = StatusCode::SERVICE_UNAVAILABLE;
+        eventually(&format!("doc-{i} is read"), || {
+            got = rt.block_on(call(&cluster.nodes[p].api, "GET", &path, "")).0;
+            got != StatusCode::SERVICE_UNAVAILABLE
+        });
+        assert_eq!(got, StatusCode::OK, "doc-{i}, acknowledged, is lost");
+    }
+    if budgets() {
+        let budget = Duration::from_secs(2);
+        assert!(
+            first.2 < budget,
+            "the first write after the restart paused {:?}, past the Node-restart budget {budget:?}",
+            first.2
+        );
+    }
+}
+
+/// The Node-restart pause, A far behind by a realistic backlog and asking, no delay
+/// (thoth-ng-6xc9.144, [`restart_with_a_far_behind`]).
+#[test]
+fn a_restart_s_pause_with_a_secondary_replica_far_behind_and_asking() {
+    restart_with_a_far_behind("a", None);
+}
+
+/// The Node-restart pause, A far behind and asking over a link too slow for it to catch up
+/// within `server.replica_lag_timeout`, the restarted Node's answers to it delayed 10 s
+/// (thoth-ng-6xc9.144, [`restart_with_a_far_behind`]).
+#[test]
+fn a_restart_s_pause_with_a_secondary_replica_far_behind_and_asking_over_a_slow_link() {
+    restart_with_a_far_behind("b", Some(Duration::from_secs(10)));
 }
