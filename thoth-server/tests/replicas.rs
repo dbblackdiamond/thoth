@@ -4469,7 +4469,16 @@ fn a_collection_of_one_replica_raised_to_two_under_a_client_writing_ends_with_tw
     done.extend(client.stop());
     let held = replica_on(&cluster, d, &c, s);
     holds_done(&p, &held, &done);
-    assert!(p.shard.replica().outside_commit);
+    // Under a loaded machine the lag look may take the added Replica out of the set and admit it
+    // again meanwhile, the Primary Replica out of the outside commit between the two (CL3, CL13):
+    // whenever its Node lists the Replica in sync, it commits from outside (thoth-ng-6xc9.119).
+    let node = &cluster.nodes[cluster.at(primary)];
+    eventually("the Primary Replica commits from outside", || {
+        let listed = in_sync(node).contains(&d);
+        let outside = p.shard.replica().outside_commit;
+        assert!(outside || !listed, "out of the outside commit, {d} in sync");
+        outside
+    });
     eventually("the add's pin is released", || {
         pinned(&p) == BTreeSet::from([replica_holder(d)])
     });
