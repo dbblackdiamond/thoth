@@ -467,14 +467,17 @@ sections 6.8 and 6.10):
 - **Raise `min_in_sync`**: `{ "min_in_sync": 2 }`. A Shard whose In-sync set is smaller refuses
   writes, 503 `in_sync_below_min`, until enough Replicas caught up: raise `replicas` first and wait
   for the adds.
-- **Replace a lost Replica**, a Secondary Replica whose Node is gone for good (its Primary Replica
-  lost is replaced by the Leader, on its own, from the In-sync set): add one on another Node,
-  `POST /cluster/collections/{id}/shards/{shard_id}/replicas` with `{ "node": "<id>" }`, wait until
-  that Node is in the Shard's `in_sync`, then remove the lost one,
-  `DELETE /cluster/collections/{id}/shards/{shard_id}/replicas/{lost node id}`. The removal is
-  refused, 409 `remove_refused`, for the Primary Replica, for a Replica the In-sync set needs for
-  `min_in_sync`, and while it would leave the Shard fewer Replicas than `replicas`: add first. A
-  Node removed while down removes its files when it comes back.
+- **Replace a lost Replica**, one whose Node is gone for good (a Primary Replica lost is first
+  replaced by the Leader, on its own, from the In-sync set, which leaves the lost Node a Secondary
+  Replica out of the set, still counted toward `replicas`):
+  `POST /cluster/collections/{id}/shards/{shard_id}/replicas/{lost node id}/replace`, no body, or
+  `{ "destination": "<id>" }` to pick the Node. A Replica is added on the Node holding the fewest,
+  copied from the Primary Replica, and the lost one leaves the Placement as it enters the Shard's
+  `in_sync`; the Shard lists the add in `moving` with `replaces` meanwhile. Refused, 409
+  `move_refused`, for the Primary Replica (wait for the Leader to replace it), and for a Replica in
+  the In-sync set while the Leader counts its Node up (`GET /cluster/nodes` shows `down`): a Node
+  up is emptied by Moves, below. The same call made again is answered as before, so make it again
+  after a 503.
 
 ### A Node lost for good
 
@@ -483,14 +486,16 @@ When a pod's volume is gone for good (its disk, or its claim deleted):
 - **Its Shards' documents are gone.** They answer 503, and so does every search of their
   Collections. Not a Shard of a Collection of `replicas` 2 or more with a Replica in sync on
   another Node: the Leader makes that one its Primary Replica, its reset is refused, and its
-  lost Replica is replaced as above (Replace a lost Replica). A Shard reset onto one Node is
-  given the other Replicas of its `replicas` by the Leader, on Nodes up that hold none of it.
+  lost Replica is replaced as above (Replace a lost Replica), one call for each Shard
+  `GET /cluster/placement` places on the lost Node. A Shard reset onto one Node is given the
+  other Replicas of its `replicas` by the Leader, on Nodes up that hold none of it.
 - **The StatefulSet starts the pod again** on a new, empty volume, at the same name. Its join is
   refused, 409 `join_refused` (the lost Node still holds the address), and it stays unready.
 - **If the voters left are a majority** (one lost of three), the cluster has a Leader. The lost
   Node is removed (`POST /cluster/nodes/{id}/drain`, then `DELETE /cluster/nodes/{id}`) once no
-  Placement names it: reset each of its Shards, empty, onto another Node
-  (`docs/design/clustering-design.md` section 13.4), or drop its Collection, whose drop the Leader
+  Placement names it: replace each of its Replicas of a Collection of more than one, reset each
+  of its other Shards, empty, onto another Node (`docs/design/clustering-design.md` section
+  13.4), or drop its Collection, whose drop the Leader
   reports for the lost Node once the new pod at its name answers as another Node
   (`thoth-ng-yyyx.84`). Once the Node is removed, the new pod joins by itself, as a new Node.
 - **If they are not** (two of three lost), recover the cluster first, as

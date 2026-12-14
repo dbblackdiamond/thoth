@@ -1652,7 +1652,7 @@ impl Catalog {
         match held.is_empty() {
             true => Ok(()),
             false => Err(format!(
-                "Node {node} holds Replicas of the Shards {}: move them off first",
+                "Node {node} holds Replicas of the Shards {}: move them off first, or replace each if the Node is lost (POST /cluster/collections/{{id}}/shards/{{shard_id}}/replicas/{node}/replace)",
                 held.join(", ")
             )),
         }
