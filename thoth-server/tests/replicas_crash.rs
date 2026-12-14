@@ -660,6 +660,8 @@ type Op = fn(&mut Run) -> Vec<Hits>;
 /// others, so the Leader counts it down and names the Secondary Replica; it takes a write
 /// meanwhile, never acknowledged, which the other Replica lacks. Reached again, it follows the
 /// new Primary Replica, cutting that write back (thoth-ng-6xc9.8), and enters the In-sync set.
+/// A Secondary Replica cut, or slowed by a loaded machine, may leave the In-sync set first, and
+/// then none is named (CL3): the Shard waits for its Node (thoth-ng-6xc9.113).
 fn node_down(run: &mut Run) -> Vec<Hits> {
     run.begin();
     let term = run.shard().primary_term;
@@ -669,9 +671,10 @@ fn node_down(run: &mut Run) -> Vec<Hits> {
     }
     let i = run.next();
     run.put(run.p, i);
-    run.until("another Primary Replica named", |r| {
-        r.replaced_or_restarted(term)
-    });
+    run.until(
+        "another Primary Replica named, or none in sync to name",
+        |r| r.replaced_or_restarted(term) || r.shard().in_sync.len() == 1,
+    );
     run.network.heal();
     run.until("the Shard settles", Run::settled);
     run.end()
