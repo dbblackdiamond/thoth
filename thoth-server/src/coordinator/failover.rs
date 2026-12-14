@@ -24,11 +24,12 @@
 //! A Node that stops, for SIGTERM or a failed Shard, proposes the same change for each Primary
 //! Replica it holds before its Shards close (`thoth-ng-6xc9.56`,
 //! [`Coordinator::replace_stopping`]), rather than leaving them to the Leader once it has exited
-//! and been silent past the timeout.
+//! and been silent past the timeout; and its Secondary Replicas leave their In-sync sets.
 //!
 //! The Replica named waits out the lease it last granted and a Catalog window past the change,
-//! by when the one it replaces serves searches no more (`thoth-ng-6xc9.95`), writes its Primary
-//! term marker, and takes writes (`moves.rs`); the Batches it holds that the old one never
+//! by when the one it replaces serves searches no more (`thoth-ng-6xc9.95`), unless that one's
+//! Node, stopping, said it serves no more (`thoth-ng-6xc9.91`), writes its Primary term
+//! marker, and takes writes (`moves.rs`); the Batches it holds that the old one never
 //! acknowledged commit once its In-sync set holds them. The other members follow it under the
 //! new Primary term, each cutting its log back to where it parts from the new one's
 //! (`replicas.rs`), and so does the old one once its Node is back, or its writer answers again.
@@ -223,10 +224,17 @@ impl Coordinator {
     /// member gets as its Primary Replica the member with the least Indexing lag of those that
     /// answer ([`Self::replace_primary`], cause `node_stopping`), all at once, each on a thread
     /// of its own, within [`STOPPING_WAIT`]. A Shard failed or not open is
-    /// [`Self::replace_stuck`]'s, `shard_failed`. The Shard takes writes meanwhile; the one
-    /// named waits out the lease it granted and takes them, as after any change of Primary
-    /// Replica. One not changed, refused or late, waits for the Leader to count this Node down
-    /// once it has exited, as before. Blocking.
+    /// [`Self::replace_stuck`]'s, `shard_failed`. The Shard takes writes meanwhile. One not
+    /// changed, refused or late, waits for the Leader to count this Node down once it has
+    /// exited, as before. Blocking.
+    ///
+    /// Each of its Secondary Replicas in an In-sync set holding more than `min_in_sync` members
+    /// leaves it at the same time (`thoth-ng-6xc9.90`, [`Self::leave_stopping`]). Each Replica
+    /// gone, its change applied here so that it serves no more, tells the Primary Replica the
+    /// change left the Shard with ([`Self::tell_left`]): that one acknowledges writes without it
+    /// at once, or, named in its place, takes the role without waiting out the lease it granted
+    /// it nor a Catalog window (`thoth-ng-6xc9.91`). A Primary Replica tells it only if it took
+    /// the role, so waited out the leases of the one before it; untold, it waits as before.
     pub(super) fn replace_stopping(&self) {
         let (catalog, here, start) = (self.catalog.snapshot(), self.node_id(), Instant::now());
         if !catalog.at_least(Level(0, 0, 4)) {
@@ -235,50 +243,83 @@ impl Coordinator {
         let not_open = self.not_open();
         let active = catalog.collections.iter();
         let replicated = active.filter(|c| c.state == CollectionState::Active && c.replicas > 1);
-        let shards = replicated.flat_map(|c| (0..c.shards.len()).map(move |at| (c, at)));
-        let led: Vec<_> = (shards.filter(|(c, at)| {
-            let s = &c.shards[*at];
-            let failed =
-                (not_open.iter()).any(|n| n.collection_id == c.id && n.shard == s.shard_id);
-            holds_primary(s, here) && s.in_sync.len() > 1 && !failed
-        }))
-        .collect();
-        if led.is_empty() {
+        let shards: Vec<_> = (replicated.flat_map(|c| (0..c.shards.len()).map(move |at| (c, at))))
+            .filter(|(c, at)| c.shards[*at].in_sync.contains(&here))
+            .collect();
+        // A Secondary Replica leaves its set too, unless that takes it below `min_in_sync`
+        // (`thoth-ng-6xc9.90`).
+        let (led, followed): (Vec<_>, Vec<_>) = (shards.into_iter())
+            .filter(|(c, at)| {
+                let s = &c.shards[*at];
+                let failed =
+                    (not_open.iter()).any(|n| n.collection_id == c.id && n.shard == s.shard_id);
+                match holds_primary(s, here) {
+                    true => s.in_sync.len() > 1 && !failed,
+                    false => s.in_sync.len() > c.min_in_sync as usize,
+                }
+            })
+            .partition(|(c, at)| holds_primary(&c.shards[*at], here));
+        if led.is_empty() && followed.is_empty() {
             return;
         }
         let (until, catalog) = (start + STOPPING_WAIT, &catalog);
-        let replaced = std::thread::scope(|scope| {
-            let threads: Vec<_> = (led.iter().copied())
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for a change of the Node stopping")
+        };
+        let (replaced, left) = std::thread::scope(|scope| {
+            let thread = || std::thread::Builder::new().name("thoth-stopping".into());
+            let replacing: Vec<_> = (led.iter().copied())
                 .map(|(c, at)| {
                     let replace = move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .expect("a runtime for a change of Primary Replica");
+                        let rt = runtime();
                         let s = &c.shards[at];
+                        // Given up only by a Replica that took the role, so waited out the
+                        // leases the one before held (CL12).
+                        let took = self.service.shard(c.identity(at)).is_ok_and(|h| {
+                            let held = h.shard.replica();
+                            held.role == ReplicaRole::PrimaryReplica
+                                && held.primary_term == s.primary_term
+                        });
                         let others = (s.in_sync.iter().copied()).filter(|n| *n != here);
                         let others = others.collect();
                         let node = self.least_lagging(&rt, catalog, c.identity(at), &others);
                         let wait = until.saturating_duration_since(Instant::now());
-                        node.is_some_and(|node| {
-                            self.replace_primary((c, at), node, ("node_stopping", None), wait)
-                        })
+                        let replaced = node.filter(|node| {
+                            self.replace_primary((c, at), *node, ("node_stopping", None), wait)
+                        });
+                        if let Some(node) = replaced.filter(|_| took) {
+                            self.tell_left(&rt, (c, at), node, s.primary_term, until);
+                        }
+                        replaced.is_some()
                     };
-                    let thread = std::thread::Builder::new().name("thoth-stopping".into());
-                    thread
-                        .spawn_scoped(scope, replace)
-                        .expect("a thread for a change of Primary Replica")
+                    let replacing = thread().spawn_scoped(scope, replace);
+                    replacing.expect("a thread for a change of Primary Replica")
                 })
                 .collect();
-            let replaced = threads.into_iter().map(|t| t.join().unwrap_or(false));
-            replaced.filter(|replaced| *replaced).count()
+            let leaving: Vec<_> = (followed.iter().copied())
+                .map(|(c, at)| {
+                    let leave = move || self.leave_stopping(&runtime(), (c, at), until);
+                    let leaving = thread().spawn_scoped(scope, leave);
+                    leaving.expect("a thread for a removal from an In-sync set")
+                })
+                .collect();
+            let done = |threads: Vec<std::thread::ScopedJoinHandle<'_, bool>>| {
+                let done = threads.into_iter().map(|t| t.join().unwrap_or(false));
+                done.filter(|done| *done).count()
+            };
+            (done(replacing), done(leaving))
         });
         let seconds = start.elapsed().as_secs_f64();
         tracing::info!(
             replaced,
             of = led.len(),
+            left,
+            of_in_sync = followed.len(),
             seconds,
-            "the Node stopping had its Primary Replicas replaced, its Shards close now"
+            "the Node stopping had its Primary Replicas replaced and left the In-sync sets of its Secondary Replicas, its Shards close now"
         );
     }
 

@@ -94,9 +94,10 @@ impl Shard {
 
     /// Waits until the last lease this Replica granted has run out: `span`, its length and the
     /// drift bound, past when it granted it, by this Shard's monotonic clock, or past its open
-    /// if it granted none since, as it may have granted one just before. It grants none from
-    /// then until [`Self::set_replica`] makes it a Secondary Replica again. Blocking.
-    pub fn wait_out_lease(&self, span: Duration) {
+    /// if it granted none since, as it may have granted one just before; or until `given_up`
+    /// says the Replica it granted it to answers nothing more: whether that ended it. It grants
+    /// none from then until [`Self::set_replica`] makes it a Secondary Replica again. Blocking.
+    pub fn wait_out_lease(&self, span: Duration, given_up: impl Fn() -> bool) -> bool {
         let until = {
             let mut leases = self.leases();
             leases.promoting = true;
@@ -104,9 +105,12 @@ impl Shard {
         };
         // Polled, so a test's clock moved by hand ends it too.
         loop {
+            if given_up() {
+                return true;
+            }
             let now = self.shared.clock.monotonic_ms();
             if now >= until {
-                return;
+                return false;
             }
             std::thread::sleep(Duration::from_millis((until - now).min(10)));
         }

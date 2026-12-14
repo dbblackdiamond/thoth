@@ -86,6 +86,12 @@ pub(super) struct Followers {
     /// By Node, when this Replica last took an ask of its Secondary Replica, in ms of this Node's
     /// monotonic clock.
     asked: HashMap<Uuid, u64>,
+    /// By Node, stopping, that said its Replica left the In-sync set it was in under the first
+    /// Primary term, the Shard at the second since, and serves the Shard no more
+    /// ([`ShardRequest::Left`]); until it asks again, as it does once back.
+    ///
+    /// [`ShardRequest::Left`]: crate::shard_service::ShardRequest::Left
+    gone: HashMap<Uuid, (u64, u64)>,
 }
 
 /// A member of the In-sync set its Primary Replica saw leave it, in ms of that Node's monotonic
@@ -113,7 +119,8 @@ impl Followers {
     /// Primary term: a change of Primary Replica takes the old one out under the next, and the
     /// Replica named bounds the searches the deposed one serves by its own wait
     /// (`Coordinator::hold_move`, RT2), as a Move's destination bounds its fenced source's
-    /// (`ShardHost::writes_from`).
+    /// (`ShardHost::writes_from`). One whose Node said it left under this Primary term as it
+    /// stopped, its removal applied there, serves no more: no wait (`thoth-ng-6xc9.90`).
     ///
     /// [`route::current_window`]: super::route::current_window
     fn waits_on_left(
@@ -135,6 +142,7 @@ impl Followers {
                 });
             }
         }
+        let gone = (s.primary_term, s.primary_term);
         self.left.retain(|n, l| {
             let in_touch = match s.secondary_replicas().any(|m| m == *n) {
                 true => 0,
@@ -143,7 +151,8 @@ impl Followers {
                     l.told.map_or(asked, |told| asked.min(told + window))
                 }
             };
-            !members.contains(n) && now < (l.at + window).max(in_touch)
+            let serves = self.gone.get(n) != Some(&gone);
+            serves && !members.contains(n) && now < (l.at + window).max(in_touch)
         });
         self.members = (s.primary_term, members);
         self.left.keys().copied().collect()
@@ -284,6 +293,8 @@ impl Coordinator {
             let f = followers.entry(identity).or_default();
             f.held.insert(node, held);
             f.asked.insert(node, self.clock.monotonic_ms());
+            // Back, it may serve again once in the set: its word of leaving holds no more.
+            f.gone.remove(&node);
             let keeps_up = f.admitting.contains(&node)
                 || f.whole_to.get(&node).is_some_and(|whole| held >= *whole);
             let may = !s.in_sync.contains(&node) && keeps_up && serves == Some(c.version);
@@ -614,6 +625,111 @@ impl Coordinator {
         count_change(c.id, "left", "lag_timeout");
         let _changes = lock(&self.changes);
         self.set_commit_mode(identity);
+    }
+
+    /// As this Node stops, before its Shards close (`thoth-ng-6xc9.90`): proposes the removal of
+    /// its Secondary Replica of Shard `at` of `c` from the In-sync set, under the Shard's Primary
+    /// term, waiting up to `wait` for the commit, and once applied here, so that it serves no
+    /// more, tells the Primary Replica ([`Self::tell_left`]), which acknowledges writes without
+    /// it at once rather than once its lease and `server.replica_lag_timeout` have passed; all
+    /// by `until`. Whether it left the set. Blocking.
+    pub(super) fn leave_stopping(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        (c, at): (&Collection, usize),
+        until: Instant,
+    ) -> bool {
+        let (s, node) = (&c.shards[at], self.node_id());
+        let change = Change::RemoveFromInSync {
+            id: c.id,
+            shard: s.shard_id,
+            node,
+            primary_term: s.primary_term,
+        };
+        let shard = s.shard_id;
+        let wait = until.saturating_duration_since(Instant::now());
+        if let Err(e) = self.catalog.commit_within(change, wait) {
+            tracing::info!(collection_id = %c.id, shard, cause = %e, "a Secondary Replica of the Node stopping does not leave the In-sync set: its Primary Replica removes it once it lags");
+            return false;
+        }
+        tracing::warn!(collection_id = %c.id, shard, %node, cause = "node_stopping", "a Secondary Replica leaves the In-sync set: its Node stops");
+        count_change(c.id, "left", "node_stopping");
+        let primary = s.primary_replica.unwrap_or_default();
+        self.tell_left(rt, (c, at), primary, s.primary_term, until);
+        true
+    }
+
+    /// Tells `primary`, which the Catalog applied here names the Primary Replica of Shard `at`
+    /// of `c`, that the Replica here, in its In-sync set under Primary term `was` and taken out
+    /// of it by this Node's change, serves the Shard no more ([`ShardRequest::Left`]), its Node
+    /// stopping: by `until`, unanswered, it waits as before. Told only while the
+    /// Shard is at `was`, or `primary` named in place of the Replica here, at most two Primary
+    /// terms past it (`Change::ReplacePrimaryReplica`, which raises it by two as it ends a
+    /// Move): a later change may have named another between, to which the Replica named may
+    /// have granted a lease this word does not cover (CL12). Blocking.
+    ///
+    /// [`ShardRequest::Left`]: crate::shard_service::ShardRequest::Left
+    pub(super) fn tell_left(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        (c, at): (&Collection, usize),
+        primary: Uuid,
+        was: u64,
+        until: Instant,
+    ) {
+        let (catalog, here, identity) = (self.catalog.snapshot(), self.node_id(), c.identity(at));
+        let now = locate(&catalog, identity).map(|(c, at)| &c.shards[at]);
+        let Some(now) =
+            now.filter(|s| s.primary_replica == Some(primary) && !s.in_sync.contains(&here))
+        else {
+            return;
+        };
+        let replaced = primary != c.shards[at].primary_replica.unwrap_or_default();
+        if now.primary_term != was && !(replaced && now.primary_term <= was + 2) {
+            return;
+        }
+        let client = self.client(&catalog, Some(primary));
+        let told = async { client?.left(identity, here, (was, now.primary_term)).await };
+        let told = rt.block_on(async { tokio::time::timeout_at(until.into(), told).await });
+        if !matches!(told, Ok(Ok(()))) {
+            tracing::info!(collection_id = %c.id, shard = identity.shard_id, %primary, "the Primary Replica is not told the Node stopping left the In-sync set: it waits as before");
+        }
+    }
+
+    /// Hears Node `node`, stopping, say its Replica of Shard `identity` left the In-sync set it
+    /// was in under Primary term `was`, the Shard at Primary term `now` since, and serves the
+    /// Shard no more ([`ShardRequest::Left`]): the commit of a Primary Replica here waits on it
+    /// no more ([`Followers::waits_on_left`], CL13), at once, and a Replica here named in its
+    /// place need not wait out the lease it granted it ([`Self::given_up`], CL12). Blocking.
+    ///
+    /// [`ShardRequest::Left`]: crate::shard_service::ShardRequest::Left
+    pub(super) fn left_by(&self, identity: ShardIdentity, node: Uuid, (was, now): (u64, u64)) {
+        let mut followers = lock(&self.followers);
+        followers
+            .entry(identity)
+            .or_default()
+            .gone
+            .insert(node, (was, now));
+        drop(followers);
+        let catalog = self.catalog.snapshot();
+        if let Some((c, at)) = locate(&catalog, identity) {
+            if holds_primary(&c.shards[at], self.node_id()) {
+                self.settle((c, &c.shards[at]), identity);
+            }
+        }
+    }
+
+    /// Whether the Primary Replica of Shard `identity` under Primary term `was`, the one the
+    /// Replica here followed and granted its leases to, said it left, the Shard at Primary term
+    /// `now`, the one this Replica takes the role under ([`Self::left_by`]): its Node applied
+    /// that change before, so it answers no get or search, and this Replica need neither wait
+    /// out its lease nor a Catalog window to take the role (`thoth-ng-6xc9.91`). The Replicas
+    /// before it took their own waits. A Secondary Replica tells only the Primary Replica of
+    /// its own Primary term, never one named after it, so no other member's word reads so.
+    pub(super) fn given_up(&self, identity: ShardIdentity, (was, now): (u64, u64)) -> bool {
+        let followers = lock(&self.followers);
+        let gone = followers.get(&identity).map(|f| f.gone.values());
+        was < now && gone.is_some_and(|mut g| g.any(|t| *t == (was, now)))
     }
 
     /// The part of the log the Primary Replica here of Shard `identity` ships its Secondary
@@ -976,5 +1092,19 @@ mod tests {
         let mut f = Followers::default();
         waits(&mut f, &all, 0);
         assert_eq!(waits(&mut f, &shard(2, &[p, r, s], &[p, s]), 100), none);
+
+        // Its Node stopping said it left under this Primary term, before the read or after it:
+        // no wait from then (thoth-ng-6xc9.90). Under another Primary term, it says nothing.
+        let mut f = Followers::default();
+        waits(&mut f, &all, 0);
+        f.gone.insert(r, (1, 1));
+        assert_eq!(waits(&mut f, &lagged, 100), none);
+        let mut f = Followers::default();
+        waits(&mut f, &all, 0);
+        assert_eq!(waits(&mut f, &lagged, 100), just_r);
+        f.gone.insert(r, (0, 1));
+        assert_eq!(waits(&mut f, &lagged, 200), just_r);
+        f.gone.insert(r, (1, 1));
+        assert_eq!(waits(&mut f, &lagged, 300), none);
     }
 }

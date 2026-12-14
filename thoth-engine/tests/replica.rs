@@ -538,7 +538,7 @@ fn a_replica_restarted_then_named_the_primary_replica_waits_out_the_lease_it_may
     let promoted = |shard: &Arc<thoth_engine::log::Shard>| {
         let shard = Arc::clone(shard);
         std::thread::spawn(move || {
-            shard.wait_out_lease(span);
+            shard.wait_out_lease(span, || false);
             block_on(shard.set_replica(primary(2))).unwrap();
         })
     };
@@ -578,12 +578,47 @@ fn a_replica_restarted_then_named_the_primary_replica_waits_out_the_lease_it_may
     h.clock.advance(Duration::from_secs(1));
     let promotion = {
         let shard = Arc::clone(&shard);
-        std::thread::spawn(move || shard.wait_out_lease(span))
+        std::thread::spawn(move || {
+            shard.wait_out_lease(span, || false);
+        })
     };
     h.clock.advance(span - Duration::from_secs(1) - ms);
     assert!(waits(&promotion), "the lease granted last may hold");
     h.clock.advance(ms);
     promotion.join().unwrap();
+}
+
+/// CL12 (thoth-ng-6xc9.91): a promotion's wait ends at once, and says so, once the Replica its
+/// last lease went to gives it up, answering nothing more; on the clock alone, it says not.
+#[test]
+fn a_promotion_s_wait_ends_once_the_replica_granted_its_lease_gives_it_up() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (h, span) = (harness(), Duration::from_secs(5));
+    let shard = Arc::new(h.open_real());
+    block_on(shard.set_replica(secondary(1))).unwrap();
+    assert!(shard.grant_lease());
+    let given_up = Arc::new(AtomicBool::new(false));
+    let promotion = {
+        let (shard, given_up) = (Arc::clone(&shard), Arc::clone(&given_up));
+        std::thread::spawn(move || shard.wait_out_lease(span, || given_up.load(Ordering::SeqCst)))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!promotion.is_finished(), "the lease granted may hold");
+    assert!(!shard.grant_lease(), "none granted while it waits");
+    given_up.store(true, Ordering::SeqCst);
+    for _ in 0..100 {
+        if promotion.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(promotion.is_finished(), "the clock has not moved: given up");
+    assert!(promotion.join().unwrap());
+    h.clock.advance(span);
+    assert!(
+        !shard.wait_out_lease(span, || false),
+        "run out, not given up"
+    );
 }
 
 /// CL12: a lease runs on the Shard's monotonic clock, so a step back of the wall clock does
@@ -616,7 +651,9 @@ fn a_step_forward_of_the_wall_clock_does_not_shorten_a_promotion_s_wait() {
     assert!(shard.grant_lease());
     let promotion = {
         let shard = Arc::clone(&shard);
-        std::thread::spawn(move || shard.wait_out_lease(span))
+        std::thread::spawn(move || {
+            shard.wait_out_lease(span, || false);
+        })
     };
     h.clock.set(h.clock.now_ms() + 86_400_000);
     h.clock.advance(span - ms);

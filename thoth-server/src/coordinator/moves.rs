@@ -388,7 +388,8 @@ impl Aside {
 }
 
 /// The change of role to `replica` of `host`, off the reconcile: a promotion waits out the lease
-/// its Replica granted and its Catalog window, to `until` by the Coordinator's clock; a demotion
+/// its Replica granted and its Catalog window, to `until` by the Coordinator's clock, neither
+/// once the Replica it replaces said it serves no more ([`Coordinator::given_up`]); a demotion
 /// waits for the writer, which may be stuck (`thoth-ng-6xc9.57`). Neither holds `changes`
 /// meanwhile, so the Node follows its Catalog; both hold the Coordinator, as the reconcile did,
 /// so a Node's stop waits for them, the Shard closed only once nothing holds it. Then, under
@@ -406,9 +407,15 @@ fn change_role(
     let set = match until {
         Some(until) => {
             let lease = this.server.replica_lease + this.server.replica_lease_drift;
-            host.shard.wait_out_lease(lease);
-            let left = until.saturating_sub(this.clock.monotonic_ms());
-            std::thread::sleep(Duration::from_millis(left));
+            // Neither, once the one before said it left as its Node stopped (thoth-ng-6xc9.91).
+            let terms = (host.shard.replica().primary_term, replica.primary_term);
+            if !host
+                .shard
+                .wait_out_lease(lease, || this.given_up(identity, terms))
+            {
+                let left = until.saturating_sub(this.clock.monotonic_ms());
+                std::thread::sleep(Duration::from_millis(left));
+            }
             None
         }
         None => Some(block_on(host.shard.set_replica(replica))),

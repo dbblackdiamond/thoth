@@ -15,7 +15,10 @@
 //! the lease of each Shard the next heartbeat names as it takes the stamp, which is after the
 //! Primary Replica read it, and a Secondary Replica named the Primary Replica waits that grant
 //! out, the lease's length and the drift bound past it on its own monotonic clock, before it
-//! takes the role (`moves.rs`); restarted, it counts one granted at its open.
+//! takes the role (`moves.rs`); restarted, it counts one granted at its open. A Primary
+//! Replica whose Node stops gives its lease up: once its Node has applied the change naming
+//! another, it tells that one, which then takes the role without the wait
+//! (`Coordinator::given_up`, `thoth-ng-6xc9.91`); untold, it waits.
 //!
 //! [`ShardRequest::Heartbeat`]: crate::shard_service::ShardRequest::Heartbeat
 use super::{ApiError, Coordinator};

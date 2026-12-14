@@ -676,7 +676,8 @@ fn every_shard_op_has_a_fixture(request: &ShardRequest) {
         // In [`shard_requests_0_0_4`].
         ShardRequest::ShipReplica { .. }
         | ShardRequest::Heartbeat { .. }
-        | ShardRequest::IndexingLag { .. } => {}
+        | ShardRequest::IndexingLag { .. }
+        | ShardRequest::Left { .. } => {}
     }
 }
 
@@ -726,7 +727,8 @@ fn applied_0_0_4() -> Applied {
 /// What 0.0.4 adds to the shard ops: a Secondary Replica's ask of its Primary Replica's log,
 /// a Node's heartbeat to another, renewing the leases its Secondary Replicas grant there, a
 /// search's clauses round that reads a Shard from a Secondary Replica past its freshness
-/// target, and its empty search's, and the Leader's ask of a Replica's Indexing lag.
+/// target, and its empty search's, the Leader's ask of a Replica's Indexing lag, and a Node
+/// stopping telling a Primary Replica its Replica left the In-sync set.
 fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
     vec![
         Call::ShardOp(ShardRequest::ShipReplica {
@@ -758,6 +760,13 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
             lagging: vec![true],
         }),
         Call::ShardOp(ShardRequest::IndexingLag { shard: shard(2) }),
+        // Node 1, stopping, replaced as the Primary Replica of Shard 2 under Primary term 3.
+        Call::ShardOp(ShardRequest::Left {
+            shard: shard(2),
+            node: node(1),
+            primary_term: 3,
+            now: 4,
+        }),
     ]
 }
 
@@ -808,6 +817,7 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
             lists: vec![Err(ApiError::PastFreshnessTarget(31_250)), Ok(read)],
             failover: vec![false, true],
         }),
+        Ok(ShardResponse::Left {}),
     ]
 }
 
