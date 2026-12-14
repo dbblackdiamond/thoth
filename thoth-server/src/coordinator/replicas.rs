@@ -31,7 +31,8 @@
 //! `server.replica_lag_timeout`, silent or stuck, is removed from the set
 //! ([`Change::RemoveFromInSync`], `thoth-ng-6xc9.5`): the Primary Replica proposes it under its
 //! own Primary term, and acknowledges without it only once the change is applied on its Node
-//! (CL3). One being admitted is admitted no longer, which needs no change (`thoth-ng-6xc9.34`).
+//! (CL3). One being admitted is admitted no longer, which needs no change (`thoth-ng-6xc9.34`),
+//! once its admission cannot be in the Catalog (`thoth-ng-6xc9.125`).
 //! Either way it catches up again, and is admitted again as any other. Below `min_in_sync`
 //! nothing commits, so no write is acknowledged on fewer Replicas than the Collection asks.
 //!
@@ -75,6 +76,10 @@ pub(super) struct Followers {
     /// The Nodes whose Secondary Replica is being admitted to the In-sync set: the committed
     /// Seq waits on them already.
     admitting: BTreeSet<Uuid>,
+    /// By Node, the Collection version its [`Change::InSync`] named, whose outcome is not known:
+    /// the Leader may have committed it, so it is admitted still while this Node's Catalog holds
+    /// the Collection at that version, the only one it applies at ([`Followers::let_go`]).
+    proposed: HashMap<Uuid, u64>,
     /// By Node, a Seq durable here that its Secondary Replica lacked when this Replica last
     /// looked, and since when it has seen it lacking it ([`Followers::lag`]).
     behind: HashMap<Uuid, (u64, Instant)>,
@@ -105,6 +110,18 @@ struct Left {
 }
 
 impl Followers {
+    /// Lets go of the Secondary Replica on Node `node` being admitted, its Collection at
+    /// `version` in this Node's Catalog, if any: not while its [`Change::InSync`] of unknown
+    /// outcome may still apply there, as the committed Catalog may list it in the set (CL2).
+    /// Whether it was being admitted and is let go of.
+    fn let_go(&mut self, node: Uuid, version: Option<u64>) -> bool {
+        if version.is_some() && self.proposed.get(&node).copied() == version {
+            return false;
+        }
+        self.proposed.remove(&node);
+        self.admitting.remove(&node)
+    }
+
     /// The members of the In-sync set of Shard `s`, whose Primary Replica is here on Node
     /// `here`, that left it lately and that its commit still waits on, at `now`, `window` the
     /// time a Catalog stays current ([`route::current_window`]) and `timeout`
@@ -303,13 +320,13 @@ impl Coordinator {
         if may && catalog.at_least(Level(0, 0, 4)) {
             self.admit(&host, (c, at), node, held)?;
         } else if admitting {
-            // It no longer serves the Collection as named: the committed Seq waits on it no more.
+            // It no longer serves the Collection as named: the committed Seq waits on it no more,
+            // unless its admission may yet apply, as when its Node applied it and this one not.
             let _changes = lock(&self.changes);
             lock(&self.followers)
                 .entry(identity)
                 .or_default()
-                .admitting
-                .remove(&node);
+                .let_go(node, Some(c.version));
             self.hold_commit_mode(identity, &host)?;
         }
         let catalog = self.catalog.snapshot();
@@ -324,7 +341,8 @@ impl Coordinator {
     /// the outside commit first, so that its committed Seq waits on `node` from then on; once
     /// `node` holds the log to that committed Seq, and `host` the lease it grants (CL12),
     /// [`Change::InSync`] is proposed. Refused, the Replica is admitted no longer; its outcome
-    /// unknown, it is proposed again at the next ask. Under `changes`. Blocking.
+    /// unknown, it is admitted still and proposed again at the next ask
+    /// ([`Followers::let_go`]). Under `changes`. Blocking.
     fn admit(
         &self,
         host: &ShardHost,
@@ -361,15 +379,19 @@ impl Coordinator {
                 tracing::info!(collection_id = %c.id, shard = s.shard_id, %node, why, "a Secondary Replica is not admitted to the In-sync set: asked again");
             }
             Err(e) => {
-                tracing::warn!(collection_id = %c.id, shard = s.shard_id, %node, cause = %e, "a Secondary Replica's admission to the In-sync set is not known to be committed: proposed again");
+                tracing::warn!(collection_id = %c.id, shard = s.shard_id, %node, cause = %e, "a Secondary Replica's admission to the In-sync set is not known to be committed: the writes wait on it, and it is proposed again");
+                lock(&self.followers)
+                    .entry(identity)
+                    .or_default()
+                    .proposed
+                    .insert(node, c.version);
                 return Ok(());
             }
         }
         lock(&self.followers)
             .entry(identity)
             .or_default()
-            .admitting
-            .remove(&node);
+            .let_go(node, None);
         self.hold_commit_mode(identity, host)
     }
 
@@ -530,7 +552,7 @@ impl Coordinator {
                 }
                 for (node, since, admitting) in late {
                     if admitting {
-                        self.lapse(identity, node, since);
+                        self.lapse((c, at), node, since);
                     } else if s.in_sync.contains(&node) && catalog.at_least(Level(0, 0, 4)) {
                         self.remove_lagging((c, at), (node, replica.primary_term), since);
                     }
@@ -545,15 +567,51 @@ impl Coordinator {
         *published = seen;
     }
 
-    /// The Secondary Replica on Node `node` of Shard `identity`, being admitted to the In-sync
+    /// The Secondary Replica on Node `node` of Shard `at` of `c`, being admitted to the In-sync
     /// set, has lacked a Seq for `since`, past the timeout: it is admitted no longer, so the
     /// commit waits on it no more, and its Primary Replica here leaves the outside commit if
-    /// nothing else holds it there, committing what it holds (`thoth-ng-6xc9.34`). Under
-    /// `changes`. Blocking.
-    fn lapse(&self, identity: ShardIdentity, node: Uuid, since: Duration) {
+    /// nothing else holds it there, committing what it holds (`thoth-ng-6xc9.34`). But its
+    /// [`Change::InSync`] of unknown outcome may be in the Catalog, not yet applied here: its
+    /// removal is proposed first, under this Replica's Primary term (CL3), and it is let go of
+    /// only once that is applied here, committed, then waited on as a member that left (CL13),
+    /// or refused, as out of the set (CL2, `thoth-ng-6xc9.125`). Under `changes`. Blocking.
+    fn lapse(&self, (c, at): (&Collection, usize), node: Uuid, since: Duration) {
+        let (identity, s) = (c.identity(at), &c.shards[at]);
         let _changes = lock(&self.changes);
+        let named =
+            (lock(&self.followers).get(&identity)).and_then(|f| f.proposed.get(&node).copied());
+        if named == Some(c.version) {
+            let change = Change::RemoveFromInSync {
+                id: c.id,
+                shard: s.shard_id,
+                node,
+                primary_term: s.primary_term,
+            };
+            let removed = match self.catalog.commit(change) {
+                Ok(_) => true,
+                Err(CatalogError::Refused(_)) => false,
+                Err(e) => {
+                    tracing::warn!(collection_id = %c.id, shard = s.shard_id, %node, cause = %e, "a lagging Secondary Replica's admission to the In-sync set is not known to be committed, nor its removal: the writes wait on it, and its removal is proposed again");
+                    return;
+                }
+            };
+            let now = self.clock.monotonic_ms();
+            let mut followers = lock(&self.followers);
+            let f = followers.entry(identity).or_default();
+            f.proposed.remove(&node);
+            if removed {
+                f.left.insert(
+                    node,
+                    Left {
+                        at: now,
+                        told: None,
+                    },
+                );
+            }
+        }
+        let version = locate(&self.catalog.snapshot(), identity).map(|(c, _)| c.version);
         let mut followers = lock(&self.followers);
-        if !(followers.entry(identity).or_default().admitting).remove(&node) {
+        if !followers.entry(identity).or_default().let_go(node, version) {
             return;
         }
         drop(followers);

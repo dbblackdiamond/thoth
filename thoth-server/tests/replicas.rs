@@ -1427,21 +1427,27 @@ fn a_removal_below_min_in_sync_is_made_writes_are_then_refused_and_gets_and_sear
 }
 
 /// A Secondary Replica whose Node stops while its Primary Replica admits it to the In-sync set,
-/// before the change that admits it is committed, holds the writes no longer than the lag
+/// before the change that admits it is proposed, holds the writes no longer than the lag
 /// timeout: it is admitted no longer, and the Primary Replica acknowledges alone again
-/// (`thoth-ng-6xc9.34`). Back, it is admitted.
+/// (`thoth-ng-6xc9.34`). Back, it is admitted. An admission proposed whose outcome is not known
+/// may be committed, so its lapse waits for its removal (`thoth-ng-6xc9.125`,
+/// `tests/in_sync_unknown.rs`): here, the Leader the one voter, it would wait for the Leader.
 #[test]
 fn a_secondary_replica_stopped_while_being_admitted_holds_the_writes_no_longer_than_the_lag_timeout(
 ) {
-    // The variant's name as CBOR writes it: a text of 6 bytes.
-    const IN_SYNC: &[u8] = b"\x66InSync";
+    // The variant's name as CBOR writes it: a text of 9 bytes.
+    const HEARTBEAT: &[u8] = b"\x69Heartbeat";
     let mut cluster = Cluster::of(2, lag_timeout);
-    // The Leader, the one voter, takes no admission another Node passes on, until it restarts.
+    // The Leader's Node grants the other no lease until it restarts, so that Node never
+    // proposes its Secondary Replica's admission (CL12).
+    let withheld = Arc::new(AtomicBool::new(true));
+    let gate = Arc::clone(&withheld);
     cluster
         .network
-        .wrap(&cluster.nodes[0].address(), |handler| -> Handler {
+        .wrap(&cluster.nodes[1].address(), move |handler| -> Handler {
             Arc::new(move |request: Vec<u8>| {
-                if request.windows(IN_SYNC.len()).any(|w| w == IN_SYNC) {
+                let heartbeat = request.windows(HEARTBEAT.len()).any(|w| w == HEARTBEAT);
+                if heartbeat && gate.load(Ordering::SeqCst) {
                     return Box::pin(async { Vec::new() });
                 }
                 handler(request)
@@ -1481,6 +1487,7 @@ fn a_secondary_replica_stopped_while_being_admitted_holds_the_writes_no_longer_t
     });
     drop(held);
     // Back, it is admitted.
+    withheld.store(false, Ordering::SeqCst);
     cluster.start(0);
     all_in_sync(&cluster);
 }
