@@ -443,9 +443,18 @@ impl Coordinator {
         let Some((c, at)) = locate(&catalog, identity) else {
             return Ok(());
         };
-        let outside_commit = self.commits_outside(identity, (c, &c.shards[at]));
+        let s = &c.shards[at];
+        let outside_commit = self.commits_outside(identity, (c, s));
         let replica = host.shard.replica();
         if replica.role != ReplicaRole::PrimaryReplica || replica.outside_commit == outside_commit {
+            return Ok(());
+        }
+        // Deposed, its reconcile not run yet, it never leaves the outside commit: that would
+        // commit its durable tail, which the Replica named in its place may lack, and the
+        // deposed one, following it, names its committed Seq as held alike, cutting nothing
+        // back (CL2, CL7). A Node slow under load had done so (thoth-ng-6xc9.113).
+        let named = holds_primary(s, self.node_id()) && s.primary_term == replica.primary_term;
+        if replica.outside_commit && !named {
             return Ok(());
         }
         let set = block_on(host.shard.set_replica(ReplicaState {
