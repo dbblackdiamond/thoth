@@ -359,3 +359,40 @@ fn a_node_whose_replica_waits_out_its_lease_to_become_primary_follows_other_cata
     drop(named);
     cluster.network.heal();
 }
+
+/// PL4, CL9 (found by the simulation of thoth-ng-6xc9.13): a Primary Replica whose disk hangs,
+/// idle, loses its Secondary Replica to a lowered `replicas`, so that its Node's reconcile
+/// releases that Secondary Replica's retention pin on the disk that hangs: meanwhile that Node
+/// must follow a create placed on it alone, which answers 201. It fails with the pin released on
+/// the reconcile, under the Node's Catalog changes: the create is not answered while the disk
+/// hangs, nor is any other Catalog change applied on that Node.
+#[test]
+#[ignore = "fails: the reconcile thread waits in hold_move's release_retention_pin on the disk that hangs (ManifestStore::publish), so the Node applies no Catalog change; a follow-up of thoth-ng-6xc9.13"]
+fn a_node_whose_primary_replica_s_disk_hangs_while_a_retention_pin_goes_follows_other_catalog_changes(
+) {
+    let cluster = Cluster::of_three(short_timeouts);
+    let (c, p, q) = replicated(&cluster);
+    let s = c.shards[0].clone();
+    // Only the Primary Replica's Node takes the create.
+    cluster.drain(q);
+    cluster.same();
+    cluster.faults[p].hold(&cluster.shard_dir(p, &c, &s));
+    let leader = cluster.nodes[0].api.clone();
+    let lowered = std::thread::spawn(move || {
+        let body = json!({ "replicas": 1 }).to_string();
+        let path = format!("{COLLECTIONS}/articles");
+        runtime().block_on(call(&leader, "PATCH", &path, &body))
+    });
+    eventually(
+        "the Leader places one Replica",
+        Duration::from_secs(30),
+        || cluster.nodes[0].shard().placement.len() == 1,
+    );
+    let placed = cluster.nodes[0].shard();
+    assert_eq!(placed.primary_replica, Some(cluster.nodes[p].id()));
+    let took = created(&cluster, &notes(), Duration::from_secs(20));
+    println!("the create placed on the Node whose disk hangs answered {took:?} after it was sent");
+    cluster.faults[p].release();
+    let (status, answer) = lowered.join().unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
