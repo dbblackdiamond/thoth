@@ -288,7 +288,9 @@ pub async fn call(router: &Router, method: &str, path: &str, body: &str) -> (Sta
 
 /// [`call`] with request headers. A Collection create answered 504 is sent again, as a client
 /// does, for at most 120 s: a create is idempotent by its declaration, and on a loaded machine
-/// opening its Shards outlasts the request deadline (thoth-ng-y5g3). [`send`] sends once.
+/// opening its Shards outlasts the request deadline (thoth-ng-y5g3). So is one answered 503
+/// because another Node has not opened its Replicas yet, as the answer says to (thoth-ng-6xc9.113).
+/// [`send`] sends once.
 pub async fn call_with(
     router: &Router,
     method: &str,
@@ -300,7 +302,10 @@ pub async fn call_with(
     loop {
         let (status, _, answer) = send(router, method, path, headers, body).await;
         let create = method == "POST" && path == COLLECTIONS;
-        let late = status == StatusCode::GATEWAY_TIMEOUT;
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        let late = status == StatusCode::GATEWAY_TIMEOUT
+            || (status == StatusCode::SERVICE_UNAVAILABLE
+                && message.contains("sent again, returns"));
         if !(create && late) || start.elapsed() > std::time::Duration::from_secs(120) {
             return (status, answer);
         }
