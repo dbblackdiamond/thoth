@@ -791,9 +791,11 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
         Err(ApiError::InSyncBelowMin(
             "Shard 2 of `replicated` has 1 Replicas in its In-sync set, fewer than its `min_in_sync` of 2".into(),
         )),
+        // Shard 2's Primary Replica's writer stuck: its lease not to be granted.
         Ok(ShardResponse::Heartbeat {
             epoch: 0x9E37_79B9_7F4A_7C15,
             stamp: 86_400_250,
+            withheld: vec![shard(2)],
         }),
         // A get's refusal, by a Primary Replica cut off from its In-sync set.
         Err(ApiError::NoLease(

@@ -715,8 +715,12 @@ impl Coordinator {
             ref shards,
         } = request
         {
-            let (epoch, stamp) = self.heartbeat_from(node, (epoch, stamp), shards);
-            return Ok(ShardResponse::Heartbeat { epoch, stamp });
+            let ((epoch, stamp), withheld) = self.heartbeat_from(node, (epoch, stamp), shards);
+            return Ok(ShardResponse::Heartbeat {
+                epoch,
+                stamp,
+                withheld,
+            });
         }
         if let ShardRequest::Left {
             shard,

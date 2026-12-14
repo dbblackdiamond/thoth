@@ -5,7 +5,8 @@
 //! behind every step queued before it, which a loaded machine's syncs made 5 to 7 s long, while
 //! the writer went on. And of several members of a lost Primary Replica's In-sync set none
 //! answering its Indexing lag, the Leader names none until the silence passes twice the
-//! timeout, where it named the lowest Node id at once.
+//! timeout, where it named the lowest Node id at once. A stuck one's lease is withheld before
+//! the change (CL12, thoth-ng-6xc9.115), so its writes come back within the pause budget.
 //!
 //! Nodes in one process, on one in-memory network, each over its own data directory, driven
 //! through their HTTP API, as in `replicas.rs`; their files on the real filesystem without real
@@ -408,11 +409,22 @@ fn probed(replica: &ShardHost) -> Duration {
     start.elapsed()
 }
 
+/// Clustering design section 9.3's pause budget, with the default settings: a Primary Replica
+/// stuck on a Node that is up stalls its Shard's writes for at most 15 s. Only the owner raises
+/// a budget.
+const STUCK_PRIMARY_REPLICA: Duration = Duration::from_secs(15);
+/// What a loaded machine (other suites running beside this one) may add to one pause. Each pause
+/// is held to its budget plus this; the shortest of the runs to the budget itself, which a
+/// change that lengthens every pause cannot pass, though load stretches only some.
+const LOADED: Duration = Duration::from_secs(2);
+
 /// CL4 (thoth-ng-6xc9.99): a Primary Replica whose writer is slow, each sync of its log taking
 /// 4 s under three clients writing, answers its probe only past half of
 /// `server.primary_replica_timeout` again and again, which replaced it before; but it finishes
 /// a step every few seconds and acknowledges writes, so it keeps its place, its Primary term
-/// and its In-sync set, for twice the timeout past the first such probe.
+/// and its In-sync set, for twice the timeout past the first such probe. And its lease
+/// throughout (CL12, thoth-ng-6xc9.115): its Node withholds it only once the writer has gone the
+/// timeout less a lease and the drift bound, 5.5 s, without a step.
 #[test]
 fn a_primary_replica_whose_writer_is_slow_but_making_progress_keeps_its_place() {
     let cluster = Cluster::of(2, |_| {});
@@ -427,6 +439,20 @@ fn a_primary_replica_whose_writer_is_slow_but_making_progress_keeps_its_place() 
     let primary = cluster.replica(p, &c, &s);
     cluster.syncs[p].slow(&cluster.shard_dir(p, &c, &s), Duration::from_secs(4));
     let writers = Writers::start(&cluster.nodes[p].api, 3);
+    let grantor = s.secondary_replicas().next().unwrap().as_u128();
+    let watching = Arc::new(AtomicBool::new(true));
+    let watch = {
+        let (primary, watching) = (Arc::clone(&primary), Arc::clone(&watching));
+        std::thread::spawn(move || {
+            let (mut longest, mut lapsed) = (Duration::ZERO, 0);
+            while watching.load(Ordering::SeqCst) {
+                longest = longest.max(primary.shard.since_writer_progress());
+                lapsed += usize::from(!primary.shard.leased_by([grantor]));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (longest, lapsed)
+        })
+    };
     let (start, mut slow, mut first_slow) = (Instant::now(), 0, None);
     // Until a probe has waited past half the timeout three times, and the timeout twice since
     // the first: the look, probing every second, had its chances.
@@ -448,6 +474,10 @@ fn a_primary_replica_whose_writer_is_slow_but_making_progress_keeps_its_place() 
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+    watching.store(false, Ordering::SeqCst);
+    let (longest, lapsed) = watch.join().unwrap();
+    println!("the writer went {longest:?} at most without a step");
+    assert_eq!(lapsed, 0, "the lease lapsed at {lapsed} looks");
     let acknowledged = writers.acknowledged.load(Ordering::SeqCst);
     let refused = writers.refused.lock().unwrap().clone();
     drop(writers);
@@ -465,9 +495,41 @@ fn a_primary_replica_whose_writer_is_slow_but_making_progress_keeps_its_place() 
 /// 2 s under clients writing, keeps its place; once its syncs hang, its writer finishes no step
 /// more, and its Node replaces it by the other in-sync Replica, cause `writer_stalled`, the
 /// timeout past the writer's last step and within two of its looks more, never sooner. The
-/// writes are taken again on the one named once it has waited out the lease it granted.
+/// writes are taken again on the one named within the pause budget: the lease it granted ran
+/// out before the change, its grants withheld (CL12, thoth-ng-6xc9.115).
 #[test]
 fn a_primary_replica_whose_slow_writer_then_hangs_is_replaced_the_timeout_past_its_last_step() {
+    hang();
+}
+
+/// CL4, CL12 (thoth-ng-6xc9.115): a Primary Replica whose writer hangs has its Shard's writes
+/// taken again within the pause budget: its Node withholds its lease once the writer has
+/// finished no step for the timeout less a lease and the drift bound, so the Replica named
+/// takes the role at the change, not a lease after it (14.1 to 16.4 s before). Three runs,
+/// each held to the budget and a loaded machine's slack, the shortest to the budget itself.
+#[test]
+fn a_primary_replica_whose_writer_hangs_has_its_writes_taken_again_within_the_pause_budget() {
+    let pauses: Vec<Duration> = (0..3).map(|_| hang()).collect();
+    println!("writes taken again {pauses:?} after the syncs hung");
+    for pause in &pauses {
+        assert!(
+            *pause < STUCK_PRIMARY_REPLICA + LOADED,
+            "{pause:?}, past {STUCK_PRIMARY_REPLICA:?} and a loaded machine's {LOADED:?}"
+        );
+    }
+    let shortest = pauses.iter().min().unwrap();
+    assert!(
+        *shortest < STUCK_PRIMARY_REPLICA,
+        "{shortest:?} at the shortest, past the budget {STUCK_PRIMARY_REPLICA:?}"
+    );
+}
+
+/// Two Nodes on the default settings, a Shard of 2 Replicas whose Primary Replica's writer is
+/// slow, then hangs, checked as the test above says: how long after the hang the writes were
+/// taken again. Until the change, a get at the stuck one is answered, or refused `no_lease` once
+/// its lease, withheld, has run out, which it does before the change; or `failover` as the
+/// change is made.
+fn hang() -> Duration {
     // The clients' writes held by the hung writer end at their deadline, before the cluster.
     let cluster = Cluster::of(2, |config| {
         config.server.request_deadline = Duration::from_secs(10);
@@ -484,6 +546,7 @@ fn a_primary_replica_whose_slow_writer_then_hangs_is_replaced_the_timeout_past_i
     // The period of the Node's looks.
     let every = (timeout / 10).clamp(Duration::from_millis(100), Duration::from_secs(1));
     let primary = cluster.replica(p, &c, &s);
+    assert_eq!(put(&cluster.nodes[p].api, 1), StatusCode::OK);
     cluster.syncs[p].slow(&cluster.shard_dir(p, &c, &s), Duration::from_secs(2));
     let writers = Writers::start(&cluster.nodes[p].api, 3);
     let acknowledged = || writers.acknowledged.load(Ordering::SeqCst);
@@ -493,12 +556,52 @@ fn a_primary_replica_whose_slow_writer_then_hangs_is_replaced_the_timeout_past_i
     cluster.syncs[p].hold();
     let held = Instant::now();
     let named = || cluster.nodes[other].shard().primary_term > s.primary_term;
-    while !named() {
-        assert!(held.elapsed() < 3 * timeout, "never replaced");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let (named_in, stuck_for) = (held.elapsed(), primary.shard.since_writer_progress());
+    let getting = AtomicBool::new(true);
+    let (gets, named_in, stuck_for) = std::thread::scope(|scope| {
+        let gets = scope.spawn(|| {
+            let mut answered = Vec::new();
+            while getting.load(Ordering::SeqCst) {
+                let path = document("doc-1");
+                let (status, answer) =
+                    runtime().block_on(call(&cluster.nodes[p].api, "GET", &path, ""));
+                let code = answer["error"]["code"].as_str().unwrap_or("").to_owned();
+                answered.push((held.elapsed(), status, code));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            answered
+        });
+        // Not an assert here: the scope would wait on the gets for ever.
+        while !named() && held.elapsed() < 3 * timeout {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (named_in, stuck_for) = (held.elapsed(), primary.shard.since_writer_progress());
+        getting.store(false, Ordering::SeqCst);
+        (gets.join().unwrap(), named_in, stuck_for)
+    });
+    assert!(
+        named(),
+        "never replaced, {named_in:?} after the hang, {stuck_for:?} after the writer's last step: {:#?} on its Node, {:#?} on the other",
+        cluster.nodes[p].shard(),
+        cluster.nodes[other].shard()
+    );
     println!("another Primary Replica named {named_in:?} after the syncs hung, {stuck_for:?} after the writer's last step");
+    for (at, status, code) in &gets {
+        let refused = (*status, code.as_str());
+        let answered = matches!(
+            refused,
+            (StatusCode::OK, _) | (StatusCode::SERVICE_UNAVAILABLE, "no_lease" | "failover")
+        );
+        assert!(answered, "a get {at:?} after the hang: {status} {code}");
+    }
+    let no_lease = gets.iter().find(|(_, _, code)| code == "no_lease");
+    let no_lease = no_lease.map(|(at, _, _)| *at);
+    println!(
+        "a get at the stuck Primary Replica refused no_lease from {no_lease:?} after the hang"
+    );
+    assert!(
+        no_lease.is_some_and(|at| at < named_in),
+        "its lease held to the change"
+    );
     let replaced = cluster.nodes[other].shard();
     assert_eq!(replaced.primary_replica, Some(cluster.nodes[other].id()));
     assert_eq!(replaced.primary_term, s.primary_term + 1);
@@ -518,17 +621,74 @@ fn a_primary_replica_whose_slow_writer_then_hangs_is_replaced_the_timeout_past_i
             StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => {}
             status => panic!("{status}"),
         }
-        assert!(held.elapsed() < 4 * timeout, "writes never taken again");
+        let pause = held.elapsed();
+        assert!(
+            pause < STUCK_PRIMARY_REPLICA + LOADED,
+            "writes not taken again within {pause:?}"
+        );
         i += 1;
     }
-    println!(
-        "writes taken again {:?} after the syncs hung",
-        held.elapsed()
-    );
+    let pause = held.elapsed();
+    println!("writes taken again {pause:?} after the syncs hung");
     drop(writers);
     for cause in ["node_down", "shard_failed", "node_stopping"] {
         assert_eq!(changes(&c, cause), 0, "{cause}");
     }
+    pause
+}
+
+/// CL3, CL12 (thoth-ng-6xc9.115): a stuck Primary Replica whose lease its Node withholds still
+/// hears its Secondary Replica, whose heartbeats no longer name the Shard, so it does not have
+/// it removed from its In-sync set as silent, however late its change: the Secondary Replica
+/// not answering its Indexing lag holds the change back to 16 s after the hang, past the lease
+/// out (about 8.6 s) and `server.replica_lag_timeout` (5 s), when the removal would come, and
+/// with the Primary Replica alone in its set, no change. Once it answers, the change is made.
+#[test]
+fn a_stuck_primary_replica_whose_lease_is_withheld_keeps_its_secondary_replica_in_sync_until_replaced(
+) {
+    let cluster = Cluster::of(2, |config| {
+        // The write held by the hung writer ends at its deadline, before the cluster.
+        config.server.request_deadline = Duration::from_secs(10);
+    });
+    created(&cluster.nodes[0], 1, 2);
+    let c = all_in_sync(&cluster);
+    let s = c.shards[0].clone();
+    let p = cluster.at(s.primary_replica.unwrap());
+    let other = cluster.at(s.secondary_replicas().next().unwrap());
+    let timeout = cluster.nodes[p]
+        .coordinator
+        .settings()
+        .primary_replica_timeout;
+    let (muted, dropped) = lag_muted(&cluster, other);
+    cluster.syncs[p].slow(&cluster.shard_dir(p, &c, &s), Duration::ZERO);
+    cluster.syncs[p].hold();
+    let held = Instant::now();
+    let api = cluster.nodes[p].api.clone();
+    let write = std::thread::spawn(move || put(&api, 1));
+    let named = || cluster.nodes[other].shard().primary_term > s.primary_term;
+    while !named() {
+        let now = cluster.nodes[p].shard();
+        if now.primary_term == s.primary_term {
+            let after = held.elapsed();
+            assert_eq!(now.in_sync, s.in_sync, "removed {after:?} after the hang");
+        }
+        if held.elapsed() > Duration::from_secs(16) && muted.swap(false, Ordering::SeqCst) {
+            let asks = dropped.load(Ordering::SeqCst);
+            println!(
+                "its Indexing lag answered from {:?} after the hang, {asks} asks dropped",
+                held.elapsed()
+            );
+            assert!(asks > 0, "the change was never asked for");
+        }
+        assert!(held.elapsed() < 4 * timeout, "never replaced");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("replaced {:?} after the hang", held.elapsed());
+    assert!(!muted.load(Ordering::SeqCst), "replaced unanswered");
+    let replaced = cluster.nodes[other].shard();
+    assert_eq!(replaced.primary_replica, Some(cluster.nodes[other].id()));
+    eventually("the change counted", || changes(&c, "writer_stalled") == 1);
+    let _ = write.join();
 }
 
 /// Drops each `IndexingLag` ask to the Node at `at` while the flag returned is set, counting

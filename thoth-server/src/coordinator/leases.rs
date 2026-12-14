@@ -18,7 +18,12 @@
 //! takes the role (`moves.rs`); restarted, it counts one granted at its open. A Primary
 //! Replica whose Node stops gives its lease up: once its Node has applied the change naming
 //! another, it tells that one, which then takes the role without the wait
-//! (`Coordinator::given_up`, `thoth-ng-6xc9.91`); untold, it waits.
+//! (`Coordinator::given_up`, `thoth-ng-6xc9.91`); untold, it waits. A Primary Replica whose
+//! writer is stuck stops having its lease granted: its Node's answer withholds it once the
+//! writer has finished no step for `server.primary_replica_timeout` less a lease and the drift
+//! bound, so the lease is out by the time its Node replaces it (`thoth-ng-6xc9.115`). A grantor
+//! only ever skips a grant, so its wait, from the last one it made, only ends sooner; and its
+//! Primary Replica, renewed only for grants made, runs out before that wait ends as ever.
 //!
 //! [`ShardRequest::Heartbeat`]: crate::shard_service::ShardRequest::Heartbeat
 use super::{ApiError, Coordinator};
@@ -89,8 +94,9 @@ impl Coordinator {
     /// One heartbeat to each Node holding the Primary Replica of a Shard whose Secondary
     /// Replica is here, all at once, each answered within `wait`: it renews the leases
     /// `granted` names for that Node from its stamp. Answered, this Node grants from now the
-    /// lease of each such Shard whose Replica here grants one, which the next heartbeat renews
-    /// from the stamp the answer carries; unanswered, the next one renews as this one did.
+    /// lease of each such Shard the answer does not withhold whose Replica here grants one,
+    /// which the next heartbeat renews from the stamp the answer carries; unanswered, the next
+    /// one renews as this one did.
     fn heartbeat(&self, rt: &tokio::runtime::Runtime, wait: Duration, granted: &mut Granted) {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
         if !catalog.at_least(Level(0, 0, 4)) {
@@ -115,11 +121,13 @@ impl Coordinator {
             }
         });
         for (p, shards, answer) in rt.block_on(futures_util::future::join_all(beats)) {
-            let Ok(Ok(stamp)) = answer else {
+            let Ok(Ok((stamp, withheld))) = answer else {
                 continue;
             };
-            let grants =
-                |id: &ShardIdentity| (self.service.shard(*id)).is_ok_and(|h| h.shard.grant_lease());
+            let grants = |id: &ShardIdentity| {
+                !withheld.contains(id)
+                    && (self.service.shard(*id)).is_ok_and(|h| h.shard.grant_lease())
+            };
             granted.insert(p, (stamp, shards.into_iter().filter(grants).collect()));
         }
     }
@@ -127,7 +135,12 @@ impl Coordinator {
     /// Answers Node `node`'s heartbeat ([`ShardRequest::Heartbeat`]): renews, from `stamp` under
     /// `epoch`, for `server.replica_lease`, the lease `node` grants each Primary Replica here of
     /// `shards`. The epoch and stamp to renew from next: this Node's monotonic clock now, the
-    /// one its Shards read, read first.
+    /// one its Shards read, read first. And the Shards whose Replica here is the Primary Replica,
+    /// as its role says, and whose writer has finished no step for
+    /// `server.primary_replica_timeout` less a lease and the drift bound: `node` is not to grant
+    /// their lease (`thoth-ng-6xc9.115`), so the last one granted has run out by the time
+    /// [`Self::replace_stuck`] replaces it, and the Replica named waits out no lease, only its
+    /// Catalog window. None when the timeout is no longer than a lease and the drift bound.
     ///
     /// [`ShardRequest::Heartbeat`]: crate::shard_service::ShardRequest::Heartbeat
     pub(super) fn heartbeat_from(
@@ -135,17 +148,38 @@ impl Coordinator {
         node: Uuid,
         (epoch, stamp): (u64, u64),
         shards: &[ShardIdentity],
-    ) -> (u64, u64) {
+    ) -> ((u64, u64), Vec<ShardIdentity>) {
         let now = (self.clock.monotonic_epoch(), self.clock.monotonic_ms());
         let length = self.server.replica_lease;
+        let primary = |h: &ShardHost| h.shard.replica().role == ReplicaRole::PrimaryReplica;
         for identity in shards {
             let Ok(host) = self.service.shard(*identity) else {
                 continue;
             };
-            if host.shard.replica().role == ReplicaRole::PrimaryReplica {
+            if primary(&host) {
                 (host.shard).renew_lease(node.as_u128(), epoch, stamp, length);
             }
         }
-        now
+        let s = &self.server;
+        let after = (s.primary_replica_timeout).saturating_sub(length + s.replica_lease_drift);
+        if after.is_zero() {
+            return (now, Vec::new());
+        }
+        // Each one here, not only of `shards`, which names the leases granted last only; and by
+        // its own role, not this Node's Catalog: one that applied the change first would let
+        // `node`, yet to apply it, grant again, and wait that grant out once named.
+        let stuck = |h: &&Arc<ShardHost>| h.shard.since_writer_progress() >= after && primary(h);
+        let stuck: Vec<Arc<ShardHost>> = {
+            let hosts = super::lock(&self.hosts);
+            let all = hosts.values().flat_map(|c| c.shards.iter());
+            all.filter(stuck).cloned().collect()
+        };
+        for host in &stuck {
+            // Heard all the same, a lease of no length renewing nothing: `node` is not silent,
+            // so this stuck Replica does not have it removed from its In-sync set (CL3) before
+            // its change.
+            (host.shard).renew_lease(node.as_u128(), epoch, 0, Duration::ZERO);
+        }
+        (now, stuck.iter().map(|h| h.identity).collect())
     }
 }
