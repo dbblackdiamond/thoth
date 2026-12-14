@@ -352,6 +352,13 @@ impl Coordinator {
     ) -> Result<(), ApiError> {
         let _changes = lock(&self.changes);
         let identity = c.identity(at);
+        // `c` was read before the lock: a change since, as an add cancelled, may have had its
+        // reconcile let go of the Replica already, which would then be admitted for good, the
+        // commit waiting on it, gone (thoth-ng-6xc9.113). Its next ask reads the change.
+        let now = self.catalog.snapshot();
+        if locate(&now, identity).is_none_or(|(now, _)| now.version != c.version) {
+            return Ok(());
+        }
         lock(&self.followers)
             .entry(identity)
             .or_default()
