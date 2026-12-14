@@ -32,6 +32,7 @@
 //!   replica_lag_timeout: 5s
 //!   replica_lease: 4s
 //!   replica_lease_drift: 500ms
+//!   replica_pin_timeout: 12h
 //!   primary_replica_timeout: 10s  # at least 3s, the Catalog's election timeout
 //! ```
 use crate::catalog::valid_name;
@@ -140,6 +141,13 @@ pub struct ServerConfig {
     /// Primary Replica waits this past the lease it last granted.
     #[serde(with = "humantime_serde")]
     pub replica_lease_drift: Duration,
+    /// A Primary Replica holds the log a Secondary Replica outside its In-sync set lacks from
+    /// compaction (CL9) at most this long past the commit of the oldest Pack it holds back, then
+    /// lets compaction take it. The Replica, back, catches up from the log if it still holds
+    /// what it lacks, and is otherwise copied anew from files (clustering design section 9.2,
+    /// `thoth-ng-6xc9.20`).
+    #[serde(with = "humantime_serde")]
+    pub replica_pin_timeout: Duration,
     /// The Leader names another in-sync Replica the Primary Replica of each Shard whose Primary
     /// Replica's Node has been silent this long, by its count, which starts once the Node has
     /// been silent for the Catalog's election timeout, 3 s: shorter would replace a Primary
@@ -217,6 +225,7 @@ impl Default for ServerConfig {
             replica_lag_timeout: Duration::from_secs(5),
             replica_lease: Duration::from_secs(4),
             replica_lease_drift: Duration::from_millis(500),
+            replica_pin_timeout: Duration::from_secs(12 * 3600),
             primary_replica_timeout: Duration::from_secs(10),
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
@@ -296,6 +305,12 @@ impl Config {
         }
         if s.replica_lease.is_zero() {
             return Err(invalid("server.replica_lease", "must be greater than zero"));
+        }
+        if s.replica_pin_timeout.is_zero() {
+            return Err(invalid(
+                "server.replica_pin_timeout",
+                "must be greater than zero",
+            ));
         }
         if s.primary_replica_timeout < crate::raft::DOWN_AFTER {
             return Err(invalid(
@@ -388,6 +403,7 @@ mod tests {
         assert_eq!(c.server.replica_lag_timeout, Duration::from_secs(5));
         assert_eq!(c.server.replica_lease, Duration::from_secs(4));
         assert_eq!(c.server.replica_lease_drift, Duration::from_millis(500));
+        assert_eq!(c.server.replica_pin_timeout, Duration::from_secs(12 * 3600));
         assert_eq!(c.server.primary_replica_timeout, Duration::from_secs(10));
         assert_eq!(c.server.max_searches_in_flight, 0);
         assert_eq!(c.server.searches_per_search_turn, 4);
@@ -447,6 +463,7 @@ mod tests {
             "server:\n  data_dir: d\n  move_stall_timeout: 0s\n",
             "server:\n  data_dir: d\n  replica_lag_timeout: 0s\n",
             "server:\n  data_dir: d\n  replica_lease: 0s\n",
+            "server:\n  data_dir: d\n  replica_pin_timeout: 0s\n",
             "server:\n  data_dir: d\n  primary_replica_timeout: 2s\n", // below the election's
             "server:\n  data_dir: d\n  max_batch_documents: 10001\n",
             "server:\n  data_dir: d\n  request_bytes: 1024\n",

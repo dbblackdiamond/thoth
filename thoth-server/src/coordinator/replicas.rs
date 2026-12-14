@@ -45,6 +45,7 @@ use super::moves::block_on;
 use super::route::{current_window, locate};
 use super::{holds_primary, lock, ApiError, Coordinator};
 use super::{IN_SYNC_CHANGES, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS};
+use super::{REPLICA_PIN_AGE, REPLICA_PIN_HELD_BACK};
 use crate::catalog::{
     replica_holder, Catalog, CatalogError, Change, Collection, CollectionState, Level, ShardRange,
 };
@@ -54,7 +55,7 @@ use crate::shard_ops::append_error;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use thoth_engine::log::ShardIdentity;
+use thoth_engine::log::{LogError, ShardIdentity};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use thoth_format::RecordBody;
 use uuid::Uuid;
@@ -101,6 +102,12 @@ pub(super) struct Followers {
     ///
     /// [`ShardRequest::Left`]: crate::shard_service::ShardRequest::Left
     gone: HashMap<Uuid, (u64, u64)>,
+    /// The Nodes whose Secondary Replica asked for a Seq this Replica's log no longer holds as
+    /// frames (CL9), until one of its asks is shipped again: each is added again in place
+    /// ([`Coordinator::add_again`]).
+    unshippable: BTreeSet<Uuid>,
+    /// The Nodes whose [`Change::AddReplicaAgain`] is being proposed, on a thread of its own.
+    again: BTreeSet<Uuid>,
 }
 
 /// A member of the In-sync set its Primary Replica saw leave it, in ms of that Node's monotonic
@@ -533,9 +540,13 @@ impl Coordinator {
     /// each Secondary Replica of each Primary Replica here is behind ([`Self::look_at_lag`]).
     pub(super) fn watch_lag(self: &Arc<Self>) {
         let every = (self.server.replica_lag_timeout / 10).max(Duration::from_millis(10));
-        let mut published = HashSet::new();
-        self.while_leading("thoth-replica-lag", every, move |this, _, _| {
-            this.look_at_lag(&mut published)
+        let (mut published, mut refused) = (HashSet::new(), HashMap::new());
+        // The look starts threads that hold the Coordinator (`Self::follow_pin`).
+        let weak = Arc::downgrade(self);
+        self.while_leading("thoth-replica-lag", every, move |_, _, _| {
+            if let Some(this) = weak.upgrade() {
+                this.look_at_lag(&mut published, &mut refused)
+            }
         });
     }
 
@@ -547,12 +558,21 @@ impl Coordinator {
     /// shipment brings it the whole log again; being admitted, it is admitted no longer
     /// ([`Self::lapse`]), as is one counted for an admission proposed before this Node started,
     /// maybe, that has not asked since ([`Self::reopened`]); in sync, its removal is proposed
-    /// ([`Self::remove_lagging`]). Blocking.
+    /// ([`Self::remove_lagging`]). It publishes the age and the bytes of the log each one's
+    /// retention pin holds back ([`REPLICA_PIN_AGE`], [`REPLICA_PIN_HELD_BACK`]), and raises the
+    /// pin of one outside the In-sync set held back past `server.replica_pin_timeout` onto the
+    /// latest Pack (CL9), on a thread of its own ([`Self::follow_pin`]); then proposes to add
+    /// again each that asked for a Seq the log no longer holds as frames ([`Self::add_again`]),
+    /// with the refusals of the last proposals in `refused`. Blocking.
     ///
     /// shortcut: the removals are proposed one after the other, each waiting for its change;
     /// propose them together if a Node holding many Primary Replicas loses one holding their
     /// Secondary Replicas and the last ones wait too long.
-    fn look_at_lag(&self, published: &mut HashSet<(ShardIdentity, Uuid)>) {
+    fn look_at_lag(
+        self: &Arc<Self>,
+        published: &mut HashSet<(ShardIdentity, Uuid)>,
+        refused: &mut HashMap<(ShardIdentity, Uuid), String>,
+    ) {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
         let timeout = self.server.replica_lag_timeout;
         let mut seen = HashSet::new();
@@ -578,9 +598,10 @@ impl Coordinator {
                 let silent: HashMap<Uuid, Duration> = (s.in_sync.iter())
                     .map(|n| (*n, host.shard.silent_for(n.as_u128())))
                     .collect();
+                let held_back = self.hold_back((s, &host), identity);
                 // Not held across a Catalog change: a reconcile closing it would wait.
                 drop(host);
-                let (now, mut late) = (Instant::now(), Vec::new());
+                let (now, mut late, mut again) = (Instant::now(), Vec::new(), Vec::new());
                 {
                     let mut followers = lock(&self.followers);
                     let f = followers.entry(identity).or_default();
@@ -589,7 +610,17 @@ impl Coordinator {
                         let labels = lag_labels(identity, node);
                         metrics::gauge!(REPLICA_LAG_SEQS, &labels).set(lacks as f64);
                         metrics::gauge!(REPLICA_LAG_SECONDS, &labels).set(since.as_secs_f64());
+                        let (age, bytes) = held_back.get(&node).copied().unwrap_or_default();
+                        metrics::gauge!(REPLICA_PIN_AGE, &labels).set(age.as_secs_f64());
+                        metrics::gauge!(REPLICA_PIN_HELD_BACK, &labels).set(bytes as f64);
                         seen.insert((identity, node));
+                        // A member holds what it lacks: it lags first, and leaves the set (CL3).
+                        if f.unshippable.contains(&node)
+                            && !s.in_sync.contains(&node)
+                            && !f.again.contains(&node)
+                        {
+                            again.push(node);
+                        }
                         let since = since.max(silent.get(&node).copied().unwrap_or_default());
                         // Counted for an admission proposed before this Node started, maybe
                         // (`Self::reopened`), and silent since: its removal is proposed at once.
@@ -607,14 +638,135 @@ impl Coordinator {
                         self.remove_lagging((c, at), (node, replica.primary_term), since);
                     }
                 }
+                for node in again {
+                    self.add_again(&catalog, (c, at), (node, replica.primary_term), refused);
+                }
             }
         }
         for (identity, node) in published.difference(&seen) {
             let labels = lag_labels(*identity, *node);
             metrics::gauge!(REPLICA_LAG_SEQS, &labels).set(0.0);
             metrics::gauge!(REPLICA_LAG_SECONDS, &labels).set(0.0);
+            metrics::gauge!(REPLICA_PIN_AGE, &labels).set(0.0);
+            metrics::gauge!(REPLICA_PIN_HELD_BACK, &labels).set(0.0);
         }
+        refused.retain(|key, _| seen.contains(key));
         *published = seen;
+    }
+
+    /// By Node, how long the retention pin the Primary Replica `host` of Shard `s` holds for its
+    /// Secondary Replica there has held back the oldest Pack past it, from that Pack's last
+    /// commit, and the bytes of the Packs past it; nothing for one held back by none. Raises the
+    /// pin of each outside the In-sync set held back past `server.replica_pin_timeout` onto the
+    /// latest Pack, on a thread of its own ([`Self::follow_pin`]): compaction may then take the
+    /// log it lacks (CL9), and back, it is copied anew if it lacks what is gone
+    /// ([`Self::add_again`]).
+    fn hold_back(
+        self: &Arc<Self>,
+        (s, host): (&ShardRange, &ShardHost),
+        identity: ShardIdentity,
+    ) -> HashMap<Uuid, (Duration, u64)> {
+        let pins = host.shard.retention_pins();
+        let pinned = |node: Uuid| {
+            let holder = replica_holder(node);
+            pins.iter()
+                .find(|p| p.holder == holder)
+                .map(|p| (node, p.seq))
+        };
+        let pinned: Vec<(Uuid, u64)> = s.secondary_replicas().filter_map(pinned).collect();
+        if pinned.is_empty() {
+            return HashMap::new();
+        }
+        let (packs, now, limit) = (
+            host.shard.packs(),
+            self.clock.now_ms(),
+            self.server.replica_pin_timeout,
+        );
+        let mut held_back = HashMap::new();
+        for (node, seq) in pinned {
+            let past = packs.partition_point(|p| p.last_seq <= seq);
+            let Some(oldest) = packs.get(past) else {
+                continue;
+            };
+            // A Pack sealed before ds2.15 has no commit time: its age is not known.
+            let age = match oldest.max_committed_at_ms {
+                0 => 0,
+                at => now.saturating_sub(at),
+            };
+            let age = Duration::from_millis(age);
+            let bytes = packs[past..].iter().map(|p| p.bytes).sum();
+            held_back.insert(node, (age, bytes));
+            if age > limit && !s.in_sync.contains(&node) {
+                let collection_id = Uuid::from_u128(identity.collection_id);
+                let shard = identity.shard_id;
+                let age_s = age.as_secs();
+                tracing::info!(%collection_id, shard, %node, age_s, bytes, "the retention pin held for a Secondary Replica outside the In-sync set held its log back past server.replica_pin_timeout: compaction may take it, and the Replica is copied anew if it lacks what is gone");
+                self.follow_pin((identity, &host.shard), replica_holder(node), u64::MAX);
+            }
+        }
+        held_back
+    }
+
+    /// Proposes to add again in place the Secondary Replica on Node `node` of Shard `at` of `c`,
+    /// outside its In-sync set, which asked this Primary Replica, under Primary term
+    /// `primary_term`, for a Seq its log no longer holds as frames ([`Change::AddReplicaAgain`]):
+    /// its Node removes what it holds once its Catalog lists the Move, then copies the Shard
+    /// from files, as an added Replica's Node does (CL8, CL9). Proposed only if `catalog`, this
+    /// Node's, would apply it, at cluster level 0.0.4 or above: a refusal, as between Nodes of
+    /// different releases (`Catalog::refuses_move`), is logged once, in `refused`, and the next
+    /// look tries again. The change is committed on a thread of its own, one at a time for each
+    /// Replica, so that no look waits on the Catalog.
+    fn add_again(
+        self: &Arc<Self>,
+        catalog: &Catalog,
+        (c, at): (&Collection, usize),
+        (node, primary_term): (Uuid, u64),
+        refused: &mut HashMap<(ShardIdentity, Uuid), String>,
+    ) {
+        let (identity, shard) = (c.identity(at), c.shards[at].shard_id);
+        if !catalog.at_least(Level(0, 0, 4)) {
+            return;
+        }
+        let change = Change::AddReplicaAgain {
+            id: c.id,
+            shard,
+            node,
+            primary_term,
+        };
+        if let Err(why) = catalog.clone().apply(change.clone()) {
+            if refused.insert((identity, node), why.clone()).as_ref() != Some(&why) {
+                tracing::warn!(collection_id = %c.id, shard, %node, why, "a Secondary Replica that asked for a Seq the log no longer holds is not added again yet");
+            }
+            return;
+        }
+        refused.remove(&(identity, node));
+        lock(&self.followers)
+            .entry(identity)
+            .or_default()
+            .again
+            .insert(node);
+        let (this, id) = (Arc::clone(self), c.id);
+        let propose = move || {
+            let committed = this.catalog.commit(change);
+            let mut followers = lock(&this.followers);
+            let f = followers.entry(identity).or_default();
+            f.again.remove(&node);
+            match committed {
+                Ok(move_id) => {
+                    f.unshippable.remove(&node);
+                    drop(followers);
+                    tracing::warn!(collection_id = %id, shard, %node, move_id, "a Secondary Replica asked for a Seq the log no longer holds: it is added again, copied anew from files");
+                    this.reconcile_placed();
+                }
+                Err(e) => {
+                    tracing::info!(collection_id = %id, shard, %node, cause = %e, "a Secondary Replica that asked for a Seq the log no longer holds is not added again: proposed again")
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("thoth-replica-again".into());
+        thread
+            .spawn(propose)
+            .expect("a thread for a Replica added again");
     }
 
     /// The Secondary Replica on Node `node` of Shard `at` of `c`, being admitted to the In-sync
@@ -856,17 +1008,24 @@ impl Coordinator {
             return Err(ApiError::ShardUnavailable);
         }
         let (end, durable) = (host.shard.committed_seq(), host.shard.durable_seq());
-        let frames = host.shard.ship_frames(from, PART_BYTES).map_err(|e| {
+        let shipped = host.shard.ship_frames(from, PART_BYTES);
+        {
+            let mut followers = lock(&self.followers);
+            let f = followers.entry(identity).or_default();
+            match &shipped {
+                Ok(frames) if (frames.len() as u64) < PART_BYTES => {
+                    f.whole_to.insert(node, durable);
+                    f.unshippable.remove(&node);
+                }
+                Ok(_) => drop(f.unshippable.remove(&node)),
+                // Compaction took what it lacks: it is copied anew (`Self::add_again`).
+                Err(LogError::NotShippable { .. }) => drop(f.unshippable.insert(node)),
+                Err(_) => {}
+            }
+        }
+        let frames = shipped.map_err(|e| {
             ApiError::Internal(format!("shipping the log to a Secondary Replica: {e}"))
         })?;
-        if (frames.len() as u64) < PART_BYTES {
-            let mut followers = lock(&self.followers);
-            followers
-                .entry(identity)
-                .or_default()
-                .whole_to
-                .insert(node, durable);
-        }
         Ok((frames, end, replica.primary_term))
     }
 

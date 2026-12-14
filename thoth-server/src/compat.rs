@@ -9,8 +9,8 @@
 //! `tests/fixtures/v0.0.4` what stage 2 adds: a Manifest whose committed Seq is advanced from
 //! outside, a Collection of more than one Replica in a create and in a Catalog, a Secondary
 //! Replica's ask of its Primary Replica's log and its answer, a page's token naming the
-//! Replicas that answered, and a Node's heartbeat renewing the leases its Secondary Replicas
-//! grant and its answer.
+//! Replicas that answered, a Node's heartbeat renewing the leases its Secondary Replicas grant
+//! and its answer, and a Replica added again in place, in a change and in a Catalog.
 //!
 //! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
 //! values until v0.0.2 shipped, and `THOTH_WRITE_FIXTURES=0.0.3` wrote 0.0.3's until it shipped.
@@ -358,6 +358,7 @@ fn shards() -> Vec<ShardRange> {
                 step,
                 adds: false,
                 replaces: None,
+                clears: false,
             });
         }
     }
@@ -557,7 +558,8 @@ fn replicated() -> Collection {
 /// What 0.0.4 adds to the Catalog changes: fields, `replicas` and `min_in_sync`, in a create,
 /// a Secondary Replica's admission to its Shard's In-sync set and its removal from it, the
 /// change of a Shard's Primary Replica, the add of a Replica, an alter of `replicas` and
-/// `min_in_sync`, and the removal of a Replica.
+/// `min_in_sync`, the removal of a Replica, and the add of one again in place with the record
+/// of its removal.
 fn changes_0_0_4() -> Vec<Change> {
     vec![
         Change::Create {
@@ -606,6 +608,18 @@ fn changes_0_0_4() -> Vec<Change> {
             shard: 1,
             node: node(4),
         },
+        // A Replica added again in place, and its removal recorded (thoth-ng-6xc9.20).
+        Change::AddReplicaAgain {
+            id: collection_id(3),
+            shard: 1,
+            node: node(4),
+            primary_term: 1,
+        },
+        Change::MoveCleared {
+            id: collection_id(3),
+            shard: 1,
+            move_id: 39,
+        },
     ]
 }
 
@@ -642,7 +656,9 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::ReplacePrimaryReplica { .. }
         | Change::AddReplica { .. }
         | Change::AlterReplicas { .. }
-        | Change::RemoveReplica { .. } => {}
+        | Change::RemoveReplica { .. }
+        | Change::AddReplicaAgain { .. }
+        | Change::MoveCleared { .. } => {}
     }
 }
 
@@ -705,8 +721,18 @@ fn applied_0_0_4() -> Applied {
         node.addr.release = Some("0.0.4".into());
     }
     (catalog.level, catalog.version) = (Some(Level(0, 0, 4)), 41);
-    // Its second Shard adds a Replica on Node 3, copied.
+    // Its first Shard adds its Replica on Node 4 again, to be cleared (thoth-ng-6xc9.20); its
+    // second adds a Replica on Node 3, copied.
     let mut c = replicated();
+    c.shards[0].moving = Some(Move {
+        id: 39,
+        source: node(1),
+        destination: node(4),
+        step: MoveStep::Bootstrap,
+        adds: true,
+        replaces: None,
+        clears: true,
+    });
     c.shards[1].placement.insert(node(3));
     c.shards[1].moving = Some(Move {
         id: 40,
@@ -715,6 +741,7 @@ fn applied_0_0_4() -> Applied {
         step: MoveStep::CatchUp,
         adds: true,
         replaces: Some(node(2)),
+        clears: false,
     });
     catalog.collections.push(c);
     Applied {
