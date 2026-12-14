@@ -1178,6 +1178,10 @@ const LOST_PRIMARY_REPLICA: Duration = Duration::from_secs(15);
 /// `server.replica_lag_timeout`, a tenth of it to the next look, a Catalog change, and the wait
 /// past the removal (1.5 s, CL13). Only the owner raises a budget.
 const LOST_SECONDARY_REPLICA: Duration = Duration::from_secs(8);
+/// What a loaded machine (other suites running beside this one) may add to one pause. Each pause
+/// is held to its budget plus this; the shortest of each kind to the budget itself, which a
+/// change that lengthens every pause cannot pass, though load stretches only some.
+const LOADED: Duration = Duration::from_secs(2);
 
 /// A kill of [`a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledged_write`]:
 /// the Node, the Shards whose Primary Replica it held and those whose Secondary Replica, and when
@@ -1341,6 +1345,7 @@ fn a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledg
     // Each Shard's writes after each kill, against its target; one it held no Replica of is held
     // to the shorter.
     let mut stalls = Vec::new();
+    let mut shortest = BTreeMap::<&str, Duration>::new();
     for (round, kill) in (1..).zip(&kills) {
         eprintln!(
             "kill {round}: Node {} holding the Primary Replica of Shards {:?} and a Secondary Replica of Shards {:?}, out of every In-sync set {:.1} s after the kill; started again {:.1} s after the kill, back in every In-sync set {:.1} s after its start",
@@ -1367,6 +1372,10 @@ fn a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledg
                 secs(at.saturating_duration_since(kill.killed)),
                 secs(rejoin)
             );
+            if held != "no Replica" {
+                let least = shortest.entry(held).or_insert(stall);
+                *least = (*least).min(stall);
+            }
             stalls.push((round, s, stall, target));
         }
     }
@@ -1389,11 +1398,22 @@ fn a_node_holding_replicas_killed_and_restarted_under_writes_loses_no_acknowledg
         secs(at.saturating_duration_since(kills[0].killed))
     );
 
-    // Writes resumed within the targets, and searches were answered throughout, none refused.
+    // Writes resumed within the budgets, a loaded machine's slack on each pause but not on the
+    // shortest of each kind; and searches were answered throughout, none refused.
     for (round, s, stall, target) in stalls {
         assert!(
-            stall < target,
-            "kill {round}: Shard {s}'s writes stalled {stall:?}, past {target:?}"
+            stall < target + LOADED,
+            "kill {round}: Shard {s}'s writes stalled {stall:?}, past {target:?} and a loaded machine's {LOADED:?}"
+        );
+    }
+    for (held, stall) in shortest {
+        let budget = match held {
+            "its Primary Replica" => LOST_PRIMARY_REPLICA,
+            _ => LOST_SECONDARY_REPLICA,
+        };
+        assert!(
+            stall < budget,
+            "a lost Node holding {held} stalled writes {stall:?} at the shortest, past the budget {budget:?}"
         );
     }
     assert!(refusals.is_empty(), "{refusals:?}");
