@@ -148,19 +148,19 @@ impl Coordinator {
     /// Placement rule picks of those the Leader does not count down
     /// ([`crate::catalog::Catalog::adds_on`]), that replaces it ([`Self::move_replica`]), so
     /// `node` leaves the Placement and the In-sync set only as the added Replica enters the
-    /// set, by the same change. One Catalog change
-    /// starts it, and the Move's own changes end it: a cut before leaves the Shard as it was,
-    /// and the same call made again finds the add listed and answers it; one abandoned leaves
-    /// `node` placed, for the call made again. A Node no longer placed is answered as replaced,
-    /// so the call can be repeated. Refused, [`ApiError::MoveRefused`], for the Primary Replica,
-    /// which a change of Primary Replica replaces first, and for a member of the In-sync set
-    /// whose Node may live: in the cluster and not counted down by the Leader, a Move's to
-    /// make. That check guides the operator and guards nothing: an add that replaces a
-    /// Secondary Replica loses no acknowledged write, whatever its Node. Refused too for a
-    /// `destination` the Leader counts down, and as [`Self::move_replica`] refuses; 404 for a
-    /// Collection or a Shard this Node's Catalog does not list, and a Node it neither lists,
-    /// records removed nor places; [`ApiError::LevelRefused`] below cluster level 0.0.4,
-    /// nothing proposed; 503 when no Leader answers.
+    /// set, by the same change. One Catalog change starts it, and the Move's own changes end
+    /// it: a cut before leaves the Shard as it was, and the same call made again finds the add
+    /// listed and answers it; one abandoned leaves `node` placed, for the call made again. A
+    /// Node no longer placed is answered as replaced, so the call can be repeated. Refused,
+    /// [`ApiError::MoveRefused`], for the Primary Replica, which a change of Primary Replica
+    /// replaces first, and for a member of the In-sync set whose Node may live: in the cluster
+    /// and not counted down by the Leader, a Move's to make. That check guides the operator and
+    /// guards nothing: an add that replaces a Secondary Replica loses no acknowledged write,
+    /// whatever its Node. Refused too for a `destination` the Leader counts down, and as
+    /// [`Self::move_replica`] refuses; 404 for a Collection or a Shard this Node's Catalog does
+    /// not list, and a Node it neither lists, records removed nor places;
+    /// [`ApiError::LevelRefused`] below cluster level 0.0.4, nothing proposed; 503 when no
+    /// Leader answers.
     pub async fn replace_replica(
         self: &Arc<Self>,
         (collection, shard): (Uuid, u32),
