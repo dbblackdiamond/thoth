@@ -61,6 +61,10 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
             "/cluster/collections/{id}/shards/{shard_id}/replicas/{node}",
             delete(remove_replica),
         )
+        .route(
+            "/cluster/collections/{id}/shards/{shard_id}/replicas/{node}/replace",
+            post(replace_replica),
+        )
         .with_state(started)
 }
 
@@ -609,6 +613,47 @@ async fn remove_replica(
         coordinator.remove_replica(id, shard, node).await
     };
     match removed.await {
+        Ok(()) => placed(coordinator).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The body of `POST /cluster/collections/{id}/shards/{shard_id}/replicas/{node}/replace`,
+/// which may be empty.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceIn {
+    /// The Node the Replica is added on; without it, the Placement rule picks one.
+    #[serde(default)]
+    destination: Option<Uuid>,
+}
+
+/// `POST /cluster/collections/{id}/shards/{shard_id}/replicas/{node}/replace`, with a
+/// management key: Node `node`'s Replica of Shard `shard_id` of Collection `id`, lost with its
+/// Node, is replaced by a Replica added on `destination`, or on the Node the Placement rule
+/// picks, by an add that replaces it, listed in `moving` with `adds` and `replaces`: `node`
+/// leaves the Placement as the added Replica enters the In-sync set (`thoth-ng-6xc9.11`).
+/// Refused for the Primary Replica and for a member of the In-sync set whose Node the Leader
+/// does not count down. Answers the Placement once the Primary Replica holds the add; a Node
+/// no longer placed, as replaced.
+async fn replace_replica(
+    State(started): State<Started>,
+    ApiPath((id, shard, node)): ApiPath<(Uuid, u32, Uuid)>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let replaced = async {
+        management(coordinator, &headers)?;
+        let ReplaceIn { destination } = match body.as_ref().is_ok_and(|b| b.is_empty()) {
+            true => ReplaceIn::default(),
+            false => crate::http::parse(body)?,
+        };
+        (coordinator.replace_replica((id, shard), node, destination)).await
+    };
+    match replaced.await {
         Ok(()) => placed(coordinator).await,
         Err(e) => e.into_response(),
     }
