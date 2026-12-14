@@ -718,6 +718,19 @@ impl Coordinator {
             let (epoch, stamp) = self.heartbeat_from(node, (epoch, stamp), shards);
             return Ok(ShardResponse::Heartbeat { epoch, stamp });
         }
+        if let ShardRequest::Left {
+            shard,
+            node,
+            primary_term,
+            now,
+        } = request
+        {
+            let this = Arc::clone(&self);
+            let heard = move || this.left_by(shard, node, (primary_term, now));
+            let heard = tokio::task::spawn_blocking(heard).await;
+            heard.map_err(|e| ApiError::Internal(e.to_string()))?;
+            return Ok(ShardResponse::Left {});
+        }
         if let ShardRequest::MoveProgress { shard, move_id } = request {
             let progress = self.move_progress(move_id);
             let held = self.seq_held(shard);

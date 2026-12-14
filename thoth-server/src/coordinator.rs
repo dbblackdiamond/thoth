@@ -78,7 +78,8 @@ pub const REPLICA_LAG_SEQS: &str = "thoth_cluster_replica_lag_seqs";
 /// to within a look (gauge).
 pub const REPLICA_LAG_SECONDS: &str = "thoth_cluster_replica_lag_seconds";
 /// On a Primary Replica's Node, by Collection, the changes of its Shards' In-sync sets it made:
-/// `change` `joined` or `left`, with its `cause` (counter, `replicas.rs`).
+/// `change` `joined` or `left`, with its `cause`; and on a Node stopping, `left` `node_stopping`
+/// for each set its Secondary Replicas leave (counter, `replicas.rs`).
 pub const IN_SYNC_CHANGES: &str = "thoth_cluster_in_sync_changes_total";
 /// By Collection, Shard and `role`, `primary` or `secondary`, the Indexing lag of each Replica
 /// this Node holds (gauge, set at each scrape, `ShardHost::report_indexing_lag`).

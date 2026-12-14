@@ -225,6 +225,21 @@ pub enum ShardRequest {
     IndexingLag {
         shard: ShardIdentity,
     },
+    /// Node `node`, stopping, has applied the Catalog change that took its Replica of `shard` out
+    /// of the In-sync set it was in under Primary term `primary_term`, which left the Shard at
+    /// Primary term `now`: the same for its removal from the set, a later one for a change of
+    /// Primary Replica replacing it. So it serves the Shard no more, no get and no search. Sent
+    /// to the Shard's Primary Replica under `now` (clustering design section 9.3,
+    /// `thoth-ng-6xc9.90`, `thoth-ng-6xc9.91`): its commit waits on that Replica no more (CL13),
+    /// and named in its place, it waits out no lease it granted that one (CL12). Answered by the
+    /// Coordinator. New in 0.0.4: sent only for a Collection of more than one Replica, which
+    /// only a cluster at level 0.0.4 or above holds.
+    Left {
+        shard: ShardIdentity,
+        node: Uuid,
+        primary_term: u64,
+        now: u64,
+    },
 }
 
 /// A part of a Move's copy streamed from its source (`coordinator/bootstrap.rs`), up to about
@@ -367,6 +382,7 @@ pub enum ShardResponse {
     IndexingLag {
         lag_ms: u64,
     },
+    Left {},
 }
 
 impl ShardRequest {
@@ -464,6 +480,7 @@ impl ShardRequest {
             Self::ShipReplica { .. } => "ShipReplica",
             Self::Heartbeat { .. } => "Heartbeat",
             Self::IndexingLag { .. } => "IndexingLag",
+            Self::Left { .. } => "Left",
         }
     }
 }
@@ -1088,7 +1105,8 @@ impl ShardService {
             | Q::MoveProgress { .. }
             | Q::ShipLog { .. }
             | Q::ShipReplica { .. }
-            | Q::Heartbeat { .. } => {
+            | Q::Heartbeat { .. }
+            | Q::Left { .. } => {
                 return Err(ApiError::Internal(
                     "a Move's, a Secondary Replica's or a heartbeat's op is the Coordinator's"
                         .into(),
@@ -1338,6 +1356,27 @@ impl ShardClient {
         };
         match self.call(&request).await? {
             ShardResponse::Heartbeat { epoch, stamp } => Ok((epoch, stamp)),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Tells the Primary Replica of `shard` there that the Replica on Node `node`, in its
+    /// In-sync set under `primary_term`, left it, the Shard at Primary term `now` since, and
+    /// serves the Shard no more ([`ShardRequest::Left`]).
+    pub async fn left(
+        &self,
+        shard: ShardIdentity,
+        node: Uuid,
+        (primary_term, now): (u64, u64),
+    ) -> Result<(), ApiError> {
+        let request = ShardRequest::Left {
+            shard,
+            node,
+            primary_term,
+            now,
+        };
+        match self.call(&request).await? {
+            ShardResponse::Left {} => Ok(()),
             _ => Err(unexpected()),
         }
     }
