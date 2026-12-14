@@ -472,15 +472,16 @@ impl Coordinator {
 
     /// Puts the Primary Replica `host` of Shard `identity` under the outside commit, or takes it
     /// out, as [`Self::commits_outside`] says from this Node's Catalog. Out of it, the Replica
-    /// commits what it holds. Under `changes`. Blocking.
+    /// commits what it holds. Under `changes`, once a promotion setting the Replica's role is
+    /// done ([`Self::after_promotion`]). Blocking.
     fn hold_commit_mode(&self, identity: ShardIdentity, host: &ShardHost) -> Result<(), ApiError> {
+        let replica = self.after_promotion(host);
         let catalog = self.catalog.snapshot();
         let Some((c, at)) = locate(&catalog, identity) else {
             return Ok(());
         };
         let s = &c.shards[at];
         let outside_commit = self.commits_outside(identity, (c, s));
-        let replica = host.shard.replica();
         if replica.role != ReplicaRole::PrimaryReplica || replica.outside_commit == outside_commit {
             return Ok(());
         }

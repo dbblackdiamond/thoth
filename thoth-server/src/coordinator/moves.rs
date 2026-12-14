@@ -18,6 +18,7 @@ use std::future::Future;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
+use thoth_engine::log::AppendError;
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use uuid::Uuid;
 
@@ -258,15 +259,17 @@ impl Coordinator {
         host: &Arc<ShardHost>,
     ) -> Result<(), String> {
         let (identity, shard) = (host.identity, &host.shard);
-        let (waited, under_way) = {
+        let (waited, under_way, setting) = {
             let mut roles = lock(&self.roles);
+            let setting = matches!(roles.get(&identity), Some(Aside::Setting(_)));
             if let Some(Aside::Waited(_)) = roles.get(&identity) {
-                (roles.remove(&identity).map(|a| a.replica()), None)
+                (roles.remove(&identity).map(|a| a.replica()), None, setting)
             } else {
-                (None, roles.get(&identity).map(Aside::replica))
+                (None, roles.get(&identity).map(Aside::replica), setting)
             }
         };
-        if under_way.is_some_and(|r| r.role == ReplicaRole::SecondaryReplica) {
+        // A demotion, or a promotion past its waits, sets the role on its own thread.
+        if setting || under_way.is_some_and(|r| r.role == ReplicaRole::SecondaryReplica) {
             return Ok(());
         }
         let here = self.node_id();
@@ -375,14 +378,34 @@ pub(super) enum Aside {
     /// Coordinator's clock.
     Due(Weak<ShardHost>, ReplicaState, Option<u64>),
     Running(ReplicaState),
-    /// A promotion whose waits are over: the reconcile makes it, if the Catalog still asks it.
+    /// A promotion whose waits are over, its thread setting the role ([`promote`]).
+    Setting(ReplicaState),
+    /// A promotion whose waits are over, not made by its thread: the reconcile makes it, if the
+    /// Catalog still asks it.
     Waited(ReplicaState),
 }
 
 impl Aside {
     fn replica(&self) -> ReplicaState {
         match self {
-            Self::Due(_, r, _) | Self::Running(r) | Self::Waited(r) => *r,
+            Self::Due(_, r, _) | Self::Running(r) | Self::Setting(r) | Self::Waited(r) => *r,
+        }
+    }
+}
+
+impl Coordinator {
+    /// `host`'s Replica state, read once no promotion sets it off `changes` ([`promote`]) and
+    /// before one can start: so that a change of it made under `changes` from this read comes
+    /// after a promotion, never across it. A promotion under way, its waits not over, leaves the
+    /// Replica a Secondary Replica until it marks itself [`Aside::Setting`].
+    pub(super) fn after_promotion(&self, host: &ShardHost) -> ReplicaState {
+        loop {
+            let roles = lock(&self.roles);
+            if !matches!(roles.get(&host.identity), Some(Aside::Setting(_))) {
+                return host.shard.replica();
+            }
+            drop(roles);
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -392,12 +415,13 @@ impl Aside {
 /// once the Replica it replaces said it serves no more ([`Coordinator::given_up`]); a demotion
 /// waits for the writer, which may be stuck (`thoth-ng-6xc9.57`). Neither holds `changes`
 /// meanwhile, so the Node follows its Catalog; both hold the Coordinator, as the reconcile did,
-/// so a Node's stop waits for them, the Shard closed only once nothing holds it. Then, under
-/// `changes`, a promotion is left to the reconcile, and the Shard is held again as the Catalog
-/// says now ([`Coordinator::reconcile`]): only the reconcile changes a Replica's role while its
-/// Catalog may have moved on. A demotion that failed stops the Shard serving, as the
-/// reconcile's would. Its Replica refused writes and gets meanwhile, as its Catalog's route
-/// (RT1, CL12).
+/// so a Node's stop waits for them, the Shard closed only once nothing holds it. The waits over,
+/// the promotion is made here too, if the Catalog still names the Replica so ([`promote`]), so
+/// that it waits neither on the writer of another Shard nor on its publishes under `changes`
+/// (`thoth-ng-6xc9.124`). Then, under `changes`, a promotion not made is left to the reconcile,
+/// and the Shard is held again as the Catalog says now ([`Coordinator::reconcile`]). A change of
+/// role that failed stops the Shard serving, as the reconcile's would. Its Replica refused
+/// writes and gets meanwhile, as its Catalog's route (RT1, CL12).
 fn change_role(
     this: Arc<Coordinator>,
     host: Arc<ShardHost>,
@@ -416,7 +440,7 @@ fn change_role(
                 let left = until.saturating_sub(this.clock.monotonic_ms());
                 std::thread::sleep(Duration::from_millis(left));
             }
-            None
+            promote(&this, &host, replica)
         }
         None => Some(block_on(host.shard.set_replica(replica))),
     };
@@ -444,6 +468,74 @@ fn change_role(
         this.reconcile(c);
         this.run_roles();
     }
+}
+
+/// Makes `host` the Primary Replica `replica` names, its waits over, off `changes`, as the
+/// reconcile would ([`Coordinator::hold_move`]): if the Catalog read now names it so under
+/// `replica`'s Primary term, the Replica still hosted, a Secondary Replica under no later
+/// Primary term (no hand-over fenced it), and the Node not stopping; else `None`, left to the
+/// reconcile. Its commit mode is the one [`Coordinator::commits_outside`] says now.
+///
+/// Why `changes` need not be held (`thoth-ng-6xc9.124`):
+/// - CL12, no two Primary Replicas answer gets: the waits are what fences the Replica before,
+///   as before; and `changes` never ordered the Catalog's applies, so the reconcile too set the
+///   role while the Catalog could move on. A Replica named after this one first waits out the
+///   lease it granted this one, which answers gets only while every member its Node's Catalog
+///   lists grants it one (`leases::answers_gets`).
+/// - The Primary term is never lowered: the writer and the manifest refuse a lower one, and no
+///   other change of this Replica's state runs across this one. Marked [`Aside::Setting`]
+///   before the Catalog is read, the reconcile leaves the Replica alone, as for a demotion
+///   under way; a reconcile that read the Catalog before the mark set nothing here if that
+///   Catalog named it the Primary Replica still (the promotion was its thread's), and if it
+///   named another, so does this later read. A change under `changes` of its commit mode
+///   (`replicas::hold_commit_mode`) or a hand-over's fence reads the Replica's state only once
+///   no promotion sets it, under the lock the mark takes ([`Coordinator::after_promotion`]):
+///   read before the mark, a commit mode is left alone, the Replica not yet the Primary
+///   Replica; a fence then refuses this promotion a lower Primary term, and the reconcile
+///   reads the fence.
+/// - CL2, no write acknowledged that an in-sync member lacks: the mode is read before the
+///   Replica holds the role, which an admission needs (`Coordinator::heard_from`), so before any
+///   admission to its set; and an admission, as any change of the mode under `changes`, waits
+///   for this one and reads the mode afresh. The In-sync set read here is what the reconcile
+///   would read, and a change of Primary term starts no wait on a member that left (CL13).
+fn promote(
+    this: &Coordinator,
+    host: &Arc<ShardHost>,
+    replica: ReplicaState,
+) -> Option<Result<u64, AppendError>> {
+    let identity = host.identity;
+    if let Some(aside) = lock(&this.roles).get_mut(&identity) {
+        *aside = Aside::Setting(replica);
+    }
+    let catalog = this.catalog.snapshot();
+    let hosted = (this.service.shard(identity)).is_ok_and(|h| Arc::ptr_eq(&h, host));
+    let held = host.shard.replica();
+    let hosted = hosted
+        && held.role == ReplicaRole::SecondaryReplica
+        && held.primary_term <= replica.primary_term;
+    let named = super::locate(&catalog, identity).filter(|(c, at)| {
+        let s = &c.shards[*at];
+        holds_primary(s, this.node_id()) && s.primary_term == replica.primary_term
+    });
+    let serving = this.stopping().is_none() && lock(&this.not_open).is_empty();
+    let set = named.filter(|_| hosted && serving).map(|(c, at)| {
+        // What Secondary Replicas told it as a Primary Replica before is stale (CL2).
+        lock(&this.followers).remove(&identity);
+        let outside_commit = this.commits_outside(identity, (c, &c.shards[at]));
+        let set = block_on(host.shard.set_replica(ReplicaState {
+            outside_commit,
+            ..replica
+        }));
+        if let Ok(through) = set {
+            host.gets_from(through);
+        }
+        set
+    });
+    if let Some(aside) = lock(&this.roles).get_mut(&identity) {
+        *aside = Aside::Running(replica);
+    }
+    // A later Primary term taken meanwhile, as a hand-over's fence: the reconcile reads it.
+    set.filter(|set| !matches!(set, Err(AppendError::StalePrimaryTerm { .. })))
 }
 
 /// Polls `f` on this thread until it completes: a change of role needs no runtime, and the
