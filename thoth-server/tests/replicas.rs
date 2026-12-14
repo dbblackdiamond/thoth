@@ -1554,6 +1554,14 @@ fn a_primary_replica_cut_off_from_its_in_sync_set_stops_answering_gets_once_its_
         both && get(&api, "doc-0").0 == StatusCode::OK
     });
     let drift = cluster.nodes[0].coordinator.settings().replica_lease_drift;
+    // Cut as a heartbeat reaches the Primary Replica's Node, renewing its lease, so that it
+    // holds a while past the cut: a loaded machine's heartbeats came late, and the lease ran out
+    // 76 ms past the cut (thoth-ng-6xc9.113).
+    let (beats, at) = (beats(&cluster), cluster.at(primary));
+    let taken = beats.taken[at].load(Ordering::SeqCst);
+    eventually("a heartbeat renews the lease", || {
+        beats.taken[at].load(Ordering::SeqCst) > taken
+    });
     cut_off(&cluster, primary);
     let cut = Instant::now();
     // The safety property, on when each get was sent, not when its answer came back, which a
@@ -3552,6 +3560,10 @@ fn a_shard_whose_replica_is_lost_at(op: &'static str, request: Value) {
     let mut partial = request.clone();
     partial["allow_partial"] = json!(true);
     for request in [&request, &partial] {
+        // Both Replicas in the In-sync set: on a loaded machine the Replica lost was the only
+        // one the Catalog listed, the other taken out for lag, and the search answered 503
+        // (thoth-ng-6xc9.113).
+        all_in_sync(&cluster);
         seen.iter().for_each(|s| drop(rounds(s)));
         lose.store(1, Ordering::SeqCst);
         let (status, found) = through(request);
@@ -4714,13 +4726,16 @@ fn lowering_replicas_from_three_to_two_removes_one_secondary_replica_of_each_sha
 #[test]
 fn a_secondary_replica_removed_under_a_client_writing_loses_no_acknowledged_write_and_leaves_its_node_once_its_catalog_no_longer_lists_it(
 ) {
-    // The default `server.replica_lag_timeout`: under a loaded machine 1 s takes Y out of the
-    // In-sync set too, and a Replica outside it is removed whatever `min_in_sync`. No
-    // failover: a loaded machine's writer, slow under the client, outlasted half the default
-    // timeout, and the Primary Replica removed was another (thoth-ng-6xc9.98).
+    // A `server.replica_lag_timeout` of 20 s, a test-only setting: under a loaded machine 1 s,
+    // and then the default 5 s, took Y out of the In-sync set too, and a Replica outside it is
+    // removed whatever `min_in_sync`, so Y's removal checked refused was made (thoth-ng-6xc9.113);
+    // X, cut off, leaves it 20 s on. No failover: a loaded machine's writer, slow under the
+    // client, outlasted half the default timeout, and the Primary Replica removed was another
+    // (thoth-ng-6xc9.98).
     fn timeouts(config: &mut Config) {
         lease(config);
         no_failover(config);
+        config.server.replica_lag_timeout = Duration::from_secs(20);
     }
     let mut cluster = Cluster::of(3, timeouts);
     // The Leader, the one voter, is never cut off, and called: a loaded machine's elections
