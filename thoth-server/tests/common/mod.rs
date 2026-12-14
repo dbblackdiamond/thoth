@@ -94,6 +94,13 @@ pub fn config(dir: &Path) -> Config {
     config
 }
 
+/// Whether a test holds a pause to its budget (design section 9.3), not to its loose local
+/// bound: `THOTH_TEST_BUDGETS=1`, set where budgets are measured (Linux, under the bench lock;
+/// the owner's decision of 2026-12-14). A loaded machine's Catalog commit alone may pass a budget.
+pub fn budgets() -> bool {
+    std::env::var("THOTH_TEST_BUDGETS").is_ok_and(|v| v == "1")
+}
+
 /// Drops `coordinator` once nothing else holds it, waiting at most `within`: whether it was
 /// dropped, its Shards and Raft group stopped. A test cluster stops each Node so before its data
 /// directory goes, else its background work fails on the files removed under it (thoth-ng-6xc9.101).
