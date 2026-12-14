@@ -1,7 +1,7 @@
 //! A Node that stops replaces its Primary Replicas before its Shards close (clustering design
 //! section 9.3, thoth-ng-6xc9.56): stopped as SIGTERM stops it, or for a failed Shard, it names
 //! another member of each one's In-sync set by the change the Leader makes for a Node down,
-//! cause `node_stopping`, so the Shard's writes are taken again about a lease later
+//! cause `node_stopping`, so the Shard's writes are taken again within a planned stop's budget
 //! rather than once the Node has exited and the Leader has counted it silent past
 //! `server.primary_replica_timeout`. Nodes in one process, on one in-memory network, each over
 //! its own data directory, driven through their HTTP API, as in `replicas.rs`.
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, RealFs};
@@ -74,12 +74,19 @@ struct Cluster {
     faults: Vec<Arc<FaultFs>>,
     nodes: Vec<Node>,
     tune: fn(&mut Config),
+    /// Last, so let go once the directories are gone.
+    _alone: MutexGuard<'static, ()>,
 }
+
+/// Held by each [`Cluster`] while it lives, so this file's tests run one at a time: each times
+/// a stop's pauses, which the syncs of another's Nodes would stretch (thoth-ng-6xc9.124).
+static ALONE: Mutex<()> = Mutex::new(());
 
 impl Cluster {
     /// `n` Nodes, `tune`d, the first the Leader and the others joined to it; once each holds
     /// the same Catalog.
     fn of(n: usize, tune: fn(&mut Config)) -> Self {
+        let alone = ALONE.lock().unwrap_or_else(|p| p.into_inner());
         global_telemetry();
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -104,6 +111,7 @@ impl Cluster {
             faults,
             nodes,
             tune,
+            _alone: alone,
         };
         cluster.same();
         cluster
@@ -314,23 +322,37 @@ fn shard_dir(cluster: &Cluster, at: usize, c: &Collection, s: &ShardRange) -> Pa
 
 fn no_change(_: &mut Config) {}
 
-/// The bound the writes to a Shard whose Node stops are taken again within: the default
-/// `server.primary_replica_timeout`, which the Leader would wait past the Node's exit, and the
-/// Node exits only once its requests in flight are done, up to `server.request_deadline`
-/// (30 s): about 40 s before `thoth-ng-6xc9.56`. The change of Primary Replica costs a lease
-/// and its drift bound (4.5 s), the write held for the ingest wait (1 s) and the change, a few
-/// ms.
-const TAKEN_AGAIN: Duration = Duration::from_secs(10);
+/// A planned stop's pause budget (design section 9.3): the writes to each Shard the Node
+/// stopping held a Replica of pause less than this from the stop on. Only the owner raises it.
+const PLANNED_STOP: Duration = Duration::from_secs(2);
+
+/// What a loaded machine (other suites running beside this one) may add to one pause. Each pause
+/// is held to [`PLANNED_STOP`] plus this, the shortest of a stop's to the budget itself, which a
+/// change that lengthens every pause cannot pass, though load stretches only some.
+const LOADED: Duration = Duration::from_secs(2);
+
+/// Holds the `pauses` of the writes to the Shards of one stop to a planned stop's budget, as a
+/// loaded machine allows ([`LOADED`]).
+fn within_budget(pauses: [Duration; 2]) {
+    for pause in pauses {
+        assert!(pause < PLANNED_STOP + LOADED, "{pauses:?}");
+    }
+    let shortest = pauses.into_iter().min().unwrap();
+    assert!(shortest < PLANNED_STOP, "{pauses:?}");
+}
 
 /// A Node stopped as SIGTERM stops it, on the default settings, names the other in-sync Replica
 /// of the Shard of 2 Replicas it leads the Primary Replica before its Shards close, by one
 /// change counted `node_stopping`; a client writing to that Shard throughout through the other
-/// Node has its writes taken again about a lease after the stop, though the Node has not
-/// exited (no `node_down` could come), and loses none it saw acknowledged. Its Shard of a
-/// Collection of one Replica gets no change. Exited and started again, the Node follows the new
-/// Primary Replica as a Secondary Replica and holds every acknowledged write.
+/// Node, and another to the Shard whose Secondary Replica it holds, have their writes taken
+/// again within a planned stop's budget ([`within_budget`]), though the Node has not exited (no
+/// `node_down` could come), and lose none they saw acknowledged: the one named takes the role
+/// as the Node stopping gives it up (`thoth-ng-6xc9.91`), its writer and its publishes waiting on
+/// no other Shard's (`thoth-ng-6xc9.124`). Its Shard of a Collection of one Replica gets no
+/// change. Exited and started again, the Node follows the new Primary Replica as a Secondary
+/// Replica and holds every acknowledged write.
 #[test]
-fn a_node_stopping_replaces_its_primary_replicas_and_their_shards_take_writes_again_about_a_lease_later(
+fn a_node_stopping_replaces_its_primary_replicas_and_their_shards_take_writes_again_within_a_planned_stop_s_budget(
 ) {
     let mut cluster = Cluster::of(2, no_change);
     created(&cluster.nodes[0], &declared("articles", 2, 2));
@@ -379,7 +401,7 @@ fn a_node_stopping_replaces_its_primary_replicas_and_their_shards_take_writes_ag
     println!(
         "replaced in {changed_in:?}; writes to the Shard it led taken again at most {longest:?} after the stop, refusals {refused:?}; to the Shard whose Secondary Replica it held, {held_longest:?}, refusals {held_refused:?}"
     );
-    assert!(longest < TAKEN_AGAIN, "{longest:?}");
+    within_budget([longest, held_longest]);
     let primary = replica(&cluster.nodes[0], &c, &s);
     assert_eq!(primary.shard.replica().role, ReplicaRole::PrimaryReplica);
     assert_eq!(primary_replica_changes(&c, "node_down"), 0);
@@ -459,10 +481,10 @@ fn a_node_stopping_for_a_failed_shard_replaces_its_other_primary_replicas_and_th
 }
 
 /// The Leader stopping replaces its Primary Replica as any Node does: its change commits
-/// while it runs, then it exits at once and the two others elect a Leader. Writes to the Shard
-/// it led are taken again within [`TAKEN_AGAIN`]; those to the Shard whose Secondary Replica it
-/// held wait for that Replica's removal from the In-sync set, which needs the new Leader. Both
-/// measured, no acknowledged write lost.
+/// while it runs, as does its Secondary Replica's removal from its In-sync set
+/// (`thoth-ng-6xc9.90`), then it exits at once and the two others elect a Leader. Writes to the
+/// Shard it led and to the Shard whose Secondary Replica it held are taken again within a
+/// planned stop's budget ([`within_budget`]), no acknowledged write lost.
 #[test]
 fn the_leader_stopping_replaces_its_primary_replica_before_it_exits() {
     let mut cluster = Cluster::of(3, no_change);
@@ -505,7 +527,7 @@ fn the_leader_stopping_replaces_its_primary_replica_before_it_exits() {
     println!(
         "the Leader replaced it in {changed_in:?} and exited {exited:?} after its stop; writes to the Shard it led taken again at most {longest:?} after the stop, refusals {refused:?}; to the Shard whose Secondary Replica it held, {held_longest:?}, refusals {held_refused:?}"
     );
-    assert!(longest < TAKEN_AGAIN, "{longest:?}");
+    within_budget([longest, held_longest]);
     assert_eq!(primary_replica_changes(&c, "node_down"), 0);
     for i in acked.iter().chain(&held_acked) {
         let (status, got) = get(&api, *i);
