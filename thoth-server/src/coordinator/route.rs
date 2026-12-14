@@ -731,8 +731,10 @@ impl Coordinator {
         {
             let this = Arc::clone(&self);
             let heard = move || this.left_by(shard, node, (primary_term, now));
-            let heard = tokio::task::spawn_blocking(heard).await;
-            heard.map_err(|e| ApiError::Internal(e.to_string()))?;
+            // Not awaited: the change of commit mode the word brings waits on `changes`, and the
+            // Node stopping, which waits for this answer, holds writes routed to it until its
+            // Shards close (thoth-ng-6xc9.124). A word lost or late leaves the waits as they were.
+            drop(tokio::task::spawn_blocking(heard));
             return Ok(ShardResponse::Left {});
         }
         if let ShardRequest::MoveProgress { shard, move_id } = request {

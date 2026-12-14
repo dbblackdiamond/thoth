@@ -381,7 +381,7 @@ impl Coordinator {
         let fence = ReplicaState {
             role: ReplicaRole::SecondaryReplica,
             primary_term: s.primary_term + 1,
-            ..host.shard.replica()
+            ..self.after_promotion(&host)
         };
         let what = || format!("Shard {} of {}", s.shard_id, c.id);
         let through = block_on(host.shard.set_replica(fence)).map_err(|e| {

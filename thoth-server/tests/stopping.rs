@@ -352,8 +352,10 @@ fn a_node_stopping_replaces_its_primary_replicas_and_their_shards_take_writes_ag
     let stopping = Instant::now();
     cluster.nodes[1].coordinator.stop(Stop::Terminated);
     let changed_in = stopping.elapsed();
-    // Named as the stop returns, by the Node stopping: the Leader counts no Node down.
-    let catalog = cluster.nodes[0].coordinator.catalog();
+    // Named as the stop returns, by the Node stopping: the Leader counts no Node down. Read
+    // there, where the commit is applied once the stop returns: the stop waits on the other
+    // Node no longer once it heard the word (thoth-ng-6xc9.124), which may apply it later.
+    let catalog = cluster.nodes[1].coordinator.catalog();
     let replaced = &catalog.collection(1, "articles").unwrap().shards[at];
     assert_eq!(replaced.primary_replica, Some(new));
     assert_eq!(replaced.primary_term, s.primary_term + 1);
