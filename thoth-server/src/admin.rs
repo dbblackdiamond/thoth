@@ -78,19 +78,47 @@ fn metrics(telemetry: &Telemetry, started: &Started) -> impl IntoResponse {
 }
 
 /// 200 once start is done and every Shard is open, until the Server stops; otherwise 503,
-/// naming each Collection and Shard that is not open and why.
+/// naming each Collection and Shard that is not open and why. Shards below their `replicas`
+/// are reported, `below_replicas`, and fail nothing: the Node serves them as well as before.
 async fn ready(State(started): State<Started>) -> (StatusCode, Json<Value>) {
-    let (starting, not_open, stopping) = match started.get() {
-        None => (true, Vec::new(), false),
-        Some(c) => (false, c.not_open(), c.stopping().is_some()),
+    let (starting, not_open, stopping, below) = match started.get() {
+        None => (true, Vec::new(), false, None),
+        Some(c) => {
+            let below = below_replicas(&c.catalog());
+            (false, c.not_open(), c.stopping().is_some(), below)
+        }
     };
     let ready = !starting && not_open.is_empty() && !stopping;
     let status = match ready {
         true => StatusCode::OK,
         false => StatusCode::SERVICE_UNAVAILABLE,
     };
-    let body = json!({ "ready": ready, "starting": starting, "not_open": not_open });
+    let mut body = json!({ "ready": ready, "starting": starting, "not_open": not_open });
+    if let Some(below) = below {
+        body["below_replicas"] = below;
+    }
     (status, Json(body))
+}
+
+/// How many Shards below their `replicas` readiness names.
+const BELOW_REPLICAS_NAMED: usize = 10;
+
+/// The Shards [`Collection::below_replicas`](crate::catalog::Collection::below_replicas) as
+/// `catalog` holds them: their `count`, and the first [`BELOW_REPLICAS_NAMED`] by Collection and
+/// Shard, each with its In-sync set's size and its `replicas`; `None` when there is none.
+fn below_replicas(catalog: &Catalog) -> Option<Value> {
+    let below: Vec<Value> = (catalog.collections.iter())
+        .flat_map(|c| {
+            let below = c.shards.iter().filter(|s| c.below_replicas(s));
+            below.map(|s| {
+                let (in_sync, replicas) = (s.in_sync.len(), c.replicas);
+                json!({ "collection": c.name, "collection_id": c.id, "shard": s.shard_id, "in_sync": in_sync, "replicas": replicas })
+            })
+        })
+        .collect();
+    let count = below.len();
+    let shards: Vec<Value> = below.into_iter().take(BELOW_REPLICAS_NAMED).collect();
+    (count > 0).then(|| json!({ "count": count, "shards": shards }))
 }
 
 /// 503 while the Server is starting.
@@ -153,12 +181,13 @@ async fn placed(coordinator: &Arc<Coordinator>) -> Response {
 /// The Placement listing: a Move before its hand-over whose destination answers that it waits,
 /// as its Replica cannot lead yet or its Nodes' releases refuse it, lists why, `waiting`
 /// (`Coordinator::waiting_to_lead`). Each Shard lists its `secondary_replicas`
-/// (`ShardRange::secondary_replicas`) and the placed Replicas outside its In-sync set,
-/// `catching_up`; each Collection its `replicas` and `min_in_sync`.
+/// (`ShardRange::secondary_replicas`), the placed Replicas outside its In-sync set,
+/// `catching_up`, and whether its In-sync set is smaller than `replicas`, `below_replicas`
+/// (`Collection::below_replicas`); each Collection its `replicas` and `min_in_sync`.
 async fn placement_of(coordinator: &Arc<Coordinator>) -> Value {
     let catalog = coordinator.catalog();
     let waiting = coordinator.waiting_to_lead(&catalog).await;
-    let shard = |s: &crate::catalog::ShardRange| {
+    let shard = |c: &crate::catalog::Collection, s: &crate::catalog::ShardRange| {
         let mut listed = json!(s);
         if let Some(why) = s.moving.as_ref().and_then(|m| waiting.get(&m.id)) {
             listed["moving"]["waiting"] = json!(why);
@@ -167,11 +196,12 @@ async fn placement_of(coordinator: &Arc<Coordinator>) -> Value {
         let catching_up: Vec<_> = s.placement.difference(&s.in_sync).collect();
         listed["secondary_replicas"] = json!(secondaries);
         listed["catching_up"] = json!(catching_up);
+        listed["below_replicas"] = json!(c.below_replicas(s));
         listed
     };
     let collection = |c: &crate::catalog::Collection| {
         let (id, name, state, replicas) = (c.id, &c.name, c.state, c.replicas);
-        let shards: Vec<Value> = c.shards.iter().map(shard).collect();
+        let shards: Vec<Value> = c.shards.iter().map(|s| shard(c, s)).collect();
         let min_in_sync = c.min_in_sync;
         json!({ "id": id, "name": name, "state": state, "replicas": replicas, "min_in_sync": min_in_sync, "shards": shards })
     };
