@@ -1165,7 +1165,9 @@ fn a_create_asking_more_replicas_than_nodes_not_draining_is_refused_changing_not
     // One Node draining leaves one that is not: two Replicas are refused too.
     let drain = format!("/cluster/nodes/{}/drain", cluster.nodes[1].id());
     let body = json!({ "draining": true }).to_string();
-    let drained = runtime().block_on(call(&cluster.nodes[0].admin, "POST", &drain, &body));
+    let drained = again_while_unheld(|| {
+        runtime().block_on(call(&cluster.nodes[0].admin, "POST", &drain, &body))
+    });
     assert_eq!(drained.0, StatusCode::OK, "{}", drained.1);
     let before = cluster.same();
     let body = replicated(1, 2);
@@ -1515,7 +1517,14 @@ fn a_secondary_replica_stopped_while_being_admitted_holds_the_writes_no_longer_t
 /// was: it reaches no voter. Reached again, it answers them once a heartbeat renews the lease.
 #[test]
 fn a_primary_replica_cut_off_from_its_in_sync_set_stops_answering_gets_once_its_lease_runs_out() {
-    let cluster = Cluster::of(3, lease);
+    // No failover, a test-only setting: at the default 10 s, a loaded machine replaced the
+    // Primary Replica before the cut, so the Node cut off held a Secondary Replica, and its gets
+    // were refused for the Primary Replica it no longer reached (thoth-ng-6xc9.113).
+    fn timeouts(config: &mut Config) {
+        lease(config);
+        no_failover(config);
+    }
+    let cluster = Cluster::of(3, timeouts);
     created(&cluster.nodes[0], &replicated(1, 2));
     let c = all_in_sync(&cluster);
     let primary = c.shards[0].primary_replica.unwrap();
@@ -1523,9 +1532,12 @@ fn a_primary_replica_cut_off_from_its_in_sync_set_stops_answering_gets_once_its_
     write(&cluster.nodes[cluster.at(primary)], 0..10);
     caught_up(&cluster, &c, 0..10);
     // A loaded machine may delay a heartbeat past the lease: answered once one renews it
-    // (thoth-ng-6xc9.98).
+    // (thoth-ng-6xc9.98). And its Secondary Replica in the set as the Primary Replica's Node
+    // reads it: one a loaded machine took out for lag needs no lease, and the Node cut off
+    // applies no change (thoth-ng-6xc9.113).
     eventually("a get answered under its lease", || {
-        get(&api, "doc-0").0 == StatusCode::OK
+        let both = in_sync(&cluster.nodes[cluster.at(primary)]) == c.shards[0].placement;
+        both && get(&api, "doc-0").0 == StatusCode::OK
     });
     let drift = cluster.nodes[0].coordinator.settings().replica_lease_drift;
     cut_off(&cluster, primary);
@@ -1867,13 +1879,20 @@ fn a_primary_replica_whose_node_stops_is_replaced_by_an_in_sync_replica_and_no_a
     let counted = primary_replica_changes(&c, "node_down");
     let stopped = Instant::now();
     cluster.stop(1);
+    // Held while this Node's Catalog names the Primary Replica lost: a loaded machine's stop
+    // outlasted the timeout, its Replica replaced by then, and the get was refused at once by
+    // the one named, which had not yet committed its Primary term marker (thoth-ng-6xc9.113).
+    let catalog = cluster.nodes[0].coordinator.catalog();
+    let unreplaced =
+        catalog.collection(1, "articles").unwrap().shards[at].primary_term == s.primary_term;
     let (k, asked) = (doc_on(&c, at, 0), Instant::now());
     let (status, headers, got) = get(&cluster.nodes[0].api, &format!("doc-{k}"));
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{got}");
     assert_eq!(headers["retry-after"], "1");
+    let waited = asked.elapsed();
     assert!(
-        asked.elapsed() >= Duration::from_secs(1),
-        "held for the ingest wait"
+        !unreplaced || waited >= Duration::from_secs(1),
+        "held for the ingest wait: {waited:?}, {got}"
     );
     // Writes are taken again within the target, each refused retryably until then. 5 s more:
     // 11 to 13 s alone, a loaded machine's Leader had named no Replica 15 s after the stop
@@ -2595,7 +2614,16 @@ fn a_primary_replica_whose_writer_stalls_on_a_node_that_is_up_is_replaced_and_fo
     let s = &c.shards[at];
     assert_eq!(s.primary_replica, Some(new));
     assert_eq!(s.primary_term, replaced.primary_term);
-    let (status, _, retried) = put_as(&cluster.nodes[0].api, i, "held");
+    // Sent again with its Op id while its outcome is unknown, as a client does: on a loaded
+    // machine it outlasted the 5 s request deadline, waiting on the Replica just admitted
+    // (thoth-ng-6xc9.113).
+    let since = Instant::now();
+    let (status, retried) = loop {
+        let (status, _, answer) = put_as(&cluster.nodes[0].api, i, "held");
+        if status != StatusCode::GATEWAY_TIMEOUT || since.elapsed() > Duration::from_secs(60) {
+            break (status, answer);
+        }
+    };
     assert_eq!(status, StatusCode::OK, "{retried}");
     caught_up(&cluster, &c, 0..20);
     let back = replica_on(&cluster, old, &c, s);
@@ -4208,7 +4236,9 @@ fn an_added_replica_is_refused_changing_nothing_on_a_node_out_of_the_cluster_dra
     refuses(&notes, d, conflict("`replicas` 1"));
     let drain = format!("/cluster/nodes/{d}/drain");
     let body = json!({ "draining": true }).to_string();
-    let drained = runtime().block_on(call(&cluster.nodes[0].admin, "POST", &drain, &body));
+    let drained = again_while_unheld(|| {
+        runtime().block_on(call(&cluster.nodes[0].admin, "POST", &drain, &body))
+    });
     assert_eq!(drained.0, StatusCode::OK, "{}", drained.1);
     refuses(&c, d, conflict("draining"));
 
@@ -4827,7 +4857,9 @@ fn an_alter_of_replicas_is_refused_changing_nothing_above_the_nodes_not_draining
     assert_eq!(cluster.same(), unchanged);
     let drain = format!("/cluster/nodes/{}/drain", cluster.nodes[1].id());
     let body = json!({ "draining": true }).to_string();
-    let drained = runtime().block_on(call(&cluster.nodes[0].admin, "POST", &drain, &body));
+    let drained = again_while_unheld(|| {
+        runtime().block_on(call(&cluster.nodes[0].admin, "POST", &drain, &body))
+    });
     assert_eq!(drained.0, StatusCode::OK, "{}", drained.1);
     refuses(&cluster, json!({ "replicas": 2 }), unavailable);
 
