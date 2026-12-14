@@ -58,13 +58,30 @@ struct Node {
     api: Router,
 }
 
-fn node(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>) -> Node {
-    let started = start(fs, dir, network);
+/// [`tune`], but a Primary Replica replaced only once its Node or its writer has been silent 10 s,
+/// for a test that replaces none but those it cuts off: at the least, 3 s, a loaded machine's
+/// Node slow through the Catalog changes of a test's setup was replaced unasked, and the Node the
+/// test cut off was a Secondary Replica by then (thoth-ng-6xc9.113).
+fn slow_failover(config: &mut Config) {
+    tune(config);
+    config.server.primary_replica_timeout = Duration::from_secs(10);
+    config.validate().unwrap();
+}
+
+fn node(fs: Arc<dyn Fs>, dir: &Path, (network, tune): (&Arc<InMemoryNetwork>, Tune)) -> Node {
+    let started = start(fs, dir, (network, tune));
     started.unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
 }
 
+/// A Node's settings: [`tune`] or another.
+type Tune = fn(&mut Config);
+
 /// Starts a Node over `fs`, if it starts.
-fn start(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>) -> Result<Node, String> {
+fn start(
+    fs: Arc<dyn Fs>,
+    dir: &Path,
+    (network, tune): (&Arc<InMemoryNetwork>, Tune),
+) -> Result<Node, String> {
     let mut config = config(dir);
     tune(&mut config);
     let coordinator = Coordinator::open_on(fs, &config, Arc::clone(network));
@@ -110,6 +127,8 @@ struct Run {
     faults: Vec<Arc<FaultFs>>,
     dirs: Vec<tempfile::TempDir>,
     network: Arc<InMemoryNetwork>,
+    /// Its Nodes' settings, as they start and restart.
+    tune: Tune,
     /// The operation running, and how it is cut.
     what: String,
     cut: Option<Cut>,
@@ -160,6 +179,11 @@ impl Run {
     /// `n` Nodes, the first the Leader, the one voter and draining, and `articles` created on
     /// one Shard of two Replicas, each on another Node, which hold [`BEFORE`] documents, in sync.
     fn new(what: String, n: usize) -> Self {
+        Self::tuned(what, n, tune)
+    }
+
+    /// [`Self::new`], its Nodes' settings `tune`d.
+    fn tuned(what: String, n: usize, tune: Tune) -> Self {
         global_telemetry();
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -167,7 +191,7 @@ impl Run {
             .map(|_| Arc::new(FaultFs::new(unsynced_fs())))
             .collect();
         let nodes: Vec<Node> = (dirs.iter().zip(&faults))
-            .map(|(d, fs)| node(fs.clone(), d.path(), &network))
+            .map(|(d, fs)| node(fs.clone(), d.path(), (&network, tune)))
             .collect();
         let leader = nodes[0].coordinator.node_id();
         runtime().block_on(async {
@@ -183,6 +207,7 @@ impl Run {
             faults,
             dirs,
             network,
+            tune,
             what,
             cut: None,
             restarted: false,
@@ -376,7 +401,11 @@ impl Run {
             let fault = Arc::new(FaultFs::new(fs));
             self.faults[at] = Arc::clone(&fault);
             self.arm(at);
-            match start(fault.clone(), self.dirs[at].path(), &self.network) {
+            match start(
+                fault.clone(),
+                self.dirs[at].path(),
+                (&self.network, self.tune),
+            ) {
                 Ok(up) => return self.nodes.insert(at, up),
                 Err(e) => assert!(fault.crashed(), "{}: {e}", self.what),
             }
@@ -741,8 +770,13 @@ fn admission(run: &mut Run) -> Vec<Hits> {
 fn resized(run: &mut Run) -> Vec<Hits> {
     run.begin();
     run.resize(1);
+    // The Replica taken out, whichever was the Secondary Replica then: under the least
+    // `server.primary_replica_timeout`, a loaded machine's writer stalled 3 s after the operation
+    // began and its Replica was replaced, the one taken out (thoth-ng-6xc9.113).
     run.until("the Secondary Replica removed", |r| {
-        r.shard().placement.len() == 1 && r.replica(r.s).is_none() && !r.shard_dir(r.s).exists()
+        let placed = r.placed();
+        let mut out = [r.p, r.s].into_iter().filter(|n| !placed.contains(n));
+        placed.len() == 1 && out.all(|n| r.replica(n).is_none() && !r.shard_dir(n).exists())
     });
     let i = run.next();
     run.until("a write taken by the Primary Replica alone", |r| {
@@ -986,7 +1020,17 @@ fn a_primary_replica_restarted_cut_off_acknowledges_no_write_alone() {
 /// none (RT2, RG5).
 #[test]
 fn a_secondary_replica_restarted_cut_off_serves_no_search_on_an_older_catalog() {
-    let mut run = Run::new("restarted cut off, searched".into(), 3);
+    let mut run = Run::tuned("restarted cut off, searched".into(), 3, slow_failover);
+    // Every Node takes a Catalog snapshot naming `p` the Primary Replica. Named once that is
+    // done and the Shard settled: a loaded machine had replaced the Primary Replica meanwhile,
+    // and the Node cut off below was a Secondary Replica (thoth-ng-6xc9.113).
+    let leader = Arc::clone(&run.nodes[0].coordinator);
+    runtime().block_on(async {
+        for _ in 0..=thoth_server::raft::FAR_BEHIND {
+            leader.set_voter_count(1).await.unwrap();
+        }
+    });
+    run.until("the Shard settles", Run::settled);
     let (p, s) = run.led();
     let a = run.id(p).to_string();
     let cut_off = |run: &Run| {
@@ -994,13 +1038,6 @@ fn a_secondary_replica_restarted_cut_off_serves_no_search_on_an_older_catalog() 
             run.network.partition(&a, &run.id(other).to_string());
         }
     };
-    // Every Node takes a Catalog snapshot naming `p` the Primary Replica.
-    let leader = Arc::clone(&run.nodes[0].coordinator);
-    runtime().block_on(async {
-        for _ in 0..=thoth_server::raft::FAR_BEHIND {
-            leader.set_voter_count(1).await.unwrap();
-        }
-    });
     let term = run.shard().primary_term;
     cut_off(&run);
     run.until("the Secondary Replica named", |r| {
