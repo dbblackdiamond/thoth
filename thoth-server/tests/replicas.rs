@@ -1245,9 +1245,14 @@ fn a_secondary_replica_cut_off_leaves_the_in_sync_set_after_the_lag_timeout_and_
     let (p, secondary) = (cluster.at(primary), secondary.unwrap());
     write(&cluster.nodes[p], 0..10);
     caught_up(&cluster, &c, 0..10);
+    // In the set, each removal counted followed by an admission: on a loaded machine its lag
+    // may pass the 1 s timeout before the cut too, and it rejoin (thoth-ng-6xc9.113).
+    let left = || in_sync_changes(&c, "left", "lag_timeout");
     eventually("its admission counted", || {
-        in_sync_changes(&c, "joined", "caught_up") == 1
+        let joined = in_sync_changes(&c, "joined", "caught_up");
+        joined == left() + 1 && in_sync(&cluster.nodes[p]) == s.placement
     });
+    let lagged = left();
     cut_off(&cluster, secondary);
     let (api, started) = (cluster.nodes[p].api.clone(), Instant::now());
     let writer = std::thread::spawn(move || put(&api, 10));
@@ -1266,7 +1271,7 @@ fn a_secondary_replica_cut_off_leaves_the_in_sync_set_after_the_lag_timeout_and_
     assert!(took < LAG_TIMEOUT + Duration::from_secs(10), "{took:?}");
     // Acknowledged once the Catalog removed it, the change counted.
     assert_eq!(in_sync(&cluster.nodes[p]), BTreeSet::from([primary]));
-    assert_eq!(in_sync_changes(&c, "left", "lag_timeout"), 1);
+    assert_eq!(left(), lagged + 1);
     // The next writes wait on it no more, and searches go on.
     let started = Instant::now();
     write(&cluster.nodes[p], 11..20);
@@ -1287,7 +1292,7 @@ fn a_secondary_replica_cut_off_leaves_the_in_sync_set_after_the_lag_timeout_and_
     // At least: on a loaded machine its lag may pass the 1 s timeout again after it rejoins,
     // and it rejoins once more (thoth-ng-6xc9.98).
     eventually("its admission counted again", || {
-        in_sync_changes(&c, "joined", "caught_up") >= 2
+        in_sync_changes(&c, "joined", "caught_up") >= lagged + 2
     });
     eventually("it lags no more", || {
         lag(REPLICA_LAG_SEQS, &c, 0, secondary) == 0.0
@@ -1304,8 +1309,10 @@ fn a_secondary_replica_whose_node_stops_leaves_the_in_sync_set_and_once_back_ent
 ) {
     fn timeouts(config: &mut Config) {
         lag_timeout(config);
-        // A lease far past the wait below: only a write removes the silent Replica here.
-        config.server.replica_lease = Duration::from_secs(10);
+        // A lease far past the wait below: only a write removes the silent Replica here. 30 s,
+        // not 10, a test-only setting: a loaded machine's late heartbeats and slow stop of the
+        // Node let a 10 s lease run out during the wait (thoth-ng-6xc9.113).
+        config.server.replica_lease = Duration::from_secs(30);
     }
     let mut cluster = Cluster::of(3, timeouts);
     created(&cluster.nodes[0], &replicated(1, 2));
@@ -3593,7 +3600,13 @@ fn a_shard_whose_replica_is_lost_at(op: &'static str, request: Value) {
         let (status, first) = through(&from_start);
         assert_eq!(status, StatusCode::OK, "{first}");
         assert_eq!(first["hits"], found["hits"], "{request}");
-        assert_eq!(taken(&seen[lost]), 0, "{request}");
+        let (on_lost, on_other) = (taken(&seen[lost]), rounds(&seen[other]));
+        let catalog = cluster.nodes[x].coordinator.catalog();
+        let now = &catalog.collection(1, "articles").unwrap().shards[at];
+        assert_eq!(
+            on_lost, 0,
+            "{request}: the other read {on_other:?}; the Shard {now:?}"
+        );
         assert_eq!(first["pagination_token"], found["pagination_token"]);
     }
     // Neither Replica answers the round: the Shard left out, or 503.
@@ -4021,6 +4034,8 @@ fn send_write(api: &Router, (delete, i): (bool, u64), op_id: &str) -> (StatusCod
 struct Client {
     running: Arc<AtomicBool>,
     done: Arc<Mutex<Vec<Done>>>,
+    /// The refusals of the write it sends now, and the last one's status and answer.
+    refused: Arc<Mutex<(usize, String)>>,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -4028,7 +4043,9 @@ impl Client {
     fn start(api: &Router, from: u64) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let done: Arc<Mutex<Vec<Done>>> = Arc::default();
+        let refused: Arc<Mutex<(usize, String)>> = Arc::default();
         let (api, go, log) = (api.clone(), Arc::clone(&running), Arc::clone(&done));
+        let why = Arc::clone(&refused);
         let thread = std::thread::spawn(move || {
             for n in 0.. {
                 if !go.load(Ordering::SeqCst) {
@@ -4044,8 +4061,12 @@ impl Client {
                     if status == StatusCode::OK {
                         break answer;
                     }
+                    let mut why = why.lock().unwrap();
+                    *why = (why.0 + 1, format!("{status}: {answer}"));
+                    drop(why);
                     std::thread::sleep(Duration::from_millis(50));
                 };
+                *why.lock().unwrap() = (0, String::new());
                 let done = Done {
                     delete,
                     i,
@@ -4059,6 +4080,7 @@ impl Client {
         Self {
             running,
             done,
+            refused,
             thread,
         }
     }
@@ -4066,13 +4088,14 @@ impl Client {
     /// Waits until it has acknowledged `n` writes more than it had, for up to two minutes: on a
     /// loaded machine a Replica slowed leaves its set for lag and enters it again, each write
     /// waiting on it meanwhile, and ten writes ran past a minute in a Move's test
-    /// (thoth-ng-6xc9.98).
+    /// (thoth-ng-6xc9.98). Ran out, it names the refusals of the write it sends.
     fn wrote(&self, n: usize) {
         let (from, start) = (self.done.lock().unwrap().len(), Instant::now());
         while self.done.lock().unwrap().len() < from + n {
+            let (times, last) = self.refused.lock().unwrap().clone();
             assert!(
                 start.elapsed() < Duration::from_secs(120),
-                "the client writes"
+                "the client writes: its write refused {times} times, last {last}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -4404,6 +4427,9 @@ fn an_added_replica_catching_up_is_listed_kept_while_it_follows_then_abandoned_w
     std::thread::sleep(STALL * 3);
     write(&cluster.nodes[0], 30..40);
     eventually("it follows", || {
+        let now = first(&cluster);
+        let listed = now.moving.as_ref().is_some_and(|m| m.id == move_id);
+        assert!(listed, "the add is abandoned while it follows: {now:?}");
         held.shard.durable_seq() == p.shard.durable_seq()
     });
     let m = first(&cluster).moving.unwrap();
@@ -5065,7 +5091,8 @@ fn a_secondary_replica_moved_under_a_client_writing_enters_the_in_sync_set_on_it
 /// `s`, of `c`, is placed on `placed`, each in its In-sync set; but for a member slowed by a
 /// loaded machine, which leaves the set for lag, counted past `lagged` (CL3), and enters it again.
 /// `lagged` is read once the set was whole, before the client writes: a member that left for lag
-/// under its first writes was counted before a later read (thoth-ng-6xc9.113).
+/// under its first writes was counted before a later read (thoth-ng-6xc9.113). It catches up
+/// under the client's writes: on a loaded machine that outlasted a minute (thoth-ng-6xc9.113).
 fn in_sync_all(
     cluster: &Cluster,
     (c, s): (&Collection, &ShardRange),
@@ -5075,9 +5102,11 @@ fn in_sync_all(
     if &s.in_sync != placed {
         let left = in_sync_changes(c, "left", "lag_timeout");
         assert!(left > lagged, "none left for lag: {s:#?}");
-        eventually("every Replica in sync again", || {
+        let start = Instant::now();
+        eventually_within(MOVE_WAIT, "every Replica in sync again", || {
             first(cluster).in_sync == *placed
         });
+        println!("every Replica in sync again after {:?}", start.elapsed());
     }
 }
 
@@ -5722,12 +5751,13 @@ fn a_shard_of_one_replica_whose_node_stops_is_unavailable_not_failing_over() {
 #[test]
 fn a_shard_left_below_min_in_sync_by_its_change_of_primary_replica_refuses_writes_in_sync_below_min(
 ) {
-    // A lease of 12 s, not 8: a loaded machine made the change late enough that the lease had
-    // run out by then, and the Node holding neither Replica read it only once the Replica named
-    // had taken the role (thoth-ng-6xc9.98).
+    // A lease of 30 s, not 8, a test-only setting: a loaded machine made the change late enough
+    // that the lease had run out by then, and the Node holding neither Replica read it only once
+    // the Replica named had taken the role (thoth-ng-6xc9.98); 12 s fell short of a change 19 s
+    // after the cut (thoth-ng-6xc9.113).
     fn timeouts(config: &mut Config) {
         failover(config);
-        config.server.replica_lease = Duration::from_secs(12);
+        config.server.replica_lease = Duration::from_secs(30);
     }
     let cluster = Cluster::of(3, timeouts);
     let mut decl: Value = serde_json::from_str(&replicated(3, 2)).unwrap();
