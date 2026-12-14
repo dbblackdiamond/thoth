@@ -476,12 +476,6 @@ const BATCH: u64 = 100;
 /// The writes sent after the first one once the Primary Replica's Node restarted.
 const AFTER: u64 = 5;
 
-/// Whether the pause budgets themselves are asserted, as on a quiet machine:
-/// `THOTH_TEST_BUDGETS=1`.
-fn budgets() -> bool {
-    std::env::var_os("THOTH_TEST_BUDGETS").is_some()
-}
-
 /// The Seq through which the Replica of Collection `id`'s one Shard on `node` holds its log
 /// durably.
 fn durable(node: &Coordinator, id: Uuid) -> u64 {
@@ -548,13 +542,20 @@ fn shipped(answer: &[u8]) -> bool {
 /// admission of unknown outcome (`Coordinator::reopened`): its commit waits on A until A holds
 /// each write or is let go of. A Replica that has not asked by a lag look is let go of at once
 /// (the silent case, a removal's round trip); the restarted Node looks first as it opens, before
-/// it takes any ask, so the test keeps its messages to the Leader lost until it takes A's first
-/// ask, its removals of A reaching no Leader until then: A asking, it is let go of at its lapse
-/// only, `server.replica_lag_timeout` past the first look, unless it catches up first (the
-/// asking case). Any removal of A reaching the Leader sooner than that past the restart is the
-/// silent case's, and fails the test. `slow` delays the restarted Node's answers to A's asks it
-/// took, so that A cannot catch up within the timeout. Prints the lines `RESTART PAUSE:`.
-fn restart_with_a_far_behind(variant: &str, slow: Option<Duration>) {
+/// it takes any ask, so reaching the Leader it lets A go then (the natural path). `asking` keeps
+/// its messages to the Leader lost until it takes A's first ask, its removals of A reaching no
+/// Leader until then: A asking, it is let go of at its lapse only, `server.replica_lag_timeout`
+/// past the first look, unless it catches up first (the asking case); any removal of A reaching
+/// the Leader sooner than that past the restart is the silent case's, and fails the test. `slow`
+/// delays the restarted Node's answers to A's asks it took, so that A cannot catch up within the
+/// timeout. Prints the lines `RESTART PAUSE:`. With `THOTH_TEST_BUDGETS=1` the first write after
+/// the restart pauses less than `budget`.
+fn restart_with_a_far_behind(
+    variant: &str,
+    asking: bool,
+    slow: Option<Duration>,
+    budget: Duration,
+) {
     let mut cluster = Cluster::of(4);
     cluster.drain(true);
     let mut decl = articles(1);
@@ -610,8 +611,8 @@ fn restart_with_a_far_behind(variant: &str, slow: Option<Duration>) {
     );
     assert_eq!(durable(&cluster.nodes[a].coordinator, id), a_cut);
 
-    // The restart, A reconnected as the Primary Replica's Node stops. The restarted Node's
-    // messages to the Leader are lost until it takes A's first ask (its wrapper, below).
+    // The restart, A reconnected as the Primary Replica's Node stops. `asking`: the restarted
+    // Node's messages to the Leader are lost until it takes A's first ask (its wrapper, below).
     let term = s.primary_term;
     let (network, a_node) = (
         Arc::clone(&cluster.network),
@@ -621,7 +622,9 @@ fn restart_with_a_far_behind(variant: &str, slow: Option<Duration>) {
     let start = Instant::now();
     let (opened_from, a_durable) = cluster.restart_with(p, || {
         network.heal();
-        network.cut_one_way(&p_at, &leader_at);
+        if asking {
+            network.cut_one_way(&p_at, &leader_at);
+        }
         (Instant::now(), durable(&a_node, id))
     });
     drop(a_node);
@@ -719,9 +722,11 @@ fn restart_with_a_far_behind(variant: &str, slow: Option<Duration>) {
     let says = |line: String| println!("RESTART PAUSE: ({variant}) {line}");
     says(format!(
         "variant: {}, backlog {BACKLOG} documents in batches of {BATCH}",
-        match slow {
-            None => "realistic backlog, no delay".to_string(),
-            Some(slow) => format!("slow link, the restarted Node's answers to A delayed {slow:?}"),
+        match (asking, slow) {
+            (false, _) => "natural, the Leader reached as the Node opens".to_string(),
+            (true, None) => "realistic backlog, no delay".to_string(),
+            (true, Some(slow)) =>
+                format!("slow link, the restarted Node's answers to A delayed {slow:?}"),
         }
     ));
     says(format!(
@@ -730,7 +735,7 @@ fn restart_with_a_far_behind(variant: &str, slow: Option<Duration>) {
     says(format!(
         "case: {}; A's first ask taken {asked:?} after the restarted Node began to open ({:?} after it was up), its answer {} bytes, {} asks taken; at the Leader since it began to open, A's removals {removals:?}, admissions {admissions:?}",
         match silent {
-            true => "SILENT (A let go of at a lag look before it asked)",
+            true => "silent (A let go of at a lag look before it asked)",
             false => "asking (A asked before any lag look let it go)",
         },
         first_ask.0.saturating_duration_since(restarted),
@@ -755,9 +760,9 @@ fn restart_with_a_far_behind(variant: &str, slow: Option<Duration>) {
         ));
     }
 
-    assert!(!silent, "measured the silent case, not the asking one: A was let go of before it asked, its removals at the Leader {removals:?} after the restart");
+    assert!(!asking || !silent, "measured the silent case, not the asking one: A was let go of before it asked, its removals at the Leader {removals:?} after the restart");
     assert!(
-        asked + Duration::from_secs(1) < timeout,
+        !asking || asked + Duration::from_secs(1) < timeout,
         "could not establish the asking case: A first asked {asked:?} after the restart, near its lapse"
     );
     if slow.is_some() {
@@ -792,26 +797,37 @@ fn restart_with_a_far_behind(variant: &str, slow: Option<Duration>) {
         assert_eq!(got, StatusCode::OK, "doc-{i}, acknowledged, is lost");
     }
     if budgets() {
-        let budget = Duration::from_secs(2);
         assert!(
             first.2 < budget,
-            "the first write after the restart paused {:?}, past the Node-restart budget {budget:?}",
+            "the first write after the restart paused {:?}, past its bound {budget:?}",
             first.2
         );
     }
 }
 
-/// The Node-restart pause, A far behind by a realistic backlog and asking, no delay
-/// (thoth-ng-6xc9.144, [`restart_with_a_far_behind`]).
+/// A Node restart's budget, 2 s (design section 9.3), with a Secondary Replica far behind:
+/// the restarted Node reaches the Leader as it opens, and lets go of A at its first lag look,
+/// asking or not (thoth-ng-6xc9.144, [`restart_with_a_far_behind`]). The test that guards the
+/// budget.
+#[test]
+fn a_restart_s_pause_with_a_secondary_replica_far_behind_the_leader_reached_as_the_node_opens() {
+    restart_with_a_far_behind("natural", false, None, Duration::from_secs(2));
+}
+
+/// The Node-restart pause, A far behind by a realistic backlog and asking, no delay, within
+/// the Node-restart budget, 2 s (thoth-ng-6xc9.144, [`restart_with_a_far_behind`]).
 #[test]
 fn a_restart_s_pause_with_a_secondary_replica_far_behind_and_asking() {
-    restart_with_a_far_behind("a", None);
+    restart_with_a_far_behind("a", true, None, Duration::from_secs(2));
 }
 
 /// The Node-restart pause, A far behind and asking over a link too slow for it to catch up
 /// within `server.replica_lag_timeout`, the restarted Node's answers to it delayed 10 s
-/// (thoth-ng-6xc9.144, [`restart_with_a_far_behind`]).
+/// (thoth-ng-6xc9.144, [`restart_with_a_far_behind`]): writes wait for A's lapse. The owner's
+/// exception to the Node-restart budget (design section 9.3, 2026-12-14): the first write pauses
+/// less than `server.replica_lag_timeout` plus 1.5 s, 6.5 s with the defaults.
 #[test]
 fn a_restart_s_pause_with_a_secondary_replica_far_behind_and_asking_over_a_slow_link() {
-    restart_with_a_far_behind("b", Some(Duration::from_secs(10)));
+    let bound = Config::default().server.replica_lag_timeout + Duration::from_millis(1_500);
+    restart_with_a_far_behind("b", true, Some(Duration::from_secs(10)), bound);
 }
