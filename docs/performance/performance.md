@@ -5,6 +5,9 @@ Server and how much search traffic it can serve. The tests used 1M, 10M, and 40M
 on the same 16-vCPU, 64 GB Server class. The last section measures a cluster of 4 Nodes
 against one Node (A cluster of 4 Nodes).
 
+For hardware selection and the 40M and 80M sizing runs, see the
+[Thoth sizing guide](sizing-guide.md).
+
 ## What to expect
 
 - **Time to searchable.** From the start of ingest until all documents were searchable,
