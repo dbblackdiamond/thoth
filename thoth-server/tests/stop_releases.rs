@@ -272,7 +272,8 @@ fn left_stopping(c: &Collection) -> u64 {
 /// The Node at `stopping`, the Leader or a follower, stops as on SIGTERM, then exits, while a
 /// client writes, through the Node holding nothing of the Shard, to the Shard whose Secondary
 /// Replica it holds. Its Replica leaves the In-sync set as it stops, by one change counted
-/// `left` `node_stopping`; the writes are taken again within 3 s of the stop (5.2 to 10.7 s
+/// `left` `node_stopping`; the writes pause less than 2 s from the stop on, a planned stop's
+/// budget (design section 9.3; 5.2 to 10.7 s
 /// before `thoth-ng-6xc9.90`: the lag timeout, then the removal, which waited for a new Leader
 /// when the Leader stopped), the first past the Primary Replica's Node's read of the removal
 /// within a second of it, not past the Catalog window CL13 waits out for a member that may
@@ -331,7 +332,7 @@ fn secondary_replica_leaves(stopping: usize) {
     println!(
         "the stop returned in {returned:?}; writes to the Shard whose Secondary Replica it held taken again at most {longest:?} after the stop, the first past the Primary Replica's read of the removal {after_read:?} after it"
     );
-    assert!(longest < Duration::from_secs(3), "{longest:?}");
+    assert!(longest < Duration::from_secs(2), "{longest:?}");
     assert!(after_read < Duration::from_secs(1), "{after_read:?}");
     none_lost(&api, &acked);
     assert!(left_stopping(&c) >= 1);
@@ -349,18 +350,17 @@ fn the_leader_stopping_leaves_the_in_sync_sets_of_its_secondary_replicas_and_the
     secondary_replica_leaves(0);
 }
 
-/// A follower stops as on SIGTERM, then exits, while one client writes and another gets,
-/// through the Node holding nothing of the Shard, the Shard whose Primary Replica it holds. The
-/// other member is named in its place as the stop returns, and takes writes and gets within 2 s
-/// of it, not once it has waited out the lease it granted the one stopping, 3.5 to 4.5 s
-/// (`thoth-ng-6xc9.91`). It takes the role only once the Node stopping has applied the change,
-/// so it answers no get that one may still answer. No acknowledged write lost.
-#[test]
-fn a_node_stopping_gives_its_primary_replica_s_lease_up_and_the_one_named_takes_writes_and_gets_at_once(
-) {
+/// The Node at `stopping`, the Leader or a follower, stops as on SIGTERM, then exits, while one
+/// client writes and another gets, through the Node holding nothing of the Shard, the Shard
+/// whose Primary Replica it holds. The other member is named in its place as the stop returns,
+/// and the writes and gets pause less than 2 s from the stop on, a planned stop's budget
+/// (design section 9.3), not to when the one named has waited out the lease it granted the one
+/// stopping, 3.5 to 4.5 s (`thoth-ng-6xc9.91`). It takes the role only once the Node stopping
+/// has applied the change, so it answers no get that one may still answer. No acknowledged
+/// write lost.
+fn primary_replica_given_up(stopping: usize) {
     let mut cluster = Cluster::of_three();
     let c = created(&cluster);
-    let stopping = 2;
     let old = cluster.nodes[stopping].coordinator.node_id();
     let at = (c.shards.iter())
         .position(|s| s.primary_replica == Some(old))
@@ -420,7 +420,19 @@ fn a_node_stopping_gives_its_primary_replica_s_lease_up_and_the_one_named_takes_
         "replaced as the stop returned, in {:?}; writes taken again {writes:?} after it, at most {longest:?} after the stop; gets {gets:?} after it, at most {longest_get:?} after the stop",
         changed - stopped
     );
-    assert!(writes < Duration::from_secs(2), "{writes:?}");
-    assert!(gets < Duration::from_secs(2), "{gets:?}");
+    assert!(longest < Duration::from_secs(2), "{longest:?}");
+    assert!(longest_get < Duration::from_secs(2), "{longest_get:?}");
     none_lost(&api, &acked);
+}
+
+#[test]
+fn a_node_stopping_gives_its_primary_replica_s_lease_up_and_the_one_named_takes_writes_and_gets_at_once(
+) {
+    primary_replica_given_up(2);
+}
+
+#[test]
+fn the_leader_stopping_gives_its_primary_replica_s_lease_up_and_the_one_named_takes_writes_and_gets_at_once(
+) {
+    primary_replica_given_up(0);
 }
