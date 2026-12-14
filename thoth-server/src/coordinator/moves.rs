@@ -18,7 +18,7 @@ use std::future::Future;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
-use thoth_engine::log::AppendError;
+use thoth_engine::log::{AppendError, ShardIdentity};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use uuid::Uuid;
 
@@ -504,9 +504,20 @@ fn promote(
     replica: ReplicaState,
 ) -> Option<Result<u64, AppendError>> {
     let identity = host.identity;
+    // The mark cleared however this returns, a panic too: left set, `after_promotion` would spin
+    // under `changes` for good.
+    struct Unmark<'a>(&'a Coordinator, ShardIdentity, ReplicaState);
+    impl Drop for Unmark<'_> {
+        fn drop(&mut self) {
+            if let Some(aside) = lock(&self.0.roles).get_mut(&self.1) {
+                *aside = Aside::Running(self.2);
+            }
+        }
+    }
     if let Some(aside) = lock(&this.roles).get_mut(&identity) {
         *aside = Aside::Setting(replica);
     }
+    let unmark = Unmark(this, identity, replica);
     let catalog = this.catalog.snapshot();
     let hosted = (this.service.shard(identity)).is_ok_and(|h| Arc::ptr_eq(&h, host));
     let held = host.shard.replica();
@@ -531,9 +542,7 @@ fn promote(
         }
         set
     });
-    if let Some(aside) = lock(&this.roles).get_mut(&identity) {
-        *aside = Aside::Running(replica);
-    }
+    drop(unmark);
     // A later Primary term taken meanwhile, as a hand-over's fence: the reconcile reads it.
     set.filter(|set| !matches!(set, Err(AppendError::StalePrimaryTerm { .. })))
 }
