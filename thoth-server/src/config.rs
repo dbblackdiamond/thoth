@@ -32,7 +32,7 @@
 //!   replica_lag_timeout: 5s
 //!   replica_lease: 4s
 //!   replica_lease_drift: 500ms
-//!   replica_pin_timeout: 5m
+//!   replica_pin_timeout: 1h
 //!   primary_replica_timeout: 10s  # at least 3s, the Catalog's election timeout
 //! ```
 use crate::catalog::valid_name;
@@ -225,7 +225,7 @@ impl Default for ServerConfig {
             replica_lag_timeout: Duration::from_secs(5),
             replica_lease: Duration::from_secs(4),
             replica_lease_drift: Duration::from_millis(500),
-            replica_pin_timeout: Duration::from_secs(5 * 60),
+            replica_pin_timeout: Duration::from_secs(3600),
             primary_replica_timeout: Duration::from_secs(10),
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(c.server.replica_lag_timeout, Duration::from_secs(5));
         assert_eq!(c.server.replica_lease, Duration::from_secs(4));
         assert_eq!(c.server.replica_lease_drift, Duration::from_millis(500));
-        assert_eq!(c.server.replica_pin_timeout, Duration::from_secs(5 * 60));
+        assert_eq!(c.server.replica_pin_timeout, Duration::from_secs(3600));
         assert_eq!(c.server.primary_replica_timeout, Duration::from_secs(10));
         assert_eq!(c.server.max_searches_in_flight, 0);
         assert_eq!(c.server.searches_per_search_turn, 4);
