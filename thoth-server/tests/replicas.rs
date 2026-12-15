@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::Router;
 use common::*;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -639,6 +639,172 @@ fn a_secondary_replica_enters_the_in_sync_set_once_caught_up_and_the_primary_rep
     assert!(p.shard.replica().outside_commit);
     write(&cluster.nodes[1], 20..30);
     caught_up(&cluster, &c, 0..30);
+}
+
+/// How a Primary Replica's Node takes each Secondary Replica's asks, by the asking Node, from
+/// [`asks_by_node`] on: as many as `passes` holds for it, one less each, `u64::MAX` for every
+/// one, the others answered nothing; the answers to those of `blind`'s Node dropped once taken.
+#[derive(Default)]
+struct AsksByNode {
+    passes: Mutex<HashMap<Uuid, u64>>,
+    blind: Mutex<Option<Uuid>>,
+    /// By Node, the highest Seq an ask taken named as held, and the asks taken answered.
+    taken: Mutex<HashMap<Uuid, (u64, u64)>>,
+}
+
+impl AsksByNode {
+    fn pass(&self, node: Uuid, passes: u64) {
+        self.passes.lock().unwrap().insert(node, passes);
+    }
+
+    fn taken(&self, node: Uuid) -> (u64, u64) {
+        let taken = self.taken.lock().unwrap();
+        taken.get(&node).copied().unwrap_or_default()
+    }
+}
+
+fn asks_by_node(cluster: &Cluster) -> Arc<AsksByNode> {
+    let asks = Arc::new(AsksByNode::default());
+    for node in &cluster.nodes {
+        let asks = Arc::clone(&asks);
+        cluster
+            .network
+            .wrap(&node.address(), move |inner| -> Handler {
+                let asks = Arc::clone(&asks);
+                Arc::new(move |request: Vec<u8>| {
+                    let Some(ShardRequest::ShipReplica { node, held, .. }) = shard_op(&request)
+                    else {
+                        return inner(request);
+                    };
+                    match asks.passes.lock().unwrap().get_mut(&node) {
+                        Some(n) if *n == u64::MAX => {}
+                        Some(n) if *n > 0 => *n -= 1,
+                        _ => return Box::pin(async { Vec::new() }),
+                    }
+                    {
+                        let mut taken = asks.taken.lock().unwrap();
+                        let named = &mut taken.entry(node).or_default().0;
+                        *named = (*named).max(held);
+                    }
+                    let (asks, answer) = (Arc::clone(&asks), inner(request));
+                    Box::pin(async move {
+                        let answer = answer.await;
+                        asks.taken.lock().unwrap().entry(node).or_default().1 += 1;
+                        match *asks.blind.lock().unwrap() == Some(node) {
+                            true => Vec::new(),
+                            false => answer,
+                        }
+                    })
+                })
+            });
+    }
+    asks
+}
+
+/// CL2 (thoth-ng-6xc9.173), `replicas` 3: the Primary Replica lets a commit through a write
+/// once its in-sync Replica holds it, the commit on its way to the writer, which is held under
+/// the next write; meanwhile the third Replica, outside the set and keeping up but for that
+/// write, asks once, its answer lost. The write is acknowledged once the writer goes on, and
+/// never while the set lists the third Replica without it: that one is admitted only holding
+/// every commit let through before it was counted, as it is once it asks again. It fails with
+/// the admission checking the committed Seq alone, the third Replica listed in sync as the
+/// write it lacks is acknowledged, the simulation's seed 3 on a loaded machine.
+#[test]
+fn a_secondary_replica_enters_the_in_sync_set_only_holding_every_commit_let_through_before_it_was_counted(
+) {
+    // No removal for lag, no change of Primary Replica and no 504 while a disk is held.
+    fn timeouts(config: &mut Config) {
+        config.server.replica_lag_timeout = Duration::from_secs(30);
+        config.server.primary_replica_timeout = Duration::from_secs(60);
+        config.server.request_deadline = Duration::from_secs(60);
+    }
+    let cluster = Cluster::of(3, timeouts);
+    // Every ask answered nothing from the start: no Secondary Replica in the set.
+    let asks = asks_by_node(&cluster);
+    created(&cluster.nodes[0], &replicated(1, 3));
+    let (c, p, _) = first_shard(&cluster);
+    let s = c.shards[0].clone();
+    let mut secondaries = s.secondary_replicas();
+    let (late, kept) = (secondaries.next().unwrap(), secondaries.next().unwrap());
+    let (pa, api) = (cluster.at(p), cluster.nodes[cluster.at(p)].api.clone());
+    let primary = replica_on(&cluster, p, &c, &s);
+    let behind = replica_on(&cluster, late, &c, &s);
+    asks.pass(kept, u64::MAX);
+    eventually("one Secondary Replica enters the In-sync set", || {
+        in_sync(&cluster.nodes[pa]).contains(&kept)
+    });
+    write(&cluster.nodes[pa], 0..10);
+    let w0 = primary.shard.durable_seq();
+    assert_eq!(primary.shard.committed_seq(), w0);
+
+    // One ask of the other, answered with the whole log: it keeps up from its next ask on.
+    asks.pass(late, 1);
+    eventually("the other holds the log", || {
+        behind.shard.durable_seq() == w0
+    });
+    assert!(!in_sync(&cluster.nodes[pa]).contains(&late));
+
+    // A write durable on the Primary Replica alone, then its writer held under the next.
+    asks.pass(kept, 0);
+    let (first, second) = (100, 101);
+    let lacked = {
+        let api = api.clone();
+        std::thread::spawn(move || put(&api, first).0)
+    };
+    eventually("the write is durable on the Primary Replica", || {
+        primary.shard.durable_seq() > w0
+    });
+    let w1 = primary.shard.durable_seq();
+    assert_eq!(primary.shard.committed_seq(), w0);
+    let released = Released(Arc::clone(&cluster.faults[pa]));
+    cluster.faults[pa].hold(&shard_dir(&cluster, pa, &c, &s));
+    let next = std::thread::spawn(move || put(&api, second).0);
+    eventually("the writer is held", || {
+        primary.shard.since_writer_progress() > Duration::from_millis(200)
+    });
+
+    // The in-sync Replica asks naming the write: its commit goes to the writer, and waits.
+    asks.pass(kept, u64::MAX);
+    eventually("the in-sync Replica names the write held", || {
+        asks.taken(kept).0 >= w1
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!lacked.is_finished());
+    assert_eq!(primary.shard.committed_seq(), w0);
+
+    // The other asks once, keeping up but for the write; its answer, which ships it, lost.
+    *asks.blind.lock().unwrap() = Some(late);
+    let answered = asks.taken(late).1;
+    asks.pass(late, 1);
+    eventually("the other's ask answered", || asks.taken(late).1 > answered);
+    let listed = in_sync(&cluster.nodes[pa]).contains(&late);
+    println!("listed in sync as it asked holding Seq {w0} of {w1}: {listed}");
+
+    // The writer goes on: the commit lands, and the write is acknowledged.
+    drop(released);
+    assert_eq!(lacked.join().unwrap(), StatusCode::OK);
+    let listed = in_sync(&cluster.nodes[pa]).contains(&late);
+    let held = behind.shard.durable_seq();
+    assert!(
+        !listed || held >= w1,
+        "a write through Seq {w1} acknowledged while the In-sync set lists a Replica holding through {held}"
+    );
+
+    // Its asks taken again, it catches up and enters the set holding every write.
+    *asks.blind.lock().unwrap() = None;
+    asks.pass(late, u64::MAX);
+    assert_eq!(next.join().unwrap(), StatusCode::OK);
+    eventually("the other enters the In-sync set", || {
+        in_sync(&cluster.nodes[pa]).contains(&late)
+    });
+    for i in (0..10).chain([first, second]) {
+        let pk = format!("doc-{i}");
+        let got = primary.shard.get(pk.as_bytes()).unwrap();
+        assert!(got.is_some(), "{pk}");
+        eventually(&format!("{pk} on the Replica admitted"), || {
+            behind.shard.get(pk.as_bytes()).unwrap() == got
+        });
+    }
 }
 
 /// An idle Secondary Replica learns the committed Seq without a next write: after the last
