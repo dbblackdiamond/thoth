@@ -748,26 +748,90 @@ fn a_secondary_replica_behind_a_new_primary_replica_s_compacted_log_enters_the_i
         let sent = send(&cluster.node(p).api, "PUT", &path, &headers, &body);
         rt.block_on(sent).0
     };
+    // Sent again under its Op id while it times out, as on a host under load.
     for i in 0..20 {
-        assert_eq!(put(&cluster, i), StatusCode::OK);
+        eventually("a write", || put(&cluster, i) == StatusCode::OK);
     }
     let from = cluster.replica(x, c).shard.durable_seq() + 1;
     cluster.down(x, false);
-    let mut i = 20;
-    eventually_within(
-        Duration::from_secs(120),
-        "b's log ships from x's next Seq no more",
-        || {
+    // Compaction drops a superseded Put only once b's PK directory and Segments cover the
+    // Revision superseding it (CC2), which writes outrun while they go on, as on a fast host: so
+    // each round writes, waits until both cover what b holds, then compacts b's Packs. The PK
+    // directory flushes at its memtable budget, which two keys never fill (thoth-ng-6xc9.169).
+    let (mut i, began, mut told) = (20, Instant::now(), Instant::now());
+    let floor = |host: &ShardHost| {
+        let pin = host.shard.pin();
+        let m = pin.manifest();
+        let packs = host.shard.packs();
+        let cuts: Vec<u64> = (m.visibility.pending_jobs.iter())
+            .map(|j| j.snapshot_cut)
+            .collect();
+        format!(
+            "durable {} pk_directory_seq {} segment_coverage {} (Segments {}) job cuts {cuts:?} Packs {} first {:?}",
+            host.shard.durable_seq(),
+            host.shard.pk_directory_seq(),
+            m.segment_coverage(),
+            m.segments.len(),
+            packs.len(),
+            packs.first().map(|q| (q.first_seq, q.last_seq, q.record_count)),
+        )
+    };
+    loop {
+        // Some time out while x leaves the In-sync set.
+        for _ in 0..20 {
             i += 1;
             put(&cluster, i);
-            let host = cluster.replica(b, c);
-            // The PK directory flushes at its memtable budget, which two keys never fill: until
-            // it does, its durable Seq holds the compaction horizon back (never on Linux in 120 s).
-            if i % 50 == 0 {
-                host.shard.flush_pk_directory().unwrap();
+        }
+        let host = cluster.replica(b, c);
+        let round = Instant::now();
+        while round.elapsed() < Duration::from_secs(5) {
+            host.shard.flush_pk_directory().unwrap();
+            let held = host.shard.durable_seq();
+            let covered = host.shard.pin().manifest().segment_coverage();
+            if host.shard.pk_directory_seq() >= held && covered >= held {
+                break;
             }
-            host.shard.ship_frames(from, u64::MAX).is_err()
-        },
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Refused while background compaction takes some of them first: asked again.
+        let mut compacted = None;
+        for _ in 0..50 {
+            let horizon = host.shard.pk_directory_seq();
+            let packs = host.shard.packs().into_iter();
+            let ids: Vec<u64> = (packs.filter(|q| q.last_seq <= horizon))
+                .map(|q| q.pack_id)
+                .collect();
+            if ids.len() < 2 {
+                break;
+            }
+            let outcome = host.shard.compact_packs(&ids).map(|_| ids.len());
+            let done = outcome.is_ok();
+            compacted = Some(outcome);
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if host.shard.ship_frames(from, u64::MAX).is_err() {
+            break;
+        }
+        if told.elapsed() > Duration::from_secs(3) {
+            println!(
+                "b ships from Seq {from} still: {}, its Packs compacted {compacted:?}",
+                floor(&host)
+            );
+            told = Instant::now();
+        }
+        let waited = began.elapsed();
+        assert!(
+            waited < Duration::from_secs(120),
+            "b's log ships from x's next Seq {from} no more, after {waited:?}: {}, its Packs compacted {compacted:?}",
+            floor(&host)
+        );
+    }
+    println!(
+        "b ships from Seq {from} no more {:?} after x's stop",
+        began.elapsed()
     );
     cluster.down(p, true);
     let named = cluster.node(b).id();
