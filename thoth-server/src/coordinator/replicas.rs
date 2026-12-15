@@ -108,6 +108,10 @@ pub(super) struct Followers {
     unshippable: BTreeSet<Uuid>,
     /// The Nodes whose [`Change::AddReplicaAgain`] is being proposed, on a thread of its own.
     again: BTreeSet<Uuid>,
+    /// The highest Seq a commit target let this Replica commit through
+    /// ([`Coordinator::commit_target`]): that commit may still be on its way to the writer, so a
+    /// Replica counted from now on is admitted only holding it (CL2, `thoth-ng-6xc9.173`).
+    granted: u64,
 }
 
 /// A member of the In-sync set its Primary Replica saw leave it, in ms of that Node's monotonic
@@ -350,7 +354,8 @@ impl Coordinator {
     /// Admits the Secondary Replica on Node `node` of Shard `at` of `c`, which holds the log
     /// through `held` and keeps up, to the In-sync set: the Primary Replica `host` goes under
     /// the outside commit first, so that its committed Seq waits on `node` from then on; once
-    /// `node` holds the log to that committed Seq, and `host` the lease it grants (CL12),
+    /// `node` holds the log to that committed Seq, and to any a commit target read before let
+    /// through ([`Followers::granted`]), and `host` the lease it grants (CL12),
     /// [`Change::InSync`] is proposed. Refused, the Replica is admitted no longer; its outcome
     /// unknown, it is admitted still and proposed again at the next ask
     /// ([`Followers::let_go`]). Under `changes`. Blocking.
@@ -376,14 +381,18 @@ impl Coordinator {
         if lock(&self.roles).contains_key(&identity) {
             return Ok(());
         }
-        lock(&self.followers)
-            .entry(identity)
-            .or_default()
-            .admitting
-            .insert(node);
+        // Counted from here: a commit target read before counted it not, and its commit may
+        // reach the writer after the committed Seq is read below (thoth-ng-6xc9.173).
+        let granted = {
+            let mut followers = lock(&self.followers);
+            let f = followers.entry(identity).or_default();
+            f.admitting.insert(node);
+            f.granted
+        };
         self.hold_commit_mode(identity, host)?;
         // Holding its lease first, a member never holds back gets as it enters (CL12).
-        if held < host.shard.committed_seq() || !host.shard.leased_by([node.as_u128()]) {
+        let committed = host.shard.committed_seq().max(granted);
+        if held < committed || !host.shard.leased_by([node.as_u128()]) {
             return Ok(());
         }
         let s = &c.shards[at];
@@ -551,6 +560,7 @@ impl Coordinator {
         let target = members
             .into_iter()
             .try_fold(durable, |t, n| Some(t.min(*f.held.get(n)?)));
+        f.granted = f.granted.max(target.unwrap_or(0));
         target
     }
 
