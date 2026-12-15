@@ -46,8 +46,8 @@
 //!    [`IN_TOUCH`] before the search was sent, the bound of a Secondary Replica in touch. The
 //!    runs of `failover` answers per Shard and the ages of the writes missed are reported, not
 //!    judged: a Shard below `min_in_sync` is flagged until a member is back, past the 10 s
-//!    budget (the owner's exception, `thoth-ng-6xc9.161`). At the end a search through every
-//!    Node finds each key as the gets read it.
+//!    budget (the owner's exception, `thoth-ng-6xc9.161`). At the end, once each Shard's log
+//!    has settled, a search through every Node finds each key as the gets read it.
 //!
 //! The failure timeouts are shortened together, as `tests/replicas_crash.rs` shortens them
 //! ([`tune`]), and the Canonical log is not compacted unless `THOTH_SIM_COMPACTION=1`
@@ -1396,6 +1396,18 @@ impl Sim {
             "main",
             format!("seed {seed}: {}", shared.catalog_text(&catalog)),
         );
+        // Each key's Shard, which hashes the Collection's id, drawn anew each run.
+        for (at, (name, _)) in COLLECTIONS_SIM.iter().enumerate() {
+            let keys = (0..CLIENTS).flat_map(|c| (0..KEYS).map(move |k| format!("c{c}-k{k}")));
+            let keys: Vec<String> = keys
+                .map(|pk| format!("{pk} {}", shared.shard_of(at, &pk)))
+                .collect();
+            let id = shared.collections[at];
+            shared.note(
+                "main",
+                format!("{name} {id} keys by Shard: {}", keys.join(", ")),
+            );
+        }
         let faults = Faults {
             drop: 0.02,
             max_delay: Duration::from_millis(2),
@@ -1922,11 +1934,64 @@ impl Sim {
                 }
             }
         }
+        self.logs_settled(&catalog);
         let read = self.read_through_every_node();
         self.searched_through_every_node(&read);
         self.replicas_alike(&catalog);
         self.sent_again();
         seen
+    }
+
+    /// Waits, before the end's gets, for each Shard's log to settle: each of its Replicas holding
+    /// one committed end, the same a second later, or it is a violation past 60 s. A write left
+    /// unanswered may still wait for its commit, or at its writer, once the Catalog settles, and
+    /// commit after: gets read before it and searches after would differ, as in seed 10 of
+    /// `thoth-ng-6xc9.174`, where a Replica cut off until the heal took it only after the gets.
+    fn logs_settled(&mut self, catalog: &Catalog) {
+        let ends = |shared: &Shared| {
+            let mut all = Vec::new();
+            for (at, id) in shared.collections.iter().enumerate() {
+                let c = catalog.collections.iter().find(|c| c.id == *id).unwrap();
+                for s in &c.shards {
+                    let ends: BTreeSet<(u64, u64)> = (s.placement.iter())
+                        .map(|p| {
+                            let held = shared
+                                .node(shared.at(*p))
+                                .map(|n| n.coordinator.replicas(*id));
+                            let h = held
+                                .iter()
+                                .flatten()
+                                .find(|h| h.identity.shard_id == s.shard_id);
+                            // A Replica not held has no end: never settled.
+                            h.map_or((0, u64::MAX), |h| {
+                                (h.shard.durable_seq(), h.shard.committed_seq())
+                            })
+                        })
+                        .collect();
+                    all.push((
+                        format!("{} Shard {}", COLLECTIONS_SIM[at].0, s.shard_id),
+                        ends,
+                    ));
+                }
+            }
+            all
+        };
+        let (began, mut last) = (Instant::now(), None);
+        loop {
+            let now = ends(&self.shared);
+            let settled = (now.iter()).all(|(_, e)| e.len() == 1 && e.iter().all(|(d, c)| d == c));
+            if settled && last.as_ref() == Some(&now) {
+                return;
+            }
+            if began.elapsed() > Duration::from_secs(60) {
+                self.shared.violate(format!(
+                    "at the end the log ends (durable, committed) did not settle in 60 s: {now:?}"
+                ));
+                return;
+            }
+            last = settled.then_some(now);
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 
     /// Check 6 at the end: through every Node, a search of every document finds, once the
@@ -1966,7 +2031,13 @@ impl Sim {
                         self.shared.violate(format!(
                             "at the end {name} searched through n{n} for 60 s: {}, the gets read {expected:?}",
                             match status {
-                                StatusCode::OK => format!("found {found:?} in {} hits, freshness {}", hits.len(), answer["freshness"]),
+                                StatusCode::OK => {
+                                    let at: Vec<String> = (hits.iter())
+                                        .filter(|h| expected.get(h.pk.as_str()) != h.year.as_ref())
+                                        .map(|h| format!("{} at Shard {} Seq {}", h.pk, h.shard, h.seq))
+                                        .collect();
+                                    format!("found {found:?} in {} hits ({}), freshness {}", hits.len(), at.join(", "), answer["freshness"])
+                                }
                                 _ => said(status, &answer),
                             }
                         ));
