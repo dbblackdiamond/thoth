@@ -5861,7 +5861,7 @@ fn a_shard_left_below_min_in_sync_by_its_change_of_primary_replica_refuses_write
 /// Catalog window past the role taken, flags the Shard, reads it committed through the write,
 /// or is refused.
 #[test]
-#[ignore = "thoth-ng-6xc9.xxx: a Primary Replica named below `min_in_sync` serves searches, unflagged, that miss a write the one it replaced acknowledged"]
+#[ignore = "thoth-ng-6xc9.161: a Primary Replica named below `min_in_sync` serves searches, unflagged, that miss a write the one it replaced acknowledged"]
 fn a_primary_replica_named_below_min_in_sync_flags_its_searches_missing_a_write_its_predecessor_acknowledged(
 ) {
     let cluster = Cluster::of(3, failover);
