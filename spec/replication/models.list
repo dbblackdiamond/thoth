@@ -1,0 +1,23 @@
+# model  expected result (pass, or the property TLC must find broken)  what it checks
+design-r2m1      SearchSeesAcked      The current design: replicas 2, min_in_sync 1.
+design-r2m2      pass                 The current design: replicas 2, min_in_sync 2.
+design-r3m1      pass                 The current design: replicas 3, min_in_sync 1 (behaviours of up to 18 steps).
+design-r3m2      pass                 The current design: replicas 3, min_in_sync 2 (behaviours of up to 18 steps).
+r2m1             pass                 replicas 2, min_in_sync 1, with the fix proposed for finding 1.
+r2m2             pass                 replicas 2, min_in_sync 2, with the fix proposed for finding 1.
+late             AckedOnInSync        A proposal reaches the Leader after its proposer stopped waiting (INVARIANTS.md CL2, "Not
+stops            pass                 replicas 2, min_in_sync 1, with a planned stop of the Secondary Replica, its restart, its
+replace          pass                 replicas 2, min_in_sync 1: the Primary Replica replaced while its Node is up and hears
+voters5          SearchSeesAcked      replicas 3, min_in_sync 1, any Node cut off from the Leader and lagging while the others
+compact          pass                 replicas 3, min_in_sync 1, fix151's scenario (Steer151) with the fix: a Replica behind a
+live             pass                 Liveness: every Replica back in the set, every write committed or dropped, once the
+fix68            SearchSeesAcked      thoth-ng-6xc9.68 removed: a Node restarts on a Catalog older than one it applied; there
+fix68w           pass                 thoth-ng-6xc9.68 removed, its first symptom: a lone Primary Replica acknowledging writes
+fix95            SearchSeesAcked      thoth-ng-6xc9.95 removed: a Primary Replica serves searches without a lease or a current
+fix119           AckedOnInSync        thoth-ng-6xc9.119 removed: the reconcile sets the commit mode from a Catalog read before
+fix125           AckedOnInSync        thoth-ng-6xc9.125 removed: an admission of unknown outcome is let go of, and the Primary
+fix128           AckedOnInSync        thoth-ng-6xc9.128 removed: a Primary Replica restarted forgets an admission of unknown
+fix151           liveness             thoth-ng-6xc9.151 removed: a Secondary Replica behind the log a new Primary Replica
+fix161           SearchSeesAcked      thoth-ng-6xc9.161 removed: a Primary Replica named alone below min_in_sync serves searches
+fix173           AckedOnInSync        thoth-ng-6xc9.173, its fix not in this design (AsyncCommit): n3 is admitted holding the
+async            pass                 replicas 3, min_in_sync 1, the commit reaching the writer after the target is read
