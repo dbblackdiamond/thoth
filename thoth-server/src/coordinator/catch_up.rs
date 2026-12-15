@@ -282,10 +282,18 @@ impl Coordinator {
             let (records, end, bytes, (asking, decoding)) = part?;
             (asked, decoded) = (asked + asking, decoded + decoding);
             let Some(last) = records.last().map(|r| r.seq) else {
-                return match through {
-                    Some(t) => Err(format!("the source's log ends at Seq {held}, before {t}")),
-                    None => Ok(held),
+                let Some(t) = through else {
+                    // Its log all here, a copy under the outside commit commits what its source
+                    // committed since its last part, not at the next write's (CL6).
+                    let shard = replica()?;
+                    let to = end.min(held);
+                    if shard.shard.replica().outside_commit && to > shard.shard.committed_seq() {
+                        let committed = rt.block_on(shard.shard.commit_through(to));
+                        committed.map_err(|e| format!("committing it: {e}"))?;
+                    }
+                    return Ok(held);
                 };
+                return Err(format!("the source's log ends at Seq {held}, before {t}"));
             };
             let ends = match through {
                 Some(t) => last >= t,

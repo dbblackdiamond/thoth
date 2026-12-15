@@ -3,7 +3,8 @@
 //! lists the Move under the id that change assigns. The source's reconcile then takes a
 //! retention pin on its Manifest, held by the Move's id, and the Shard goes on answering
 //! writes, gets and searches. The pin lives as long as the Catalog lists the Move: each
-//! reconcile releases every pin no Move listed from this Node names. The destination then
+//! reconcile releases every pin no Move listed from this Node names, both on a thread of their
+//! own (`Coordinator::hold_pins`). The destination then
 //! copies the Shard (`bootstrap.rs`), follows its log (`catch_up.rs`) and takes it over
 //! (`hand_over.rs`).
 use super::route::current_window;
@@ -18,13 +19,15 @@ use std::future::Future;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
-use thoth_engine::log::{AppendError, ShardIdentity};
+use thoth_engine::log::{AppendError, Shard, ShardIdentity};
 use thoth_engine::manifest::{ReplicaRole, ReplicaState};
 use uuid::Uuid;
 
 impl Coordinator {
     /// Starts a Move of Shard `shard` of the active Collection `collection` to Node
-    /// `destination`, and returns once its source holds it: its retention pin taken. The same Move listed already is answered as the call that started
+    /// `destination`, and returns once its source holds it: its reconcile followed the change and
+    /// asked for its retention pin, taken on a thread of its own ([`Self::hold_pins`]), which its
+    /// export waits for. The same Move listed already is answered as the call that started
     /// it, so the call can be repeated. 404 for a Collection, a Shard or a Node this Node's
     /// Catalog does not list; [`ApiError::MoveRefused`] for a draining destination, one holding
     /// a Replica of the Shard, one that does not record the source's release, and a Shard
@@ -69,8 +72,8 @@ impl Coordinator {
     }
 
     /// Adds a Replica of Shard `shard` of the active Collection `collection` on Node `node`
-    /// ([`Change::AddReplica`]), and returns once its source, the Primary Replica, holds it: its
-    /// retention pin taken. Answered, refused and repeated as [`Self::start_move`] is; but a
+    /// ([`Change::AddReplica`]), and returns once its source, the Primary Replica, holds it, as
+    /// [`Self::start_move`] does. Answered, refused and repeated as [`Self::start_move`] is; but a
     /// Shard with Secondary Replicas takes it, a Collection of `replicas` 1 refuses it, and
     /// below cluster level 0.0.4 it is refused as [`ApiError::LevelRefused`], nothing proposed.
     pub async fn add_replica(
@@ -201,9 +204,11 @@ impl Coordinator {
         });
     }
 
-    /// Starts a thread for each change of role [`Self::hold_move`] left due ([`change_role`]).
-    /// Run under `changes`.
+    /// Starts a thread for each change of role [`Self::hold_move`] left due ([`change_role`]),
+    /// after one for each Shard whose retention pins it left to one ([`Self::run_pins`]), which a
+    /// promotion waits for. Run under `changes`.
     pub(super) fn run_roles(self: &Arc<Self>) {
+        self.run_pins();
         lock(&self.roles).retain(|_, aside| {
             let Aside::Due(host, replica, until) = aside else {
                 return true;
@@ -233,10 +238,13 @@ impl Coordinator {
     /// lowered. A Replica the Catalog names a Secondary Replica is one, under the Catalog's
     /// Primary term (CL7), and the Primary Replica holds a retention pin for each Secondary
     /// Replica (CL9, `replicas.rs`). Every pin no Move from here or Secondary Replica names is
-    /// released. A Secondary Replica commits from outside, as its Primary Replica tells it, and
-    /// so does a Primary Replica whose In-sync set holds another Replica, is admitting one, or
-    /// is smaller than `c`'s `min_in_sync` (CL2, CL3, CL6); a Replica the Catalog names neither
-    /// keeps its mode. A Secondary Replica of a Collection of more than one Replica that the
+    /// released. The pins are taken and released on a thread of their own ([`Self::hold_pins`]),
+    /// each a manifest publish its disk may hold (`thoth-ng-6xc9.152`), as is a change of a
+    /// Primary Replica's commit mode alone ([`change_role`]), the reconcile leaving the Replica's
+    /// state as it is meanwhile. A Secondary Replica commits from outside, as its Primary Replica
+    /// tells it, and so does a Primary Replica whose In-sync set holds another Replica, is
+    /// admitting one, or is smaller than `c`'s `min_in_sync` (CL2, CL3, CL6); a Replica the
+    /// Catalog names neither keeps its mode. A Secondary Replica of a Collection of more than one Replica that the
     /// Catalog names the Primary Replica takes the role only once the lease it last granted has
     /// run out, its length and the drift bound past it (CL12), and a Catalog window
     /// (`route::current_window`) past the reconcile's read of the change, by when the Replica
@@ -310,7 +318,12 @@ impl Coordinator {
         };
         // Waited out under this Primary term, whatever its commit mode now.
         let term = |r: Option<ReplicaState>| r.map(|r| (r.role, r.primary_term));
-        let aside = replica.filter(|r| (named(r) && term(waited) != term(Some(*r))) || deposed(r));
+        // Its commit mode alone, a manifest publish its disk may hold (thoth-ng-6xc9.152).
+        let mode = |r: &ReplicaState| {
+            r.role == ReplicaRole::PrimaryReplica && term(Some(*r)) == term(Some(held))
+        };
+        let aside = replica
+            .filter(|r| (named(r) && term(waited) != term(Some(*r))) || deposed(r) || mode(r));
         if let Some(replica) = aside {
             if under_way.is_none() {
                 // And a Catalog window past the change: the Replica deposed serves searches
@@ -325,7 +338,11 @@ impl Coordinator {
             if deposed(&replica) {
                 return Ok(());
             }
-        } else if let Some(replica) = replica {
+        } else if let Some(replica) = (replica)
+            // Not across a change of commit mode, nor a promotion's end: its thread then holds
+            // the Replica as the Catalog says.
+            .filter(|_| under_way.is_none() || held.role == ReplicaRole::SecondaryReplica)
+        {
             if named(&replica) {
                 // What Secondary Replicas told it as a Primary Replica before is stale: its
                 // commit waits for each member to ask it again (CL2).
@@ -343,39 +360,163 @@ impl Coordinator {
         if holds_primary(s, here) && s.primary_term == shard.replica().primary_term {
             host.writes_from();
         }
-        let holder = moving.map(Move::holder);
-        let mut holders: BTreeSet<String> = holder.iter().cloned().collect();
+        let mut holders: BTreeSet<String> = moving.map(Move::holder).into_iter().collect();
         // A copy keeps the log its Secondary Replicas will ask of it once it is handed over.
         if holds_primary(s, here) || copy {
             holders.extend(s.secondary_replicas().map(replica_holder));
         }
-        let pins = shard.retention_pins();
-        for pin in pins.iter().filter(|p| !holders.contains(&p.holder)) {
-            let released = shard.release_retention_pin(&pin.holder);
-            released.map_err(|e| format!("releasing the retention pin of {}: {e}", pin.holder))?;
+        // Each a manifest publish, which a disk that hangs holds: off `changes` (thoth-ng-6xc9.152).
+        let mut asks = lock(&self.pin_asks);
+        match asks.get_mut(&identity) {
+            Some(ask) => ask.holders = holders,
+            None if pinned(shard) != holders => {
+                let running = false;
+                asks.insert(identity, PinAsk { holders, running });
+            }
+            None => {}
         }
-        for h in holders
-            .iter()
-            .filter(|h| pins.iter().all(|p| p.holder != **h))
-        {
+        Ok(())
+    }
+
+    /// At the start, in place, nothing waiting on `changes` yet: each change of commit mode
+    /// [`Self::hold_move`] left to a thread of its own, so that the Node serves under the mode
+    /// its Catalog says, as before `thoth-ng-6xc9.152`.
+    pub(super) fn set_modes_now(&self) {
+        let due: Vec<_> = (lock(&self.roles).iter())
+            .filter_map(|(identity, aside)| match aside {
+                Aside::Due(host, r, None) if r.role == ReplicaRole::PrimaryReplica => {
+                    Some((*identity, host.upgrade()?))
+                }
+                _ => None,
+            })
+            .collect();
+        for (identity, host) in due {
+            lock(&self.roles).remove(&identity);
+            let mode = self.commit_mode(identity, &host);
+            if let Some(Err(e)) = mode.map(|r| block_on(host.shard.set_replica(r))) {
+                if let Some((c, _)) = super::locate(&self.catalog.snapshot(), identity) {
+                    self.not_held(c, &host, format!("setting its commit mode: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Marks running each Shard's [`PinAsk`] no thread holds yet: their Shards.
+    pub(super) fn pins_due(&self) -> Vec<ShardIdentity> {
+        let mut asks = lock(&self.pin_asks);
+        let due = asks.iter_mut().filter(|(_, ask)| !ask.running);
+        due.map(|(identity, ask)| {
+            ask.running = true;
+            *identity
+        })
+        .collect()
+    }
+
+    /// Starts a thread for each Shard whose retention pins [`Self::hold_move`] left to one
+    /// ([`Self::hold_pins`]). Run under `changes`.
+    pub(super) fn run_pins(self: &Arc<Self>) {
+        for identity in self.pins_due() {
+            let this = Arc::clone(self);
+            let task = std::thread::Builder::new().name("thoth-pins".into());
+            let hold = move || this.hold_pins(identity);
+            task.spawn(hold)
+                .expect("a thread for a Shard's retention pins");
+        }
+    }
+
+    /// Takes, then releases, the retention pins of the Replica here of Shard `identity` until it
+    /// holds those its [`PinAsk`] names, the last the reconcile asked, read again after each
+    /// pass; then drops the ask. Off `changes`: a publish waits on the Replica's disk, which may
+    /// hang (`thoth-ng-6xc9.152`), and the reconcile follows the Catalog for the Node's other
+    /// Shards meanwhile. One thread per Shard, so a Shard holds at most one publish of its pins
+    /// waiting and one ask after it. Takes come first: a Secondary Replica's pin is held before
+    /// the pin of the add that kept its log goes. The Replica is held only across a pass, taken
+    /// from its host each time, so a retire or [`Self::close`] waits for the one under way and
+    /// none starts after. A pass that fails stops the Shard serving, as the reconcile's would.
+    ///
+    /// Safe, crash or not (CL9): a pin is released only once the last reconcile's Catalog names
+    /// no Move from here and no Secondary Replica for it, so no later than the reconcile on the
+    /// lock released it, and a Catalog later still that names it again takes it again in the
+    /// next pass, as the next reconcile did. Late, a release only holds compaction back. A crash
+    /// before a pass leaves the pins as they were, and the next start's reconcile asks again
+    /// what the Catalog says, in place, before the Node serves.
+    pub(super) fn hold_pins(&self, identity: ShardIdentity) {
+        // Whatever ends the thread, a panic too, drops the ask: the next reconcile asks again.
+        struct Unwinding<'a>(&'a Coordinator, ShardIdentity);
+        impl Drop for Unwinding<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    lock(&self.0.pin_asks).remove(&self.1);
+                }
+            }
+        }
+        let _unwinding = Unwinding(self, identity);
+        loop {
+            let holders = lock(&self.pin_asks)[&identity].holders.clone();
+            let Ok(host) = self.service.shard(identity) else {
+                lock(&self.pin_asks).remove(&identity);
+                return;
+            };
+            let held = self.pin(&host.shard, &holders);
+            let mut asks = lock(&self.pin_asks);
+            if held.is_ok() && asks[&identity].holders != holders {
+                continue;
+            }
+            asks.remove(&identity);
+            drop(asks);
+            let catalog = self.catalog.snapshot();
+            if let (Err(cause), Some((c, _))) = (held, super::locate(&catalog, identity)) {
+                self.not_held(c, &host, cause);
+            }
+            return;
+        }
+    }
+
+    /// Takes on `shard` each retention pin of `holders` it lacks, then releases each it holds
+    /// for no holder of `holders`.
+    fn pin(&self, shard: &Shard, holders: &BTreeSet<String>) -> Result<(), String> {
+        let pins = shard.retention_pins();
+        for h in (holders.iter()).filter(|h| pins.iter().all(|p| p.holder != **h)) {
             let taken = shard.take_retention_pin(h);
             taken.map_err(|e| format!("taking the retention pin of {h}: {e}"))?;
-            if Some(h) == holder.as_ref() {
+            // A Move's from here, not a Secondary Replica's (`Move::holder`).
+            if h.starts_with("move-") {
                 let cut = self.fs.crash_point("move.pinned");
                 cut.map_err(|e| format!("after taking the retention pin of {h}: {e}"))?;
             }
         }
+        for pin in pins.iter().filter(|p| !holders.contains(&p.holder)) {
+            let released = shard.release_retention_pin(&pin.holder);
+            released.map_err(|e| format!("releasing the retention pin of {}: {e}", pin.holder))?;
+        }
         Ok(())
     }
+}
+
+/// The holders of the retention pins `shard` holds.
+fn pinned(shard: &Shard) -> BTreeSet<String> {
+    (shard.retention_pins().into_iter())
+        .map(|p| p.holder)
+        .collect()
+}
+
+/// The retention pins a Replica here is to hold, as the reconcile last asked them
+/// ([`Coordinator::hold_pins`]).
+#[derive(Debug)]
+pub(super) struct PinAsk {
+    holders: BTreeSet<String>,
+    /// A thread holds them: started by [`Coordinator::run_pins`], or at the start, in place.
+    pub(super) running: bool,
 }
 
 /// A change of role of a Replica here that [`Coordinator::hold_move`] leaves to a thread of its
 /// own, as it may wait ([`change_role`]).
 #[derive(Debug)]
 pub(super) enum Aside {
-    /// To start on the Replica here: a deposed Primary Replica made a Secondary Replica, or a
+    /// To start on the Replica here: a deposed Primary Replica made a Secondary Replica, a
     /// Secondary Replica named the Primary Replica, its Catalog window ending at the time, by the
-    /// Coordinator's clock.
+    /// Coordinator's clock, or a Primary Replica's change of commit mode alone
+    /// (`Coordinator::set_commit_mode`, `thoth-ng-6xc9.152`).
     Due(Weak<ShardHost>, ReplicaState, Option<u64>),
     Running(ReplicaState),
     /// A promotion whose waits are over, its thread setting the role ([`promote`]).
@@ -413,10 +554,13 @@ impl Coordinator {
 /// The change of role to `replica` of `host`, off the reconcile: a promotion waits out the lease
 /// its Replica granted and its Catalog window, to `until` by the Coordinator's clock, neither
 /// once the Replica it replaces said it serves no more ([`Coordinator::given_up`]); a demotion
-/// waits for the writer, which may be stuck (`thoth-ng-6xc9.57`). Neither holds `changes`
-/// meanwhile, so the Node follows its Catalog; both hold the Coordinator, as the reconcile did,
-/// so a Node's stop waits for them, the Shard closed only once nothing holds it. The waits over,
-/// the promotion is made here too, if the Catalog still names the Replica so ([`promote`]), so
+/// waits for the writer, which may be stuck (`thoth-ng-6xc9.57`); a change of commit mode, its
+/// mode read again here ([`Coordinator::commit_mode`]), for its manifest publish on a disk that
+/// may hang (`thoth-ng-6xc9.152`). None holds `changes` meanwhile, so the Node follows its
+/// Catalog; each holds the Coordinator, as the reconcile did, so a Node's stop waits for them,
+/// the Shard closed only once nothing holds it. The waits over, and the Shard's retention pins
+/// held as the reconcile asked ([`Coordinator::hold_pins`]), the promotion is made here too, if
+/// the Catalog still names the Replica so ([`promote`]), so
 /// that it waits neither on the writer of another Shard nor on its publishes under `changes`
 /// (`thoth-ng-6xc9.124`). Then, under `changes`, a promotion not made is left to the reconcile,
 /// and the Shard is held again as the Catalog says now ([`Coordinator::reconcile`]). A change of
@@ -440,7 +584,17 @@ fn change_role(
                 let left = until.saturating_sub(this.clock.monotonic_ms());
                 std::thread::sleep(Duration::from_millis(left));
             }
+            // Its pins first, as when the reconcile took them before this thread started: a
+            // commit under the role would pass them (CL9, thoth-ng-6xc9.124, thoth-ng-6xc9.152).
+            while lock(&this.pin_asks).contains_key(&identity) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             promote(&this, &host, replica)
+        }
+        // A change of commit mode, read again now: the Replica may have been deposed meanwhile.
+        None if replica.role == ReplicaRole::PrimaryReplica => {
+            let mode = this.commit_mode(identity, &host);
+            Some(mode.map_or(Ok(0), |r| block_on(host.shard.set_replica(r))))
         }
         None => Some(block_on(host.shard.set_replica(replica))),
     };
@@ -1073,8 +1227,9 @@ mod tests {
         let message = body["error"]["message"].as_str().unwrap();
         assert!(message.contains("moving already"), "{message}");
 
-        // A, the source, pinned its Manifest under the Move's id before the call returned, and
-        // is the Shard's Primary Replica still; B opened nothing.
+        // A, the source, pins its Manifest under the Move's id, on a thread its reconcile starts
+        // before the call returns (thoth-ng-6xc9.152), and is the Shard's Primary Replica still;
+        // B opened nothing.
         let m = Move {
             id: version,
             source: ida,
@@ -1085,10 +1240,11 @@ mod tests {
             clears: false,
         };
         let held = |shard: &Shard| (shard.replica().role, shard.retention_pins());
-        let (role, pins) = held(&source().shard);
-        assert_eq!(role, ReplicaRole::PrimaryReplica);
-        let holders: Vec<&String> = pins.iter().map(|p| &p.holder).collect();
-        assert_eq!(holders, [&m.holder()]);
+        assert_eq!(held(&source().shard).0, ReplicaRole::PrimaryReplica);
+        eventually("A pins its Manifest under the Move's id", || {
+            let pins = held(&source().shard).1;
+            pins.iter().map(|p| &p.holder).eq([&m.holder()])
+        });
         assert!(b.service.shard(c.identity(0)).is_err());
         // Writes to it and to the other Shard are taken through either Node; gets and searches
         // answer.
@@ -2934,7 +3090,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(source.shard.replica(), primary, "{what}");
-        assert!(source.shard.retention_pins().is_empty(), "{what}");
+        // Released on a thread A's reconcile starts (thoth-ng-6xc9.152).
+        eventually(what, || source.shard.retention_pins().is_empty());
         let b_root = b.shard_root(c.id, s.shard_id);
         assert!(!lock(&a.exports).contains_key(&move_id), "{what}");
         eventually(what, || {
