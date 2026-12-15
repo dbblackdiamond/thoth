@@ -593,8 +593,8 @@ impl Four {
     }
 }
 
-/// Copied from `tests/simulation_replicas.rs` (`thoth-ng-6xc9.13`, bug `thoth-ng-6xc9.151`),
-/// where it is ignored, kept here so the two do not conflict: a Secondary Replica down while its
+/// Found by the simulation (`thoth-ng-6xc9.13`, bug `thoth-ng-6xc9.151`): a Secondary Replica down
+/// while its
 /// Shard took writes asks, once back, the Replica named the Primary Replica meanwhile for the log
 /// from the Seq after its own; that Replica compacted its log as a Secondary Replica, holding no
 /// retention pin for the other, so it cannot ship that Seq (`LogError::NotShippable`, CL9). It
