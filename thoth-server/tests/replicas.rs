@@ -5847,3 +5847,98 @@ fn a_shard_left_below_min_in_sync_by_its_change_of_primary_replica_refuses_write
         put_as(&node.api, j, "whole").0 == StatusCode::OK
     });
 }
+
+/// Found by the simulation (`thoth-ng-6xc9.154`, seed 17 of a run of 20, `replicas` 3 and
+/// `min_in_sync` 2): a search missed, unflagged, a write acknowledged 37.7 s before. A Shard of
+/// two Replicas whose `min_in_sync` is 2; a write its Primary Replica acknowledged that the
+/// Secondary Replica holds but has not heard committed, the answer to its next ask lost, as when
+/// the Primary Replica's Node goes in that round trip; then that Node cut off. The Replica
+/// named takes the role alone in its In-sync set, below `min_in_sync`, so neither its Primary
+/// term marker nor the write commits, and its searches miss the write for as long as the Shard
+/// stays below `min_in_sync`. The `failover` flag tells a client which Shards' parts may miss
+/// such writes (clustering design section 2, 2026-12-11), and only a Secondary Replica sets it
+/// (`failing_over`): this part is read unflagged. Each search through the other Nodes, from a
+/// Catalog window past the role taken, flags the Shard, reads it committed through the write,
+/// or is refused.
+#[test]
+#[ignore = "thoth-ng-6xc9.xxx: a Primary Replica named below `min_in_sync` serves searches, unflagged, that miss a write the one it replaced acknowledged"]
+fn a_primary_replica_named_below_min_in_sync_flags_its_searches_missing_a_write_its_predecessor_acknowledged(
+) {
+    let cluster = Cluster::of(3, failover);
+    let mut decl: Value = serde_json::from_str(&replicated(3, 2)).unwrap();
+    decl["min_in_sync"] = json!(2);
+    created(&cluster.nodes[0], &decl.to_string());
+    let c = all_in_sync(&cluster);
+    write(&cluster.nodes[0], 0..30);
+    caught_up(&cluster, &c, 0..30);
+    let (lost, c, at, taking) = loop {
+        all_in_sync(&cluster);
+        let (lost, c, at) = led_elsewhere(&cluster);
+        let s = &c.shards[at];
+        let named = s.secondary_replicas().next().unwrap();
+        let taking = replica_on(&cluster, named, &c, s);
+        let secondary = taking.shard.replica().role == ReplicaRole::SecondaryReplica;
+        if s.in_sync == s.placement && secondary {
+            break (lost, c, at, taking);
+        }
+    };
+    let s = c.shards[at].clone();
+    let primary = replica_on(&cluster, cluster.nodes[lost].id(), &c, &s);
+    eventually("the Shard at rest", || {
+        let end = primary.shard.durable_seq();
+        let (held, committed) = (taking.shard.durable_seq(), taking.shard.committed_seq());
+        primary.shard.committed_seq() == end && held == end && committed == end
+    });
+    // Once the Secondary Replica holds more than it holds now, the answers to its asks are lost:
+    // the one shipping the write reaches it, the one telling it the write committed does not.
+    let rest = Arc::new(AtomicU64::new(u64::MAX));
+    let (r, held) = (Arc::clone(&rest), Arc::clone(&taking));
+    let address = cluster.nodes[lost].address();
+    cluster.network.wrap(&address, move |inner| -> Handler {
+        Arc::new(move |request: Vec<u8>| {
+            let ask = call_name(&request).as_deref() == Some("ShipReplica");
+            let answer = inner(request);
+            let (r, held) = (Arc::clone(&r), Arc::clone(&held));
+            Box::pin(async move {
+                let answer = answer.await;
+                let past = held.shard.durable_seq() > r.load(Ordering::SeqCst);
+                if ask && past {
+                    return Vec::new();
+                }
+                answer
+            })
+        })
+    });
+    rest.store(taking.shard.durable_seq(), Ordering::SeqCst);
+    let i = doc_on(&c, at, 100);
+    let (status, _, acked) = put_as(&cluster.nodes[lost].api, i, "last");
+    assert_eq!(status, StatusCode::OK, "{acked}");
+    let seq = acked["seq"].as_u64().unwrap();
+    assert!(
+        taking.shard.durable_seq() >= seq,
+        "acknowledged, so held (CL2)"
+    );
+    assert!(
+        taking.shard.committed_seq() < seq,
+        "the Secondary Replica heard it committed"
+    );
+    cut_off(&cluster, cluster.nodes[lost].id());
+    let taken = || taking.shard.replica().role == ReplicaRole::PrimaryReplica;
+    eventually_within(Duration::from_secs(120), "the role taken", taken);
+    std::thread::sleep(Duration::from_secs(2));
+    for n in (0..3).filter(|n| *n != lost) {
+        let (status, found) = search_every(&cluster.nodes[n]);
+        if status != StatusCode::OK {
+            continue;
+        }
+        let freshness = found["freshness"].as_array().unwrap();
+        let part = freshness.iter().find(|f| f["shard"] == s.shard_id);
+        let committed = part.and_then(|f| f["committed_seq"].as_u64());
+        let flagged = failover_flag(&found, s.shard_id);
+        assert!(
+            flagged != Some(false) || committed >= Some(seq),
+            "through Node {n}, Shard {} read unflagged, committed through {committed:?}, without doc-{i} acknowledged at Seq {seq}: {found}",
+            s.shard_id
+        );
+    }
+}
