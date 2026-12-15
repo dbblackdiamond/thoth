@@ -1056,8 +1056,10 @@ impl Coordinator {
 
     /// One ask of the Secondary Replica here of Shard `shard` of Collection `id` to its Primary
     /// Replica for its log past `agreed`, the Seq through which an answer under its Primary
-    /// term showed it holds that Replica's log, its committed Seq when none did: past it, its
-    /// log may part from a new Primary Replica's (clustering design 9.3). It names that Seq as
+    /// term showed the Replica then open here holds that Replica's log; its committed Seq when
+    /// none did, or when that Replica was removed since and the Shard copied anew, as one added
+    /// again in place is, its log ending maybe short of that Seq (`thoth-ng-6xc9.20`): past it,
+    /// its log may part from a new Primary Replica's (clustering design 9.3). It names that Seq as
     /// the one it holds, so the Primary Replica never commits through a Batch it holds
     /// otherwise; it keeps what the answer shows the two hold alike, record for record, cuts
     /// its log back where they part, unless the answer ends first and more follows, commits
@@ -1073,7 +1075,7 @@ impl Coordinator {
         self: Arc<Self>,
         rt: &tokio::runtime::Runtime,
         (id, shard): (Uuid, u32),
-        agreed: &mut Option<(u64, u64)>,
+        agreed: &mut Option<(Weak<ShardHost>, u64, u64)>,
         caught_up: &mut VecDeque<(u64, Instant, u64)>,
     ) -> Result<Option<bool>, String> {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
@@ -1089,6 +1091,13 @@ impl Coordinator {
         let client = client.map_err(|_| "no Primary Replica to ask".to_string())?;
         let replica = || self.service.shard(identity).map_err(|e| e.to_string());
         let open = replica()?;
+        if agreed
+            .as_ref()
+            .is_some_and(|(r, ..)| !Weak::ptr_eq(r, &Arc::downgrade(&open)))
+        {
+            *agreed = None;
+            caught_up.clear();
+        }
         // Its reconcile has not made it a Secondary Replica under the Catalog's Primary term
         // yet: an answer under that one would be refused (CL5).
         let state = open.shard.replica();
@@ -1099,7 +1108,7 @@ impl Coordinator {
         }
         let (durable, committed) = (open.shard.durable_seq(), open.shard.committed_seq());
         let held = match *agreed {
-            Some((term, seq)) if term == state.primary_term && seq <= durable => seq,
+            Some((_, term, seq)) if term == state.primary_term && seq <= durable => seq,
             _ => committed,
         };
         let serves = cannot_lead(c, &open).is_none().then_some(c.version);
@@ -1184,7 +1193,7 @@ impl Coordinator {
                 .map_err(|e| format!("appending the Primary Replica's log: {e}"))?
                 .0;
         }
-        *agreed = Some((current, held));
+        *agreed = Some((Arc::downgrade(&open), current, held));
         if whole && shipped {
             // shortcut: the oldest dropped past 1024, which only shortens being in touch.
             if caught_up.len() >= 1024 {
@@ -1247,7 +1256,8 @@ fn follow_primary(this: Weak<Coordinator>, (id, shard): (Uuid, u32)) {
         .build()
         .expect("a runtime for a Secondary Replica");
     let (mut wait, mut failed) = (FIRST_WAIT, None);
-    // Under which Primary term, and through which Seq, its log is its Primary Replica's.
+    // For which Replica, under which Primary term, and through which Seq, its log is its
+    // Primary Replica's.
     let mut agreed = None;
     // When it sent its recent asks whose whole answers it appended ([`Coordinator::ship_once`]).
     let mut caught_up = VecDeque::new();
