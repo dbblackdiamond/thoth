@@ -3,9 +3,10 @@
 //! of a Replica outside the In-sync set is raised, so compaction may take the log it lacks;
 //! back, it asks for a Seq the log no longer holds as frames, and its Primary Replica has it
 //! added again in place, copied anew from files, between Nodes of one release only. Back within
-//! the limit, it catches up from the log, copying no file. So is one back behind a new Primary
-//! Replica that compacted its log as a Secondary Replica, holding no pin for it
-//! (`thoth-ng-6xc9.151`, the last test, copied from `simulation_replicas.rs`).
+//! the limit, it catches up from the log, copying no file. One cut off, its Node up, and copied
+//! anew while it waits on an ask, asks then for the log past its copy. One back behind a new
+//! Primary Replica that compacted its log as a Secondary Replica, holding no pin for it, is
+//! copied anew too (`thoth-ng-6xc9.151`, the last test, copied from `simulation_replicas.rs`).
 //!
 //! Three Nodes in one process, on one in-memory network, each over its own data directory, and
 //! `articles` on one Shard of two Replicas, as in `replicas.rs`.
@@ -17,11 +18,11 @@ use common::*;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::log::LogError;
-use thoth_server::catalog::{replica_holder, Catalog, Collection, ShardRange};
+use thoth_server::catalog::{replica_holder, Catalog, Collection, MoveStep, ShardRange};
 use thoth_server::config::Config;
 use thoth_server::coordinator::{Coordinator, Stop, REPLICA_PIN_AGE, REPLICA_PIN_HELD_BACK};
 use thoth_server::host::ShardHost;
@@ -345,19 +346,21 @@ fn short_pin_later(config: &mut Config) {
 
 fn no_change(_: &mut Config) {}
 
-/// The Secondary Replica on `secondary` stops, and `articles`' documents `0..20` are written
-/// again and again meanwhile, then `20..30`: its pin, held past [`PIN_TIMEOUT`], is raised, and
-/// compaction takes Seqs it lacks. Where its Node is in `cluster`, stopped.
-fn left_behind(cluster: &mut Cluster, (c, primary, secondary): (&Collection, Uuid, Uuid)) -> usize {
+/// The Secondary Replica on `secondary` is `cut_off` from its Primary Replica, and `articles`'
+/// documents `0..20` are written again and again meanwhile, then `20..30`: its pin, held past
+/// [`PIN_TIMEOUT`], is raised, and compaction takes Seqs it lacks.
+fn left_behind(
+    cluster: &mut Cluster,
+    (c, primary, secondary): (&Collection, Uuid, Uuid),
+    cut_off: impl FnOnce(&mut Cluster),
+) {
     let s = &c.shards[0];
     write(&cluster.nodes[cluster.at(primary)], 0..20);
     let p = replica_on(cluster, primary, c, s);
     holds_alike(&p, &replica_on(cluster, secondary, c, s), 0..20);
     let asks = replica_on(cluster, secondary, c, s).shard.committed_seq() + 1;
-    let b = cluster.at(secondary);
-    cluster.stop(b);
-    // A Node stopping takes its Replicas out of the In-sync sets itself.
-    eventually("the stopped Replica out of the In-sync set", || {
+    cut_off(cluster);
+    eventually("the Replica cut off out of the In-sync set", || {
         cluster.shard().in_sync == BTreeSet::from([primary])
     });
     let held = pin(&p, secondary).unwrap();
@@ -389,7 +392,6 @@ fn left_behind(cluster: &mut Cluster, (c, primary, secondary): (&Collection, Uui
         matches!(shipped, Err(LogError::NotShippable { .. }))
     });
     println!("Seq {asks} not shippable {compacted:?} after the pin's raise");
-    b
 }
 
 /// CL9 bounded (thoth-ng-6xc9.20): a Secondary Replica down past `server.replica_pin_timeout`
@@ -402,7 +404,8 @@ fn a_secondary_replica_down_past_the_pin_timeout_is_copied_anew_once_back_and_en
 ) {
     let mut cluster = Cluster::of(short_pin);
     let (c, primary, secondary) = created(&cluster);
-    let b = left_behind(&mut cluster, (&c, primary, secondary));
+    let b = cluster.at(secondary);
+    left_behind(&mut cluster, (&c, primary, secondary), |c| c.stop(b));
     let taken = taken(&cluster, primary);
     cluster.start(b);
     let started = Instant::now();
@@ -431,6 +434,85 @@ fn a_secondary_replica_down_past_the_pin_timeout_is_copied_anew_once_back_and_en
     holds_alike(&p, &replica_on(&cluster, secondary, &c, s), 0..30);
     write(&cluster.nodes[cluster.at(primary)], 30..35);
     holds_alike(&p, &replica_on(&cluster, secondary, &c, s), 0..35);
+}
+
+/// What a Node does with the asks of Secondary Replicas (`ShipReplica`) as [`asks_to`] gates
+/// them: answers them, loses them unheard, or hears them and holds their answers until it
+/// answers again.
+const ANSWERED: u8 = 0;
+const LOST: u8 = 1;
+const HELD: u8 = 2;
+
+/// The gate of the asks the Node of id `to` hears ([`ANSWERED`] first).
+fn asks_to(cluster: &Cluster, to: Uuid) -> Arc<AtomicU8> {
+    let gate = Arc::new(AtomicU8::new(ANSWERED));
+    let gated = Arc::clone(&gate);
+    let address = cluster.nodes[cluster.at(to)].address();
+    cluster.network.wrap(&address, move |inner| -> Handler {
+        Arc::new(move |request: Vec<u8>| {
+            let gate = Arc::clone(&gated);
+            match gate.load(Ordering::SeqCst) {
+                _ if call_name(&request).as_deref() != Some("ShipReplica") => inner(request),
+                // An answer the asker cannot read, as a call that failed.
+                LOST => Box::pin(async { Vec::new() }),
+                HELD => {
+                    let answer = inner(request);
+                    Box::pin(async move {
+                        let answer = answer.await;
+                        while gate.load(Ordering::SeqCst) == HELD {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        answer
+                    })
+                }
+                _ => inner(request),
+            }
+        })
+    });
+    gate
+}
+
+/// A Secondary Replica cut off from its Primary Replica, its Node up, past
+/// `server.replica_pin_timeout`, is added again while the thread following its Primary Replica
+/// waits on an ask: its Replica is removed and copied anew in the meantime, as on a host fast
+/// enough to copy it between two asks (thoth-ng-6xc9.20). What that thread agreed with its
+/// Primary Replica held of the Replica removed, not of the copy: it asks for the log past what
+/// the copy holds, and the copy enters the In-sync set.
+#[test]
+fn a_secondary_replica_added_again_while_waiting_on_an_ask_asks_for_the_log_past_its_copy() {
+    let mut cluster = Cluster::of(short_pin);
+    let (c, primary, secondary) = created(&cluster);
+    let asks = asks_to(&cluster, primary);
+    // Its Primary Replica hears from it no more: a write leaves it behind.
+    let lost = |cluster: &mut Cluster| {
+        asks.store(LOST, Ordering::SeqCst);
+        write(&cluster.nodes[cluster.at(primary)], 0..1);
+    };
+    left_behind(&mut cluster, (&c, primary, secondary), lost);
+    asks.store(HELD, Ordering::SeqCst);
+    let started = Instant::now();
+    eventually_within(MOVE_WAIT, "added again, its copy made", || {
+        let s = cluster.shard();
+        let m = s.moving.as_ref().filter(|m| m.destination == secondary);
+        m.is_some_and(|m| m.adds && m.step == MoveStep::CatchUp)
+    });
+    println!(
+        "added again and copied {:?} after its ask",
+        started.elapsed()
+    );
+    asks.store(ANSWERED, Ordering::SeqCst);
+    let started = Instant::now();
+    eventually("in the In-sync set", || {
+        let s = cluster.shard();
+        s.in_sync.contains(&secondary) && s.moving.is_none()
+    });
+    println!(
+        "in sync {:?} after its asks were answered",
+        started.elapsed()
+    );
+    let s = &c.shards[0];
+    let p = replica_on(&cluster, primary, &c, s);
+    holds_alike(&p, &replica_on(&cluster, secondary, &c, s), 0..30);
 }
 
 /// A Secondary Replica back within `server.replica_pin_timeout` catches up from the log its
@@ -499,7 +581,8 @@ fn a_secondary_replica_back_within_the_pin_timeout_catches_up_from_the_log_copyi
 fn a_replica_to_copy_anew_waits_while_its_node_runs_another_release_than_its_primary_replica_s() {
     let mut cluster = Cluster::of(short_pin);
     let (c, primary, secondary) = created(&cluster);
-    let b = left_behind(&mut cluster, (&c, primary, secondary));
+    let b = cluster.at(secondary);
+    left_behind(&mut cluster, (&c, primary, secondary), |c| c.stop(b));
     let taken = taken(&cluster, primary);
     cluster.start_with(b, short_pin_later);
     eventually("the later release recorded", || {
