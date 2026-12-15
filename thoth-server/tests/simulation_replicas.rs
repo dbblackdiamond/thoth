@@ -2740,7 +2740,8 @@ mod stacks {
         let stat = stat.map_err(|_| "gone".to_string())?;
         // The state follows the name, in parentheses, which may hold anything.
         let state = stat.rsplit_once(") ").and_then(|(_, s)| s.chars().next());
-        if state != Some('S') {
+        // Asleep, or in an uninterruptible wait, the disk's: either way out of the allocator.
+        if !matches!(state, Some('S' | 'D')) {
             return Err(format!("in state {state:?}, not signalled"));
         }
         let pid = unsafe { libc::getpid() };
