@@ -2,8 +2,8 @@
 //! (`thoth-ng-6xc9.13`, clustering design section 9). Four Nodes in one process, on one in-memory
 //! network, each over its own data directory through a `FaultFs`; two Collections of two Shards,
 //! `pairs` of `replicas` 2 and `trios` of `replicas` 3, its `min_in_sync` 1 or 2 by the seed.
-//! Clients, each on keys of its own, write, delete and get through random Nodes, a write with no
-//! answer sent once more through another Node under its Op id, while the main thread draws a step
+//! Clients, each on keys of its own, write, delete, get and search through random Nodes, a write
+//! with no answer sent once more through another Node under its Op id, while the main thread draws a step
 //! every few hundred milliseconds from the seed ([`Sim::step`] lists them and their weights):
 //! partitions both ways and one way, a Node cut off, a voter cut off (the Leader, one time in
 //! three) and the voters cut off from each other (no Leader), lost and delayed messages, a Node
@@ -33,6 +33,19 @@
 //! 5. At the end each Shard's Replicas hold one committed log end and read alike, key by key;
 //!    each Node hosts exactly the Replicas the Catalog places on it, as the role and Primary term
 //!    it names, and holds no retention pin but a Primary Replica's for each Secondary Replica.
+//! 6. A search returns what its own answer allows (CL6, CL13, RT2; [`judge`]): text, filter,
+//!    vector and hybrid queries, some `allow_partial`, each matching every document of the
+//!    searching client's in its Collection, or every document, for more hits than there are
+//!    Revisions, so no ranking hides one. Judged from each Shard's `freshness` alone: no hit past
+//!    what it indexed or committed, none a later write of its key killed (a delete through its
+//!    `visibility_seq`, a put through that and its `indexed_seq`, VG2), each hit a value written
+//!    to its key at the Seq it was acknowledged at, and each of the client's keys whose last
+//!    write is a put acknowledged at a Seq it indexed returned; whole unless `partial` says
+//!    otherwise. And no Shard not flagged
+//!    `failover` misses a write acknowledged more than [`IN_TOUCH`] before the search was sent,
+//!    the bound of a Secondary Replica in touch. The runs of `failover` answers per Shard and
+//!    the ages of the writes missed are reported. At the end a search through every Node finds
+//!    each key as the gets read it.
 //!
 //! The failure timeouts are shortened together, as `tests/replicas_crash.rs` shortens them
 //! ([`tune`]), and the Canonical log is not compacted unless `THOTH_SIM_COMPACTION=1`
@@ -75,6 +88,28 @@ const COLLECTIONS_SIM: [(&str, u32); 2] = [("pairs", 2), ("trios", 3)];
 const SEEDS: [u64; 2] = [3, 4];
 /// The main thread's steps in each run, by default.
 const STEPS: u64 = 60;
+/// The search kinds ([`query`]).
+const KINDS: [&str; 8] = [
+    "owner",
+    "every",
+    "text",
+    "text+owner",
+    "vector",
+    "vector+owner",
+    "hybrid",
+    "hybrid+owner",
+];
+/// Each search's `top_k`: past the Revisions a Collection holds, so no ranking hides a hit.
+const TOP_K: usize = 1000;
+/// How long a write may stay uncommitted on a Shard read by a search not flagged `failover`:
+/// a Secondary Replica serves one unflagged only while in touch with its Primary Replica, so
+/// it sent an ask that one answered within `server.replica_lag_timeout` (3 s, [`tune`]) of the
+/// search, whose answer committed every write acknowledged before; and a margin of 2 s.
+const IN_TOUCH: Duration = Duration::from_secs(5);
+/// Answers flagged `failover` this close together are one run of them.
+const FAILOVER_GAP: Duration = Duration::from_secs(3);
+/// The owner's budget for a run of searches answered `failover`.
+const FAILOVER_BUDGET: Duration = Duration::from_secs(10);
 
 /// The settings of every Node: the least `server.primary_replica_timeout` (3 s), a 1 s lease
 /// under 200 ms of drift, a 3 s lag timeout, and a 5 s request deadline, so that a write held
@@ -185,13 +220,214 @@ impl Model {
     }
 }
 
-/// An acknowledged write: its Op id and request.
+/// An acknowledged write: its Op id and request, and when its answer came.
 #[derive(Debug, Clone)]
 struct Acked {
     op: String,
     method: &'static str,
     pk: String,
     body: String,
+    at: Instant,
+}
+
+/// A write as its client sent it, for the searches (check 6).
+#[derive(Debug, Clone, Default)]
+struct Sent {
+    value: Val,
+    /// Its Shard and Seq once acknowledged, and when.
+    acked: Option<(u32, u64, Instant)>,
+    /// Its Shard and Seq as a search found it, not acknowledged then.
+    found: Option<(u32, u64)>,
+}
+
+impl Sent {
+    /// Its Shard and Seq, if known.
+    fn seq(&self) -> Option<(u32, u64)> {
+        self.acked
+            .map(|(shard, seq, _)| (shard, seq))
+            .or(self.found)
+    }
+}
+
+/// Every write sent, by key in its client's order, and the write of each value: each value is
+/// written once.
+#[derive(Default)]
+struct Writes {
+    keys: BTreeMap<(usize, String), Vec<Sent>>,
+    values: BTreeMap<u64, ((usize, String), usize)>,
+}
+
+impl Writes {
+    /// A write about to be sent: its place among its key's.
+    fn send(&mut self, key: &(usize, String), value: Val) -> usize {
+        let sent = self.keys.entry(key.clone()).or_default();
+        sent.push(Sent {
+            value,
+            ..Sent::default()
+        });
+        if let Some(v) = value {
+            self.values.insert(v, (key.clone(), sent.len() - 1));
+        }
+        sent.len() - 1
+    }
+
+    /// Write `w` of `key` acknowledged at `(shard, seq)`: what is wrong if a search found it
+    /// elsewhere.
+    fn acknowledged(
+        &mut self,
+        key: &(usize, String),
+        w: usize,
+        at: (u32, u64),
+        when: Instant,
+    ) -> Option<String> {
+        let sent = &mut self.keys.get_mut(key)?[w];
+        sent.acked = Some((at.0, at.1, when));
+        let found = sent.found.filter(|f| *f != at)?;
+        Some(format!(
+            "{key:?}'s write of {:?} acknowledged at Shard {} Seq {}, a search found it at Shard {} Seq {}",
+            sent.value, at.0, at.1, found.0, found.1
+        ))
+    }
+
+    /// What is wrong with hit `h` of Collection `at`, whose Shard's part of the answer is `f`:
+    /// past what that Shard indexed or committed (CL6); not a value written to its key, or not
+    /// at the Seq its write was acknowledged or found at; a Revision a write of its key at a
+    /// later Seq killed, a delete through `f`'s visibility Seq, a put through it and its
+    /// indexed Seq; or a write applied after a later write of its key was acknowledged at a
+    /// lower Seq, which [`Model`] forbids a get too.
+    fn judge_hit(&mut self, at: usize, h: &Hit, f: Fresh) -> Result<(), String> {
+        if h.seq > f.indexed || h.seq > f.committed {
+            return Err(format!(
+                "past what its Shard indexed ({}) or committed ({})",
+                f.indexed, f.committed
+            ));
+        }
+        let Some(v) = h.year else {
+            return Err("with no year".into());
+        };
+        let Some((key, w)) = self.values.get(&v).cloned() else {
+            return Err("a value never written".into());
+        };
+        if key != (at, h.pk.clone()) {
+            return Err(format!("a value written to {}", key.1));
+        }
+        let sent = self.keys.get_mut(&key).expect("each value's key is listed");
+        match sent[w].seq() {
+            Some(known) if known != (h.shard, h.seq) => {
+                let how = if sent[w].acked.is_some() {
+                    "acknowledged"
+                } else {
+                    "found"
+                };
+                return Err(format!(
+                    "its write {how} at Shard {} Seq {}",
+                    known.0, known.1
+                ));
+            }
+            Some(_) => {}
+            None => sent[w].found = Some((h.shard, h.seq)),
+        }
+        for (i, o) in sent.iter().enumerate() {
+            let Some((_, q)) = o.seq() else {
+                continue;
+            };
+            // A delete excludes the Revisions before it once consumed, a put once the Segments
+            // cover it too, so a key never drops out while its new Revision is unindexed (VG2).
+            let put = o.value.is_some();
+            if h.seq < q && q <= f.visibility && (!put || q <= f.indexed) {
+                return Err(format!(
+                    "killed by its write of {:?} at Seq {q}, through the visibility Seq {}{}",
+                    o.value,
+                    f.visibility,
+                    match put {
+                        true => format!(" and the indexed Seq {}", f.indexed),
+                        false => String::new(),
+                    }
+                ));
+            }
+            if i > w && o.acked.is_some() && q < h.seq {
+                return Err(format!(
+                    "applied after its later write of {:?}, acknowledged at Seq {q}",
+                    o.value
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One hit as a search answers it.
+#[derive(Debug)]
+struct Hit {
+    pk: String,
+    shard: u32,
+    seq: u64,
+    year: Option<u64>,
+}
+
+/// One Shard's `freshness` in a search's answer.
+#[derive(Debug, Clone, Copy)]
+struct Fresh {
+    indexed: u64,
+    committed: u64,
+    visibility: u64,
+    failover: bool,
+}
+
+/// What the searches saw over a run (check 6).
+#[derive(Default)]
+struct Searches {
+    /// Answers judged, and the keys they had to return.
+    judged: u64,
+    held: u64,
+    /// By whether the Shard was flagged `failover`: the age, when the search was sent, of the
+    /// oldest acknowledged write a Shard's part had not committed, then of the oldest it had
+    /// committed but not indexed, the most over the run.
+    uncommitted: [Duration; 2],
+    unindexed: [Duration; 2],
+    /// By Collection and Shard, each run of answers flagged `failover`: when the first and the
+    /// last came, and how many.
+    failovers: BTreeMap<(usize, u32), Vec<(Instant, Instant, u64)>>,
+}
+
+impl Searches {
+    /// The run's searches, for its summary: the runs of `failover` answers against
+    /// [`FAILOVER_BUDGET`].
+    fn text(&self) -> String {
+        let s = |d: Duration| format!("{:.1} s", d.as_secs_f64());
+        let mut text = format!(
+            "{} answers judged, {} keys held to be returned; oldest write missed uncommitted {} unflagged, {} flagged; committed, not indexed {} unflagged, {} flagged",
+            self.judged,
+            self.held,
+            s(self.uncommitted[0]),
+            s(self.uncommitted[1]),
+            s(self.unindexed[0]),
+            s(self.unindexed[1]),
+        );
+        for ((at, shard), runs) in &self.failovers {
+            let longest = runs
+                .iter()
+                .map(|(a, b, _)| *b - *a)
+                .max()
+                .unwrap_or_default();
+            let answers: u64 = runs.iter().map(|r| r.2).sum();
+            let past = runs
+                .iter()
+                .filter(|(a, b, _)| *b - *a > FAILOVER_BUDGET)
+                .count();
+            text += &format!(
+                "; {} Shard {shard} answered `failover` {answers} times in {} runs, the longest {}{}",
+                COLLECTIONS_SIM[*at].0,
+                runs.len(),
+                s(longest),
+                match past {
+                    0 => String::new(),
+                    n => format!(", {n} past the {} budget", s(FAILOVER_BUDGET)),
+                }
+            );
+        }
+        text
+    }
 }
 
 /// What the clients and the main thread share.
@@ -208,7 +444,11 @@ struct Shared {
     ids: Vec<Uuid>,
     /// The Collections' ids, in the order of [`COLLECTIONS_SIM`].
     collections: Vec<Uuid>,
+    /// The Collections as created, whose Shards' hash ranges never change.
+    created: Vec<Collection>,
     model: Mutex<Model>,
+    writes: Mutex<Writes>,
+    searches: Mutex<Searches>,
     /// When the main thread's step began, and its number.
     stepping: Mutex<(Instant, u64)>,
     /// Each Node's disk holding a Shard's writes: its hold, a number of its own, or 0.
@@ -253,6 +493,12 @@ impl Shared {
     fn up(&self) -> Vec<usize> {
         let nodes = lock(&self.nodes);
         (0..NODES).filter(|n| nodes[*n].is_some()).collect()
+    }
+
+    /// The Shard id of key `pk` of Collection `at`.
+    fn shard_of(&self, at: usize, pk: &str) -> u32 {
+        let c = &self.created[at];
+        c.shards[c.shard_of(pk.as_bytes())].shard_id
     }
 
     /// The Node whose id is `id`.
@@ -373,7 +619,41 @@ fn said(status: StatusCode, answer: &Value) -> String {
     }
 }
 
-/// A client: writes, deletes and gets of its own keys, one at a time, through random Nodes up.
+/// A document of client `c`'s key `k`, holding `year`: its `owner` and `tag` say whose it is,
+/// and its vector which key, so a search can ask for every document of a client's.
+fn body(c: usize, k: u64, year: u64) -> String {
+    let fields = json!({ "year": year, "owner": format!("c{c}"), "tag": format!("doc c{c} k{k}") });
+    let vectors = json!({ "embedding": [c as f64, k as f64, 1.0, 1.0] });
+    json!({ "fields": fields, "vectors": vectors }).to_string()
+}
+
+/// A search of kind `KINDS[kind]` by client `c`, near its key `k`: each matches every document
+/// of the client's ([`body`]), or every document of the Collection.
+fn query(kind: usize, c: usize, k: u64) -> Value {
+    let owner = json!({ "eq": { "field": "owner", "value": format!("c{c}") } });
+    let near = json!({ "field": "embedding", "values": [c as f64, k as f64, 1.0, 1.0] });
+    let mine = json!({ "query": format!("c{c}") });
+    let mut query = match KINDS[kind] {
+        "owner" => json!({ "filter": owner }),
+        "every" => json!({ "filter": { "range": { "field": "year", "gte": 0 } } }),
+        "text" => json!({ "text": mine }),
+        "text+owner" => json!({ "text": { "query": "doc" }, "filter": owner }),
+        "vector" => json!({ "vector": near }),
+        "vector+owner" => json!({ "vector": near, "filter": owner }),
+        "hybrid" => json!({ "text": mine, "vector": near }),
+        _ => json!({ "text": { "query": "doc" }, "vector": near, "filter": owner }),
+    };
+    query["top_k"] = json!(TOP_K);
+    query
+}
+
+/// Whether a search of kind `KINDS[kind]` matches only its client's documents.
+fn owned(kind: usize) -> bool {
+    !matches!(KINDS[kind], "every" | "vector" | "hybrid")
+}
+
+/// A client: writes, deletes, gets and searches of its own keys, one at a time, through random
+/// Nodes up.
 fn client(shared: Arc<Shared>, c: usize) {
     let rt = runtime();
     let mut rng = Rng::new(shared.seed.wrapping_mul(7919) + c as u64 + 1);
@@ -382,7 +662,8 @@ fn client(shared: Arc<Shared>, c: usize) {
     while !shared.done.load(Ordering::SeqCst) {
         let at = rng.below(COLLECTIONS_SIM.len() as u64) as usize;
         let name = COLLECTIONS_SIM[at].0;
-        let pk = format!("c{c}-k{}", rng.below(KEYS));
+        let k = rng.below(KEYS);
+        let pk = format!("c{c}-k{k}");
         let key = (at, pk.clone());
         let up = shared.up();
         if up.is_empty() {
@@ -399,9 +680,10 @@ fn client(shared: Arc<Shared>, c: usize) {
             let delete = roll < 8;
             let value = (!delete).then(|| shared.values.fetch_add(1, Ordering::SeqCst) + 1);
             let (method, body) = match value {
-                Some(v) => ("PUT", json!({ "fields": { "year": v } }).to_string()),
+                Some(v) => ("PUT", body(c, k, v)),
                 None => ("DELETE", String::new()),
             };
+            let w = lock(&shared.writes).send(&key, value);
             let mut tries = vec![first];
             if rng.below(2) == 0 && up.len() > 1 {
                 let other = up[rng.below(up.len() as u64) as usize];
@@ -423,27 +705,32 @@ fn client(shared: Arc<Shared>, c: usize) {
                 );
                 shared.count(format!("{method} {what}"));
                 if status == StatusCode::OK {
-                    acked = Some(answer);
+                    acked = Some((answer, Instant::now()));
                     break;
                 }
             }
             let mut model = lock(&shared.model);
-            let Some(answer) = acked else {
+            let Some((answer, when)) = acked else {
                 model.unanswered(key, value);
                 continue;
             };
-            model.acknowledged(key, value);
+            model.acknowledged(key.clone(), value);
             drop(model);
             let (shard, seq) = (answer["shard"].as_u64(), answer["seq"].as_u64());
             let (Some(shard), Some(seq)) = (shard, seq) else {
                 shared.violate(format!("{op} acknowledged as {answer}"));
                 continue;
             };
+            let wrong = lock(&shared.writes).acknowledged(&key, w, (shard as u32, seq), when);
+            if let Some(wrong) = wrong {
+                shared.violate(wrong);
+            }
             let acked = Acked {
                 op: op.clone(),
                 method,
                 pk,
                 body,
+                at: when,
             };
             let other = lock(&shared.acks).insert((at, shard, seq), acked);
             if let Some(other) = other.filter(|o| o.op != op) {
@@ -452,6 +739,10 @@ fn client(shared: Arc<Shared>, c: usize) {
                     other.op
                 ));
             }
+        } else if roll >= 80 {
+            let kind = rng.below(KINDS.len() as u64) as usize;
+            let partial = rng.below(4) == 0;
+            search(&shared, &rt, (c, first), (at, kind, k), partial);
         } else {
             let Some(node) = shared.node(first) else {
                 continue;
@@ -495,6 +786,290 @@ fn client(shared: Arc<Shared>, c: usize) {
         }
         std::thread::sleep(Duration::from_millis(rng.below(20)));
     }
+}
+
+/// Client `c`'s search of kind `KINDS[kind]` of Collection `at` through Node `first`, near its
+/// key `k`, `allow_partial` if `partial`, judged by [`judge`]. An answer other than 200 says
+/// nothing: a 503 naming a failover is counted apart.
+fn search(
+    shared: &Shared,
+    rt: &tokio::runtime::Runtime,
+    (c, first): (usize, usize),
+    (at, kind, k): (usize, usize, u64),
+    partial: bool,
+) {
+    let Some(node) = shared.node(first) else {
+        return;
+    };
+    let name = COLLECTIONS_SIM[at].0;
+    let mut body = query(kind, c, k);
+    if partial {
+        body["allow_partial"] = json!(true);
+    }
+    let to = format!("{COLLECTIONS}/{name}/search");
+    let asked = Instant::now();
+    let target = ("POST", to.as_str(), &[][..], body.to_string());
+    let (status, answer) = request(
+        shared,
+        rt,
+        &node.api,
+        (target.0, target.1, target.2, &target.3),
+    );
+    let what = said(status, &answer);
+    shared.count(format!("SEARCH {what}"));
+    if status == StatusCode::OK {
+        judge(
+            shared,
+            (at, Some(c)),
+            (kind, partial),
+            (asked, first),
+            &answer,
+        );
+        return;
+    }
+    let message = answer["error"]["message"].as_str().unwrap_or_default();
+    let failover = status == StatusCode::SERVICE_UNAVAILABLE && message.contains("failover");
+    if failover {
+        shared.count(format!("SEARCH {what} naming a failover"));
+    }
+    shared.note(
+        &format!("c{c}"),
+        format!(
+            "SEARCH {name} {} via n{first}: {what} {message}",
+            KINDS[kind]
+        ),
+    );
+}
+
+/// Check 6 on `answer`, to a search of Collection `at` of kind `KINDS[kind]`, `allow_partial`
+/// if `partial`, sent at `asked` through Node `via` by client `c`, or by none at the end, every
+/// key then its own: what is wrong is a violation. Returns its hits.
+///
+/// What a search may return comes from the answer's own `freshness`, per Shard: its Segments
+/// index Seqs through `indexed_seq`, it had committed through `committed_seq`, and its
+/// visibility generation excludes what mutations through `visibility_seq` killed, a put's
+/// victims once the Segments cover the put too (VG2). So a hit is a Revision of a committed,
+/// indexed Seq, never one so killed ([`Writes::judge_hit`]); and a key whose last write, acknowledged, is
+/// a put at an indexed Seq is returned, being live, unless the hits fill `top_k` or the answer
+/// is `incomplete`. Only the client's own keys are held to be returned: no write of theirs is
+/// in flight while it searches. Not judged, as the answer does not say it: which Replica
+/// answered, what it holds durably beyond what it committed, and whether a Shard was read
+/// `lagging`, past its freshness target. So the time a Shard may miss an acknowledged write is
+/// bounded only where the answer shows it: unflagged, by [`IN_TOUCH`]; flagged `failover`, or
+/// committed and not yet indexed, the ages are reported, not judged.
+fn judge(
+    shared: &Shared,
+    (at, c): (usize, Option<usize>),
+    (kind, partial): (usize, bool),
+    (asked, via): (Instant, usize),
+    answer: &Value,
+) -> Vec<Hit> {
+    let name = COLLECTIONS_SIM[at].0;
+    let mut wrong = Vec::new();
+    let mut fresh = BTreeMap::new();
+    for f in answer["freshness"].as_array().into_iter().flatten() {
+        let n = |k: &str| f[k].as_u64();
+        let read = (
+            n("shard"),
+            n("indexed_seq"),
+            n("committed_seq"),
+            n("visibility_seq"),
+        );
+        let (Some(shard), Some(indexed), Some(committed), Some(visibility)) = read else {
+            wrong.push(format!("freshness {f}"));
+            continue;
+        };
+        if indexed > committed || visibility > committed {
+            wrong.push(format!(
+                "Shard {shard} indexed through {indexed} and visible through {visibility}, past its committed Seq {committed} (CL6)"
+            ));
+        }
+        let failover = f["failover"].as_bool().unwrap_or(false);
+        let part = Fresh {
+            indexed,
+            committed,
+            visibility,
+            failover,
+        };
+        if fresh.insert(shard as u32, part).is_some() {
+            wrong.push(format!("Shard {shard} twice in freshness"));
+        }
+    }
+    // Whole, or labelled partial with the Shards that answered (RT2).
+    let shards: BTreeSet<u32> = shared.created[at]
+        .shards
+        .iter()
+        .map(|s| s.shard_id)
+        .collect();
+    let answered: BTreeSet<u32> = fresh.keys().copied().collect();
+    let labelled = (
+        answer["partial"].as_bool(),
+        answer["coverage"]["shards_answered"].as_u64(),
+        answer["coverage"]["shards_total"].as_u64(),
+    );
+    let expected = match partial {
+        false => (None, None, None),
+        true => (
+            Some(answered.len() < shards.len()),
+            Some(answered.len() as u64),
+            Some(shards.len() as u64),
+        ),
+    };
+    let whole = partial || answered == shards;
+    if !whole || labelled != expected || answered.is_empty() || !answered.is_subset(&shards) {
+        wrong.push(format!(
+            "answered for Shards {answered:?} of {shards:?}, partial and coverage {labelled:?}"
+        ));
+    }
+    let mut hits = Vec::new();
+    for h in answer["hits"].as_array().into_iter().flatten() {
+        let read = (h["pk"].as_str(), h["shard"].as_u64(), h["seq"].as_u64());
+        let (Some(pk), Some(shard), Some(seq)) = read else {
+            wrong.push(format!("hit {h}"));
+            continue;
+        };
+        let year = h["fields"]["year"].as_u64();
+        let (pk, shard) = (pk.to_string(), shard as u32);
+        hits.push(Hit {
+            pk,
+            shard,
+            seq,
+            year,
+        });
+    }
+    let mine = c.map(|c| format!("c{c}-"));
+    let mut writes = lock(&shared.writes);
+    let mut seen = BTreeSet::new();
+    for h in &hits {
+        let judged = if !seen.insert((&h.pk, h.seq)) {
+            Err("returned twice".to_string())
+        } else if owned(kind) && mine.as_ref().is_some_and(|m| !h.pk.starts_with(m)) {
+            Err("another client's, which the query does not match".to_string())
+        } else if h.shard != shared.shard_of(at, &h.pk) {
+            Err(format!(
+                "not its key's Shard {}",
+                shared.shard_of(at, &h.pk)
+            ))
+        } else if let Some(f) = fresh.get(&h.shard) {
+            writes.judge_hit(at, h, *f)
+        } else {
+            Err("of a Shard its freshness does not list".to_string())
+        };
+        if let Err(why) = judged {
+            let (pk, shard, seq, year) = (&h.pk, h.shard, h.seq, h.year);
+            wrong.push(format!(
+                "hit {pk} at Shard {shard} Seq {seq} = {year:?}: {why}"
+            ));
+        }
+    }
+    // Each of the client's keys whose last write is a put acknowledged at a Seq its Shard
+    // indexed is returned (CL6): it is live, and its Revision is in the Segments read.
+    let mut held = 0;
+    if hits.len() < TOP_K && answer["incomplete"].as_bool() == Some(false) {
+        for ((a, pk), sent) in &writes.keys {
+            if *a != at || mine.as_ref().is_some_and(|m| !pk.starts_with(m)) {
+                continue;
+            }
+            let Some(Sent {
+                value: Some(v),
+                acked: Some((shard, seq, when)),
+                ..
+            }) = sent.last()
+            else {
+                continue;
+            };
+            let Some(f) = fresh.get(shard).filter(|f| *seq <= f.indexed) else {
+                continue;
+            };
+            held += 1;
+            if !hits.iter().any(|h| h.pk == *pk && h.seq == *seq) {
+                let age = asked.saturating_duration_since(*when).as_secs_f64();
+                wrong.push(format!(
+                    "{pk} = {v}, acknowledged at Shard {shard} Seq {seq} {age:.3} s before the search, indexed through {}, not returned",
+                    f.indexed
+                ));
+            }
+        }
+    }
+    drop(writes);
+    // The oldest acknowledged write each Shard's part had not committed, then had committed
+    // but not indexed: unflagged, a write missed past `IN_TOUCH` (CL13, RT2).
+    let mut ages = Vec::new();
+    let acks = lock(&shared.acks);
+    let oldest = |shard: u32, from: u64, to: u64| {
+        let range = (at, shard as u64, from)..=(at, shard as u64, to);
+        let acked = (from <= to)
+            .then(|| acks.range(range))
+            .into_iter()
+            .flatten();
+        let before = acked.filter(|(_, a)| a.at < asked);
+        before.map(|(k, a)| (asked - a.at, k.2)).max()
+    };
+    for (&shard, f) in &fresh {
+        let uncommitted = oldest(shard, f.committed.saturating_add(1), u64::MAX);
+        let unindexed = oldest(shard, f.indexed + 1, f.committed);
+        if let Some((age, seq)) = uncommitted.filter(|(age, _)| !f.failover && *age > IN_TOUCH) {
+            wrong.push(format!(
+                "Shard {shard}, not flagged failover, committed through {}, missed the write at Seq {seq} acknowledged {:.3} s before the search was sent: past the {IN_TOUCH:?} a Secondary Replica in touch may miss one (CL13, RT2)",
+                f.committed,
+                age.as_secs_f64()
+            ));
+        }
+        ages.push((shard, *f, uncommitted, unindexed));
+    }
+    drop(acks);
+    let mut searches = lock(&shared.searches);
+    searches.judged += 1;
+    searches.held += held;
+    for (_, f, uncommitted, unindexed) in &ages {
+        let most = |was: Duration, age: Option<(Duration, u64)>| age.map_or(was, |a| was.max(a.0));
+        let flagged = f.failover as usize;
+        searches.uncommitted[flagged] = most(searches.uncommitted[flagged], *uncommitted);
+        searches.unindexed[flagged] = most(searches.unindexed[flagged], *unindexed);
+    }
+    let now = Instant::now();
+    for (&shard, _) in fresh.iter().filter(|(_, f)| f.failover) {
+        let runs = searches.failovers.entry((at, shard)).or_default();
+        match runs.last_mut() {
+            Some(run) if now.saturating_duration_since(run.1) <= FAILOVER_GAP => {
+                run.1 = run.1.max(now);
+                run.2 += 1;
+            }
+            _ => runs.push((now, now, 1)),
+        }
+    }
+    drop(searches);
+    let parts: Vec<String> = (ages.iter())
+        .map(|(s, f, uncommitted, unindexed)| {
+            let flag = if f.failover { " failover" } else { "" };
+            let age = |what: &str, age: &Option<(Duration, u64)>| match age {
+                Some((age, seq)) => {
+                    format!(", {what} Seq {seq} acked {:.1} s before", age.as_secs_f64())
+                }
+                None => String::new(),
+            };
+            let (c, i) = (age("uncommitted", uncommitted), age("unindexed", unindexed));
+            format!(
+                "{s}: {}/{}/{}{flag}{c}{i}",
+                f.indexed, f.committed, f.visibility
+            )
+        })
+        .collect();
+    let who = c.map_or("main".to_string(), |c| format!("c{c}"));
+    let partially = if partial { " partial" } else { "" };
+    let what = format!("SEARCH {name} {}{partially} via n{via}", KINDS[kind]);
+    shared.note(
+        &who,
+        format!(
+            "{what}: {} hits, {held} held; indexed/committed/visible {}",
+            hits.len(),
+            parts.join(", ")
+        ),
+    );
+    for w in wrong {
+        shared.violate(format!("{what}: {w}"));
+    }
+    hits
 }
 
 /// What the sampler saw over the run.
@@ -739,9 +1314,15 @@ impl Sim {
         let mut collections = Vec::new();
         for (name, replicas) in COLLECTIONS_SIM {
             let min = if replicas == 3 { trio_min } else { 1 };
+            let fields = json!({
+                "year": { "filter": true },
+                "owner": { "filter": true },
+                "tag": { "text": {} },
+                "embedding": { "vector": { "dims": 4, "metric": "l2" } }
+            });
             let decl = json!({
                 "name": name, "shards": 2, "replicas": replicas, "min_in_sync": min,
-                "fields": { "year": {} }
+                "fields": fields
             });
             let start = Instant::now();
             loop {
@@ -758,11 +1339,11 @@ impl Sim {
                 std::thread::sleep(Duration::from_millis(50));
             }
             let start = Instant::now();
-            let id = loop {
+            let c = loop {
                 let catalog = nodes[0].coordinator.catalog();
                 let c = catalog.collection(1, name).unwrap();
                 if c.shards.iter().all(|s| s.in_sync == s.placement) {
-                    break c.id;
+                    break c.clone();
                 }
                 assert!(
                     start.elapsed() < Duration::from_secs(120),
@@ -770,7 +1351,7 @@ impl Sim {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             };
-            collections.push(id);
+            collections.push(c);
         }
         let ids = nodes.iter().map(|n| n.coordinator.node_id()).collect();
         let shared = Arc::new(Shared {
@@ -782,8 +1363,11 @@ impl Sim {
             nodes: Mutex::new(nodes.into_iter().map(Some).collect()),
             faults: Mutex::new(faults),
             ids,
-            collections,
+            collections: collections.iter().map(|c| c.id).collect(),
+            created: collections,
             model: Mutex::default(),
+            writes: Mutex::default(),
+            searches: Mutex::default(),
             acks: Mutex::default(),
             holds: Mutex::new(vec![0; NODES]),
             stepping: Mutex::new((Instant::now(), 0)),
@@ -1265,7 +1849,7 @@ impl Sim {
         }
     }
 
-    /// The run's end: the clients stop, every Node is up and reached, and checks 1, 4 and 5.
+    /// The run's end: the clients stop, every Node is up and reached, and checks 1, 4, 5 and 6.
     fn finish(&mut self) -> Seen {
         self.shared.done.store(true, Ordering::SeqCst);
         for c in self.clients.drain(..) {
@@ -1321,14 +1905,66 @@ impl Sim {
                 }
             }
         }
-        self.read_through_every_node();
+        let read = self.read_through_every_node();
+        self.searched_through_every_node(&read);
         self.replicas_alike(&catalog);
         self.sent_again();
         seen
     }
 
-    /// Check 1 at the end: every key reads what the model allows through every Node.
-    fn read_through_every_node(&mut self) {
+    /// Check 6 at the end: through every Node, a search of every document finds, once the
+    /// Shards have indexed and consumed what they hold, each key's document as the gets `read`
+    /// it, once, and nothing else; each answer judged as the clients' are.
+    fn searched_through_every_node(&mut self, read: &BTreeMap<(usize, String), Val>) {
+        let every = KINDS.iter().position(|k| *k == "every").unwrap();
+        for (at, (name, _)) in COLLECTIONS_SIM.iter().enumerate() {
+            let expected: BTreeMap<&str, u64> = (read.iter())
+                .filter(|((a, _), _)| *a == at)
+                .filter_map(|((_, pk), v)| Some((pk.as_str(), (*v)?)))
+                .collect();
+            let to = format!("{COLLECTIONS}/{name}/search");
+            let body = query(every, 0, 0).to_string();
+            for n in 0..NODES {
+                let node = self.shared.node(n).unwrap();
+                let began = Instant::now();
+                loop {
+                    let asked = Instant::now();
+                    let target = ("POST", to.as_str(), &[][..], body.as_str());
+                    let (status, answer) = request(&self.shared, &self.rt, &node.api, target);
+                    let hits = match status {
+                        StatusCode::OK => {
+                            let by = (at, None);
+                            judge(&self.shared, by, (every, false), (asked, n), &answer)
+                        }
+                        _ => Vec::new(),
+                    };
+                    let found: BTreeMap<&str, u64> = (hits.iter())
+                        .filter_map(|h| Some((h.pk.as_str(), h.year?)))
+                        .collect();
+                    if status == StatusCode::OK && hits.len() == expected.len() && found == expected
+                    {
+                        break;
+                    }
+                    if began.elapsed() > Duration::from_secs(60) {
+                        self.shared.violate(format!(
+                            "at the end {name} searched through n{n} for 60 s: {}, the gets read {expected:?}",
+                            match status {
+                                StatusCode::OK => format!("found {found:?} in {} hits, freshness {}", hits.len(), answer["freshness"]),
+                                _ => said(status, &answer),
+                            }
+                        ));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+
+    /// Check 1 at the end: every key reads what the model allows through every Node. Returns
+    /// what each key read.
+    fn read_through_every_node(&mut self) -> BTreeMap<(usize, String), Val> {
+        let mut read_all = BTreeMap::new();
         let model = std::mem::take(&mut lock(&self.shared.model).0);
         for ((at, pk), k) in &model {
             let name = COLLECTIONS_SIM[*at].0;
@@ -1358,7 +1994,7 @@ impl Sim {
                                 "{name}/{pk} through n{n} unanswered 60 s: {}",
                                 said(status, &answer)
                             ));
-                            return;
+                            return read_all;
                         }
                         _ => std::thread::sleep(Duration::from_millis(50)),
                     }
@@ -1369,9 +2005,11 @@ impl Sim {
                         k.last, k.maybe
                     ));
                 }
+                read_all.insert((*at, pk.clone()), read);
             }
         }
         lock(&self.shared.model).0 = model;
+        read_all
     }
 
     /// Check 1 at the end, for every acknowledged write, a later one's on its key included: sent
@@ -1541,13 +2179,14 @@ fn same_of(shared: &Shared) -> Arc<Catalog> {
     }
 }
 
-/// What a run did: its acknowledged writes and Primary terms, for the summary.
+/// What a run did: its acknowledged writes, Primary terms and searches, for the summary.
 #[derive(Debug)]
 struct Summary {
     seed: u64,
     took: Duration,
     counts: BTreeMap<String, u64>,
     terms: u64,
+    searches: String,
 }
 
 /// One run of `steps` steps from `seed`: `Err` with what it found and its step log on a
@@ -1570,8 +2209,11 @@ fn simulate(seed: u64, steps: u64) -> Result<Summary, String> {
     let violations = lock(&sim.shared.violations).clone();
     let counts = lock(&sim.shared.counts).clone();
     let terms = seen.terms.values().sum();
-    sim.shared
-        .note("main", format!("counts {counts:?}, Primary terms {terms}"));
+    let searches = lock(&sim.shared.searches).text();
+    sim.shared.note(
+        "main",
+        format!("counts {counts:?}, Primary terms {terms}; searches: {searches}"),
+    );
     if env("THOTH_SIM_LOG") == Some(1) {
         println!("{}", lock(&sim.shared.log).join("\n"));
     }
@@ -1591,6 +2233,7 @@ fn simulate(seed: u64, steps: u64) -> Result<Summary, String> {
             took: began.elapsed(),
             counts,
             terms,
+            searches,
         });
     }
     let log = lock(&sim.shared.log).join("\n");
@@ -1657,8 +2300,8 @@ fn replicated_collections_lose_no_acknowledged_write_and_answer_exact_gets_under
                 });
                 match &run {
                     Ok(s) => println!(
-                        "seed {}: {:?}, {} Primary terms, {:?}",
-                        s.seed, s.took, s.terms, s.counts
+                        "seed {}: {:?}, {} Primary terms, {:?}; searches: {}",
+                        s.seed, s.took, s.terms, s.counts, s.searches
                     ),
                     Err(e) => eprintln!("{e}"),
                 }
@@ -1702,4 +2345,62 @@ fn the_model_allows_the_last_acknowledged_value_or_an_unanswered_one_and_never_g
     m.acknowledged(k(), Some(4));
     assert!([Some(2), None].iter().all(|v| !m.may_read(&k(), *v)));
     assert!(m.may_read(&k(), Some(4)));
+}
+
+/// The search model's hits: a value written to the hit's key, at the Seq its write was
+/// acknowledged or first found at, indexed and committed, and not killed by a later write of its
+/// key through the visibility Seq, nor applied after a later write acknowledged at a lower Seq.
+#[test]
+fn a_search_hit_is_a_live_revision_of_a_value_written_to_its_key_at_its_seq() {
+    let (k, now) = ((0, "k".to_string()), Instant::now());
+    let fresh = |indexed, visibility| Fresh {
+        indexed,
+        committed: 30,
+        visibility,
+        failover: false,
+    };
+    let hit = |seq, year| Hit {
+        pk: "k".into(),
+        shard: 1,
+        seq,
+        year: Some(year),
+    };
+    let mut w = Writes::default();
+    let put = w.send(&k, Some(1));
+    assert_eq!(w.acknowledged(&k, put, (1, 10), now), None);
+    w.send(&k, Some(2));
+    let delete = w.send(&k, None);
+    assert_eq!(w.acknowledged(&k, delete, (1, 20), now), None);
+    // Until the delete is consumed only; never past what is indexed, nor at another Seq.
+    assert!(w.judge_hit(0, &hit(10, 1), fresh(25, 19)).is_ok());
+    assert!(w.judge_hit(0, &hit(10, 1), fresh(25, 20)).is_err());
+    assert!(w.judge_hit(0, &hit(10, 1), fresh(9, 0)).is_err());
+    assert!(w.judge_hit(0, &hit(11, 1), fresh(25, 0)).is_err());
+    // The write with no answer, found at 15, then at no other Seq.
+    assert!(w.judge_hit(0, &hit(15, 2), fresh(25, 19)).is_ok());
+    assert!(w.judge_hit(0, &hit(16, 2), fresh(25, 19)).is_err());
+    assert!(w.judge_hit(0, &hit(15, 2), fresh(25, 20)).is_err());
+    // A value never written, or written to another key.
+    assert!(w.judge_hit(0, &hit(15, 3), fresh(25, 0)).is_err());
+    w.send(&(0, "j".to_string()), Some(4));
+    assert!(w.judge_hit(0, &hit(15, 4), fresh(25, 0)).is_err());
+    // A put kills once consumed and indexed both.
+    let mut w = Writes::default();
+    let (first, second) = (w.send(&k, Some(1)), w.send(&k, Some(2)));
+    assert_eq!(w.acknowledged(&k, first, (1, 10), now), None);
+    assert_eq!(w.acknowledged(&k, second, (1, 20), now), None);
+    assert!(w.judge_hit(0, &hit(10, 1), fresh(19, 25)).is_ok());
+    assert!(w.judge_hit(0, &hit(10, 1), fresh(25, 19)).is_ok());
+    assert!(w.judge_hit(0, &hit(10, 1), fresh(20, 20)).is_err());
+    // A write with no answer applied past its key's later acknowledged one.
+    let mut w = Writes::default();
+    w.send(&k, Some(1));
+    let delete = w.send(&k, None);
+    assert_eq!(w.acknowledged(&k, delete, (1, 20), now), None);
+    assert!(w.judge_hit(0, &hit(25, 1), fresh(30, 0)).is_err());
+    // Found at one Seq, acknowledged at another.
+    let mut w = Writes::default();
+    let put = w.send(&k, Some(1));
+    assert!(w.judge_hit(0, &hit(5, 1), fresh(30, 0)).is_ok());
+    assert!(w.acknowledged(&k, put, (1, 6), now).is_some());
 }
