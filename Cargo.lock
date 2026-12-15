@@ -1611,6 +1611,7 @@ dependencies = [
  "humantime-serde",
  "hyper",
  "hyper-util",
+ "libc",
  "metrics",
  "openraft",
  "openraft-rt",

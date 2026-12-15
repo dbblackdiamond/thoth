@@ -44,3 +44,5 @@ tokio = { workspace = true, features = ["test-util"] }
 fjall.workspace = true
 tower.workspace = true
 proptest.workspace = true
+# The simulation's dump of a seed past its deadline signals each thread for its backtrace.
+libc.workspace = true

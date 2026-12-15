@@ -55,6 +55,15 @@
 //! threads and the steps interleave as the machine schedules them. A failing run prints its seed,
 //! what it found and the step log, and writes the log under `CARGO_TARGET_TMPDIR`.
 //!
+//! Liveness (`thoth-ng-6xc9.170`): no harness wait is without end. A request, or a call into a
+//! Coordinator, unanswered in [`REQUEST_BOUND`], a client or the sampler not stopped in
+//! [`THREAD_BOUND`] and a Node not stopped in 60 s are violations naming what was waited for.
+//! A thread blocked inside a Node, which no timer of its own can end, is bounded by the seed's
+//! deadline ([`watched`], `THOTH_SIM_DEADLINE` seconds, [`DEADLINE`] by default): past it the
+//! seed fails as a liveness violation with a dump ([`dump`]) of what each harness thread waits on
+//! and for how long, each Node's Catalog view, `changes` lock and Replicas, and every thread's
+//! backtrace; its threads are left where they wait, so the run, and its process, end without it.
+//!
 //! `THOTH_SIM_SEEDS=200` runs seeds 1 to 200 (the release run, on a quiet host), from
 //! `THOTH_SIM_FROM` if set, `THOTH_SIM_SEED=17` seed 17 alone, `THOTH_SIM_STEPS` the steps of
 //! each, `THOTH_SIM_JOBS` how many seeds run at once (2 by default), and `THOTH_SIM_LOG=1`
@@ -66,10 +75,12 @@ use axum::Router;
 use common::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs};
 use thoth_engine::manifest::ReplicaRole;
@@ -116,6 +127,14 @@ const FAILOVER_BUDGET: Duration = Duration::from_secs(10);
 /// `search.freshness_target` (the default, which [`tune`] keeps): a Secondary Replica whose
 /// Indexing lag passed it serves no search unless the search reads it `lagging` (ADR-0007).
 const FRESHNESS_TARGET: Duration = Duration::from_secs(30);
+/// How long a request, or a call into a Coordinator, may go unanswered: twelve times the 5 s
+/// request deadline ([`tune`]).
+const REQUEST_BOUND: Duration = Duration::from_secs(60);
+/// How long a client or the sampler may take to stop: past its request's bound.
+const THREAD_BOUND: Duration = Duration::from_secs(90);
+/// A seed's deadline by default: several times a long seed's run, 60 to 250 s on a Linux host
+/// at `THOTH_SIM_JOBS=6`.
+const DEADLINE: Duration = Duration::from_secs(900);
 
 /// The settings of every Node: the least `server.primary_replica_timeout` (3 s), a 1 s lease
 /// under 200 ms of drift, a 3 s lag timeout, and a 5 s request deadline, so that a write held
@@ -457,10 +476,12 @@ struct Shared {
     faults: Mutex<Vec<Arc<FaultFs>>>,
     /// The Nodes' ids, which a restart keeps.
     ids: Vec<Uuid>,
-    /// The Collections' ids, in the order of [`COLLECTIONS_SIM`].
-    collections: Vec<Uuid>,
-    /// The Collections as created, whose Shards' hash ranges never change.
-    created: Vec<Collection>,
+    /// The Collections as created, in the order of [`COLLECTIONS_SIM`], whose Shards' hash
+    /// ranges never change ([`Shared::created`]).
+    created: OnceLock<Vec<Collection>>,
+    /// What each harness thread waits on ([`Shared::waiting`]), for a dump.
+    waits: Waits,
+    waited: AtomicU64,
     model: Mutex<Model>,
     writes: Mutex<Writes>,
     searches: Mutex<Searches>,
@@ -475,7 +496,37 @@ struct Shared {
     counts: Mutex<BTreeMap<String, u64>>,
 }
 
+/// What harness threads wait on, by a number of each wait's own: who waits, on what, since when.
+type Waits = Arc<Mutex<BTreeMap<u64, (String, String, Instant)>>>;
+
+/// A wait listed in [`Shared::waits`] until dropped.
+struct Waiting(Waits, u64);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        lock(&self.0).remove(&self.1);
+    }
+}
+
 impl Shared {
+    /// Lists what `who` waits on until the guard returned drops, for a dump ([`dump`]).
+    fn waiting(&self, who: &str, what: impl Into<String>) -> Waiting {
+        let n = self.waited.fetch_add(1, Ordering::SeqCst);
+        let wait = (who.to_string(), what.into(), Instant::now());
+        lock(&self.waits).insert(n, wait);
+        Waiting(Arc::clone(&self.waits), n)
+    }
+
+    /// The Collections as created, none before.
+    fn created(&self) -> &[Collection] {
+        self.created.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// The Collections' ids, in the order of [`COLLECTIONS_SIM`].
+    fn collections(&self) -> Vec<Uuid> {
+        self.created().iter().map(|c| c.id).collect()
+    }
+
     fn note(&self, who: &str, what: impl AsRef<str>) {
         let at = self.began.elapsed().as_secs_f64();
         lock(&self.log).push(format!("[{at:8.3}s] {who}: {}", what.as_ref()));
@@ -512,7 +563,7 @@ impl Shared {
 
     /// The Shard id of key `pk` of Collection `at`.
     fn shard_of(&self, at: usize, pk: &str) -> u32 {
-        let c = &self.created[at];
+        let c = &self.created()[at];
         c.shards[c.shard_of(pk.as_bytes())].shard_id
     }
 
@@ -559,32 +610,38 @@ impl Shared {
     fn states(&self) -> String {
         let mut text = Vec::new();
         for n in 0..NODES {
-            let Some(node) = self.node(n) else {
-                text.push(format!("n{n} down"));
-                continue;
-            };
-            for (at, id) in self.collections.iter().enumerate() {
-                for h in node.coordinator.replicas(*id) {
-                    let (s, pins) = (h.shard.replica(), h.shard.retention_pins());
-                    let pins: Vec<_> = pins.iter().map(|p| (&p.holder, p.seq)).collect();
-                    text.push(format!(
-                        "n{n} {} {}: {:?} term {}{} durable {} committed {} pins {pins:?}",
-                        COLLECTIONS_SIM[at].0,
-                        h.identity.shard_id,
-                        s.role,
-                        s.primary_term,
-                        if s.outside_commit { " outside" } else { "" },
-                        h.shard.durable_seq(),
-                        h.shard.committed_seq()
-                    ));
-                }
-            }
-            let not_open = node.coordinator.not_open();
-            if !not_open.is_empty() {
-                text.push(format!("n{n} not open: {not_open:?}"));
+            match self.node(n) {
+                Some(node) => text.extend(self.node_states(n, &node)),
+                None => text.push(format!("n{n} down")),
             }
         }
         text.join("; ")
+    }
+
+    /// Node `n`'s Replicas as it holds them, and its Shards not open.
+    fn node_states(&self, n: usize, node: &Node) -> Vec<String> {
+        let mut text = Vec::new();
+        for (at, id) in self.collections().iter().enumerate() {
+            for h in node.coordinator.replicas(*id) {
+                let (s, pins) = (h.shard.replica(), h.shard.retention_pins());
+                let pins: Vec<_> = pins.iter().map(|p| (&p.holder, p.seq)).collect();
+                text.push(format!(
+                    "n{n} {} {}: {:?} term {}{} durable {} committed {} pins {pins:?}",
+                    COLLECTIONS_SIM[at].0,
+                    h.identity.shard_id,
+                    s.role,
+                    s.primary_term,
+                    if s.outside_commit { " outside" } else { "" },
+                    h.shard.durable_seq(),
+                    h.shard.committed_seq()
+                ));
+            }
+        }
+        let not_open = node.coordinator.not_open();
+        if !not_open.is_empty() {
+            text.push(format!("n{n} not open: {not_open:?}"));
+        }
+        text
     }
 
     fn catalog_text(&self, catalog: &Catalog) -> String {
@@ -604,26 +661,52 @@ fn path(name: &str, pk: &str) -> String {
     format!("{COLLECTIONS}/{name}/documents/{pk}")
 }
 
-/// One request, sent once, its answer checked against the contract; a contract's panic is a
-/// violation, answered as a 500.
+/// One request by `who` through Node `n`'s API `api`, sent once ([`bounded`]), its answer
+/// checked against the contract: a contract's panic is a violation, answered as a 500, and no
+/// answer one too, answered as a 408.
 fn request(
     shared: &Shared,
     rt: &tokio::runtime::Runtime,
-    api: &Router,
+    (who, n, api): (&str, usize, &Router),
     (method, path, headers, body): (&str, &str, &[(&str, &str)], &str),
 ) -> (StatusCode, Value) {
+    let what = format!("{method} {path} {headers:?} via n{n}");
     let sent = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let sent = send_once_as(api, Some(MANAGEMENT_KEY), method, path, headers, body);
-        let (status, _, answer) = rt.block_on(sent);
-        (status, answer)
+        bounded(shared, rt, who, &what, sent)
     }));
-    sent.unwrap_or_else(|e| {
-        let why = (e.downcast_ref::<String>().cloned())
-            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default();
-        shared.violate(format!("{method} {path}: {why}"));
-        (StatusCode::INTERNAL_SERVER_ERROR, Value::Null)
-    })
+    match sent {
+        Ok(Some((status, _, answer))) => (status, answer),
+        Ok(None) => (StatusCode::REQUEST_TIMEOUT, Value::Null),
+        Err(e) => {
+            shared.violate(format!("{method} {path}: {}", panic_text(e)));
+            (StatusCode::INTERNAL_SERVER_ERROR, Value::Null)
+        }
+    }
+}
+
+/// `call`, run on `rt` for `who` and listed as its wait while it runs: `None`, a violation, if it
+/// does not end in [`REQUEST_BOUND`]. A call that blocks its thread rather than awaits is
+/// bounded by the seed's deadline alone ([`watched`]).
+fn bounded<T>(
+    shared: &Shared,
+    rt: &tokio::runtime::Runtime,
+    who: &str,
+    what: &str,
+    call: impl Future<Output = T>,
+) -> Option<T> {
+    let _waiting = shared.waiting(who, what);
+    // The timer is made within the runtime, whose clock it needs.
+    let answered = rt.block_on(async { tokio::time::timeout(REQUEST_BOUND, call).await });
+    let unanswered = || shared.violate(format!("{who}: {what}: no answer in {REQUEST_BOUND:?}"));
+    answered.map_err(|_| unanswered()).ok()
+}
+
+/// A panic's message.
+fn panic_text(e: Box<dyn std::any::Any + Send>) -> String {
+    (e.downcast_ref::<String>().cloned())
+        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
 }
 
 /// An answer for the log and the counts: its status and error code.
@@ -712,7 +795,7 @@ fn client(shared: Arc<Shared>, c: usize) {
                 let headers = [("Op-Id", op.as_str())];
                 let to = path(name, &pk);
                 let target = (method, to.as_str(), &headers[..], body.as_str());
-                let (status, answer) = request(&shared, &rt, &node.api, target);
+                let (status, answer) = request(&shared, &rt, (&who, n, &node.api), target);
                 let what = said(status, &answer);
                 shared.note(
                     &who,
@@ -766,7 +849,7 @@ fn client(shared: Arc<Shared>, c: usize) {
             let (status, answer) = request(
                 &shared,
                 &rt,
-                &node.api,
+                (&who, first, &node.api),
                 (target.0, &target.1, target.2, target.3),
             );
             let what = said(status, &answer);
@@ -801,6 +884,8 @@ fn client(shared: Arc<Shared>, c: usize) {
         }
         std::thread::sleep(Duration::from_millis(rng.below(20)));
     }
+    // A request past its bound may have left a blocking task, which a drop would wait for.
+    rt.shutdown_background();
 }
 
 /// Client `c`'s search of kind `KINDS[kind]` of Collection `at` through Node `first`, near its
@@ -827,7 +912,7 @@ fn search(
     let (status, answer) = request(
         shared,
         rt,
-        &node.api,
+        (&format!("c{c}"), first, &node.api),
         (target.0, target.1, target.2, &target.3),
     );
     let what = said(status, &answer);
@@ -911,7 +996,7 @@ fn judge(
         }
     }
     // Whole, or labelled partial with the Shards that answered (RT2).
-    let shards: BTreeSet<u32> = shared.created[at]
+    let shards: BTreeSet<u32> = shared.created()[at]
         .shards
         .iter()
         .map(|s| s.shard_id)
@@ -1120,7 +1205,7 @@ impl Seen {
                 ));
             }
             self.versions[*n] = self.versions[*n].max(catalog.version);
-            for (at, c) in shared.collections.iter().enumerate() {
+            for (at, c) in shared.collections().iter().enumerate() {
                 let Some(c) = catalog.collections.iter().find(|x| x.id == *c) else {
                     continue;
                 };
@@ -1132,8 +1217,8 @@ impl Seen {
             }
         }
         for (n, node, _) in &nodes {
-            for c in &shared.collections {
-                self.in_sync_holds(shared, (*n, node), &nodes, *c);
+            for c in shared.collections() {
+                self.in_sync_holds(shared, (*n, node), &nodes, c);
             }
         }
     }
@@ -1235,22 +1320,13 @@ fn sampler(shared: Arc<Shared>) -> Seen {
         ..Seen::default()
     };
     while !shared.done.load(Ordering::SeqCst) {
+        let looking = shared.waiting("sampler", "reads each Node's Catalog and Replicas");
         seen.look(&shared);
-        let (began, step) = *lock(&shared.stepping);
-        if began.elapsed() > STEP_HUNG {
-            // A call into a Node that never returns: no later step could run, nor the test end.
-            let log = lock(&shared.log).join("\n");
-            let seed = shared.seed;
-            eprintln!("seed {seed}: step {step} hung {STEP_HUNG:?}, the run stops\n{log}");
-            std::process::exit(101);
-        }
+        drop(looking);
         std::thread::sleep(Duration::from_millis(20));
     }
     seen
 }
-
-/// How long one step may take before the run is taken to hang.
-const STEP_HUNG: Duration = Duration::from_secs(300);
 
 /// A run: the cluster, the clients and the sampler, and the main thread's state.
 struct Sim {
@@ -1266,38 +1342,75 @@ struct Sim {
     cuts: BTreeSet<(usize, usize)>,
     /// The faults on every message now.
     faults: Faults,
-    clients: Vec<std::thread::JoinHandle<()>>,
-    sampler: Option<std::thread::JoinHandle<Seen>>,
+    clients: Vec<JoinHandle<()>>,
+    sampler: Option<JoinHandle<Seen>>,
     /// Declared last: dropped once every Node is stopped.
     dirs: Vec<tempfile::TempDir>,
 }
 
 impl Drop for Sim {
-    /// Stops the clients and every Node before the directories go, at the end or a failure's
-    /// unwind.
     fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+/// Where a seed's [`Shared`] is set once its Nodes are up, for its dump.
+type Slot = Mutex<Option<Arc<Shared>>>;
+
+/// Waits for `handle`'s thread, `what`, to end: `None`, a violation, if it does not in
+/// [`THREAD_BOUND`], when it is left as it is.
+fn joined<T>(shared: &Shared, what: &str, handle: JoinHandle<T>) -> Option<std::thread::Result<T>> {
+    let _waiting = shared.waiting("main", format!("{what} ends"));
+    let began = Instant::now();
+    while !handle.is_finished() {
+        if began.elapsed() > THREAD_BOUND {
+            shared.violate(format!("{what} did not end in {THREAD_BOUND:?}"));
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Some(handle.join())
+}
+
+impl Sim {
+    /// Stops the clients and the sampler, then every Node, before the directories go: at the end,
+    /// before the run's violations are read, and again, a no-op then, on a failure's unwind. A
+    /// thread not stopped in [`THREAD_BOUND`] or a Node in 60 s is a violation.
+    fn teardown(&mut self) {
+        let _waiting = self.shared.waiting("main", "teardown");
         self.shared.done.store(true, Ordering::SeqCst);
         for n in 0..NODES {
             self.shared.release(n, None);
         }
         (lock(&self.shared.faults).iter()).for_each(|f| f.release());
-        for c in self.clients.drain(..) {
-            let _ = c.join();
+        for (c, client) in self.clients.drain(..).enumerate() {
+            joined(&self.shared, &format!("c{c}"), client);
         }
         if let Some(s) = self.sampler.take() {
-            let _ = s.join();
+            joined(&self.shared, "the sampler", s);
         }
-        let nodes: Vec<_> = lock(&self.shared.nodes)
-            .iter_mut()
-            .filter_map(Option::take)
+        let nodes: Vec<_> = (lock(&self.shared.nodes).iter_mut().enumerate())
+            .filter_map(|(n, node)| Some((n, node.take()?)))
             .collect();
-        stop_all(nodes.into_iter().map(|n| n.coordinator));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for (n, Node { coordinator, api }) in nodes {
+            drop(api);
+            let _waiting = self.shared.waiting("main", format!("teardown: n{n} stops"));
+            if !stopped(
+                coordinator,
+                deadline.saturating_duration_since(Instant::now()),
+            ) {
+                let what = format!("n{n} still held 60 s after the run's end");
+                self.shared.violate(what);
+            }
+        }
+        // A call past its bound may have left a blocking task, which a drop would wait for.
+        std::mem::replace(&mut self.rt, runtime()).shutdown_background();
     }
-}
 
-impl Sim {
-    /// Four Nodes, the first the Leader, and the two Collections, every Replica in sync.
-    fn new(seed: u64) -> Self {
+    /// Four Nodes, the first the Leader, and the two Collections, every Replica in sync; `slot`
+    /// holds the run's [`Shared`] once the Nodes are up.
+    fn new(seed: u64, slot: &Slot) -> Self {
         let mut rng = Rng::new(seed);
         let network = InMemoryNetwork::new(seed, Faults::default());
         let dirs: Vec<_> = (0..NODES).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1307,10 +1420,48 @@ impl Sim {
         let nodes: Vec<Node> = (0..NODES)
             .map(|n| start(faults[n].clone(), dirs[n].path(), &network).unwrap())
             .collect();
+        let ids = nodes.iter().map(|n| n.coordinator.node_id()).collect();
+        let shared = Arc::new(Shared {
+            seed,
+            began: Instant::now(),
+            log: Mutex::default(),
+            violations: Mutex::default(),
+            done: AtomicBool::new(false),
+            nodes: Mutex::new(nodes.iter().cloned().map(Some).collect()),
+            faults: Mutex::new(faults),
+            ids,
+            created: OnceLock::new(),
+            waits: Waits::default(),
+            waited: AtomicU64::new(0),
+            model: Mutex::default(),
+            writes: Mutex::default(),
+            searches: Mutex::default(),
+            acks: Mutex::default(),
+            holds: Mutex::new(vec![0; NODES]),
+            stepping: Mutex::new((Instant::now(), 0)),
+            values: AtomicU64::new(0),
+            counts: Mutex::default(),
+        });
+        *lock(slot) = Some(Arc::clone(&shared));
+        let setup = shared.waiting(
+            "main",
+            "the setup: the Nodes join, the Collections are made",
+        );
         let rt = runtime();
         let leader = nodes[0].coordinator.node_id().to_string();
-        for node in &nodes[1..] {
-            rt.block_on(node.coordinator.join(leader.clone())).unwrap();
+        for (n, node) in nodes.iter().enumerate().skip(1) {
+            let what = format!("n{n} joins n0's cluster");
+            let joined = bounded(
+                &shared,
+                &rt,
+                "main",
+                &what,
+                node.coordinator.join(leader.clone()),
+            );
+            assert!(
+                matches!(joined, Some(Ok(()))),
+                "seed {seed}: {what}: {joined:?}"
+            );
         }
         let same = |what: &str| {
             let start = Instant::now();
@@ -1344,8 +1495,8 @@ impl Sim {
             let start = Instant::now();
             loop {
                 let body = decl.to_string();
-                let created = call(&nodes[0].api, "POST", COLLECTIONS, &body);
-                let (status, answer) = rt.block_on(created);
+                let create = ("POST", COLLECTIONS, &[][..], body.as_str());
+                let (status, answer) = request(&shared, &rt, ("main", 0, &nodes[0].api), create);
                 if status == StatusCode::CREATED {
                     break;
                 }
@@ -1370,27 +1521,8 @@ impl Sim {
             };
             collections.push(c);
         }
-        let ids = nodes.iter().map(|n| n.coordinator.node_id()).collect();
-        let shared = Arc::new(Shared {
-            seed,
-            began: Instant::now(),
-            log: Mutex::default(),
-            violations: Mutex::default(),
-            done: AtomicBool::new(false),
-            nodes: Mutex::new(nodes.into_iter().map(Some).collect()),
-            faults: Mutex::new(faults),
-            ids,
-            collections: collections.iter().map(|c| c.id).collect(),
-            created: collections,
-            model: Mutex::default(),
-            writes: Mutex::default(),
-            searches: Mutex::default(),
-            acks: Mutex::default(),
-            holds: Mutex::new(vec![0; NODES]),
-            stepping: Mutex::new((Instant::now(), 0)),
-            values: AtomicU64::new(0),
-            counts: Mutex::default(),
-        });
+        assert!(shared.created.set(collections).is_ok());
+        drop(setup);
         let catalog = same_of(&shared);
         shared.note(
             "main",
@@ -1402,7 +1534,7 @@ impl Sim {
             let keys: Vec<String> = keys
                 .map(|pk| format!("{pk} {}", shared.shard_of(at, &pk)))
                 .collect();
-            let id = shared.collections[at];
+            let id = shared.collections()[at];
             shared.note(
                 "main",
                 format!("{name} {id} keys by Shard: {}", keys.join(", ")),
@@ -1413,13 +1545,17 @@ impl Sim {
             max_delay: Duration::from_millis(2),
         };
         network.set_faults(faults);
+        // Named, so that a dump's backtraces say whose each is.
+        let thread = |name: String| std::thread::Builder::new().name(name);
         let clients = (0..CLIENTS)
             .map(|c| {
                 let shared = Arc::clone(&shared);
-                std::thread::spawn(move || client(shared, c))
+                let spawned = thread(format!("s{seed}-c{c}")).spawn(move || client(shared, c));
+                spawned.unwrap()
             })
             .collect();
         let sampling = Arc::clone(&shared);
+        let sampled = thread(format!("s{seed}-sampler")).spawn(move || sampler(sampling));
         Self {
             shared,
             rng,
@@ -1430,9 +1566,16 @@ impl Sim {
             cuts: BTreeSet::new(),
             faults,
             clients,
-            sampler: Some(std::thread::spawn(move || sampler(sampling))),
+            sampler: Some(sampled.unwrap()),
             dirs,
         }
+    }
+
+    /// A random Node up, through which a call goes.
+    fn via(&mut self) -> Option<(usize, Node)> {
+        let up = self.shared.up();
+        let n = self.pick(&up)?;
+        Some((n, self.shared.node(n)?))
     }
 
     fn note(&self, what: impl AsRef<str>) {
@@ -1497,6 +1640,7 @@ impl Sim {
         let Some(node) = lock(&self.shared.nodes)[n].take() else {
             return;
         };
+        let _waiting = (self.shared).waiting("main", format!("n{n}'s {how} stop, then its drop"));
         let began = Instant::now();
         match how {
             "planned" => {
@@ -1551,7 +1695,10 @@ impl Sim {
         }
         let fs = lock(&self.shared.faults)[n].clone();
         let began = Instant::now();
-        match start(fs, self.dirs[n].path(), &self.network) {
+        let waiting = self.shared.waiting("main", format!("n{n} starts"));
+        let started = start(fs, self.dirs[n].path(), &self.network);
+        drop(waiting);
+        match started {
             Ok(node) => {
                 lock(&self.shared.nodes)[n] = Some(node);
                 self.note(format!("n{n} up in {:?}", began.elapsed()));
@@ -1576,7 +1723,8 @@ impl Sim {
     fn shard(&mut self) -> Option<(usize, Collection, usize)> {
         let catalog = self.catalog()?;
         let at = self.rng.below(COLLECTIONS_SIM.len() as u64) as usize;
-        let c = (catalog.collections.iter()).find(|c| c.id == self.shared.collections[at])?;
+        let id = self.shared.created()[at].id;
+        let c = (catalog.collections.iter()).find(|c| c.id == id)?;
         let s = self.rng.below(c.shards.len() as u64) as usize;
         Some((at, c.clone(), s))
     }
@@ -1710,12 +1858,14 @@ impl Sim {
             "n{n}'s disk holds {name} Shard {shard}'s writes for {wait:?}"
         ));
         let shared = Arc::clone(&self.shared);
-        std::thread::spawn(move || {
+        let timer = std::thread::Builder::new().name(format!("s{}-disk", shared.seed));
+        let timed = timer.spawn(move || {
             std::thread::sleep(wait);
             if shared.release(n, Some(hold)) {
                 shared.note("timer", format!("n{n}'s disk goes on"));
             }
         });
+        timed.unwrap();
     }
 
     /// A Move of a random Replica of a random Shard to a random Node, through a random Node up,
@@ -1724,15 +1874,16 @@ impl Sim {
         let Some((at, c, s)) = self.shard() else {
             return;
         };
-        let up = self.shared.up();
-        let Some(node) = self.pick(&up).and_then(|n| self.shared.node(n)) else {
+        let Some((n, node)) = self.via() else {
             return;
         };
         let name = COLLECTIONS_SIM[at].0;
         let shard = &c.shards[s];
         if let Some(m) = &shard.moving {
             if self.rng.below(3) == 0 {
-                let aborted = self.rt.block_on(node.coordinator.abort_move(m.id));
+                let what = format!("abort_move({}) via n{n}", m.id);
+                let aborted = node.coordinator.abort_move(m.id);
+                let aborted = bounded(&self.shared, &self.rt, "main", &what, aborted);
                 self.note(format!(
                     "{name} Shard {} Move {} cancelled: {aborted:?}",
                     shard.shard_id, m.id
@@ -1753,7 +1904,8 @@ impl Sim {
         let moved = node
             .coordinator
             .move_replica((c.id, shard.shard_id), Some(source), to);
-        let moved = self.rt.block_on(moved);
+        let what = format!("move_replica of {name} Shard {} via n{n}", shard.shard_id);
+        let moved = bounded(&self.shared, &self.rt, "main", &what, moved);
         let (from, to) = (self.shared.names([source]), self.shared.names([to]));
         self.note(format!(
             "{name} Shard {} moves {from} -> {to}: {moved:?}",
@@ -1770,18 +1922,15 @@ impl Sim {
         let free: Vec<usize> = (0..NODES)
             .filter(|n| !shard.placement.contains(&self.shared.ids[*n]))
             .collect();
-        let up = self.shared.up();
-        let (Some(to), Some(node)) = (
-            self.pick(&free),
-            self.pick(&up).and_then(|n| self.shared.node(n)),
-        ) else {
+        let (Some(to), Some((n, node))) = (self.pick(&free), self.via()) else {
             return;
         };
         let added = node
             .coordinator
             .add_replica(c.id, shard.shard_id, self.shared.ids[to]);
-        let added = self.rt.block_on(added);
         let name = COLLECTIONS_SIM[at].0;
+        let what = format!("add_replica of {name} Shard {} via n{n}", shard.shard_id);
+        let added = bounded(&self.shared, &self.rt, "main", &what, added);
         self.note(format!(
             "{name} Shard {} adds a Replica on n{to}: {added:?}",
             shard.shard_id
@@ -1798,18 +1947,18 @@ impl Sim {
             .filter(|n| Some(**n) != shard.primary_replica)
             .map(|n| self.shared.at(*n))
             .collect();
-        let up = self.shared.up();
-        let (Some(n), Some(node)) = (
-            self.pick(&secondaries),
-            self.pick(&up).and_then(|n| self.shared.node(n)),
-        ) else {
+        let (Some(n), Some((via, node))) = (self.pick(&secondaries), self.via()) else {
             return;
         };
         let removed = node
             .coordinator
             .remove_replica(c.id, shard.shard_id, self.shared.ids[n]);
-        let removed = self.rt.block_on(removed);
         let name = COLLECTIONS_SIM[at].0;
+        let what = format!(
+            "remove_replica of {name} Shard {} via n{via}",
+            shard.shard_id
+        );
+        let removed = bounded(&self.shared, &self.rt, "main", &what, removed);
         self.note(format!(
             "{name} Shard {} removes n{n}'s Replica: {removed:?}",
             shard.shard_id
@@ -1819,8 +1968,7 @@ impl Sim {
     /// `replicas` set to 2 or 3, `min_in_sync` to 1 or 2, or both, through a random Node up.
     fn alter(&mut self) {
         let at = self.rng.below(COLLECTIONS_SIM.len() as u64) as usize;
-        let up = self.shared.up();
-        let Some(node) = self.pick(&up).and_then(|n| self.shared.node(n)) else {
+        let Some((n, node)) = self.via() else {
             return;
         };
         let (replicas, min) = (2 + self.rng.below(2), 1 + self.rng.below(2));
@@ -1834,7 +1982,7 @@ impl Sim {
         let (status, answer) = request(
             &self.shared,
             &self.rt,
-            &node.api,
+            ("main", n, &node.api),
             (target.0, &target.1, &[], &target.2),
         );
         self.note(format!("{name} altered {body}: {}", said(status, &answer)));
@@ -1844,6 +1992,7 @@ impl Sim {
     /// within 120 s every Node holds the same Catalog (check 4).
     fn settle(&mut self) {
         self.note("settle");
+        let _waiting = (self.shared).waiting("main", "settle: every Node holds the same Catalog");
         self.heal();
         self.faults = Faults::default();
         self.network.set_faults(self.faults);
@@ -1881,21 +2030,28 @@ impl Sim {
     /// The run's end: the clients stop, every Node is up and reached, and checks 1, 4, 5 and 6.
     fn finish(&mut self) -> Seen {
         self.shared.done.store(true, Ordering::SeqCst);
-        for c in self.clients.drain(..) {
-            c.join().unwrap();
+        for (c, client) in self.clients.drain(..).enumerate() {
+            if let Some(ended) = joined(&self.shared, &format!("c{c}"), client) {
+                ended.unwrap();
+            }
         }
-        let mut seen = self.sampler.take().unwrap().join().unwrap();
+        let sampler = self.sampler.take().unwrap();
+        let Some(seen) = joined(&self.shared, "the sampler", sampler) else {
+            return Seen::default();
+        };
+        let mut seen = seen.unwrap();
         self.step = u64::MAX;
         self.settle();
         if !lock(&self.shared.violations).is_empty() {
             return seen;
         }
         // Every Move ends, and each Shard holds its Replicas, all in sync: the Catalog settles.
+        let waiting = self.shared.waiting("main", "the end: the Shards settle");
         let began = Instant::now();
         let catalog = loop {
             seen.look(&self.shared);
             let catalog = same_of(&self.shared);
-            let settled = (self.shared.collections.iter()).all(|id| {
+            let settled = (self.shared.collections().iter()).all(|id| {
                 let c = catalog.collections.iter().find(|c| c.id == *id).unwrap();
                 c.shards.iter().all(|s| {
                     s.moving.is_none()
@@ -1917,6 +2073,7 @@ impl Sim {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        drop(waiting);
         self.note(format!("the end: {}", self.shared.catalog_text(&catalog)));
         // No Shard's highest Primary term fell (check 4).
         for c in &catalog.collections {
@@ -1948,9 +2105,12 @@ impl Sim {
     /// commit after: gets read before it and searches after would differ, as in seed 10 of
     /// `thoth-ng-6xc9.174`, where a Replica cut off until the heal took it only after the gets.
     fn logs_settled(&mut self, catalog: &Catalog) {
+        let _waiting = self
+            .shared
+            .waiting("main", "the end: each Shard's log settles");
         let ends = |shared: &Shared| {
             let mut all = Vec::new();
-            for (at, id) in shared.collections.iter().enumerate() {
+            for (at, id) in shared.collections().iter().enumerate() {
                 let c = catalog.collections.iter().find(|c| c.id == *id).unwrap();
                 for s in &c.shards {
                     let ends: BTreeSet<(u64, u64)> = (s.placement.iter())
@@ -1998,6 +2158,9 @@ impl Sim {
     /// Shards have indexed and consumed what they hold, each key's document as the gets `read`
     /// it, once, and nothing else; each answer judged as the clients' are.
     fn searched_through_every_node(&mut self, read: &BTreeMap<(usize, String), Val>) {
+        let _waiting = self
+            .shared
+            .waiting("main", "the end: searches through every Node");
         let every = KINDS.iter().position(|k| *k == "every").unwrap();
         for (at, (name, _)) in COLLECTIONS_SIM.iter().enumerate() {
             let expected: BTreeMap<&str, u64> = (read.iter())
@@ -2012,7 +2175,8 @@ impl Sim {
                 loop {
                     let asked = Instant::now();
                     let target = ("POST", to.as_str(), &[][..], body.as_str());
-                    let (status, answer) = request(&self.shared, &self.rt, &node.api, target);
+                    let via = ("main", n, &node.api);
+                    let (status, answer) = request(&self.shared, &self.rt, via, target);
                     let hits = match status {
                         StatusCode::OK => {
                             let by = (at, None);
@@ -2052,6 +2216,9 @@ impl Sim {
     /// Check 1 at the end: every key reads what the model allows through every Node. Returns
     /// what each key read.
     fn read_through_every_node(&mut self) -> BTreeMap<(usize, String), Val> {
+        let _waiting = self
+            .shared
+            .waiting("main", "the end: gets through every Node");
         let mut read_all = BTreeMap::new();
         let model = std::mem::take(&mut lock(&self.shared.model).0);
         for ((at, pk), k) in &model {
@@ -2066,7 +2233,7 @@ impl Sim {
                     let (status, answer) = request(
                         &self.shared,
                         &self.rt,
-                        &node.api,
+                        ("main", n, &node.api),
                         (target.0, &target.1, target.2, target.3),
                     );
                     match status {
@@ -2105,6 +2272,9 @@ impl Sim {
     /// and Seq it was acknowledged at. One lost would be appended anew, at another Seq. Last, as
     /// that would change what the keys read.
     fn sent_again(&mut self) {
+        let _waiting = self
+            .shared
+            .waiting("main", "the end: each acknowledged write sent again");
         let acks = lock(&self.shared.acks).clone();
         for ((at, shard, seq), a) in &acks {
             let name = COLLECTIONS_SIM[*at].0;
@@ -2113,18 +2283,23 @@ impl Sim {
             let headers = [("Op-Id", a.op.as_str())];
             let to = path(name, &a.pk);
             let began = Instant::now();
-            let answer = loop {
+            let (status, answer) = loop {
                 let target = (a.method, to.as_str(), &headers[..], a.body.as_str());
-                let (status, answer) = request(&self.shared, &self.rt, &node.api, target);
+                let (status, answer) =
+                    request(&self.shared, &self.rt, ("main", n, &node.api), target);
                 if status == StatusCode::OK || began.elapsed() > Duration::from_secs(60) {
-                    break answer;
+                    break (status, answer);
                 }
                 std::thread::sleep(Duration::from_millis(50));
             };
             let again = (answer["shard"].as_u64(), answer["seq"].as_u64());
             if again != (Some(*shard), Some(*seq)) {
+                let unanswered = match status {
+                    StatusCode::OK => "",
+                    _ => ", no 200 in 60 s",
+                };
                 self.shared.violate(format!(
-                    "{} {name}/{} acknowledged at Shard {shard} Seq {seq}, sent again under its Op id {} through n{n}: {answer}",
+                    "{} {name}/{} acknowledged at Shard {shard} Seq {seq}, sent again under its Op id {} through n{n}{unanswered}: {answer}",
                     a.method, a.pk, a.op
                 ));
             }
@@ -2135,8 +2310,11 @@ impl Sim {
     /// the Replicas placed on it as the Catalog names them, and holds no retention pin but a
     /// Primary Replica's for each Secondary Replica.
     fn replicas_alike(&mut self, catalog: &Catalog) {
+        let _waiting = self
+            .shared
+            .waiting("main", "the end: each Shard's Replicas alike");
         let keys: Vec<(usize, String)> = lock(&self.shared.model).0.keys().cloned().collect();
-        for (at, id) in self.shared.collections.clone().into_iter().enumerate() {
+        for (at, id) in self.shared.collections().into_iter().enumerate() {
             let c = catalog.collections.iter().find(|c| c.id == id).unwrap();
             let name = COLLECTIONS_SIM[at].0;
             for s in &c.shards {
@@ -2224,7 +2402,7 @@ impl Sim {
         for n in 0..NODES {
             let node = self.shared.node(n).unwrap();
             let here = self.shared.ids[n];
-            for (at, id) in self.shared.collections.iter().enumerate() {
+            for (at, id) in self.shared.collections().iter().enumerate() {
                 let c = catalog.collections.iter().find(|c| c.id == *id).unwrap();
                 let placed: BTreeSet<u32> = (c.shards.iter())
                     .filter(|s| s.placement.contains(&here))
@@ -2259,8 +2437,14 @@ fn same_of(shared: &Shared) -> Arc<Catalog> {
             .filter_map(|n| shared.node(n))
             .map(|n| n.coordinator.catalog())
             .collect();
-        if catalogs.iter().all(|c| *c == catalogs[0]) || began.elapsed() > Duration::from_secs(120)
-        {
+        if catalogs.iter().all(|c| *c == catalogs[0]) {
+            return Arc::clone(&catalogs[0]);
+        }
+        if began.elapsed() > Duration::from_secs(120) {
+            let versions: Vec<_> = catalogs.iter().map(|c| c.version).collect();
+            shared.violate(format!(
+                "the Nodes up read Catalogs that differ for 120 s: versions {versions:?}"
+            ));
             return Arc::clone(&catalogs[0]);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -2277,11 +2461,11 @@ struct Summary {
     searches: String,
 }
 
-/// One run of `steps` steps from `seed`: `Err` with what it found and its step log on a
-/// violation.
-fn simulate(seed: u64, steps: u64) -> Result<Summary, String> {
+/// One run of `steps` steps from `seed`, its [`Shared`] in `slot`: `Err` with what it found and
+/// its step log on a violation.
+fn simulate(seed: u64, steps: u64, slot: &Slot) -> Result<Summary, String> {
     let began = Instant::now();
-    let mut sim = Sim::new(seed);
+    let mut sim = Sim::new(seed, slot);
     let pace = Duration::from_millis(50);
     for step in 0..steps {
         if !lock(&sim.shared.violations).is_empty() {
@@ -2294,6 +2478,7 @@ fn simulate(seed: u64, steps: u64) -> Result<Summary, String> {
         std::thread::sleep(pace + Duration::from_millis(sim.rng.below(350)));
     }
     let seen = sim.finish();
+    sim.teardown();
     let violations = lock(&sim.shared.violations).clone();
     let counts = lock(&sim.shared.counts).clone();
     let terms = seen.terms.values().sum();
@@ -2336,6 +2521,346 @@ fn simulate(seed: u64, steps: u64) -> Result<Summary, String> {
     ))
 }
 
+/// Runs `run`, seed `seed`'s, on a thread of its own named `s{seed}`, for at most `deadline`.
+/// Past it the seed fails as a liveness violation with the [`dump`] of the run in `slot`, and
+/// its threads are left where they wait: a seed stuck for good holds neither the run nor its
+/// process, which end without it.
+fn watched<T: Send + 'static>(
+    seed: u64,
+    deadline: Duration,
+    slot: Arc<Slot>,
+    run: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::Builder::new().name(format!("s{seed}"));
+    let spawned = thread.spawn(move || {
+        let run = std::panic::catch_unwind(AssertUnwindSafe(run));
+        let run = run.unwrap_or_else(|e| Err(format!("seed {seed} panicked: {}", panic_text(e))));
+        let _ = tx.send(run);
+    });
+    spawned.map_err(|e| format!("seed {seed}: no thread to run it: {e}"))?;
+    match rx.recv_timeout(deadline) {
+        Ok(run) => run,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(format!("seed {seed}: no answer")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let dump = dump(seed, &slot);
+            let file = format!("simulation-seed-{seed}.log");
+            let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(file);
+            let _ = std::fs::write(&file, &dump);
+            Err(format!(
+                "seed {seed}: liveness violation: not done in {deadline:?}; its state, also in {}:\n{dump}",
+                file.display()
+            ))
+        }
+    }
+}
+
+/// `f`'s answer, on a thread of its own named `name`, or `None` if it does not come in `bound`:
+/// how a dump reads a seed whose threads may be stuck.
+fn read<T: Send + 'static>(
+    name: String,
+    bound: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name(name).spawn(move || {
+        let _ = tx.send(f());
+    });
+    spawned.ok()?;
+    rx.recv_timeout(bound).ok()
+}
+
+/// The state of a seed past its deadline, to tell a cluster that stopped making progress from a
+/// harness that waits without end: what each harness thread waits on and for how long, the
+/// clients' requests among them; each Node's part ([`node_dump`]); every thread's backtrace
+/// ([`stacks::all`]); the violations so far and the step log. Each part is read within a bound
+/// ([`read`]) and named if it does not answer, so the dump ends however the seed is stuck. The
+/// seed's clients and sampler are stopped before the backtraces, which then show the threads
+/// stuck, and load no other seed.
+fn dump(seed: u64, slot: &Slot) -> String {
+    let five = Duration::from_secs(5);
+    let shared = lock(slot).clone();
+    let mut text = Vec::new();
+    match &shared {
+        None => text.push("its Nodes were starting: no other state yet".to_string()),
+        Some(shared) => {
+            let s = Arc::clone(shared);
+            let harness = read(format!("s{seed}-dump"), five, move || {
+                let (began, step) = *lock(&s.stepping);
+                let step = match step {
+                    u64::MAX => "the end".to_string(),
+                    step => format!("step {step}"),
+                };
+                let mut waits: Vec<_> = lock(&s.waits).values().cloned().collect();
+                waits.sort();
+                let waits: Vec<String> = (waits.iter())
+                    .map(|(who, what, since)| {
+                        let since = since.elapsed().as_secs_f64();
+                        format!("  {who}: {what}, for {since:.1} s")
+                    })
+                    .collect();
+                let began = began.elapsed().as_secs_f64();
+                format!(
+                    "main at {step}, begun {began:.1} s ago; the harness's threads wait on:\n{}",
+                    waits.join("\n")
+                )
+            });
+            text.push(harness.unwrap_or_else(|| "the harness's waits: no answer in 5 s".into()));
+            let nodes: Vec<String> = std::thread::scope(|scope| {
+                let reads: Vec<_> = (0..NODES)
+                    .map(|n| scope.spawn(move || node_dump(shared, n)))
+                    .collect();
+                reads
+                    .into_iter()
+                    .map(|r| r.join().unwrap_or_default())
+                    .collect()
+            });
+            text.push(format!("the Nodes:\n  {}", nodes.join("\n  ")));
+            shared.done.store(true, Ordering::SeqCst);
+        }
+    }
+    let stacks = read(
+        format!("s{seed}-stacks"),
+        Duration::from_secs(300),
+        stacks::all,
+    );
+    text.push(format!(
+        "every thread's backtrace, alike stacks together:\n{}",
+        stacks.unwrap_or_else(|| "no answer in 300 s".into())
+    ));
+    if let Some(shared) = shared {
+        let log = read(format!("s{seed}-dump"), five, move || {
+            let violations = lock(&shared.violations).clone();
+            let log = lock(&shared.log).join("\n");
+            format!("violations so far: {violations:?}\n--- the step log ---\n{log}")
+        });
+        text.push(
+            log.unwrap_or_else(|| "the violations and the step log: no answer in 5 s".into()),
+        );
+    }
+    text.join("\n")
+}
+
+/// Node `n`'s part of a dump: the Leader it knows, whether a change holds its `changes` lock, its
+/// Catalog (each Shard's Primary term, Primary Replica, In-sync set and Move) and its Replicas'
+/// roles and Seqs; each read within 5 s ([`read`]), or named as what the Node is stuck on.
+fn node_dump(shared: &Arc<Shared>, n: usize) -> String {
+    let (name, five) = (
+        format!("s{}-dump-n{n}", shared.seed),
+        Duration::from_secs(5),
+    );
+    let s = Arc::clone(shared);
+    let node = match read(name.clone(), five, move || s.node(n)) {
+        None => return format!("n{n}: the harness's list of Nodes: no answer in 5 s"),
+        Some(None) => return format!("n{n} not up"),
+        Some(Some(node)) => node,
+    };
+    let ask = |what: &str, f: fn(&Shared, usize, &Node) -> String| {
+        let (s, node) = (Arc::clone(shared), node.clone());
+        let answer = read(name.clone(), five, move || f(&s, n, &node));
+        answer.unwrap_or_else(|| format!("{what}: no answer in 5 s"))
+    };
+    let parts = [
+        ask("leader()", |s, _, node| match node.coordinator.leader() {
+            Some(leader) => format!("Leader {}", s.names([leader])),
+            None => "no Leader".to_string(),
+        }),
+        ask("changes_held()", |_, _, node| {
+            let held = (0..10)
+                .filter(|_| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    node.coordinator.changes_held()
+                })
+                .count();
+            format!("`changes` held at {held} of 10 looks over 1 s")
+        }),
+        ask("catalog()", |s, _, node| {
+            s.catalog_text(&node.coordinator.catalog())
+        }),
+        ask(
+            "replicas(), a Shard's replica(), durable_seq(), committed_seq() or retention_pins(), or not_open()",
+            |s, n, node| s.node_states(n, node).join("; "),
+        ),
+    ];
+    format!("n{n}: {}", parts.join("; "))
+}
+
+/// Every thread's backtrace in this process, threads of alike stacks together, for a dump: each
+/// thread waiting in the kernel, signalled, captures its own in the signal's handler, and this
+/// resolves them. Neither a debugger, which the Linux hosts lack, nor ptrace, which they
+/// restrict, is needed. A thread running is listed as such, not signalled: it may be inside the
+/// allocator, which the handler's allocation would corrupt.
+/// shortcut: the handler still allocates, which is not async-signal-safe: a thread that wakes
+/// between its state read and the signal may be caught inside the allocator; a few microseconds,
+/// once in a dump, of a process that is failing already.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod stacks {
+    use std::backtrace::Backtrace;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// The last capture: its thread ([`me`]) and its backtrace, unresolved.
+    static CAPTURED: AtomicPtr<(usize, Backtrace)> = AtomicPtr::new(std::ptr::null_mut());
+
+    extern "C" fn capture(_: libc::c_int) {
+        let captured = Box::into_raw(Box::new((me(), Backtrace::force_capture())));
+        // One late, for a thread given up on, is left rather than freed in a handler.
+        let null = std::ptr::null_mut();
+        let _ = CAPTURED.compare_exchange(null, captured, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn me() -> usize {
+        unsafe { libc::syscall(libc::SYS_gettid) as usize }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn me() -> usize {
+        unsafe { libc::pthread_self() }
+    }
+
+    /// Each thread: its id, as [`me`] names it, and its name.
+    #[cfg(target_os = "linux")]
+    fn threads() -> Vec<(usize, String)> {
+        let tasks = std::fs::read_dir("/proc/self/task").into_iter().flatten();
+        (tasks.flatten())
+            .filter_map(|task| {
+                let tid = task.file_name().to_str()?.parse().ok()?;
+                let name = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+                Some((tid, name.trim().to_string()))
+            })
+            .collect()
+    }
+
+    /// Signals thread `tid` if it waits in the kernel; else why not.
+    #[cfg(target_os = "linux")]
+    fn signal(tid: usize) -> Result<(), String> {
+        let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"));
+        let stat = stat.map_err(|_| "gone".to_string())?;
+        // The state follows the name, in parentheses, which may hold anything.
+        let state = stat.rsplit_once(") ").and_then(|(_, s)| s.chars().next());
+        if state != Some('S') {
+            return Err(format!("in state {state:?}, not signalled"));
+        }
+        let pid = unsafe { libc::getpid() };
+        match unsafe { libc::syscall(libc::SYS_tgkill, pid, tid as libc::pid_t, libc::SIGUSR2) } {
+            0 => Ok(()),
+            _ => Err("gone".into()),
+        }
+    }
+
+    /// shortcut: the thread ports and their list are not deallocated, once in a dump.
+    #[cfg(target_os = "macos")]
+    #[allow(deprecated)]
+    fn threads() -> Vec<(usize, String)> {
+        let (mut list, mut count) = (std::ptr::null_mut(), 0);
+        if unsafe { libc::task_threads(libc::mach_task_self(), &mut list, &mut count) } != 0 {
+            return Vec::new();
+        }
+        let ports = unsafe { std::slice::from_raw_parts(list, count as usize) };
+        (ports.iter())
+            .map(|port| unsafe { libc::pthread_from_mach_thread_np(*port) })
+            .filter(|thread| *thread != 0)
+            .map(|thread| {
+                let mut name = [0 as libc::c_char; 64];
+                unsafe { libc::pthread_getname_np(thread, name.as_mut_ptr(), name.len()) };
+                let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+                (thread, name.to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+
+    /// Signals `thread` if it waits in the kernel; else why not.
+    #[cfg(target_os = "macos")]
+    fn signal(thread: usize) -> Result<(), String> {
+        let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
+        let (mut count, port) = (libc::THREAD_BASIC_INFO_COUNT, unsafe {
+            libc::pthread_mach_thread_np(thread)
+        });
+        let flavor = libc::THREAD_BASIC_INFO as libc::thread_flavor_t;
+        let out = &mut info as *mut libc::thread_basic_info as libc::thread_info_t;
+        if unsafe { libc::thread_info(port, flavor, out, &mut count) } != 0 {
+            return Err("gone".into());
+        }
+        if info.run_state != libc::TH_STATE_WAITING {
+            return Err(format!("in run state {}, not signalled", info.run_state));
+        }
+        match unsafe { libc::pthread_kill(thread, libc::SIGUSR2) } {
+            0 => Ok(()),
+            _ => Err("gone".into()),
+        }
+    }
+
+    /// A backtrace without its capture's frames, through the signal's trampoline, nor frame
+    /// numbers, so alike stacks read alike, nor the files of std and the dependencies.
+    fn trimmed(text: &str) -> String {
+        let mut frames: Vec<Vec<&str>> = Vec::new();
+        let theirs = ["/.cargo/registry/", "/rustlib/src/rust/", "/rustc/"];
+        for line in text.lines().map(str::trim_start) {
+            let numbered = line
+                .split_once(": ")
+                .filter(|(n, _)| n.parse::<u32>().is_ok());
+            match (numbered, frames.last_mut()) {
+                (None, _) if theirs.iter().any(|t| line.contains(t)) => {}
+                (None, Some(frame)) => frame.push(line),
+                _ => frames.push(vec![numbered.map_or(line, |(_, f)| f)]),
+            }
+        }
+        let from = (frames.iter())
+            .position(|f| f[0].contains("stacks::capture"))
+            .map_or(0, |at| at + 2);
+        let frames = frames.get(from..).unwrap_or_default();
+        let frames: Vec<String> = frames.iter().map(|f| f.join("\n      ")).collect();
+        format!("    {}", frames.join("\n    "))
+    }
+
+    pub fn all() -> String {
+        let handler = capture as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
+        unsafe { libc::signal(libc::SIGUSR2, handler) };
+        let mut stacks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (id, name) in threads().into_iter().filter(|(id, _)| *id != me()) {
+            let stale = CAPTURED.swap(std::ptr::null_mut(), Ordering::SeqCst);
+            if !stale.is_null() {
+                drop(unsafe { Box::from_raw(stale) });
+            }
+            let (began, mut trace) = (Instant::now(), None);
+            let signalled = signal(id);
+            while signalled.is_ok() && trace.is_none() && began.elapsed() < Duration::from_secs(1) {
+                let captured = CAPTURED.swap(std::ptr::null_mut(), Ordering::SeqCst);
+                if captured.is_null() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                let (from, captured) = *unsafe { Box::from_raw(captured) };
+                trace = (from == id).then_some(captured);
+            }
+            let stack = match (trace, signalled) {
+                (Some(trace), _) => trimmed(&trace.to_string()),
+                (None, Err(why)) => format!("    {why}"),
+                (None, Ok(())) => "    no answer to the signal in 1 s".into(),
+            };
+            stacks.entry(stack).or_default().push(name);
+        }
+        let groups = stacks.into_iter().map(|(stack, names)| {
+            let mut counted = BTreeMap::<String, usize>::new();
+            (names.iter()).for_each(|name| *counted.entry(name.clone()).or_default() += 1);
+            let counted: Vec<String> = (counted.iter())
+                .map(|(name, n)| format!("{name} x{n}"))
+                .collect();
+            format!("{} thread(s): {}\n{stack}", names.len(), counted.join(", "))
+        });
+        groups.collect::<Vec<_>>().join("\n")
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod stacks {
+    pub fn all() -> String {
+        "none: no capture on this OS".into()
+    }
+}
+
 fn env(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
@@ -2356,9 +2881,13 @@ fn traced() {
     });
 }
 
+/// The simulation's tests one at a time: a dump signals every thread of the process.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 /// Checks 1 to 5 of the module's doc over the seeds [`SEEDS`], or those the environment names.
 #[test]
 fn replicated_collections_lose_no_acknowledged_write_and_answer_exact_gets_under_random_failures() {
+    let _alone = lock(&ONE_AT_A_TIME);
     traced();
     let steps = env("THOTH_SIM_STEPS").unwrap_or(STEPS);
     let seeds: Vec<u64> = match (env("THOTH_SIM_SEED"), env("THOTH_SIM_SEEDS")) {
@@ -2370,6 +2899,7 @@ fn replicated_collections_lose_no_acknowledged_write_and_answer_exact_gets_under
         (None, None) => SEEDS.to_vec(),
     };
     let jobs = env("THOTH_SIM_JOBS").unwrap_or(2).max(1) as usize;
+    let deadline = env("THOTH_SIM_DEADLINE").map_or(DEADLINE, Duration::from_secs);
     let queue = Arc::new(Mutex::new(seeds.clone()));
     let results = Arc::new(Mutex::new(Vec::new()));
     let workers: Vec<_> = (0..jobs.min(seeds.len()))
@@ -2379,12 +2909,10 @@ fn replicated_collections_lose_no_acknowledged_write_and_answer_exact_gets_under
                 let Some(seed) = lock(&queue).pop() else {
                     return;
                 };
-                let run = std::panic::catch_unwind(|| simulate(seed, steps));
-                let run = run.unwrap_or_else(|e| {
-                    let why = (e.downcast_ref::<String>().cloned())
-                        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-                        .unwrap_or_default();
-                    Err(format!("seed {seed} panicked: {why}"))
+                let slot = Arc::<Slot>::default();
+                let simulated = Arc::clone(&slot);
+                let run = watched(seed, deadline, slot, move || {
+                    simulate(seed, steps, &simulated)
                 });
                 match &run {
                     Ok(s) => println!(
@@ -2411,6 +2939,62 @@ fn replicated_collections_lose_no_acknowledged_write_and_answer_exact_gets_under
         "failing seeds {failed:?} of {}",
         results.len()
     );
+}
+
+/// The deadline (`thoth-ng-6xc9.170`): a seed whose main thread waits without end, here on a get
+/// through a Node whose handler waits on a lock the test holds, as on a Server lock never
+/// released, fails as a liveness violation past its deadline, and its dump names the wait and
+/// how long it lasted, reads each Node, and shows the waiting thread's stack; the test goes on
+/// without the seed's thread, which the lock's release then lets end.
+#[test]
+fn a_seed_past_its_deadline_fails_as_a_liveness_violation_whose_dump_names_where_it_waits() {
+    let _alone = lock(&ONE_AT_A_TIME);
+    traced();
+    let seed = 900;
+    let slot = Arc::<Slot>::default();
+    let sim = Sim::new(seed, &slot);
+    let held = Arc::new(Mutex::new(()));
+    let (holding, locked) = (lock(&held), Arc::clone(&held));
+    let run = watched(seed, Duration::from_secs(10), slot, move || {
+        let api = sim
+            .shared
+            .node(0)
+            .unwrap()
+            .api
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    drop(lock(&locked));
+                    next.run(request)
+                },
+            ));
+        let get = ("GET", path("pairs", "c0-k0"));
+        let via = ("main", 0, &api);
+        let (status, _) = request(&sim.shared, &sim.rt, via, (get.0, &get.1, &[], ""));
+        Err::<(), _>(format!("answered {status} through the lock held"))
+    });
+    drop(holding);
+    let dump = run.unwrap_err();
+    let waits = "main: GET /v1/tenants/default/collections/pairs/documents/c0-k0 [] via n0, for ";
+    assert!(
+        dump.contains("liveness violation: not done in 10s"),
+        "{dump}"
+    );
+    assert!(dump.contains(waits), "{dump}");
+    assert!(
+        (0..NODES).all(|n| dump.contains(&format!("n{n}: Leader n"))),
+        "{dump}"
+    );
+    assert!(dump.contains("`changes` held at 0 of 10 looks"), "{dump}");
+    // The seed's thread's stack shows the handler waiting on the lock.
+    let stack = (dump.split("thread(s): ")).find(|group| {
+        group
+            .lines()
+            .next()
+            .unwrap_or("")
+            .contains(&format!("s{seed} x1"))
+    });
+    let handler = "simulation_replicas::a_seed_past_its_deadline";
+    assert!(stack.is_some_and(|s| s.contains(handler)), "{dump}");
 }
 
 /// The search model's hits: a value written to the hit's key, at the Seq its write was
