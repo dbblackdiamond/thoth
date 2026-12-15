@@ -759,8 +759,9 @@ fn a_secondary_replica_enters_the_in_sync_set_only_holding_every_commit_let_thro
     let released = Released(Arc::clone(&cluster.faults[pa]));
     cluster.faults[pa].hold(&shard_dir(&cluster, pa, &c, &s));
     let next = std::thread::spawn(move || put(&api, second).0);
+    // Long enough that no step free of the disk, done before the next write, passes for it.
     eventually("the writer is held", || {
-        primary.shard.since_writer_progress() > Duration::from_millis(200)
+        primary.shard.since_writer_progress() > Duration::from_secs(1)
     });
 
     // The in-sync Replica asks naming the write: its commit goes to the writer, and waits.
@@ -769,7 +770,10 @@ fn a_secondary_replica_enters_the_in_sync_set_only_holding_every_commit_let_thro
         asks.taken(kept).0 >= w1
     });
     std::thread::sleep(Duration::from_secs(2));
-    assert!(!lacked.is_finished());
+    if lacked.is_finished() {
+        let (status, committed) = (lacked.join().unwrap(), primary.shard.committed_seq());
+        panic!("the write answered {status}, the writer held, committed through {committed}");
+    }
     assert_eq!(primary.shard.committed_seq(), w0);
 
     // The other asks once, keeping up but for the write; its answer, which ships it, lost.
