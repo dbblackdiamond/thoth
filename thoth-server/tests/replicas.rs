@@ -5856,12 +5856,14 @@ fn a_shard_left_below_min_in_sync_by_its_change_of_primary_replica_refuses_write
 /// named takes the role alone in its In-sync set, below `min_in_sync`, so neither its Primary
 /// term marker nor the write commits, and its searches miss the write for as long as the Shard
 /// stays below `min_in_sync`. The `failover` flag tells a client which Shards' parts may miss
-/// such writes (clustering design section 2, 2026-12-11), and only a Secondary Replica sets it
-/// (`failing_over`): this part is read unflagged. Each search through the other Nodes, from a
-/// Catalog window past the role taken, flags the Shard, reads it committed through the write,
-/// or is refused.
+/// such writes (clustering design section 2, 2026-12-11), and a Primary Replica that has not
+/// committed its Primary term marker sets it (`failing_over`, `thoth-ng-6xc9.161`). Each search
+/// through the other Nodes, the Replica named's own and one holding no Replica of the Shard, from
+/// a Catalog window past the role taken, flags the Shard or reads it committed through the
+/// write, and each Node answers one. The Node cut off back, its Replica in the set again, the
+/// marker commits: answered unflagged, committed through the write. It fails without the flag,
+/// unflagged and committed short of the write.
 #[test]
-#[ignore = "thoth-ng-6xc9.161: a Primary Replica named below `min_in_sync` serves searches, unflagged, that miss a write the one it replaced acknowledged"]
 fn a_primary_replica_named_below_min_in_sync_flags_its_searches_missing_a_write_its_predecessor_acknowledged(
 ) {
     let cluster = Cluster::of(3, failover);
@@ -5926,10 +5928,12 @@ fn a_primary_replica_named_below_min_in_sync_flags_its_searches_missing_a_write_
     let taken = || taking.shard.replica().role == ReplicaRole::PrimaryReplica;
     eventually_within(Duration::from_secs(120), "the role taken", taken);
     std::thread::sleep(Duration::from_secs(2));
-    for n in (0..3).filter(|n| *n != lost) {
+    // Whether a search through `n` flags the Shard and reads it committed through the write;
+    // none unanswered, as another Shard failing over too may leave it on a loaded machine.
+    let read = |n: usize| {
         let (status, found) = search_every(&cluster.nodes[n]);
         if status != StatusCode::OK {
-            continue;
+            return None;
         }
         let freshness = found["freshness"].as_array().unwrap();
         let part = freshness.iter().find(|f| f["shard"] == s.shard_id);
@@ -5940,5 +5944,17 @@ fn a_primary_replica_named_below_min_in_sync_flags_its_searches_missing_a_write_
             "through Node {n}, Shard {} read unflagged, committed through {committed:?}, without doc-{i} acknowledged at Seq {seq}: {found}",
             s.shard_id
         );
+        Some((flagged == Some(true), committed >= Some(seq)))
+    };
+    let others: Vec<usize> = (0..3).filter(|n| *n != lost).collect();
+    for n in &others {
+        eventually("a search answered", || read(*n).is_some());
+    }
+    assert!(taking.shard.committed_seq() < seq, "below `min_in_sync`");
+    cluster.network.heal();
+    all_in_sync(&cluster);
+    for n in &others {
+        let fresh = || read(*n) == Some((false, true));
+        eventually("answered unflagged, committed through the write", fresh);
     }
 }

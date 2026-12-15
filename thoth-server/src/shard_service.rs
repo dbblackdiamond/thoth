@@ -283,7 +283,8 @@ pub enum ShardResponse {
     Search {
         lists: Vec<Result<ClauseLists, ApiError>>,
         /// Whether each Shard, in the order of `lists`, was read on a Replica whose Primary
-        /// Replica is lost or being replaced ([`failing_over`], `thoth-ng-6xc9.84`); empty when
+        /// Replica is lost or being replaced, or on a Primary Replica that has not committed its
+        /// Primary term marker ([`failing_over`], `thoth-ng-6xc9.84`); empty when
         /// none was. New in 0.0.4: set only for a Collection of more than one Replica, which
         /// only a cluster at level 0.0.4 or above holds.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
