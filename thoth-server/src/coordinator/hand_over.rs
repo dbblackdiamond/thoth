@@ -29,7 +29,7 @@
 //! [`fenced`]: super::fenced
 use super::bootstrap::source_address;
 use super::dropping::remove_tree;
-use super::moves::block_on;
+use super::moves::{block_on, Aside};
 use super::route::{current_window, locate};
 use super::{lock, ApiError, Coordinator};
 use crate::catalog::{Catalog, CatalogError, Change, Collection, CollectionState, Move, MoveStep};
@@ -376,6 +376,15 @@ impl Coordinator {
             if let Some(why) = waits_for_release(&catalog, m, self.release()) {
                 return Err(ApiError::MoveRefused(why));
             }
+        }
+        // A change of its commit mode on a thread of its own would cross the fence: asked again
+        // once it is made, no progress meanwhile, as a fence its disk holds (thoth-ng-6xc9.152).
+        let changing = !matches!(
+            lock(&self.roles).get(&identity),
+            None | Some(Aside::Waited(_))
+        );
+        if changing {
+            return Err(ApiError::ShardUnavailable);
         }
         // Its commit mode kept: leaving it would commit what waits on its In-sync set (CL2).
         let fence = ReplicaState {

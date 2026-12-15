@@ -457,6 +457,10 @@ pub struct Coordinator {
     /// The changes of role the reconcile left to a thread of their own, by Shard, one at a time
     /// ([`Coordinator::run_roles`]).
     roles: Mutex<HashMap<ShardIdentity, moves::Aside>>,
+    /// The retention pins the reconcile last asked each Shard here to hold, by Shard, until a
+    /// thread of its own takes and releases them off `changes` ([`Coordinator::run_pins`],
+    /// `thoth-ng-6xc9.152`).
+    pin_asks: Mutex<HashMap<ShardIdentity, moves::PinAsk>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -717,6 +721,7 @@ impl Coordinator {
             secondaries: Mutex::default(),
             followers: Mutex::default(),
             roles: Mutex::default(),
+            pin_asks: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             replacing: Mutex::default(),
@@ -726,6 +731,11 @@ impl Coordinator {
         let catalog = coordinator.catalog.snapshot();
         for collection in &catalog.collections {
             coordinator.reconcile(collection);
+        }
+        // Nothing waits on `changes` yet, and the Shards' disks just answered their opens.
+        coordinator.set_modes_now();
+        for identity in coordinator.pins_due() {
+            coordinator.hold_pins(identity);
         }
         // shortcut: at start a drop left unfinished runs before the Server serves; move it to
         // a background task if a large one delays starts.
@@ -1234,7 +1244,8 @@ impl Coordinator {
         let hosts = std::mem::take(&mut *lock(&self.hosts));
         (hosts.values().flat_map(|h| &h.shards)).for_each(|s| s.shard.close());
         drop(hosts);
-        while !lock(&self.pins).is_empty() {
+        lock(&self.pin_asks).retain(|_, ask| ask.running);
+        while !lock(&self.pins).is_empty() || !lock(&self.pin_asks).is_empty() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }

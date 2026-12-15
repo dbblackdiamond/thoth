@@ -553,11 +553,14 @@ fn each_secondary_replica_opens_as_one_follows_its_primary_replica_s_log_and_ent
         assert!(!others.contains(&primary));
         assert!(s.in_sync.contains(&primary));
         primaries.insert(primary);
-        // Its Primary Replica is one, and holds a retention pin for each Secondary Replica.
+        // Its Primary Replica is one, and holds a retention pin for each Secondary Replica, taken
+        // on a thread its reconcile starts (thoth-ng-6xc9.152).
         let held = replica(&cluster.nodes[cluster.at(primary)], &c, s);
         assert_eq!(held.shard.replica().role, ReplicaRole::PrimaryReplica);
         let holders: BTreeSet<String> = others.iter().map(|n| replica_holder(*n)).collect();
-        assert_eq!(pinned(&held), holders);
+        eventually("a pin for each Secondary Replica", || {
+            pinned(&held) == holders
+        });
     }
     // The Primary Replicas are spread: each on the Node holding the fewest.
     assert_eq!(primaries.len(), 2);

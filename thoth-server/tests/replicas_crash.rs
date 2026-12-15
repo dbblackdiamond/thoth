@@ -1168,3 +1168,67 @@ fn a_secondary_replica_restarted_cut_off_serves_no_search_on_an_older_catalog() 
     run.network.heal();
     run.check();
 }
+
+/// The holders of the retention pins `replica` holds.
+fn pinned(replica: &ShardHost) -> BTreeSet<String> {
+    let pins = replica.shard.retention_pins().into_iter();
+    pins.map(|p| p.holder).collect()
+}
+
+/// CL9, CL13, PL4 (thoth-ng-6xc9.152): what the reconcile leaves to threads of their own, each
+/// waiting on the Primary Replica's disk that hangs, then the power cut there. `replicas`
+/// lowered: the Secondary Replica's pin's release and the leave of the outside commit wait; cut,
+/// the Node starts with the pin released and out of the outside commit, and takes writes alone.
+/// Raised again: the pin of the add from it waits; cut, the start takes it, and the add copies,
+/// catches up and enters the In-sync set, every write acknowledged read back. A pin left by a
+/// cut is never one the Catalog names no more, nor is one it names lost.
+#[test]
+fn pins_and_a_commit_mode_waiting_on_a_disk_that_hangs_cut_there_are_set_at_the_start() {
+    let mut run = Run::new("pins held, then cut".into(), 3);
+    run.begin();
+    let (p, secondary) = (run.p, run.id(run.s));
+    run.faults[p].hold(&run.shard_dir(p));
+    // The alter answers once both Nodes follow it, the Primary Replica's while its disk hangs.
+    let (path, lower) = (format!("{COLLECTIONS}/articles"), r#"{"replicas":1}"#);
+    run.until("`replicas` lowered, followed", |r| {
+        let altered = call(&r.nodes[0].api, "PATCH", &path, lower);
+        runtime().block_on(altered).0 == StatusCode::OK
+    });
+    // The commit's wait on the member that left is over: its leave of the outside commit is due.
+    let lag_timeout = run.nodes[p].coordinator.settings().replica_lag_timeout;
+    std::thread::sleep(lag_timeout + Duration::from_secs(1));
+    let held = run.replica(p).unwrap();
+    assert_eq!(pinned(&held), BTreeSet::from([replica_holder(secondary)]));
+    assert!(held.shard.replica().outside_commit);
+    drop(held);
+    run.faults[p].recover();
+    run.restart(p, true);
+    let held = run.replica(p).unwrap();
+    assert_eq!(pinned(&held), BTreeSet::new());
+    assert!(!held.shard.replica().outside_commit);
+    drop(held);
+    let i = run.next();
+    run.until("a write taken by the Primary Replica alone", |r| {
+        r.put(0, i) == StatusCode::OK
+    });
+    run.faults[p].hold(&run.shard_dir(p));
+    run.resize(2);
+    let c = run.c;
+    run.until("the add listed, its source following it", |r| {
+        let added = r.nodes[0].coordinator.add_replica(c, 1, secondary);
+        runtime().block_on(added).is_ok()
+    });
+    let held = run.replica(p).unwrap();
+    assert_eq!(pinned(&held), BTreeSet::new());
+    drop(held);
+    run.faults[p].recover();
+    run.restart(p, true);
+    let m = run.shard().moving.expect("the add listed");
+    let held = run.replica(p).unwrap();
+    assert_eq!(pinned(&held), BTreeSet::from([m.holder()]));
+    drop(held);
+    run.until("the Replica added settles", |r| {
+        r.shard().placement.len() == 2 && r.settled()
+    });
+    run.check();
+}

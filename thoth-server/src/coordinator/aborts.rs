@@ -305,7 +305,7 @@ impl Coordinator {
         self: &Arc<Self>,
         name: &str,
         every: Duration,
-        mut look: impl FnMut(&Self, &tokio::runtime::Runtime, bool) + Send + 'static,
+        mut look: impl FnMut(&Arc<Self>, &tokio::runtime::Runtime, bool) + Send + 'static,
     ) {
         let this = Arc::downgrade(self);
         let watch = move || {

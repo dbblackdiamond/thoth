@@ -360,14 +360,16 @@ fn a_node_whose_replica_waits_out_its_lease_to_become_primary_follows_other_cata
     cluster.network.heal();
 }
 
-/// PL4, CL9 (found by the simulation of thoth-ng-6xc9.13): a Primary Replica whose disk hangs,
-/// idle, loses its Secondary Replica to a lowered `replicas`, so that its Node's reconcile
-/// releases that Secondary Replica's retention pin on the disk that hangs: meanwhile that Node
-/// must follow a create placed on it alone, which answers 201. It fails with the pin released on
-/// the reconcile, under the Node's Catalog changes: the create is not answered while the disk
-/// hangs, nor is any other Catalog change applied on that Node.
+/// PL4, CL9, CL13 (thoth-ng-6xc9.152, found by the simulation of thoth-ng-6xc9.13): a Primary
+/// Replica whose disk hangs, idle, loses its Secondary Replica to a lowered `replicas`, so that
+/// its Node releases that Secondary Replica's retention pin, and, once the commit's wait on the
+/// member that left is over (`server.replica_lag_timeout` at most), takes the Replica out of
+/// the outside commit, each a manifest publish on the disk that hangs: past that wait the Node
+/// still follows a create placed on it alone, which answers 201, and the alter is answered.
+/// Once the disk answers, the pin is released and the Replica commits on its own. It fails with
+/// either publish under the Node's Catalog changes: the create is never answered while the
+/// disk hangs.
 #[test]
-#[ignore = "fails: the reconcile thread waits in hold_move's release_retention_pin on the disk that hangs (ManifestStore::publish), so the Node applies no Catalog change; a follow-up of thoth-ng-6xc9.13"]
 fn a_node_whose_primary_replica_s_disk_hangs_while_a_retention_pin_goes_follows_other_catalog_changes(
 ) {
     let cluster = Cluster::of_three(short_timeouts);
@@ -376,6 +378,7 @@ fn a_node_whose_primary_replica_s_disk_hangs_while_a_retention_pin_goes_follows_
     // Only the Primary Replica's Node takes the create.
     cluster.drain(q);
     cluster.same();
+    let primary = cluster.replica(p, &c, &s);
     cluster.faults[p].hold(&cluster.shard_dir(p, &c, &s));
     let leader = cluster.nodes[0].api.clone();
     let lowered = std::thread::spawn(move || {
@@ -390,9 +393,21 @@ fn a_node_whose_primary_replica_s_disk_hangs_while_a_retention_pin_goes_follows_
     );
     let placed = cluster.nodes[0].shard();
     assert_eq!(placed.primary_replica, Some(cluster.nodes[p].id()));
+    // The commit's wait on the member that left is over: its change of commit mode is due too.
+    let lag_timeout = cluster.nodes[p].coordinator.settings().replica_lag_timeout;
+    std::thread::sleep(lag_timeout + Duration::from_secs(1));
     let took = created(&cluster, &notes(), Duration::from_secs(20));
     println!("the create placed on the Node whose disk hangs answered {took:?} after it was sent");
-    cluster.faults[p].release();
     let (status, answer) = lowered.join().unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
+    // Neither publish made while the disk hangs.
+    let state = primary.shard.replica();
+    assert!(state.outside_commit, "{state:?}");
+    assert_eq!(primary.shard.retention_pins().len(), 1);
+    cluster.faults[p].release();
+    let what = "the pin released, and the commit the Replica's own";
+    eventually(what, Duration::from_secs(30), || {
+        primary.shard.retention_pins().is_empty() && !primary.shard.replica().outside_commit
+    });
+    drop(primary);
 }

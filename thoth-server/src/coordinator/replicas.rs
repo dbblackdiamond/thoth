@@ -41,7 +41,7 @@
 //! [`ShardRequest::ShipReplica`]: crate::shard_service::ShardRequest::ShipReplica
 use super::catch_up::{records, PART_BYTES};
 use super::hand_over::cannot_lead;
-use super::moves::block_on;
+use super::moves::{block_on, Aside};
 use super::route::{current_window, locate};
 use super::{holds_primary, lock, ApiError, Coordinator};
 use super::{IN_SYNC_CHANGES, REPLICA_LAG_SECONDS, REPLICA_LAG_SEQS};
@@ -338,7 +338,7 @@ impl Coordinator {
                 .entry(identity)
                 .or_default()
                 .let_go(node, Some(c.version));
-            self.hold_commit_mode(identity, &host)?;
+            self.set_commit_mode(identity);
         }
         let catalog = self.catalog.snapshot();
         let durable = host.shard.durable_seq();
@@ -368,6 +368,12 @@ impl Coordinator {
         // commit waiting on it, gone (thoth-ng-6xc9.113). Its next ask reads the change.
         let now = self.catalog.snapshot();
         if locate(&now, identity).is_none_or(|(now, _)| now.version != c.version) {
+            return Ok(());
+        }
+        // Another change of the Replica's state under way, as of its commit mode, on a thread of
+        // its own (`moves::change_role`): the commit mode set here would cross it. The next ask
+        // admits it.
+        if lock(&self.roles).contains_key(&identity) {
             return Ok(());
         }
         lock(&self.followers)
@@ -478,19 +484,32 @@ impl Coordinator {
     }
 
     /// Puts the Primary Replica `host` of Shard `identity` under the outside commit, or takes it
-    /// out, as [`Self::commits_outside`] says from this Node's Catalog. Out of it, the Replica
-    /// commits what it holds. Under `changes`, once a promotion setting the Replica's role is
-    /// done ([`Self::after_promotion`]). Blocking.
+    /// out, as [`Self::commit_mode`] says, in place. Under `changes`, no other change of the
+    /// Replica's state under way ([`Self::admit`]). Blocking.
     fn hold_commit_mode(&self, identity: ShardIdentity, host: &ShardHost) -> Result<(), ApiError> {
-        let replica = self.after_promotion(host);
-        let catalog = self.catalog.snapshot();
-        let Some((c, at)) = locate(&catalog, identity) else {
+        let Some(replica) = self.commit_mode(identity, host) else {
             return Ok(());
         };
+        let set = block_on(host.shard.set_replica(replica));
+        set.map(drop).map_err(append_error)
+    }
+
+    /// The state that puts the Primary Replica `host` of Shard `identity` under the outside
+    /// commit, or takes it out, as [`Self::commits_outside`] says from this Node's Catalog, if it
+    /// differs from the one it holds. Out of it, the Replica commits what it holds. Read once a
+    /// promotion setting the Replica's role is done ([`Self::after_promotion`]).
+    pub(super) fn commit_mode(
+        &self,
+        identity: ShardIdentity,
+        host: &ShardHost,
+    ) -> Option<ReplicaState> {
+        let replica = self.after_promotion(host);
+        let catalog = self.catalog.snapshot();
+        let (c, at) = locate(&catalog, identity)?;
         let s = &c.shards[at];
         let outside_commit = self.commits_outside(identity, (c, s));
         if replica.role != ReplicaRole::PrimaryReplica || replica.outside_commit == outside_commit {
-            return Ok(());
+            return None;
         }
         // Deposed, its reconcile not run yet, it never leaves the outside commit: that would
         // commit its durable tail, which the Replica named in its place may lack, and the
@@ -498,13 +517,12 @@ impl Coordinator {
         // back (CL2, CL7). A Node slow under load had done so (thoth-ng-6xc9.113).
         let named = holds_primary(s, self.node_id()) && s.primary_term == replica.primary_term;
         if replica.outside_commit && !named {
-            return Ok(());
+            return None;
         }
-        let set = block_on(host.shard.set_replica(ReplicaState {
+        Some(ReplicaState {
             outside_commit,
             ..replica
-        }));
-        set.map(drop).map_err(append_error)
+        })
     }
 
     /// The Seq the Primary Replica of Shard `s` of `c` (`identity`), durable through `durable`,
@@ -756,9 +774,11 @@ impl Coordinator {
                     f.unshippable.remove(&node);
                     drop(followers);
                     tracing::warn!(collection_id = %id, shard, %node, move_id, "a Secondary Replica asked for a Seq the log no longer holds: it is added again, copied anew from files");
-                    // One reconcile at a time: two would release one pin twice.
+                    // One reconcile at a time; the pins it asks for then on their own thread
+                    // (`Coordinator::hold_pins`, thoth-ng-6xc9.152).
                     let _changes = lock(&this.changes);
                     this.reconcile_placed();
+                    this.run_roles();
                 }
                 Err(e) => {
                     tracing::info!(collection_id = %id, shard, %node, cause = %e, "a Secondary Replica that asked for a Seq the log no longer holds is not added again: proposed again")
@@ -779,7 +799,7 @@ impl Coordinator {
     /// removal is proposed first, under this Replica's Primary term (CL3), and it is let go of
     /// only once that is applied here, committed, then waited on as a member that left (CL13),
     /// or refused, as out of the set (CL2, `thoth-ng-6xc9.125`). Under `changes`. Blocking.
-    fn lapse(&self, (c, at): (&Collection, usize), node: Uuid, since: Duration) {
+    fn lapse(self: &Arc<Self>, (c, at): (&Collection, usize), node: Uuid, since: Duration) {
         let (identity, s) = (c.identity(at), &c.shards[at]);
         let _changes = lock(&self.changes);
         let named =
@@ -825,22 +845,31 @@ impl Coordinator {
         self.set_commit_mode(identity);
     }
 
-    /// [`Self::hold_commit_mode`] of the Primary Replica here of Shard `identity`, if it is
-    /// hosted; a failure is logged, and the next change sets it again. Under `changes`.
-    fn set_commit_mode(&self, identity: ShardIdentity) {
-        let host = self.service.shard(identity);
-        if let Err(e) = host.and_then(|host| self.hold_commit_mode(identity, &host)) {
-            let (collection_id, shard) =
-                (Uuid::from_u128(identity.collection_id), identity.shard_id);
-            tracing::warn!(%collection_id, shard, cause = %e, "the Primary Replica's commit mode is not set: set again at its next change");
+    /// Sets the commit mode of the Primary Replica here of Shard `identity`, if it is hosted, as
+    /// [`Self::commit_mode`] says, on a thread of its own, as the reconcile's change of a
+    /// Replica's role: its manifest publish waits on its disk, which may hang, and `changes` is
+    /// held (`moves::change_role`, `thoth-ng-6xc9.152`). Left alone while another change of the
+    /// Replica's state is under way: the reconcile its thread ends with sets the mode.
+    fn set_commit_mode(self: &Arc<Self>, identity: ShardIdentity) {
+        let Ok(host) = self.service.shard(identity) else {
+            return;
+        };
+        if lock(&self.roles).contains_key(&identity) {
+            return;
+        }
+        if let Some(replica) = self.commit_mode(identity, &host) {
+            let due = Aside::Due(Arc::downgrade(&host), replica, None);
+            lock(&self.roles).insert(identity, due);
+            self.run_roles();
         }
     }
 
     /// Sets the commit mode of the Primary Replica here of Shard `s` of `c` (`identity`) as
     /// [`Self::commits_outside`] says, if it differs: once the wait after a member left the
     /// In-sync set is over, so that a Primary Replica left alone in it commits what it holds
-    /// (CL13). The Replica is not held while `changes` is taken. Blocking.
-    fn settle(&self, (c, s): (&Collection, &ShardRange), identity: ShardIdentity) {
+    /// (CL13), on a thread of its own ([`Self::set_commit_mode`]). The Replica is not held while
+    /// `changes` is taken.
+    fn settle(self: &Arc<Self>, (c, s): (&Collection, &ShardRange), identity: ShardIdentity) {
         let differs = self.service.shard(identity).is_ok_and(|host| {
             let replica = host.shard.replica();
             replica.role == ReplicaRole::PrimaryReplica
@@ -859,7 +888,7 @@ impl Coordinator {
     /// it again while it lags. Applied, the Primary Replica leaves the outside commit unless
     /// something else holds it there, committing what it holds. Blocking.
     fn remove_lagging(
-        &self,
+        self: &Arc<Self>,
         (c, at): (&Collection, usize),
         (node, primary_term): (Uuid, u64),
         since: Duration,
@@ -965,7 +994,12 @@ impl Coordinator {
     /// place need not wait out the lease it granted it ([`Self::given_up`], CL12). Blocking.
     ///
     /// [`ShardRequest::Left`]: crate::shard_service::ShardRequest::Left
-    pub(super) fn left_by(&self, identity: ShardIdentity, node: Uuid, (was, now): (u64, u64)) {
+    pub(super) fn left_by(
+        self: &Arc<Self>,
+        identity: ShardIdentity,
+        node: Uuid,
+        (was, now): (u64, u64),
+    ) {
         let mut followers = lock(&self.followers);
         followers
             .entry(identity)
