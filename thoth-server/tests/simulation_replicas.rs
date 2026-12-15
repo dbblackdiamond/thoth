@@ -44,8 +44,10 @@
 //!    write is a put acknowledged at a Seq it indexed returned; whole unless `partial` says
 //!    otherwise. And no Shard not flagged `failover` misses a write acknowledged more than
 //!    [`IN_TOUCH`] before the search was sent, the bound of a Secondary Replica in touch. The
-//!    runs of `failover` answers per Shard and the ages of the writes missed are reported. At
-//!    the end a search through every Node finds each key as the gets read it.
+//!    runs of `failover` answers per Shard and the ages of the writes missed are reported, not
+//!    judged: a Shard below `min_in_sync` is flagged until a member is back, past the 10 s
+//!    budget (the owner's exception, `thoth-ng-6xc9.161`). At the end a search through every
+//!    Node finds each key as the gets read it.
 //!
 //! The failure timeouts are shortened together, as `tests/replicas_crash.rs` shortens them
 //! ([`tune`]), and the Canonical log is not compacted unless `THOTH_SIM_COMPACTION=1`
@@ -108,7 +110,8 @@ const TOP_K: usize = 1000;
 const IN_TOUCH: Duration = Duration::from_secs(5);
 /// Answers flagged `failover` this close together are one run of them.
 const FAILOVER_GAP: Duration = Duration::from_secs(3);
-/// The owner's budget for a run of searches answered `failover`.
+/// The owner's budget for a run of searches answered `failover`, but below `min_in_sync`, where
+/// the new Primary Replica's marker commits only once a member is back (`thoth-ng-6xc9.161`).
 const FAILOVER_BUDGET: Duration = Duration::from_secs(10);
 /// `search.freshness_target` (the default, which [`tune`] keeps): a Secondary Replica whose
 /// Indexing lag passed it serves no search unless the search reads it `lagging` (ADR-0007).
