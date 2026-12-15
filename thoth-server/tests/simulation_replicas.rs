@@ -3,8 +3,9 @@
 //! network, each over its own data directory through a `FaultFs`; two Collections of two Shards,
 //! `pairs` of `replicas` 2 and `trios` of `replicas` 3, its `min_in_sync` 1 or 2 by the seed.
 //! Clients, each on keys of its own, write, delete, get and search through random Nodes, a write
-//! with no answer sent once more through another Node under its Op id, while the main thread draws a step
-//! every few hundred milliseconds from the seed ([`Sim::step`] lists them and their weights):
+//! with no answer sent once more through another Node under its Op id, while the main thread
+//! draws a step every few hundred milliseconds from the seed ([`Sim::step`] lists them and their
+//! weights):
 //! partitions both ways and one way, a Node cut off, a voter cut off (the Leader, one time in
 //! three) and the voters cut off from each other (no Leader), lost and delayed messages, a Node
 //! crashed (its Coordinator dropped, unreached, without a stop), its power cut (`FaultFs`) or
@@ -41,11 +42,10 @@
 //!    `visibility_seq`, a put through that and its `indexed_seq`, VG2), each hit a value written
 //!    to its key at the Seq it was acknowledged at, and each of the client's keys whose last
 //!    write is a put acknowledged at a Seq it indexed returned; whole unless `partial` says
-//!    otherwise. And no Shard not flagged
-//!    `failover` misses a write acknowledged more than [`IN_TOUCH`] before the search was sent,
-//!    the bound of a Secondary Replica in touch. The runs of `failover` answers per Shard and
-//!    the ages of the writes missed are reported. At the end a search through every Node finds
-//!    each key as the gets read it.
+//!    otherwise. And no Shard not flagged `failover` misses a write acknowledged more than
+//!    [`IN_TOUCH`] before the search was sent, the bound of a Secondary Replica in touch. The
+//!    runs of `failover` answers per Shard and the ages of the writes missed are reported. At
+//!    the end a search through every Node finds each key as the gets read it.
 //!
 //! The failure timeouts are shortened together, as `tests/replicas_crash.rs` shortens them
 //! ([`tune`]), and the Canonical log is not compacted unless `THOTH_SIM_COMPACTION=1`
@@ -110,6 +110,9 @@ const IN_TOUCH: Duration = Duration::from_secs(5);
 const FAILOVER_GAP: Duration = Duration::from_secs(3);
 /// The owner's budget for a run of searches answered `failover`.
 const FAILOVER_BUDGET: Duration = Duration::from_secs(10);
+/// `search.freshness_target` (the default, which [`tune`] keeps): a Secondary Replica whose
+/// Indexing lag passed it serves no search unless the search reads it `lagging` (ADR-0007).
+const FRESHNESS_TARGET: Duration = Duration::from_secs(30);
 
 /// The settings of every Node: the least `server.primary_replica_timeout` (3 s), a 1 s lease
 /// under 200 ms of drift, a 3 s lag timeout, and a 5 s request deadline, so that a write held
@@ -385,10 +388,17 @@ struct Searches {
     /// committed but not indexed, the most over the run.
     uncommitted: [Duration; 2],
     unindexed: [Duration; 2],
-    /// By Collection and Shard, each run of answers flagged `failover`: when the first and the
-    /// last came, and how many.
-    failovers: BTreeMap<(usize, u32), Vec<(Instant, Instant, u64)>>,
+    /// Shards' parts not flagged `failover` that had not indexed a write acknowledged more than
+    /// [`FRESHNESS_TARGET`] before the search was sent. Allowed: a Primary Replica serves
+    /// whatever its lag, a Shard read `lagging` past it, and a Replica's Indexing lag counts
+    /// from its open (`log::throttle`), so one reopened with Seqs to build serves meanwhile.
+    stale: u64,
+    /// By Collection and Shard, each run of answers flagged `failover`.
+    failovers: BTreeMap<(usize, u32), Vec<FailoverRun>>,
 }
+
+/// When the first and the last answer of a run flagged `failover` came, and how many.
+type FailoverRun = (Instant, Instant, u64);
 
 impl Searches {
     /// The run's searches, for its summary: the runs of `failover` answers against
@@ -396,13 +406,15 @@ impl Searches {
     fn text(&self) -> String {
         let s = |d: Duration| format!("{:.1} s", d.as_secs_f64());
         let mut text = format!(
-            "{} answers judged, {} keys held to be returned; oldest write missed uncommitted {} unflagged, {} flagged; committed, not indexed {} unflagged, {} flagged",
+            "{} answers judged, {} keys held to be returned; oldest write missed uncommitted {} unflagged, {} flagged; committed, not indexed {} unflagged, {} flagged; {} unflagged Shards' parts missed one unindexed past the {} freshness target",
             self.judged,
             self.held,
             s(self.uncommitted[0]),
             s(self.uncommitted[1]),
             s(self.unindexed[0]),
             s(self.unindexed[1]),
+            self.stale,
+            s(FRESHNESS_TARGET),
         );
         for ((at, shard), runs) in &self.failovers {
             let longest = runs
@@ -849,14 +861,14 @@ fn search(
 /// index Seqs through `indexed_seq`, it had committed through `committed_seq`, and its
 /// visibility generation excludes what mutations through `visibility_seq` killed, a put's
 /// victims once the Segments cover the put too (VG2). So a hit is a Revision of a committed,
-/// indexed Seq, never one so killed ([`Writes::judge_hit`]); and a key whose last write, acknowledged, is
-/// a put at an indexed Seq is returned, being live, unless the hits fill `top_k` or the answer
-/// is `incomplete`. Only the client's own keys are held to be returned: no write of theirs is
-/// in flight while it searches. Not judged, as the answer does not say it: which Replica
-/// answered, what it holds durably beyond what it committed, and whether a Shard was read
-/// `lagging`, past its freshness target. So the time a Shard may miss an acknowledged write is
-/// bounded only where the answer shows it: unflagged, by [`IN_TOUCH`]; flagged `failover`, or
-/// committed and not yet indexed, the ages are reported, not judged.
+/// indexed Seq, never one so killed ([`Writes::judge_hit`]); and a key whose last write,
+/// acknowledged, is a put at an indexed Seq is returned, being live, unless the hits fill
+/// `top_k` or the answer is `incomplete`. Only the client's own keys are held to be returned:
+/// no write of theirs is in flight while it searches. Not judged, as the answer does not say
+/// it: which Replica answered, what it holds durably beyond what it committed, and whether a
+/// Shard was read `lagging`, past its freshness target. So the time a Shard may miss an
+/// acknowledged write is bounded only where the answer shows it: unflagged, by [`IN_TOUCH`];
+/// flagged `failover`, or committed and not yet indexed, the ages are reported, not judged.
 fn judge(
     shared: &Shared,
     (at, c): (usize, Option<usize>),
@@ -1026,6 +1038,8 @@ fn judge(
         let flagged = f.failover as usize;
         searches.uncommitted[flagged] = most(searches.uncommitted[flagged], *uncommitted);
         searches.unindexed[flagged] = most(searches.unindexed[flagged], *unindexed);
+        let stale = unindexed.is_some_and(|(age, _)| age > FRESHNESS_TARGET);
+        searches.stale += u64::from(!f.failover && stale);
     }
     let now = Instant::now();
     for (&shard, _) in fresh.iter().filter(|(_, f)| f.failover) {
@@ -2325,28 +2339,6 @@ fn replicated_collections_lose_no_acknowledged_write_and_answer_exact_gets_under
     );
 }
 
-/// The model itself: a key reads its last acknowledged value or that of a write with no answer
-/// since; a value read becomes its floor; an acknowledged write forgets those before it.
-#[test]
-fn the_model_allows_the_last_acknowledged_value_or_an_unanswered_one_and_never_goes_back() {
-    let mut m = Model::default();
-    let k = || (0, "k".to_string());
-    assert!(m.may_read(&k(), None) && !m.may_read(&k(), Some(1)));
-    m.acknowledged(k(), Some(1));
-    m.unanswered(k(), Some(2));
-    m.unanswered(k(), None);
-    assert!([Some(1), Some(2), None]
-        .iter()
-        .all(|v| m.may_read(&k(), *v)));
-    assert!(!m.may_read(&k(), Some(3)));
-    m.read(k(), Some(2));
-    assert!(!m.may_read(&k(), Some(1)), "a read never goes back");
-    assert!(m.may_read(&k(), Some(2)) && m.may_read(&k(), None));
-    m.acknowledged(k(), Some(4));
-    assert!([Some(2), None].iter().all(|v| !m.may_read(&k(), *v)));
-    assert!(m.may_read(&k(), Some(4)));
-}
-
 /// The search model's hits: a value written to the hit's key, at the Seq its write was
 /// acknowledged or first found at, indexed and committed, and not killed by a later write of its
 /// key through the visibility Seq, nor applied after a later write acknowledged at a lower Seq.
@@ -2403,4 +2395,26 @@ fn a_search_hit_is_a_live_revision_of_a_value_written_to_its_key_at_its_seq() {
     let put = w.send(&k, Some(1));
     assert!(w.judge_hit(0, &hit(5, 1), fresh(30, 0)).is_ok());
     assert!(w.acknowledged(&k, put, (1, 6), now).is_some());
+}
+
+/// The model itself: a key reads its last acknowledged value or that of a write with no answer
+/// since; a value read becomes its floor; an acknowledged write forgets those before it.
+#[test]
+fn the_model_allows_the_last_acknowledged_value_or_an_unanswered_one_and_never_goes_back() {
+    let mut m = Model::default();
+    let k = || (0, "k".to_string());
+    assert!(m.may_read(&k(), None) && !m.may_read(&k(), Some(1)));
+    m.acknowledged(k(), Some(1));
+    m.unanswered(k(), Some(2));
+    m.unanswered(k(), None);
+    assert!([Some(1), Some(2), None]
+        .iter()
+        .all(|v| m.may_read(&k(), *v)));
+    assert!(!m.may_read(&k(), Some(3)));
+    m.read(k(), Some(2));
+    assert!(!m.may_read(&k(), Some(1)), "a read never goes back");
+    assert!(m.may_read(&k(), Some(2)) && m.may_read(&k(), None));
+    m.acknowledged(k(), Some(4));
+    assert!([Some(2), None].iter().all(|v| !m.may_read(&k(), *v)));
+    assert!(m.may_read(&k(), Some(4)));
 }
