@@ -310,6 +310,9 @@ impl Coordinator {
     /// far as this Node knows: its own Replica's reason ([`refuses_searches`]); another's, past
     /// its freshness target by the lag its refusal named (`lagging`), or not reached or refusing
     /// the search as unavailable, as the search `tried` it, which another Node does not explain.
+    /// It names a failover where this Node takes one to be under way: its Primary Replica lost
+    /// ([`Self::lost_primary`]), or here and not done taking the role, its Primary term marker
+    /// not committed ([`failing_over`], `thoth-ng-6xc9.161`).
     pub(super) fn unserved(
         &self,
         c: &Collection,
@@ -344,9 +347,17 @@ impl Coordinator {
             true => "its In-sync set is empty".to_owned(),
             false => members.join("; "),
         };
-        // Its Primary Replica tried and not read, or counted down here (thoth-ng-6xc9.84).
+        // Its Primary Replica tried and not read, or counted down here (thoth-ng-6xc9.84); or
+        // here, its Primary term marker not committed (thoth-ng-6xc9.161).
         let tried_primary = s.primary_replica.is_some_and(|p| tried.contains(&(at, p)));
-        let failover = (self.lost_primary((c, at), tried_primary))
+        let unmarked = || {
+            let shard = self.service.shard(c.identity(at)).ok()?;
+            let primary = shard.shard.replica().role == ReplicaRole::PrimaryReplica;
+            (primary && failing_over(c, at, here, &shard)).then(|| {
+                "its Primary Replica, on this Node, has not committed its Primary term marker, which it does once its In-sync set holds it".to_owned()
+            })
+        };
+        let failover = (self.lost_primary((c, at), tried_primary).or_else(unmarked))
             .map_or(String::new(), |why| format!("; failover: {why}"));
         ApiError::SearchUnserved(format!(
             "Shard {} of `{}` has no in-sync Replica that serves this search now: {members}{failover}; retry shortly",

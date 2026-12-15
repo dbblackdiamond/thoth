@@ -142,10 +142,11 @@ pub struct ShardFreshness {
     pub indexed_seq: u64,
     pub committed_seq: u64,
     pub visibility_seq: u64,
-    /// Read on a Secondary Replica while its Primary Replica is lost or being replaced
-    /// ([`super::failing_over`], `thoth-ng-6xc9.84`): it may lack the writes acknowledged just
-    /// before the loss until the change of Primary Replica ends (`thoth-ng-6xc9.76`). Left out
-    /// when false.
+    /// Read on a Secondary Replica while its Primary Replica is lost or being replaced, or on a
+    /// Primary Replica that has not committed its Primary term marker
+    /// ([`super::failing_over`], `thoth-ng-6xc9.84`, `thoth-ng-6xc9.161`): it may lack the
+    /// writes acknowledged just before the loss until the change of Primary Replica ends
+    /// (`thoth-ng-6xc9.76`), below `min_in_sync` until a member is back. Left out when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub failover: bool,
 }

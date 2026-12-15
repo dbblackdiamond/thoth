@@ -66,12 +66,20 @@ type Silent = HashMap<Uuid, Instant>;
 /// read by a search, is one whose Primary Replica is lost or being replaced
 /// (`thoth-ng-6xc9.84`): of a Collection of more than one Replica, a Secondary Replica by its
 /// role that is out of touch with its Primary Replica ([`ShardHost::hears_primary`]), or that
-/// the Catalog names the Primary Replica and that still waits out its lease. Until the change of
-/// Primary Replica ends, it may lack the writes acknowledged in its last round trip with the one
-/// lost (`thoth-ng-6xc9.76`).
+/// the Catalog names the Primary Replica and that still waits out its lease; or a Primary
+/// Replica by its role that has not committed its Primary term marker, or what it held at its
+/// open ([`ShardHost::committed_its_term`], `thoth-ng-6xc9.161`), as one named alone in its
+/// In-sync set below `min_in_sync`, where nothing commits until a member is back. Until the
+/// change of Primary Replica ends, it may lack the writes acknowledged in its last round trip
+/// with the one lost (`thoth-ng-6xc9.76`): a Primary Replica's committed Seq is what it last
+/// heard as a Secondary Replica until the marker commits.
 pub(crate) fn failing_over(c: &Collection, at: usize, node: Uuid, shard: &ShardHost) -> bool {
-    let secondary = shard.shard.replica().role == ReplicaRole::SecondaryReplica;
-    c.replicas > 1 && secondary && (holds_primary(&c.shards[at], node) || !shard.hears_primary())
+    let lost = || holds_primary(&c.shards[at], node) || !shard.hears_primary();
+    c.replicas > 1
+        && match shard.shard.replica().role {
+            ReplicaRole::SecondaryReplica => lost(),
+            ReplicaRole::PrimaryReplica => !shard.committed_its_term(),
+        }
 }
 
 impl Coordinator {
