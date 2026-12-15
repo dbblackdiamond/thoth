@@ -760,9 +760,13 @@ fn a_secondary_replica_behind_a_new_primary_replica_s_compacted_log_enters_the_i
         || {
             i += 1;
             put(&cluster, i);
-            (cluster.replica(b, c).shard)
-                .ship_frames(from, u64::MAX)
-                .is_err()
+            let host = cluster.replica(b, c);
+            // The PK directory flushes at its memtable budget, which two keys never fill: until
+            // it does, its durable Seq holds the compaction horizon back (never on Linux in 120 s).
+            if i % 50 == 0 {
+                host.shard.flush_pk_directory().unwrap();
+            }
+            host.shard.ship_frames(from, u64::MAX).is_err()
         },
     );
     cluster.down(p, true);
