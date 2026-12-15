@@ -1159,6 +1159,22 @@ impl Coordinator {
         self.remote.as_ref().map(|(_, network)| network)
     }
 
+    /// Tests only: the Leader as this Node knows it.
+    #[doc(hidden)]
+    pub fn leader(&self) -> Option<Uuid> {
+        self.catalog.leader()
+    }
+
+    /// Tests only: whether a change or a reconcile holds `changes` now, for the dump of a test
+    /// whose cluster stopped making progress.
+    #[doc(hidden)]
+    pub fn changes_held(&self) -> bool {
+        matches!(
+            self.changes.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     /// Tests only: the Replicas of Collection `id` this Node holds open.
     #[doc(hidden)]
     pub fn replicas(&self, id: Uuid) -> Vec<Arc<ShardHost>> {
