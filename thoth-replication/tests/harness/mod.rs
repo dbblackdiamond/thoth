@@ -17,7 +17,7 @@ use openraft::{OptionalSend, RaftMetrics, RaftNetworkFactory, RaftNetworkV2, Ser
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thoth_engine::clock::Clock;
@@ -227,6 +227,10 @@ pub struct Net {
     /// AppendEntries without entries delivered: heartbeats, the quorum rounds of Read barriers
     /// among them, and commit updates.
     empty_appends: AtomicU64,
+    /// Messages without a delay delivered without a timer, which in real time rounds up to the
+    /// next millisecond: for measurements. Off, a message always yields to a timer, as the
+    /// seeded schedules were drawn with.
+    at_once: AtomicBool,
 }
 
 /// Random delays and losses, drawn from a seed in the order messages are sent.
@@ -248,11 +252,16 @@ impl Net {
                 max_delay: Duration::ZERO,
             }),
             empty_appends: AtomicU64::new(0),
+            at_once: AtomicBool::new(false),
         })
     }
 
     pub fn empty_appends(&self) -> u64 {
         self.empty_appends.load(Ordering::SeqCst)
+    }
+
+    pub fn deliver_at_once(&self) {
+        self.at_once.store(true, Ordering::SeqCst);
     }
 
     pub fn faults(&self, lost_per_mille: u64, max_delay: Duration) {
@@ -351,7 +360,9 @@ impl Conn {
             tokio::time::sleep(option.soft_ttl()).await;
             return Err(unreachable("lost"));
         }
-        tokio::time::sleep(delay).await;
+        if !delay.is_zero() || !self.net.at_once.load(Ordering::SeqCst) {
+            tokio::time::sleep(delay).await;
+        }
         let raft = self
             .net
             .rafts

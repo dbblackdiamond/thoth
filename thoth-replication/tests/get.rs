@@ -351,7 +351,8 @@ where
 }
 
 /// Get latency and rate in steady state on a Shard of three Data Replicas, its Read barrier's
-/// round over the in-memory network, beside a Shard of one copy (`Shard::get`, as on `main`),
+/// round over the in-memory network without a timer per message, beside a Shard of one copy
+/// (`Shard::get`, as on `main`),
 /// both on disks that sync and holding the same 1,000 documents: `cargo test --release -p
 /// thoth-replication --test get -- --ignored --nocapture measure`.
 #[test]
@@ -364,6 +365,7 @@ fn measure_get_latency_and_rate_beside_a_shard_of_one_copy() {
             ..Setup::threaded(37)
         };
         let group = Arc::new(Group::start(setup).await);
+        group.net.deliver_at_once();
         let primary = group.wait_primary(None).await;
         let replica = running(&group, primary);
         let writes = (0..DOCS).map(|i| {
@@ -390,6 +392,8 @@ fn measure_get_latency_and_rate_beside_a_shard_of_one_copy() {
         for w in join_all(writes).await {
             w.unwrap();
         }
+        // Steady state: what both Engines do in the background once written is done.
+        tokio::time::sleep(Duration::from_secs(10)).await;
         for (in_flight, total) in [(1, 5_000), (64, 64_000)] {
             let replica = running(&group, primary);
             let replicated = move |pk: Vec<u8>| {
