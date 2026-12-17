@@ -34,7 +34,7 @@ use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::Clock;
@@ -223,6 +223,9 @@ pub struct Options {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Written {
     pub appended: Appended,
+    /// The write's own entry: proposed under its Primary term by the Replica that answers it.
+    /// A deduplicated write's entry is not the one that wrote its Batch.
+    pub entry: EntryId,
     /// The rest of the write's time from its proposal: the Replication WAL's commit on a
     /// majority of Data Replicas, its wait behind the entries applied before it, and its answer's
     /// way back.
@@ -331,6 +334,7 @@ impl Replica {
             wal: wal.clone(),
             budget,
             applying: Arc::clone(&applying),
+            order: Mutex::default(),
         };
         let raft = Raft::new(id, config, network, wal, machine);
         let raft = Runtime::scope(seed, raft).await.map_err(io::Error::other)?;
@@ -397,8 +401,8 @@ impl Replica {
         };
         (self.raft.client_write_ff(proposal, Some(responder)).await)
             .map_err(|e| WriteError::Stopped(e.to_string()))?;
-        let response = match answer.await {
-            Ok(Ok(written)) => written.data,
+        let (response, entry) = match answer.await {
+            Ok(Ok(written)) => (written.data, entry_id(&written.log_id)),
             Ok(Err(ClientWriteError::ForwardToLeader(f))) => {
                 return Err(WriteError::NotPrimaryReplica {
                     leader: f.leader_id,
@@ -427,6 +431,7 @@ impl Replica {
                     },
                     deduped,
                 },
+                entry,
                 wal_commit,
                 canonical_commit,
             }),
@@ -503,6 +508,18 @@ pub struct StateMachine {
     /// (`Syncer::blocking`): a harness on one thread in paused time.
     blocking: bool,
     applying: Arc<Applying>,
+    order: Mutex<Order>,
+}
+
+/// How far a state machine has handed entries to its Engine and seen Batches answered, which a
+/// debug build checks as it applies (RS2): each entry the one right after the last, so in order
+/// and none twice, and each new Batch's Seqs right after the last Batch's, without a gap.
+#[derive(Debug, Default)]
+struct Order {
+    /// The last entry handed over; at startup, the Shard's Applied position's.
+    entry: Option<LogId>,
+    /// The last Seq a new Batch was answered with; at startup, the Shard's.
+    seq: u64,
 }
 
 /// The Engine's answer to an entry handed to it.
@@ -574,6 +591,42 @@ impl Drop for Flight {
 }
 
 impl StateMachine {
+    fn order(&self) -> MutexGuard<'_, Order> {
+        self.order.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes `entry` as handed over: in a debug build, it must be the one after the last.
+    fn handing(&self, entry: &LogId) {
+        let mut order = self.order();
+        if let Some(last) = &order.entry {
+            debug_assert!(
+                entry.index == last.index + 1 && entry.leader_id.term >= last.leader_id.term,
+                "entry {entry} handed over after {last}: out of order, twice, or one skipped"
+            );
+        }
+        order.entry = Some(*entry);
+    }
+
+    /// Takes a Batch answered at Seqs `first..=last`: in a debug build, a new one must start
+    /// right after the last, and a deduplicated one lie at or before it.
+    fn answered_at(&self, first: u64, last: u64, deduped: bool) {
+        let mut order = self.order();
+        let after = order.seq;
+        match deduped {
+            true => debug_assert!(
+                first <= last && last <= after,
+                "a deduplicated Batch at Seqs {first} to {last}, past Seq {after}, the last written"
+            ),
+            false => {
+                debug_assert!(
+                    first == after + 1 && first <= last,
+                    "a new Batch at Seqs {first} to {last} after Seq {after}: a gap or Seqs twice"
+                );
+                order.seq = last;
+            }
+        }
+    }
+
     /// Waits for `future`: blocking the thread when every wait on a disk does.
     async fn wait<F: Future>(&self, future: F) -> F::Output {
         match self.blocking {
@@ -591,11 +644,14 @@ impl StateMachine {
             Some(answer) => {
                 flight.answered(entry.bytes);
                 match answer {
-                    Ok(Appended { ack, deduped }) => Outcome::Batch {
-                        first_seq: ack.first_seq,
-                        last_seq: ack.last_seq,
-                        deduped,
-                    },
+                    Ok(Appended { ack, deduped }) => {
+                        self.answered_at(ack.first_seq, ack.last_seq, deduped);
+                        Outcome::Batch {
+                            first_seq: ack.first_seq,
+                            last_seq: ack.last_seq,
+                            deduped,
+                        }
+                    }
                     Err(e) if conflict(&e) => Outcome::OpIdConflict,
                     Err(e) => return Err(failed(&entry.entry, &e)),
                 }
@@ -673,6 +729,7 @@ impl StateMachine {
             // Only what this Replica's own Replication WAL holds durably (RS2, spec/recovery).
             self.durable(flight, entry.log_id.index).await?;
             let log_id = entry.log_id;
+            self.handing(&log_id);
             let answer = match entry.payload {
                 EntryPayload::Normal(p) => {
                     let committed = CommittedBatch {
@@ -807,9 +864,12 @@ impl RaftStateMachine<Types> for StateMachine {
             .shard
             .applied()
             .ok_or_else(|| io::Error::other("the Shard was opened without a Replication group"))?;
-        let applied = applied
-            .entry
-            .map(|e| LogId::new_term_index(e.primary_term, e.index));
+        let (seq, applied) = (applied.seq, applied.entry);
+        let applied = applied.map(|e| LogId::new_term_index(e.primary_term, e.index));
+        *self.order() = Order {
+            entry: applied,
+            seq,
+        };
         let membership = self.membership_at(applied.as_ref()).await?;
         Ok((applied, membership))
     }
