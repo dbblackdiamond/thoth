@@ -11,6 +11,10 @@
 //! only an old Primary Replica's WAL held is truncated without ever reaching its Engine
 //! (INVARIANTS.md RS2).
 //!
+//! A get ([`Replica::get`]) is answered by the Primary Replica under a Read barrier of its own,
+//! confirmed by a majority after the get arrived, once its Engine published the state through it
+//! (INVARIANTS.md RS3).
+//!
 //! Every Replication group of a process runs on the one seeded [`Runtime`], each Raft under its
 //! own seed, and its Replication WAL is synced by the process's one [`crate::Syncer`]: a group adds
 //! no thread.
@@ -20,14 +24,14 @@ use futures_util::future::Either;
 use futures_util::stream::FuturesOrdered;
 use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt};
 use openraft::async_runtime::WatchReceiver;
-use openraft::errors::ClientWriteError;
+use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
 use openraft::network::NetSnapshot;
 use openraft::raft::responder::Responder;
 use openraft::storage::{ApplyResponder, EntryResponder, RaftStateMachine};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{
-    EmptyNode, EntryPayload, OptionalSend, RaftLogReader, RaftNetworkFactory, RaftSnapshotBuilder,
-    SnapshotPolicy, StoredMembership,
+    EmptyNode, EntryPayload, LinearizerOption, OptionalSend, RaftLogReader, RaftNetworkFactory,
+    RaftSnapshotBuilder, ReadPolicy, SnapshotPolicy, StoredMembership,
 };
 use serde::{Deserialize, Serialize};
 use std::future::{poll_fn, Future};
@@ -39,7 +43,9 @@ use std::task::{Context, Poll, Wake};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
-use thoth_engine::log::{Ack, AppendError, Appended, CommittedBatch, ReplicatedBatch, Shard};
+use thoth_engine::log::{
+    Ack, AppendError, Appended, CommittedBatch, ReplicatedBatch, Revision, Shard,
+};
 use thoth_format::{EntryId, RecordBody};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
@@ -289,6 +295,46 @@ impl std::fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
+/// Why a get was not answered. Nothing was read; every refusal but [`GetError::Stopped`] and
+/// [`GetError::Read`] is retryable within the request's deadline, through the Primary Replica
+/// named if one is.
+#[derive(Debug)]
+pub enum GetError {
+    /// This Replica is not its Shard's Primary Replica, or is handing the role over: send the
+    /// get to `leader`, if known.
+    NotPrimaryReplica { leader: Option<NodeId> },
+    /// No majority of the Data Replicas confirmed this Replica Primary Replica in a round that
+    /// started after the get arrived, within its deadline: it is cut off from them, or deposed
+    /// without having heard of it. A Primary Replica past its leader lease is not refused for
+    /// that alone: a majority answering a round after the get arrived answers the get.
+    NoReadBarrier,
+    /// The Read barrier was confirmed, but this Replica's Engine had not published the PK and
+    /// document state through it within the deadline.
+    Behind,
+    /// The Replication group stopped on this Replica.
+    Stopped(String),
+    /// The Engine failed to read.
+    Read(thoth_engine::log::LogError),
+}
+
+impl std::fmt::Display for GetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPrimaryReplica { leader } => {
+                write!(f, "not the Shard's Primary Replica; it is {leader:?}")
+            }
+            Self::NoReadBarrier => {
+                f.write_str("no majority confirmed a Read barrier within the deadline")
+            }
+            Self::Behind => f.write_str("not applied through the Read barrier within the deadline"),
+            Self::Stopped(why) => write!(f, "the Replication group stopped: {why}"),
+            Self::Read(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for GetError {}
+
 /// The entries a state machine has handed its Engine and not yet seen answered, and their
 /// frame bytes.
 #[derive(Debug, Default)]
@@ -443,6 +489,42 @@ impl Replica {
             }),
             Outcome::OpIdConflict => Err(WriteError::OpIdConflict { entry }),
             Outcome::NoBatch => unreachable!("a proposal's entry carries a Batch"),
+        }
+    }
+
+    /// Reads `pk`'s Current revision through this Replica, which must be the Shard's Primary
+    /// Replica, under a Read barrier of the get's own (design section 4, "Exact gets";
+    /// INVARIANTS.md RS3): openraft's ReadIndex, never its leader lease, confirms this Replica
+    /// Primary Replica with a majority of the Data Replicas in a round started after the get
+    /// arrived, at a position no earlier than every entry committed then nor than this Primary
+    /// term's first entry; the get then waits for this Replica's Applied position to reach it,
+    /// which openraft counts only once `apply` returned, so once the Engine published the PK and
+    /// document state through it ([`StateMachine::apply`]), and reads. So it reads every write
+    /// acknowledged before it was sent, through whichever Primary Replica, and nothing
+    /// uncommitted. Gets that arrive before a round starts share it; one that arrives later
+    /// waits for the next (openraft coalesces the rounds to each Data Replica). Answered or
+    /// refused within `within`.
+    pub async fn get(&self, pk: &[u8], within: Duration) -> Result<Option<Revision>, GetError> {
+        let deadline = tokio::time::Instant::now() + within;
+        let option = LinearizerOption::from(ReadPolicy::ReadIndex).with_wait_timeout(within);
+        let barrier = tokio::time::timeout_at(deadline, self.raft.get_read_linearizer(option));
+        let linearizer = match barrier.await {
+            Ok(Ok(linearizer)) => linearizer,
+            Ok(Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f)))) => {
+                return Err(GetError::NotPrimaryReplica {
+                    leader: f.leader_id,
+                })
+            }
+            Ok(Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)))) | Err(_) => {
+                return Err(GetError::NoReadBarrier)
+            }
+            Ok(Err(RaftError::Fatal(e))) => return Err(GetError::Stopped(e.to_string())),
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match linearizer.try_await_ready(&self.raft, Some(left)).await {
+            Ok(Ok(_)) => self.shard.get(pk).map_err(GetError::Read),
+            Ok(Err(_)) => Err(GetError::Behind),
+            Err(e) => Err(GetError::Stopped(e.to_string())),
         }
     }
 
@@ -892,6 +974,10 @@ impl RaftStateMachine<Types> for StateMachine {
     /// and answers each in order as soon as the Engine has. An entry that fails to apply is the
     /// error: no later entry is handed to the Engine, those handed before it are answered, and
     /// openraft stops the group on this Replica (RS2).
+    ///
+    /// Returns only once the Engine has answered every entry handed over, each after publishing
+    /// its PK and document state (`Shard::apply_committed`): openraft counts the range applied
+    /// only then, and a get's wait for its Read barrier ([`Replica::get`], RS3) ends no sooner.
     async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
     where
         S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,

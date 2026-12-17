@@ -17,7 +17,7 @@ use openraft::{OptionalSend, RaftMetrics, RaftNetworkFactory, RaftNetworkV2, Ser
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thoth_engine::clock::Clock;
@@ -214,6 +214,8 @@ pub enum Link {
     Cut,
     /// Delivered, its answer lost: the call times out.
     Deaf,
+    /// Delivered, its answer held this long: it comes back late, whatever the link is by then.
+    Slow(Duration),
 }
 
 /// Every Replica of every group of a test, reached by group and id; the links between them,
@@ -222,6 +224,9 @@ pub struct Net {
     rafts: Mutex<HashMap<(u64, NodeId), Raft>>,
     links: Mutex<HashMap<(NodeId, NodeId), Link>>,
     faults: Mutex<Faults>,
+    /// AppendEntries without entries delivered: heartbeats, the quorum rounds of Read barriers
+    /// among them, and commit updates.
+    empty_appends: AtomicU64,
 }
 
 /// Random delays and losses, drawn from a seed in the order messages are sent.
@@ -242,7 +247,12 @@ impl Net {
                 lost_per_mille: 0,
                 max_delay: Duration::ZERO,
             }),
+            empty_appends: AtomicU64::new(0),
         })
+    }
+
+    pub fn empty_appends(&self) -> u64 {
+        self.empty_appends.load(Ordering::SeqCst)
     }
 
     pub fn faults(&self, lost_per_mille: u64, max_delay: Duration) {
@@ -351,9 +361,13 @@ impl Conn {
             .cloned();
         let raft = raft.ok_or_else(|| unreachable("not running"))?;
         let answer = call(raft).await.map_err(unreachable)?;
-        if self.net.link(self.from, self.to) != Link::Up {
-            tokio::time::sleep(option.soft_ttl()).await;
-            return Err(unreachable("answer lost"));
+        match self.net.link(self.from, self.to) {
+            Link::Up => {}
+            Link::Slow(held) => tokio::time::sleep(held).await,
+            Link::Cut | Link::Deaf => {
+                tokio::time::sleep(option.soft_ttl()).await;
+                return Err(unreachable("answer lost"));
+            }
         }
         Ok(answer)
     }
@@ -367,9 +381,13 @@ impl RaftNetworkV2<Types> for Conn {
         rpc: AppendEntriesRequest<Types>,
         option: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
-        Ok(self
-            .deliver(&option, |r| async move { r.append_entries(rpc).await })
-            .await?)
+        let (net, empty) = (Arc::clone(&self.net), rpc.entries.is_empty());
+        let call = |r: Raft| async move {
+            net.empty_appends
+                .fetch_add(u64::from(empty), Ordering::SeqCst);
+            r.append_entries(rpc).await
+        };
+        Ok(self.deliver(&option, call).await?)
     }
 
     async fn vote(
