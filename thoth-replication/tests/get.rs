@@ -98,8 +98,8 @@ fn a_get_sent_right_after_a_write_s_acknowledgement_reads_it_on_the_same_and_a_n
 
 /// Gets sent every 250 ms to a Primary Replica cut off from both Data Replicas at 3 s, each
 /// judged by when it was sent: every one sent after the cut is refused retryably within its
-/// deadline, through the election of another Primary Replica, past its own leader lease, and
-/// whatever its clock reads, while its metrics name it Leader still.
+/// deadline, through the election of another Primary Replica, past openraft's `leader_lease`,
+/// and whatever its clock reads, while its metrics name it `ServerState::Leader` still.
 #[test]
 fn a_primary_replica_cut_off_answers_no_get_sent_after_the_cut_each_refused_within_its_deadline() {
     run(async {
@@ -148,18 +148,18 @@ fn a_primary_replica_cut_off_answers_no_get_sent_after_the_cut_each_refused_with
             }
         }
         assert_eq!((before, after), (12, 52));
-        // Past its lease, cut off for 13 s: it sees itself Primary Replica still.
+        // Past openraft's `leader_lease`, cut off for 13 s: it sees itself Primary Replica still.
         assert_eq!(group.metrics(old).state, ServerState::Leader);
         group.net.heal();
         assert_eq!(get_from_primary(&group, old, "pk-k2").await, value("2"));
     });
 }
 
-/// A Primary Replica past its leader lease, its messages delivered and the answers lost so no
-/// other is elected: it refuses writes, and a get only until a majority answers a round started
-/// after the get arrived.
+/// A Primary Replica past openraft's `leader_lease`, its messages delivered and the answers lost
+/// so no other is elected: it refuses writes, and a get only until a majority answers a round
+/// started after the get arrived.
 #[test]
-fn a_primary_replica_past_its_lease_answers_a_get_once_a_majority_confirms_it_after_the_get_arrived(
+fn a_primary_replica_refusing_writes_answers_a_get_once_a_majority_confirms_it_after_the_get_arrived(
 ) {
     run(async {
         let group = Group::start(Setup::paused(33)).await;
@@ -193,7 +193,8 @@ fn a_primary_replica_past_its_lease_answers_a_get_once_a_majority_confirms_it_af
 
 /// Threaded: the Engine's syncs held, a committed write is handed to it and not published. A get
 /// sent then waits for it, on the Primary Replica, and on a new Primary Replica after a hand-over
-/// of a write the old one acknowledged.
+/// of a write the old one acknowledged; one whose deadline passes first is refused `Behind` at
+/// its deadline, and sent again under a new one, waits and reads.
 #[test]
 fn with_its_engine_held_a_get_waits_then_reads_the_write_on_the_primary_replica_and_after_a_hand_over(
 ) {
@@ -210,6 +211,21 @@ fn with_its_engine_held_a_get_waits_then_reads_the_write_on_the_primary_replica_
         while group.replica(a).applying().0 == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let short = Duration::from_millis(300);
+        let sent = Instant::now();
+        let behind = group.replica(a).get(b"pk-held", short);
+        let behind = tokio::time::timeout(Duration::from_secs(5), behind).await;
+        let took = sent.elapsed();
+        assert!(
+            matches!(behind, Ok(Err(GetError::Behind))),
+            "a get past its deadline with its Engine held answered {:?} after {took:?}",
+            behind.map(|r| r.map(|r| r.map(|r| r.payload)))
+        );
+        // A timer's wake-up in real time, under a loaded machine's scheduling.
+        assert!(
+            took < short + Duration::from_millis(200),
+            "refused after {took:?}"
+        );
         let waits = |id: NodeId, pk: &'static [u8]| {
             let replica = running(&group, id);
             tokio::spawn(async move { replica.get(pk, Duration::from_secs(30)).await })
@@ -235,6 +251,43 @@ fn with_its_engine_held_a_get_waits_then_reads_the_write_on_the_primary_replica_
     });
 }
 
+/// Threaded, two runtime workers: gets wait on their Engine's file reads off the runtime's
+/// threads, as the server's gets do, so a task spawned meanwhile runs.
+#[test]
+fn a_get_reads_its_engine_off_the_runtime_s_threads() {
+    run_threaded(async {
+        let group = Group::start(Setup::threaded(39)).await;
+        let a = group.wait_primary(None).await;
+        group.write(a, "k", "1").await.unwrap();
+        group.wait_all_applied(a).await;
+        let reads = Arc::clone(&group.members[&a].engine_fs.reads);
+        reads.hold(true);
+        let gets: Vec<_> = (0..8)
+            .map(|_| {
+                let replica = running(&group, a);
+                tokio::spawn(async move { replica.get(b"pk-k", Duration::from_secs(30)).await })
+            })
+            .collect();
+        // Blocks this thread, not a worker: with both workers blocked, no timer would fire.
+        std::thread::sleep(Duration::from_millis(500));
+        let waiting = gets.iter().filter(|g| !g.is_finished()).count();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = Arc::clone(&ran);
+        tokio::spawn(async move { probe.store(true, std::sync::atomic::Ordering::SeqCst) });
+        std::thread::sleep(Duration::from_millis(500));
+        let ran = ran.load(std::sync::atomic::Ordering::SeqCst);
+        reads.hold(false);
+        for get in gets {
+            assert_eq!(get.await.unwrap().unwrap().map(|r| r.payload), value("1"));
+        }
+        assert_eq!(waiting, 8, "gets that did not wait on their held reads");
+        assert!(
+            ran,
+            "a task spawned while gets read found no runtime thread free"
+        );
+    });
+}
+
 /// A round whose answers come back late, after another Primary Replica was elected and
 /// acknowledged a write, answers the get it was taken for and never one sent after that write.
 #[test]
@@ -246,6 +299,10 @@ fn a_round_taken_before_a_get_began_is_never_its_read_barrier_a_write_acknowledg
         group.write(a, "k", "1").await.unwrap();
         group.wait_all_applied(a).await;
         assert_eq!(get(&group, a, "pk-shared").await.unwrap(), value("k=1"));
+        // No round but the get's own from here: openraft sends one heartbeat at a time to each
+        // Data Replica, so one sent before the get arrived and held would hold the get's back.
+        group.replica(a).raft().runtime_config().heartbeat(false);
+        tokio::time::sleep(Duration::from_millis(100)).await;
         // The next round reaches both Data Replicas, and their answers come back 30 s late.
         for o in others(&group, a) {
             group.net.set(a, o, Link::Slow(Duration::from_secs(30)));
@@ -255,6 +312,7 @@ fn a_round_taken_before_a_get_began_is_never_its_read_barrier_a_write_acknowledg
             let replica = running(&group, a);
             tokio::spawn(async move { replica.get(b"pk-shared", Duration::from_secs(60)).await })
         };
+        // The get's own round, delivered to both.
         while group.net.empty_appends() < delivered + 2 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -289,22 +347,26 @@ fn n_gets_sent_together_take_fewer_than_n_quorum_rounds_and_n_one_after_another_
         let a = group.wait_primary(None).await;
         group.write(a, "k", "1").await.unwrap();
         group.wait_all_applied(a).await;
+        // Rounds the gets caused only, no periodic heartbeat among them.
+        group.replica(a).raft().runtime_config().heartbeat(false);
+        tokio::time::sleep(Duration::from_millis(100)).await;
         const N: u64 = 50;
+        // Each round is an AppendEntries without entries to each of the two Data Replicas.
+        let rounds = |since: u64| (group.net.empty_appends() - since) / 2;
         let before = group.net.empty_appends();
         let together = (0..N).map(|_| group.replica(a).get(b"pk-k", WITHIN));
         for read in join_all(together).await {
             assert_eq!(read.unwrap().map(|r| r.payload), value("1"));
         }
-        let together = group.net.empty_appends() - before;
+        let together = rounds(before);
         let before = group.net.empty_appends();
         for _ in 0..N {
             assert_eq!(get(&group, a, "pk-k").await.unwrap(), value("1"));
         }
-        let apart = group.net.empty_appends() - before;
-        // Each round goes to both Data Replicas.
+        let apart = rounds(before);
         assert!(
-            together < N && apart >= N,
-            "{together} rounds' messages for {N} gets together, {apart} for {N} apart"
+            together <= 2 && apart == N,
+            "{together} rounds for {N} gets together, {apart} for {N} one after another"
         );
     });
 }
@@ -352,9 +414,11 @@ where
 
 /// Get latency and rate in steady state on a Shard of three Data Replicas, its Read barrier's
 /// round over the in-memory network without a timer per message, beside a Shard of one copy
-/// (`Shard::get`, as on `main`),
-/// both on disks that sync and holding the same 1,000 documents: `cargo test --release -p
-/// thoth-replication --test get -- --ignored --nocapture measure`.
+/// (`Shard::get` on a blocking thread, as the server's gets on `main`), both with the harness's
+/// Engine config, on disks that sync and holding the same 1,000 documents: `cargo test
+/// --release -p thoth-replication --test get -- --ignored --nocapture measure`. No network
+/// latency, so the replicated figures are a floor for the barrier's cost; the three Engines and
+/// their Raft tasks share the runtime's two workers, which the Shard of one copy has alone.
 #[test]
 #[ignore = "a measure, not a check"]
 fn measure_get_latency_and_rate_beside_a_shard_of_one_copy() {
@@ -392,8 +456,23 @@ fn measure_get_latency_and_rate_beside_a_shard_of_one_copy() {
         for w in join_all(writes).await {
             w.unwrap();
         }
-        // Steady state: what both Engines do in the background once written is done.
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        // Steady state: every Shard's log sealed into Packs through its last Seq (by age,
+        // `log.seal_age`), so a get reads a Pack, not the active log.
+        let shards: Vec<&thoth_engine::log::Shard> = (group.ids().into_iter())
+            .map(|id| group.shard(id))
+            .chain([&*one])
+            .collect();
+        let sealed = |s: &thoth_engine::log::Shard| {
+            s.packs()
+                .last()
+                .is_some_and(|p| p.last_seq >= s.committed_seq())
+        };
+        while !shards.iter().all(|s| sealed(s)) {
+            for s in &shards {
+                s.settle_seals().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         for (in_flight, total) in [(1, 5_000), (64, 64_000)] {
             let replica = running(&group, primary);
             let replicated = move |pk: Vec<u8>| {
@@ -404,7 +483,8 @@ fn measure_get_latency_and_rate_beside_a_shard_of_one_copy() {
             let one = Arc::clone(&one);
             let local = move |pk: Vec<u8>| {
                 let one = Arc::clone(&one);
-                async move { one.get(&pk).unwrap().is_some() }
+                let read = tokio::task::spawn_blocking(move || one.get(&pk));
+                async move { read.await.unwrap().unwrap().is_some() }
             };
             measure("one copy", DOCS, in_flight, total, local).await;
         }

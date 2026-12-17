@@ -95,21 +95,25 @@ pub fn engine_config() -> EngineConfig {
 /// for speed where no power is cut.
 pub struct DiskFs {
     pub syncs: Arc<Syncs>,
+    /// Its files' reads, held as syncs are.
+    pub reads: Arc<Syncs>,
     durable: bool,
 }
 
-struct DiskFile(Box<dyn FsFile>, Arc<Syncs>, bool);
+struct DiskFile(Box<dyn FsFile>, Arc<Syncs>, bool, Arc<Syncs>);
 
 impl DiskFs {
     pub fn new(durable: bool) -> Arc<Self> {
         Arc::new(Self {
             syncs: Arc::default(),
+            reads: Arc::default(),
             durable,
         })
     }
 
     fn wrap(&self, file: Box<dyn FsFile>) -> Box<dyn FsFile> {
-        Box::new(DiskFile(file, Arc::clone(&self.syncs), self.durable))
+        let (syncs, reads) = (Arc::clone(&self.syncs), Arc::clone(&self.reads));
+        Box::new(DiskFile(file, syncs, self.durable, reads))
     }
 }
 
@@ -151,6 +155,7 @@ impl FsFile for DiskFile {
         self.0.append(buf)
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.3.pass();
         self.0.read_at(offset, buf)
     }
     fn set_len(&mut self, len: u64) -> Result<(), FsError> {
@@ -291,6 +296,12 @@ impl Net {
 
     pub fn heal(&self) {
         self.links.lock().unwrap().clear();
+    }
+
+    /// Every link up and no message lost, delays aside.
+    pub fn quiet(&self) -> bool {
+        let up = self.links.lock().unwrap().values().all(|l| *l == Link::Up);
+        up && self.faults.lock().unwrap().lost_per_mille == 0
     }
 
     fn link(&self, from: NodeId, to: NodeId) -> Link {

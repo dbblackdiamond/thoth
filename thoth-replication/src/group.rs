@@ -296,20 +296,22 @@ impl std::fmt::Display for WriteError {
 impl std::error::Error for WriteError {}
 
 /// Why a get was not answered. Nothing was read; every refusal but [`GetError::Stopped`] and
-/// [`GetError::Read`] is retryable within the request's deadline, through the Primary Replica
-/// named if one is.
+/// [`GetError::Read`] is retryable: the client sends the get again, under a deadline of its own,
+/// through the Primary Replica named if one is.
 #[derive(Debug)]
 pub enum GetError {
     /// This Replica is not its Shard's Primary Replica, or is handing the role over: send the
-    /// get to `leader`, if known.
+    /// get to `leader`, if known, never this Replica.
     NotPrimaryReplica { leader: Option<NodeId> },
     /// No majority of the Data Replicas confirmed this Replica Primary Replica in a round that
     /// started after the get arrived, within its deadline: it is cut off from them, or deposed
-    /// without having heard of it. A Primary Replica past its leader lease is not refused for
-    /// that alone: a majority answering a round after the get arrived answers the get.
+    /// without having heard of it. A Primary Replica past openraft's `leader_lease`, which
+    /// refuses writes, is not refused a get for that alone: a majority answering a round after
+    /// the get arrived answers it.
     NoReadBarrier,
     /// The Read barrier was confirmed, but this Replica's Engine had not published the PK and
-    /// document state through it within the deadline.
+    /// document state through it by the deadline, which has passed: send the get again, under a
+    /// new deadline.
     Behind,
     /// The Replication group stopped on this Replica.
     Stopped(String),
@@ -346,8 +348,11 @@ struct Applying {
 /// One Replica of a Shard's Replication group: its Raft, its Engine Shard, and the ingest
 /// budget its writes reserve while it is the Primary Replica.
 pub struct Replica {
+    id: NodeId,
     raft: Raft,
     shard: Arc<Shard>,
+    /// Its Replication WAL's Syncer blocks (`Syncer::blocking`): one thread in paused time.
+    blocking: bool,
     budget: Budget,
     entries: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
@@ -380,9 +385,10 @@ impl Replica {
             clock,
         } = options;
         let applying = Arc::<Applying>::default();
+        let blocking = wal.blocking();
         let machine = StateMachine {
             shard: Arc::clone(&shard),
-            blocking: wal.blocking(),
+            blocking,
             wal: wal.clone(),
             budget,
             applying: Arc::clone(&applying),
@@ -392,8 +398,10 @@ impl Replica {
         let raft = Runtime::scope(seed, raft).await.map_err(io::Error::other)?;
         let bytes = budget.bytes.min(Semaphore::MAX_PERMITS as u64) as usize;
         Ok(Self {
+            id,
             raft,
             shard,
+            blocking,
             budget,
             entries: Arc::new(Semaphore::new(budget.entries as usize)),
             bytes: Arc::new(Semaphore::new(bytes)),
@@ -457,12 +465,12 @@ impl Replica {
             Ok(Ok(written)) => (written.data, entry_id(&written.log_id)),
             Ok(Err(ClientWriteError::ForwardToLeader(f))) => {
                 return Err(WriteError::NotPrimaryReplica {
-                    leader: f.leader_id,
+                    leader: elsewhere(self.id, f.leader_id),
                 })
             }
             Ok(Err(ClientWriteError::LogEntryDiscarded(f))) => {
                 return Err(WriteError::Unknown {
-                    leader: f.leader_id,
+                    leader: elsewhere(self.id, f.leader_id),
                 })
             }
             Ok(Err(e)) => return Err(WriteError::Stopped(e.to_string())),
@@ -494,16 +502,17 @@ impl Replica {
 
     /// Reads `pk`'s Current revision through this Replica, which must be the Shard's Primary
     /// Replica, under a Read barrier of the get's own (design section 4, "Exact gets";
-    /// INVARIANTS.md RS3): openraft's ReadIndex, never its leader lease, confirms this Replica
-    /// Primary Replica with a majority of the Data Replicas in a round started after the get
-    /// arrived, at a position no earlier than every entry committed then nor than this Primary
-    /// term's first entry; the get then waits for this Replica's Applied position to reach it,
-    /// which openraft counts only once `apply` returned, so once the Engine published the PK and
-    /// document state through it ([`StateMachine::apply`]), and reads. So it reads every write
-    /// acknowledged before it was sent, through whichever Primary Replica, and nothing
-    /// uncommitted. Gets that arrive before a round starts share it; one that arrives later
-    /// waits for the next (openraft coalesces the rounds to each Data Replica). Answered or
-    /// refused within `within`.
+    /// INVARIANTS.md RS3): openraft's `ReadPolicy::ReadIndex`, never `ReadPolicy::LeaseRead`,
+    /// confirms this Replica Primary Replica with a majority of the Data Replicas in a round
+    /// started after the get arrived, at a position no earlier than every entry committed then
+    /// nor than this Primary term's first entry; the get then waits for this Replica's Applied
+    /// position to reach it, which openraft counts only once `apply` returned, so once the
+    /// Engine published the PK and document state through it ([`StateMachine::apply`]), and
+    /// reads. So it reads every write acknowledged before it was sent, through whichever Primary
+    /// Replica, and nothing uncommitted. Gets that arrive before a round starts share it; one
+    /// that arrives later waits for the next (openraft coalesces the rounds to each Data
+    /// Replica). Answered or refused within `within`, but for the read itself, which no deadline
+    /// cuts short.
     pub async fn get(&self, pk: &[u8], within: Duration) -> Result<Option<Revision>, GetError> {
         let deadline = tokio::time::Instant::now() + within;
         let option = LinearizerOption::from(ReadPolicy::ReadIndex).with_wait_timeout(within);
@@ -512,7 +521,7 @@ impl Replica {
             Ok(Ok(linearizer)) => linearizer,
             Ok(Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f)))) => {
                 return Err(GetError::NotPrimaryReplica {
-                    leader: f.leader_id,
+                    leader: elsewhere(self.id, f.leader_id),
                 })
             }
             Ok(Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)))) | Err(_) => {
@@ -522,10 +531,24 @@ impl Replica {
         };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         match linearizer.try_await_ready(&self.raft, Some(left)).await {
-            Ok(Ok(_)) => self.shard.get(pk).map_err(GetError::Read),
+            Ok(Ok(_)) => self.read(pk).await,
             Ok(Err(_)) => Err(GetError::Behind),
             Err(e) => Err(GetError::Stopped(e.to_string())),
         }
+    }
+
+    /// Looks `pk` up in the Engine, which reads files: on a blocking thread, as the server's
+    /// gets do (`Coordinator::get_document`), so a slow disk holds no runtime thread; inline
+    /// under `Syncer::blocking`, where the state machine blocks its one thread too and a seed
+    /// replays only if nothing leaves it.
+    async fn read(&self, pk: &[u8]) -> Result<Option<Revision>, GetError> {
+        if self.blocking {
+            return self.shard.get(pk).map_err(GetError::Read);
+        }
+        let (shard, pk) = (Arc::clone(&self.shard), pk.to_vec());
+        let read = tokio::task::spawn_blocking(move || shard.get(&pk)).await;
+        let read = read.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+        read.map_err(GetError::Read)
     }
 
     /// Why openraft dropped a write's entry unanswered: the group stopped on this Replica, or it
@@ -535,7 +558,7 @@ impl Replica {
         match metrics.running_state {
             Err(e) => WriteError::Stopped(e.to_string()),
             Ok(()) => WriteError::Unknown {
-                leader: metrics.current_leader,
+                leader: elsewhere(self.id, metrics.current_leader),
             },
         }
     }
@@ -577,6 +600,13 @@ impl<T: OptionalSend + 'static> Responder<Types, T> for Reserved<T> {
     fn on_complete(self, result: T) {
         let _ = self.tx.send(result);
     }
+}
+
+/// The Primary Replica a refusal names, never the Replica `id` refusing: openraft names its
+/// committed vote's node, which may be this one after it stopped leading (`Raft::as_leader`),
+/// and a client sent back here would loop.
+fn elsewhere(id: NodeId, leader: Option<NodeId>) -> Option<NodeId> {
+    leader.filter(|&l| l != id)
 }
 
 fn entry_id(log_id: &LogId) -> EntryId {
@@ -1005,5 +1035,19 @@ impl RaftStateMachine<Types> for StateMachine {
 
     async fn get_current_snapshot(&mut self) -> io::Result<Option<SnapshotOf<Types, ()>>> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elsewhere;
+
+    /// A refusal sends the client to the Primary Replica it names, so it never names the Replica
+    /// refusing (RS3).
+    #[test]
+    fn a_refusal_never_sends_a_client_back_to_the_replica_that_refused() {
+        assert_eq!(elsewhere(2, Some(2)), None);
+        assert_eq!(elsewhere(2, Some(3)), Some(3));
+        assert_eq!(elsewhere(2, None), None);
     }
 }
