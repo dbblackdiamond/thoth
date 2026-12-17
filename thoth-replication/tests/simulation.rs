@@ -50,7 +50,7 @@ mod harness;
 
 use futures_util::future::join_all;
 use harness::*;
-use openraft::{EntryPayload, RaftLogReader};
+use openraft::{EntryPayload, Instant as _, RaftLogReader};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -58,7 +58,7 @@ use std::time::Duration;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::{EntryId, LogRecord, RecordBody};
-use thoth_replication::group::{Budget, NodeId, Proposal, Replica, WriteError};
+use thoth_replication::group::{self, Budget, NodeId, Proposal, Replica, WriteError};
 
 /// How long a client waits for a write's answer before it gives up.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -78,8 +78,8 @@ enum Answer {
     },
     /// Its Op id names other content: refused at `entry`.
     Conflict { entry: EntryId },
-    /// Not proposed: not the Primary Replica, or past the budget.
-    NotTaken,
+    /// Not proposed: not the Primary Replica, or past the budget; why.
+    NotTaken(String),
     /// It may have committed: the Primary Replica changed, stopped, or the client gave up.
     Unanswered,
     /// Refused as no write of the simulation may be: the run fails at the next settle.
@@ -366,8 +366,8 @@ impl Sim {
                     deduped: w.appended.deduped,
                 },
                 Ok(Err(WriteError::OpIdConflict { entry })) => Answer::Conflict { entry },
-                Ok(Err(WriteError::NotPrimaryReplica { .. } | WriteError::Backpressure)) => {
-                    Answer::NotTaken
+                Ok(Err(e @ (WriteError::NotPrimaryReplica { .. } | WriteError::Backpressure))) => {
+                    Answer::NotTaken(e.to_string())
                 }
                 Ok(Err(WriteError::Unknown { .. } | WriteError::Stopped(_))) | Err(_) => {
                     Answer::Unanswered
@@ -696,8 +696,13 @@ impl Sim {
     }
 
     /// Waits, with every link up, for a Primary Replica every Replica knows and has applied the
-    /// whole log of; its id and last entry. Fails at once if a Replica stopped, and after two
-    /// minutes of virtual time: the Replication group cannot settle.
+    /// whole log of, and that takes writes; its id and last entry. Fails at once if a Replica
+    /// stopped, and after two minutes of virtual time: the Replication group cannot settle.
+    ///
+    /// Takes writes: openraft refuses a write past the Primary Replica's leader lease (its
+    /// `election_timeout_max` since a quorum last acknowledged it), `NotPrimaryReplica` with no
+    /// Primary Replica named, while its metrics name it Leader still, until a heartbeat after a
+    /// heal renews it.
     ///
     /// shortcut: a fixed bound of 120 s of virtual time, some 30 election timeouts; scale it
     /// with what a step may leave behind if a longer catch-up or a slower Engine needs more.
@@ -717,11 +722,15 @@ impl Sim {
             let primary = seen.and_then(|l| metrics.iter().find(|m| m.id == l));
             if let Some(p) = primary.filter(|p| p.state == openraft::ServerState::Leader) {
                 let last = p.last_log_index;
-                let agreed = metrics.iter().all(|m| {
-                    m.current_leader == seen
-                        && m.current_term == p.current_term
-                        && m.last_applied.map(|a| a.index) == last
-                });
+                let lease = Duration::from_millis(group::config().election_timeout_max);
+                let acked = p.last_quorum_acked.as_deref().copied();
+                let writable = acked.is_some_and(|at| at.elapsed() < lease);
+                let agreed = writable
+                    && metrics.iter().all(|m| {
+                        m.current_leader == seen
+                            && m.current_term == p.current_term
+                            && m.last_applied.map(|a| a.index) == last
+                    });
                 if agreed {
                     return (p.id, last.unwrap());
                 }
