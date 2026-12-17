@@ -136,7 +136,7 @@ pub struct AppliedPosition {
 }
 
 /// What a Shard with a Replication group's open established from its durable Replication
-/// checkpoint and its Canonical log (INVARIANTS.md RS3).
+/// checkpoint and its Canonical log (INVARIANTS.md RS4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reopened {
     /// The durable Replication checkpoint's entry: the cut the open started from.
@@ -235,7 +235,7 @@ pub enum LogError {
     NotReplicated(ShardIdentity),
     /// A Shard with a Replication group whose Replication checkpoint and Canonical log do not
     /// establish one applied prefix: it does not serve, and names why; it never guesses a
-    /// position (RS3). A Shard snapshot recovers it (thoth-ng-5eyq.8).
+    /// position (RS4). A Shard snapshot recovers it (thoth-ng-5eyq.8).
     #[error("{path}: no consistent Applied position, the Replica does not serve: {reason}")]
     NoAppliedPosition { path: PathBuf, reason: String },
 }
@@ -392,7 +392,7 @@ pub(crate) struct Shared {
     install_locks: Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
     /// `Some` on a Shard with a Replication group: how far it has applied its committed
     /// entries, its live Replication checkpoint. Set at open, then moved by the writer alone,
-    /// after each group it applies; read by every manifest publish (RS3).
+    /// after each group it applies; read by every manifest publish (RS4).
     applied: Applied,
 }
 
@@ -436,7 +436,7 @@ impl Shared {
 
     /// The Replication checkpoint of the committed manifest: what a power cut now would reopen
     /// from. Sweeps, compaction of expired Batch metadata and a rebuild's skipped Packs judge
-    /// expiry at its logical time, never the live one (RS3, `spec/recovery`); `None` without a
+    /// expiry at its logical time, never the live one (RS4, `spec/recovery`); `None` without a
     /// group, or before any entry carried a retention period.
     pub(crate) fn durable_checkpoint(&self) -> Option<ReplicationCheckpoint> {
         let m = self.manifests.current()?;
@@ -445,7 +445,7 @@ impl Shared {
 
     /// The logical time and retention period at which a Shard with a Replication group may
     /// remove an Op id: its durable Replication checkpoint's, `None` until an entry carried a
-    /// retention period (RS3).
+    /// retention period (RS4).
     pub(crate) fn durable_expiry(&self) -> Option<(u64, u64)> {
         let c = self.durable_checkpoint()?;
         c.op_id_retention_ms.map(|r| (c.logical_time_ms, r))
@@ -1134,7 +1134,7 @@ impl Shard {
         let manifests = ManifestStore::open(Arc::clone(&fs), root, identity)?;
         // A Shard with a Replication group reopens from its durable Replication checkpoint, which
         // covers only synced Batches: one past the Canonical log's end, or one this build cannot
-        // read, establishes no position (RS3).
+        // read, establishes no position (RS4).
         let cut = match manifests.current() {
             Some(m) if replicated && m.replicated => {
                 let refuse = |reason| LogError::NoAppliedPosition {
@@ -1251,7 +1251,7 @@ impl Shard {
             applied: Arc::default(),
         });
         // A Shard with a Replication group skips a Pack only if expired at its durable
-        // Replication checkpoint's time, never by this Node's clock (RS3).
+        // Replication checkpoint's time, never by this Node's clock (RS4).
         let expiry = match &cut {
             Some(c) => c.op_id_retention_ms.map(|r| (c.logical_time_ms, r)),
             None if replicated => None,
@@ -1646,7 +1646,7 @@ impl Shard {
     /// Shard opened without a group. After a reopen, the entry and logical time of the last
     /// Batch past its durable Replication checkpoint, or the checkpoint's own when there is
     /// none: the entries applied after it are to be delivered again ([`Self::apply_committed`],
-    /// [`Self::apply_without_batch`]), and restore the logical time they brought (RS3).
+    /// [`Self::apply_without_batch`]), and restore the logical time they brought (RS4).
     pub fn applied(&self) -> Option<AppliedPosition> {
         self.shared.applied()
     }
@@ -1659,7 +1659,7 @@ impl Shard {
     }
 
     /// The Replication checkpoint of the committed manifest: what a power cut now reopens from,
-    /// and the bound of the Replication WAL's purge (RS3).
+    /// and the bound of the Replication WAL's purge (RS4).
     pub fn durable_checkpoint(&self) -> Option<ReplicationCheckpoint> {
         self.shared.durable_checkpoint()
     }
@@ -1672,7 +1672,7 @@ impl Shard {
     /// The Replication group's word, from its Replication WAL, on the Membership changes between
     /// the open's cut and its Applied position ([`Self::reopened`]): `change`, the last of them,
     /// or none. The Membership is then known, and the next manifest publishes the live
-    /// Replication checkpoint (RS3).
+    /// Replication checkpoint (RS4).
     pub fn recovered(&self, change: Option<MembershipRecord>) {
         let mut l = live(&self.shared.applied);
         let Some(l) = l.as_mut() else { return };
@@ -2099,7 +2099,7 @@ impl Shard {
 }
 
 /// The live Replication checkpoint of a Shard with a Replication group at open, from its durable
-/// one, `cut` (RS3): the whole Batches after the cut's Seq, each a `BatchStart` right after the
+/// one, `cut` (RS4): the whole Batches after the cut's Seq, each a `BatchStart` right after the
 /// last Batch's `BatchCommit`, and the entry and commit time of the last one's `BatchCommit`; the
 /// cut's own entry and time when there is none. Its Membership is the cut's until the Replication
 /// WAL gives the changes between the cut and that entry ([`Shard::recovered`]). Every Seq after

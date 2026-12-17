@@ -389,7 +389,7 @@ impl Replica {
         } = options;
         let applying = Arc::<Applying>::default();
         let blocking = wal.blocking();
-        // Purged only through what a power cut reopens from (RS3, spec/recovery).
+        // Purged only through what a power cut reopens from (RS4, spec/recovery).
         let durable = Arc::downgrade(&shard);
         wal.hold_purge_to(Box::new(move || {
             let checkpoint = durable.upgrade()?.durable_checkpoint()?;
@@ -645,7 +645,7 @@ fn decode_membership(bytes: &[u8]) -> io::Result<MembershipOf<Types>> {
 }
 
 /// A Replica that does not serve: its Shard's open and its Replication WAL establish no one
-/// Applied position (RS3).
+/// Applied position (RS4).
 fn unrecoverable(why: String) -> io::Error {
     tracing::error!(%why, "Replication group: the Replica does not serve");
     io::Error::other(format!(
@@ -860,7 +860,7 @@ impl StateMachine {
 
     /// Hands each committed entry of `entries` to the Engine, in order, once this Replica's
     /// Replication WAL holds it durably and the [`Budget`] has room: its Batch, or its
-    /// Membership change, or nothing, so its Replication checkpoint moves past it (RS3); and
+    /// Membership change, or nothing, so its Replication checkpoint moves past it (RS4); and
     /// answers the entries in flight as their Engine does. An error on the first entry that
     /// fails, or that cannot be made durable: none after it is handed over.
     async fn hand_over<S>(&self, entries: &mut S, flight: &mut Flight) -> io::Result<()>
@@ -948,7 +948,7 @@ impl StateMachine {
     }
 
     /// The last Membership change among the entries between the open's cut, its durable
-    /// Replication checkpoint, and its Applied position, the last Batch after it (RS3): from the
+    /// Replication checkpoint, and its Applied position, the last Batch after it (RS4): from the
     /// Replication WAL, which must hold every one, or the Replica does not serve. Never a gap
     /// passed over: openraft would purge one at startup.
     async fn changes_since_cut(&mut self, r: Reopened) -> io::Result<Option<MembershipRecord>> {
@@ -1028,7 +1028,7 @@ impl RaftStateMachine<Types> for StateMachine {
     type SnapshotBuilder = NoSnapshot;
 
     /// The Shard's own Applied position and Membership, its live Replication checkpoint's,
-    /// never what this state machine keeps (RS3): after a reopen, the entry of the last Batch
+    /// never what this state machine keeps (RS4): after a reopen, the entry of the last Batch
     /// past its durable Replication checkpoint, or the checkpoint's own when there is none, so
     /// openraft delivers again every entry after it, those without a Batch, duplicates and
     /// conflicts included, and they restore the logical time they brought (RS1). The

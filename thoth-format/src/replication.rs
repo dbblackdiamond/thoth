@@ -1,6 +1,6 @@
 //! A Replica's Replication checkpoint: its durable record, published with its Manifest, of how
 //! far it has applied its Shard's history (replication design section 9, "Two complementary
-//! records of applied progress"; INVARIANTS.md RS3).
+//! records of applied progress"; INVARIANTS.md RS4).
 //!
 //! Layout, little-endian: `version u16 | flags u8 | shard_incarnation u64 | entry (term u64,
 //! index u64) | seq u64 | logical_time_ms u64 | op_id_retention_ms u64 | policy_version u32 |

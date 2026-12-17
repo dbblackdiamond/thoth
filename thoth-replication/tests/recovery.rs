@@ -2,7 +2,7 @@
 //! after a power cut, on the Primary Replica or a Data Replica, at any step of a write's WAL
 //! sync, Canonical sync, directory publication or checkpoint publication: every acknowledged
 //! write once, at its original Seqs, the three copies alike under one Membership; and a copy
-//! whose evidence disagrees does not serve (INVARIANTS.md RS3).
+//! whose evidence disagrees does not serve (INVARIANTS.md RS4).
 mod common;
 mod harness;
 

@@ -281,7 +281,7 @@ impl OpDirectory {
 /// PK directory still needs its Puts: its Op id entries would read as absent, like entries the
 /// sweep already deleted. `expiry` is the time and retention period that judge that: this
 /// Node's clock and the configured retention, or, on a Shard with a Replication group, its
-/// durable Replication checkpoint's, `None` before one carried a retention (RS3).
+/// durable Replication checkpoint's, `None` before one carried a retention (RS4).
 pub(crate) fn catch_up(
     shared: &Shared,
     origin_shard_id: u32,

@@ -652,7 +652,7 @@ where
 
     /// Every later purge reaches at most the index `bound` gives then, none while it gives
     /// `None`: a Replica's Replication WAL keeps every entry after its durable Replication
-    /// checkpoint, which a reopen needs (RS3). The rest of a purge waits for the bound to move
+    /// checkpoint, which a reopen needs (RS4). The rest of a purge waits for the bound to move
     /// ([`Self::purge_deferred`]). Set once.
     pub fn hold_purge_to(&self, bound: PurgeBound) {
         let _ = self.shared.bound.set(bound);

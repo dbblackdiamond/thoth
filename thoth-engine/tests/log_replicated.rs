@@ -4,7 +4,7 @@
 //! the same Op id outcome to every entry, and all of it is what a reference model says. One
 //! Replica is handed each entry as it comes, the other runs of them at once, which its writer
 //! decides in groups. Each publishes its Replication checkpoint with its manifests, compacts and
-//! loses power, and reopens from that checkpoint and its Canonical log alike (RS3).
+//! loses power, and reopens from that checkpoint and its Canonical log alike (RS4).
 mod common;
 use common::*;
 use proptest::prelude::*;
@@ -136,7 +136,7 @@ fn outcome(r: Result<Option<Appended>, AppendError>) -> Result<Outcome, TestCase
 }
 
 /// RS1 as a reference: the logical time, the Op ids inside retention at it, the next Seq; and
-/// the last Membership change (RS3).
+/// the last Membership change (RS4).
 #[derive(Default)]
 struct Model {
     logical_ms: u64,
@@ -703,7 +703,7 @@ fn compact_all(r: &Replica) {
 
 /// Compaction drops a Batch whose mutations it drops all of only once the durable Replication
 /// checkpoint covers it and its commit time is past retention at the checkpoint's logical time,
-/// never by this Node's clock nor by the live checkpoint (RS3). Reopened past its durable
+/// never by this Node's clock nor by the live checkpoint (RS4). Reopened past its durable
 /// checkpoint, before its group gave the Membership since, a Shard publishes no newer one:
 /// compacted then at the live time, a Batch after the cut would go, and the next power cut, with
 /// `derived/` lost, would leave a log that establishes no Applied position.
@@ -748,7 +748,7 @@ fn compaction_drops_a_batch_only_once_the_durable_checkpoint_covers_it_expired()
 /// Entries after the durable Replication checkpoint move the logical time past an Op id's
 /// retention, and a sweep runs at the checkpoint's time; then the power is cut, the Shard reopens
 /// from the checkpoint and the entries after it are applied again, at their own times: each finds
-/// the Op id it found the first time (RS3, spec/recovery).
+/// the Op id it found the first time (RS4, spec/recovery).
 #[test]
 fn a_sweep_with_the_checkpoint_lagging_removes_no_op_id_a_duplicate_after_it_needs() {
     let mut r = Replica::new(1_000);
@@ -780,7 +780,7 @@ fn a_sweep_with_the_checkpoint_lagging_removes_no_op_id_a_duplicate_after_it_nee
 }
 
 /// The Operation directory lost alone: its rebuild skips a Pack only if its Batches are expired
-/// at the durable Replication checkpoint's logical time, never by this Node's clock (RS3).
+/// at the durable Replication checkpoint's logical time, never by this Node's clock (RS4).
 #[test]
 fn a_rebuild_skips_a_pack_only_if_expired_at_the_durable_checkpoints_time() {
     let mut r = Replica::new(1_000);
@@ -927,7 +927,7 @@ fn refusal(h: &Harness) -> String {
 }
 
 /// A copy whose Replication checkpoint and Canonical log disagree does not serve, and says why;
-/// it never guesses a position (RS3): a checkpoint past the log's end, a Batch after the cut
+/// it never guesses a position (RS4): a checkpoint past the log's end, a Batch after the cut
 /// that is gone, a damaged checkpoint, or one applying entries by rules this build does not know.
 #[test]
 fn a_checkpoint_the_canonical_log_disagrees_with_or_damaged_is_refused_by_name() {

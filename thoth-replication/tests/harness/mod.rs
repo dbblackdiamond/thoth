@@ -239,7 +239,7 @@ impl Fs for Split {
 /// flush, manifests (each with the Replication checkpoint) publish, and manifest GC and the Op
 /// id sweep run, never a record, Seq, commit time or Op id outcome (RS1 decides those by
 /// logical time), so a seed's answers and step log repeat and its file layout may not, nor how
-/// far past its last Batch a power cut's reopen starts (RS3: the simulation's step log shows a
+/// far past its last Batch a power cut's reopen starts (RS4: the simulation's step log shows a
 /// restarted Replica's applied entry no lower than before); a clock the simulation moves would
 /// not change that, the writer's maintenance tick being real time; give the writer a tick the
 /// simulation drives once a power cut at a drawn sync needs file operations to repeat

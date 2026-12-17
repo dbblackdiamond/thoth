@@ -387,7 +387,7 @@ impl Writer {
     /// and the last entry's, under the retention period it carries: against the Batches this
     /// group writes first, then the Operation directory. The new Batches are written as one
     /// group, stamped from the next Seq; then the live Replication checkpoint moves past every
-    /// entry, and every entry is answered. An entry without a Batch moves it alone (RS3).
+    /// entry, and every entry is answered. An entry without a Batch moves it alone (RS4).
     fn apply_group(&mut self, applies: Vec<Apply>) {
         enum Decided {
             /// The `i`th Batch this group writes; `deduped` when an earlier entry wrote it.
@@ -486,7 +486,7 @@ impl Writer {
         };
         if acks.is_ok() {
             // After the Canonical sync: a manifest published from here on covers only synced
-            // Batches (RS3).
+            // Batches (RS4).
             position.seq = self.next_seq - 1;
             self.shared.set_live_checkpoint(position);
         }
@@ -795,7 +795,7 @@ impl Writer {
         let due =
             now.saturating_sub(self.last_sweep) >= log.op_id_sweep_interval.as_millis() as u64;
         // A Shard with a Replication group expires its Op ids at its durable Replication
-        // checkpoint's logical time, under the retention it carries, none before an entry (RS3):
+        // checkpoint's logical time, under the retention it carries, none before an entry (RS4):
         // a reopen applies again every entry after that checkpoint, each at a time no earlier,
         // so a duplicate among them still finds its Op id (spec/recovery).
         let expiry = match self.shared.applied() {

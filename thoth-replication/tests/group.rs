@@ -497,7 +497,7 @@ fn a_batch_past_the_budget_in_bytes_is_refused_for_good_not_retryably() {
 
 /// A Replica restarted reports the Membership its Replication checkpoint holds, replaced by the
 /// last change the Replication WAL holds up to its Shard's last Batch, however far back, and
-/// openraft takes any later change from the WAL (RS3).
+/// openraft takes any later change from the WAL (RS4).
 #[test]
 fn a_replica_restarted_keeps_its_membership_from_far_back_and_a_change_past_its_last_batch() {
     run(async {

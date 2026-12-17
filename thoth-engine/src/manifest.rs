@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use thoth_format::ReplicationCheckpoint;
 
 /// The version of the rules a Replica of a Shard with a Replication group applies each entry by
-/// (INVARIANTS.md RS1, RS3): the logical time, an Op id looked up at its entry's time under the
+/// (INVARIANTS.md RS1, RS4): the logical time, an Op id looked up at its entry's time under the
 /// retention the entry carries, and Op ids removed at the durable Replication checkpoint's time.
 pub const REPLICATION_POLICY_VERSION: u32 = 1;
 
@@ -452,7 +452,7 @@ pub struct Manifest {
     pub replicated: bool,
     /// A Shard with a Replication group's Replication checkpoint, as `thoth_format` encodes it:
     /// how far the Replica had applied its Shard's history when this manifest was published
-    /// (INVARIANTS.md RS3). Kept encoded, so a damaged or later one refuses the Shard's open by
+    /// (INVARIANTS.md RS4). Kept encoded, so a damaged or later one refuses the Shard's open by
     /// name ([`Self::replication_checkpoint`]), not the manifest. Absent without a group.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
     pub replication: Option<Vec<u8>>,
@@ -1181,7 +1181,7 @@ pub struct ManifestStore {
     closed: AtomicBool,
     /// A Shard with a Replication group's encoded live Replication checkpoint, which every
     /// publish carries once set: it is published with whatever publishes a manifest, and adds
-    /// no sync of its own (RS3).
+    /// no sync of its own (RS4).
     checkpoint: OnceLock<CheckpointSource>,
 }
 
