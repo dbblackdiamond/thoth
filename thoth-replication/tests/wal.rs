@@ -321,6 +321,48 @@ fn a_sync_in_flight_when_entries_are_truncated_makes_none_at_their_indexes_durab
     assert!(five.now_or_never().is_none(), "entry 5 is no more");
 }
 
+/// An entry written into a new segment while a sync of the segment before runs is durable only
+/// once a sync of its own segment completes (INVARIANTS.md RS2).
+#[test]
+fn an_entry_written_into_a_new_segment_during_a_sync_is_durable_only_through_its_own_segment_s() {
+    let fs = MemFs::new();
+    let syncer = Syncer::new(1).unwrap();
+    // Each append to a segment that holds an entry starts the next one.
+    let mut store = open(fs.clone(), &syncer, 1).unwrap();
+    let reader = store.clone();
+    run(append(&mut store, vec![entry(1, 1)]));
+    answer(Box::pin(reader.durable(1))).unwrap();
+    fs.syncs.hold(true);
+    // Entry 2 starts segment 2, the seal's sync let through; the Syncer's sync of it is held.
+    fs.syncs.let_one_pass();
+    let (callback, second) = flushed();
+    run(store.append([entry(1, 2)], callback)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    // Entry 3 starts segment 3 while that sync runs: its seal waits behind it.
+    let mut appending = store.clone();
+    let third = std::thread::spawn(move || {
+        let (callback, done) = flushed();
+        run(appending.append([entry(1, 3)], callback)).unwrap();
+        done
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    fs.syncs.let_one_pass();
+    std::thread::sleep(Duration::from_millis(50));
+    fs.syncs.let_one_pass();
+    let third = third.join().unwrap();
+    answer(second).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let mut three = Box::pin(reader.durable(3));
+    let early = (&mut three).now_or_never();
+    assert!(
+        early.is_none(),
+        "durable through a sync of the segment before its own"
+    );
+    fs.syncs.hold(false);
+    answer(third).unwrap();
+    answer(three).unwrap();
+}
+
 /// Two purges at once remove their segments one after the other, oldest first: a power cut
 /// while one is removing finds no later segment gone before an earlier one.
 #[test]

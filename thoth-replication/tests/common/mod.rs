@@ -73,6 +73,7 @@ pub struct Syncs {
     held: Mutex<(bool, u64)>,
     released: Condvar,
     panics: AtomicBool,
+    fails: AtomicBool,
 }
 
 impl Syncs {
@@ -93,6 +94,15 @@ impl Syncs {
 
     pub fn panic(&self, panics: bool) {
         self.panics.store(panics, Ordering::SeqCst);
+    }
+
+    /// Makes each sync of a filesystem that asks ([`Self::failing`]) fail, once it passes.
+    pub fn fail(&self, fails: bool) {
+        self.fails.store(fails, Ordering::SeqCst);
+    }
+
+    pub fn failing(&self) -> bool {
+        self.fails.load(Ordering::SeqCst)
     }
 
     pub fn pass(&self) {

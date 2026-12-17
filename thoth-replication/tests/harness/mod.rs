@@ -52,6 +52,20 @@ pub fn run<F: Future>(future: F) -> F::Output {
     runtime.block_on(future)
 }
 
+/// Runs `test` on a thread of its own, and fails if it has not ended within `limit`: a test that
+/// would hang fails instead.
+pub fn within<T: Send + 'static>(limit: Duration, test: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(test()));
+    match rx.recv_timeout(limit) {
+        Ok(ended) => ended,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("still running after {limit:?}"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("the test's thread panicked")
+        }
+    }
+}
+
 /// Runs `future` on a runtime of two worker threads, in real time.
 pub fn run_threaded<F: Future>(future: F) -> F::Output {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -143,6 +157,11 @@ impl FsFile for DiskFile {
     }
     fn sync_data(&self) -> Result<(), FsError> {
         self.1.pass();
+        if self.1.failing() {
+            return Err(FsError::Io(std::io::Error::other(
+                "a sync failure injected in a test",
+            )));
+        }
         match self.2 {
             true => self.0.sync_data(),
             false => Ok(()),
@@ -150,6 +169,11 @@ impl FsFile for DiskFile {
     }
     fn sync_all(&self) -> Result<(), FsError> {
         self.1.pass();
+        if self.1.failing() {
+            return Err(FsError::Io(std::io::Error::other(
+                "a sync failure injected in a test",
+            )));
+        }
         match self.2 {
             true => self.0.sync_all(),
             false => Ok(()),

@@ -16,9 +16,13 @@
 //! no thread.
 use crate::wal::LogStore;
 use crate::Runtime;
-use futures_util::{FutureExt, Stream, TryStreamExt};
-use openraft::errors::{ClientWriteError, RaftError};
+use futures_util::future::Either;
+use futures_util::stream::FuturesOrdered;
+use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt};
+use openraft::async_runtime::WatchReceiver;
+use openraft::errors::ClientWriteError;
 use openraft::network::NetSnapshot;
+use openraft::raft::responder::Responder;
 use openraft::storage::{ApplyResponder, EntryResponder, RaftStateMachine};
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{
@@ -26,8 +30,7 @@ use openraft::{
     SnapshotPolicy, StoredMembership,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +41,7 @@ use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{Ack, AppendError, Appended, CommittedBatch, ReplicatedBatch, Shard};
 use thoth_format::{EntryId, RecordBody};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 openraft::declare_raft_types!(
     /// A Shard's Replication group's Raft types: an entry carries one Batch as its Primary
@@ -52,6 +55,7 @@ openraft::declare_raft_types!(
         Node = EmptyNode,
         LeaderId = openraft::impls::leader_id_std::LeaderId<u64, NodeId>,
         AsyncRuntime = Runtime,
+        Responder<T> = Reserved<T>,
 );
 
 pub type Raft = openraft::Raft<Types, StateMachine>;
@@ -72,6 +76,10 @@ pub fn config() -> Arc<openraft::Config> {
         election_timeout_min: 3_000,
         election_timeout_max: 4_000,
         snapshot_policy: SnapshotPolicy::Never,
+        // A message carries at most 64 Batches, not openraft's 300: what a lagging Data Replica
+        // takes per AppendEntries, in memory and in one commit advance, stays a few Batches'
+        // worth (openraft still merges adjacent commit advances into one apply).
+        max_payload_entries: 64,
         ..Default::default()
     };
     Arc::new(config.validate().expect("a valid Raft configuration"))
@@ -164,11 +172,16 @@ mod bytes {
 }
 
 /// How much of its Shard's writes a Replica holds in flight, in entries and in frame bytes
-/// (design section 9, Backpressure, control 1). On the Primary Replica, a write reserves its
-/// share before it is proposed and holds it until it is answered: past the budget it is refused
-/// at once ([`WriteError::Backpressure`]). On every Replica, the state machine hands its Engine
-/// at most this much at a time: the entries committed and not yet applied wait in the
-/// Replication WAL, not in memory.
+/// (design section 9, Backpressure, control 1). On the Primary Replica, each write reserves its
+/// share before it is proposed, and its entry holds it until openraft answers the entry or drops
+/// it, whatever became of the write's caller ([`Reserved`]): past the budget a write is refused at
+/// once ([`WriteError::Backpressure`]), so the entries proposed and not yet answered stay within
+/// it. On every Replica, the state machine hands its Engine at most this much at a time.
+///
+/// It bounds no other memory: openraft reads each committed range it applies into memory whole
+/// (and reads ahead up to 1,024 entries, counted in entries, not bytes), and the Replication WAL
+/// holds every entry it keeps in memory (`LogStore`; it is never purged until Shard snapshots,
+/// thoth-ng-5eyq.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
     pub entries: u32,
@@ -210,11 +223,12 @@ pub struct Options {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Written {
     pub appended: Appended,
-    /// From the proposal to the Primary Replica's state machine taking the committed entry: the
-    /// Replication WAL's commit on a majority of Data Replicas, and its wait to be applied.
+    /// The rest of the write's time from its proposal: the Replication WAL's commit on a
+    /// majority of Data Replicas, its wait behind the entries applied before it, and its answer's
+    /// way back.
     pub wal_commit: Duration,
-    /// The Primary Replica's Engine applying it: its Canonical group commit and directory
-    /// publication.
+    /// From handing the entry to the Primary Replica's Engine to the Engine's answer: its
+    /// Canonical group commit and directory publication.
     pub canonical_commit: Duration,
 }
 
@@ -227,6 +241,9 @@ pub enum WriteError {
     /// Past the Shard's ingest [`Budget`]: nothing was proposed. Retry later, as
     /// `AppendError::Backpressure` (HTTP 429).
     Backpressure,
+    /// The Batch's frames alone are past the Shard's ingest budget in bytes: it is never taken,
+    /// so a retry fails alike. Nothing was proposed.
+    TooLarge { bytes: u64, budget: u64 },
     /// This Replica is not its Shard's Primary Replica: nothing was proposed. Send it to
     /// `leader`, if known.
     NotPrimaryReplica { leader: Option<NodeId> },
@@ -244,6 +261,11 @@ impl std::fmt::Display for WriteError {
         match self {
             Self::Refused(e) => write!(f, "{e}"),
             Self::Backpressure => f.write_str("past the Shard's ingest budget"),
+            Self::TooLarge { bytes, budget } => write!(
+                f,
+                "a Batch of {bytes} frame bytes is past the Shard's ingest budget of {budget} \
+                 bytes: it is never taken"
+            ),
             Self::NotPrimaryReplica { leader } => {
                 write!(f, "not the Shard's Primary Replica; it is {leader:?}")
             }
@@ -271,6 +293,7 @@ struct Applying {
 pub struct Replica {
     raft: Raft,
     shard: Arc<Shard>,
+    budget: Budget,
     entries: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     op_id_retention_ms: u64,
@@ -315,6 +338,7 @@ impl Replica {
         Ok(Self {
             raft,
             shard,
+            budget,
             entries: Arc::new(Semaphore::new(budget.entries as usize)),
             bytes: Arc::new(Semaphore::new(bytes)),
             op_id_retention_ms: op_id_retention.as_millis() as u64,
@@ -358,7 +382,7 @@ impl Replica {
     ) -> Result<Written, WriteError> {
         let ReplicatedBatch { op_id, frames } =
             (self.shard.prepare_replicated(op_id, mutations)).map_err(WriteError::Refused)?;
-        let _reserved = self.reserve(frames.len())?;
+        let budget = self.reserve(frames.len())?;
         let started = Instant::now();
         let proposal = Proposal {
             op_id,
@@ -366,19 +390,27 @@ impl Replica {
             proposed_at_ms: self.clock.now_ms(),
             op_id_retention_ms: self.op_id_retention_ms,
         };
-        let response = match self.raft.client_write(proposal).await {
-            Ok(written) => written.data,
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => {
+        let (tx, answer) = oneshot::channel();
+        let responder = Reserved {
+            _budget: budget,
+            tx,
+        };
+        (self.raft.client_write_ff(proposal, Some(responder)).await)
+            .map_err(|e| WriteError::Stopped(e.to_string()))?;
+        let response = match answer.await {
+            Ok(Ok(written)) => written.data,
+            Ok(Err(ClientWriteError::ForwardToLeader(f))) => {
                 return Err(WriteError::NotPrimaryReplica {
                     leader: f.leader_id,
                 })
             }
-            Err(RaftError::APIError(ClientWriteError::LogEntryDiscarded(f))) => {
+            Ok(Err(ClientWriteError::LogEntryDiscarded(f))) => {
                 return Err(WriteError::Unknown {
                     leader: f.leader_id,
                 })
             }
-            Err(e) => return Err(WriteError::Stopped(e.to_string())),
+            Ok(Err(e)) => return Err(WriteError::Stopped(e.to_string())),
+            Err(_) => return Err(self.unanswered()),
         };
         let canonical_commit = response.canonical_commit;
         let wal_commit = started.elapsed().saturating_sub(canonical_commit);
@@ -403,10 +435,29 @@ impl Replica {
         }
     }
 
-    /// One entry and `bytes` of the ingest budget, or [`WriteError::Backpressure`].
+    /// Why openraft dropped a write's entry unanswered: the group stopped on this Replica, or it
+    /// was shut down, and the entry may have committed.
+    fn unanswered(&self) -> WriteError {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        match metrics.running_state {
+            Err(e) => WriteError::Stopped(e.to_string()),
+            Ok(()) => WriteError::Unknown {
+                leader: metrics.current_leader,
+            },
+        }
+    }
+
+    /// One entry and `bytes` of the ingest budget, [`WriteError::Backpressure`] while they are
+    /// taken, or [`WriteError::TooLarge`] if `bytes` alone are past it.
     fn reserve(&self, bytes: usize) -> Result<[OwnedSemaphorePermit; 2], WriteError> {
+        let too_large = WriteError::TooLarge {
+            bytes: bytes as u64,
+            budget: self.budget.bytes,
+        };
+        let bytes = (u32::try_from(bytes).ok())
+            .filter(|&b| u64::from(b) <= self.budget.bytes)
+            .ok_or(too_large)?;
         let entry = Arc::clone(&self.entries).try_acquire_owned();
-        let bytes = u32::try_from(bytes).map_err(|_| WriteError::Backpressure)?;
         let bytes = Arc::clone(&self.bytes).try_acquire_many_owned(bytes);
         match (entry, bytes) {
             (Ok(entry), Ok(bytes)) => Ok([entry, bytes]),
@@ -418,6 +469,20 @@ impl Replica {
     /// once its task ends.
     pub async fn shutdown(&self) {
         let _ = self.raft.shutdown().await;
+    }
+}
+
+/// What a write's entry is answered through ([`Replica::write`]). It holds the write's share of
+/// the ingest budget until openraft answers the entry or drops it, so a write whose caller gave
+/// up still counts against the budget while its entry may commit.
+pub struct Reserved<T> {
+    _budget: [OwnedSemaphorePermit; 2],
+    tx: oneshot::Sender<T>,
+}
+
+impl<T: OptionalSend + 'static> Responder<Types, T> for Reserved<T> {
+    fn on_complete(self, result: T) {
+        let _ = self.tx.send(result);
     }
 }
 
@@ -440,22 +505,72 @@ pub struct StateMachine {
     applying: Arc<Applying>,
 }
 
+/// The Engine's answer to an entry handed to it.
 type Answer = Pin<Box<dyn Future<Output = Result<Appended, AppendError>> + Send>>;
 
-/// A committed entry handed to the Engine, or one without a Batch, waiting for its answer.
+/// A committed entry handed to the Engine, or one without a Batch.
 struct InFlight {
     entry: LogId,
-    answer: Option<Answer>,
     responder: Option<ApplyResponder<Types>>,
     bytes: u64,
     sent: Instant,
 }
 
-/// The entries one `apply` has in flight, oldest first, and their frame bytes.
-#[derive(Default)]
+/// An entry in flight with its Engine's answer, `None` for an entry without a Batch, and when
+/// the answer came.
+type Answered = (InFlight, Option<Result<Appended, AppendError>>, Instant);
+
+/// The entries one `apply` has handed over, answered in their order, and their frame bytes. What
+/// it still holds when it is dropped, an `apply` cut short, leaves `applying`.
 struct Flight {
-    entries: VecDeque<InFlight>,
+    answers: FuturesOrdered<Pin<Box<dyn Future<Output = Answered> + Send>>>,
+    batches: u64,
     bytes: u64,
+    applying: Arc<Applying>,
+}
+
+impl Flight {
+    fn new(applying: Arc<Applying>) -> Self {
+        Self {
+            answers: FuturesOrdered::new(),
+            batches: 0,
+            bytes: 0,
+            applying,
+        }
+    }
+
+    fn push(&mut self, entry: InFlight, answer: Option<Answer>) {
+        let Some(answer) = answer else {
+            let at = entry.sent;
+            self.answers
+                .push_back(Box::pin(std::future::ready((entry, None, at))));
+            return;
+        };
+        let bytes = entry.bytes;
+        (self.batches, self.bytes) = (self.batches + 1, self.bytes + bytes);
+        self.applying.entries.fetch_add(1, Ordering::Relaxed);
+        self.applying.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.answers.push_back(Box::pin(async move {
+            let answered = answer.await;
+            (entry, Some(answered), Instant::now())
+        }));
+    }
+
+    /// Takes an answered Batch out of the counts.
+    fn answered(&mut self, bytes: u64) {
+        (self.batches, self.bytes) = (self.batches - 1, self.bytes - bytes);
+        self.applying.entries.fetch_sub(1, Ordering::Relaxed);
+        self.applying.bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.applying
+            .entries
+            .fetch_sub(self.batches, Ordering::Relaxed);
+        self.applying.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 impl StateMachine {
@@ -467,26 +582,14 @@ impl StateMachine {
         }
     }
 
-    /// Answers the oldest entry in flight once its Engine has: an error if it failed to apply,
-    /// which stops the group's application on this Replica (RS2).
-    async fn finish(&self, flight: &mut Flight) -> io::Result<()> {
-        let Some(InFlight {
-            entry,
-            answer,
-            responder,
-            bytes,
-            sent,
-        }) = flight.entries.pop_front()
-        else {
-            return Ok(());
-        };
-        flight.bytes -= bytes;
+    /// Answers `answered`'s entry: an error if it failed to apply, which stops the group's
+    /// application on this Replica (RS2).
+    fn answer(&self, flight: &mut Flight, answered: Answered) -> io::Result<()> {
+        let (entry, answer, at) = answered;
         let outcome = match answer {
             None => Outcome::NoBatch,
             Some(answer) => {
-                let answer = self.wait(answer).await;
-                self.applying.entries.fetch_sub(1, Ordering::Relaxed);
-                self.applying.bytes.fetch_sub(bytes, Ordering::Relaxed);
+                flight.answered(entry.bytes);
                 match answer {
                     Ok(Appended { ack, deduped }) => Outcome::Batch {
                         first_seq: ack.first_seq,
@@ -494,21 +597,132 @@ impl StateMachine {
                         deduped,
                     },
                     Err(e) if conflict(&e) => Outcome::OpIdConflict,
-                    Err(e) => return Err(failed(&entry, &e)),
+                    Err(e) => return Err(failed(&entry.entry, &e)),
                 }
             }
         };
-        if let Some(responder) = responder {
-            let canonical_commit = match outcome {
-                Outcome::NoBatch => Duration::ZERO,
-                _ => sent.elapsed(),
-            };
+        if let Some(responder) = entry.responder {
             responder.send(Response {
                 outcome,
-                canonical_commit,
+                canonical_commit: at.saturating_duration_since(entry.sent),
             });
         }
         Ok(())
+    }
+
+    /// Answers the oldest entry in flight once its Engine has; `false` if none is in flight.
+    async fn answer_oldest(&self, flight: &mut Flight) -> io::Result<bool> {
+        match self.wait(flight.answers.next()).await {
+            Some(answered) => self.answer(flight, answered).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Answers the entries in flight whose Engine has answered, oldest first.
+    fn answer_ready(&self, flight: &mut Flight) -> io::Result<()> {
+        while let Some(Some(answered)) = flight.answers.next().now_or_never() {
+            self.answer(flight, answered)?;
+        }
+        Ok(())
+    }
+
+    /// Waits until this Replica's Replication WAL holds `index` durably, answering meanwhile
+    /// each entry in flight as its Engine answers it.
+    async fn durable(&self, flight: &mut Flight, index: u64) -> io::Result<()> {
+        self.answer_ready(flight)?;
+        if self.blocking {
+            return block_on(self.wal.durable(index));
+        }
+        let mut durable = pin!(self.wal.durable(index));
+        loop {
+            let next = poll_fn(|cx| {
+                if let Poll::Ready(durable) = durable.as_mut().poll(cx) {
+                    return Poll::Ready(Either::Left(durable));
+                }
+                match flight.answers.poll_next_unpin(cx) {
+                    Poll::Ready(Some(answered)) => Poll::Ready(Either::Right(answered)),
+                    _ => Poll::Pending,
+                }
+            });
+            match next.await {
+                Either::Left(durable) => return durable,
+                Either::Right(answered) => self.answer(flight, answered)?,
+            }
+        }
+    }
+
+    /// Hands each committed entry of `entries` that carries a Batch to the Engine, in order,
+    /// once this Replica's Replication WAL holds it durably and the [`Budget`] has room, and
+    /// answers the entries in flight as their Engine does. An error on the first entry that
+    /// fails, or that cannot be made durable: none after it is handed over.
+    async fn hand_over<S>(&self, entries: &mut S, flight: &mut Flight) -> io::Result<()>
+    where
+        S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
+    {
+        while let Some((entry, responder)) = entries.try_next().await? {
+            let bytes = match &entry.payload {
+                EntryPayload::Normal(p) => p.frames.len() as u64,
+                _ => 0,
+            };
+            let budget = self.budget;
+            while flight.answers.len() >= budget.entries.max(1) as usize
+                || (!flight.answers.is_empty() && flight.bytes + bytes > budget.bytes)
+            {
+                self.answer_oldest(flight).await?;
+            }
+            // Only what this Replica's own Replication WAL holds durably (RS2, spec/recovery).
+            self.durable(flight, entry.log_id.index).await?;
+            let log_id = entry.log_id;
+            let answer = match entry.payload {
+                EntryPayload::Normal(p) => {
+                    let committed = CommittedBatch {
+                        entry: entry_id(&log_id),
+                        proposed_at_ms: p.proposed_at_ms,
+                        op_id_retention_ms: p.op_id_retention_ms,
+                        batch: ReplicatedBatch {
+                            op_id: p.op_id,
+                            frames: p.frames,
+                        },
+                    };
+                    let mut answer: Answer = Box::pin(self.shard.apply_committed(committed));
+                    match (&mut answer).now_or_never() {
+                        // Refused at once, before the writer: no later entry may reach it.
+                        Some(Err(e)) if !conflict(&e) => return Err(failed(&log_id, &e)),
+                        // Answered already: a future that ended is not polled again.
+                        Some(answered) => Some(Box::pin(std::future::ready(answered)) as Answer),
+                        None => Some(answer),
+                    }
+                }
+                EntryPayload::Blank | EntryPayload::Membership(_) => None,
+            };
+            let entry = InFlight {
+                entry: log_id,
+                responder,
+                bytes,
+                sent: Instant::now(),
+            };
+            flight.push(entry, answer);
+        }
+        Ok(())
+    }
+
+    /// [`Self::hand_over`], then answers every entry handed over, past a failure too: the Engine
+    /// applied or refused each. The first error, if any.
+    async fn apply_all<S>(&self, entries: &mut S) -> io::Result<()>
+    where
+        S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
+    {
+        let mut flight = Flight::new(Arc::clone(&self.applying));
+        let handed = self.hand_over(entries, &mut flight).await;
+        let mut answered = Ok(());
+        loop {
+            match self.answer_oldest(&mut flight).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => answered = answered.and(Err(e)),
+            }
+        }
+        handed.and(answered)
     }
 
     /// The last Membership change the Replication WAL holds at or before `applied`, which the
@@ -602,82 +816,20 @@ impl RaftStateMachine<Types> for StateMachine {
 
     /// Hands each committed entry that carries a Batch to the Engine in order, each once this
     /// Replica's Replication WAL holds it durably, as many at a time as the [`Budget`] allows,
-    /// and answers each in order once the Engine has. An entry that fails to apply is the
-    /// error: no later entry is handed to the Engine, and openraft stops the group on this
-    /// Replica (RS2).
+    /// and answers each in order as soon as the Engine has. An entry that fails to apply is the
+    /// error: no later entry is handed to the Engine, those handed before it are answered, and
+    /// openraft stops the group on this Replica (RS2).
     async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
     where
         S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
     {
-        let mut flight = Flight::default();
-        loop {
-            // The next entry if one is ready; otherwise the oldest answer first.
-            let next = match flight.entries.is_empty() {
-                true => Some(entries.try_next().await?),
-                false => entries.try_next().now_or_never().transpose()?,
-            };
-            let Some(next) = next else {
-                self.finish(&mut flight).await?;
-                continue;
-            };
-            let Some((entry, responder)) = next else {
-                break;
-            };
-            let bytes = match &entry.payload {
-                EntryPayload::Normal(p) => p.frames.len() as u64,
-                _ => 0,
-            };
-            let budget = self.budget;
-            while !flight.entries.is_empty()
-                && (flight.entries.len() >= budget.entries.max(1) as usize
-                    || flight.bytes + bytes > budget.bytes)
-            {
-                self.finish(&mut flight).await?;
-            }
-            // Only what this Replica's own Replication WAL holds durably (RS2, spec/recovery).
-            self.wait(self.wal.durable(entry.log_id.index)).await?;
-            let log_id = entry.log_id;
-            let answer = match entry.payload {
-                EntryPayload::Normal(p) => {
-                    let committed = CommittedBatch {
-                        entry: entry_id(&log_id),
-                        proposed_at_ms: p.proposed_at_ms,
-                        op_id_retention_ms: p.op_id_retention_ms,
-                        batch: ReplicatedBatch {
-                            op_id: p.op_id,
-                            frames: p.frames,
-                        },
-                    };
-                    let mut answer: Answer = Box::pin(self.shard.apply_committed(committed));
-                    // Refused at once, before the writer: no later entry may reach it either.
-                    if let Some(answered) = (&mut answer).now_or_never() {
-                        if let Some(e) = answered.as_ref().err().filter(|e| !conflict(e)) {
-                            while !flight.entries.is_empty() {
-                                self.finish(&mut flight).await?;
-                            }
-                            return Err(failed(&log_id, e));
-                        }
-                        answer = Box::pin(std::future::ready(answered));
-                    }
-                    self.applying.entries.fetch_add(1, Ordering::Relaxed);
-                    self.applying.bytes.fetch_add(bytes, Ordering::Relaxed);
-                    Some(answer)
-                }
-                EntryPayload::Blank | EntryPayload::Membership(_) => None,
-            };
-            flight.bytes += bytes;
-            flight.entries.push_back(InFlight {
-                entry: log_id,
-                answer,
-                responder,
-                bytes,
-                sent: Instant::now(),
-            });
+        match self.blocking {
+            // This task blocks its thread and never yields, so it never takes tokio's
+            // cooperative budget, which only a yield refills: a poll past it would wait for
+            // that yield, for ever.
+            true => tokio::task::coop::unconstrained(self.apply_all(&mut entries)).await,
+            false => self.apply_all(&mut entries).await,
         }
-        while !flight.entries.is_empty() {
-            self.finish(&mut flight).await?;
-        }
-        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> NoSnapshot {
