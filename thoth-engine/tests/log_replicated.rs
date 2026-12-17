@@ -4,7 +4,7 @@
 //! the same Op id outcome to every entry, and all of it is what a reference model says. One
 //! Replica is handed each entry as it comes, the other runs of them at once, which its writer
 //! decides in groups. Each publishes its Replication checkpoint with its manifests, compacts and
-//! loses power, and reopens from that checkpoint and its Canonical log alike (RS4).
+//! loses power, and reopens from that Replication checkpoint and its Canonical log alike (RS4).
 mod common;
 use common::*;
 use proptest::prelude::*;
@@ -16,10 +16,11 @@ use std::time::Duration;
 use thoth_engine::clock::ManualClock;
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{
-    Ack, AppendError, Appended, AppliedPosition, CommittedBatch, Engine, LogError,
+    metric_names, Ack, AppendError, Appended, AppliedPosition, CommittedBatch, Engine, LogError,
     MembershipRecord, ReplicationCheckpoint, Shard,
 };
-use thoth_engine::manifest::{ManifestDelta, ManifestStore};
+use thoth_engine::manifest::{Manifest, ManifestDelta, ManifestStore};
+use thoth_engine::telemetry::Telemetry;
 use thoth_format::{EntryId, LogRecord, RecordBody};
 
 const RETENTION_MS: u64 = 3_600_000;
@@ -199,6 +200,14 @@ enum Step {
         nth: u64,
         derived: bool,
     },
+    /// Replica `which` publishes a manifest, or both seal and compact every Pack if `compact`,
+    /// `which` last, and it loses power right after, `derived/` too if `derived`; it reopens and
+    /// the entries past its Applied position are applied again.
+    CutAfter {
+        which: usize,
+        compact: bool,
+        derived: bool,
+    },
 }
 
 const CUT_AT: [OpKind; 4] = [
@@ -221,8 +230,11 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (0..4usize).prop_map(|back| Step::Redeliver { back }),
         2 => Just(Step::Publish),
         1 => Just(Step::Compact),
-        2 => (0..2usize, 0..CUT_AT.len(), 1..4u64, any::<bool>())
+        // A quarter of the steps cut the power: several times a case.
+        4 => (0..2usize, 0..CUT_AT.len(), 1..4u64, any::<bool>())
             .prop_map(|(which, op, nth, derived)| Step::PowerCut { which, op, nth, derived }),
+        3 => (0..2usize, any::<bool>(), any::<bool>())
+            .prop_map(|(which, compact, derived)| Step::CutAfter { which, compact, derived }),
     ]
 }
 
@@ -257,7 +269,7 @@ impl Replica {
 
     /// Closes the Shard and opens it again: after a power cut, from what was synced, without
     /// `derived/` if `derived` is lost too; and gives it the Membership changes between its
-    /// cut and its Applied position from `log`, as its Replication group's WAL would.
+    /// cut and its Applied position from `log`, as its Replication WAL would.
     fn reopen(&mut self, cut: bool, derived: bool, log: &[(Delivered, Outcome)]) {
         self.shard = None;
         let inner = match cut {
@@ -310,6 +322,34 @@ impl Replica {
         }
     }
 
+    /// Its durable Replication checkpoint and its Applied position.
+    fn positions(&self) -> (ReplicationCheckpoint, AppliedPosition) {
+        let s = self.shard();
+        (s.durable_checkpoint().unwrap(), s.applied().unwrap())
+    }
+
+    /// Cuts its power, `derived/` lost too if `derived`, and checks where it reopens against
+    /// `before`, its positions before the cut: never before the durable Replication checkpoint,
+    /// never past what it applied, and at an entry `log` holds a Batch of unless it is the
+    /// checkpoint's (RS4). Then catches up on `log`.
+    fn cut_power(
+        &mut self,
+        derived: bool,
+        before: (ReplicationCheckpoint, AppliedPosition),
+        log: &[(Delivered, Outcome)],
+    ) -> Result<(), TestCaseError> {
+        let (durable, applied) = before;
+        self.reopen(true, derived, log);
+        let reopened = self.shard().reopened().unwrap();
+        prop_assert!(reopened.cut >= durable.entry && reopened.position <= applied.entry);
+        prop_assert!(reopened.cut <= reopened.position);
+        if reopened.position != reopened.cut {
+            let at = reopened.position.unwrap().index as usize - 1;
+            prop_assert!(matches!(log[at].0, Delivered::Batch(_)));
+        }
+        self.catch_up(log)
+    }
+
     /// Runs `f` on the Shard; after a power cut meanwhile, reopens and catches up on `log`.
     fn run<T>(
         &mut self,
@@ -345,7 +385,7 @@ fn seal_and_compact(h: &Harness, s: &Shard) -> Result<(), String> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
+    #![proptest_config(ProptestConfig::with_cases(32))]
 
     #[test]
     fn replicas_apply_committed_entries_alike(steps in prop::collection::vec(step(), 1..40)) {
@@ -389,7 +429,7 @@ proptest! {
                 Step::Clock { which, by_ms } => {
                     let clock = &replicas[which].h.clock;
                     clock.set(thoth_engine::clock::Clock::now_ms(&**clock).saturating_add_signed(by_ms));
-                    std::thread::sleep(Duration::from_millis(10));
+                    maintained(replicas[which].shard());
                 }
                 Step::Reopen { which } => {
                     replicas[which].reopen(false, false, &log);
@@ -427,23 +467,35 @@ proptest! {
                 }
                 Step::PowerCut { which, op, nth, derived } => {
                     let r = &mut replicas[which];
-                    let durable = r.shard().durable_checkpoint().unwrap();
-                    let applied = r.shard().applied().unwrap();
+                    let before = r.positions();
                     let op = CUT_AT[op];
                     r.fault.crash_at(op, r.fault.op_count(op) + nth);
                     // Whatever it does next: a publish, or nothing.
                     let _ = r.shard().publish(ManifestDelta::default());
-                    r.reopen(true, derived, &log);
-                    // Never before the durable checkpoint, never past what was applied, and
-                    // at an entry the log holds a Batch of unless it is the checkpoint's.
-                    let reopened = r.shard().reopened().unwrap();
-                    prop_assert!(reopened.cut >= durable.entry && reopened.position <= applied.entry);
-                    prop_assert!(reopened.cut <= reopened.position);
-                    if reopened.position != reopened.cut {
-                        let at = reopened.position.unwrap().index as usize - 1;
-                        prop_assert!(matches!(log[at].0, Delivered::Batch(_)));
+                    r.cut_power(derived, before, &log)?;
+                }
+                Step::CutAfter { which, compact, derived } => {
+                    // Both compact, so their logs keep the same records; `which` last.
+                    let order = match compact {
+                        true => vec![1 - which, which],
+                        false => vec![],
+                    };
+                    for r in order.into_iter().map(|i| &replicas[i]) {
+                        seal_and_compact(&r.h, r.shard()).map_err(TestCaseError::fail)?;
                     }
-                    r.catch_up(&log)?;
+                    let r = &mut replicas[which];
+                    if !compact {
+                        let done = r.shard().publish(ManifestDelta::default());
+                        done.map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    }
+                    let before = r.positions();
+                    let published = !compact || before.0 == r.shard().replication_checkpoint().unwrap();
+                    let applied = before.1.entry;
+                    r.cut_power(derived, before, &log)?;
+                    // Published just before the cut: the reopen starts at its entry.
+                    if published {
+                        prop_assert_eq!(r.shard().reopened().unwrap().cut, applied);
+                    }
                 }
             }
         }
@@ -691,6 +743,14 @@ fn power_cut(r: &mut Replica, derived: bool) {
     r.reopen(true, derived, &[]);
 }
 
+/// Returns once the writer has run its maintenance, a sweep included if one is due, since the
+/// call: it runs it after serving each request, so it answers the second settle only after the
+/// maintenance that follows the first.
+fn maintained(s: &Shard) {
+    s.settle_seals().unwrap();
+    s.settle_seals().unwrap();
+}
+
 /// Seals the active log by age and compacts every Pack.
 fn compact_all(r: &Replica) {
     let s = r.shard();
@@ -702,11 +762,11 @@ fn compact_all(r: &Replica) {
 }
 
 /// Compaction drops a Batch whose mutations it drops all of only once the durable Replication
-/// checkpoint covers it and its commit time is past retention at the checkpoint's logical time,
-/// never by this Node's clock nor by the live checkpoint (RS4). Reopened past its durable
-/// checkpoint, before its group gave the Membership since, a Shard publishes no newer one:
-/// compacted then at the live time, a Batch after the cut would go, and the next power cut, with
-/// `derived/` lost, would leave a log that establishes no Applied position.
+/// checkpoint covers it and its commit time is past retention at the Replication checkpoint's
+/// logical time, never by this Node's clock nor by the live Replication checkpoint (RS4). Reopened
+/// past its durable Replication checkpoint, before its group gave the Membership since, a Shard
+/// publishes no newer one: compacted then at the live time, a Batch after the cut would go, and the
+/// next power cut, with `derived/` lost, would leave a log that establishes no Applied position.
 #[test]
 fn compaction_drops_a_batch_only_once_the_durable_checkpoint_covers_it_expired() {
     let mut r = Replica::new(1_000);
@@ -736,7 +796,7 @@ fn compaction_drops_a_batch_only_once_the_durable_checkpoint_covers_it_expired()
     power_cut(&mut r, true);
     assert_eq!(r.shard().applied().unwrap().entry, Some(entry(3)));
 
-    // Covered by the durable checkpoint and expired at its time, both go.
+    // Covered by the durable Replication checkpoint and expired at its time, both go.
     r.shard().recovered(None);
     publish(r.shard());
     compact_all(&r);
@@ -746,12 +806,13 @@ fn compaction_drops_a_batch_only_once_the_durable_checkpoint_covers_it_expired()
 }
 
 /// Entries after the durable Replication checkpoint move the logical time past an Op id's
-/// retention, and a sweep runs at the checkpoint's time; then the power is cut, the Shard reopens
-/// from the checkpoint and the entries after it are applied again, at their own times: each finds
-/// the Op id it found the first time (RS4, spec/recovery).
+/// retention, and a sweep runs at the Replication checkpoint's time; then the power is cut, the
+/// Shard reopens from the Replication checkpoint and the entries after it are applied again, at
+/// their own times: each finds the Op id it found the first time (RS4, spec/recovery).
 #[test]
 fn a_sweep_with_the_checkpoint_lagging_removes_no_op_id_a_duplicate_after_it_needs() {
-    let mut r = Replica::new(1_000);
+    let telemetry = Telemetry::new();
+    let mut r = telemetry.in_scope(|| Replica::new(1_000));
     let s = r.shard();
     let t0 = 10_000;
     let before = [
@@ -773,7 +834,14 @@ fn a_sweep_with_the_checkpoint_lagging_removes_no_op_id_a_duplicate_after_it_nee
     publish(s);
     assert_eq!(deduped(s, &after), [true, true]);
     r.h.clock.advance(Duration::from_secs(1));
-    std::thread::sleep(Duration::from_millis(100));
+    maintained(s);
+    // op-0 alone: op-1 is expired at the live time, not at the durable Replication checkpoint's.
+    let swept = telemetry.snapshot().counter(metric_names::OPS_SWEPT, &[]);
+    assert_eq!(
+        swept,
+        Some(1),
+        "the sweep ran, at the durable Replication checkpoint's time"
+    );
     power_cut(&mut r, false);
     assert_eq!(r.shard().applied().unwrap().entry, Some(entry(3)));
     assert_eq!(deduped(r.shard(), &after), [true, true]);
@@ -824,7 +892,7 @@ fn lose_only_the_operation_entries(h: &Harness) {
 
 /// Every Batch of a range compacted away, the last one too, its Op ids expired at the durable
 /// Replication checkpoint's time: after a power cut, the reopen still establishes the Applied
-/// position, from the checkpoint, and the next entry takes the next Seq.
+/// position, from the Replication checkpoint, and the next entry takes the next Seq.
 #[test]
 fn every_batch_of_a_range_compacted_away_then_a_power_cut_the_reopen_still_establishes_the_applied_position(
 ) {
@@ -879,7 +947,7 @@ fn entries_without_a_batch_move_the_checkpoint_and_a_power_cut_reopens_past_them
     assert_eq!((reopened.cut, reopened.position), (None, Some(entry(1))));
     assert!(!reopened.membership_known);
     assert_eq!(r.shard().durable_checkpoint().unwrap().entry, None);
-    // No manifest carries the checkpoint until the Membership is known.
+    // No manifest carries the Replication checkpoint until the Membership is known.
     publish(r.shard());
     assert_eq!(r.shard().durable_checkpoint().unwrap().entry, None);
     // No change between the cut and the last Batch: the group delivers the rest again.
@@ -926,12 +994,13 @@ fn refusal(h: &Harness) -> String {
     }
 }
 
-/// A copy whose Replication checkpoint and Canonical log disagree does not serve, and says why;
-/// it never guesses a position (RS4): a checkpoint past the log's end, a Batch after the cut
-/// that is gone, a damaged checkpoint, or one applying entries by rules this build does not know.
+/// A copy whose Replication checkpoint and Canonical log disagree does not serve, and says why; it
+/// never guesses a position (RS4): a Replication checkpoint past the log's end, a Batch after the
+/// cut that is gone, a damaged Replication checkpoint, or one applying entries by rules this build
+/// does not know.
 #[test]
 fn a_checkpoint_the_canonical_log_disagrees_with_or_damaged_is_refused_by_name() {
-    // Past the end: the log lost its last Batch, which the checkpoint covers.
+    // Past the end: the log lost its last Batch, which the Replication checkpoint covers.
     let mut r = Replica::new(1_000);
     let s = r.shard();
     apply(s, &committed(s, 1, 10_000, 1, 0)).unwrap();
@@ -944,8 +1013,8 @@ fn a_checkpoint_the_canonical_log_disagrees_with_or_damaged_is_refused_by_name()
     let why = refusal(&r.h);
     assert!(why.contains("past the Canonical log's end"), "{why}");
 
-    // A Batch after the cut gone: compacted away under a newer checkpoint than the one the
-    // manifest holds now.
+    // A Batch after the cut gone: compacted away under a newer Replication checkpoint than the one
+    // the manifest holds now.
     let mut r = Replica::new(1_000);
     let s = r.shard();
     apply(s, &dead(s, 1, 2_000, "op-1", 0)).unwrap();
@@ -980,9 +1049,38 @@ fn a_checkpoint_the_canonical_log_disagrees_with_or_damaged_is_refused_by_name()
     assert!(why.contains("policy version 2"), "{why}");
 }
 
+/// A Shard with a Replication group whose manifest a build before Replication checkpoints wrote,
+/// with Batches and no Replication checkpoint, opens under this build's rules, and so does each
+/// reopen after it publishes its first Replication checkpoint: never one of policy version 0.
+#[test]
+fn a_shard_whose_manifest_an_earlier_build_wrote_reopens_after_it_publishes() {
+    let mut r = Replica::new(1_000);
+    let s = r.shard();
+    apply(s, &committed(s, 1, 10_000, 1, 0)).unwrap();
+    publish(s);
+    r.shard = None;
+    // The committed manifest as the earlier build wrote it: no Replication checkpoint.
+    let current = std::fs::read_to_string(r.h.root.join("CURRENT")).unwrap();
+    let path = r.h.root.join(current.trim());
+    let mut m = Manifest::decode(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(m.replicated && m.replication.take().is_some());
+    std::fs::write(&path, m.encode()).unwrap();
+
+    r.reopen(false, false, &[]);
+    let s = r.shard();
+    assert_eq!(s.applied().unwrap().entry, Some(entry(1)));
+    s.recovered(None);
+    apply(s, &committed(s, 2, 20_000, 2, 0)).unwrap();
+    compact_all(&r);
+    let policy = r.shard().durable_checkpoint().unwrap().policy_version;
+    assert_eq!(policy, thoth_engine::manifest::REPLICATION_POLICY_VERSION);
+    r.reopen(false, false, &[]);
+    assert_eq!(r.shard().applied().unwrap().entry, Some(entry(2)));
+}
+
 /// The Replication checkpoint adds no sync to a write: a Shard with a Replication group syncs
 /// as often per entry applied as one without a group per Batch appended, and a manifest that
-/// carries the checkpoint as often as one that does not.
+/// carries the Replication checkpoint as often as one that does not.
 #[test]
 fn the_checkpoint_adds_no_sync_to_a_write_or_a_manifest_publish() {
     let syncs = |f: &FaultFs| {
@@ -1003,14 +1101,55 @@ fn the_checkpoint_adds_no_sync_to_a_write_or_a_manifest_publish() {
     }
     let (with, without_group) = (syncs(&r.fault) - with_0, syncs(&fault) - without_0);
     println!(
-        "syncs per write: {} with the checkpoint, {} without a group",
+        "syncs per write: {} with the Replication checkpoint, {} without a group",
         with as f64 / n as f64,
         without_group as f64 / n as f64
     );
     assert_eq!(with, without_group);
+    // Batched: 50 entries handed over, and 50 Batches sent, before the first answer is awaited;
+    // the writer groups them as they come, so the counts vary, and never pass one per write.
+    let (with_0, without_0) = (syncs(&r.fault), syncs(&fault));
+    let mut all: Vec<Pending> = (n + 1..=2 * n)
+        .map(|i| Delivered::Batch(committed(s, i, 10_000, i as u16, 0)).deliver(s) as Pending)
+        .collect();
+    all.extend((n + 1..=2 * n).map(|i| {
+        let ack = without.append_batch(format!("op-{i}").into_bytes(), mutations(i as u16, 0));
+        Box::pin(async move { ack.await.map(|_| None) }) as Pending
+    }));
+    for got in together(all) {
+        got.unwrap();
+    }
+    let (with, without_group) = (syncs(&r.fault) - with_0, syncs(&fault) - without_0);
+    println!(
+        "syncs per write, batched: {} with the Replication checkpoint, {} without a group",
+        with as f64 / n as f64,
+        without_group as f64 / n as f64
+    );
+    assert!(with <= n && without_group <= n);
     let (with_0, without_0) = (syncs(&r.fault), syncs(&fault));
     publish(s);
     without.publish(ManifestDelta::default()).unwrap();
     assert_eq!(syncs(&r.fault) - with_0, syncs(&fault) - without_0);
-    assert_eq!(s.durable_checkpoint().unwrap().entry, Some(entry(n)));
+    assert_eq!(s.durable_checkpoint().unwrap().entry, Some(entry(2 * n)));
+}
+
+type Pending<'a> = Pin<Box<dyn Future<Output = Result<Option<Appended>, AppendError>> + 'a>>;
+
+/// Runs `answers` together: each is polled, and so sends what it asks, before any is awaited.
+fn together(answers: Vec<Pending>) -> Vec<Result<Option<Appended>, AppendError>> {
+    let mut answers: Vec<_> = answers.into_iter().map(|a| (a, None)).collect();
+    block_on(std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (answer, got) in answers.iter_mut().filter(|(_, got)| got.is_none()) {
+            match answer.as_mut().poll(cx) {
+                std::task::Poll::Ready(r) => *got = Some(r),
+                std::task::Poll::Pending => pending = true,
+            }
+        }
+        match pending {
+            true => std::task::Poll::Pending,
+            false => std::task::Poll::Ready(()),
+        }
+    }));
+    answers.into_iter().map(|(_, got)| got.unwrap()).collect()
 }

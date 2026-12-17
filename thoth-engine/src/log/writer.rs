@@ -795,9 +795,11 @@ impl Writer {
         let due =
             now.saturating_sub(self.last_sweep) >= log.op_id_sweep_interval.as_millis() as u64;
         // A Shard with a Replication group expires its Op ids at its durable Replication
-        // checkpoint's logical time, under the retention it carries, none before an entry (RS4):
-        // a reopen applies again every entry after that checkpoint, each at a time no earlier,
-        // so a duplicate among them still finds its Op id (spec/recovery).
+        // checkpoint's logical time, under the retention it carries, none before an entry (RS4): a
+        // reopen applies again every entry after that Replication checkpoint, each at a time no
+        // earlier, so a duplicate among them still finds its Op id (spec/recovery). shortcut: under
+        // the Replication checkpoint's one retention period, see `Shared::durable_expiry`
+        // (thoth-ng-5eyq.7).
         let expiry = match self.shared.applied() {
             None => Some((now, self.shared.ops.retention_ms())),
             Some(_) => self.shared.durable_expiry(),

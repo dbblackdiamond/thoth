@@ -25,6 +25,15 @@ use thoth_format::ReplicationCheckpoint;
 /// retention the entry carries, and Op ids removed at the durable Replication checkpoint's time.
 pub const REPLICATION_POLICY_VERSION: u32 = 1;
 
+/// The Replication checkpoint of a Shard with nothing applied yet, under this build's rules: a
+/// new Shard's, and the start of one whose manifest a build before Replication checkpoints wrote.
+pub(crate) fn first_checkpoint() -> ReplicationCheckpoint {
+    ReplicationCheckpoint {
+        policy_version: REPLICATION_POLICY_VERSION,
+        ..Default::default()
+    }
+}
+
 const MAGIC: &[u8; 4] = b"THMF";
 const VERSION: u16 = 1;
 const HEADER_LEN: usize = 16;
@@ -525,7 +534,8 @@ impl Manifest {
         }
     }
 
-    /// Its Replication checkpoint, `None` without a Replication group; an error names a damaged
+    /// Its Replication checkpoint, `None` without one: a Shard without a Replication group, or
+    /// one whose manifest a build before Replication checkpoints wrote; an error names a damaged
     /// one, or one of a version or rules this build does not know.
     pub fn replication_checkpoint(&self) -> Result<Option<ReplicationCheckpoint>, String> {
         let Some(bytes) = &self.replication else {
@@ -857,12 +867,7 @@ impl ManifestDelta {
             m.replica = r;
         }
         if self.replicated && !m.replicated {
-            // Nothing applied yet, under this build's rules.
-            let start = ReplicationCheckpoint {
-                policy_version: REPLICATION_POLICY_VERSION,
-                ..Default::default()
-            };
-            m.replication = Some(start.encode());
+            m.replication = Some(first_checkpoint().encode());
         }
         m.replicated |= self.replicated;
         if let Some(c) = self.replication.as_ref().filter(|_| m.replicated) {

@@ -1162,7 +1162,8 @@ impl Compactor {
                             // On a Shard with a Replication group, only a Batch the durable
                             // Replication checkpoint covers, expired at its logical time: a reopen
                             // needs every Batch after it, and this Node's clock decides nothing
-                            // (RS4).
+                            // (RS4). shortcut: under the Replication checkpoint's one retention
+                            // period, see `Shared::durable_expiry` (thoth-ng-5eyq.7).
                             let expired = match &replicated {
                                 None => shared.ops.expired(committed_at_ms, now),
                                 Some(c) => {

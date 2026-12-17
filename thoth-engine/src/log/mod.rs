@@ -446,6 +446,15 @@ impl Shared {
     /// The logical time and retention period at which a Shard with a Replication group may
     /// remove an Op id: its durable Replication checkpoint's, `None` until an entry carried a
     /// retention period (RS4).
+    ///
+    /// shortcut: one retention period judges every expiry, the one the Replication checkpoint
+    /// carries (the last Batch entry's before it; after a reopen, the cut's, as a BatchCommit
+    /// records none), though each entry carries its own: the sweep, compaction's drop of a Batch's
+    /// metadata and a rebuild's Pack skip all use it. Safe while every entry carries the same
+    /// period, as spec/recovery holds it; with a longer one on a later entry, a record removed here
+    /// would still be live under it, one Replica would write a Batch anew and another answer a
+    /// duplicate (RS1). Lift with Op id expiry at every site (thoth-ng-5eyq.7), keeping the rule:
+    /// never remove a record a later entry's retention could still need.
     pub(crate) fn durable_expiry(&self) -> Option<(u64, u64)> {
         let c = self.durable_checkpoint()?;
         c.op_id_retention_ms.map(|r| (c.logical_time_ms, r))
@@ -1142,7 +1151,7 @@ impl Shard {
                     reason,
                 };
                 let cut = m.replication_checkpoint().map_err(refuse)?;
-                let cut = cut.unwrap_or_default();
+                let cut = cut.unwrap_or_else(crate::manifest::first_checkpoint);
                 let end = scanned.recovered().committed_seq;
                 if cut.seq > end {
                     return Err(refuse(format!(
@@ -1250,8 +1259,9 @@ impl Shard {
             install_locks: Mutex::default(),
             applied: Arc::default(),
         });
-        // A Shard with a Replication group skips a Pack only if expired at its durable
-        // Replication checkpoint's time, never by this Node's clock (RS4).
+        // A Shard with a Replication group skips a Pack only if expired at its durable Replication
+        // checkpoint's time, never by this Node's clock (RS4). shortcut: under the Replication
+        // checkpoint's one retention period, see `Shared::durable_expiry` (thoth-ng-5eyq.7).
         let expiry = match &cut {
             Some(c) => c.op_id_retention_ms.map(|r| (c.logical_time_ms, r)),
             None if replicated => None,
@@ -1264,10 +1274,7 @@ impl Shard {
             expiry,
         )?;
         if replicated {
-            let cut = cut.unwrap_or_else(|| ReplicationCheckpoint {
-                policy_version: crate::manifest::REPLICATION_POLICY_VERSION,
-                ..Default::default()
-            });
+            let cut = cut.unwrap_or_else(crate::manifest::first_checkpoint);
             let checkpoint = applied_at_open(&shared, &cut)?;
             let reopened = Reopened {
                 cut: cut.entry,
@@ -1642,10 +1649,10 @@ impl Shard {
         Ok(rx)
     }
 
-    /// How far this Shard has applied its Replication group's committed entries; `None` on a
-    /// Shard opened without a group. After a reopen, the entry and logical time of the last
-    /// Batch past its durable Replication checkpoint, or the checkpoint's own when there is
-    /// none: the entries applied after it are to be delivered again ([`Self::apply_committed`],
+    /// How far this Shard has applied its Replication group's committed entries; `None` on a Shard
+    /// opened without a group. After a reopen, the entry and logical time of the last Batch past
+    /// its durable Replication checkpoint, or the Replication checkpoint's own when there is none:
+    /// the entries applied after it are to be delivered again ([`Self::apply_committed`],
     /// [`Self::apply_without_batch`]), and restore the logical time they brought (RS4).
     pub fn applied(&self) -> Option<AppliedPosition> {
         self.shared.applied()
@@ -2102,14 +2109,16 @@ impl Shard {
 /// one, `cut` (RS4): the whole Batches after the cut's Seq, each a `BatchStart` right after the
 /// last Batch's `BatchCommit`, and the entry and commit time of the last one's `BatchCommit`; the
 /// cut's own entry and time when there is none. Its Membership is the cut's until the Replication
-/// WAL gives the changes between the cut and that entry ([`Shard::recovered`]). Every Seq after
-/// the cut must lie in a Batch whose `BatchCommit` names its entry: compaction drops a Batch's
-/// framing only once a durable checkpoint covers it, so a gap there establishes no position.
+/// WAL gives the changes between the cut and that entry ([`Shard::recovered`]). Every Seq after the
+/// cut must lie in a Batch whose `BatchCommit` names its entry: compaction drops a Batch's framing
+/// only once a durable Replication checkpoint covers it, so a gap there establishes no position.
 fn applied_at_open(
     shared: &Shared,
     cut: &ReplicationCheckpoint,
 ) -> Result<ReplicationCheckpoint, LogError> {
     let end = shared.committed().seq;
+    // shortcut: the cut's retention period stays, a BatchCommit recording none of its own; see
+    // `Shared::durable_expiry` (thoth-ng-5eyq.7).
     let mut at = cut.clone();
     at.seq = end;
     if end == cut.seq {
