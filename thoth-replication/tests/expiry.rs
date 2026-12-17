@@ -52,15 +52,15 @@ fn batches_past(group: &Group, after: u64) -> Vec<Vec<(u64, String, u64, u64)>> 
     each.collect()
 }
 
-/// What each Replica reads for the keys of `ops`.
-fn reads_of(group: &Group, ops: &[&str]) -> Vec<Vec<Option<(Vec<u8>, u64)>>> {
+/// Checks that every Replica reads the keys of `ops` alike.
+fn reads_alike(group: &Group, ops: &[&str]) {
     let mut keys: Vec<String> = ops.iter().map(|op| format!("pk-{op}")).collect();
     keys.push("pk-shared".into());
     let each = group
         .ids()
         .into_iter()
         .map(|id| reads(group.shard(id), &keys));
-    each.collect()
+    alike(&each.collect::<Vec<_>>())
 }
 
 /// Every Replica's Engine maintained by its own clock moved on; then the fast Data Replica's
@@ -158,7 +158,7 @@ fn clocks_apart_past_retention_both_ways_keep_and_expire_op_ids_alike_through_sw
         let held = batches_past(&group, next.entry.index);
         assert_eq!(held[0].len(), ops.len(), "{held:?}");
         alike(&held);
-        alike(&reads_of(&group, &["op-0", "op-1", "dead"]));
+        reads_alike(&group, &["op-0", "op-1", "dead"]);
     });
 }
 
@@ -255,6 +255,6 @@ fn a_longer_retention_after_a_shorter_one_expired_an_op_id_finds_it_expired_on_e
         let held = batches_past(&group, expiring.entry.index);
         assert_eq!(held[0].len(), 1, "{held:?}");
         alike(&held);
-        alike(&reads_of(&group, &["op-1", "op-2"]));
+        reads_alike(&group, &["op-1", "op-2"]);
     });
 }
