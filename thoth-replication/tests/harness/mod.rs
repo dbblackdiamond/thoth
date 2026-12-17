@@ -184,6 +184,14 @@ impl FsFile for DiskFile {
 
 /// tokio's clock, paused or not, from [`EPOCH_MS`] plus a skew that can be set at any time:
 /// each Replica proposes at its own time, and its Shard reads the same clock.
+///
+/// shortcut: the Engine's writer reads it on its own thread, off the runtime, where tokio's
+/// clock is the real one: there it decides when the active log seals by age, idle memtables
+/// flush, and manifest GC and the Op id sweep run, never a record, Seq, commit time or Op id
+/// outcome (RS1 decides those by logical time), so a seed's answers and step log repeat and
+/// its file layout may not; a clock the simulation moves would not change that, the writer's
+/// maintenance tick being real time; make layout repeat if power cuts need it (recovery,
+/// thoth-ng-5eyq.5).
 pub struct TokioClock {
     start: tokio::time::Instant,
     skew_ms: Arc<AtomicI64>,
@@ -628,6 +636,9 @@ impl Group {
         drop(replica);
         // The state machine's task lets go of the Shard once it ends, and the writes in flight
         // through the Replica once they are answered.
+        //
+        // shortcut: waits without bound, so a task that never lets go hangs the run until its
+        // limit; bound it and name the holder if a stop ever races a stuck apply.
         while Arc::strong_count(&shard) > 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

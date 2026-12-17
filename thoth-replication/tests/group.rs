@@ -11,7 +11,6 @@ use openraft::EmptyNode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
-use thoth_engine::log::AppendError;
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::RecordBody;
 use thoth_replication::group::{self, Budget, Proposal, WriteError};
@@ -45,10 +44,7 @@ fn an_acknowledged_write_is_on_every_replica_at_the_same_seqs() {
         }
         let conflict = group.write(primary, "op-3", "other").await;
         assert!(
-            matches!(
-                conflict,
-                Err(WriteError::Refused(AppendError::OpIdConflict))
-            ),
+            matches!(conflict, Err(WriteError::OpIdConflict { .. })),
             "{conflict:?}"
         );
         group.wait_all_applied(primary).await;
@@ -337,10 +333,7 @@ fn a_replica_restarted_after_duplicates_past_its_last_batch_matches_one_that_nev
         group.transfer(1, 2).await;
         assert!(group.write(2, "x", "1").await.unwrap().appended.deduped);
         let conflict = group.write(2, "x", "other").await;
-        assert!(matches!(
-            conflict,
-            Err(WriteError::Refused(AppendError::OpIdConflict))
-        ));
+        assert!(matches!(conflict, Err(WriteError::OpIdConflict { .. })));
         group.wait_all_applied(2).await;
         let last = group.metrics(3).last_applied.unwrap();
         group.stop_member(3).await;

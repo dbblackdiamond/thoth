@@ -238,9 +238,11 @@ pub struct Written {
 /// Why a write was not acknowledged.
 #[derive(Debug, Clone)]
 pub enum WriteError {
-    /// Refused before it was proposed (`Shard::prepare_replicated`), or its Op id was used
-    /// for other content (`AppendError::OpIdConflict`, decided alike on every Replica).
+    /// Refused before it was proposed (`Shard::prepare_replicated`).
     Refused(AppendError),
+    /// Committed at `entry`, where its Op id named other content inside retention: refused alike
+    /// on every Replica, and no Batch written (`AppendError::OpIdConflict`).
+    OpIdConflict { entry: EntryId },
     /// Past the Shard's ingest [`Budget`]: nothing was proposed. Retry later, as
     /// `AppendError::Backpressure` (HTTP 429).
     Backpressure,
@@ -263,6 +265,10 @@ impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(e) => write!(f, "{e}"),
+            Self::OpIdConflict { entry } => write!(
+                f,
+                "its Op id names other content inside retention, decided at entry {entry:?}"
+            ),
             Self::Backpressure => f.write_str("past the Shard's ingest budget"),
             Self::TooLarge { bytes, budget } => write!(
                 f,
@@ -435,7 +441,7 @@ impl Replica {
                 wal_commit,
                 canonical_commit,
             }),
-            Outcome::OpIdConflict => Err(WriteError::Refused(AppendError::OpIdConflict)),
+            Outcome::OpIdConflict => Err(WriteError::OpIdConflict { entry }),
             Outcome::NoBatch => unreachable!("a proposal's entry carries a Batch"),
         }
     }
@@ -595,8 +601,12 @@ impl StateMachine {
         self.order.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes `entry` as handed over: in a debug build, it must be the one after the last.
+    /// Takes `entry` as handed over: in a debug build, it must be the one after the last. A
+    /// release build keeps no order.
     fn handing(&self, entry: &LogId) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
         let mut order = self.order();
         if let Some(last) = &order.entry {
             debug_assert!(
@@ -610,6 +620,9 @@ impl StateMachine {
     /// Takes a Batch answered at Seqs `first..=last`: in a debug build, a new one must start
     /// right after the last, and a deduplicated one lie at or before it.
     fn answered_at(&self, first: u64, last: u64, deduped: bool) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
         let mut order = self.order();
         let after = order.seq;
         match deduped {
