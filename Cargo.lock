@@ -1597,6 +1597,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "thoth-replication"
+version = "0.0.4-dev"
+dependencies = [
+ "ciborium",
+ "crc32c",
+ "futures-util",
+ "openraft",
+ "openraft-rt-tokio",
+ "serde",
+ "tempfile",
+ "thoth-engine",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "thoth-server"
 version = "0.0.4-dev"
 dependencies = [
@@ -1623,6 +1639,7 @@ dependencies = [
  "thiserror",
  "thoth-engine",
  "thoth-format",
+ "thoth-replication",
  "tokio",
  "tower",
  "tracing",

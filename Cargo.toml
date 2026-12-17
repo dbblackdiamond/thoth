@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["thoth-format", "thoth-engine", "thoth-bench", "thoth-server"]
+members = ["thoth-format", "thoth-engine", "thoth-replication", "thoth-bench", "thoth-server"]
 
 [workspace.package]
 edition = "2021"
@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 thoth-format = { path = "thoth-format" }
 thoth-engine = { path = "thoth-engine" }
+thoth-replication = { path = "thoth-replication" }
 thoth-server = { path = "thoth-server" }
 ciborium = "=0.2.2"
 roaring = "=0.11.5"

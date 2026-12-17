@@ -1,0 +1,50 @@
+//! The [`Syncer`]: the threads that sync every Replication WAL of a process.
+use std::io;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// A store with writes waiting for a sync.
+pub(crate) trait Flush: Send + Sync {
+    /// Syncs what the store has written, reports it to the writes it covers, and queues the
+    /// store again if more was written meanwhile.
+    fn flush(self: Arc<Self>);
+}
+
+/// Syncs the Replication WAL of every Replication group of a process on a fixed number of
+/// threads, however many groups there are: a store with writes waiting is queued once, and the
+/// next free thread syncs it, covering every write made before the sync began. A store opened
+/// on it starts no thread of its own. The threads stop once this handle and every store opened on
+/// it are dropped.
+#[derive(Clone)]
+pub struct Syncer(mpsc::Sender<Arc<dyn Flush>>);
+
+impl Syncer {
+    /// A Syncer of `threads` threads (at least one). Each sync blocks its thread for a device
+    /// flush, so more threads let more Replication groups sync at once.
+    pub fn new(threads: usize) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..threads.max(1) {
+            let rx = Arc::clone(&rx);
+            std::thread::Builder::new()
+                .name(format!("thoth-replication-sync-{i}"))
+                .spawn(move || serve(&rx))?;
+        }
+        Ok(Self(tx))
+    }
+
+    pub(crate) fn queue(&self, store: Arc<dyn Flush>) -> io::Result<()> {
+        (self.0.send(store)).map_err(|_| io::Error::other("the Replication WAL's Syncer stopped"))
+    }
+}
+
+fn serve(stores: &Mutex<Receiver<Arc<dyn Flush>>>) {
+    loop {
+        // The receiver is released before the sync, so another thread takes the next store.
+        let next = stores.lock().unwrap_or_else(PoisonError::into_inner).recv();
+        match next {
+            Ok(store) => store.flush(),
+            Err(_) => return,
+        }
+    }
+}

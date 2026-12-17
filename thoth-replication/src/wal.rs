@@ -1,0 +1,830 @@
+//! The Replication WAL: one Replica's log of the entries its Replication group proposes, as
+//! openraft's [`RaftLogStorage`] and [`RaftLogReader`] ([`LogStore`]). Not the Catalog's log
+//! (`thoth-server/src/raft.rs`), which is rewritten whole at each change: here records are
+//! appended to segment files, and one sync covers every append written before it. All I/O goes
+//! through the Engine's [`Fs`], so `FaultFs` can cut the power at any write or sync.
+//!
+//! # On disk
+//!
+//! A Replication group's directory holds its segments, `{n:020}.segment`, numbered from 1
+//! without a gap (a purge removes the oldest). A segment is a run of records:
+//!
+//! ```text
+//! len      u32 LE  the bytes that follow this 8-byte head
+//! crc      u32 LE  CRC32C of `len`'s 4 bytes, then of the `len` bytes that follow
+//! version  u8      the record's format version, 1
+//! kind     u8      BEGIN, VOTE, ENTRY, TRUNCATE or PURGE
+//! body     CBOR    BEGIN: (n, vote, purged log id); VOTE: the vote; ENTRY: the entry;
+//!                  TRUNCATE: the log id kept last; PURGE: the log id purged through
+//! ```
+//!
+//! # Replay
+//!
+//! A reopen replays the records in order, segment after segment:
+//!
+//! 1. A segment starts with BEGIN, and holds no other: its number, and the vote and purged log
+//!    id the log held when the segment was created. Replay starts from the first segment's
+//!    BEGIN; every later one must equal what replay has reached, or the segment does not follow
+//!    the one before it.
+//! 2. VOTE sets the vote: the last replayed is the last saved.
+//! 3. ENTRY at index i drops every entry at or after i, then holds the entry: a later record at
+//!    an index supersedes everything from that index on. i lies above the purged log id and at
+//!    most one past the last entry held (or the purged log id, when none is); anything else is a
+//!    hole, refused. A log that holds no entry and has purged none starts at any index, as
+//!    openraft allows.
+//! 4. TRUNCATE(k) drops every entry after k. PURGE(p) drops every entry through p and makes p
+//!    the purged log id.
+//! 5. A purge removes whole segments, so when the first segment is not segment 1, a purge was
+//!    replayed by the end, and the first entry replayed may lie further on than rule 3 allows.
+//!    The entries before it, back to the purged log id, were held by the segments removed: they
+//!    count as held, and later records truncate, supersede and purge them like any other, but by
+//!    the end the purged log id must cover those that are still held. Segments are removed only
+//!    once a purge is durable, and only those whose entries all lie at or below it.
+//!
+//! So whatever prefix of its records a power cut leaves, replay gives the log as it stood once
+//! that prefix was written: one consistent log, never a superseded suffix mixed with its
+//! replacement.
+//!
+//! Where a record is torn or fails its checksum, the log ends there if that is the tail of the
+//! last segment: no whole record with a valid checksum starts anywhere after it. The reopen
+//! cuts the file there; a last segment left with nothing is given its BEGIN again. Anywhere else
+//! it is corruption and the reopen fails, since a record past it may hold an entry whose flush
+//! was reported. A record of another format version fails the reopen too: a later release wrote
+//! it. A torn or corrupt last record is indistinguishable from one never written whole, so it is
+//! dropped even if its flush was reported.
+//!
+//! # Durability
+//!
+//! - `append` writes its records and returns. Its [`IOFlushed`] fires once a sync of the
+//!   segment that began after the write has succeeded: the [`Syncer`]'s, shared by every write
+//!   made before it began.
+//! - `save_vote`, `truncate_after` and `purge` write their record and return once such a sync
+//!   covers it, and with it every write before.
+//! - Only the last segment can end torn: a full segment is synced before the next one holds a
+//!   byte, and the directory is synced so the next one's name is durable before an entry in it
+//!   is acknowledged.
+//! - A purge removes the segments, never the last, whose entries all lie at or below the purged
+//!   log id: oldest first, the directory synced after each, so the segments left are numbered
+//!   without a gap. The BEGIN of the first one left holds the vote and purged log id that the
+//!   removed ones held, and every later change is a record after it.
+//! - After a failed write or sync, the store refuses every later write and every write waiting
+//!   for a sync reports the error: a failed sync may have dropped the bytes it was to make
+//!   durable (`FsError::SyncPoisoned`). A reopen recovers what is durable.
+//! - A reopen syncs the last segment and the directory before it returns: a process that crashed
+//!   may have left writes in the page cache that were never synced, and openraft takes every
+//!   entry a reopen returns as durable.
+use crate::syncer::{Flush, Syncer};
+use openraft::entry::RaftEntry;
+use openraft::storage::{IOFlushed, LogState, RaftLogStorage};
+use openraft::type_config::alias::{LogIdOf, VoteOf};
+use openraft::type_config::TypeConfigExt;
+use openraft::{OptionalSend, RaftLogReader, RaftTypeConfig};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Debug;
+use std::io;
+use std::ops::RangeBounds;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use thoth_engine::fs::{Fs, FsError, FsFile};
+
+/// The size past which a segment takes no more records and the next one starts.
+pub const SEGMENT_BYTES: u64 = 64 << 20;
+
+/// The format version of every record written.
+const FORMAT_VERSION: u8 = 1;
+const BEGIN: u8 = 1;
+const VOTE: u8 = 2;
+const ENTRY: u8 = 3;
+const TRUNCATE: u8 = 4;
+const PURGE: u8 = 5;
+/// A record's `len` and `crc`.
+const HEAD: usize = 8;
+const SUFFIX: &str = ".segment";
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn io(e: FsError) -> io::Error {
+    match e {
+        FsError::Io(e) => e,
+        e => io::Error::other(e),
+    }
+}
+
+fn invalid(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// One record of `kind` holding `body`.
+fn record(kind: u8, body: &impl Serialize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    encode(&mut bytes, kind, body)?;
+    Ok(bytes)
+}
+
+/// Appends one record of `kind` holding `body` to `bytes`.
+fn encode(bytes: &mut Vec<u8>, kind: u8, body: &impl Serialize) -> io::Result<()> {
+    let at = bytes.len();
+    bytes.extend_from_slice(&[0; HEAD]);
+    bytes.extend_from_slice(&[FORMAT_VERSION, kind]);
+    ciborium::into_writer(body, &mut *bytes).map_err(io::Error::other)?;
+    let len = u32::try_from(bytes.len() - at - HEAD)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a record of 4 GiB or more"))?;
+    bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&len.to_le_bytes()), &bytes[at + HEAD..]);
+    bytes[at + 4..at + HEAD].copy_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+/// The record at `at` in `bytes` if one starts there whole, with a valid checksum: its version,
+/// kind and body, and where the next one starts.
+fn frame(bytes: &[u8], at: usize) -> Option<(u8, u8, &[u8], usize)> {
+    let head = bytes.get(at..at.checked_add(HEAD)?)?;
+    let len = u32::from_le_bytes(head[..4].try_into().ok()?);
+    let crc = u32::from_le_bytes(head[4..].try_into().ok()?);
+    let end = (at + HEAD).checked_add(len as usize)?;
+    let rest = bytes.get(at + HEAD..end).filter(|rest| rest.len() >= 2)?;
+    let valid = crc32c::crc32c_append(crc32c::crc32c(&head[..4]), rest) == crc;
+    valid.then(|| (rest[0], rest[1], &rest[2..], end))
+}
+
+fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
+    ciborium::from_reader(body).map_err(|e| format!("undecodable: {e}"))
+}
+
+fn segment_path(dir: &Path, n: u64) -> PathBuf {
+    dir.join(format!("{n:020}{SUFFIX}"))
+}
+
+/// The numbers of the segments in `dir`, in order, which must run without a gap.
+fn segments(fs: &dyn Fs, dir: &Path) -> io::Result<Vec<u64>> {
+    let mut numbers = Vec::new();
+    // Sorted by name, so by number: the names are zero-padded.
+    for name in fs.list(dir).map_err(io)? {
+        let Some(n) = name.strip_suffix(SUFFIX) else {
+            continue;
+        };
+        let n = (n.len() == 20).then(|| n.parse().ok()).flatten();
+        numbers.push(n.ok_or_else(|| invalid(format!("{name}: not a segment's name")))?);
+    }
+    if let Some(pair) = numbers.windows(2).find(|pair| pair[1] != pair[0] + 1) {
+        let what = format!(
+            "{}: segments {} and {}, but none between",
+            dir.display(),
+            pair[0],
+            pair[1]
+        );
+        return Err(invalid(what));
+    }
+    Ok(numbers)
+}
+
+fn read(fs: &dyn Fs, path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs.open(path).map_err(io)?;
+    let mut bytes = vec![0; file.len() as usize];
+    file.read_at(0, &mut bytes).map_err(io)?;
+    Ok(bytes)
+}
+
+/// The log as the records written so far have made it: what the store serves, and what a reopen
+/// replays.
+struct Log<C: RaftTypeConfig> {
+    vote: Option<VoteOf<C>>,
+    purged: Option<LogIdOf<C>>,
+    entries: BTreeMap<u64, C::Entry>,
+}
+
+impl<C: RaftTypeConfig> Default for Log<C> {
+    fn default() -> Self {
+        Self {
+            vote: None,
+            purged: None,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl<C: RaftTypeConfig> Log<C> {
+    /// The index after the last entry held, or after the purged log id when none is; `None`
+    /// for a log that holds no entry and has purged none, which starts at any index.
+    fn next(&self) -> Option<u64> {
+        match self.entries.last_key_value() {
+            Some((index, _)) => Some(index + 1),
+            None => self.purged.as_ref().map(|p| p.index() + 1),
+        }
+    }
+
+    fn last(&self) -> Option<LogIdOf<C>> {
+        let last = self.entries.values().next_back().map(|e| e.log_id());
+        last.or_else(|| self.purged.clone())
+    }
+
+    /// Whether an entry at `index` may come where the log takes one at `next` (rule 3).
+    fn admits(&self, index: u64, next: Option<u64>) -> io::Result<()> {
+        let purged = self.purged.as_ref().map(|p| p.index());
+        if next.is_some_and(|next| index > next) || purged.is_some_and(|p| index <= p) {
+            let what = format!(
+                "an entry at {index}, where the log takes one above {purged:?} up to {next:?}"
+            );
+            return Err(invalid(what));
+        }
+        Ok(())
+    }
+
+    /// Holds `entry` in place of every entry at or after its index.
+    fn hold(&mut self, entry: C::Entry) {
+        let index = entry.index();
+        drop(self.entries.split_off(&index));
+        self.entries.insert(index, entry);
+    }
+
+    fn truncate_after(&mut self, last: Option<&LogIdOf<C>>) {
+        drop(self.entries.split_off(&last.map_or(0, |l| l.index() + 1)));
+    }
+
+    fn purge(&mut self, through: LogIdOf<C>) {
+        self.entries = self.entries.split_off(&(through.index() + 1));
+        self.purged = Some(through);
+    }
+}
+
+/// A reopen's replay of the segments ([module docs](self)).
+struct Replay<C: RaftTypeConfig> {
+    log: Log<C>,
+    /// Whether the first segment is not segment 1, as a purge left it (rule 5).
+    removed: bool,
+    /// Whether an entry has been replayed.
+    entered: bool,
+    /// The last of the entries held only by segments a purge removed (rule 5): those between
+    /// the purged log id and the first entry replayed, until a purge covers them or a
+    /// truncation or a later entry drops them.
+    missing: Option<u64>,
+}
+
+/// What replaying one segment found.
+struct Scanned {
+    /// Where its last whole record ends.
+    end: usize,
+    /// Where its BEGIN ends.
+    begin_end: usize,
+    /// The highest entry index in it.
+    max: Option<u64>,
+}
+
+impl<C: RaftTypeConfig> Replay<C> {
+    /// Replays segment `n` from its `bytes`. A torn tail ends the log if this is the `last`
+    /// segment; `first` if it is the first.
+    fn segment(
+        &mut self,
+        n: u64,
+        bytes: &[u8],
+        first: bool,
+        last: bool,
+    ) -> Result<Scanned, String> {
+        let mut scanned = Scanned {
+            end: 0,
+            begin_end: 0,
+            max: None,
+        };
+        let mut at = 0;
+        while at < bytes.len() {
+            let Some((version, kind, body, end)) = frame(bytes, at) else {
+                let broken = format!("no whole record with a valid checksum at byte {at}");
+                if !last {
+                    return Err(broken);
+                }
+                if let Some(next) = (at + 1..bytes.len()).find(|&o| frame(bytes, o).is_some()) {
+                    return Err(format!("{broken}, before the one at byte {next}"));
+                }
+                break;
+            };
+            if version != FORMAT_VERSION {
+                return Err(format!(
+                    "the record at byte {at} is of format version {version}, which a later \
+                     release wrote and this one cannot read"
+                ));
+            }
+            if (kind == BEGIN) != (at == 0) {
+                return Err(format!(
+                    "a record of kind {kind} at byte {at}: a segment holds one BEGIN, first"
+                ));
+            }
+            let index = (self.record(n, kind, body, first))
+                .map_err(|e| format!("the record at byte {at}: {e}"))?;
+            scanned.max = scanned.max.max(index);
+            if at == 0 {
+                scanned.begin_end = end;
+            }
+            (at, scanned.end) = (end, end);
+        }
+        // A last segment cut to nothing was being created: it gets its BEGIN again. A first one
+        // also is the store's first, or its BEGIN held the log's start.
+        if scanned.end == 0 && !(last && (!first || n == 1)) {
+            return Err("no BEGIN".to_owned());
+        }
+        Ok(scanned)
+    }
+
+    /// Replays one record; the index of the entry it holds, if any.
+    fn record(
+        &mut self,
+        n: u64,
+        kind: u8,
+        body: &[u8],
+        first: bool,
+    ) -> Result<Option<u64>, String> {
+        let log = &mut self.log;
+        match kind {
+            BEGIN => {
+                type Begin<C> = (u64, Option<VoteOf<C>>, Option<LogIdOf<C>>);
+                let (of, vote, purged) = decode::<Begin<C>>(body)?;
+                if of != n {
+                    return Err(format!("the BEGIN of segment {of}"));
+                }
+                if first {
+                    (log.vote, log.purged) = (vote, purged);
+                } else if (&vote, &purged) != (&log.vote, &log.purged) {
+                    return Err(format!(
+                        "its BEGIN holds vote {vote:?} and purged log id {purged:?}, where the \
+                         segment before ends with {:?} and {:?}",
+                        log.vote, log.purged
+                    ));
+                }
+            }
+            VOTE => log.vote = Some(decode(body)?),
+            ENTRY => {
+                let entry: C::Entry = decode(body)?;
+                let index = entry.index();
+                let next = match self.missing {
+                    Some(missing) if log.entries.is_empty() => Some(missing + 1),
+                    _ => log.next(),
+                };
+                if self.removed && !self.entered && index > next.unwrap_or(0) {
+                    self.missing = Some(index - 1);
+                } else {
+                    log.admits(index, next).map_err(|e| e.to_string())?;
+                    self.keep_missing_through(index.checked_sub(1));
+                }
+                self.entered = true;
+                self.log.hold(entry);
+                return Ok(Some(index));
+            }
+            TRUNCATE => {
+                let last = decode::<Option<LogIdOf<C>>>(body)?;
+                log.truncate_after(last.as_ref());
+                self.keep_missing_through(last.map(|l| l.index()));
+            }
+            PURGE => {
+                log.purge(decode(body)?);
+                self.keep_missing_through(Some(u64::MAX));
+            }
+            kind => return Err(format!("a record of unknown kind {kind}")),
+        }
+        Ok(None)
+    }
+
+    /// Drops the missing entries after `last`, and those the purged log id covers.
+    fn keep_missing_through(&mut self, last: Option<u64>) {
+        let purged = self.log.purged.as_ref().map(|p| p.index());
+        let missing = self
+            .missing
+            .zip(last)
+            .map(|(missing, last)| missing.min(last));
+        self.missing = missing.filter(|&missing| Some(missing) > purged);
+    }
+
+    fn finish(self) -> io::Result<Log<C>> {
+        let purged = self.log.purged.as_ref().map(|p| p.index());
+        if self.removed && purged.is_none() {
+            let what = "segment 1 is gone, but nothing was purged";
+            return Err(invalid(what.to_owned()));
+        }
+        match self.missing {
+            Some(missing) => Err(invalid(format!(
+                "entries {} to {missing} were held by segments now gone, but the log is purged \
+                 only through {purged:?}",
+                purged.map_or(0, |p| p + 1)
+            ))),
+            None => Ok(self.log),
+        }
+    }
+}
+
+/// One Replica's Replication WAL for its Replication group: openraft's log store, and its log
+/// reader as a clone. Every store of a process is synced by one [`Syncer`].
+///
+/// shortcut: every entry the Replication WAL retains is also held in memory, so the retained
+/// WAL must fit in memory; read entries back from their segments by an index of offsets once a
+/// Shard's retention (its snapshot policy, bead thoth-ng-5eyq.5) outgrows that.
+pub struct LogStore<C: RaftTypeConfig> {
+    shared: Arc<Shared<C>>,
+}
+
+impl<C: RaftTypeConfig> Clone for LogStore<C> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+struct Shared<C: RaftTypeConfig> {
+    fs: Arc<dyn Fs>,
+    dir: PathBuf,
+    segment_bytes: u64,
+    syncer: Syncer,
+    state: Mutex<State<C>>,
+    /// Held across every sync of this store's segments, so no sync runs beside one that fails:
+    /// Linux reports a writeback error to only one of two syncs racing on a file. Taken after
+    /// `state` when both are held.
+    syncing: Mutex<()>,
+    /// Set by a failed write or sync, after which every write is refused.
+    poisoned: AtomicBool,
+}
+
+struct State<C: RaftTypeConfig> {
+    log: Log<C>,
+    /// The segments before the active one, oldest first: each one's number and highest entry
+    /// index.
+    sealed: VecDeque<(u64, Option<u64>)>,
+    active: Active,
+    /// The callbacks of the writes the next sync covers, in write order.
+    pending: Vec<IOFlushed<C>>,
+    /// Whether this store is queued on its Syncer, or being synced by it.
+    queued: bool,
+}
+
+/// The segment records are appended to.
+struct Active {
+    n: u64,
+    file: Box<dyn FsFile>,
+    /// A second handle on the file, which the Syncer syncs while `file` appends.
+    sync: Arc<dyn FsFile>,
+    /// The highest entry index in it.
+    max: Option<u64>,
+    /// Where its BEGIN ends: a segment that holds no more is never sealed.
+    begin_end: u64,
+}
+
+impl Active {
+    /// Segment `n` of `dir`, created holding its BEGIN, which says `log` is where it starts.
+    fn create<C: RaftTypeConfig>(
+        fs: &dyn Fs,
+        dir: &Path,
+        n: u64,
+        log: &Log<C>,
+    ) -> Result<Self, FsError> {
+        let path = segment_path(dir, n);
+        let begin = record(BEGIN, &(n, &log.vote, &log.purged))?;
+        let mut file = fs.create(&path)?;
+        file.append(&begin)?;
+        Ok(Self {
+            n,
+            file,
+            sync: Arc::from(fs.open(&path)?),
+            max: None,
+            begin_end: begin.len() as u64,
+        })
+    }
+
+    /// The last segment, `n`, replayed as `scanned`, cut after its last whole record and given
+    /// its BEGIN again if none survived, which says `log` is where it starts.
+    fn reopen<C: RaftTypeConfig>(
+        fs: &dyn Fs,
+        dir: &Path,
+        (n, scanned, len): (u64, Scanned, usize),
+        log: &Log<C>,
+    ) -> Result<Self, FsError> {
+        let path = segment_path(dir, n);
+        let mut file = fs.open_append(&path)?;
+        let mut begin_end = scanned.begin_end as u64;
+        if scanned.end < len {
+            let (at, dropped) = (scanned.end, len - scanned.end);
+            tracing::warn!(segment = %path.display(), at, dropped, "Replication WAL: torn tail cut");
+            file.set_len(scanned.end as u64)?;
+        }
+        if scanned.end == 0 {
+            let begin = record(BEGIN, &(n, &log.vote, &log.purged))?;
+            file.append(&begin)?;
+            begin_end = begin.len() as u64;
+        }
+        Ok(Self {
+            n,
+            file,
+            sync: Arc::from(fs.open(&path)?),
+            max: scanned.max,
+            begin_end,
+        })
+    }
+}
+
+impl<C: RaftTypeConfig> LogStore<C>
+where
+    C::Entry: Clone,
+{
+    /// Opens the Replication WAL in `dir`, created empty if it holds none: replays it, cuts a
+    /// torn tail off its last segment and makes what it holds durable. A segment takes records
+    /// until they would take it past `segment_bytes` ([`SEGMENT_BYTES`]). `syncer` syncs it.
+    pub fn open(
+        fs: Arc<dyn Fs>,
+        dir: &Path,
+        syncer: &Syncer,
+        segment_bytes: u64,
+    ) -> io::Result<Self> {
+        fs.create_dir_all(dir).map_err(io)?;
+        let numbers = segments(&*fs, dir)?;
+        let mut replay = Replay::<C> {
+            log: Log::default(),
+            removed: numbers.first().is_some_and(|&n| n != 1),
+            entered: false,
+            missing: None,
+        };
+        let (mut sealed, mut last) = (VecDeque::new(), None);
+        for (i, &n) in numbers.iter().enumerate() {
+            let path = segment_path(dir, n);
+            let bytes = read(&*fs, &path)?;
+            let is_last = i + 1 == numbers.len();
+            let scanned = (replay.segment(n, &bytes, i == 0, is_last))
+                .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+            if is_last {
+                last = Some((n, scanned, bytes.len()));
+            } else {
+                sealed.push_back((n, scanned.max));
+            }
+        }
+        let log = replay.finish()?;
+        let active = match last {
+            None => Active::create(&*fs, dir, 1, &log),
+            Some(last) => Active::reopen(&*fs, dir, last, &log),
+        };
+        let active = active.map_err(io)?;
+        (active.sync.sync_data()).map_err(io)?;
+        fs.sync_dir(dir).map_err(io)?;
+        let shared = Shared {
+            fs,
+            dir: dir.to_owned(),
+            segment_bytes,
+            syncer: syncer.clone(),
+            state: Mutex::new(State {
+                log,
+                sealed,
+                active,
+                pending: Vec::new(),
+                queued: false,
+            }),
+            syncing: Mutex::new(()),
+            poisoned: AtomicBool::new(false),
+        };
+        // Those a crash during a purge left.
+        shared.remove_purged()?;
+        Ok(Self {
+            shared: Arc::new(shared),
+        })
+    }
+
+    /// Writes `bytes`, one record, applies it to the log with `apply`, and returns once a sync
+    /// covers it.
+    async fn durable(
+        &self,
+        bytes: Vec<u8>,
+        apply: impl FnOnce(&mut Log<C>) + OptionalSend,
+    ) -> io::Result<()> {
+        let (tx, rx) = C::oneshot();
+        {
+            let mut s = self.shared.state();
+            self.shared.write(&mut s, &bytes, None)?;
+            apply(&mut s.log);
+            s.pending.push(IOFlushed::signal(tx));
+            Shared::enqueue(&self.shared, &mut s)?;
+        }
+        (rx.await).map_err(|_| io::Error::other("the Replication WAL's Syncer stopped"))?
+    }
+}
+
+impl<C: RaftTypeConfig> Shared<C> {
+    fn state(&self) -> MutexGuard<'_, State<C>> {
+        lock(&self.state)
+    }
+
+    fn poison(&self, e: FsError) -> io::Error {
+        // Release: pairs with the Acquire loads in `write` and `sync`.
+        self.poisoned.store(true, Ordering::Release);
+        io(e)
+    }
+
+    /// Syncs `file`, one of this store's segments.
+    fn sync(&self, file: &dyn FsFile) -> Result<(), FsError> {
+        let _alone = lock(&self.syncing);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(FsError::SyncPoisoned);
+        }
+        file.sync_data()
+            .inspect_err(|_| self.poisoned.store(true, Ordering::Release))
+    }
+
+    /// Appends `bytes`, whole records holding entries up to `max`, to the active segment, sealed
+    /// first if they would take it past its size.
+    fn write(&self, s: &mut State<C>, bytes: &[u8], max: Option<u64>) -> io::Result<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "an earlier write or sync of this Replication WAL failed: it takes no more \
+                 writes until reopened",
+            ));
+        }
+        let len = s.active.file.len();
+        if len > s.active.begin_end && len + bytes.len() as u64 > self.segment_bytes {
+            self.seal(s).map_err(|e| self.poison(e))?;
+        }
+        s.active.file.append(bytes).map_err(|e| self.poison(e))?;
+        s.active.max = s.active.max.max(max);
+        Ok(())
+    }
+
+    /// Seals the active segment and starts the next.
+    ///
+    /// shortcut: its two syncs block the calling task, once a segment; hand them to the Syncer
+    /// if they stall a runtime shared by many Replication groups.
+    fn seal(&self, s: &mut State<C>) -> Result<(), FsError> {
+        // Only the last segment may end torn: this one is durable before the next holds a byte.
+        self.sync(&*s.active.sync)?;
+        let next = Active::create(&*self.fs, &self.dir, s.active.n + 1, &s.log)?;
+        // The new name is durable before an entry in it is acknowledged.
+        self.fs.sync_dir(&self.dir)?;
+        let sealed = std::mem::replace(&mut s.active, next);
+        s.sealed.push_back((sealed.n, sealed.max));
+        Ok(())
+    }
+
+    /// Queues this store on its Syncer, unless it is already.
+    fn enqueue(this: &Arc<Self>, s: &mut State<C>) -> io::Result<()> {
+        if !s.queued {
+            s.queued = true;
+            this.syncer.queue(Arc::clone(this) as Arc<dyn Flush>)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the sealed segments whose entries are all purged, oldest first.
+    ///
+    /// shortcut: the removals and their directory syncs block the calling task; hand them to
+    /// the Syncer if they stall a runtime shared by many Replication groups.
+    fn remove_purged(&self) -> io::Result<()> {
+        let gone = {
+            let mut s = self.state();
+            let purged = s.log.purged.as_ref().map(|p| p.index());
+            let mut gone = Vec::new();
+            while let Some(&(n, max)) = s.sealed.front() {
+                // Not before a purge, even a segment of no entry: replay takes a first segment
+                // other than segment 1 for a purge's work (rule 5).
+                if purged.is_none() || max > purged {
+                    break;
+                }
+                s.sealed.pop_front();
+                gone.push(n);
+            }
+            gone
+        };
+        for n in gone {
+            // Each removal is durable before the next: the segments left run without a gap.
+            let path = segment_path(&self.dir, n);
+            let removed = self
+                .fs
+                .remove(&path)
+                .and_then(|()| self.fs.sync_dir(&self.dir));
+            removed.map_err(|e| self.poison(e))?;
+        }
+        Ok(())
+    }
+}
+
+impl<C: RaftTypeConfig> Flush for Shared<C> {
+    fn flush(self: Arc<Self>) {
+        let (file, written) = {
+            let mut s = self.state();
+            (Arc::clone(&s.active.sync), std::mem::take(&mut s.pending))
+        };
+        let synced = self.sync(&*file).map_err(io);
+        if let Err(e) = &synced {
+            let dir = self.dir.display();
+            tracing::error!(%dir, error = %e, "Replication WAL: sync failed, no more writes taken");
+        }
+        for callback in written {
+            let result = synced
+                .as_ref()
+                .map_err(|e| io::Error::new(e.kind(), e.to_string()));
+            callback.io_completed(result.copied());
+        }
+        let more = {
+            let mut s = self.state();
+            s.queued = !s.pending.is_empty();
+            s.queued
+        };
+        // Written during the sync: back in the queue, behind the other stores.
+        if more {
+            if let Err(e) = self.syncer.queue(Arc::clone(&self) as Arc<dyn Flush>) {
+                let written = std::mem::take(&mut self.state().pending);
+                for callback in written {
+                    callback.io_completed(Err(io::Error::new(e.kind(), e.to_string())));
+                }
+            }
+        }
+    }
+}
+
+impl<C: RaftTypeConfig> RaftLogReader<C> for LogStore<C>
+where
+    C::Entry: Clone,
+{
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> io::Result<Vec<C::Entry>> {
+        let s = self.shared.state();
+        Ok(s.log.entries.range(range).map(|(_, e)| e.clone()).collect())
+    }
+
+    async fn read_vote(&mut self) -> io::Result<Option<VoteOf<C>>> {
+        Ok(self.shared.state().log.vote.clone())
+    }
+}
+
+impl<C: RaftTypeConfig> RaftLogStorage<C> for LogStore<C>
+where
+    C::Entry: Clone,
+{
+    type LogReader = Self;
+
+    async fn get_log_state(&mut self) -> io::Result<LogState<C>> {
+        let s = self.shared.state();
+        Ok(LogState {
+            last_purged_log_id: s.log.purged.clone(),
+            last_log_id: s.log.last(),
+        })
+    }
+
+    async fn get_log_reader(&mut self) -> Self {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &VoteOf<C>) -> io::Result<()> {
+        let bytes = record(VOTE, vote)?;
+        self.durable(bytes, |log| log.vote = Some(vote.clone()))
+            .await
+    }
+
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> io::Result<()>
+    where
+        I: IntoIterator<Item = C::Entry> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let entries: Vec<C::Entry> = entries.into_iter().collect();
+        let mut bytes = Vec::new();
+        for entry in &entries {
+            encode(&mut bytes, ENTRY, entry)?;
+        }
+        let mut s = self.shared.state();
+        let mut next = s.log.next();
+        for entry in &entries {
+            s.log.admits(entry.index(), next)?;
+            next = Some(entry.index() + 1);
+        }
+        let max = entries.last().map(|e| e.index());
+        self.shared.write(&mut s, &bytes, max)?;
+        for entry in entries {
+            s.log.hold(entry);
+        }
+        s.pending.push(callback);
+        Shared::enqueue(&self.shared, &mut s)
+    }
+
+    async fn truncate_after(&mut self, last: Option<LogIdOf<C>>) -> io::Result<()> {
+        let from = last.as_ref().map_or(0, |l| l.index() + 1);
+        let held = self
+            .shared
+            .state()
+            .log
+            .entries
+            .range(from..)
+            .next()
+            .is_some();
+        if !held {
+            return Ok(());
+        }
+        let bytes = record(TRUNCATE, &last)?;
+        (self.durable(bytes, |log| log.truncate_after(last.as_ref()))).await
+    }
+
+    async fn purge(&mut self, through: LogIdOf<C>) -> io::Result<()> {
+        let purged = self.shared.state().log.purged.as_ref().map(|p| p.index());
+        if purged < Some(through.index()) {
+            let bytes = record(PURGE, &through)?;
+            self.durable(bytes, |log| log.purge(through.clone()))
+                .await?;
+        }
+        self.shared.remove_purged()
+    }
+}

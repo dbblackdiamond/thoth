@@ -29,14 +29,15 @@ The repo's git remote is `origin` (github.com/dbblackdiamond/thoth, **public**):
 When ending a work session:
 
 1. **File issues for remaining work** - `bd create` for anything that needs follow-up
-2. **Run quality gates** (if code changed), scoped to what changed. The crates depend on each other in a line: `thoth-format` ← `thoth-engine` ← `thoth-server` ← `thoth-bench`. Test the crates you changed and every crate that depends on them:
+2. **Run quality gates** (if code changed), scoped to what changed. The crates depend on each other in a line: `thoth-format` ← `thoth-engine` ← `thoth-replication` ← `thoth-server` ← `thoth-bench`. Test the crates you changed and every crate that depends on them:
 
    | Change in | Tests |
    |---|---|
    | docs only | none |
    | `thoth-bench` | `cargo test -p thoth-bench` |
    | `thoth-server` | `cargo test -p thoth-server -p thoth-bench`, then the Server suite again with every shard op through the in-memory transport: `THOTH_TEST_SHARD_TRANSPORT=1 cargo test -p thoth-server --tests` |
-   | `thoth-engine` | `cargo test -p thoth-engine -p thoth-server -p thoth-bench`, then the transport run above |
+   | `thoth-replication` | `cargo test -p thoth-replication -p thoth-server -p thoth-bench`, then the transport run above |
+   | `thoth-engine` | `cargo test -p thoth-engine -p thoth-replication -p thoth-server -p thoth-bench`, then the transport run above |
    | `thoth-format` | the full workspace run below |
 
    Always: `cargo fmt --all --check`, and `cargo clippy --all-targets -- -D warnings` with one `-p <crate>` for each crate tested. Other test runs on the machine make tests time out: rerun a failing test alone 3 times before calling it flaky, and report the counts.

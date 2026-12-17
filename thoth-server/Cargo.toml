@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 thoth-engine.workspace = true
 thoth-format.workspace = true
+# A Shard's Replication group (replication design, section 11).
+thoth-replication.workspace = true
 # The route template a request matched labels its metrics; `http2` for the cluster listener.
 axum = { workspace = true, features = ["matched-path", "http2"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
