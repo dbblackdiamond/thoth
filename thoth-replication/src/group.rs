@@ -27,7 +27,7 @@ use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
 use openraft::network::NetSnapshot;
 use openraft::raft::responder::Responder;
-use openraft::storage::{ApplyResponder, EntryResponder, RaftStateMachine};
+use openraft::storage::{ApplyResponder, EntryResponder, RaftLogStorage, RaftStateMachine};
 use openraft::type_config::alias::{
     LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
 };
@@ -1027,16 +1027,26 @@ impl RaftStateMachine<Types> for StateMachine {
     type SnapshotData = ();
     type SnapshotBuilder = NoSnapshot;
 
-    /// The Shard's own Applied position and Membership, its live Replication checkpoint's,
-    /// never what this state machine keeps (RS4): after a reopen, the entry of the last Batch
-    /// past its durable Replication checkpoint, or the checkpoint's own when there is none, so
+    /// The Shard's own Applied position and Membership, its live Replication checkpoint's, never
+    /// what this state machine keeps (RS4): after a reopen, the entry of the last Batch past its
+    /// durable Replication checkpoint, or the Replication checkpoint's own when there is none, so
     /// openraft delivers again every entry after it, those without a Batch, duplicates and
-    /// conflicts included, and they restore the logical time they brought (RS1). The
-    /// Membership is the checkpoint's, replaced by the last change the Replication WAL holds up
-    /// to that entry; openraft reads the later ones from the WAL itself.
+    /// conflicts included, and they restore the logical time they brought (RS1). The Membership is
+    /// the Replication checkpoint's, replaced by the last change the Replication WAL holds up to
+    /// that entry; openraft reads the later ones from the Replication WAL itself.
     async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembershipOf<Types>)> {
         let unreplicated = || io::Error::other("the Shard was opened without a Replication group");
         let reopened = self.shard.reopened().ok_or_else(unreplicated)?;
+        // Purged past the cut, the Replication WAL may lack an entry the reopen needs, and the
+        // Membership changes after it: refused at the cut too (spec/recovery, `walLo <= c`).
+        let purged = self.wal.get_log_state().await?.last_purged_log_id;
+        if let Some(p) = purged.filter(|p| reopened.cut.is_none_or(|c| p.index > c.index)) {
+            return Err(unrecoverable(format!(
+                "the Replication WAL is purged through entry {}, past the Replication \
+                 checkpoint's entry {:?} the Shard reopened from",
+                p.index, reopened.cut
+            )));
+        }
         if !reopened.membership_known {
             let change = self.changes_since_cut(reopened).await?;
             self.shard.recovered(change);

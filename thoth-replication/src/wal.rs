@@ -429,9 +429,9 @@ impl<C: RaftTypeConfig> Replay<C> {
 /// One Replica's Replication WAL for its Replication group: openraft's log store, and its log
 /// reader as a clone. Every store of a process is synced by one [`Syncer`].
 ///
-/// shortcut: every entry the Replication WAL retains is also held in memory, so the retained
-/// WAL must fit in memory; read entries back from their segments by an index of offsets once a
-/// Shard's retention (its snapshot policy, bead thoth-ng-5eyq.8) outgrows that.
+/// shortcut: every entry the Replication WAL retains is also held in memory, so what it retains
+/// must fit in memory; read entries back from their segments by an index of offsets once a Shard's
+/// retention (its snapshot policy, bead thoth-ng-5eyq.8) outgrows that.
 pub struct LogStore<C: RaftTypeConfig> {
     shared: Arc<Shared<C>>,
 }

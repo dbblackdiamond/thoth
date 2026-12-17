@@ -74,6 +74,8 @@ pub struct Syncs {
     released: Condvar,
     panics: AtomicBool,
     fails: AtomicBool,
+    /// The count of the first sync of [`Self::fail_from`], 0 for none.
+    fail_from: AtomicU64,
 }
 
 impl Syncs {
@@ -96,13 +98,29 @@ impl Syncs {
         self.panics.store(panics, Ordering::SeqCst);
     }
 
-    /// Makes each sync of a filesystem that asks ([`Self::failing`]) fail, once it passes.
+    /// Makes each sync of a filesystem that asks ([`Self::failing`]) fail, once it passes; off,
+    /// ends [`Self::fail_from`] too.
     pub fn fail(&self, fails: bool) {
         self.fails.store(fails, Ordering::SeqCst);
+        if !fails {
+            self.fail_from.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// Makes the `n`th sync from now (1: the next) fail, and each one after it, for a filesystem
+    /// that asks: the power goes inside that sync.
+    pub fn fail_from(&self, n: u64) {
+        self.fail_from.store(self.count() + n, Ordering::SeqCst);
+    }
+
+    /// Whether the sync [`Self::fail_from`] named has come.
+    pub fn tripped(&self) -> bool {
+        let from = self.fail_from.load(Ordering::SeqCst);
+        from > 0 && self.count() >= from
     }
 
     pub fn failing(&self) -> bool {
-        self.fails.load(Ordering::SeqCst)
+        self.fails.load(Ordering::SeqCst) || self.tripped()
     }
 
     pub fn pass(&self) {

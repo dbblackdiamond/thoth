@@ -1,8 +1,8 @@
 //! A Replica reopens from its Replication checkpoint, its Canonical log and its Replication WAL
-//! after a power cut, on the Primary Replica or a Data Replica, at any step of a write's WAL
-//! sync, Canonical sync, directory publication or checkpoint publication: every acknowledged
-//! write once, at its original Seqs, the three copies alike under one Membership; and a copy
-//! whose evidence disagrees does not serve (INVARIANTS.md RS4).
+//! after a power cut, on the Primary Replica or a Data Replica, at any step of a write's
+//! Replication WAL sync, Canonical sync, directory publication or Replication checkpoint
+//! publication: every acknowledged write once, at its original Seqs, the three copies alike under
+//! one Membership; and a copy whose evidence disagrees does not serve (INVARIANTS.md RS4).
 mod common;
 mod harness;
 
@@ -15,7 +15,8 @@ use std::time::Duration;
 use thoth_engine::fs::OpKind;
 use thoth_engine::manifest::ManifestDelta;
 use thoth_format::{LogRecord, RecordBody};
-use thoth_replication::group::NodeId;
+use thoth_replication::group::{NodeId, Types};
+use thoth_replication::{LogStore, SEGMENT_BYTES};
 
 fn batch_of(records: &[LogRecord], op: &str) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
@@ -92,8 +93,15 @@ async fn run_cut(
     primary_victim: bool,
     cut: Option<Cut>,
 ) -> (Vec<(OpKind, u64)>, BTreeMap<String, u64>) {
+    // The Engine's writer seals by age and collects garbage by its clock read off the runtime,
+    // in real time ([`TokioClock`]): neither falls due within a run, so a dry run and a cut run
+    // make the same operations up to the cut whatever the machine's load.
+    let mut engine = engine_config();
+    engine.log.seal_age = Duration::from_secs(86_400);
+    engine.manifest.gc_interval = Duration::from_secs(86_400);
     let setup = Setup {
         power: true,
+        engine,
         ..Setup::paused(seed)
     };
     let mut group = Group::start(setup).await;
@@ -190,10 +198,10 @@ fn sweep(seed: u64, primary_victim: bool) {
     }
 }
 
-/// A power cut at each step of the WAL sync, the Canonical sync, the directories' publication
-/// and the checkpoint's publication on the Primary Replica: every acknowledged write once, at
-/// its original Seqs; none applied twice; no new Seq for a recovered Batch; the three copies
-/// alike under one Membership.
+/// A power cut at each step of the Replication WAL sync, the Canonical sync, the directories'
+/// publication and the Replication checkpoint's publication on the Primary Replica: every
+/// acknowledged write once, at its original Seqs; none applied twice; no new Seq for a recovered
+/// Batch; the three copies alike under one Membership.
 #[test]
 fn a_power_cut_at_any_step_on_the_primary_replica_keeps_every_acknowledged_write_once() {
     sweep(21, true);
@@ -205,10 +213,10 @@ fn a_power_cut_at_any_step_on_a_data_replica_keeps_every_acknowledged_write_once
     sweep(22, false);
 }
 
-/// A Data Replica's Replication WAL holds a Membership change and a Batch after it, unsynced,
-/// both committed on the two others: its Engine applies neither, as apply waits for the WAL's
-/// durable position, so the power cut loses both from the WAL and the Engine alike, and it
-/// reopens, serves and catches up (spec/recovery, apply after flush).
+/// A Data Replica's Replication WAL holds a Membership change and a Batch after it, unsynced, both
+/// committed on the two others: its Engine applies neither, as apply waits for the Replication
+/// WAL's durable position, so the power cut loses both from the Replication WAL and the Engine
+/// alike, and it reopens, serves and catches up (spec/recovery, apply after flush).
 #[test]
 fn a_data_replica_cut_off_power_with_a_membership_change_before_a_batch_unsynced_reopens_and_serves(
 ) {
@@ -305,7 +313,7 @@ fn the_replication_wal_is_purged_no_further_than_the_durable_checkpoint() {
         };
         purge(&group, last).await;
         assert_eq!(purged(&group).await, Some(durable.index));
-        // A newer checkpoint lets the purge go on, at the next apply.
+        // A newer Replication checkpoint lets the purge go on, at the next apply.
         publish(&group, data);
         write(&group, primary, "w6").await;
         group.wait_all_applied(primary).await;
@@ -350,6 +358,50 @@ fn a_replica_whose_replication_wal_lost_its_tail_does_not_serve_and_names_the_en
         let refused = group.try_start_member(data).await;
         let why = refused.unwrap_err();
         assert!(why.contains(&format!("lacks entry {last}")), "{why}");
+        assert!(why.contains("does not serve"), "{why}");
+        group.write(primary, "after", "v").await.unwrap();
+    });
+}
+
+/// A Replica whose Replication WAL is purged past its durable Replication checkpoint, with no Batch
+/// after the Replication checkpoint, so that it reopens at the Replication checkpoint's own entry,
+/// does not serve and names the purge: the Replication WAL must hold every entry after the cut even
+/// then (spec/recovery). The state is forged, as the purge's bound never lets it come about; a
+/// Shard snapshot will.
+#[test]
+fn a_replica_whose_replication_wal_is_purged_past_its_cut_does_not_serve_even_reopened_at_it() {
+    run(async {
+        let mut group = Group::start(Setup::paused(28)).await;
+        let primary = group.wait_primary(None).await;
+        let data = others(&group, primary)[0];
+        write(&group, primary, "w").await;
+        group.wait_all_applied(primary).await;
+        publish(&group, data);
+        let cut = group
+            .shard(data)
+            .durable_checkpoint()
+            .unwrap()
+            .entry
+            .unwrap();
+        // An entry without a Batch after the cut.
+        let raft = group.replica(primary).raft().clone();
+        raft.add_learner(9, EmptyNode {}, false).await.unwrap();
+        group.wait_all_applied(primary).await;
+        let last = group.metrics(data).last_applied.unwrap();
+        assert!(last.index > cut.index);
+        group.stop_member(data).await;
+        let member = &group.members[&data];
+        let fs: Arc<dyn thoth_engine::fs::Fs> = member.wal_fs.clone();
+        let dir = member.root().join("wal");
+        let mut wal: LogStore<Types> =
+            LogStore::open(fs, &dir, &group.setup.syncer, SEGMENT_BYTES).unwrap();
+        wal.purge(last).await.unwrap();
+        drop(wal);
+        let why = group.try_start_member(data).await.unwrap_err();
+        assert!(
+            why.contains(&format!("purged through entry {}", last.index)),
+            "{why}"
+        );
         assert!(why.contains("does not serve"), "{why}");
         group.write(primary, "after", "v").await.unwrap();
     });
@@ -413,9 +465,10 @@ fn entries_without_a_batch_after_the_last_then_a_power_cut_report_that_membershi
 }
 
 /// Syncs per write on each Replica's disks, which the Replication checkpoint does not change:
-/// one Canonical group commit per write on each Engine, and the Replication WAL's own.
+/// one write at a time, one Canonical group commit and one Replication WAL sync per write on
+/// each Replica; writes sent together, fewer, shared by the writes a sync covers.
 #[test]
-fn syncs_per_write_are_one_canonical_commit_and_the_replication_wals() {
+fn syncs_per_write_are_one_canonical_commit_and_one_replication_wal_sync_at_most() {
     run(async {
         let group = Group::start(Setup::paused(27)).await;
         let primary = group.wait_primary(None).await;
@@ -426,17 +479,40 @@ fn syncs_per_write_are_one_canonical_commit_and_the_replication_wals() {
                 .map(|m| (m.engine_fs.syncs.count(), m.wal_fs.syncs.count()))
                 .collect()
         };
+        let per_write = |before: Vec<(u64, u64)>, after: Vec<(u64, u64)>, n: u64| {
+            let diff = before.into_iter().zip(after);
+            diff.map(|((e0, w0), (e1, w1))| (e1 - e0, w1 - w0))
+                .inspect(|&(e, w)| {
+                    let (e, w) = (e as f64 / n as f64, w as f64 / n as f64);
+                    println!("syncs per write: Engine {e:.2}, Replication WAL {w:.2}");
+                })
+                .collect::<Vec<_>>()
+        };
         let before = count(&group);
         let n = 50;
         for i in 0..n {
             group.write(primary, &format!("w{i}"), "v").await.unwrap();
         }
         group.wait_all_applied(primary).await;
-        let after = count(&group);
-        for ((e0, w0), (e1, w1)) in before.into_iter().zip(after) {
-            let (engine, wal) = ((e1 - e0) as f64 / n as f64, (w1 - w0) as f64 / n as f64);
-            println!("syncs per write: Engine {engine:.2}, Replication WAL {wal:.2}");
-            assert_eq!(e1 - e0, n, "one Canonical group commit per write");
+        for (engine, wal) in per_write(before, count(&group), n) {
+            assert_eq!(engine, n, "one Canonical group commit per write");
+            assert_eq!(wal, n, "one Replication WAL sync per write");
+        }
+        // Ten waves of 20 writes sent together.
+        let before = count(&group);
+        for wave in 0..10 {
+            let ops: Vec<String> = (0..20).map(|k| format!("b{wave}-{k}")).collect();
+            let writes = ops.iter().map(|op| group.write(primary, op, "v"));
+            for w in futures_util::future::join_all(writes).await {
+                w.unwrap();
+            }
+        }
+        group.wait_all_applied(primary).await;
+        for (engine, wal) in per_write(before, count(&group), 200) {
+            assert!(
+                engine <= 200 && wal < 200,
+                "{engine} and {wal} syncs for 200 writes"
+            );
         }
     });
 }

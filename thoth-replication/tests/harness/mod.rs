@@ -235,15 +235,17 @@ impl Fs for Split {
 /// each Replica proposes at its own time, and its Shard reads the same clock.
 ///
 /// shortcut: the Engine's writer reads it on its own thread, off the runtime, where tokio's
-/// clock is the real one: there it decides when the active log seals by age, idle memtables
-/// flush, manifests (each with the Replication checkpoint) publish, and manifest GC and the Op
-/// id sweep run, never a record, Seq, commit time or Op id outcome (RS1 decides those by
-/// logical time), so a seed's answers and step log repeat and its file layout may not, nor how
-/// far past its last Batch a power cut's reopen starts (RS4: the simulation's step log shows a
-/// restarted Replica's applied entry no lower than before); a clock the simulation moves would
-/// not change that, the writer's maintenance tick being real time; give the writer a tick the
-/// simulation drives once a power cut at a drawn sync needs file operations to repeat
-/// (thoth-ng-5eyq.14).
+/// clock is the real one, and its maintenance ticks in real time; with it the writer decides
+/// when the active log seals by age, idle memtables flush, manifests publish (each with the
+/// Replication checkpoint) and manifest GC and the Op id sweep run. So these do not repeat from
+/// a seed: the file layout (Packs, manifests), the durable Replication checkpoint, and with it
+/// how far past its last Batch a reopen starts, and the order of the Engine's syncs among the
+/// group's. What repeats: every record, Seq, commit time and Op id outcome (RS1 decides those
+/// by logical time), every answer, and the simulation's step log, which shows a reopened
+/// Replica as such until it applies past where it was, its reopen checked against bounds
+/// instead (RS4). A clock the simulation moves would not change that; give the writer a tick
+/// the simulation drives once a power cut inside a Canonical log sync must repeat
+/// (thoth-ng-5eyq.13).
 pub struct TokioClock {
     start: tokio::time::Instant,
     skew_ms: Arc<AtomicI64>,
@@ -554,6 +556,8 @@ pub struct Setup {
     pub durable: bool,
     /// Each Replica on a [`FaultFs`], which a power cut takes back to what it synced.
     pub power: bool,
+    /// Each Replica's Engine's.
+    pub engine: EngineConfig,
 }
 
 impl Setup {
@@ -567,6 +571,7 @@ impl Setup {
             skews_ms: vec![0, 0, 0],
             durable: false,
             power: false,
+            engine: engine_config(),
         }
     }
 
@@ -624,7 +629,7 @@ impl Group {
             let root = dir.path().join(format!("node-{id}"));
             let engine = match engines {
                 Some(engines) => engines[i].clone(),
-                None => Engine::open(&root.join("directories"), engine_config()).unwrap(),
+                None => Engine::open(&root.join("directories"), setup.engine.clone()).unwrap(),
             };
             let mut member = Member {
                 id,
@@ -704,10 +709,11 @@ impl Group {
     /// Closes Replica `id`'s Engine and opens it again, as its Node's process restarted. The
     /// Replica must be stopped, and its Engine its own, not one of [`engines`].
     pub fn reopen_engine(&mut self, id: NodeId) {
+        let config = self.setup.engine.clone();
         let member = self.members.get_mut(&id).unwrap();
         assert!(member.shard.is_none(), "Replica {id} is stopped first");
         drop(member.engine.take());
-        let engine = Engine::open(&member.root.join("directories"), engine_config()).unwrap();
+        let engine = Engine::open(&member.root.join("directories"), config).unwrap();
         member.engine = Some(engine);
     }
 
@@ -771,14 +777,17 @@ impl Group {
         if member.replica.is_some() {
             self.stop_member(id).await;
         }
+        let config = self.setup.engine.clone();
         let member = self.members.get_mut(&id).unwrap();
         member.shard = None;
         drop(member.engine.take());
+        // Back on, no sync fails: a cut inside one ([`Syncs::fail_from`]) is over.
+        member.wal_fs.syncs.fail(false);
+        member.engine_fs.syncs.fail(false);
         if directories {
             std::fs::remove_dir_all(member.root.join("directories")).unwrap();
         }
-        member.engine =
-            Some(Engine::open(&member.root.join("directories"), engine_config()).unwrap());
+        member.engine = Some(Engine::open(&member.root.join("directories"), config).unwrap());
         member.power = Some(member.disk());
         self.try_start_member(id).await
     }
