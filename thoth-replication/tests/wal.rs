@@ -276,6 +276,51 @@ fn a_panic_in_a_sync_fails_the_writes_waiting_and_the_syncer_s_thread_serves_on(
     answer(done).unwrap();
 }
 
+/// An entry is durable once a sync that began after it was written completes. A sync in flight
+/// when entries were truncated does not make entries at their indexes durable, so a state
+/// machine waiting for a later entry there waits for a later sync (INVARIANTS.md RS2).
+#[test]
+fn a_sync_in_flight_when_entries_are_truncated_makes_none_at_their_indexes_durable() {
+    let fs = MemFs::new();
+    let syncer = Syncer::new(1).unwrap();
+    let mut store = open(fs.clone(), &syncer, SEGMENT_BYTES).unwrap();
+    let reader = store.clone();
+    run(append(&mut store, (1..=3).map(|i| entry(1, i)).collect()));
+    answer(Box::pin(reader.durable(3))).unwrap();
+    fs.syncs.hold(true);
+    let (callback, first) = flushed();
+    run(store.append([entry(1, 4), entry(1, 5)], callback)).unwrap();
+    // Time for the Syncer's thread to take the sync, and be held in it.
+    std::thread::sleep(Duration::from_millis(50));
+    let mut five = Box::pin(reader.durable(5));
+    assert!(
+        (&mut five).now_or_never().is_none(),
+        "durable before any sync"
+    );
+    let mut truncating = store.clone();
+    let truncated = std::thread::spawn(move || run(truncating.truncate_after(Some(log_id(1, 3)))));
+    std::thread::sleep(Duration::from_millis(50));
+    fs.syncs.let_one_pass();
+    answer(first).unwrap();
+    // The sync begun before the truncation has passed; the truncation's own is held.
+    std::thread::sleep(Duration::from_millis(50));
+    let early = (&mut five).now_or_never();
+    assert!(
+        early.is_none(),
+        "entry 5 durable through a sync begun before its truncation"
+    );
+    let mut four = Box::pin(reader.durable(4));
+    assert!(
+        (&mut four).now_or_never().is_none(),
+        "entry 4 durable while there is none"
+    );
+    fs.syncs.hold(false);
+    truncated.join().unwrap().unwrap();
+    run(append(&mut store, vec![entry(2, 4)]));
+    answer(four).unwrap();
+    assert!(five.now_or_never().is_none(), "entry 5 is no more");
+}
+
 /// Two purges at once remove their segments one after the other, oldest first: a power cut
 /// while one is removing finds no later segment gone before an earlier one.
 #[test]

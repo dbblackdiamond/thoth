@@ -1,6 +1,7 @@
-//! openraft's runtime: tokio, with openraft's random draws taken from a seed, and a watch
-//! channel that wakes its receivers in a fixed order. With both, a run on one thread in paused
-//! time is a function of its seed.
+//! openraft's runtime, which every Raft group of a process runs on, the Catalog's and each
+//! Shard's Replication group alike: tokio, with openraft's random draws taken from a seed, and a
+//! watch channel that wakes its receivers in a fixed order. With both, a run on one thread in
+//! paused time is a function of its seed.
 use openraft_rt::deterministic_rng::DeterministicRng;
 use openraft_rt::watch::{self, RecvError, SendError};
 use openraft_rt::{AsyncRuntime, OptionalSend, OptionalSync};

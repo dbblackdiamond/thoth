@@ -17,7 +17,7 @@ pub(crate) trait Flush: Send + Sync {
 /// on it starts no thread of its own. The threads stop once this handle and every store opened on
 /// it are dropped.
 #[derive(Clone)]
-pub struct Syncer(mpsc::Sender<Arc<dyn Flush>>);
+pub struct Syncer(Option<mpsc::Sender<Arc<dyn Flush>>>);
 
 impl Syncer {
     /// A Syncer of `threads` threads (at least one). Each sync blocks its thread for a device
@@ -31,17 +31,33 @@ impl Syncer {
                 .name(format!("thoth-replication-sync-{i}"))
                 .spawn(move || serve(&rx))?;
         }
-        Ok(Self(tx))
+        Ok(Self(Some(tx)))
+    }
+
+    /// A Syncer of no thread, for a harness that runs every Replication group on one thread in
+    /// paused time: every wait of a group on a disk blocks that thread. A write to a Replication
+    /// WAL is synced before it returns, and a state machine waits for its Engine's answers on
+    /// the thread (`group::StateMachine`). A wait on another thread would leave the runtime
+    /// idle, and tokio's paused clock would then jump to the next timer at a moment the disk's
+    /// speed decides.
+    pub fn blocking() -> Self {
+        Self(None)
+    }
+
+    /// Whether the writing thread syncs ([`Self::blocking`]).
+    pub(crate) fn is_inline(&self) -> bool {
+        self.0.is_none()
     }
 
     pub(crate) fn queue(&self, store: Arc<dyn Flush>) -> io::Result<()> {
-        (self.0.send(store)).map_err(|_| io::Error::other("the Replication WAL's Syncer stopped"))
+        let tx = self.0.as_ref().expect("an inline Syncer queues nothing");
+        (tx.send(store)).map_err(|_| io::Error::other("the Replication WAL's Syncer stopped"))
     }
 
     /// A Syncer whose threads are gone, which takes no store.
     #[cfg(test)]
     pub(crate) fn stopped() -> Self {
-        Self(mpsc::channel().0)
+        Self(Some(mpsc::channel().0))
     }
 }
 

@@ -391,7 +391,7 @@ changed it.
   it the Node is unreachable. Without a cluster key the Node is alone on an in-memory network,
   reached at its id; the Nodes of a test share one through `Coordinator::open_on`, each at its
   id. Its runtime
-  (`raft/runtime.rs`) draws election timeouts from a seed and wakes tasks in a fixed order, so
+  (`thoth_replication::Runtime`, which every Shard's Replication group runs on too) draws election timeouts from a seed and wakes tasks in a fixed order, so
   a seeded simulation of three Nodes with cuts and partitions replays (`tests/raft_replay.rs`).
 
 ### 2.7 Limits and budgets

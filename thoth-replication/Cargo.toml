@@ -1,23 +1,27 @@
 [package]
 name = "thoth-replication"
-description = "thoth replication: a Shard's Replication group, starting with its Replication WAL."
+description = "thoth replication: a Shard's Replication group, its Replication WAL, and the seeded runtime every Raft group of a process shares."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The Engine's filesystem seam, so `FaultFs` can cut the power under the Replication WAL.
+# The Engine's filesystem seam, so `FaultFs` can cut the power under the Replication WAL, and the
+# Shard a Replication group applies its committed entries to.
 thoth-engine.workspace = true
+thoth-format.workspace = true
 openraft.workspace = true
+openraft-rt.workspace = true
+openraft-rt-tokio.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+futures-util.workspace = true
 serde.workspace = true
 ciborium.workspace = true
 crc32c.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-openraft-rt-tokio.workspace = true
 # Paused time: openraft's storage suite sleeps a second after each purge.
-tokio = { workspace = true, features = ["rt", "time", "test-util"] }
-futures-util.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
 tempfile.workspace = true

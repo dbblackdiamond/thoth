@@ -1,0 +1,714 @@
+//! A Shard's Replication group in one process: each Replica on an Engine of its own, as on a Node
+//! of its own, with its Replication WAL, over an in-memory network that cuts, deafens, delays and
+//! drops messages. Run on one thread in paused time with a blocking Syncer ([`run`]), a test is
+//! a function of its seed.
+#![allow(dead_code)]
+
+use crate::common::Syncs;
+use openraft::async_runtime::WatchReceiver;
+use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::network::RPCOption;
+use openraft::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
+};
+use openraft::type_config::alias::{SnapshotOf, VoteOf};
+use openraft::{OptionalSend, RaftMetrics, RaftNetworkFactory, RaftNetworkV2, ServerState};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thoth_engine::clock::{Clock, SystemClock};
+use thoth_engine::config::EngineConfig;
+use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
+use thoth_engine::log::{Engine, Shard, ShardIdentity};
+use thoth_engine::vector::kmeans::Rng;
+use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
+use thoth_replication::group::{
+    self, Budget, NodeId, Options, Raft, Replica, Types, WriteError, Written,
+};
+use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
+
+/// The Shard of group `group`: groups sharing an Engine hold Shards of their own.
+pub fn identity(group: u64) -> ShardIdentity {
+    ShardIdentity {
+        tenant_id: 7,
+        collection_id: 0xC011,
+        shard_id: group as u32,
+    }
+}
+/// Where every Replica's clock starts: their own skew is added.
+pub const EPOCH_MS: u64 = 1_700_000_000_000;
+pub const RETENTION: Duration = Duration::from_secs(3_600);
+
+/// Runs `future` on one thread in paused time: with a blocking Syncer, a function of its seeds.
+pub fn run<F: Future>(future: F) -> F::Output {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(future)
+}
+
+/// Runs `future` on a runtime of two worker threads, in real time.
+pub fn run_threaded<F: Future>(future: F) -> F::Output {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(future)
+}
+
+/// An Engine whose background workers are off, so a test's threads and files are its own.
+pub fn engine_config() -> EngineConfig {
+    let mut config = EngineConfig::default();
+    config.compaction.interval = Duration::ZERO;
+    config.visibility.interval = Duration::ZERO;
+    config.vector.trainer_interval = Duration::ZERO;
+    config.visibility.index_wait = Duration::ZERO;
+    config.cpu.max_indexing_cores = 1;
+    config.log.op_directory_worker_threads = 1;
+    config.log.op_id_retention = RETENTION;
+    config.validate().unwrap();
+    config
+}
+
+/// The real filesystem, its file syncs counted and held while asked; made only if `durable`,
+/// for speed where no power is cut.
+pub struct DiskFs {
+    pub syncs: Arc<Syncs>,
+    durable: bool,
+}
+
+struct DiskFile(Box<dyn FsFile>, Arc<Syncs>, bool);
+
+impl DiskFs {
+    pub fn new(durable: bool) -> Arc<Self> {
+        Arc::new(Self {
+            syncs: Arc::default(),
+            durable,
+        })
+    }
+
+    fn wrap(&self, file: Box<dyn FsFile>) -> Box<dyn FsFile> {
+        Box::new(DiskFile(file, Arc::clone(&self.syncs), self.durable))
+    }
+}
+
+impl Fs for DiskFs {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(self.wrap(RealFs.create(path)?))
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(self.wrap(RealFs.open(path)?))
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(self.wrap(RealFs.open_append(path)?))
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        RealFs.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        RealFs.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        match self.durable {
+            true => RealFs.sync_dir(dir),
+            false => Ok(()),
+        }
+    }
+}
+
+impl FsFile for DiskFile {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.0.append(buf)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.0.read_at(offset, buf)
+    }
+    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.0.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), FsError> {
+        self.1.pass();
+        match self.2 {
+            true => self.0.sync_data(),
+            false => Ok(()),
+        }
+    }
+    fn sync_all(&self) -> Result<(), FsError> {
+        self.1.pass();
+        match self.2 {
+            true => self.0.sync_all(),
+            false => Ok(()),
+        }
+    }
+}
+
+/// tokio's clock, paused or not, from [`EPOCH_MS`] plus a skew: each Replica proposes at its
+/// own time.
+pub struct TokioClock {
+    start: tokio::time::Instant,
+    skew_ms: u64,
+}
+
+impl Clock for TokioClock {
+    fn now_ms(&self) -> u64 {
+        EPOCH_MS + self.skew_ms + self.start.elapsed().as_millis() as u64
+    }
+}
+
+// ---- the in-memory network ----
+
+/// What becomes of a message from one Replica to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Up,
+    /// Lost, as is its answer: the call times out.
+    Cut,
+    /// Delivered, its answer lost: the call times out.
+    Deaf,
+}
+
+/// Every Replica of every group of a test, reached by group and id; the links between them,
+/// directed; and the seeded draws of delays and losses.
+pub struct Net {
+    rafts: Mutex<HashMap<(u64, NodeId), Raft>>,
+    links: Mutex<HashMap<(NodeId, NodeId), Link>>,
+    faults: Mutex<Faults>,
+}
+
+/// Random delays and losses, drawn from a seed in the order messages are sent.
+pub struct Faults {
+    rng: Rng,
+    /// Of every thousand messages, lost.
+    pub lost_per_mille: u64,
+    pub max_delay: Duration,
+}
+
+impl Net {
+    pub fn new(seed: u64) -> Arc<Self> {
+        Arc::new(Self {
+            rafts: Mutex::default(),
+            links: Mutex::default(),
+            faults: Mutex::new(Faults {
+                rng: Rng::new(seed),
+                lost_per_mille: 0,
+                max_delay: Duration::ZERO,
+            }),
+        })
+    }
+
+    pub fn faults(&self, lost_per_mille: u64, max_delay: Duration) {
+        let mut f = self.faults.lock().unwrap();
+        (f.lost_per_mille, f.max_delay) = (lost_per_mille, max_delay);
+    }
+
+    pub fn register(&self, group: u64, id: NodeId, raft: Raft) {
+        self.rafts.lock().unwrap().insert((group, id), raft);
+    }
+
+    pub fn unregister(&self, group: u64, id: NodeId) {
+        self.rafts.lock().unwrap().remove(&(group, id));
+    }
+
+    pub fn set(&self, from: NodeId, to: NodeId, link: Link) {
+        self.links.lock().unwrap().insert((from, to), link);
+    }
+
+    /// Cuts `node` off from every other, both ways.
+    pub fn isolate(&self, node: NodeId, others: impl IntoIterator<Item = NodeId>) {
+        for other in others.into_iter().filter(|o| *o != node) {
+            self.set(node, other, Link::Cut);
+            self.set(other, node, Link::Cut);
+        }
+    }
+
+    pub fn heal(&self) {
+        self.links.lock().unwrap().clear();
+    }
+
+    fn link(&self, from: NodeId, to: NodeId) -> Link {
+        let links = self.links.lock().unwrap();
+        links.get(&(from, to)).copied().unwrap_or(Link::Up)
+    }
+
+    /// This message's delay, and whether it is lost.
+    fn draw(&self) -> (Duration, bool) {
+        let mut f = self.faults.lock().unwrap();
+        let lost = f.lost_per_mille > 0 && f.rng.below(1000) < f.lost_per_mille;
+        let max = f.max_delay.as_millis() as u64;
+        let delay = match max {
+            0 => 0,
+            max => f.rng.below(max + 1),
+        };
+        (Duration::from_millis(delay), lost)
+    }
+}
+
+/// The network of Replica `from` of `group`.
+pub struct Factory {
+    pub net: Arc<Net>,
+    pub group: u64,
+    pub from: NodeId,
+}
+
+pub struct Conn {
+    net: Arc<Net>,
+    group: u64,
+    from: NodeId,
+    to: NodeId,
+}
+
+impl RaftNetworkFactory<Types> for Factory {
+    type Network = Conn;
+
+    async fn new_client(&mut self, target: NodeId, _node: &openraft::EmptyNode) -> Conn {
+        Conn {
+            net: Arc::clone(&self.net),
+            group: self.group,
+            from: self.from,
+            to: target,
+        }
+    }
+}
+
+fn unreachable(e: impl std::fmt::Display) -> Unreachable<Types> {
+    Unreachable::from_string(e.to_string())
+}
+
+impl Conn {
+    /// `call` delivered to the Replica at the other end, its answer returned, unless the link
+    /// or a draw loses either: the call then times out, as openraft allows it.
+    async fn deliver<T, E, F, Fut>(
+        &self,
+        option: &RPCOption,
+        call: F,
+    ) -> Result<T, Unreachable<Types>>
+    where
+        E: std::fmt::Display,
+        F: FnOnce(Raft) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let (delay, lost) = self.net.draw();
+        if lost || self.net.link(self.from, self.to) == Link::Cut {
+            tokio::time::sleep(option.soft_ttl()).await;
+            return Err(unreachable("lost"));
+        }
+        tokio::time::sleep(delay).await;
+        let raft = self
+            .net
+            .rafts
+            .lock()
+            .unwrap()
+            .get(&(self.group, self.to))
+            .cloned();
+        let raft = raft.ok_or_else(|| unreachable("not running"))?;
+        let answer = call(raft).await.map_err(unreachable)?;
+        if self.net.link(self.from, self.to) != Link::Up {
+            tokio::time::sleep(option.soft_ttl()).await;
+            return Err(unreachable("answer lost"));
+        }
+        Ok(answer)
+    }
+}
+
+impl RaftNetworkV2<Types> for Conn {
+    type SnapshotData = ();
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<Types>,
+        option: RPCOption,
+    ) -> Result<AppendResult<Types>, RPCError<Types>> {
+        Ok(self
+            .deliver(&option, |r| async move { r.append_entries(rpc).await })
+            .await?)
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<Types>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        Ok(self
+            .deliver(&option, |r| async move { r.vote(rpc).await })
+            .await?)
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<Types>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        Ok(self
+            .deliver(&option, |r| async move { r.pre_vote(rpc).await })
+            .await?)
+    }
+
+    /// Carried, so a planned hand-over costs no election (design section 11).
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<Types>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<Types>, RPCError<Types>> {
+        let call = |r: Raft| async move { r.handle_transfer_leader(req).await };
+        Ok(self.deliver(&option, call).await?)
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        _vote: VoteOf<Types>,
+        _snapshot: SnapshotOf<Types, ()>,
+        _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        _option: RPCOption,
+    ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
+        Err(unreachable("no Shard snapshot yet").into())
+    }
+}
+
+// ---- a group of Replicas ----
+
+/// One Replica: its Node's Engine, its filesystems, its open Shard and its running Replica.
+pub struct Member {
+    pub id: NodeId,
+    root: PathBuf,
+    engine: Engine,
+    /// The Canonical log's, and the Replication WAL's.
+    pub engine_fs: Arc<DiskFs>,
+    pub wal_fs: Arc<DiskFs>,
+    pub skew_ms: u64,
+    shard: Option<Arc<Shard>>,
+    pub replica: Option<Replica>,
+    /// Bumped at each start, so a restarted Replica draws from a seed of its own.
+    starts: u64,
+}
+
+/// How a test's group is set up.
+#[derive(Clone)]
+pub struct Setup {
+    pub seed: u64,
+    pub config: Arc<openraft::Config>,
+    pub budget: Budget,
+    pub syncer: Syncer,
+    /// Each Replica's clock skew, which sets the time it proposes at.
+    pub skews_ms: Vec<u64>,
+    pub durable: bool,
+}
+
+impl Setup {
+    /// Three Replicas on one thread in paused time ([`run`]), as a Shard's group is configured.
+    pub fn paused(seed: u64) -> Self {
+        Self {
+            seed,
+            config: group::config(),
+            budget: Budget::of(&engine_config()),
+            syncer: Syncer::blocking(),
+            skews_ms: vec![0, 0, 0],
+            durable: false,
+        }
+    }
+
+    /// Three Replicas in real time ([`run_threaded`]), their WALs synced by a Syncer's threads.
+    pub fn threaded(seed: u64) -> Self {
+        Self {
+            syncer: Syncer::new(4).unwrap(),
+            ..Self::paused(seed)
+        }
+    }
+}
+
+/// A Shard's Replication group of three Replicas, ids 1 to 3.
+pub struct Group {
+    _dir: tempfile::TempDir,
+    pub net: Arc<Net>,
+    pub setup: Setup,
+    pub group: u64,
+    pub members: BTreeMap<NodeId, Member>,
+    start: tokio::time::Instant,
+}
+
+/// A distinct seed for Replica `id`'s `n`th start in `group`.
+fn seed_of(seed: u64, group: u64, id: NodeId, n: u64) -> u64 {
+    let k = group * 1_000 + id as u64 * 10 + n + 1;
+    seed ^ k.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// The Engines of three Nodes, under `dir`, which the groups of a test can share.
+pub fn engines(dir: &Path) -> Vec<Engine> {
+    (1..=3)
+        .map(|n| Engine::open(&dir.join(format!("node-{n}")), engine_config()).unwrap())
+        .collect()
+}
+
+impl Group {
+    /// Starts the group: opens every Replica, initializes the group on Replica 1 and waits for a
+    /// Primary Replica.
+    pub async fn start(setup: Setup) -> Self {
+        let net = Net::new(setup.seed);
+        let mut group = Self::open(setup, net, 0, None);
+        group.start_replicas().await;
+        group.initialize().await;
+        group.wait_primary(None).await;
+        group
+    }
+
+    /// Opens the Shards of `group`'s Replicas, each on an Engine of `engines` or of its own; no
+    /// Replica runs yet.
+    pub fn open(setup: Setup, net: Arc<Net>, group: u64, engines: Option<&[Engine]>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut members = BTreeMap::new();
+        for (i, &skew_ms) in setup.skews_ms.iter().enumerate() {
+            let id = i as NodeId + 1;
+            let root = dir.path().join(format!("node-{id}"));
+            let engine = match engines {
+                Some(engines) => engines[i].clone(),
+                None => Engine::open(&root.join("directories"), engine_config()).unwrap(),
+            };
+            let member = Member {
+                id,
+                root,
+                engine,
+                engine_fs: DiskFs::new(setup.durable),
+                wal_fs: DiskFs::new(setup.durable),
+                skew_ms,
+                shard: None,
+                replica: None,
+                starts: 0,
+            };
+            members.insert(id, member);
+        }
+        let mut group = Self {
+            _dir: dir,
+            net,
+            setup,
+            group,
+            members,
+            start: tokio::time::Instant::now(),
+        };
+        for id in group.ids() {
+            group.open_shard(id);
+        }
+        group
+    }
+
+    pub async fn start_replicas(&mut self) {
+        for id in self.ids() {
+            self.start_member(id).await;
+        }
+    }
+
+    /// Initializes the group on Replica 1.
+    pub async fn initialize(&self) {
+        self.replica(1).raft().initialize(self.ids()).await.unwrap();
+    }
+
+    pub fn ids(&self) -> BTreeSet<NodeId> {
+        self.members.keys().copied().collect()
+    }
+
+    fn open_shard(&mut self, id: NodeId) {
+        let identity = identity(self.group);
+        let member = self.members.get_mut(&id).unwrap();
+        let fs: Arc<dyn Fs> = member.engine_fs.clone();
+        let root = member.root.join("shard");
+        let shard = (member.engine)
+            .open_replicated_shard(fs, &root, identity, Arc::new(SystemClock))
+            .unwrap();
+        member.shard = Some(Arc::new(shard));
+    }
+
+    /// Starts Replica `id`, its Shard and Replication WAL opened first if they are not.
+    pub async fn start_member(&mut self, id: NodeId) {
+        if self.members[&id].shard.is_none() {
+            self.open_shard(id);
+        }
+        let (setup, start, group) = (&self.setup, self.start, self.group);
+        let member = self.members.get_mut(&id).unwrap();
+        let shard = Arc::clone(member.shard.as_ref().unwrap());
+        let wal_fs: Arc<dyn Fs> = member.wal_fs.clone();
+        let wal_dir = member.root.join("wal");
+        let wal = LogStore::open(wal_fs, &wal_dir, &setup.syncer, SEGMENT_BYTES).unwrap();
+        let network = Factory {
+            net: Arc::clone(&self.net),
+            group,
+            from: id,
+        };
+        let options = Options {
+            raft: Arc::clone(&setup.config),
+            seed: seed_of(setup.seed, group, id, member.starts),
+            budget: setup.budget,
+            op_id_retention: RETENTION,
+            clock: Arc::new(TokioClock {
+                start,
+                skew_ms: member.skew_ms,
+            }),
+        };
+        member.starts += 1;
+        let replica = Replica::open(id, shard, wal, network, options)
+            .await
+            .unwrap();
+        self.net.register(group, id, replica.raft().clone());
+        member.replica = Some(replica);
+    }
+
+    /// Stops Replica `id`, and closes its Shard and Replication WAL.
+    pub async fn stop_member(&mut self, id: NodeId) {
+        self.net.unregister(self.group, id);
+        let member = self.members.get_mut(&id).unwrap();
+        let replica = member.replica.take().unwrap();
+        let shard = member.shard.take().unwrap();
+        replica.shutdown().await;
+        drop(replica);
+        // The state machine's task lets go of the Shard once it ends.
+        while Arc::strong_count(&shard) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(shard);
+    }
+
+    pub fn replica(&self, id: NodeId) -> &Replica {
+        self.members[&id].replica.as_ref().expect("running")
+    }
+
+    pub fn shard(&self, id: NodeId) -> &Shard {
+        self.replica(id).shard()
+    }
+
+    pub fn metrics(&self, id: NodeId) -> RaftMetrics<Types> {
+        self.replica(id).raft().metrics().borrow_watched().clone()
+    }
+
+    /// The running Replicas that see themselves Primary Replica, with their Primary term.
+    pub fn primaries(&self) -> Vec<(NodeId, u64)> {
+        let running = self.members.values().filter(|m| m.replica.is_some());
+        running
+            .map(|m| (m.id, self.metrics(m.id)))
+            .filter(|(_, m)| m.state == ServerState::Leader)
+            .map(|(id, m)| (id, m.current_term))
+            .collect()
+    }
+
+    /// Waits for a Primary Replica other than `not`, which every running Replica not cut off
+    /// knows; returns it.
+    pub async fn wait_primary(&self, not: Option<NodeId>) -> NodeId {
+        for _ in 0..600 {
+            let mut primaries = self.primaries();
+            primaries.retain(|(id, _)| Some(*id) != not);
+            primaries.sort_by_key(|(_, term)| *term);
+            if let Some(&(id, term)) = primaries.last() {
+                let known = (self.members.values())
+                    .filter(|m| m.replica.is_some() && Some(m.id) != not)
+                    .all(|m| self.metrics(m.id).current_leader == Some(id));
+                if known && self.metrics(id).current_term == term {
+                    return id;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no Primary Replica other than {not:?} within 60 s");
+    }
+
+    /// Waits until Replica `id` has applied every entry through `index`.
+    pub async fn wait_applied(&self, id: NodeId, index: u64) {
+        let wait = self.replica(id).raft().wait(Some(Duration::from_secs(60)));
+        wait.applied_index_at_least(Some(index), format!("Replica {id} applies {index}"))
+            .await
+            .unwrap();
+    }
+
+    /// Waits until every running Replica has applied every entry the Primary Replica `primary`
+    /// holds. Not its own last applied: it answers an entry before openraft counts it applied.
+    pub async fn wait_all_applied(&self, primary: NodeId) {
+        let last = self.metrics(primary).last_log_index.unwrap_or(0);
+        for m in self.members.values().filter(|m| m.replica.is_some()) {
+            self.wait_applied(m.id, last).await;
+        }
+    }
+
+    pub async fn write(
+        &self,
+        through: NodeId,
+        op: &str,
+        value: &str,
+    ) -> Result<Written, WriteError> {
+        self.replica(through)
+            .write(op.into(), mutations(op, value))
+            .await
+    }
+
+    /// Hands the Primary Replica's role from `from` to `to`, a planned hand-over.
+    pub async fn transfer(&self, from: NodeId, to: NodeId) {
+        self.replica(from)
+            .raft()
+            .trigger()
+            .transfer_leader(to)
+            .await
+            .unwrap();
+        assert_eq!(self.wait_primary(Some(from)).await, to);
+    }
+}
+
+/// What a write of `value` under `op` holds: a Put of `pk-{op}` and one of a key it shares with
+/// every write, so later writes change what earlier ones wrote.
+pub fn mutations(op: &str, value: &str) -> Vec<RecordBody> {
+    vec![
+        put(&format!("pk-{op}"), value),
+        put("pk-shared", &format!("{op}={value}")),
+    ]
+}
+
+/// Holds `syncs` until dropped, so a test that fails lets its Engines close.
+pub fn hold(syncs: &Syncs) -> Held<'_> {
+    syncs.hold(true);
+    Held(syncs)
+}
+
+pub struct Held<'a>(&'a Syncs);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.hold(false);
+    }
+}
+
+pub fn put(pk: &str, value: &str) -> RecordBody {
+    RecordBody::Put(Put {
+        pk: pk.as_bytes().to_vec(),
+        vectors: vec![],
+        payload_encoding: PayloadEncoding::Cbor,
+        payload: thoth_format::encode_payload(&[(
+            0,
+            ciborium::Value::Bytes(value.as_bytes().to_vec()),
+        )]),
+    })
+}
+
+/// Every record of `shard`'s Canonical log, in order.
+pub fn records(shard: &Shard) -> Vec<LogRecord> {
+    let mut out = Vec::new();
+    shard.replay(1, |r| out.push(r.clone())).unwrap();
+    out
+}
+
+/// What `shard` reads for each key.
+pub fn reads(shard: &Shard, keys: &[String]) -> Vec<Option<(Vec<u8>, u64)>> {
+    keys.iter()
+        .map(|k| {
+            let r = shard.get(k.as_bytes()).unwrap();
+            r.map(|r| (r.payload, r.doc_key.put_seq))
+        })
+        .collect()
+}

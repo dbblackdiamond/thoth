@@ -1,0 +1,503 @@
+//! A Shard's Replication group of three Data Replicas in one process (thoth-ng-5eyq.3): a write
+//! commits on a majority, reaches each Engine only once committed, and is acknowledged once the
+//! Primary Replica's Engine applied it (INVARIANTS.md RS1, RS2). Each test runs on one thread in
+//! paused time with a group's own configuration (heartbeat 1 s, election timeout 3 to 4 s), so it
+//! is a function of its seed, except those that need a group's threads.
+mod common;
+mod harness;
+
+use harness::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+use thoth_engine::log::AppendError;
+use thoth_engine::vector::kmeans::Rng;
+use thoth_format::RecordBody;
+use thoth_replication::group::{Budget, Proposal, WriteError};
+
+/// The `BatchCommit` entry ids of a Canonical log, in Seq order.
+fn entries(records: &[thoth_format::LogRecord]) -> Vec<(u64, u64)> {
+    records
+        .iter()
+        .filter_map(|r| match &r.body {
+            RecordBody::BatchCommit(c) => c.entry.map(|e| (e.primary_term, e.index)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_acknowledged_write_is_on_every_replica_at_the_same_seqs() {
+    run(async {
+        let group = Group::start(Setup::paused(1)).await;
+        let primary = group.wait_primary(None).await;
+        // Fifteen Batches, five retries of them, and one Op id with other content.
+        let mut acks = Vec::new();
+        for i in 0..20 {
+            let op = format!("op-{}", i % 15);
+            let written = group.write(primary, &op, &format!("v{}", i % 15)).await;
+            acks.push((op, written.unwrap()));
+        }
+        for (i, (op, retried)) in acks[15..].iter().enumerate() {
+            assert!(retried.appended.deduped, "{op}");
+            assert_eq!(retried.appended.ack, acks[i].1.appended.ack, "{op}");
+        }
+        let conflict = group.write(primary, "op-3", "other").await;
+        assert!(
+            matches!(
+                conflict,
+                Err(WriteError::Refused(AppendError::OpIdConflict))
+            ),
+            "{conflict:?}"
+        );
+        group.wait_all_applied(primary).await;
+        let logs: Vec<_> = (1..=3).map(|id| records(group.shard(id))).collect();
+        assert!(!logs[0].is_empty());
+        assert_eq!(logs[0], logs[1]);
+        assert_eq!(logs[0], logs[2]);
+        let ids = entries(&logs[0]);
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "applied in order: {ids:?}"
+        );
+        let mut keys: Vec<String> = (0..15).map(|i| format!("pk-op-{i}")).collect();
+        keys.push("pk-shared".to_owned());
+        let reads: Vec<_> = (1..=3).map(|id| reads(group.shard(id), &keys)).collect();
+        assert_eq!(reads[0], reads[1]);
+        assert_eq!(reads[0], reads[2]);
+        let starts = logs[0]
+            .iter()
+            .filter(|r| matches!(r.body, RecordBody::BatchStart(_)));
+        assert_eq!(starts.count(), 15);
+        for (op, written) in acks {
+            let ack = written.appended.ack;
+            let at = logs[0].iter().find(|r| r.seq == ack.first_seq).unwrap();
+            assert!(
+                matches!(at.body, RecordBody::BatchStart(_)),
+                "{op}: {ack:?}"
+            );
+        }
+    });
+}
+
+/// The Seq range of the Batch written under `op` in `records`.
+fn batch_of(records: &[thoth_format::LogRecord], op: &str) -> Option<(u64, u64)> {
+    let start = records.iter().position(|r| match &r.body {
+        RecordBody::BatchStart(s) => s.op_id == op.as_bytes(),
+        _ => false,
+    })?;
+    let commit = (records[start..].iter())
+        .find(|r| matches!(r.body, RecordBody::BatchCommit(_)))
+        .unwrap();
+    Some((records[start].seq, commit.seq))
+}
+
+fn others(group: &Group, of: u128) -> Vec<u128> {
+    group.ids().into_iter().filter(|&id| id != of).collect()
+}
+
+#[test]
+fn with_one_data_replica_cut_off_writes_go_on_and_it_catches_up_from_the_wal_when_rejoined() {
+    run(async {
+        let group = Group::start(Setup::paused(2)).await;
+        let primary = group.wait_primary(None).await;
+        let cut = others(&group, primary)[0];
+        group.write(primary, "before", "1").await.unwrap();
+        group.wait_all_applied(primary).await;
+        group.net.isolate(cut, group.ids());
+        for i in 0..10 {
+            let written = group.write(primary, &format!("w{i}"), "x").await;
+            assert!(written.is_ok(), "{written:?}");
+        }
+        let behind = records(group.shard(cut));
+        assert!(batch_of(&behind, "w0").is_none());
+        group.net.heal();
+        let primary = group.wait_primary(None).await;
+        group.wait_all_applied(primary).await;
+        assert_eq!(records(group.shard(cut)), records(group.shard(primary)));
+        // From the Replication WAL: no Shard snapshot exists to catch up from.
+        assert_eq!(group.metrics(primary).snapshot, None);
+    });
+}
+
+#[test]
+fn an_old_primary_replica_cut_off_acknowledges_none_of_its_pending_writes_and_its_engine_never_sees_them(
+) {
+    run(async {
+        let group = Group::start(Setup::paused(3)).await;
+        let old = group.wait_primary(None).await;
+        group.write(old, "before", "1").await.unwrap();
+        group.wait_all_applied(old).await;
+        let committed = group.metrics(old).local_committed.unwrap().index;
+        group.net.isolate(old, group.ids());
+        let lost = |i: usize| group.write(old, ["lost-0", "lost-1", "lost-2"][i], "x");
+        let elsewhere = async {
+            let new = group.wait_primary(Some(old)).await;
+            for i in 0..3 {
+                group.write(new, &format!("new-{i}"), "y").await.unwrap();
+            }
+            // Only the old Primary Replica's WAL holds its three writes, none committed.
+            let m = group.metrics(old);
+            assert_eq!(m.last_log_index, Some(committed + 3));
+            assert_eq!(m.local_committed.map(|c| c.index), Some(committed));
+            assert!(batch_of(&records(group.shard(old)), "lost-0").is_none());
+            group.net.heal();
+            new
+        };
+        let (lost_0, lost_1, lost_2, new) = tokio::join!(lost(0), lost(1), lost(2), elsewhere);
+        for lost in [lost_0, lost_1, lost_2] {
+            assert!(
+                matches!(lost, Err(WriteError::Unknown { .. })),
+                "a write the group never committed is acknowledged: {lost:?}"
+            );
+        }
+        assert_ne!(new, old);
+        group.wait_all_applied(new).await;
+        let log = records(group.shard(old));
+        assert_eq!(log, records(group.shard(new)));
+        for i in 0..3 {
+            assert!(batch_of(&log, &format!("lost-{i}")).is_none());
+            let pk = format!("pk-lost-{i}");
+            assert!(group.shard(old).get(pk.as_bytes()).unwrap().is_none());
+        }
+        // Had the old Primary Replica's Operation directory kept a lost Op id, it alone would
+        // decide this write with other content an OpIdConflict, and write no Batch.
+        group.write(new, "lost-0", "other").await.unwrap();
+        group.wait_all_applied(new).await;
+        assert_eq!(records(group.shard(old)), records(group.shard(new)));
+    });
+}
+
+#[test]
+fn a_write_whose_answer_was_lost_returns_its_original_seq_range_through_the_new_primary_replica() {
+    run(async {
+        let group = Group::start(Setup::paused(4)).await;
+        let old = group.wait_primary(None).await;
+        group.write(old, "before", "1").await.unwrap();
+        group.wait_all_applied(old).await;
+        // The old Primary Replica's messages arrive, the answers to them never do.
+        for other in others(&group, old) {
+            group.net.set(old, other, Link::Deaf);
+        }
+        let index = group.metrics(old).last_log_index.unwrap() + 1;
+        let unanswered = group.write(old, "lost-answer", "v");
+        let elsewhere = async {
+            for other in others(&group, old) {
+                let wait = group.replica(other).raft().wait(None);
+                wait.log_index_at_least(Some(index), "held").await.unwrap();
+            }
+            group.net.isolate(old, group.ids());
+            group.wait_primary(Some(old)).await
+        };
+        let new = tokio::select! {
+            answer = unanswered => panic!("answered while its answers are lost: {answer:?}"),
+            new = elsewhere => new,
+        };
+        let retried = group.write(new, "lost-answer", "v").await.unwrap();
+        group.wait_applied(new, index).await;
+        let original = batch_of(&records(group.shard(new)), "lost-answer").unwrap();
+        assert!(retried.appended.deduped);
+        let ack = retried.appended.ack;
+        assert_eq!((ack.first_seq, ack.last_seq), original);
+        group.net.heal();
+        group.wait_all_applied(new).await;
+        assert_eq!(records(group.shard(old)), records(group.shard(new)));
+    });
+}
+
+#[test]
+fn an_entry_that_fails_to_apply_stops_the_later_ones_on_every_replica_and_is_reported() {
+    run(async {
+        let group = Group::start(Setup::paused(5)).await;
+        let primary = group.wait_primary(None).await;
+        group.write(primary, "good", "1").await.unwrap();
+        group.wait_all_applied(primary).await;
+        let before: Vec<_> = (1..=3).map(|id| records(group.shard(id))).collect();
+        let applied: Vec<_> = (1..=3).map(|id| group.shard(id).applied()).collect();
+        let bad_index = group.metrics(primary).last_log_index.unwrap() + 1;
+        // Frames no Replica decodes, then a good write right behind them.
+        let bad = Proposal {
+            op_id: b"bad".to_vec(),
+            frames: vec![0xff; 32],
+            proposed_at_ms: EPOCH_MS,
+            op_id_retention_ms: RETENTION.as_millis() as u64,
+        };
+        let raft = group.replica(primary).raft();
+        let (bad, later) = tokio::join!(raft.client_write(bad), group.write(primary, "later", "2"));
+        assert!(bad.is_err(), "{bad:?}");
+        assert!(later.is_err(), "{later:?}");
+        for id in 1..=3 {
+            let wait = group.replica(id).raft().wait(Some(Duration::from_secs(60)));
+            let stopped = wait.metrics(|m| m.running_state.is_err(), "stopped").await;
+            let stopped = stopped.unwrap();
+            let why = stopped.running_state.unwrap_err().to_string();
+            assert!(why.contains("failed to apply"), "{why}");
+            assert_eq!(stopped.last_applied.unwrap().index, bad_index - 1);
+            assert_eq!(records(group.shard(id)), before[id as usize - 1]);
+            assert_eq!(group.shard(id).applied(), applied[id as usize - 1]);
+        }
+    });
+}
+
+#[test]
+fn a_replica_restarted_after_duplicates_past_its_last_batch_matches_one_that_never_restarted() {
+    run(async {
+        // Replica 2 proposes 45 minutes ahead of the others, inside the hour of retention.
+        let setup = Setup {
+            skews_ms: vec![0, 45 * 60_000, 0],
+            ..Setup::paused(6)
+        };
+        let mut group = Group::start(setup).await;
+        let primary = group.wait_primary(None).await;
+        if primary != 1 {
+            group.transfer(primary, 1).await;
+        }
+        group.write(1, "x", "1").await.unwrap();
+        // Entries past the last Batch: a blank one at each election, a duplicate and a conflict,
+        // which bring Replica 2's time.
+        group.transfer(1, 2).await;
+        assert!(group.write(2, "x", "1").await.unwrap().appended.deduped);
+        let conflict = group.write(2, "x", "other").await;
+        assert!(matches!(
+            conflict,
+            Err(WriteError::Refused(AppendError::OpIdConflict))
+        ));
+        group.wait_all_applied(2).await;
+        let last = group.metrics(3).last_applied.unwrap();
+        group.stop_member(3).await;
+        group.start_member(3).await;
+        // Reopened at its last Batch, not past the entries without one.
+        let reopened = group.shard(3).applied().unwrap();
+        let at = reopened.entry.unwrap();
+        let log = records(group.shard(3));
+        assert!(at.index < last.index, "{at:?} {last:?}");
+        assert_eq!(entries(&log).last(), Some(&(at.primary_term, at.index)));
+        assert_eq!(reopened.seq, batch_of(&log, "x").unwrap().1);
+        // Proposed below the time Replica 2 brought: committed at that time, on every Replica.
+        group.transfer(2, 1).await;
+        group.write(1, "y", "1").await.unwrap();
+        assert!(group.write(1, "x", "1").await.unwrap().appended.deduped);
+        group.wait_all_applied(1).await;
+        let restarted = records(group.shard(3));
+        assert_eq!(restarted, records(group.shard(1)));
+        assert_eq!(restarted, records(group.shard(2)));
+        let commit_of_y = restarted.iter().rev().find_map(|r| match &r.body {
+            RecordBody::BatchCommit(c) => Some(c.committed_at_ms),
+            _ => None,
+        });
+        assert!(commit_of_y.unwrap() >= EPOCH_MS + 45 * 60_000);
+    });
+}
+
+#[test]
+fn past_the_ingest_budget_a_write_is_refused_and_a_stalled_engine_holds_no_more_than_it() {
+    run_threaded(async {
+        let budget = Budget {
+            entries: 4,
+            bytes: 1 << 20,
+        };
+        let setup = Setup {
+            budget,
+            ..Setup::threaded(7)
+        };
+        let group = Arc::new(Group::start(setup).await);
+        let primary = group.wait_primary(None).await;
+        group.write(primary, "before", "1").await.unwrap();
+        // The Primary Replica's Engine stalls: four writes take the whole budget, and wait.
+        let stalled = hold(&group.members[&primary].engine_fs.syncs);
+        let proposed = group.metrics(primary).last_log_index.unwrap() + 4;
+        let held: Vec<_> = (0..4)
+            .map(|i| {
+                let group = Arc::clone(&group);
+                tokio::spawn(async move { group.write(primary, &format!("held-{i}"), "x").await })
+            })
+            .collect();
+        let wait = group
+            .replica(primary)
+            .raft()
+            .wait(Some(Duration::from_secs(30)));
+        wait.log_index_at_least(Some(proposed), "proposed")
+            .await
+            .unwrap();
+        for i in 0..10 {
+            let op = format!("refused-{i}");
+            let refused =
+                tokio::time::timeout(Duration::from_secs(5), group.write(primary, &op, "x"));
+            let refused = refused.await;
+            assert!(
+                matches!(refused, Ok(Err(WriteError::Backpressure))),
+                "{refused:?}"
+            );
+        }
+        let (entries, bytes) = group.replica(primary).applying();
+        assert!(entries <= 4 && bytes <= budget.bytes, "{entries} {bytes}");
+        drop(stalled);
+        for held in held {
+            held.await.unwrap().unwrap();
+        }
+        // A Data Replica catches up on forty entries with its Engine stalled: it hands its Engine
+        // its budget, and the rest wait in its Replication WAL.
+        let slow = others(&group, primary)[0];
+        group.net.isolate(slow, group.ids());
+        for i in 0..40 {
+            group.write(primary, &format!("w{i}"), "x").await.unwrap();
+        }
+        let index = group.metrics(primary).last_log_index.unwrap();
+        let stalled = hold(&group.members[&slow].engine_fs.syncs);
+        group.net.heal();
+        let wait = group
+            .replica(slow)
+            .raft()
+            .wait(Some(Duration::from_secs(30)));
+        let commit_known =
+            |m: &openraft::RaftMetrics<_>| m.local_committed.is_some_and(|c| c.index >= index);
+        wait.metrics(commit_known, "committed").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (entries, bytes) = group.replica(slow).applying();
+        assert!(entries == 4 && bytes <= budget.bytes, "{entries} {bytes}");
+        assert!(batch_of(&records(group.shard(slow)), "w39").is_none());
+        drop(stalled);
+        group.wait_all_applied(primary).await;
+        assert_eq!(records(group.shard(slow)), records(group.shard(primary)));
+    });
+}
+
+#[test]
+fn a_replica_applies_an_entry_only_once_its_own_replication_wal_holds_it_durably() {
+    run_threaded(async {
+        let group = Group::start(Setup::threaded(8)).await;
+        let primary = group.wait_primary(None).await;
+        group.write(primary, "before", "1").await.unwrap();
+        group.wait_all_applied(primary).await;
+        let slow = others(&group, primary)[0];
+        let applied = group.shard(slow).applied();
+        // Its Replication WAL's syncs stall: the entry commits on the two others.
+        let stalled = hold(&group.members[&slow].wal_fs.syncs);
+        group.write(primary, "w", "x").await.unwrap();
+        let index = group.metrics(primary).last_log_index.unwrap();
+        // It holds the entry, not durably, and knows it committed: openraft would apply it.
+        let wait = group
+            .replica(slow)
+            .raft()
+            .wait(Some(Duration::from_secs(30)));
+        let commit_known =
+            |m: &openraft::RaftMetrics<_>| m.local_committed.is_some_and(|c| c.index >= index);
+        wait.metrics(commit_known, "committed").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(group.shard(slow).applied(), applied);
+        drop(stalled);
+        group.wait_applied(slow, index).await;
+        assert_eq!(records(group.shard(slow)), records(group.shard(primary)));
+    });
+}
+
+/// A run of `seed`: writes through whichever Replica is the Primary Replica while Replicas are
+/// cut off and healed and messages are delayed and lost, all drawn from the seed. Its trace:
+/// every change of a Replica's Primary term, Primary Replica and Applied entry, with its virtual
+/// time, and every write's outcome.
+async fn chaos(seed: u64) -> Vec<String> {
+    let group = Group::start(Setup::paused(seed)).await;
+    group.net.faults(20, Duration::from_millis(40));
+    let (mut rng, start) = (Rng::new(seed), tokio::time::Instant::now());
+    let (mut trace, mut seen) = (Vec::new(), BTreeMap::new());
+    for step in 0..400 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let at = start.elapsed().as_millis();
+        match rng.below(30) {
+            0 => group.net.isolate(rng.below(3) as u128 + 1, group.ids()),
+            1 | 2 => group.net.heal(),
+            3..=12 => {
+                if let Some(&(primary, _)) = group.primaries().last() {
+                    let op = format!("op-{}", rng.below(40));
+                    let write = group.write(primary, &op, "v");
+                    let written = tokio::time::timeout(Duration::from_secs(5), write).await;
+                    let outcome = match written {
+                        Ok(Ok(w)) => format!("{:?}", w.appended),
+                        Ok(Err(e)) => format!("{e}"),
+                        Err(_) => "timed out".to_owned(),
+                    };
+                    trace.push(format!("{at} write {op} through {primary}: {outcome}"));
+                }
+            }
+            _ => {}
+        }
+        for id in group.ids() {
+            let m = group.metrics(id);
+            let now = (m.current_term, m.current_leader, m.last_applied);
+            if seen.insert(id, now) != Some(now) {
+                trace.push(format!("{at} step {step} Replica {id}: {now:?}"));
+            }
+        }
+    }
+    trace
+}
+
+#[test]
+fn the_harness_runs_a_seed_twice_to_the_same_elections_and_commits() {
+    let first = run(chaos(23));
+    let again = run(chaos(23));
+    assert_eq!(first, again);
+    let leaders: BTreeSet<_> = (first.iter())
+        .filter_map(|line| line.split("Some(").nth(1))
+        .filter_map(|rest| rest.split(')').next())
+        .collect();
+    let commits = first.iter().filter(|l| l.contains("Appended")).count();
+    assert!(leaders.len() > 1 && commits > 20, "{leaders:?} {commits}");
+}
+
+/// p50, p99 and max of `times`, in ms.
+fn quantiles(times: &mut [Duration]) -> String {
+    times.sort();
+    let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize].as_secs_f64() * 1e3;
+    format!(
+        "p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
+        at(0.5),
+        at(0.99),
+        at(1.0)
+    )
+}
+
+/// The time a write spends in the Replication WAL's commit and in its Canonical commit, apart,
+/// on a disk that syncs: `cargo test --release -p thoth-replication --test group -- --ignored
+/// --nocapture measure`.
+#[test]
+#[ignore = "a measure, not a check"]
+fn measure_wal_commit_and_canonical_commit() {
+    run_threaded(async {
+        let setup = Setup {
+            durable: true,
+            ..Setup::threaded(9)
+        };
+        let group = Arc::new(Group::start(setup).await);
+        let primary = group.wait_primary(None).await;
+        for in_flight in [1, 64] {
+            let total = if in_flight == 1 { 200 } else { 3_200 };
+            let started = std::time::Instant::now();
+            let tasks: Vec<_> = (0..in_flight)
+                .map(|t| {
+                    let group = Arc::clone(&group);
+                    tokio::spawn(async move {
+                        let mut times = Vec::new();
+                        for i in 0..total / in_flight {
+                            let op = format!("m{in_flight}-{t}-{i}");
+                            let w = group.write(primary, &op, "v").await.unwrap();
+                            times.push((w.wal_commit, w.canonical_commit));
+                        }
+                        times
+                    })
+                })
+                .collect();
+            let (mut wal, mut canonical) = (Vec::new(), Vec::new());
+            for task in tasks {
+                for (w, c) in task.await.unwrap() {
+                    wal.push(w);
+                    canonical.push(c);
+                }
+            }
+            let rate = total as f64 / started.elapsed().as_secs_f64();
+            println!("{in_flight} in flight, {total} writes, {rate:.0} writes/s");
+            println!("  WAL commit:       {}", quantiles(&mut wal));
+            println!("  Canonical commit: {}", quantiles(&mut canonical));
+        }
+    });
+}

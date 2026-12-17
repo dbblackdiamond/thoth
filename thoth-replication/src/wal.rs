@@ -75,6 +75,10 @@
 //! - A reopen syncs the last segment and the directory before it returns: a process that crashed
 //!   may have left writes in the page cache that were never synced, and openraft takes every
 //!   entry a reopen returns as durable.
+//! - [`LogStore::durable`] waits until the entry the store holds at an index is durable: every
+//!   entry it holds up to that index was covered by a successful sync and none of them was
+//!   superseded or truncated since. openraft may hand the state machine a committed entry before
+//!   this Replica's own sync of it; the state machine waits here first (INVARIANTS.md RS2).
 use crate::syncer::{Flush, Syncer};
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, LogState, RaftLogStorage};
@@ -92,6 +96,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use thoth_engine::fs::{Fs, FsError, FsFile};
+use tokio::sync::watch;
 
 /// The size past which a segment takes no more records and the next one starts.
 pub const SEGMENT_BYTES: u64 = 64 << 20;
@@ -455,6 +460,12 @@ struct Shared<C: RaftTypeConfig> {
     /// Set by a failed write or sync, or a Syncer that cannot take the store, after which every
     /// write is refused.
     poisoned: AtomicBool,
+    /// The index through which the entries held are durable, and whether the store is poisoned
+    /// ([`LogStore::durable`]). Lowered when an entry it covers is superseded or truncated, and
+    /// raised by a sync; both under `state`. tokio's watch, whose wakes no seed orders
+    /// (ADR-0016): a wait on it only ever sleeps behind a Syncer's threads, which no seeded
+    /// harness runs, as under `Syncer::blocking` every entry is durable before it is applied.
+    durable: watch::Sender<(Option<u64>, bool)>,
 }
 
 struct State<C: RaftTypeConfig> {
@@ -469,6 +480,9 @@ struct State<C: RaftTypeConfig> {
     pending: Vec<IOFlushed<C>>,
     /// Whether this store is queued on its Syncer, or being synced by it.
     queued: bool,
+    /// The lowest durable bound an entry superseded or truncated since the running sync began
+    /// has set: that sync makes durable no entry above it. `None` if none was.
+    cap: Option<Option<u64>>,
 }
 
 /// The segment records are appended to.
@@ -577,23 +591,26 @@ where
         let active = active.map_err(io)?;
         (active.sync.sync_data()).map_err(io)?;
         fs.sync_dir(dir).map_err(io)?;
+        // Replayed and synced above, so durable.
+        let durable = watch::Sender::new((log.last().map(|l| l.index()), false));
         let shared = Shared {
             fs,
             dir: dir.to_owned(),
             segment_bytes,
             syncer: syncer.clone(),
             state: Mutex::new(State {
-                // Replayed, so durable.
                 removable: log.purged.as_ref().map(|p| p.index()),
                 log,
                 sealed,
                 active,
                 pending: Vec::new(),
                 queued: false,
+                cap: None,
             }),
             syncing: Mutex::new(()),
             removing: Mutex::new(()),
             poisoned: AtomicBool::new(false),
+            durable,
         };
         // Those a crash during a purge left.
         shared.remove_purged()?;
@@ -604,20 +621,47 @@ where
 
     /// Writes `bytes`, one record, applies it to the log with `apply`, and returns once a sync
     /// covers it.
-    async fn durable(
+    async fn write_durably(
         &self,
         bytes: Vec<u8>,
-        apply: impl FnOnce(&mut Log<C>) + OptionalSend,
+        apply: impl FnOnce(&mut State<C>) + OptionalSend,
     ) -> io::Result<()> {
         let (tx, rx) = C::oneshot();
-        {
+        let inline = {
             let mut s = self.shared.state();
             self.shared.write(&mut s, &bytes, None)?;
-            apply(&mut s.log);
+            apply(&mut s);
             s.pending.push(IOFlushed::signal(tx));
-            Shared::enqueue(&self.shared, &mut s)?;
+            Shared::enqueue(&self.shared, &mut s)?
+        };
+        if inline {
+            Arc::clone(&self.shared).flush();
         }
         (rx.await).map_err(|_| io::Error::other("the Replication WAL's Syncer stopped"))?
+    }
+
+    /// Whether every wait on this store's disk blocks the thread ([`Syncer::blocking`]).
+    pub fn blocking(&self) -> bool {
+        self.shared.syncer.is_inline()
+    }
+
+    /// Returns once the entry this store holds at `index` is durable: a sync covered every entry
+    /// it holds up to `index`, and none of them was superseded or truncated since. An error once
+    /// a write or sync of this store has failed and `index` is not durable: it never will be
+    /// until a reopen.
+    pub async fn durable(&self, index: u64) -> io::Result<()> {
+        let mut rx = self.shared.durable.subscribe();
+        let reached = rx.wait_for(|&(through, failed)| failed || through >= Some(index));
+        let (through, _) = *reached
+            .await
+            .map_err(|_| io::Error::other("the store is gone"))?;
+        if through < Some(index) {
+            return Err(io::Error::other(format!(
+                "entry {index} of the Replication WAL is not durable, and a write or sync of it \
+                 failed: it takes no more writes until reopened"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -627,9 +671,25 @@ impl<C: RaftTypeConfig> Shared<C> {
     }
 
     fn poison(&self, e: FsError) -> io::Error {
+        self.set_poisoned();
+        io(e)
+    }
+
+    fn set_poisoned(&self) {
         // Release: pairs with the Acquire loads in `check` and `sync`.
         self.poisoned.store(true, Ordering::Release);
-        io(e)
+        self.durable.send_modify(|(_, failed)| *failed = true);
+    }
+
+    /// The entries held above `through` are no longer those a sync made durable: they were
+    /// superseded or truncated.
+    fn lower_durable(&self, s: &mut State<C>, through: Option<u64>) {
+        s.cap = Some(s.cap.map_or(through, |cap| cap.min(through)));
+        self.durable.send_if_modified(|(durable, _)| {
+            let lowered = through < *durable;
+            *durable = (*durable).min(through);
+            lowered
+        });
     }
 
     /// An error once a write or sync has failed: what the log holds in memory may then be ahead
@@ -650,8 +710,7 @@ impl<C: RaftTypeConfig> Shared<C> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(FsError::SyncPoisoned);
         }
-        file.sync_data()
-            .inspect_err(|_| self.poisoned.store(true, Ordering::Release))
+        file.sync_data().inspect_err(|_| self.set_poisoned())
     }
 
     /// Appends `bytes`, whole records holding entries up to `max`, to the active segment, sealed
@@ -684,19 +743,25 @@ impl<C: RaftTypeConfig> Shared<C> {
 
     /// Queues this store on its Syncer, unless it is already. A Syncer that cannot take it
     /// fails every write waiting, and the store takes no more: none could become durable.
-    fn enqueue(this: &Arc<Self>, s: &mut State<C>) -> io::Result<()> {
+    /// `true` if the Syncer is inline: the caller then flushes the store itself, once it has
+    /// released `s`.
+    fn enqueue(this: &Arc<Self>, s: &mut State<C>) -> io::Result<bool> {
         if s.queued {
-            return Ok(());
+            return Ok(false);
+        }
+        if this.syncer.is_inline() {
+            s.queued = true;
+            return Ok(true);
         }
         if let Err(e) = this.syncer.queue(Arc::clone(this) as Arc<dyn Flush>) {
-            this.poisoned.store(true, Ordering::Release);
+            this.set_poisoned();
             for callback in s.pending.drain(..) {
                 callback.io_completed(Err(io::Error::new(e.kind(), e.to_string())));
             }
             return Err(e);
         }
         s.queued = true;
-        Ok(())
+        Ok(false)
     }
 
     /// Removes the sealed segments whose entries are all purged, oldest first.
@@ -737,15 +802,25 @@ impl<C: RaftTypeConfig> Shared<C> {
 impl<C: RaftTypeConfig> Shared<C> {
     /// Syncs the active segment and reports it to the writes waiting, taken into `written`.
     fn sync_waiting(&self, written: &mut VecDeque<IOFlushed<C>>) {
-        let file = {
+        let (file, through) = {
             let mut s = self.state();
             written.extend(s.pending.drain(..));
-            Arc::clone(&s.active.sync)
+            s.cap = None;
+            (Arc::clone(&s.active.sync), s.log.last().map(|l| l.index()))
         };
         let synced = self.sync(&*file).map_err(io);
-        if let Err(e) = &synced {
-            let dir = self.dir.display();
-            tracing::error!(%dir, error = %e, "Replication WAL: sync failed, no more writes taken");
+        match &synced {
+            Err(e) => {
+                let dir = self.dir.display();
+                tracing::error!(%dir, error = %e, "Replication WAL: sync failed, no more writes taken");
+            }
+            // Before the writes are told, so a state machine handed their entries finds them
+            // durable.
+            Ok(()) => {
+                let s = self.state();
+                let through = s.cap.map_or(through, |cap| cap.min(through));
+                self.durable.send_modify(|(durable, _)| *durable = through);
+            }
         }
         while let Some(callback) = written.pop_front() {
             let result = synced
@@ -762,7 +837,7 @@ impl<C: RaftTypeConfig> Flush for Shared<C> {
         let synced = panic::catch_unwind(AssertUnwindSafe(|| self.sync_waiting(&mut written)));
         if synced.is_err() {
             // A panic is a failed sync: every write waiting is told, and the store takes no more.
-            self.poisoned.store(true, Ordering::Release);
+            self.set_poisoned();
             written.extend(self.state().pending.drain(..));
             for callback in written {
                 callback.io_completed(Err(io::Error::other(
@@ -772,10 +847,12 @@ impl<C: RaftTypeConfig> Flush for Shared<C> {
         }
         let mut s = self.state();
         s.queued = false;
-        // Written during the sync: back in the queue, behind the other stores.
-        if !s.pending.is_empty() {
-            // On failure it has told every write waiting.
-            let _ = Shared::enqueue(&self, &mut s);
+        // Written during the sync: back in the queue, behind the other stores. On failure it
+        // has told every write waiting.
+        let inline = !s.pending.is_empty() && Shared::enqueue(&self, &mut s).unwrap_or(false);
+        drop(s);
+        if inline {
+            self.flush();
         }
     }
 }
@@ -817,8 +894,7 @@ where
 
     async fn save_vote(&mut self, vote: &VoteOf<C>) -> io::Result<()> {
         let bytes = record(VOTE, vote)?;
-        self.durable(bytes, |log| log.vote = Some(vote.clone()))
-            .await
+        (self.write_durably(bytes, |s| s.log.vote = Some(vote.clone()))).await
     }
 
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> io::Result<()>
@@ -831,19 +907,31 @@ where
         for entry in &entries {
             encode(&mut bytes, ENTRY, entry)?;
         }
-        let mut s = self.shared.state();
-        let mut next = s.log.next();
-        for entry in &entries {
-            s.log.admits(entry.index(), next)?;
-            next = Some(entry.index() + 1);
+        let inline = {
+            let mut s = self.shared.state();
+            let mut next = s.log.next();
+            for entry in &entries {
+                s.log.admits(entry.index(), next)?;
+                next = Some(entry.index() + 1);
+            }
+            let max = entries.last().map(|e| e.index());
+            self.shared.write(&mut s, &bytes, max)?;
+            // The entries held from the first index on are superseded.
+            if let Some(first) = entries.first().map(|e| e.index()) {
+                if s.log.next() > Some(first) {
+                    self.shared.lower_durable(&mut s, first.checked_sub(1));
+                }
+            }
+            for entry in entries {
+                s.log.hold(entry);
+            }
+            s.pending.push(callback);
+            Shared::enqueue(&self.shared, &mut s)?
+        };
+        if inline {
+            Arc::clone(&self.shared).flush();
         }
-        let max = entries.last().map(|e| e.index());
-        self.shared.write(&mut s, &bytes, max)?;
-        for entry in entries {
-            s.log.hold(entry);
-        }
-        s.pending.push(callback);
-        Shared::enqueue(&self.shared, &mut s)
+        Ok(())
     }
 
     async fn truncate_after(&mut self, last: Option<LogIdOf<C>>) -> io::Result<()> {
@@ -862,7 +950,12 @@ where
             return Ok(());
         }
         let bytes = record(TRUNCATE, &last)?;
-        (self.durable(bytes, |log| log.truncate_after(last.as_ref()))).await
+        let shared = &self.shared;
+        let truncate = |s: &mut State<C>| {
+            s.log.truncate_after(last.as_ref());
+            shared.lower_durable(s, last.as_ref().map(|l| l.index()));
+        };
+        self.write_durably(bytes, truncate).await
     }
 
     async fn purge(&mut self, through: LogIdOf<C>) -> io::Result<()> {
@@ -872,8 +965,7 @@ where
         let purged = self.shared.state().log.purged.as_ref().map(|p| p.index());
         if purged < Some(index) {
             let bytes = record(PURGE, &through)?;
-            self.durable(bytes, |log| log.purge(through.clone()))
-                .await?;
+            (self.write_durably(bytes, |s| s.log.purge(through.clone()))).await?;
             let mut s = self.shared.state();
             s.removable = s.removable.max(Some(index));
         }

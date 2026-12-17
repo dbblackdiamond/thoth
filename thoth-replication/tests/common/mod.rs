@@ -69,7 +69,8 @@ pub fn flushed() -> (
 #[derive(Default)]
 pub struct Syncs {
     count: AtomicU64,
-    held: Mutex<bool>,
+    /// Whether syncs are held, and how many held ones may still pass.
+    held: Mutex<(bool, u64)>,
     released: Condvar,
     panics: AtomicBool,
 }
@@ -80,7 +81,13 @@ impl Syncs {
     }
 
     pub fn hold(&self, held: bool) {
-        *self.held.lock().unwrap() = held;
+        *self.held.lock().unwrap() = (held, 0);
+        self.released.notify_all();
+    }
+
+    /// Lets one held sync pass; the next is held.
+    pub fn let_one_pass(&self) {
+        self.held.lock().unwrap().1 += 1;
         self.released.notify_all();
     }
 
@@ -88,16 +95,19 @@ impl Syncs {
         self.panics.store(panics, Ordering::SeqCst);
     }
 
-    fn pass(&self) {
+    pub fn pass(&self) {
         assert!(
             !self.panics.load(Ordering::SeqCst),
             "a panic injected in a test"
         );
-        drop(
-            self.released
-                .wait_while(self.held.lock().unwrap(), |h| *h)
-                .unwrap(),
-        );
+        let held = self.held.lock().unwrap();
+        let mut held = (self.released)
+            .wait_while(held, |&mut (held, passes)| held && passes == 0)
+            .unwrap();
+        if held.0 {
+            held.1 -= 1;
+        }
+        drop(held);
         self.count.fetch_add(1, Ordering::SeqCst);
     }
 }

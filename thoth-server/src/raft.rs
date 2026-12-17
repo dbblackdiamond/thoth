@@ -8,10 +8,9 @@
 //! A run replays from its seed (`tests/raft_replay.rs`): openraft draws its election timeouts
 //! from [`Runtime`]'s seed, reads the time from tokio's clock and wakes its tasks in a fixed
 //! order, so on one thread in paused time every Node created inside one seed's scope makes the
-//! same choices at the same instants.
-mod runtime;
-
-pub use runtime::Runtime;
+//! same choices at the same instants. The runtime is `thoth_replication`'s, which every Shard's
+//! Replication group runs on too.
+pub use thoth_replication::Runtime;
 
 use crate::catalog::{Catalog, Change, Level, NodeAddr, NodeRecord, NodeState, Outcome, RELEASE};
 use crate::transport::{self, Handler, Transport};
