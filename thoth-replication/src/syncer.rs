@@ -1,5 +1,6 @@
 //! The [`Syncer`]: the threads that sync every Replication WAL of a process.
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -36,6 +37,12 @@ impl Syncer {
     pub(crate) fn queue(&self, store: Arc<dyn Flush>) -> io::Result<()> {
         (self.0.send(store)).map_err(|_| io::Error::other("the Replication WAL's Syncer stopped"))
     }
+
+    /// A Syncer whose threads are gone, which takes no store.
+    #[cfg(test)]
+    pub(crate) fn stopped() -> Self {
+        Self(mpsc::channel().0)
+    }
 }
 
 fn serve(stores: &Mutex<Receiver<Arc<dyn Flush>>>) {
@@ -43,7 +50,8 @@ fn serve(stores: &Mutex<Receiver<Arc<dyn Flush>>>) {
         // The receiver is released before the sync, so another thread takes the next store.
         let next = stores.lock().unwrap_or_else(PoisonError::into_inner).recv();
         match next {
-            Ok(store) => store.flush(),
+            // A store fails its own writes on a panic; whatever escapes leaves the thread serving.
+            Ok(store) => drop(panic::catch_unwind(AssertUnwindSafe(|| store.flush()))),
             Err(_) => return,
         }
     }

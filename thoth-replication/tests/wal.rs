@@ -240,6 +240,74 @@ fn a_record_of_a_later_format_version_fails_the_reopen() {
     assert!(e.to_string().contains("format version 2"), "{e}");
 }
 
+/// What `done` is answered with, waiting up to ten seconds for the Syncer's thread.
+fn answer(mut done: impl std::future::Future<Output = io::Result<()>> + Unpin) -> io::Result<()> {
+    for _ in 0..1000 {
+        if let Some(result) = (&mut done).now_or_never() {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("a write never answered");
+}
+
+#[test]
+fn a_panic_in_a_sync_fails_the_writes_waiting_and_the_syncer_s_thread_serves_on() {
+    let fs = MemFs::new();
+    let syncer = Syncer::new(1).unwrap();
+    let mut store = open(fs.clone(), &syncer, SEGMENT_BYTES).unwrap();
+    run(append(&mut store, vec![entry(1, 0)]));
+    fs.syncs.panic(true);
+    let (callback, done) = flushed();
+    run(store.append([entry(1, 1)], callback)).unwrap();
+    let e = answer(done).unwrap_err();
+    assert!(e.to_string().contains("panicked"), "{e}");
+    fs.syncs.panic(false);
+    let (callback, _) = flushed();
+    let more = run(store.append([entry(1, 2)], callback));
+    assert!(
+        more.is_err(),
+        "the store takes a write after a panic in its sync"
+    );
+    // The Syncer's one thread lives on, and syncs another store.
+    let mut other = open(MemFs::new(), &syncer, SEGMENT_BYTES).unwrap();
+    let (callback, done) = flushed();
+    run(other.append([entry(1, 0)], callback)).unwrap();
+    answer(done).unwrap();
+}
+
+/// Two purges at once remove their segments one after the other, oldest first: a power cut
+/// while one is removing finds no later segment gone before an earlier one.
+#[test]
+fn concurrent_purges_remove_segments_oldest_first() {
+    let fs = MemFs::new();
+    let syncer = Syncer::new(1).unwrap();
+    // A record or two a segment.
+    let mut store = open(fs.clone(), &syncer, 160).unwrap();
+    for index in 0..20 {
+        run(append(&mut store, vec![entry(1, index)]));
+    }
+    fs.removes.hold(true);
+    let purge = |mut store: LogStore<Types>, through| {
+        std::thread::spawn(move || run(store.purge(log_id(1, through))))
+    };
+    let first = purge(store.clone(), 5);
+    // The first purge holds in the removal of its oldest segment ...
+    std::thread::sleep(Duration::from_millis(200));
+    let second = purge(store.clone(), 15);
+    // ... while the second, unless it waits, removes one of its own.
+    std::thread::sleep(Duration::from_millis(200));
+    let cut = fs.copy();
+    fs.removes.hold(false);
+    first.join().unwrap().unwrap();
+    second.join().unwrap().unwrap();
+    let held = reopened(cut).unwrap();
+    // After the first purge, or after both if the second's record was written by the cut.
+    let first = held[0].log_id.index;
+    assert!(first == 6 || first == 16, "{held:?}");
+    assert_eq!(held, (first..20).map(|i| entry(1, i)).collect::<Vec<_>>());
+}
+
 async fn wait(done: impl std::future::Future<Output = io::Result<()>>) {
     done.await.unwrap();
 }

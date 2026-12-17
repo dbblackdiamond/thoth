@@ -349,6 +349,58 @@ fn truncate_then_append_then_a_power_cut_at_any_step_reopens_to_one_consistent_l
     sweep(SCRIPT);
 }
 
+/// A purge or truncation whose sync failed is applied in memory: retried, it is refused, not
+/// found done, and the retried purge removes no segment, so a power cut then reopens to every
+/// entry whose flush was reported.
+#[test]
+fn a_purge_or_truncation_retried_after_its_sync_failed_is_refused_and_a_reopen_holds_every_flushed_entry(
+) {
+    for purge in [true, false] {
+        let fault = Arc::new(FaultFs::new(MemFs::new()));
+        let syncer = Syncer::new(1).unwrap();
+        let dir = Path::new(DIR);
+        // Nine, so the active segment has room for the record: the sync that fails is the
+        // Syncer's, after the record is applied in memory, not a seal's before it.
+        let all: Vec<Entry> = (0..9).map(|index| entry(1, index)).collect();
+        run(async {
+            let mut store = LogStore::<Types>::open(fault.clone(), dir, &syncer, SEGMENT).unwrap();
+            for entry in &all {
+                let (callback, done) = flushed();
+                store.append([entry.clone()], callback).await.unwrap();
+                done.await.unwrap();
+            }
+            fault.fail_at(OpKind::SyncData, fault.op_count(OpKind::SyncData) + 1);
+            let segments = fault.op_count(OpKind::Create);
+            for attempt in ["first", "retried"] {
+                let done = if purge {
+                    store.purge(log_id(1, 5)).await
+                } else {
+                    store.truncate_after(Some(log_id(1, 3))).await
+                };
+                assert!(
+                    done.is_err(),
+                    "the {attempt} purge ({purge}) or truncation is done"
+                );
+            }
+            assert_eq!(
+                fault.op_count(OpKind::Create),
+                segments,
+                "no segment was sealed"
+            );
+        });
+        let fs = fault.recover();
+        run(async {
+            let reopened = LogStore::<Types>::open(fs, dir, &syncer, SEGMENT);
+            let mut store = reopened.unwrap_or_else(|e| panic!("purge {purge}: {e}"));
+            let held = Held {
+                entries: all,
+                ..Held::default()
+            };
+            assert_eq!(read_back(&mut store).await, held, "purge {purge}");
+        });
+    }
+}
+
 #[test]
 fn a_failed_sync_fails_every_write_it_was_to_cover_and_the_store_takes_no_more() {
     let fault = Arc::new(FaultFs::new(MemFs::new()));

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 
@@ -64,12 +64,14 @@ pub fn flushed() -> (
     (IOFlushed::signal(tx), rx)
 }
 
-/// The file syncs of a test's filesystem: counted, and held while [`Syncs::hold`] is on.
+/// Operations of a test's filesystem: counted, held while [`Syncs::hold`] is on, and panicking
+/// while [`Syncs::panic`] is.
 #[derive(Default)]
 pub struct Syncs {
     count: AtomicU64,
     held: Mutex<bool>,
     released: Condvar,
+    panics: AtomicBool,
 }
 
 impl Syncs {
@@ -82,7 +84,15 @@ impl Syncs {
         self.released.notify_all();
     }
 
+    pub fn panic(&self, panics: bool) {
+        self.panics.store(panics, Ordering::SeqCst);
+    }
+
     fn pass(&self) {
+        assert!(
+            !self.panics.load(Ordering::SeqCst),
+            "a panic injected in a test"
+        );
         drop(
             self.released
                 .wait_while(self.held.lock().unwrap(), |h| *h)
@@ -98,6 +108,8 @@ impl Syncs {
 pub struct MemFs {
     files: Mutex<BTreeMap<PathBuf, Arc<Mutex<Vec<u8>>>>>,
     pub syncs: Arc<Syncs>,
+    /// A removal is made, then held here before it returns.
+    pub removes: Syncs,
 }
 
 struct MemFile(Arc<Mutex<Vec<u8>>>, Arc<Syncs>);
@@ -123,7 +135,7 @@ impl MemFs {
         });
         Arc::new(Self {
             files: Mutex::new(copy.collect()),
-            syncs: Arc::default(),
+            ..Self::default()
         })
     }
 
@@ -159,7 +171,9 @@ impl Fs for MemFs {
     }
     fn remove(&self, path: &Path) -> Result<(), FsError> {
         let removed = self.files.lock().unwrap().remove(path);
-        removed.map(drop).ok_or_else(|| not_found(path))
+        removed.ok_or_else(|| not_found(path))?;
+        self.removes.pass();
+        Ok(())
     }
     fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
         let files = self.files.lock().unwrap();

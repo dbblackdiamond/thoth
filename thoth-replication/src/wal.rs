@@ -51,7 +51,9 @@
 //! it is corruption and the reopen fails, since a record past it may hold an entry whose flush
 //! was reported. A record of another format version fails the reopen too: a later release wrote
 //! it. A torn or corrupt last record is indistinguishable from one never written whole, so it is
-//! dropped even if its flush was reported.
+//! dropped even if its flush was reported. A filesystem may persist a later page of an unsynced
+//! tail and leave an earlier one zeroed: replay then finds a whole record past the damage and
+//! refuses the log, though nothing past the damage was acknowledged (to be lifted in hardening).
 //!
 //! # Durability
 //!
@@ -85,6 +87,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 use std::io;
 use std::ops::RangeBounds;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -297,6 +300,10 @@ impl<C: RaftTypeConfig> Replay<C> {
                 if !last {
                     return Err(broken);
                 }
+                // shortcut: a whole record past the damage refuses the log even where the damage
+                // lies in an unsynced tail whose later page the filesystem persisted, so that log
+                // never opens again; keep a durable synced-through offset (in the next BEGIN, say)
+                // and refuse only damage at or before it, in hardening (thoth-ng-5eyq.26).
                 if let Some(next) = (at + 1..bytes.len()).find(|&o| frame(bytes, o).is_some()) {
                     return Err(format!("{broken}, before the one at byte {next}"));
                 }
@@ -442,7 +449,11 @@ struct Shared<C: RaftTypeConfig> {
     /// Linux reports a writeback error to only one of two syncs racing on a file. Taken after
     /// `state` when both are held.
     syncing: Mutex<()>,
-    /// Set by a failed write or sync, after which every write is refused.
+    /// Held across a removal of purged segments, so two never interleave: segments go oldest
+    /// first, without a gap.
+    removing: Mutex<()>,
+    /// Set by a failed write or sync, or a Syncer that cannot take the store, after which every
+    /// write is refused.
     poisoned: AtomicBool,
 }
 
@@ -451,6 +462,8 @@ struct State<C: RaftTypeConfig> {
     /// The segments before the active one, oldest first: each one's number and highest entry
     /// index.
     sealed: VecDeque<(u64, Option<u64>)>,
+    /// The index the log is durably purged through: segments are removed only up to it.
+    removable: Option<u64>,
     active: Active,
     /// The callbacks of the writes the next sync covers, in write order.
     pending: Vec<IOFlushed<C>>,
@@ -570,6 +583,8 @@ where
             segment_bytes,
             syncer: syncer.clone(),
             state: Mutex::new(State {
+                // Replayed, so durable.
+                removable: log.purged.as_ref().map(|p| p.index()),
                 log,
                 sealed,
                 active,
@@ -577,6 +592,7 @@ where
                 queued: false,
             }),
             syncing: Mutex::new(()),
+            removing: Mutex::new(()),
             poisoned: AtomicBool::new(false),
         };
         // Those a crash during a purge left.
@@ -611,9 +627,21 @@ impl<C: RaftTypeConfig> Shared<C> {
     }
 
     fn poison(&self, e: FsError) -> io::Error {
-        // Release: pairs with the Acquire loads in `write` and `sync`.
+        // Release: pairs with the Acquire loads in `check` and `sync`.
         self.poisoned.store(true, Ordering::Release);
         io(e)
+    }
+
+    /// An error once a write or sync has failed: what the log holds in memory may then be ahead
+    /// of what is durable, so it takes no more writes, and no purge removes a segment.
+    fn check(&self) -> io::Result<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "an earlier write or sync of this Replication WAL failed: it takes no more \
+                 writes until reopened",
+            ));
+        }
+        Ok(())
     }
 
     /// Syncs `file`, one of this store's segments.
@@ -629,12 +657,7 @@ impl<C: RaftTypeConfig> Shared<C> {
     /// Appends `bytes`, whole records holding entries up to `max`, to the active segment, sealed
     /// first if they would take it past its size.
     fn write(&self, s: &mut State<C>, bytes: &[u8], max: Option<u64>) -> io::Result<()> {
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(io::Error::other(
-                "an earlier write or sync of this Replication WAL failed: it takes no more \
-                 writes until reopened",
-            ));
-        }
+        self.check()?;
         let len = s.active.file.len();
         if len > s.active.begin_end && len + bytes.len() as u64 > self.segment_bytes {
             self.seal(s).map_err(|e| self.poison(e))?;
@@ -659,12 +682,20 @@ impl<C: RaftTypeConfig> Shared<C> {
         Ok(())
     }
 
-    /// Queues this store on its Syncer, unless it is already.
+    /// Queues this store on its Syncer, unless it is already. A Syncer that cannot take it
+    /// fails every write waiting, and the store takes no more: none could become durable.
     fn enqueue(this: &Arc<Self>, s: &mut State<C>) -> io::Result<()> {
-        if !s.queued {
-            s.queued = true;
-            this.syncer.queue(Arc::clone(this) as Arc<dyn Flush>)?;
+        if s.queued {
+            return Ok(());
         }
+        if let Err(e) = this.syncer.queue(Arc::clone(this) as Arc<dyn Flush>) {
+            this.poisoned.store(true, Ordering::Release);
+            for callback in s.pending.drain(..) {
+                callback.io_completed(Err(io::Error::new(e.kind(), e.to_string())));
+            }
+            return Err(e);
+        }
+        s.queued = true;
         Ok(())
     }
 
@@ -673,9 +704,11 @@ impl<C: RaftTypeConfig> Shared<C> {
     /// shortcut: the removals and their directory syncs block the calling task; hand them to
     /// the Syncer if they stall a runtime shared by many Replication groups.
     fn remove_purged(&self) -> io::Result<()> {
+        let _alone = lock(&self.removing);
+        self.check()?;
         let gone = {
             let mut s = self.state();
-            let purged = s.log.purged.as_ref().map(|p| p.index());
+            let purged = s.removable;
             let mut gone = Vec::new();
             while let Some(&(n, max)) = s.sealed.front() {
                 // Not before a purge, even a segment of no entry: replay takes a first segment
@@ -701,36 +734,48 @@ impl<C: RaftTypeConfig> Shared<C> {
     }
 }
 
-impl<C: RaftTypeConfig> Flush for Shared<C> {
-    fn flush(self: Arc<Self>) {
-        let (file, written) = {
+impl<C: RaftTypeConfig> Shared<C> {
+    /// Syncs the active segment and reports it to the writes waiting, taken into `written`.
+    fn sync_waiting(&self, written: &mut VecDeque<IOFlushed<C>>) {
+        let file = {
             let mut s = self.state();
-            (Arc::clone(&s.active.sync), std::mem::take(&mut s.pending))
+            written.extend(s.pending.drain(..));
+            Arc::clone(&s.active.sync)
         };
         let synced = self.sync(&*file).map_err(io);
         if let Err(e) = &synced {
             let dir = self.dir.display();
             tracing::error!(%dir, error = %e, "Replication WAL: sync failed, no more writes taken");
         }
-        for callback in written {
+        while let Some(callback) = written.pop_front() {
             let result = synced
                 .as_ref()
                 .map_err(|e| io::Error::new(e.kind(), e.to_string()));
             callback.io_completed(result.copied());
         }
-        let more = {
-            let mut s = self.state();
-            s.queued = !s.pending.is_empty();
-            s.queued
-        };
-        // Written during the sync: back in the queue, behind the other stores.
-        if more {
-            if let Err(e) = self.syncer.queue(Arc::clone(&self) as Arc<dyn Flush>) {
-                let written = std::mem::take(&mut self.state().pending);
-                for callback in written {
-                    callback.io_completed(Err(io::Error::new(e.kind(), e.to_string())));
-                }
+    }
+}
+
+impl<C: RaftTypeConfig> Flush for Shared<C> {
+    fn flush(self: Arc<Self>) {
+        let mut written = VecDeque::new();
+        let synced = panic::catch_unwind(AssertUnwindSafe(|| self.sync_waiting(&mut written)));
+        if synced.is_err() {
+            // A panic is a failed sync: every write waiting is told, and the store takes no more.
+            self.poisoned.store(true, Ordering::Release);
+            written.extend(self.state().pending.drain(..));
+            for callback in written {
+                callback.io_completed(Err(io::Error::other(
+                    "a sync of the Replication WAL panicked",
+                )));
             }
+        }
+        let mut s = self.state();
+        s.queued = false;
+        // Written during the sync: back in the queue, behind the other stores.
+        if !s.pending.is_empty() {
+            // On failure it has told every write waiting.
+            let _ = Shared::enqueue(&self, &mut s);
         }
     }
 }
@@ -802,6 +847,8 @@ where
     }
 
     async fn truncate_after(&mut self, last: Option<LogIdOf<C>>) -> io::Result<()> {
+        // A truncation whose sync failed holds in memory: a retry must not find it done.
+        self.shared.check()?;
         let from = last.as_ref().map_or(0, |l| l.index() + 1);
         let held = self
             .shared
@@ -819,12 +866,56 @@ where
     }
 
     async fn purge(&mut self, through: LogIdOf<C>) -> io::Result<()> {
+        // A purge whose sync failed holds in memory: a retry must not find it done.
+        self.shared.check()?;
+        let index = through.index();
         let purged = self.shared.state().log.purged.as_ref().map(|p| p.index());
-        if purged < Some(through.index()) {
+        if purged < Some(index) {
             let bytes = record(PURGE, &through)?;
             self.durable(bytes, |log| log.purge(through.clone()))
                 .await?;
+            let mut s = self.shared.state();
+            s.removable = s.removable.max(Some(index));
         }
         self.shared.remove_purged()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use openraft::type_config::alias::EntryOf;
+    use thoth_engine::fs::RealFs;
+
+    openraft::declare_raft_types!(
+        Types: D = String, R = (), AsyncRuntime = openraft_rt_tokio::TokioRuntime,
+    );
+
+    /// A write the Syncer cannot take is answered with the error at once, not left waiting for
+    /// a sync that never comes, and the store takes no more.
+    #[test]
+    fn a_write_the_syncer_cannot_take_is_answered_and_the_store_takes_no_more() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (fs, syncer) = (Arc::new(RealFs), Syncer::stopped());
+        let mut store = LogStore::<Types>::open(fs, dir.path(), &syncer, SEGMENT_BYTES).unwrap();
+        let entry = |index| {
+            let leader = openraft::impls::leader_id_adv::LeaderId {
+                term: 1,
+                node_id: 0,
+            };
+            EntryOf::<Types>::new_normal(openraft::LogId::new(leader, index), String::new())
+        };
+        let (tx, rx) = Types::oneshot();
+        let appended = store.append([entry(0)], IOFlushed::signal(tx));
+        assert!(appended.now_or_never().unwrap().is_err());
+        let answer = rx.now_or_never().expect("the write is answered at once");
+        assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
+        let (tx, _rx) = Types::oneshot();
+        let appended = store.append([entry(1)], IOFlushed::signal(tx));
+        assert!(
+            appended.now_or_never().unwrap().is_err(),
+            "a later write is taken"
+        );
     }
 }
