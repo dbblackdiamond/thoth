@@ -6,10 +6,11 @@
 //! set hours from the group's, which moves on past an Op id's retention at times, a catch-up of
 //! hundreds of entries, a clean restart of a Replica (its Engine and Replication WAL closed and
 //! opened again), a power cut on a Replica (both its disks back to what they synced, on
-//! `FaultFs`, at times its Engine's directories lost too, and its Node restarted; it must reopen
-//! at a consistent Applied position and serve, RS4). Clients write under Op ids, send a write
-//! left unanswered once more through another Replica, and get through the Primary Replica they
-//! see (`Replica::get`), which is at times cut off with gets in flight.
+//! `FaultFs`, at times its Engine's directories lost too, and its Node restarted), between steps
+//! or with writes in flight, at times inside one of its Replication WAL's syncs
+//! ([`Sim::power_cut`]). Clients write under Op ids, send a write left unanswered once more
+//! through another Replica, and get through the Primary Replica they see (`Replica::get`), which
+//! is at times cut off with gets in flight.
 //!
 //! The checks, at each settle (links healed, every Replica caught up) and at the end, against a
 //! model that decides each committed entry from the committed history alone, as RS1 says every
@@ -27,6 +28,9 @@
 //! - no two Replicas are seen Primary Replica, nor answer writes as one, under one Primary term
 //!   (seen at the end of each step and at each settle);
 //! - no Replica stopped, and none counts an entry in flight once caught up;
+//! - a Replica restarted or cut off power serves again, reopened at or past every entry an
+//!   acknowledged write's Batch holds that it applied, and at or before the group's committed
+//!   entry (RS4);
 //! - a get answered reads a committed Put, and every write acknowledged before it was sent, and
 //!   no older Put than a get answered before it was sent read (RS3); one refused is refused
 //!   retryably within its deadline; one sent through the Primary Replica every Replica sees,
@@ -43,14 +47,16 @@
 //! the same step log. `THOTH_SIM_SEEDS=n` runs n seeds (`THOTH_SIM_FIRST_SEED`, `THOTH_SIM_STEPS`,
 //! `THOTH_SIM_THREADS`), `THOTH_SIM_SEED=s` runs seed s alone and prints its log.
 //!
-//! shortcut: power is cut between steps only, where under `Syncer::blocking` every entry the
-//! state machine took is synced in both logs, so a cut loses the Engine's background work
-//! (seals, flushes, manifests and their Replication checkpoint) and never an entry in flight: a
-//! missing durable wait still goes unseen here (the threaded tests
+//! shortcut: power is never cut inside a Canonical log sync, nor while the state machine waits
+//! for one: on one thread, it blocks the runtime until the Engine answers, and the Engine's
+//! writer syncs on a thread of its own, its group commits and its background seals and manifests
+//! in an order that does not repeat ([`TokioClock`]), so a cut there would not either. A cut
+//! inside a Canonical sync is the sweeps' of `tests/recovery.rs` and the Engine's crash tests;
+//! a missing durable wait goes unseen here too (the threaded tests
 //! `a_replica_applies_an_entry_only_once_its_own_replication_wal_holds_it_durably` and
 //! `a_data_replica_cut_off_power_with_a_membership_change_before_a_batch_unsynced_reopens_and_serves`
-//! and the sweeps of `tests/recovery.rs` catch it); cut at a drawn sync once the Engine's writer
-//! runs on a tick the simulation drives, so a seed's file operations repeat (thoth-ng-5eyq.14).
+//! catch it). Cut there once the Engine's writer runs on a tick the simulation drives
+//! (thoth-ng-5eyq.13).
 //!
 //! shortcut: a Shard here has no indexes (no Deriver runs): they are built from the Canonical log
 //! alone, which is checked; check them once searches join the simulation (thoth-ng-5eyq.14).
@@ -292,9 +298,9 @@ struct Sim {
     /// The model's expiry waves and Op ids written anew past their retention, at the last
     /// settle.
     expiry: (u64, u64),
-    /// The last entry each Replica applied before it last restarted, which [`Self::sample`]
-    /// logs until it applies past it.
-    applied_before: HashMap<NodeId, u64>,
+    /// The last entry each Replica restarted applied before, until it applies past it
+    /// ([`Self::reopen_bounds`]).
+    reopened: HashMap<NodeId, u64>,
 }
 
 impl Sim {
@@ -325,7 +331,7 @@ impl Sim {
             primaries: BTreeMap::new(),
             clock_ms: 0,
             expiry: (0, 0),
-            applied_before: HashMap::new(),
+            reopened: HashMap::new(),
         };
         sim.log(format!("seed {seed}: budget of {entries} entries"));
         sim
@@ -760,35 +766,109 @@ impl Sim {
     /// Stops a Replica, closes its Engine and Replication WAL, and starts it again.
     async fn restart(&mut self, id: NodeId) {
         self.log(format!("restart: Replica {id}"));
-        self.note_applied(id);
+        let bounds = self.reopen_bounds(id);
         self.group.stop_member(id).await;
         self.group.reopen_engine(id);
         self.group.start_member(id).await;
+        self.check_reopen(id, bounds);
     }
 
-    /// A restarted Replica reopens at its last Batch's entry or its durable Replication
-    /// checkpoint's, whichever is later (RS4), and which one depends on when its Engine last
-    /// published a manifest, in real time ([`TokioClock`]): the step log shows what it applied
-    /// before instead, until it applies past that again, so a seed's log repeats.
-    fn note_applied(&mut self, id: NodeId) {
-        if let Some(applied) = self.group.metrics(id).last_applied {
-            self.applied_before.insert(id, applied.index);
-        }
+    /// Where Replica `id`, about to restart, may reopen (RS4): at or past every entry an
+    /// acknowledged write's Batch holds that it applied, as its Engine synced that Batch before
+    /// it answered; at or before the group's committed entry, as it applies no other. Where
+    /// between depends on when its Engine last published a manifest, in real time
+    /// ([`TokioClock`]): [`Self::sample`] logs it as reopened until it applies past where it
+    /// was, so a seed's log repeats.
+    ///
+    /// Its Engine's Applied position, not openraft's, which learns of an apply a moment later:
+    /// on this thread no entry is in flight in the Engine here, every one handed answered.
+    fn reopen_bounds(&mut self, id: NodeId) -> (u64, u64) {
+        let applied = self.group.shard(id).applied().and_then(|a| a.entry);
+        let applied = applied.map_or(0, |e| e.index);
+        self.reopened.insert(id, applied);
+        let shared = lock(&self.shared);
+        let acked = shared.attempts.iter().filter_map(|a| match a.answer {
+            Some(Answer::Acked {
+                entry,
+                deduped: false,
+                ..
+            }) if entry.index <= applied => Some(entry.index),
+            _ => None,
+        });
+        let floor = acked.max().unwrap_or(0);
+        drop(shared);
+        let committed = (self.running().into_iter())
+            .filter_map(|r| self.group.metrics(r).local_committed)
+            .map(|l| l.index)
+            .max()
+            .unwrap_or(0);
+        (floor, committed)
+    }
+
+    fn check_reopen(&self, id: NodeId, (floor, committed): (u64, u64)) {
+        let reopened = self.group.shard(id).reopened().unwrap();
+        let at = reopened.position.map_or(0, |e| e.index);
+        assert!(
+            floor <= at && at <= committed,
+            "Replica {id} reopened at entry {at}, not between the last acknowledged write's it \
+             applied, {floor}, and the group's committed entry, {committed}"
+        );
     }
 
     /// Cuts a Replica's power: its disks keep only what they synced (its Engine's directories
     /// too, if `directories`, are lost and rebuilt from its Canonical log), and its Node restarts.
-    /// It must serve again: a reopen that finds no consistent Applied position fails the run.
+    /// It must serve again, and reopen within [`Self::reopen_bounds`]: a reopen that finds no
+    /// consistent Applied position fails the run. The power goes between steps, every entry the
+    /// state machine took synced in both logs; or with writes in flight through the Primary
+    /// Replica a client sees, after a drawn wait, or inside a drawn Replication WAL sync of the
+    /// Replica's, as it appends one of them or one it is sent.
     async fn power_cut(&mut self, id: NodeId, directories: bool) {
         let lost = if directories {
             ", its directories lost"
         } else {
             ""
         };
-        self.log(format!("power cut: Replica {id}{lost}"));
-        self.note_applied(id);
+        let how = self.draw(3);
+        let through = self.target();
+        if how > 0 {
+            for _ in 0..1 + self.draw(4) {
+                let (op, value) = self.draw_write();
+                self.spawn_write(through, op, value);
+            }
+        }
+        match how {
+            0 => self.log(format!("power cut: Replica {id}{lost}")),
+            1 => {
+                let ms = self.draw(50);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                self.log(format!("power cut: Replica {id}{lost}, writes in flight"));
+            }
+            _ => {
+                let nth = 1 + self.draw(4);
+                let syncs = Arc::clone(&self.group.members[&id].wal_fs.syncs);
+                syncs.fail_from(nth);
+                // One more write every 20 ms, so the sync comes unless the Replica is cut off.
+                let mut waited = 0;
+                while !syncs.tripped() && waited < 2_000 {
+                    if waited % 20 == 19 {
+                        let (op, value) = self.draw_write();
+                        self.spawn_write(through, op, value);
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    waited += 1;
+                }
+                let inside = match syncs.tripped() {
+                    true => format!("inside its Replication WAL's sync {nth} from then"),
+                    false => format!("its Replication WAL's sync {nth} not come in 2 s"),
+                };
+                self.log(format!("power cut: Replica {id}{lost}, {inside}"));
+            }
+        }
+        self.disturb();
+        let bounds = self.reopen_bounds(id);
         let served = self.group.power_cut(id, directories).await;
         served.unwrap_or_else(|e| panic!("Replica {id} does not serve after a power cut: {e}"));
+        self.check_reopen(id, bounds);
     }
 
     /// Cuts a Data Replica off, writes 100 to 300 entries without it, and lets it catch up on
@@ -865,11 +945,19 @@ impl Sim {
                     m.current_term
                 );
             }
+            let applied = m.last_applied.map(|l| l.index);
+            let applied = match self.reopened.get(&id) {
+                Some(&before) if applied <= Some(before) => {
+                    format!("reopened, before at entry {before}")
+                }
+                _ => {
+                    self.reopened.remove(&id);
+                    format!("applied {applied:?}")
+                }
+            };
             let now = format!(
-                "term {} primary {:?} applied {:?}",
-                m.current_term,
-                m.current_leader,
-                (m.last_applied.map(|l| l.index)).max(self.applied_before.get(&id).copied())
+                "term {} primary {:?} {applied}",
+                m.current_term, m.current_leader
             );
             if self.seen.get(&id) != Some(&now) {
                 self.log(format!("Replica {id}: {now}"));
@@ -1299,8 +1387,9 @@ fn seeded_runs_keep_every_acknowledged_write_and_every_replica_alike() {
 }
 
 /// A seed run twice makes the same step log: the same partitions, elections, commits and
-/// answers, through restarts, power cuts, a stalled Engine, a catch-up, clocks hours apart and a
-/// Primary Replica cut off with gets in flight; and its Op ids expire in several waves.
+/// answers, through restarts, power cuts (with writes in flight, and inside a Replication WAL
+/// sync), a stalled Engine, a catch-up, clocks hours apart and a Primary Replica cut off with gets
+/// in flight; and its Op ids expire in several waves.
 #[test]
 fn a_seed_run_twice_makes_the_same_schedule() {
     let limit = Duration::from_secs(600);
@@ -1316,6 +1405,8 @@ fn a_seed_run_twice_makes_the_same_schedule() {
         "retry of",
         "partition:",
         "gets in flight",
+        "writes in flight",
+        "inside its Replication WAL's sync",
     ] {
         assert!(first.iter().any(|l| l.contains(kind)), "no {kind} step");
     }
