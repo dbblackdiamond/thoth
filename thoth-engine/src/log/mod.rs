@@ -1411,7 +1411,8 @@ impl Shard {
     ///
     /// shortcut: a vector the registered definitions refuse is refused here, before the Op id
     /// is looked up, so a retry of a Batch committed before that registration is refused, not
-    /// answered with its Ack; look the Op id up first where proposals are made (thoth-ng-5eyq.3).
+    /// answered with its Ack; look the Op id up first, which needs the Engine to separate the
+    /// lookup from the checks (thoth-ng-5eyq.7, with the Op id's other sites).
     pub fn prepare_replicated(
         &self,
         op_id: Vec<u8>,
