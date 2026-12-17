@@ -44,7 +44,7 @@ The history of `feat/ha` through `4dedd363` and the findings in `spec/replicatio
 
 The model has eight fix switches and four findings. Five cases can violate `AckedOnInSync` (.119, .125, .128, .173 and `late`). The model shows how a member can lack an acknowledged write. It does not count observed losses. Five involve stale searches or gets (.68, .95, .161 and findings 1 and 3). The remaining two concern liveness and availability cost.
 
-The decision of 2026-12-15 kept the In-sync design because Raft per Shard needs three full copies for writable availability through one failure, would replace much of Stage 2 and was estimated at about four times the remaining work. The separate WAL simplifies the Engine boundary. All three concerns still matter to the comparison in sections 10 and 12.
+The decision of 2026-12-15 kept the In-sync design because Raft per Shard needs three full copies for writable availability through one failure, would replace much of Stage 2 and was estimated at about four times the remaining work. The separate WAL simplifies the Engine boundary. All three concerns still matter to the comparison in section 10 and to the estimate in section 12.
 
 The `voters5` finding led to a restriction on using Replicas with more than three Catalog voters. A stale Catalog could authorize stale searches. Here each copy checks evidence from its Shard's quorum regardless of Catalog size. Reproduce that scenario with five Catalog voters before lifting the existing restriction.
 
@@ -182,7 +182,7 @@ Other voters and learners apply committed Batches independently. The client wait
 
 ### Write cost
 
-The clustering design (section 9.2) reports 7 ms with two Replicas versus 1.4 ms with one for serial writes on Linux over NVMe. Stage 2 pays for a Primary sync, a round trip and a Secondary sync in series. Raft may overlap leader and follower WAL persistence, followed by the leader's Canonical group commit. Measure the actual overlap, batching, write amplification and tail latency. The Stage 2 numbers give a baseline only.
+The clustering design (section 9.2) reports 7 ms with two Replicas versus 1.4 ms with one for serial writes on Linux over NVMe. Stage 2 pays for a Primary sync, a round trip and a Secondary sync in series. Raft may overlap leader and follower WAL persistence, followed by the leader's Canonical group commit. Measure the actual overlap, batching, write amplification and tail latency against a Shard of one copy. Stage 2 is incomplete, so its figure is context here, not a comparison point.
 
 An earlier acknowledgement at Raft commitment remains a possible optimization once deterministic results, retry handling and recovery have been demonstrated.
 
@@ -222,6 +222,8 @@ For each query, the Coordinator selects one eligible copy of each logical Shard.
 Each S number identifies a copy within its Shard. The Coordinator groups work by Node, executes the clauses and merges the results using Thoth's existing distributed search path. More copies primarily increase the number of concurrent queries the Collection can serve. Each full query still needs eight Shard contributions. Twelve copies offer no guarantee of a twelvefold speedup.
 
 First check the Shard identity and generation, active Schema, Codebook compatibility, index coverage, visibility and freshness. Among eligible copies, prefer the pagination token's previous copy where possible, then use queue depth, available CPU and locality. Keep later rounds of a query on the selected copy. If a later round loses that copy, follow Thoth's rerun rules so candidates and scores remain consistent.
+
+A page is stateless on `main`: it runs the ranking again, and its token holds the position reached. Copies build their own Segments, so a page ranked by another copy can repeat or miss a hit. The token therefore names the copy that answered each Shard. A later page goes to another eligible copy only when that one no longer qualifies.
 
 ### A committed Batch can still be invisible to search
 
@@ -294,6 +296,7 @@ Assume a stable five-voter group and twelve ready search copies for the affected
 | One or two voting followers fail | Can continue with three communicating voters | Lose one or two searchable copies. |
 | Shard leader fails with a majority available | Elect a leader. Resume writes after it can commit and apply. Exact gets require a new barrier and local application. | Use qualifying views while confirmations remain valid. A new leader still catching up on indexing stays out of search routing. |
 | Three voters become unavailable | No new commitment or fresh exact-get barrier | Existing evidence ages out. Then return an error, a permitted partial response or explicitly authorized and flagged stale results (section 6). |
+| A majority of the voters is lost for good | None until an operator recovers the Shard from its best surviving copy under a new incarnation (section 9). Writes that only the lost voters held are gone. | Flagged stale results where permitted, then normal service from the recovered copy. |
 | All search views are rebuilding while a voting majority can apply | Exact gets can continue. Ingestion follows backpressure. Index-dependent Delete jobs wait. | No complete search until each Shard has a qualifying view. |
 | All physical copies of the Shard are unreachable | No quorum and no exact gets | No Shard contribution, even with stale reads enabled. |
 | Search-only copy exceeds the retained WAL history | No voting change | Rebuild from a snapshot and replay before readmission. |
@@ -315,7 +318,7 @@ Losing an indexed voter removes both a vote and a searchable copy. Losing an ent
 | Canonical compaction and index construction | Preserve their existing local responsibilities, subject to snapshot and recovery constraints. |
 | Search freshness and eligibility | Each serving copy checks a recent quorum-confirmed position against its published indexes, Visibility and compatibility. |
 
-Start from the simpler group-commit implementation on `main` and selectively reuse Stage 2 work. Keep membership decisions and speculative records out of the Engine writer. Supply the writer with committed Batches, their Raft identity and the deterministic inputs it needs for replay.
+Start from the group-commit implementation on `main`. Nothing of `feat/ha`'s code is carried over. Keep membership decisions and speculative records out of the Engine writer. Supply the writer with committed Batches, their Raft identity and the deterministic inputs it needs for replay.
 
 ## 9. The integration work that remains
 
@@ -389,6 +392,46 @@ The Catalog specifies desired placement and Collection-wide definitions. It cann
 - **A copy removed while cut off.** A disconnected copy cannot infer its removal. Reclaim its state only after confirming that the Catalog no longer places that incarnation and the group's committed membership no longer includes it, consistent with CL8. Fence old generations during replacement.
 - **Schema activation.** For every Shard, require its leader and a configurable minimum number of indexed copies to report the candidate definition `Active`. Count the leader once within that minimum. Activate at Collection scope only once every Shard passes. Recheck leadership and generation during the transition. Continue to exclude incompatible copies from routing after activation, including a newly elected leader. Choose the minimum from the required serving capacity and failure budget.
 
+### The Catalog's record of a Shard and routing
+
+On `main` the Catalog records, for each Shard, its Placement, Primary Replica, Primary term and In-sync set. Every op for a Primary Replica carries that Primary term, and a Node that does not hold it refuses, naming its Catalog version. For a replicated Shard the Catalog records only the desired voters and learners. The other three fields are not kept, and every reader of them needs an answer for a replicated Shard: write and search routing, the shard service's checks, the Codebook trainer, Schema activation, Delete jobs, Moves, reset and drop.
+
+A copy that is not the leader refuses with the leader it knows and its Raft term. The caller keeps that as a hint, and a Node holding no copy asks one of the Shard's voters. A new Catalog change, message or field is proposed only at or above the cluster level of the release that adds it. Nothing that waits on a Shard's quorum or disk runs under the Coordinator's `changes` lock or on its reconcile thread.
+
+### Intent in the Catalog, membership in the group
+
+The Catalog holds the desired placement. The Shard's leader compares it with the group's committed membership and makes one change at a time. It reports each completed change to the Catalog.
+
+- **Replacing a voter lost for good.** The Catalog replaces the lost Node in the desired placement, by an operator's call at first. The leader adds the new copy as a learner and lets it catch up. One membership change then promotes it and removes the lost voter, which OpenRaft's `change_membership` carries out through a joint configuration. Where a caught-up search-only learner exists, promote it at once and add a new learner afterwards. Never remove first: a group of three reduced to two voters tolerates no further failure.
+- **Draining and removing a Node.** Each voter on the Node is replaced the same way, after a transfer of leadership where it leads. A learner is replaced or simply removed. The leader reports each removal once the membership change has committed. Only then does the desired placement stop naming the Node, so `Catalog::removable` remains a check of the Catalog alone.
+- **The Catalog's recovery call.** A recovery takes lost Nodes out of the cluster, and its change takes them out of every desired placement too. A group that still has a majority then replaces its lost voters as above. A group without one needs the recovery described next. A recovery can lose recent Catalog changes. That cannot lose a committed write or authorize an old writer, because the Catalog holds intent and the group holds membership.
+
+### Lossy recovery under a new Shard incarnation
+
+A group that has lost a majority of its voters for good can neither commit nor change its own membership. One operator call recovers the Shard and accepts the loss, as `ResetShard` and the promotion of a Move's copy do on `main`.
+
+1. The call names the lost Nodes and is refused while any of them can be reached, by the same check as a reset. Unconfirmed, it stops before the change and reports what it would keep.
+2. It asks every reachable copy, voter or learner, for its last log id and chooses the highest. That copy holds every committed entry any survivor holds.
+3. One Catalog change makes that copy the Shard's only voter under the next incarnation.
+4. The copy applies its whole WAL, publishes a checkpoint and starts a group of one under that incarnation. Every acknowledged write it holds is kept. A write it holds that was never acknowledged is kept too, and its client's retry under the same Op id finds it.
+5. The leader then restores the voters and learners the Collection asks for, as in the previous section. The other survivors are rebuilt from it.
+
+The group's identity on the network includes the incarnation. A member of an earlier incarnation is refused, and removes its copy when it returns. A copy never follows a Catalog that names a lower incarnation than its checkpoint holds, which covers a Catalog recovery that lost the change. When no copy survives, the same call opens empty voters under the next incarnation, as a reset does today.
+
+Writes that only the lost voters held are gone. This is the one path where the Catalog decides a Shard's membership. It is confined to an operator's call, declared lossy and fenced by the incarnation. Unlike the Catalog's own recovery it needs no hand-written Raft state, because an authority outside the group is available.
+
+### Codebooks
+
+On `main` the Node holding the Primary Replica of the Collection's lowest-numbered Shard trains each Codebook, and the Catalog refuses a version from any other Node. For a replicated Collection the trainer is the lowest Node id among the desired voters of that Shard, with the stand-in rule unchanged. Every Node applying the change can check this from the Catalog alone, and nothing is elected. The trainer samples each Shard from any copy's applied state. Every Node holding a copy, voter or learner, installs the version the Catalog names.
+
+Codebooks stay out of the Raft history. They shape only each copy's own indexes, which ADR-0018 already lets differ. A copy without the version named is not eligible for a vector search (section 6), one just installed from a snapshot included.
+
+### Drop, planned stops and a member that cannot open
+
+- **Drop.** The Catalog drives it as today, with no membership change. Each Node holding a copy stops its member, removes the Shard's files, keyspaces, WAL, vote and checkpoint, and reports. A Collection id is never reused, so a late message finds no group.
+- **Planned stop.** Before it stops serving, a Node stops standing for election and transfers the leadership of each group it leads, in the time a planned stop already allows for requests in flight. A rolling restart then pays no election timeout for each Node. It does leave leadership uneven: of three Nodes, the last one restarted leads nothing. Measure the skew before adding a rebalance.
+- **A member that cannot open.** A Node's id lives in its data directory, so a Node that returns on an empty directory is a new Node and holds no vote of the old one. A member whose WAL is missing or damaged, while its Node's records say the group ran there, does not start and never votes. The Shard is reported not open, and the copy is replaced as a lost voter.
+
 ### Background mutations
 
 The leader's Visibility worker resolves Delete jobs locally using the specified cut, Schema and indexes. If those inputs are unavailable, the job waits. Submit the resolved DocKeys and any other inputs needed to reproduce the mutation through the same Raft history as client writes. Preserve the job identity and progress across failover so a retry produces one effect. Applying copies consume the agreed mutation. They can build Segments, merge and compact Packs independently.
@@ -448,31 +491,31 @@ Keep `ShardHost::open` creating a Searcher, vector indexes and a DerivedWorker a
 
 The prototype uses indexed voters, search-only learners, committed-only application, fresh barriers for exact gets and quorum-confirmed bounded freshness for searches. Serving stale results requires explicit permission and a flag. Recovery combines Raft ids in `BatchCommit` with a durable Shard checkpoint and staged snapshot installation. Single-copy Collections keep their local path until replication is enabled.
 
-Run the tests with explicit values for the freshness bound, probe interval, Schema activation minimum, ingest budgets and recovery space limits. Choose production defaults from the results. The Stage 2 simulation constants serve as comparison points only.
+Run the tests with explicit values for the freshness bound, probe interval, Schema activation minimum, ingest budgets and recovery space limits. Choose production defaults from the results.
 
 ### Stages
 
 | Stage | What to demonstrate |
 |---|---|
-| 1. Replicated writes and exact gets | Start with one Shard and three indexed voters. Demonstrate majority WAL commitment, deterministic application, durable local acknowledgement and fresh exact-get barriers. Issue a get immediately after a write and verify that a prior search confirmation cannot satisfy it. |
+| 1. Replicated writes and exact gets | Start with one Shard and three indexed voters. Demonstrate majority WAL commitment, deterministic application, durable local acknowledgement and fresh exact-get barriers. Issue a get immediately after a write and verify that a prior search confirmation cannot satisfy it. Drop the Collection, and restart the Nodes one after another by planned stops under a client's writes. |
 | 2. Recovery | Crash around WAL sync, Canonical sync, directory publication, checkpoint publication and snapshot selection. Include an intervening membership change, a no-op and a duplicate without a Batch. Retry across an election near Op id expiry with skewed clocks, compaction, sweep and directory rebuild. Verify identical Seqs, results and membership after recovery. Interrupt installation, exhaust staging space and recover beyond WAL retention. |
-| 3. Independent search | Add a learner and rebuild it without changing the quorum. Isolate an old leader with that learner while a majority commits elsewhere. Delay probe replies, restart copies, stall indexing or Visibility and lose quorum. Check expiration on the leader, follower and learner, plus error, partial and stale-result policies. Repeat with five Catalog voters. |
+| 3. Independent search | Add a learner and rebuild it without changing the quorum. Isolate an old leader with that learner while a majority commits elsewhere. Delay probe replies, restart copies, stall indexing or Visibility and lose quorum. Check expiration on the leader, follower and learner, plus error, partial and stale-result policies. Include a vector field whose Codebook every copy installs. Repeat with five Catalog voters. |
 | 4. Independent scaling | At five voters, scale indexed copies from five to twelve and back under load. Hold twelve copies fixed while promoting two learners to move from three voters to five. Check membership, acknowledgement latency and traffic admission at every step. |
 | 5. Availability under load | Lose two of five voters including the leader. Elect a voter whose index is behind, run Delete jobs, change Schema, stall a learner and saturate ingestion. Verify bounded queues, exact gets, safe job resumption, activation thresholds and surviving search capacity. |
 | 6. Optional optimization | Evaluate distributing built Segments if repeated index construction dominates costs. Preserve independent construction as the baseline. |
 
 **Use stages 1 to 3 to decide whether to proceed.** Require deterministic outcomes and stable identities through crashes and retries, preservation of acknowledged writes within the failure model, no stale exact gets and no unflagged searches outside the stated bound. An isolated former leader must fail the read checks even if a learner can still hear it. A failed snapshot installation must leave a recoverable generation. Stages 4 to 6 assess capacity, operating cost and potential optimizations.
 
-Reuse the seeded failure simulation and its reference model (`thoth-server/tests/simulation_replicas.rs`), crash tests and process-kill tests. Keep the checks for acknowledged writes and exact reads. Extend the search checks to judge the confirmed position, its age at view selection and the actual indexed and visible coverage. Compare both designs on the same failure schedules and report any change in client guarantees explicitly.
+Judge the prototype with a seeded failure simulation and a reference model written on its own branch, beside the crash and process-kill tests `main` has. Check acknowledged writes and exact reads. Judge searches by the confirmed position, its age at view selection and the actual indexed and visible coverage. Report any change in client guarantees explicitly. The prototype is a start from scratch: nothing of `feat/ha`'s code is carried over, and Stage 2's bugs are not counted beside the prototype's.
 
-Before implementation, estimate the effort through stage 3 and separately through release. Revisit the earlier estimate of four times the remaining Stage 2 work with the indexed-voter model and recovery work included.
+Before implementation, estimate the effort through stage 3 and separately through release, with the indexed-voter model, the recovery work and the operations of section 9 included.
 
-Compare the prototype with the current implementation on the same hardware and workloads.
+Compare the prototype with a Collection of one copy on `main`, on the same hardware and workloads. `feat/ha` is not measured: it is incomplete, so its figures would not be an accurate comparison.
 
 | Measure | Decision it informs |
 |---|---|
 | Write throughput and p50/p99 acknowledgement latency | Whether the second durable write is affordable. |
-| Exact-get throughput and p50/p99 latency in steady state | Cost of a quorum barrier for each get or pending batch, where Stage 2 answers under a lease (CL12). |
+| Exact-get throughput and p50/p99 latency in steady state | Cost of a quorum barrier for each get or pending batch, against a Shard of one copy. |
 | Disk bytes written per ingested byte and peak disk occupancy during an interrupted install | Cost of WAL retention, group commit, checkpointing and overlapping snapshot generations. |
 | Time to resume writes, exact gets and complete searches | Which availability guarantees the design actually meets. |
 | Recovery after a short outage and after WAL truncation | Whether replay and snapshot installation are practical at Thoth's data sizes. |
@@ -484,7 +527,7 @@ Compare the prototype with the current implementation on the same hardware and w
 
 **Recommendation.** Prototype the three-voter write path, combined recovery mechanism and one search-only learner together. Retain the current implementation until the prototype demonstrates the read and recovery guarantees, and the measured cost and estimated effort justify changing direction.
 
-**Limits of this assessment.** The latency overlap in section 4, the cost of running many Raft groups and the capacity of twelve indexed copies remain unmeasured. OpenRaft interfaces were checked in the pinned source. The proposed integration has yet to be exercised. The Stage 2 assessment draws on selected code paths, commit history and the model's README. It does not constitute a line-by-line audit of `Replication.tla` or a new model-checking run.
+**Limits of this assessment.** The latency overlap in section 4, the cost of running many Raft groups and the capacity of twelve indexed copies remain unmeasured. OpenRaft interfaces were checked in the pinned source. The proposed integration has yet to be exercised. The Stage 2 assessment draws on selected code paths, commit history and the model's README. It does not constitute a line-by-line audit of `Replication.tla` or a new model-checking run. The operations of section 9 beyond stage 3 (replacing a voter, removing a Node, lossy recovery) are design text only: the prototype does not build them.
 
 ## References
 
