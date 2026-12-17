@@ -109,6 +109,7 @@ The other rules hold as written: a checkpoint covers only synced Batches, compac
 - Raft: elections, uncommitted suffixes, the group's own WAL retention. A Replica whose next entry the group no longer holds needs a Shard snapshot (bead .8).
 - Damaged or torn files and the refusals they cause: bead .5's `FaultFs` tests.
 - The logical time computation itself, a change of `policy_version`, the Shard incarnation, Shard snapshot installation.
+- A retention period that differs between entries. The Engine judges every site by the time every Op id is expired through, `H`: the highest of each Batch entry's logical time less the retention it carried, which only grows (INVARIANTS.md RS1, thoth-ng-5eyq.7). With `R` constant, `H` is the logical time less `R`, as modelled; the durable checkpoint's `H` takes the place of its logical time where the model judges expiry at it. A reopen past the checkpoint learns `H` from the WAL's entries after it, as it learns the Membership.
 - Documents, the PK directory's contents, Delete jobs and Visibility.
 - A power cut inside the reopen: it is one step. `ops::catch_up` resumes from its last fjall write (L6), and the reopen publishes nothing the model reads.
 - Group commit's pipelining and duplicates of a Batch in flight: entries are applied one after another.

@@ -536,7 +536,8 @@ fn job_op_name(job_id: u64) -> String {
 /// Whether `shard`'s Operation directory holds the command [`submit_delete_job`] appended for
 /// `job_id`: the job was submitted, though the visibility worker may not have consumed it yet,
 /// so it may be in none of the manifest's job lists. The directory forgets it once
-/// `log.op_id_retention` passes after the commit (Shard clock).
+/// `log.op_id_retention` passes after the commit (Shard clock); on a Shard with a Replication
+/// group, once an entry applied expires it (RS1), whatever this Node's clock reads.
 pub fn delete_job_submitted(shard: &Shard, job_id: u64) -> Result<bool, LogError> {
     shard.engine_batch_recorded(&job_op_name(job_id))
 }
