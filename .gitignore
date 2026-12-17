@@ -37,3 +37,6 @@ __pycache__/
 
 # A stray bd export at the root (bd in a worktree)
 /issues.jsonl
+
+# TLC, its states and its output (spec/run.sh)
+/spec/.tools/
