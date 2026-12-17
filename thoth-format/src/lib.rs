@@ -21,6 +21,7 @@ mod postings;
 mod pq;
 mod projection;
 mod record;
+mod replication;
 mod rowset;
 mod scan;
 mod tombstones;
@@ -66,6 +67,7 @@ pub use record::{
     PayloadEncoding, PeekedFrame, Put, PutHead, PutRef, RecordBody, RecordKind, VectorRef,
     ELEMENT_F16,
 };
+pub use replication::{MembershipRecord, ReplicationCheckpoint, REPLICATION_CHECKPOINT_VERSION};
 pub use rowset::{RowsetFooter, RowsetMap, RowsetVerifier, RowsetWriter};
 pub use scan::{scan_frames, whole_frames, FrameScan, Tail};
 pub use tombstones::{
