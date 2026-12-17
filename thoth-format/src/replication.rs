@@ -29,6 +29,12 @@ pub struct MembershipRecord {
 /// next entry alike (GLOSSARY.md, Replication checkpoint).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplicationCheckpoint {
+    /// The Shard incarnation the Replica applied under.
+    ///
+    /// shortcut: always 0, never set nor checked: no Replication group starts anew under a
+    /// new incarnation yet (replication design section 9, lossy recovery); set it there, and
+    /// refuse a reopen under a lower one than it holds, with the Catalog's incarnation
+    /// (thoth-ng-5eyq.26).
     pub shard_incarnation: u64,
     /// The last entry applied: a Batch's, a duplicate's, a conflict's, a Membership change's or
     /// a blank one's. `None` before the first.
@@ -170,7 +176,7 @@ mod tests {
     }
 
     /// A version this build does not know is refused, not read; so is a flipped bit anywhere,
-    /// and a checkpoint cut short.
+    /// and a Replication checkpoint cut short.
     #[test]
     fn a_later_version_a_damaged_byte_or_a_short_checkpoint_is_refused() {
         let bytes = sample().encode();
