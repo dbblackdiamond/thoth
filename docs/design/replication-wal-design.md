@@ -2,7 +2,8 @@
 
 **Architecture assessment · 16 December 2026**  
 **Scope** — `main` at `e38ca4ee` and `feat/ha` at `4dedd363`  
-**Status** — Agreed design for a prototype. Adoption depends on the correctness, cost and effort checks in section 12.
+**Status** — Agreed design for a prototype. Adoption depends on the correctness, cost and effort checks in section 12.  
+**Vocabulary** — `GLOSSARY.md` holds the terms the implementation uses. This document's plain words map to them: a copy is a Replica, a voter a Data Replica, a learner a Search-only Replica, a Shard's leader its Primary Replica, its Raft group its Replication group, the WAL the Replication WAL, a snapshot a Shard snapshot, and a generation of installed state a Replica generation. Code, tests, messages and later documents use the glossary's terms.
 
 ## Executive summary
 
@@ -483,6 +484,8 @@ OpenRaft is already present in Thoth. The existing Catalog log store rewrites it
 
 The pinned OpenRaft version, 0.10.2, provides `get_read_linearizer` with ReadIndex, learner management (`add_learner`), leadership transfer for planned Moves, durability callbacks (`IOFlushed`) for batched WAL syncs, application-defined snapshot data and pre-vote. Thoth must implement storage, durable publication, the search confirmation exchange and the mapping from read positions to visible search views. Measure the aggregate cost of timers, probes and replication streams across hundreds of Shards on one Node.
 
+**Heartbeats.** The Catalog's group sends a heartbeat every 500 ms, which is too frequent for hundreds of Shard groups. Start from 5 s for a Shard's group (owner, 2026-12-16) and settle the value with a spike over an in-memory store before the group is built: the idle cost at 500 ms, 1 s and 5 s for 100, 500 and 1,000 groups, and the time until every group has a leader after a Node is lost. A longer heartbeat loses no acknowledged write, because a Batch is acknowledged only once a majority holds it. What it lengthens is the time a Shard refuses writes and exact gets after the unplanned loss of its leader: the election timeout must be several heartbeats, so about 15 s at 5 s. A planned stop transfers leadership and pays none of it. If that pause is too long, drive liveness for each pair of Nodes in place of each group. That changes when elections start and nothing about their safety.
+
 Keep `ShardHost::open` creating a Searcher, vector indexes and a DerivedWorker alongside each Shard for both voters and learners. Preserve the existing local Engine path for unreplicated Shards. The role distinction belongs in voting, leadership and placement. Both kinds of copy use the same indexing and query implementation.
 
 ## 12. Prototype and decision criteria
@@ -492,6 +495,15 @@ Keep `ShardHost::open` creating a Searcher, vector indexes and a DerivedWorker a
 The prototype uses indexed voters, search-only learners, committed-only application, fresh barriers for exact gets and quorum-confirmed bounded freshness for searches. Serving stale results requires explicit permission and a flag. Recovery combines Raft ids in `BatchCommit` with a durable Shard checkpoint and staged snapshot installation. Single-copy Collections keep their local path until replication is enabled.
 
 Run the tests with explicit values for the freshness bound, probe interval, Schema activation minimum, ingest budgets and recovery space limits. Choose production defaults from the results.
+
+### Quick enough to discard, sound enough to keep
+
+The prototype has two purposes: to show quickly whether this design is simpler to implement, and to become the foundation of the implementation if it is. Four rules hold the balance.
+
+- **Sound where it decides the answer or is hard to change.** The boundary (the Engine sees committed Batches only), the determinism rules, the shape of each on-disk record with its version and checksum, the invariants written down, the crash tests and the simulation are done properly from the start. A Shard without a group behaves as on `main`, and every existing suite passes unchanged.
+- **Quick where it is cheap to add later.** Golden fixtures, cluster-level gates, the API reference, operator calls, tuning and anything outside stages 1 to 3 wait for the decision. An operation not built is refused with an error that says so. One list collects what was deferred.
+- **Every shortcut is marked.** A shortcut taken for speed carries a `shortcut:` comment naming its limit and when to lift it, so what a full implementation still owes can be listed at any time.
+- **Cheapest evidence first, with a decision at each step.** Thoth's own two protocols, recovery across the two logs and the freshness rule, are modelled before they are coded. A seeded simulation runs over one Shard's group in one process as soon as writes commit, and each later piece adds its failures to it. The owner decides whether to go on after the replication core, again after the cluster simulation, and at the end.
 
 ### Stages
 

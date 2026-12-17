@@ -20,6 +20,7 @@ _Avoid_: Partition (reserved for ANN partitions), node
 
 **Replica**:
 One Node's copy of a Shard, with its own copy of the Canonical log and its own Manifest, Packs and derived structures. The Replicas of a Shard agree on Seqs and DocKeys and on nothing physical. Where this glossary says a Shard's Manifest, Schema, Segments, Indexing lag or Ingest throttle, it is each Replica's; in the code an open `Shard` is one Replica.
+A Replica of a Shard that has a Replication group is a Data Replica or a Search-only Replica.
 _Avoid_: Copy, instance, shard (when one Node's copy is meant)
 
 **Engine**:
@@ -80,8 +81,8 @@ _Avoid_: Deletion bitmap (that is an accelerator, not the authority), mark
 ### Canonical state
 
 **Canonical log**:
-The Shard's append-only mutation log; the only synchronous durable write on the ingest path.
-_Avoid_: WAL, journal, redo log
+The Shard's append-only mutation log; the only synchronous durable write on the ingest path of a Shard without a Replication group. With one, it holds only the Batches the group committed.
+_Avoid_: WAL (that is the Replication WAL), journal, redo log
 
 **Committed prefix**:
 The leading portion of the Canonical log whose Batches are complete and durable under the active commit policy. Only it is authoritative.
@@ -216,7 +217,7 @@ The process that hosts one Engine and exposes it to network clients through the 
 _Avoid_: Node (kept for a member of a cluster), instance, daemon
 
 **Catalog**:
-The cluster's versioned record of its Nodes, its Collections and where each Shard's Replicas are. Per Collection: its Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions, the Index definitions active for it (Activation) and the reports toward the next ones, and its field dictionary, whose ids the change declaring each Field assigns. Per Shard: its Placement, its Primary Replica, its Primary term and its In-sync set. Every change is one new immutable version, the same on every Node.
+The cluster's versioned record of its Nodes, its Collections and where each Shard's Replicas are. Per Collection: its Tenant, name, id, state, Shards with the hash range each owns, declared Fields and their Index definitions, the Index definitions active for it (Activation) and the reports toward the next ones, and its field dictionary, whose ids the change declaring each Field assigns. Per Shard: its Placement, its Primary Replica, its Primary term and its In-sync set. For a Shard with a Replication group: its Placement, each Replica in it as a Data Replica or a Search-only Replica, and its Shard incarnation; its Primary Replica, Primary term and Membership are the group's, not the Catalog's. Every change is one new immutable version, the same on every Node.
 _Avoid_: Metadata store, registry, placement map, Schema (that is one Replica's)
 
 **Field**:
@@ -239,6 +240,7 @@ _Avoid_: Controller, master, coordinator (that is a request's)
 
 **Voter**:
 A Node whose agreement counts when the Catalog changes. The other Nodes, non-voters, hold the same Catalog without a say. A cluster has a voter count, 1, 3 or 5 as an operator sets it (3 by default): Nodes are seated in the order they join, as many as the largest odd number the count and the Nodes allow, and a count lowered takes the seats of the voters that joined most recently. The Leader is always a Voter, and keeps its seat when the count is lowered. A voter that is down (the Leader has had no answer from it for 3 seconds) keeps its seat until an operator call takes its vote; the seat then goes to a Node that is up and not far behind (lacking no more than 100 changes of the Leader's log).
+Never said of a Replica: one that votes on its Shard's history is a Data Replica.
 _Avoid_: Learner, observer
 
 **Draining**:
@@ -254,7 +256,7 @@ A Node's third listener, for the other Nodes only: every call between Nodes goes
 _Avoid_: Peer port, internal API, RPC server
 
 **Placement**:
-Which Nodes hold a Shard's Replicas, as the Catalog records it.
+Which Nodes hold a Shard's Replicas, as the Catalog records it. For a Shard with a Replication group it is what the Catalog asks for; what the group currently counts is its Membership.
 _Avoid_: Assignment, allocation, placement map
 
 **Reconcile**:
@@ -262,19 +264,19 @@ What a Node does at start and after each Catalog change it applies: it brings th
 _Avoid_: Sync, converge, apply (that is the Catalog's, of a change)
 
 **Primary Replica**:
-The one Replica of a Shard that accepts its writes and answers gets of its Primary keys. Named by the Catalog; only a Catalog change makes another Replica the Primary Replica. Never the bare word "primary": it is a Primary Replica or a Primary key.
-_Avoid_: Leader (that is a Node), master, writer, owner, primary (alone)
+The one Replica of a Shard that accepts its writes and answers gets of its Primary keys. For a Shard without a Replication group it is named by the Catalog, and only a Catalog change makes another Replica the Primary Replica. With one, the group elects it among its Data Replicas, and no Catalog change is involved. Never the bare word "primary": it is a Primary Replica or a Primary key.
+_Avoid_: Leader (that is a Node), Shard leader, master, writer, owner, primary (alone)
 
 **Secondary Replica**:
-Every Replica of a Shard that is not its Primary Replica. It copies the Primary Replica's Canonical log, and is in the In-sync set or Catching up.
+Every Replica of a Shard that is not its Primary Replica. Without a Replication group it copies the Primary Replica's Canonical log, and is in the In-sync set or Catching up. With one, it is a Data Replica or a Search-only Replica that applies the Batches the group committed.
 _Avoid_: Follower, slave, backup, standby (it serves searches), secondary (alone)
 
 **Primary term**:
-A number per Shard that rises each time the Catalog names a Primary Replica for it. A Replica refuses whatever is sent under a lower one. Always two words.
+A number per Shard that rises each time the Catalog names a Primary Replica for it, or, for a Shard with a Replication group, at each election of the group. A Replica refuses whatever is sent under a lower one. Always two words.
 _Avoid_: Term (alone), epoch, generation
 
 **In-sync set**:
-The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it.
+The Replicas of a Shard that must each hold a Batch durably before it is acknowledged, as the Catalog records it. A Shard with a Replication group has none: a Batch is acknowledged once a majority of its Data Replicas hold it.
 _Avoid_: ISR, quorum, replica set
 
 **Catching up**:
@@ -294,9 +296,63 @@ One Catalog change that abandons a Move before its hand-over, made by an operato
 _Avoid_: Rollback (nothing is undone on the source), cancel (that is the operator's call that makes one)
 
 **Trainer**:
-The Node that trains a Collection's Codebooks: the one holding the Primary Replica of its lowest-numbered Shard, as the Catalog places it, so it is named, not elected. It samples every Shard it reaches, trains a version, offers its file, and names the version and the file's hash in the Catalog; every Node then installs that version on the Replicas it holds. It retrains for the whole Collection when a Shard's Codebook is lost, the list count falls behind the entries of every Shard on every Node, or new vectors drift on a Node, as each Shard tells it; no other Node trains.
+The Node that trains a Collection's Codebooks: the one holding the Primary Replica of its lowest-numbered Shard, as the Catalog places it, so it is named, not elected. Where that Shard has a Replication group, it is the Node of lowest id among those holding its Data Replicas. It samples every Shard it reaches, trains a version, offers its file, and names the version and the file's hash in the Catalog; every Node then installs that version on the Replicas it holds. It retrains for the whole Collection when a Shard's Codebook is lost, the list count falls behind the entries of every Shard on every Node, or new vectors drift on a Node, as each Shard tells it; no other Node trains.
 _Avoid_: Codebook trainer (that is the Engine's thread), Leader (that is the Catalog's), master
 
 **Offered file**:
 A file a Node lets the other Nodes copy, under a name, until it withdraws it. A Node copies one by its name, never by a path, and keeps it only if it hashes to the hash it was given: a Codebook's file, a Move's Packs and derived files, and the keyspaces and frames its source stages for it.
 _Avoid_: Shared file, download, export (that is a Shard's)
+
+### Replication
+
+**Replication group**:
+The Replicas of one Shard as the body that agrees on its history: its Data Replicas vote, and its Search-only Replicas follow. A Shard created with one Replica has none.
+_Avoid_: Raft group, Shard group, cluster (that is the Nodes')
+
+**Data Replica**:
+A Replica that votes in its Shard's Replication group and counts toward the durability of an acknowledged Batch: a Batch is acknowledged once a majority of them hold it. It is indexed and serves searches as every Replica does.
+_Avoid_: Voter (that is a Node), voting copy, indexed voter
+
+**Search-only Replica**:
+A Replica that applies its Shard's committed Batches and serves searches, and neither votes nor counts toward durability. It can be rebuilt from its Replication group at any time.
+_Avoid_: Learner, read replica, Search Replica (every Replica serves searches)
+
+**Membership**:
+The Data Replicas and Search-only Replicas a Replication group currently counts, as the group itself agreed. The Placement is what the Catalog asks for; the Primary Replica brings the Membership to it, one change at a time.
+_Avoid_: Configuration, In-sync set (that is a Shard's without a group), roster
+
+**Replication WAL**:
+Each Replica's log of the entries its Replication group proposes, in which the group agrees on their order before any is applied. It may hold entries that never commit; the Canonical log never does.
+_Avoid_: Raft log, journal, second log
+
+**Applied position**:
+How far a Replica has applied its Replication group's committed entries to its Engine: the last entry applied and the last Seq it covers. An entry need not carry a Batch, so the entry can advance while the Seq stands still.
+_Avoid_: Applied index, commit index (that is the group's), high-water mark
+
+**Read barrier**:
+A position in a Shard's history that its Primary Replica confirmed with a majority of Data Replicas after a get arrived. The get is answered once the Primary Replica's Applied position has reached it.
+_Avoid_: Read index, lease, linearizable read
+
+**Confirmation**:
+A Replica's evidence that a position of its Shard's history was committed, obtained through a Read barrier and aged from the moment the Replica asked for it, on its own clock. A Replica answers an unflagged search only under one that is within the Freshness bound and that its Segments and Visibility generation cover.
+_Avoid_: Heartbeat (it renews nothing), lease, probe (that is the asking)
+
+**Freshness bound**:
+The age past which a Confirmation no longer lets a Replica answer an unflagged search. Not `search.freshness_target`, which bounds a Replica's Indexing lag.
+_Avoid_: Staleness limit, lease duration, freshness (alone)
+
+**Replication checkpoint**:
+A Replica's durable record, published with its Manifest, of how far it has applied its Shard's history: its Applied position, the Membership, the Shard incarnation, and the time and rules that make every Replica apply an entry alike.
+_Avoid_: Checkpoint (alone: a Manifest holds derived checkpoints), snapshot
+
+**Shard snapshot**:
+A Shard's export together with the Applied position it covers, from which a Replica behind its group's Replication WAL is brought up.
+_Avoid_: Snapshot (alone: a Snapshot cut is a Delete job's), backup, base copy
+
+**Replica generation**:
+One whole state of a Replica on its Node. Installing a Shard snapshot stages a new one beside the current one and switches to it once it is durable; until then the current one stays recoverable.
+_Avoid_: Generation (alone: Index and Visibility generations are a Manifest's), version
+
+**Shard incarnation**:
+A number per Shard that rises each time an operator starts its Replication group anew from one surviving Replica, or from none, accepting the loss. A Replica refuses whatever is sent under a lower one.
+_Avoid_: Epoch, generation, Primary term (that rises at each election)
