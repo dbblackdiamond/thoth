@@ -453,15 +453,17 @@ impl Replica {
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
     ) -> Result<Written, WriteError> {
-        let ReplicatedBatch { op_id, frames } =
-            (self.shard.prepare_replicated(op_id, mutations)).map_err(WriteError::Refused)?;
+        let (proposed_at_ms, op_id_retention_ms) = (self.clock.now_ms(), self.op_id_retention_ms);
+        let prepared =
+            (self.shard).prepare_replicated(op_id, mutations, proposed_at_ms, op_id_retention_ms);
+        let ReplicatedBatch { op_id, frames } = prepared.map_err(WriteError::Refused)?;
         let budget = self.reserve(frames.len())?;
         let started = Instant::now();
         let proposal = Proposal {
             op_id,
             frames,
-            proposed_at_ms: self.clock.now_ms(),
-            op_id_retention_ms: self.op_id_retention_ms,
+            proposed_at_ms,
+            op_id_retention_ms,
         };
         let (tx, answer) = oneshot::channel();
         let responder = Reserved {
@@ -948,12 +950,13 @@ impl StateMachine {
     }
 
     /// The last Membership change among the entries between the open's cut, its durable
-    /// Replication checkpoint, and its Applied position, the last Batch after it (RS4): from the
-    /// Replication WAL, which must hold every one, or the Replica does not serve. Never a gap
-    /// passed over: openraft would purge one at startup.
-    async fn changes_since_cut(&mut self, r: Reopened) -> io::Result<Option<MembershipRecord>> {
+    /// Replication checkpoint, and its Applied position, the last Batch after it (RS4), and the
+    /// proposed time and Op id retention of each that carries a Batch (RS1): from the Replication
+    /// WAL, which must hold every one, or the Replica does not serve. Never a gap passed over:
+    /// openraft would purge one at startup.
+    async fn changes_since_cut(&mut self, r: Reopened) -> io::Result<Recovered> {
         let Some(position) = r.position else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
         let from = r.cut.map_or(0, |c| c.index + 1);
         let entries = self.wal.try_get_log_entries(from..=position.index).await?;
@@ -972,14 +975,22 @@ impl StateMachine {
             EntryPayload::Membership(m) => Some((entry_id(&e.log_id), m)),
             _ => None,
         });
-        change
+        let batches = entries.iter().filter_map(|e| match &e.payload {
+            EntryPayload::Normal(p) => Some((p.proposed_at_ms, p.op_id_retention_ms)),
+            _ => None,
+        });
+        let change = change
             .map(|(entry, m)| {
                 let encoded = encode_membership(m)?;
-                Ok(MembershipRecord { entry, encoded })
+                io::Result::Ok(MembershipRecord { entry, encoded })
             })
-            .transpose()
+            .transpose()?;
+        Ok((change, batches.collect()))
     }
 }
+
+/// What the Replication WAL gives a reopened Shard (`Shard::recovered`).
+type Recovered = (Option<MembershipRecord>, Vec<(u64, u64)>);
 
 fn conflict(e: &AppendError) -> bool {
     matches!(e, AppendError::OpIdConflict)
@@ -1048,8 +1059,8 @@ impl RaftStateMachine<Types> for StateMachine {
             )));
         }
         if !reopened.membership_known {
-            let change = self.changes_since_cut(reopened).await?;
-            self.shard.recovered(change);
+            let (change, batches) = self.changes_since_cut(reopened).await?;
+            self.shard.recovered(change, &batches);
         }
         let checkpoint = (self.shard.replication_checkpoint()).ok_or_else(unreplicated)?;
         let applied = checkpoint.entry.map(log_id);

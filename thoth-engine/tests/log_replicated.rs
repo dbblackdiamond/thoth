@@ -55,13 +55,24 @@ fn mutations(op: u16, content: u8) -> Vec<RecordBody> {
 }
 
 fn committed(shard: &Shard, index: u64, at: u64, op: u16, content: u8) -> CommittedBatch {
+    committed_under(shard, index, at, op, content, RETENTION_MS)
+}
+
+/// [`committed`], proposed under `retention_ms`.
+fn committed_under(
+    shard: &Shard,
+    index: u64,
+    at: u64,
+    op: u16,
+    content: u8,
+    retention_ms: u64,
+) -> CommittedBatch {
+    let op_id = format!("op-{op}").into_bytes();
     CommittedBatch {
         entry: entry(index),
         proposed_at_ms: at,
-        op_id_retention_ms: RETENTION_MS,
-        batch: shard
-            .prepare_replicated(format!("op-{op}").into_bytes(), mutations(op, content))
-            .unwrap(),
+        op_id_retention_ms: retention_ms,
+        batch: (shard.prepare_replicated(op_id, mutations(op, content), at, retention_ms)).unwrap(),
     }
 }
 
@@ -136,11 +147,14 @@ fn outcome(r: Result<Option<Appended>, AppendError>) -> Result<Outcome, TestCase
     }
 }
 
-/// RS1 as a reference: the logical time, the Op ids inside retention at it, the next Seq; and
-/// the last Membership change (RS4).
+/// RS1 as a reference: the logical time, the time Op ids are expired through, the Op ids, the
+/// next Seq; and the last Membership change (RS4).
 #[derive(Default)]
 struct Model {
     logical_ms: u64,
+    /// The highest of each entry's time less its retention: an Op id committed at or before it
+    /// is expired for every later entry, whatever retention that one carries.
+    expired_through: Option<u64>,
     next_seq: u64,
     ops: HashMap<u16, (u8, Ack, u64)>,
     /// Each new Batch's commit time, by its first Seq.
@@ -149,10 +163,12 @@ struct Model {
 }
 
 impl Model {
-    fn apply(&mut self, op: u16, content: u8, proposed_at_ms: u64) -> Outcome {
+    fn apply(&mut self, op: u16, content: u8, proposed_at_ms: u64, retention_ms: u64) -> Outcome {
         let at = proposed_at_ms.max(self.logical_ms);
         self.logical_ms = at;
-        let live = (self.ops.get(&op)).filter(|(_, _, t)| at < t + RETENTION_MS);
+        self.expired_through = self.expired_through.max(at.checked_sub(retention_ms));
+        let through = self.expired_through;
+        let live = (self.ops.get(&op)).filter(|(_, _, t)| through.is_none_or(|h| *t > h));
         match live {
             Some(&(c, ack, _)) if c == content => Outcome::Duplicate(ack),
             Some(_) => Outcome::Conflict,
@@ -173,10 +189,22 @@ impl Model {
 
 #[derive(Debug, Clone, Copy)]
 enum Step {
-    /// A committed entry of Op id `op` with `content`, proposed `step_ms` after the last.
-    Entry { op: u16, content: u8, step_ms: i64 },
-    /// An entry of Op id `op` proposed when its record expires, or 1 ms before: the boundary.
-    Edge { op: u16, content: u8, before: bool },
+    /// A committed entry of Op id `op` with `content`, proposed `step_ms` after the last, under
+    /// the `retention`th of [`RETENTIONS`].
+    Entry {
+        op: u16,
+        content: u8,
+        step_ms: i64,
+        retention: usize,
+    },
+    /// An entry of Op id `op` proposed when its record expires under the `retention`th of
+    /// [`RETENTIONS`], or 1 ms before: the boundary.
+    Edge {
+        op: u16,
+        content: u8,
+        before: bool,
+        retention: usize,
+    },
     /// A committed entry without a Batch: a Membership change or a blank one.
     NoBatch { membership: bool },
     /// Replica `which`'s clock jumps by `by_ms` and its maintenance runs: a sweep, if one is due.
@@ -217,12 +245,21 @@ const CUT_AT: [OpKind; 4] = [
     OpKind::Rename,
 ];
 
+/// The retention periods entries carry: mostly an hour, at times half or three times that, so a
+/// longer one follows a sweep or a compaction under a shorter one.
+const RETENTIONS: [u64; 4] = [
+    RETENTION_MS,
+    RETENTION_MS,
+    RETENTION_MS / 2,
+    3 * RETENTION_MS,
+];
+
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        10 => (0..5u16, 0..3u8, -2 * HOUR_MS..2 * HOUR_MS)
-            .prop_map(|(op, content, step_ms)| Step::Entry { op, content, step_ms }),
-        2 => (0..5u16, 0..3u8, any::<bool>())
-            .prop_map(|(op, content, before)| Step::Edge { op, content, before }),
+        10 => (0..5u16, 0..3u8, -2 * HOUR_MS..2 * HOUR_MS, 0..RETENTIONS.len())
+            .prop_map(|(op, content, step_ms, retention)| Step::Entry { op, content, step_ms, retention }),
+        2 => (0..5u16, 0..3u8, any::<bool>(), 0..RETENTIONS.len())
+            .prop_map(|(op, content, before, retention)| Step::Edge { op, content, before, retention }),
         2 => any::<bool>().prop_map(|membership| Step::NoBatch { membership }),
         2 => (0..2usize, -10 * HOUR_MS..10 * HOUR_MS)
             .prop_map(|(which, by_ms)| Step::Clock { which, by_ms }),
@@ -285,17 +322,21 @@ impl Replica {
         // A test without a log gives the changes itself.
         if !r.membership_known && !log.is_empty() {
             let (from, to) = (r.cut.map_or(0, |c| c.index), r.position.unwrap().index);
-            let change = log[from as usize..to as usize]
-                .iter()
-                .rev()
-                .find_map(|(d, _)| match d {
-                    Delivered::NoBatch(entry, Some(m)) => Some(MembershipRecord {
-                        entry: *entry,
-                        encoded: m.clone(),
-                    }),
+            let between = &log[from as usize..to as usize];
+            let change = between.iter().rev().find_map(|(d, _)| match d {
+                Delivered::NoBatch(entry, Some(m)) => Some(MembershipRecord {
+                    entry: *entry,
+                    encoded: m.clone(),
+                }),
+                _ => None,
+            });
+            let batches: Vec<_> = (between.iter())
+                .filter_map(|(d, _)| match d {
+                    Delivered::Batch(c) => Some((c.proposed_at_ms, c.op_id_retention_ms)),
                     _ => None,
-                });
-            self.shard().recovered(change);
+                })
+                .collect();
+            self.shard().recovered(change, &batches);
         }
     }
 
@@ -397,18 +438,20 @@ proptest! {
         let mut proposed = start;
         for step in steps {
             let next = match step {
-                Step::Entry { op, content, step_ms } => {
-                    Some((op, content, proposed.saturating_add_signed(step_ms)))
+                Step::Entry { op, content, step_ms, retention } => {
+                    Some((op, content, proposed.saturating_add_signed(step_ms), RETENTIONS[retention]))
                 }
-                Step::Edge { op, content, before } => (model.ops.get(&op))
-                    .map(|&(_, _, t)| (op, content, t + RETENTION_MS - before as u64)),
+                Step::Edge { op, content, before, retention } => {
+                    let r = RETENTIONS[retention];
+                    (model.ops.get(&op)).map(|&(_, _, t)| (op, content, t + r - before as u64, r))
+                }
                 _ => None,
             };
             let index = log.len() as u64 + 1;
-            if let Some((op, content, at)) = next {
+            if let Some((op, content, at, retention)) = next {
                 proposed = at;
-                let c = committed(replicas[0].shard(), index, at, op, content);
-                log.push((Delivered::Batch(c), model.apply(op, content, at)));
+                let c = committed_under(replicas[0].shard(), index, at, op, content, retention);
+                log.push((Delivered::Batch(c), model.apply(op, content, at, retention)));
                 // Replica 0 is handed each entry as it comes; Replica 1 runs of them, before
                 // any other step.
                 replicas[0].catch_up(&log)?;
@@ -719,7 +762,13 @@ fn dead(shard: &Shard, index: u64, at: u64, op: &str, retention_ms: u64) -> Comm
         entry: entry(index),
         proposed_at_ms: at,
         op_id_retention_ms: retention_ms,
-        batch: (shard.prepare_replicated(op.as_bytes().to_vec(), vec![delete("never-written")]))
+        batch: shard
+            .prepare_replicated(
+                op.as_bytes().to_vec(),
+                vec![delete("never-written")],
+                at,
+                retention_ms,
+            )
             .unwrap(),
     }
 }
@@ -796,8 +845,13 @@ fn compaction_drops_a_batch_only_once_the_durable_checkpoint_covers_it_expired()
     power_cut(&mut r, true);
     assert_eq!(r.shard().applied().unwrap().entry, Some(entry(3)));
 
-    // Covered by the durable Replication checkpoint and expired at its time, both go.
-    r.shard().recovered(None);
+    // Covered by the durable Replication checkpoint and expired at its time, both go: the group
+    // gives the entries past the cut, whose times expire them.
+    let past_cut = [
+        (t0 + 1, RETENTION_MS),
+        (t0 + RETENTION_MS + 5, RETENTION_MS),
+    ];
+    r.shard().recovered(None, &past_cut);
     publish(r.shard());
     compact_all(&r);
     assert_eq!(commits(r.shard()), [Some(entry(3))]);
@@ -890,6 +944,221 @@ fn lose_only_the_operation_entries(h: &Harness) {
     db.persist(fjall::PersistMode::SyncAll).unwrap();
 }
 
+/// Each Replica's outcome of `c`.
+fn outcomes(replicas: &[Replica], c: &CommittedBatch) -> Vec<Outcome> {
+    let each = replicas
+        .iter()
+        .map(|r| outcome(apply(r.shard(), c).map(Some)));
+    each.collect::<Result<_, _>>().unwrap()
+}
+
+/// The review of thoth-ng-5eyq.5's case. Entries under an hour expire op-1; one Replica sweeps
+/// it, compacts its Batch away and rebuilds its directories without it, the other keeps it all.
+/// Then an entry carrying three hours sends op-1 again, an hour and a half old: expired for an
+/// earlier entry, it is expired for this one too, and both Replicas write it anew (RS1). The
+/// other way, op-9, which no entry expired, is kept by the sweep and found by a longer retention
+/// alike.
+#[test]
+fn a_longer_retention_after_a_sweep_or_compaction_under_a_shorter_one_finds_every_replica_alike() {
+    let mut replicas = [
+        Replica::new(1_000),
+        Replica::new(1_000 + 7 * HOUR_MS as u64),
+    ];
+    let t0 = 1_700_000_000_000u64;
+    let (hour, minute) = (RETENTION_MS, RETENTION_MS / 60);
+    let s = replicas[0].shard();
+    let first = [
+        dead(s, 1, t0, "op-1", hour),
+        // Seventy-two minutes on, under an hour: op-1 expires.
+        committed_under(s, 2, t0 + 72 * minute, 2, 0, hour),
+    ];
+    for c in &first {
+        let got = outcomes(&replicas, c);
+        assert!(matches!(got[0], Outcome::New(_)) && got[0] == got[1]);
+    }
+    // Replica 0 removes op-1 wherever it is: the sweep, compaction, the rebuild after a power cut.
+    let r = &mut replicas[0];
+    publish(r.shard());
+    r.h.clock.advance(Duration::from_secs(1));
+    maintained(r.shard());
+    compact_all(r);
+    assert!(
+        !commits(r.shard()).contains(&Some(entry(1))),
+        "compacted away"
+    );
+    power_cut(r, true);
+    let s = replicas[0].shard();
+    let again = dead(s, 3, t0 + 90 * minute, "op-1", 3 * hour);
+    let got = outcomes(&replicas, &again);
+    assert!(matches!(got[0], Outcome::New(_)), "{got:?}");
+    assert_eq!(
+        got[0], got[1],
+        "op-1 decided alike, removed on Replica 0 alone"
+    );
+
+    // op-9 under an hour; the sweep, at a durable time it has not reached, keeps it; three hours
+    // carried ninety minutes on find it alike.
+    let op_9 = committed_under(s, 4, t0 + 100 * minute, 9, 0, hour);
+    let new = outcomes(&replicas, &op_9);
+    let r = &mut replicas[0];
+    publish(r.shard());
+    r.h.clock.advance(Duration::from_secs(1));
+    maintained(r.shard());
+    let s = replicas[0].shard();
+    let again = committed_under(s, 5, t0 + 190 * minute, 9, 0, 3 * hour);
+    let got = outcomes(&replicas, &again);
+    let Outcome::New(ack) = new[0] else {
+        panic!("{new:?}")
+    };
+    assert_eq!(got, [Outcome::Duplicate(ack), Outcome::Duplicate(ack)]);
+}
+
+/// A power cut past the durable Replication checkpoint: the reopen learns the time and
+/// retention of the entries between from its group (`Shard::recovered`), which no BatchCommit
+/// records, so an Op id one of them expired stays expired for a later entry that carries a
+/// longer retention, as on a Replica that never stopped (RS1, RS4).
+#[test]
+fn a_reopen_past_its_checkpoint_expires_what_the_entries_between_expired() {
+    let mut replicas = [
+        Replica::new(1_000),
+        Replica::new(1_000 + 7 * HOUR_MS as u64),
+    ];
+    let t0 = 1_700_000_000_000u64;
+    let (hour, minute) = (RETENTION_MS, RETENTION_MS / 60);
+    let s = replicas[0].shard();
+    let mut log = Vec::new();
+    for (i, (at, op)) in [(t0, 1), (t0 + 72 * minute, 2)].into_iter().enumerate() {
+        let c = committed_under(s, i as u64 + 1, at, op, 0, hour);
+        let got = outcomes(&replicas, &c);
+        log.push((Delivered::Batch(c), got[0].clone()));
+        if i == 0 {
+            publish(replicas[0].shard());
+        }
+    }
+    replicas[0].reopen(true, false, &log);
+    let r = replicas[0].shard().reopened().unwrap();
+    assert_eq!((r.cut, r.position), (Some(entry(1)), Some(entry(2))));
+    let s = replicas[0].shard();
+    let again = committed_under(s, 3, t0 + 80 * minute, 1, 0, 3 * hour);
+    let got = outcomes(&replicas, &again);
+    assert!(matches!(got[0], Outcome::New(_)), "{got:?}");
+    assert_eq!(got[0], got[1]);
+    assert_eq!(records(replicas[0].shard()), records(replicas[1].shard()));
+}
+
+/// An idle Shard: no entry, so no logical time passes, whatever the Nodes' clocks do. Ten days on
+/// by both Replicas' clocks, one swept, the other swept, compacted and with its Operation
+/// directory rebuilt, both still answer op-1 sent again inside its retention with its Batch; once
+/// the next entry brings a time past it, both write it anew, alike (RS1, RS4).
+#[test]
+fn an_idle_shard_keeps_its_op_ids_until_the_next_entry_then_every_replica_expires_them_alike() {
+    let mut replicas = [
+        Replica::new(1_000),
+        Replica::new(1_000 + 7 * HOUR_MS as u64),
+    ];
+    let t0 = 10_000;
+    // A Batch compaction drops whole once its Op id expires.
+    let first = dead(replicas[0].shard(), 1, t0, "op-1", RETENTION_MS);
+    let new = outcomes(&replicas, &first);
+    for (i, r) in replicas.iter_mut().enumerate() {
+        publish(r.shard());
+        r.h.clock
+            .advance(Duration::from_millis(10 * 24 * HOUR_MS as u64));
+        maintained(r.shard());
+        if i == 1 {
+            compact_all(r);
+            assert_eq!(commits(r.shard()), [Some(entry(1))], "kept by compaction");
+            r.shard = None;
+            lose_only_the_operation_entries(&r.h);
+            r.reopen(false, false, &[]);
+        }
+    }
+    let s = replicas[0].shard();
+    let Outcome::New(ack) = new[0] else {
+        panic!("{new:?}")
+    };
+    let retry = dead(s, 2, t0 + RETENTION_MS - 1, "op-1", RETENTION_MS);
+    assert_eq!(
+        outcomes(&replicas, &retry),
+        [Outcome::Duplicate(ack), Outcome::Duplicate(ack)]
+    );
+    // The next entry brings a time past op-1's retention.
+    let moved = outcomes(&replicas, &committed(s, 3, t0 + RETENTION_MS + 1, 2, 0));
+    assert_eq!(moved[0], moved[1]);
+    let again = outcomes(
+        &replicas,
+        &dead(s, 4, t0 + RETENTION_MS + 2, "op-1", RETENTION_MS),
+    );
+    assert!(matches!(again[0], Outcome::New(_)), "{again:?}");
+    assert_eq!(again[0], again[1]);
+}
+
+/// `delete_job_submitted` on a Shard with a Replication group reads the job's Op id as an entry
+/// would: unless expired at its Applied position, never by this Node's clock.
+#[test]
+fn a_delete_job_is_submitted_by_replicated_time_not_this_nodes_clock() {
+    use thoth_engine::visibility::delete_job_submitted;
+    let r = Replica::new(1_000);
+    let s = r.shard();
+    let t0 = 2_000;
+    let mut job = committed(s, 1, t0, 1, 0);
+    job.batch.op_id = [thoth_engine::log::RESERVED_OP_ID_PREFIX, b"delete-job-7"].concat();
+    apply(s, &job).unwrap();
+    r.h.clock
+        .advance(Duration::from_millis(10 * 24 * HOUR_MS as u64));
+    assert!(delete_job_submitted(s, 7).unwrap());
+    apply(s, &committed(s, 2, t0 + RETENTION_MS, 2, 0)).unwrap();
+    assert!(!delete_job_submitted(s, 7).unwrap());
+}
+
+/// A retry of a Batch committed before a vector registration is proposed after it, its Op id
+/// looked up past the vector check, and its apply answers it its Ack (SC7); a new Op id with the
+/// same vector is refused before it is proposed, and so is the retry where it would be applied
+/// past its retention.
+#[test]
+fn a_retry_of_a_batch_committed_before_a_vector_registration_is_answered_its_ack() {
+    use thoth_engine::search::IndexDefinition;
+    use thoth_format::{InlineVector, Metric};
+    const DENSE: u16 = 100;
+    let r = Replica::new(1_000);
+    let s = r.shard();
+    let vectored = |pk: &str| {
+        let mut m = put(pk, b"v");
+        if let RecordBody::Put(p) = &mut m {
+            p.vectors = vec![InlineVector::f32(DENSE, vec![1.0; 3])];
+        }
+        vec![m]
+    };
+    let batch = |op: &str, pk, at| s.prepare_replicated(op.into(), vectored(pk), at, RETENTION_MS);
+    let first = CommittedBatch {
+        entry: entry(1),
+        proposed_at_ms: 10_000,
+        op_id_retention_ms: RETENTION_MS,
+        batch: batch("op-retry", "k", 10_000).unwrap(),
+    };
+    let ack = apply(s, &first).unwrap().ack;
+    s.add_index(IndexDefinition::vector(DENSE, 4, Metric::L2))
+        .unwrap();
+    let retry = CommittedBatch {
+        entry: entry(2),
+        proposed_at_ms: 20_000,
+        batch: batch("op-retry", "k", 20_000).unwrap(),
+        ..first
+    };
+    let got = apply(s, &retry).unwrap();
+    assert_eq!(got, Appended { ack, deduped: true });
+    for (op, pk, at) in [
+        ("op-new", "j", 20_000),
+        ("op-retry", "k", 10_000 + RETENTION_MS),
+    ] {
+        let refused = batch(op, pk, at);
+        assert!(
+            matches!(refused, Err(AppendError::InvalidVector { .. })),
+            "{op}: {refused:?}"
+        );
+    }
+}
+
 /// Every Batch of a range compacted away, the last one too, its Op ids expired at the durable
 /// Replication checkpoint's time: after a power cut, the reopen still establishes the Applied
 /// position, from the Replication checkpoint, and the next entry takes the next Seq.
@@ -951,7 +1220,7 @@ fn entries_without_a_batch_move_the_checkpoint_and_a_power_cut_reopens_past_them
     publish(r.shard());
     assert_eq!(r.shard().durable_checkpoint().unwrap().entry, None);
     // No change between the cut and the last Batch: the group delivers the rest again.
-    r.shard().recovered(None);
+    r.shard().recovered(None, &[]);
     let s = r.shard();
     assert_eq!(s.replication_checkpoint().unwrap().membership, None);
     block_on(s.apply_without_batch(entry(2), Some(change.encoded.clone()))).unwrap();
@@ -1041,12 +1310,12 @@ fn a_checkpoint_the_canonical_log_disagrees_with_or_damaged_is_refused_by_name()
     let why = refusal(&r.h);
     assert!(why.contains("does not decode"), "{why}");
     let other_rules = ReplicationCheckpoint {
-        policy_version: 2,
+        policy_version: thoth_engine::manifest::REPLICATION_POLICY_VERSION + 1,
         ..checkpoint
     };
     set_checkpoint(&r.h, other_rules.encode());
     let why = refusal(&r.h);
-    assert!(why.contains("policy version 2"), "{why}");
+    assert!(why.contains("policy version 3"), "{why}");
 }
 
 /// A Shard with a Replication group whose manifest a build before Replication checkpoints wrote,
@@ -1069,7 +1338,7 @@ fn a_shard_whose_manifest_an_earlier_build_wrote_reopens_after_it_publishes() {
     r.reopen(false, false, &[]);
     let s = r.shard();
     assert_eq!(s.applied().unwrap().entry, Some(entry(1)));
-    s.recovered(None);
+    s.recovered(None, &[]);
     apply(s, &committed(s, 2, 20_000, 2, 0)).unwrap();
     compact_all(&r);
     let policy = r.shard().durable_checkpoint().unwrap().policy_version;

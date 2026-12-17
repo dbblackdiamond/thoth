@@ -21,9 +21,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use thoth_format::ReplicationCheckpoint;
 
 /// The version of the rules a Replica of a Shard with a Replication group applies each entry by
-/// (INVARIANTS.md RS1, RS4): the logical time, an Op id looked up at its entry's time under the
-/// retention the entry carries, and Op ids removed at the durable Replication checkpoint's time.
-pub const REPLICATION_POLICY_VERSION: u32 = 1;
+/// (INVARIANTS.md RS1, RS4): the logical time; an Op id live for an entry only if committed after
+/// the time through which Op ids are expired, the highest of each Batch entry's time less the
+/// retention it carried, so one expired for an entry stays expired for every later one; and Op
+/// ids removed only once expired at the durable Replication checkpoint. Version 1 judged each
+/// entry under its own retention alone.
+pub const REPLICATION_POLICY_VERSION: u32 = 2;
 
 /// The Replication checkpoint of a Shard with nothing applied yet, under this build's rules: a
 /// new Shard's, and the start of one whose manifest a build before Replication checkpoints wrote.

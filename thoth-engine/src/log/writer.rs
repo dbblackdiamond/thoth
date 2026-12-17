@@ -384,10 +384,13 @@ impl Writer {
 
     /// Applies committed entries of a Shard with a Replication group, in their order (RS1). Each
     /// entry's Op id is decided at the logical time it brings, the higher of its proposed time
-    /// and the last entry's, under the retention period it carries: against the Batches this
-    /// group writes first, then the Operation directory. The new Batches are written as one
-    /// group, stamped from the next Seq; then the live Replication checkpoint moves past every
-    /// entry, and every entry is answered. An entry without a Batch moves it alone (RS4).
+    /// and the last entry's: live only if committed after the time Op ids are expired through,
+    /// which that time less the retention period the entry carries raises and nothing lowers, so
+    /// an Op id expired for one entry is expired for every later one, whatever retention that one
+    /// carries; against the Batches this group writes first, then the Operation directory. The
+    /// new Batches are written as one group, stamped from the next Seq; then the live Replication
+    /// checkpoint moves past every entry, and every entry is answered. An entry without a Batch
+    /// moves it alone (RS4).
     fn apply_group(&mut self, applies: Vec<Apply>) {
         enum Decided {
             /// The `i`th Batch this group writes; `deduped` when an earlier entry wrote it.
@@ -447,13 +450,15 @@ impl Writer {
             };
             let at = proposed_at_ms.max(position.logical_time_ms);
             position.logical_time_ms = at;
-            position.op_id_retention_ms = Some(retention_ms);
+            let through = (position.op_ids_expired_through_ms)
+                .max(super::ops::expired_through(at, retention_ms));
+            position.op_ids_expired_through_ms = through;
             let hash = prepared.payload_hash;
             let earlier = (written.get(&prepared.op_id))
-                .filter(|&&(_, _, t)| !super::ops::expired(t, at, retention_ms));
+                .filter(|&&(_, _, t)| !super::ops::expired_by(t, through));
             let found = match earlier {
                 Some(&(h, i, _)) => Ok(Some((h, Err(i)))),
-                None => (self.shared.ops.lookup_at(&prepared.op_id, at, retention_ms))
+                None => (self.shared.ops.lookup_at(&prepared.op_id, through))
                     .map(|r| r.map(|r| (r.payload_hash, Ok(r.ack)))),
             };
             decided.push(match found {
@@ -794,21 +799,22 @@ impl Writer {
         }
         let due =
             now.saturating_sub(self.last_sweep) >= log.op_id_sweep_interval.as_millis() as u64;
-        // A Shard with a Replication group expires its Op ids at its durable Replication
-        // checkpoint's logical time, under the retention it carries, none before an entry (RS4): a
-        // reopen applies again every entry after that Replication checkpoint, each at a time no
-        // earlier, so a duplicate among them still finds its Op id (spec/recovery). shortcut: under
-        // the Replication checkpoint's one retention period, see `Shared::durable_expiry`
-        // (thoth-ng-5eyq.7).
+        // A Shard with a Replication group sweeps only Op ids expired at its durable Replication
+        // checkpoint, none before an entry expired one (RS4): a reopen applies again every entry
+        // after that Replication checkpoint, and each finds expired what it expired, so a
+        // duplicate among them still finds its Op id (spec/recovery).
         let expiry = match self.shared.applied() {
-            None => Some((now, self.shared.ops.retention_ms())),
-            Some(_) => self.shared.durable_expiry(),
+            None => Some(super::ops::expired_through(
+                now,
+                self.shared.ops.retention_ms(),
+            )),
+            Some(_) => self.shared.durable_expiry().map(Some),
         };
-        if let Some((at, retention)) = expiry.filter(|_| self.sweep_pending || due) {
+        if let Some(through) = expiry.filter(|_| self.sweep_pending || due) {
             // One bounded batch per tick, so a large expiry backlog never stalls a group commit.
             let limit = log.op_id_sweep_batch_entries as usize;
             self.shared.engine.wait_for_room()?;
-            let (swept, examined) = self.shared.ops.sweep(at, retention, limit)?;
+            let (swept, examined) = self.shared.ops.sweep(through, limit)?;
             self.shared.engine.note_batch();
             self.metrics.ops_swept.increment(swept as u64);
             if examined > 0 {

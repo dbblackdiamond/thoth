@@ -143,9 +143,10 @@ pub struct Reopened {
     pub cut: Option<EntryId>,
     /// The Applied position: the entry of the last Batch past the cut, or the cut's when none.
     pub position: Option<EntryId>,
-    /// Whether the Membership is known through `position`: none lies between it and `cut`, or
-    /// the Replication WAL gave the changes there ([`Shard::recovered`]). Until then no manifest
-    /// publishes the live Replication checkpoint, whose Membership may be older.
+    /// Whether the Membership, and the time Op ids are expired through, are known through
+    /// `position`: no entry lies between it and `cut`, or the Replication WAL gave those there
+    /// ([`Shard::recovered`]). Until then no manifest publishes the live Replication checkpoint,
+    /// whose Membership may be older and which expires Op ids through the cut's time.
     pub membership_known: bool,
 }
 
@@ -435,29 +436,19 @@ impl Shared {
     }
 
     /// The Replication checkpoint of the committed manifest: what a power cut now would reopen
-    /// from. Sweeps, compaction of expired Batch metadata and a rebuild's skipped Packs judge
-    /// expiry at its logical time, never the live one (RS4, `spec/recovery`); `None` without a
-    /// group, or before any entry carried a retention period.
+    /// from. Sweeps, compaction of expired Batch metadata and a rebuild's skipped Packs remove
+    /// only Op ids expired at it, never at the live one (RS4, `spec/recovery`); `None` without a
+    /// group.
     pub(crate) fn durable_checkpoint(&self) -> Option<ReplicationCheckpoint> {
         let m = self.manifests.current()?;
         m.replication_checkpoint().ok().flatten()
     }
 
-    /// The logical time and retention period at which a Shard with a Replication group may
-    /// remove an Op id: its durable Replication checkpoint's, `None` until an entry carried a
-    /// retention period (RS4).
-    ///
-    /// shortcut: one retention period judges every expiry, the one the Replication checkpoint
-    /// carries (the last Batch entry's before it; after a reopen, the cut's, as a BatchCommit
-    /// records none), though each entry carries its own: the sweep, compaction's drop of a Batch's
-    /// metadata and a rebuild's Pack skip all use it. Safe while every entry carries the same
-    /// period, as spec/recovery holds it; with a longer one on a later entry, a record removed here
-    /// would still be live under it, one Replica would write a Batch anew and another answer a
-    /// duplicate (RS1). Lift with Op id expiry at every site (thoth-ng-5eyq.7), keeping the rule:
-    /// never remove a record a later entry's retention could still need.
-    pub(crate) fn durable_expiry(&self) -> Option<(u64, u64)> {
-        let c = self.durable_checkpoint()?;
-        c.op_id_retention_ms.map(|r| (c.logical_time_ms, r))
+    /// The time through which a Shard with a Replication group may remove Op ids: its durable
+    /// Replication checkpoint's, `None` until an entry expired one (RS4). Every later entry,
+    /// whatever retention it carries, finds them expired too (RS1), so none needs one removed.
+    pub(crate) fn durable_expiry(&self) -> Option<u64> {
+        self.durable_checkpoint()?.op_ids_expired_through_ms
     }
 
     /// Refuses an append on a Replica that is not its Shard's Primary Replica (CL7), and on a
@@ -1260,12 +1251,15 @@ impl Shard {
             applied: Arc::default(),
         });
         // A Shard with a Replication group skips a Pack only if expired at its durable Replication
-        // checkpoint's time, never by this Node's clock (RS4). shortcut: under the Replication
-        // checkpoint's one retention period, see `Shared::durable_expiry` (thoth-ng-5eyq.7).
+        // checkpoint, never by this Node's clock (RS4).
+        //
+        // shortcut: no Shard snapshot is restored yet; one (thoth-ng-5eyq.8) installs its
+        // Replication checkpoint as this cut, so its rebuild expires Op ids as the Replica that
+        // exported it did: hook it in here.
         let expiry = match &cut {
-            Some(c) => c.op_id_retention_ms.map(|r| (c.logical_time_ms, r)),
+            Some(c) => c.op_ids_expired_through_ms,
             None if replicated => None,
-            None => Some((shared.clock.now_ms(), shared.ops.retention_ms())),
+            None => ops::expired_through(shared.clock.now_ms(), shared.ops.retention_ms()),
         };
         ops::catch_up(
             &shared,
@@ -1405,13 +1399,17 @@ impl Shard {
     }
 
     /// Whether the Operation directory remembers the engine's own Batch `name` (as
-    /// [`Self::append_engine_batch`] names it) as committed and inside the retention window.
+    /// [`Self::append_engine_batch`] names it) as committed and inside the retention window: by
+    /// this Node's clock, or on a Shard with a Replication group, unless expired at its Applied
+    /// position (RS1).
     pub(crate) fn engine_batch_recorded(&self, name: &str) -> Result<bool, LogError> {
         let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
-        Ok(self
-            .shared
-            .ops
-            .recorded(&op_id, self.shared.clock.now_ms())?)
+        let shared = &self.shared;
+        let through = match shared.live_checkpoint() {
+            Some(c) => c.op_ids_expired_through_ms,
+            None => ops::expired_through(shared.clock.now_ms(), shared.ops.retention_ms()),
+        };
+        Ok(shared.ops.lookup_at(&op_id, through)?.is_some())
     }
 
     /// The state and writer the visibility worker steps on.
@@ -1528,41 +1526,58 @@ impl Shard {
     }
 
     /// Encodes a Batch for this Shard's Replication group, checked as [`Self::append_batch`]
-    /// checks it: what its Primary Replica proposes, and every Replica applies
-    /// ([`Self::apply_committed`]).
+    /// checks it: what its Primary Replica proposes at `proposed_at_ms` under
+    /// `op_id_retention_ms`, and every Replica applies ([`Self::apply_committed`]).
     ///
-    /// shortcut: a vector the registered definitions refuse is refused here, before the Op id
-    /// is looked up, so a retry of a Batch committed before that registration is refused, not
-    /// answered with its Ack; look the Op id up first, which needs the Engine to separate the
-    /// lookup from the checks (thoth-ng-5eyq.7, with the Op id's other sites).
+    /// A vector the registered definitions refuse (SC7) is refused only if its Op id is not
+    /// live where the entry would be applied now, past this Replica's Applied position at the
+    /// time it proposes: a retry of a Batch committed before that registration is proposed, and
+    /// its apply answers it that Batch's Ack, or a conflict. The apply decides, here as for every
+    /// Op id: one it finds expired, past entries this Replica had not applied, is written anew,
+    /// vector and all, as a Batch committed just before the registration is (SC7).
     pub fn prepare_replicated(
         &self,
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
+        proposed_at_ms: u64,
+        op_id_retention_ms: u64,
     ) -> Result<ReplicatedBatch, AppendError> {
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
             return Err(AppendError::ReservedOpId);
         }
-        let rules = (self.shared.manifests.current())
+        let shared = &self.shared;
+        let rules = (shared.manifests.current())
             .map(|m| m.schema.vector_rules())
             .unwrap_or_default();
         let prepared = prepare(op_id, mutations, true, &rules)?;
-        match prepared.refused {
-            Some(e) => Err(e),
-            None => Ok(ReplicatedBatch {
-                op_id: prepared.op_id,
-                frames: prepared.frames,
-            }),
+        if let Some(e) = prepared.refused {
+            let Some(c) = shared.live_checkpoint() else {
+                return Err(e);
+            };
+            let at = proposed_at_ms.max(c.logical_time_ms);
+            let through =
+                (c.op_ids_expired_through_ms).max(ops::expired_through(at, op_id_retention_ms));
+            let failed = |e| AppendError::Failed(Arc::new(LogError::OpDirectory(e)));
+            if (shared.ops.lookup_at(&prepared.op_id, through))
+                .map_err(failed)?
+                .is_none()
+            {
+                return Err(e);
+            }
         }
+        Ok(ReplicatedBatch {
+            op_id: prepared.op_id,
+            frames: prepared.frames,
+        })
     }
 
     /// Applies a committed entry's Batch on a Shard with a Replication group, in the order of
-    /// the group's history (INVARIANTS.md RS1). The writer decides its Op id against the
-    /// replicated logical time, the higher of the entry's proposed time and the last entry's,
-    /// and the retention period the entry carries, never this Node's clock or configuration:
-    /// a new Batch takes the next Seqs and that time as its commit time, a duplicate of one
-    /// inside retention returns its outcome ([`Appended::deduped`]) and takes no Seq, and the
-    /// Op id with other content is [`AppendError::OpIdConflict`]. An entry at or below the last
+    /// the group's history (INVARIANTS.md RS1). The writer decides its Op id at the replicated
+    /// logical time, the higher of the entry's proposed time and the last entry's, never this
+    /// Node's clock or configuration: live unless expired for this entry or an earlier one, each
+    /// under the retention period it carries. A new Batch takes the next Seqs and that time as
+    /// its commit time, a duplicate of a live one returns its outcome ([`Appended::deduped`])
+    /// and takes no Seq, and the Op id with other content is [`AppendError::OpIdConflict`]. An entry at or below the last
     /// applied is [`AppendError::EntryApplied`]. Resolves once the Batch is durable and its
     /// directories are published.
     ///
@@ -1676,11 +1691,15 @@ impl Shard {
         live(&self.shared.applied).as_ref().map(|l| l.reopened)
     }
 
-    /// The Replication group's word, from its Replication WAL, on the Membership changes between
-    /// the open's cut and its Applied position ([`Self::reopened`]): `change`, the last of them,
-    /// or none. The Membership is then known, and the next manifest publishes the live
+    /// The Replication group's word, from its Replication WAL, on the entries between the open's
+    /// cut and its Applied position ([`Self::reopened`]): `change`, the last Membership change
+    /// among them, or none; and `batches`, the proposed time and Op id retention period of each
+    /// that carries a Batch, in order, which no BatchCommit records. The Membership and the time
+    /// Op ids are expired through are then known, and the next manifest publishes the live
     /// Replication checkpoint (RS4).
-    pub fn recovered(&self, change: Option<MembershipRecord>) {
+    pub fn recovered(&self, change: Option<MembershipRecord>, batches: &[(u64, u64)]) {
+        // Nothing is published until this returns: the durable Replication checkpoint is the cut.
+        let cut = self.shared.durable_checkpoint().unwrap_or_default();
         let mut l = live(&self.shared.applied);
         let Some(l) = l.as_mut() else { return };
         if let Some(change) = change.filter(|c| Some(c.entry) <= l.checkpoint.entry) {
@@ -1689,6 +1708,13 @@ impl Shard {
                 l.checkpoint.membership = Some(change);
             }
         }
+        let (mut at, mut through) = (cut.logical_time_ms, cut.op_ids_expired_through_ms);
+        for &(proposed_at_ms, retention_ms) in batches {
+            at = at.max(proposed_at_ms);
+            through = through.max(ops::expired_through(at, retention_ms));
+        }
+        let c = &mut l.checkpoint;
+        c.op_ids_expired_through_ms = c.op_ids_expired_through_ms.max(through);
         l.reopened.membership_known = true;
     }
 
@@ -2117,8 +2143,8 @@ fn applied_at_open(
     cut: &ReplicationCheckpoint,
 ) -> Result<ReplicationCheckpoint, LogError> {
     let end = shared.committed().seq;
-    // shortcut: the cut's retention period stays, a BatchCommit recording none of its own; see
-    // `Shared::durable_expiry` (thoth-ng-5eyq.7).
+    // The cut's time Op ids are expired through stays until the group gives the entries past it
+    // (`Shard::recovered`): a BatchCommit records no retention period.
     let mut at = cut.clone();
     at.seq = end;
     if end == cut.seq {

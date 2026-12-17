@@ -3,18 +3,20 @@
 //! records of applied progress"; INVARIANTS.md RS4).
 //!
 //! Layout, little-endian: `version u16 | flags u8 | shard_incarnation u64 | entry (term u64,
-//! index u64) | seq u64 | logical_time_ms u64 | op_id_retention_ms u64 | policy_version u32 |
-//! membership (term u64, index u64, len u32, bytes) | crc32c u32`, the CRC over everything
-//! before it. `flags` says which of `entry`, `op_id_retention_ms` and `membership` are present;
-//! an absent one is written as zeros, its bytes too. A later version is refused, never read.
+//! index u64) | seq u64 | logical_time_ms u64 | op_ids_expired_through_ms u64 | policy_version
+//! u32 | membership (term u64, index u64, len u32, bytes) | crc32c u32`, the CRC over everything
+//! before it. `flags` says which of `entry`, `op_ids_expired_through_ms` and `membership` are
+//! present; an absent one is written as zeros, its bytes too. Any other version is refused, never
+//! read: version 1 held the last Batch entry's retention period where version 2 holds
+//! `op_ids_expired_through_ms`.
 use crate::codec::{check_crc, Reader};
 use crate::{EntryId, FormatError};
 
 /// The encoding's version.
-pub const REPLICATION_CHECKPOINT_VERSION: u16 = 1;
+pub const REPLICATION_CHECKPOINT_VERSION: u16 = 2;
 
 const ENTRY: u8 = 1;
-const RETENTION: u8 = 2;
+const EXPIRED: u8 = 2;
 const MEMBERSHIP: u8 = 4;
 
 /// The Membership a Replica holds, with the entry that made it: its encoding is the Replication
@@ -43,9 +45,10 @@ pub struct ReplicationCheckpoint {
     pub seq: u64,
     /// The replicated logical time Op id expiry reads (INVARIANTS.md RS1).
     pub logical_time_ms: u64,
-    /// The Op id retention period the last entry that carried a Batch was proposed under; `None`
-    /// before one.
-    pub op_id_retention_ms: Option<u64>,
+    /// Every Op id committed at or before this logical time is expired for every later entry:
+    /// the highest of each Batch entry's logical time less the retention period it carried
+    /// (INVARIANTS.md RS1). `None` while no entry has expired one.
+    pub op_ids_expired_through_ms: Option<u64>,
     /// The version of the rules every Replica applies an entry by.
     pub policy_version: u32,
     /// The last Membership change applied; `None` before one.
@@ -58,7 +61,7 @@ impl ReplicationCheckpoint {
         out.extend_from_slice(&REPLICATION_CHECKPOINT_VERSION.to_le_bytes());
         let flag = |present: bool, flag: u8| if present { flag } else { 0 };
         let flags = flag(self.entry.is_some(), ENTRY)
-            | flag(self.op_id_retention_ms.is_some(), RETENTION)
+            | flag(self.op_ids_expired_through_ms.is_some(), EXPIRED)
             | flag(self.membership.is_some(), MEMBERSHIP);
         out.push(flags);
         out.extend_from_slice(&self.shard_incarnation.to_le_bytes());
@@ -73,7 +76,7 @@ impl ReplicationCheckpoint {
         entry(&mut out, self.entry);
         out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&self.logical_time_ms.to_le_bytes());
-        out.extend_from_slice(&self.op_id_retention_ms.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&self.op_ids_expired_through_ms.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&self.policy_version.to_le_bytes());
         entry(&mut out, self.membership.as_ref().map(|m| m.entry));
         let encoded = self.membership.as_ref().map_or(&[][..], |m| &m.encoded);
@@ -99,7 +102,7 @@ impl ReplicationCheckpoint {
             u32::from_le_bytes(buf[body_len..].try_into().unwrap()),
         )?;
         let flags = r.u8()?;
-        if flags & !(ENTRY | RETENTION | MEMBERSHIP) != 0 {
+        if flags & !(ENTRY | EXPIRED | MEMBERSHIP) != 0 {
             return Err(FormatError::Malformed(
                 "unknown Replication checkpoint flags",
             ));
@@ -112,7 +115,7 @@ impl ReplicationCheckpoint {
             })
         };
         let applied = entry()?;
-        let (seq, logical_time_ms, retention) = (r.u64()?, r.u64()?, r.u64()?);
+        let (seq, logical_time_ms, expired) = (r.u64()?, r.u64()?, r.u64()?);
         let policy_version = r.u32()?;
         let membership_entry = EntryId {
             primary_term: r.u64()?,
@@ -127,7 +130,7 @@ impl ReplicationCheckpoint {
             entry: present(ENTRY).then_some(applied),
             seq,
             logical_time_ms,
-            op_id_retention_ms: present(RETENTION).then_some(retention),
+            op_ids_expired_through_ms: present(EXPIRED).then_some(expired),
             policy_version,
             membership: present(MEMBERSHIP).then_some(MembershipRecord {
                 entry: membership_entry,
@@ -150,7 +153,7 @@ mod tests {
             }),
             seq: 1037,
             logical_time_ms: 1_700_000_000_000,
-            op_id_retention_ms: Some(3_600_000),
+            op_ids_expired_through_ms: Some(1_699_996_400_000),
             policy_version: 1,
             membership: Some(MembershipRecord {
                 entry: EntryId {
@@ -175,17 +178,20 @@ mod tests {
         }
     }
 
-    /// A version this build does not know is refused, not read; so is a flipped bit anywhere,
-    /// and a Replication checkpoint cut short.
+    /// A version this build does not know is refused, not read, and so is version 1, whose
+    /// retention period this version's slot would read as an expiry time; so is a flipped bit
+    /// anywhere, and a Replication checkpoint cut short.
     #[test]
-    fn a_later_version_a_damaged_byte_or_a_short_checkpoint_is_refused() {
+    fn another_version_a_damaged_byte_or_a_short_checkpoint_is_refused() {
         let bytes = sample().encode();
-        let mut later = bytes.clone();
-        later[0] = 2;
-        assert_eq!(
-            ReplicationCheckpoint::decode(&later),
-            Err(FormatError::UnsupportedVersion(2))
-        );
+        for version in [1, 3] {
+            let mut other = bytes.clone();
+            other[0] = version;
+            assert_eq!(
+                ReplicationCheckpoint::decode(&other),
+                Err(FormatError::UnsupportedVersion(version.into()))
+            );
+        }
         for at in 2..bytes.len() {
             let mut damaged = bytes.clone();
             damaged[at] ^= 0x10;

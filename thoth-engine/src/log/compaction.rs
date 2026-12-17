@@ -1160,17 +1160,15 @@ impl Compactor {
                             };
                             let committed_at_ms = commit.committed_at_ms;
                             // On a Shard with a Replication group, only a Batch the durable
-                            // Replication checkpoint covers, expired at its logical time: a reopen
+                            // Replication checkpoint covers, its Op id expired there: a reopen
                             // needs every Batch after it, and this Node's clock decides nothing
-                            // (RS4). shortcut: under the Replication checkpoint's one retention
-                            // period, see `Shared::durable_expiry` (thoth-ng-5eyq.7).
+                            // (RS4).
                             let expired = match &replicated {
                                 None => shared.ops.expired(committed_at_ms, now),
                                 Some(c) => {
-                                    let r = c.as_ref().and_then(|c| c.op_id_retention_ms);
-                                    let c = c.as_ref().filter(|c| frame.seq <= c.seq);
-                                    c.zip(r).is_some_and(|(c, r)| {
-                                        super::ops::expired(committed_at_ms, c.logical_time_ms, r)
+                                    (c.as_ref().filter(|c| frame.seq <= c.seq)).is_some_and(|c| {
+                                        let through = c.op_ids_expired_through_ms;
+                                        super::ops::expired_by(committed_at_ms, through)
                                     })
                                 }
                             };

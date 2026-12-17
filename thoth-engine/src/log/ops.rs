@@ -64,6 +64,17 @@ pub(crate) fn expired(committed_at: u64, now_ms: u64, retention_ms: u64) -> bool
     now_ms >= committed_at.saturating_add(retention_ms)
 }
 
+/// The time through which Op ids are expired at `now_ms` under `retention_ms`: one committed at
+/// or before it is; `None` when none is.
+pub(crate) fn expired_through(now_ms: u64, retention_ms: u64) -> Option<u64> {
+    now_ms.checked_sub(retention_ms)
+}
+
+/// Whether an Op id committed at `committed_at` is expired when Op ids are expired `through`.
+pub(crate) fn expired_by(committed_at: u64, through: Option<u64>) -> bool {
+    through.is_some_and(|t| committed_at <= t)
+}
+
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
@@ -90,16 +101,15 @@ impl OpDirectory {
     }
 
     fn lookup(&self, op_id: &[u8], now_ms: u64) -> Result<Option<Record>, fjall::Error> {
-        self.lookup_at(op_id, now_ms, self.retention_ms)
+        self.lookup_at(op_id, expired_through(now_ms, self.retention_ms))
     }
 
-    /// [`Self::lookup`] under `retention_ms`: a Shard with a Replication group passes its
-    /// replicated logical time and the retention period its entry carries (RS1).
+    /// `op_id`'s record unless expired: committed at or before `through`. A Shard with a
+    /// Replication group passes the time its Applied position expires Op ids through (RS1).
     pub(crate) fn lookup_at(
         &self,
         op_id: &[u8],
-        now_ms: u64,
-        retention_ms: u64,
+        through: Option<u64>,
     ) -> Result<Option<Record>, fjall::Error> {
         let Some(v) = self.ops.get(op_key(op_id))? else {
             return Ok(None);
@@ -113,12 +123,7 @@ impl OpDirectory {
             committed_at: u64_at(&v, 48),
         };
         // Expired on read; the sweep deletes it later.
-        Ok((!expired(record.committed_at, now_ms, retention_ms)).then_some(record))
-    }
-
-    /// Whether `op_id` is committed and inside the retention window at `now_ms`.
-    pub fn recorded(&self, op_id: &[u8], now_ms: u64) -> Result<bool, fjall::Error> {
-        Ok(self.lookup(op_id, now_ms)?.is_some())
+        Ok((!expired_by(record.committed_at, through)).then_some(record))
     }
 
     /// Whether an entry committed at `committed_at` is past retention at `now_ms`.
@@ -218,16 +223,15 @@ impl OpDirectory {
         }
     }
 
-    /// Deletes up to `limit` expired entries in one fjall batch. Returns `(deleted, examined)`;
-    /// `examined == limit` means more may remain. Runs on the writer thread, like `record`, so an
-    /// entry rewritten for a reused Op id is never deleted by a stale expiry key.
+    /// Deletes up to `limit` entries expired `through` in one fjall batch. Returns `(deleted,
+    /// examined)`; `examined == limit` means more may remain. Runs on the writer thread, like
+    /// `record`, so an entry rewritten for a reused Op id is never deleted by a stale expiry key.
     pub fn sweep(
         &self,
-        now_ms: u64,
-        retention_ms: u64,
+        through: Option<u64>,
         limit: usize,
     ) -> Result<(usize, usize), fjall::Error> {
-        let Some(cutoff) = now_ms.checked_sub(retention_ms) else {
+        let Some(cutoff) = through else {
             return Ok((0, 0));
         };
         let mut batch = self.db.batch();
@@ -277,16 +281,16 @@ impl OpDirectory {
 /// open.
 ///
 /// Each Op id entry keeps the commit time its BatchCommit logged, so a rebuild records what the
-/// live directory recorded. A Pack whose newest commit is past retention is not read, unless the
-/// PK directory still needs its Puts: its Op id entries would read as absent, like entries the
-/// sweep already deleted. `expiry` is the time and retention period that judge that: this
-/// Node's clock and the configured retention, or, on a Shard with a Replication group, its
-/// durable Replication checkpoint's, `None` before one carried a retention (RS4).
+/// live directory recorded. A Pack whose newest commit is expired is not read, unless the PK
+/// directory still needs its Puts: its Op id entries would read as absent, like entries the
+/// sweep already deleted. `expired_through` judges that: by this Node's clock under the
+/// configured retention, or, on a Shard with a Replication group, its durable Replication
+/// checkpoint's, `None` while none is expired (RS4).
 pub(crate) fn catch_up(
     shared: &Shared,
     origin_shard_id: u32,
     chunk: usize,
-    expiry: Option<(u64, u64)>,
+    expired_through: Option<u64>,
 ) -> Result<(), LogError> {
     let (ops, pk) = (&shared.ops, &shared.pk);
     let committed = shared.committed().seq;
@@ -347,10 +351,7 @@ pub(crate) fn catch_up(
         shared.replay(
             from + 1,
             u64::MAX,
-            |p| {
-                let expired = |(now, r)| expired(p.max_committed_at_ms, now, r);
-                p.last_seq <= pk_applied && expiry.is_some_and(expired)
-            },
+            |p| p.last_seq <= pk_applied && expired_by(p.max_committed_at_ms, expired_through),
             |r| match &r.body {
                 RecordBody::BatchStart(s) => {
                     start = Some((s.op_id.clone(), s.payload_hash, r.seq));
