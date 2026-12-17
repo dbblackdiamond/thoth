@@ -27,12 +27,14 @@
 //! - no Replica stopped, and none counts an entry in flight once caught up;
 //! - a get answered reads a committed Put, and every write acknowledged before it was sent, and
 //!   no older Put than a get answered before it was sent read (RS3); one refused is refused
-//!   retryably within its deadline;
+//!   retryably within its deadline; one sent through the Primary Replica every Replica sees,
+//!   every Replica running, every link up and no message lost, is answered unless a fault began
+//!   before its answer;
 //! - a catch-up's writes are all acknowledged, its Data Replica ends more than one AppendEntries
 //!   behind, and every Replica applies the whole log after.
 //!
-//! A write or a get refused as none of the simulation's may be fails the run at the next settle,
-//! naming the refusal.
+//! A write refused as none of the simulation's may be fails the run at the next settle, a get so
+//! refused at the end of the step it was answered in, naming the refusal.
 //!
 //! The state machine's own debug assertions (entries in order, none twice, Seqs without a gap)
 //! run under every step. A failing seed prints itself and its step log; a seed run twice makes
@@ -103,7 +105,7 @@ struct GetAttempt {
     at: String,
     pk: Vec<u8>,
     /// The least Seq it may read its key at: of the Put of a write acknowledged, or that a get
-    /// answered read, before it was sent.
+    /// answered read, before it was sent; read as it is sent.
     floor: u64,
     /// `None` while in flight.
     answer: Option<GetAnswer>,
@@ -116,8 +118,8 @@ enum GetAnswer {
     Read(Option<(Vec<u8>, u64)>),
     /// Refused retryably within its deadline, or the Replica stopped: why.
     Refused(String),
-    /// Refused as no get of the simulation may be, or past its deadline: the run fails at the
-    /// next settle.
+    /// Refused as no get of the simulation may be, or with nothing in its way, or past its
+    /// deadline: the run fails at the end of the step.
     Unexpected(String),
 }
 
@@ -131,6 +133,9 @@ struct Shared {
     floor: HashMap<Vec<u8>, u64>,
     /// Writes and gets.
     in_flight: usize,
+    /// Faults begun: a cut, a heal, a loss or delay set, a stall, a restart, a catch-up, a
+    /// settle. A get in flight when one begins is owed no answer.
+    disturbed: u64,
 }
 
 type Log = Arc<Mutex<Shared>>;
@@ -437,7 +442,11 @@ impl Sim {
         let pause = Duration::from_millis(self.draw(800));
         tokio::time::sleep(pause).await;
         let ids: Vec<NodeId> = self.group.ids().into_iter().collect();
-        match self.draw(100) {
+        let kind = self.draw(100);
+        if matches!(kind, 52..=77 | 81..=85) {
+            self.disturb();
+        }
+        match kind {
             0..=27 => {
                 let (op, value) = self.draw_write();
                 let through = self.target();
@@ -520,6 +529,40 @@ impl Sim {
             _ => {}
         }
         self.sample();
+        let s = lock(&self.shared);
+        let refused = s
+            .gets
+            .iter()
+            .enumerate()
+            .find_map(|(i, g)| match &g.answer {
+                Some(GetAnswer::Unexpected(e)) => Some(format!("get #{i}, {}: {e}", g.at)),
+                _ => None,
+            });
+        drop(s);
+        if let Some(why) = refused {
+            panic!("step {}: {why}", self.step);
+        }
+    }
+
+    /// A fault begins: no get in flight is owed an answer.
+    fn disturb(&self) {
+        lock(&self.shared).disturbed += 1;
+    }
+
+    /// The Primary term under which `through` is the Primary Replica every Replica sees, every
+    /// Replica running, every link up and no message lost: a get sent through it now is owed an
+    /// answer unless a fault begins before it (RS3).
+    fn calm(&self, through: NodeId) -> Option<u64> {
+        let ids = self.group.ids();
+        if !self.group.net.quiet() || self.running().len() < ids.len() {
+            return None;
+        }
+        let m = self.group.metrics(through);
+        let agreed = ids.iter().all(|&id| {
+            let seen = self.group.metrics(id);
+            seen.current_leader == Some(through) && seen.current_term == m.current_term
+        });
+        (agreed && m.state == openraft::ServerState::Leader).then_some(m.current_term)
     }
 
     fn pair(&mut self, ids: &[NodeId]) -> (NodeId, NodeId) {
@@ -577,36 +620,61 @@ impl Sim {
             Arc::clone(self.group.members[&through].replica.as_ref().unwrap());
         let (shared, start) = (Arc::clone(&self.shared), self.start);
         let at = format!("get of {} through {through}", String::from_utf8_lossy(&pk));
-        let (index, floor) = {
+        let calm = self.calm(through);
+        let (index, disturbed) = {
             let mut s = lock(&shared);
             s.in_flight += 1;
-            let floor = s.floor.get(&pk).copied().unwrap_or(0);
             let (at, pk) = (at.clone(), pk.clone());
             s.gets.push(GetAttempt {
                 at,
                 pk,
-                floor,
+                floor: 0,
                 answer: None,
             });
-            (s.gets.len() - 1, floor)
+            (s.gets.len() - 1, s.disturbed)
         };
-        self.log(format!("get #{index}: {at}, at Seq {floor} or later"));
+        let owed = if calm.is_some() {
+            ", owed an answer"
+        } else {
+            ""
+        };
+        self.log(format!("get #{index}: {at}{owed}"));
         tokio::spawn(async move {
+            // Sent now: in the same poll as the get's request to its Raft.
+            let floor = {
+                let mut s = lock(&shared);
+                let floor = s.floor.get(&pk).copied().unwrap_or(0);
+                s.gets[index].floor = floor;
+                floor
+            };
             let sent = tokio::time::Instant::now();
             let got = replica.get(&pk, GET_DEADLINE).await;
             let took = sent.elapsed();
+            let mut s = lock(&shared);
+            // No fault began while it was in flight, and its Primary Replica stands.
+            let owed = calm.is_some_and(|term| {
+                use openraft::async_runtime::WatchReceiver;
+                let m = replica.raft().metrics().borrow_watched().clone();
+                let primary = m.state == openraft::ServerState::Leader && m.current_term == term;
+                s.disturbed == disturbed && primary
+            });
             let answer = match got {
                 _ if took > GET_DEADLINE => GetAnswer::Unexpected(format!("answered in {took:?}")),
                 Ok(read) => GetAnswer::Read(read.map(|r| (r.payload, r.doc_key.put_seq))),
                 Err(GetError::Read(e)) => GetAnswer::Unexpected(e.to_string()),
+                Err(e) if owed => {
+                    GetAnswer::Unexpected(format!("refused, nothing in its way: {e}"))
+                }
                 Err(e) => GetAnswer::Refused(e.to_string()),
             };
-            let mut s = lock(&shared);
-            if let GetAnswer::Read(Some((_, seq))) = answer {
-                raise(&mut s.floor, pk, seq);
+            if let GetAnswer::Read(Some((_, seq))) = &answer {
+                raise(&mut s.floor, pk, *seq);
             }
             let line = match &answer {
-                GetAnswer::Read(read) => format!("Seq {:?}", read.as_ref().map(|r| r.1)),
+                GetAnswer::Read(read) => format!(
+                    "Seq {:?}, at Seq {floor} or later",
+                    read.as_ref().map(|r| r.1)
+                ),
                 other => format!("{other:?}"),
             };
             let line = format!(
@@ -635,6 +703,7 @@ impl Sim {
         self.log(format!(
             "partition: the Primary Replica {id} cut off, gets in flight"
         ));
+        self.disturb();
         self.group.net.isolate(id, self.group.ids());
         for _ in 0..15_000 {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -848,6 +917,7 @@ impl Sim {
     /// Replica applied the whole history of, and checks.
     async fn settle(&mut self) {
         self.log("settle".to_owned());
+        self.disturb();
         self.group.net.heal();
         self.group.net.faults(0, Duration::ZERO);
         self.drain().await;
