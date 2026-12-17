@@ -439,6 +439,11 @@ pub struct Manifest {
     /// Absent from manifests written before it: the Primary Replica at Primary term 0.
     #[serde(default)]
     pub replica: ReplicaState,
+    /// The Shard has a Replication group: it takes Batches only as the group's committed
+    /// entries, and opens only as such (INVARIANTS.md RS1). Never cleared. Absent when false, so
+    /// a Shard without a group encodes its manifest as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replicated: bool,
 }
 
 impl Manifest {
@@ -466,6 +471,7 @@ impl Manifest {
             visibility: VisibilityState::default(),
             schema: Schema::default(),
             replica: ReplicaState::default(),
+            replicated: false,
         }
     }
 
@@ -668,6 +674,8 @@ pub struct ManifestDelta {
     pub purge_definitions: Vec<u64>,
     /// Replaces the Replica's state; refused under a Primary term below the latest's (CL1).
     pub replica: Option<ReplicaState>,
+    /// Marks the Shard as one with a Replication group, for good (RS1).
+    pub replicated: bool,
 }
 
 impl ManifestDelta {
@@ -774,6 +782,7 @@ impl ManifestDelta {
             }
             m.replica = r;
         }
+        m.replicated |= self.replicated;
         self.apply_derived(base, &mut m)?;
         m.retire_replaced();
         Ok(m)

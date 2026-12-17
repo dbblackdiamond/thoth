@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES, MAX_RECORD_BYTES};
 use thoth_format::{
-    validate_payload, FileHeader, FormatError, LogRecord, PeekedFrame, RecordBody, RecordKind,
+    validate_payload, EntryId, FileHeader, FormatError, LogRecord, PeekedFrame, RecordBody,
+    RecordKind,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -104,6 +105,35 @@ pub struct Appended {
     pub deduped: bool,
 }
 
+/// A Batch as its Shard's Primary Replica encodes it for the Replication group
+/// ([`Shard::prepare_replicated`]): its Op id and its mutation frames at Seq 0, which every
+/// Replica applies alike ([`Shard::apply_committed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicatedBatch {
+    pub op_id: Vec<u8>,
+    pub frames: Vec<u8>,
+}
+
+/// A committed entry of a Shard's Replication WAL that carries a Batch, with what makes every
+/// Replica apply it alike: the time the Primary Replica proposed it at and the Op id retention
+/// period it proposed it under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedBatch {
+    pub entry: EntryId,
+    pub proposed_at_ms: u64,
+    pub op_id_retention_ms: u64,
+    pub batch: ReplicatedBatch,
+}
+
+/// How far a Shard with a Replication group has applied its committed entries: the last entry
+/// applied, the last Seq, and the replicated logical time Op id expiry reads (INVARIANTS.md RS1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppliedPosition {
+    pub entry: Option<EntryId>,
+    pub seq: u64,
+    pub logical_time_ms: u64,
+}
+
 /// Where one [`Shard::append_shipped_timed`] spent its time, for a caller that sums it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ShipTimes {
@@ -168,6 +198,13 @@ pub enum LogError {
     /// from files.
     #[error("the log cannot be shipped from Seq {seq}: {reason}")]
     NotShippable { seq: u64, reason: String },
+    /// The Shard has a Replication group: it opens only with one
+    /// ([`Engine::open_replicated_shard`]), so no Batch reaches it outside its group (RS1).
+    #[error("Shard {0:?} has a Replication group: open it with one")]
+    Replicated(ShardIdentity),
+    /// The Shard holds Batches written without a Replication group: it is not opened with one.
+    #[error("Shard {0:?} holds Batches written without a Replication group")]
+    NotReplicated(ShardIdentity),
 }
 
 /// Why a Batch was not acknowledged.
@@ -221,6 +258,17 @@ pub enum AppendError {
     /// Nothing was appended: ship again from `next_seq`.
     #[error("shipped records refused at Seq {next_seq}: {reason}")]
     ShipRefused { next_seq: u64, reason: String },
+    /// This Shard has a Replication group: it takes Batches only as its committed entries
+    /// ([`Shard::apply_committed`]). Nothing was appended: send the Batch to its Primary Replica.
+    #[error("this Shard takes Batches only through its Replication group")]
+    Replicated,
+    /// Only from [`Shard::apply_committed`]: this Shard was opened without a Replication group.
+    #[error("this Shard has no Replication group")]
+    NotReplicated,
+    /// Only from [`Shard::apply_committed`]: the entry is at or below the last one applied, so
+    /// it was applied before and is not applied again (RS1).
+    #[error("entry {entry:?} is at or below the applied entry {applied:?}")]
+    EntryApplied { entry: EntryId, applied: EntryId },
 }
 
 pub(crate) struct Paths {
@@ -309,6 +357,9 @@ pub(crate) struct Shared {
     /// One lock per vector Index definition, held across a Codebook install and the staging
     /// sweep at open, by every handle of this Shard.
     install_locks: Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
+    /// `Some` on a Shard with a Replication group: how far it has applied its committed
+    /// entries. Set at open, then moved by the writer alone, after each group it applies.
+    applied: Mutex<Option<AppliedPosition>>,
 }
 
 impl Drop for Shared {
@@ -328,8 +379,17 @@ impl Shared {
             .unwrap_or_default()
     }
 
-    /// Refuses an append on a Replica that is not its Shard's Primary Replica (CL7).
+    /// `Some` on a Shard with a Replication group: how far it has applied its entries.
+    pub(crate) fn applied(&self) -> Option<AppliedPosition> {
+        *self.applied.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Refuses an append on a Replica that is not its Shard's Primary Replica (CL7), and on a
+    /// Shard whose Batches come only from its Replication group (RS1).
     fn check_writes(&self) -> Result<(), AppendError> {
+        if self.applied().is_some() {
+            return Err(AppendError::Replicated);
+        }
         match self.replica().role {
             ReplicaRole::PrimaryReplica => Ok(()),
             ReplicaRole::SecondaryReplica => Err(AppendError::NotPrimaryReplica),
@@ -704,6 +764,8 @@ struct Prepared {
     primary_term: Option<u64>,
     /// A Primary term marker's: the role the writer takes with it (CL7).
     promotes: Option<ReplicaState>,
+    /// A committed entry's: its id and its commit time, the replicated logical time (RS1).
+    entry: Option<(EntryId, u64)>,
 }
 
 /// Leads the Op ids of the Batches the engine appends itself (Delete jobs); client Batches
@@ -815,6 +877,7 @@ fn prepare(
         shipped: None,
         primary_term: None,
         promotes: None,
+        entry: None,
     })
 }
 
@@ -914,12 +977,15 @@ impl Shard {
             .open_shard(fs, root, identity, clock)
     }
 
+    /// `replicated`: the Shard has a Replication group, and takes Batches only as its committed
+    /// entries ([`Shard::apply_committed`]).
     fn open_in(
         engine: Arc<engine::EngineInner>,
         fs: Arc<dyn Fs>,
         root: &Path,
         identity: ShardIdentity,
         clock: Arc<dyn Clock>,
+        replicated: bool,
     ) -> Result<Self, LogError> {
         let config = engine.config.clone();
         let slot = engine.register(identity)?;
@@ -1008,6 +1074,23 @@ impl Shard {
             scanned.recovered(),
             &paths,
         )?;
+        // A Shard with a Replication group opens only as one, and one is made only of a Shard
+        // with no Batch yet, its mark published before anything is applied (RS1).
+        let manifest = match (manifest.replicated, replicated) {
+            (true, false) => return Err(LogError::Replicated(identity)),
+            (false, true)
+                if scanned.recovered().committed_seq > 0
+                    || sealing.is_some()
+                    || !manifest.packs.is_empty() =>
+            {
+                return Err(LogError::NotReplicated(identity))
+            }
+            (false, true) => manifests.publish(ManifestDelta {
+                replicated: true,
+                ..Default::default()
+            })?,
+            _ => manifest,
+        };
         pack::remove_leftovers(&*fs, &paths.segments, &leftovers)?;
         // A sealing log whose Seqs the manifest's Packs already cover was published before the
         // crash, its removal lost; otherwise the writer's seal worker seals it again.
@@ -1075,12 +1158,18 @@ impl Shard {
             clock,
             engine: Arc::clone(&engine),
             install_locks: Mutex::default(),
+            applied: Mutex::default(),
         });
         ops::catch_up(
             &shared,
             identity.shard_id,
             config.log.op_directory_catch_up_batches as usize,
+            replicated,
         )?;
+        if replicated {
+            *shared.applied.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(applied_at_open(&shared)?);
+        }
         // Not fatal: garbage left behind costs disk until the next run, which recomputes.
         if let Err(error) = shared.gc() {
             tracing::warn!(%error, "manifest GC on open failed");
@@ -1316,6 +1405,100 @@ impl Shard {
         (self.append_within(Some(primary_term), op_id, mutations, wait)).await
     }
 
+    /// Encodes a Batch for this Shard's Replication group, checked as [`Self::append_batch`]
+    /// checks it: what its Primary Replica proposes, and every Replica applies
+    /// ([`Self::apply_committed`]).
+    ///
+    /// shortcut: a vector the registered definitions refuse is refused here, before the Op id
+    /// is looked up, so a retry of a Batch committed before that registration is refused, not
+    /// answered with its Ack; look the Op id up first where proposals are made (thoth-ng-5eyq.3).
+    pub fn prepare_replicated(
+        &self,
+        op_id: Vec<u8>,
+        mutations: Vec<RecordBody>,
+    ) -> Result<ReplicatedBatch, AppendError> {
+        if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
+            return Err(AppendError::ReservedOpId);
+        }
+        let rules = (self.shared.manifests.current())
+            .map(|m| m.schema.vector_rules())
+            .unwrap_or_default();
+        let prepared = prepare(op_id, mutations, true, &rules)?;
+        match prepared.refused {
+            Some(e) => Err(e),
+            None => Ok(ReplicatedBatch {
+                op_id: prepared.op_id,
+                frames: prepared.frames,
+            }),
+        }
+    }
+
+    /// Applies a committed entry's Batch on a Shard with a Replication group, in the order of
+    /// the group's history (INVARIANTS.md RS1). The writer decides its Op id against the
+    /// replicated logical time, the higher of the entry's proposed time and the last entry's,
+    /// and the retention period the entry carries, never this Node's clock or configuration:
+    /// a new Batch takes the next Seqs and that time as its commit time, a duplicate of one
+    /// inside retention returns its outcome ([`Appended::deduped`]) and takes no Seq, and the
+    /// Op id with other content is [`AppendError::OpIdConflict`]. An entry at or below the last
+    /// applied is [`AppendError::EntryApplied`]. Resolves once the Batch is durable and its
+    /// directories are published.
+    ///
+    /// The entry reaches the writer before this returns, so successive calls are decided in
+    /// call order whether or not each future is awaited before the next call. No ingest
+    /// budget or throttle holds it: the entry is committed, and the group bounds what it has
+    /// yet to apply. [`AppendError::NotReplicated`] on a Shard opened without a group. An
+    /// entry whose Batch does not decode, or that [`prepare`] refuses, is refused before the
+    /// writer and changes nothing, alike on every Replica: it is never applied, and the caller
+    /// applies nothing after it.
+    ///
+    /// After a reopen the caller delivers every entry past [`Self::applied`]'s entry again, in
+    /// order, those without a Batch included: the logical time they brought is restored only so.
+    pub fn apply_committed(
+        &self,
+        committed: CommittedBatch,
+    ) -> impl std::future::Future<Output = Result<Appended, AppendError>> + Send + 'static {
+        let sent = (|| {
+            if self.shared.applied().is_none() {
+                return Err(AppendError::NotReplicated);
+            }
+            let CommittedBatch {
+                entry,
+                proposed_at_ms,
+                op_id_retention_ms,
+                batch,
+            } = committed;
+            let (mut records, mut at) = (Vec::new(), 0);
+            while at < batch.frames.len() {
+                let (record, len) =
+                    LogRecord::decode(&batch.frames[at..]).map_err(AppendError::Refused)?;
+                records.push(record.body);
+                at += len;
+            }
+            let prepared = prepare(batch.op_id, records, false, &[])?;
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let apply = writer::Apply {
+                prepared,
+                entry,
+                proposed_at_ms,
+                retention_ms: op_id_retention_ms,
+                reply,
+            };
+            let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+            tx.send(writer::Message::Apply(Box::new(apply)))
+                .map_err(|_| writer_gone())?;
+            Ok(rx)
+        })();
+        async move { sent?.await.unwrap_or_else(|_| Err(writer_gone())) }
+    }
+
+    /// How far this Shard has applied its Replication group's committed entries; `None` on a
+    /// Shard opened without a group. After a reopen, the entry and logical time of its last
+    /// Batch: the entries applied after it, which carried none, are to be delivered again
+    /// ([`Self::apply_committed`]).
+    pub fn applied(&self) -> Option<AppliedPosition> {
+        self.shared.applied()
+    }
+
     /// This Replica's role and its Shard's Primary term. A Shard never told them is the
     /// Primary Replica at Primary term 0.
     pub fn replica(&self) -> ReplicaState {
@@ -1334,6 +1517,10 @@ impl Shard {
     /// role. `AppendError::Failed` if that append, the writer or the manifest publish failed:
     /// calling again with the same state is safe.
     pub async fn set_replica(&self, replica: ReplicaState) -> Result<u64, AppendError> {
+        // A Replication group elects its own Primary Replica (RS1).
+        if self.shared.applied().is_some() {
+            return Err(AppendError::Replicated);
+        }
         let current = self.shared.replica();
         if replica.primary_term < current.primary_term {
             return Err(AppendError::StalePrimaryTerm {
@@ -1723,6 +1910,45 @@ impl Shard {
         t.queued = sent.elapsed().saturating_sub(served);
         Ok((seq, t))
     }
+}
+
+/// The Applied position of a Shard with a Replication group at open: the entry and commit time
+/// of its last Batch, read from the BatchCommit at the committed Seq.
+///
+/// shortcut: an entry applied after the last Batch (a duplicate Op id) is not known here, so the
+/// caller delivers it again, to the same outcome and logical time; the Replication checkpoint
+/// records the whole position (thoth-ng-5eyq.5). Compaction keeps every Batch a group applied,
+/// so the last one is always here.
+fn applied_at_open(shared: &Shared) -> Result<AppliedPosition, LogError> {
+    let seq = shared.committed().seq;
+    if seq == 0 {
+        return Ok(AppliedPosition::default());
+    }
+    let mut last = None;
+    shared.replay(
+        seq,
+        seq,
+        |_| false,
+        |r| {
+            if let RecordBody::BatchCommit(c) = &r.body {
+                last = c.entry.map(|e| (e, c.committed_at_ms));
+            }
+        },
+    )?;
+    let Some((entry, logical_time_ms)) = last else {
+        return Err(LogError::Inconsistent {
+            path: shared.paths.root.clone(),
+            reason: format!(
+                "the Batch ending at Seq {seq} names no Replication WAL entry: the Shard's \
+                 Applied position is unknown"
+            ),
+        });
+    };
+    Ok(AppliedPosition {
+        entry: Some(entry),
+        seq,
+        logical_time_ms,
+    })
 }
 
 /// Admits `prepared` against the Operation directory and hands it to the writer.

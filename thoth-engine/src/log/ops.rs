@@ -35,10 +35,10 @@ pub(crate) enum Admission {
     Submit(Outcome),
 }
 
-struct Record {
-    payload_hash: [u8; 32],
-    ack: Ack,
-    committed_at: u64,
+pub(crate) struct Record {
+    pub payload_hash: [u8; 32],
+    pub ack: Ack,
+    pub committed_at: u64,
 }
 
 pub(crate) struct OpDirectory {
@@ -57,6 +57,11 @@ fn op_key(op_id: &[u8]) -> Vec<u8> {
 
 fn expiry_key(committed_at: u64, op_id: &[u8]) -> Vec<u8> {
     [&[EXPIRY][..], &committed_at.to_be_bytes(), op_id].concat()
+}
+
+/// Whether an entry committed at `committed_at` is past `retention_ms` at `now_ms`.
+pub(crate) fn expired(committed_at: u64, now_ms: u64, retention_ms: u64) -> bool {
+    now_ms >= committed_at.saturating_add(retention_ms)
 }
 
 fn u64_at(b: &[u8], at: usize) -> u64 {
@@ -85,6 +90,17 @@ impl OpDirectory {
     }
 
     fn lookup(&self, op_id: &[u8], now_ms: u64) -> Result<Option<Record>, fjall::Error> {
+        self.lookup_at(op_id, now_ms, self.retention_ms)
+    }
+
+    /// [`Self::lookup`] under `retention_ms`: a Shard with a Replication group passes its
+    /// replicated logical time and the retention period its entry carries (RS1).
+    pub(crate) fn lookup_at(
+        &self,
+        op_id: &[u8],
+        now_ms: u64,
+        retention_ms: u64,
+    ) -> Result<Option<Record>, fjall::Error> {
         let Some(v) = self.ops.get(op_key(op_id))? else {
             return Ok(None);
         };
@@ -97,7 +113,7 @@ impl OpDirectory {
             committed_at: u64_at(&v, 48),
         };
         // Expired on read; the sweep deletes it later.
-        Ok((!self.expired(record.committed_at, now_ms)).then_some(record))
+        Ok((!expired(record.committed_at, now_ms, retention_ms)).then_some(record))
     }
 
     /// Whether `op_id` is committed and inside the retention window at `now_ms`.
@@ -107,7 +123,12 @@ impl OpDirectory {
 
     /// Whether an entry committed at `committed_at` is past retention at `now_ms`.
     pub(crate) fn expired(&self, committed_at: u64, now_ms: u64) -> bool {
-        now_ms >= committed_at.saturating_add(self.retention_ms)
+        expired(committed_at, now_ms, self.retention_ms)
+    }
+
+    /// The retention period this Node's configuration sets (`log.op_id_retention`).
+    pub(crate) fn retention_ms(&self) -> u64 {
+        self.retention_ms
     }
 
     pub fn admit(
@@ -200,8 +221,13 @@ impl OpDirectory {
     /// Deletes up to `limit` expired entries in one fjall batch. Returns `(deleted, examined)`;
     /// `examined == limit` means more may remain. Runs on the writer thread, like `record`, so an
     /// entry rewritten for a reused Op id is never deleted by a stale expiry key.
-    pub fn sweep(&self, now_ms: u64, limit: usize) -> Result<(usize, usize), fjall::Error> {
-        let Some(cutoff) = now_ms.checked_sub(self.retention_ms) else {
+    pub fn sweep(
+        &self,
+        now_ms: u64,
+        retention_ms: u64,
+        limit: usize,
+    ) -> Result<(usize, usize), fjall::Error> {
+        let Some(cutoff) = now_ms.checked_sub(retention_ms) else {
             return Ok((0, 0));
         };
         let mut batch = self.db.batch();
@@ -253,11 +279,13 @@ impl OpDirectory {
 /// Each Op id entry keeps the commit time its BatchCommit logged, so a rebuild records what the
 /// live directory recorded. A Pack whose newest commit is past retention is not read, unless the
 /// PK directory still needs its Puts: its Op id entries would read as absent, like entries the
-/// sweep already deleted.
+/// sweep already deleted. A Shard with a Replication group skips none: this Node's clock and
+/// retention decide nothing there, and a lookup expires an entry on read at logical time (RS1).
 pub(crate) fn catch_up(
     shared: &Shared,
     origin_shard_id: u32,
     chunk: usize,
+    replicated: bool,
 ) -> Result<(), LogError> {
     let (ops, pk) = (&shared.ops, &shared.pk);
     let committed = shared.committed().seq;
@@ -319,7 +347,7 @@ pub(crate) fn catch_up(
         shared.replay(
             from + 1,
             u64::MAX,
-            |p| p.last_seq <= pk_applied && ops.expired(p.max_committed_at_ms, now),
+            |p| !replicated && p.last_seq <= pk_applied && ops.expired(p.max_committed_at_ms, now),
             |r| match &r.body {
                 RecordBody::BatchStart(s) => {
                     start = Some((s.op_id.clone(), s.payload_hash, r.seq));

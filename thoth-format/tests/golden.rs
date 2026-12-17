@@ -270,6 +270,7 @@ fn sample_records() -> Vec<(&'static str, LogRecord)> {
                     actual_count: 2,
                     batch_crc32c: 0xdead_beef,
                     committed_at_ms: 1_793_059_200_123,
+                    entry: None,
                 }),
             },
         ),

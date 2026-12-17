@@ -202,7 +202,23 @@ impl Engine {
         identity: ShardIdentity,
         clock: Arc<dyn Clock>,
     ) -> Result<Shard, LogError> {
-        Shard::open_in(Arc::clone(&self.inner), fs, root, identity, clock)
+        Shard::open_in(Arc::clone(&self.inner), fs, root, identity, clock, false)
+    }
+
+    /// [`Self::open_shard`] for a Shard with a Replication group: it takes Batches only as its
+    /// group's committed entries ([`Shard::apply_committed`]), and refuses every other append
+    /// with [`super::AppendError::Replicated`] (INVARIANTS.md RS1). The first such open of a
+    /// Shard marks its manifest, for good, and is refused with [`LogError::NotReplicated`] if
+    /// the Shard holds Batches; [`Self::open_shard`] refuses a marked Shard with
+    /// [`LogError::Replicated`].
+    pub fn open_replicated_shard(
+        &self,
+        fs: Arc<dyn Fs>,
+        root: &Path,
+        identity: ShardIdentity,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Shard, LogError> {
+        Shard::open_in(Arc::clone(&self.inner), fs, root, identity, clock, true)
     }
 
     /// `f` of every item, in their order, as one search: under one turn on

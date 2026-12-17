@@ -10,16 +10,17 @@ use super::compaction::PoolHold;
 use super::metrics::{Budget, LogMetrics};
 use super::pk::PkWrites;
 use super::sealer::{self, SealJob};
-use super::{Ack, AppendError, Committed, LogError, Prepared, Shared, ShipTimes};
+use super::{Ack, AppendError, Appended, Committed, LogError, Prepared, Shared, ShipTimes};
 use crate::config::EngineConfig;
 use crate::fs::FsFile;
 use crate::manifest::{ManifestDelta, ReplicaRole, ReplicaState};
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Instant;
 use thoth_format::{
-    restamp_frame_seq, BatchCommit, BatchStart, DocKey, FileHeader, LogRecord, RecordBody,
+    restamp_frame_seq, BatchCommit, BatchStart, DocKey, EntryId, FileHeader, LogRecord, RecordBody,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -29,9 +30,20 @@ pub(crate) struct Request {
     pub _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 
+/// A committed entry's Batch for a Shard with a Replication group ([`super::Shard::apply_committed`]).
+pub(crate) struct Apply {
+    pub prepared: Prepared,
+    pub entry: EntryId,
+    pub proposed_at_ms: u64,
+    pub retention_ms: u64,
+    pub reply: tokio::sync::oneshot::Sender<Result<Appended, AppendError>>,
+}
+
 /// What the writer serves. Compaction's requests go through it so they never race a seal.
 pub(crate) enum Message {
     Batch(Box<Request>),
+    /// Applied in arrival order, which is the Replication group's (RS1).
+    Apply(Box<Apply>),
     /// Reserve `count` Pack ids below the next active log's: the writer rotates the active log (or
     /// replaces it, when empty) to an id past them, and replies with the first one. Parked while
     /// a seal is in flight and the active log is not empty.
@@ -79,6 +91,12 @@ pub(crate) struct Writer {
     first_batch_at: Option<u64>,
     last_sweep: u64,
     last_gc: u64,
+    /// The Op id retention period the last committed entry applied carried, which the sweep of
+    /// a Shard with a Replication group uses; `None` until one is applied (RS1).
+    entry_retention_ms: Option<u64>,
+    /// The commit time of the last Batch a Replication group's entry made: the logical time a
+    /// reopen restores, at which the sweep of such a Shard judges expiry (RS1).
+    batch_at_ms: Option<u64>,
     /// The last sweep hit its batch limit: continue on the next tick.
     sweep_pending: bool,
     /// The committed and visibility-applied Seqs at the last tick that saw them move, and when;
@@ -101,6 +119,8 @@ impl Writer {
     ) -> Result<Self, LogError> {
         let now = shared.clock.now_ms();
         let replica = shared.replica();
+        // At open, a Shard with a Replication group's logical time is its last Batch's (RS1).
+        let batch_at_ms = shared.applied().map(|a| a.logical_time_ms);
         let empty = recovered.committed_len == FileHeader::LEN as u64;
         metrics.active_bytes.set(recovered.committed_len as f64);
         let (seal_tx, jobs) = mpsc::channel();
@@ -131,6 +151,8 @@ impl Writer {
             first_batch_at: (!empty).then_some(now),
             last_sweep: now,
             last_gc: now,
+            entry_retention_ms: None,
+            batch_at_ms,
             sweep_pending: false,
             quiet: ((0, 0), None),
             releasing: false,
@@ -178,9 +200,11 @@ impl Writer {
             match rx.recv_timeout(self.config.log.maintenance_interval) {
                 Ok(first) => {
                     let (mut group, mut requests) = (Vec::new(), Vec::new());
+                    let mut applies = Vec::new();
                     for m in std::iter::once(first).chain(rx.try_iter()) {
                         match m {
                             Message::Batch(r) => group.push(*r),
+                            Message::Apply(a) => applies.push(*a),
                             // The Batches queued before it are decided under the old role, every
                             // later one under the new.
                             Message::Replica { replica, reply } => {
@@ -192,6 +216,9 @@ impl Writer {
                     }
                     if !group.is_empty() {
                         self.commit_group(group);
+                    }
+                    if !applies.is_empty() {
+                        self.apply_group(applies);
                     }
                     for r in requests {
                         match r {
@@ -237,7 +264,10 @@ impl Writer {
             }
         }
         let waits = match &request {
-            Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
+            Message::Batch(_)
+            | Message::Apply(_)
+            | Message::Ship { .. }
+            | Message::Replica { .. } => {
                 unreachable!("served by `serve`")
             }
             Message::Reserve { .. } => self.sealing && !self.active_empty(),
@@ -258,7 +288,10 @@ impl Writer {
             Message::Settle { reply } => {
                 let _ = reply.send(Ok(()));
             }
-            Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
+            Message::Batch(_)
+            | Message::Apply(_)
+            | Message::Ship { .. }
+            | Message::Replica { .. } => {
                 unreachable!("served by `serve`")
             }
         }
@@ -347,6 +380,120 @@ impl Writer {
         }
     }
 
+    /// Applies committed entries of a Shard with a Replication group, in their order (RS1). Each
+    /// entry's Op id is decided at the logical time it brings, the higher of its proposed time
+    /// and the last entry's, under the retention period it carries: against the Batches this
+    /// group writes first, then the Operation directory. The new Batches are written as one
+    /// group, stamped from the next Seq; then every entry is answered.
+    fn apply_group(&mut self, applies: Vec<Apply>) {
+        enum Decided {
+            /// The `i`th Batch this group writes; `deduped` when an earlier entry wrote it.
+            Written {
+                i: usize,
+                deduped: bool,
+            },
+            Recorded(Ack),
+            Refused(AppendError),
+        }
+        let answer_all = |applies: Vec<Apply>, e: AppendError| {
+            for a in applies {
+                let _ = a.reply.send(Err(e.clone()));
+            }
+        };
+        if let Some(e) = &self.failure {
+            return answer_all(applies, AppendError::Failed(Arc::clone(e)));
+        }
+        let Some(mut position) = self.shared.applied() else {
+            return answer_all(applies, AppendError::NotReplicated);
+        };
+        let (mut batches, mut retention) = (Vec::new(), self.entry_retention_ms);
+        let (mut replies, mut decided) = (Vec::new(), Vec::new());
+        // Op id -> (payload hash, Batch, commit time) of each Batch this group writes.
+        let mut written: HashMap<Vec<u8>, ([u8; 32], usize, u64)> = HashMap::new();
+        let mut applies = applies.into_iter();
+        while let Some(a) = applies.next() {
+            let Apply {
+                mut prepared,
+                entry,
+                proposed_at_ms,
+                retention_ms,
+                reply,
+            } = a;
+            replies.push(reply);
+            // Indexes alone order a committed history: a later entry's Primary term is never
+            // lower.
+            if let Some(applied) = position.entry.filter(|last| entry.index <= last.index) {
+                decided.push(Decided::Refused(AppendError::EntryApplied {
+                    entry,
+                    applied,
+                }));
+                continue;
+            }
+            let at = proposed_at_ms.max(position.logical_time_ms);
+            (position.entry, position.logical_time_ms) = (Some(entry), at);
+            retention = Some(retention_ms);
+            let hash = prepared.payload_hash;
+            let earlier = (written.get(&prepared.op_id))
+                .filter(|&&(_, _, t)| !super::ops::expired(t, at, retention_ms));
+            let found = match earlier {
+                Some(&(h, i, _)) => Ok(Some((h, Err(i)))),
+                None => (self.shared.ops.lookup_at(&prepared.op_id, at, retention_ms))
+                    .map(|r| r.map(|r| (r.payload_hash, Ok(r.ack)))),
+            };
+            decided.push(match found {
+                Ok(Some((h, _))) if h != hash => Decided::Refused(AppendError::OpIdConflict),
+                Ok(Some((_, Ok(ack)))) => Decided::Recorded(ack),
+                Ok(Some((_, Err(i)))) => Decided::Written { i, deduped: true },
+                Ok(None) => {
+                    prepared.entry = Some((entry, at));
+                    written.insert(prepared.op_id.clone(), (hash, batches.len(), at));
+                    batches.push(prepared);
+                    let i = batches.len() - 1;
+                    Decided::Written { i, deduped: false }
+                }
+                Err(e) => {
+                    self.fail(LogError::OpDirectory(e));
+                    let e = AppendError::Failed(Arc::clone(self.failure.as_ref().unwrap()));
+                    for reply in replies.into_iter().chain(applies.map(|a| a.reply)) {
+                        let _ = reply.send(Err(e.clone()));
+                    }
+                    return;
+                }
+            });
+        }
+        let acks = match batches.is_empty() {
+            true => Ok(Vec::new()),
+            false => (self.write_group(&mut batches, &mut ShipTimes::default())).map_err(|e| {
+                self.fail(e);
+                AppendError::Failed(Arc::clone(self.failure.as_ref().unwrap()))
+            }),
+        };
+        if acks.is_ok() {
+            if let Some((_, at)) = batches.last().and_then(|p| p.entry) {
+                self.batch_at_ms = Some(at);
+            }
+            position.seq = self.next_seq - 1;
+            *self
+                .shared
+                .applied
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(position);
+            self.entry_retention_ms = retention;
+        }
+        for (reply, d) in replies.into_iter().zip(decided) {
+            let outcome = match (d, &acks) {
+                (_, Err(e)) => Err(e.clone()),
+                (Decided::Written { i, deduped }, Ok(acks)) => Ok(Appended {
+                    ack: acks[i],
+                    deduped,
+                }),
+                (Decided::Recorded(ack), Ok(_)) => Ok(Appended { ack, deduped: true }),
+                (Decided::Refused(e), Ok(_)) => Err(e),
+            };
+            let _ = reply.send(outcome);
+        }
+    }
+
     /// Whether this writer commits `p`: only as the Primary Replica, and not under a Primary
     /// term below its own (CL5, CL7). A Primary term marker's Batch makes it that Primary Replica
     /// first, so the marker is the first Batch of its term.
@@ -431,9 +578,14 @@ impl Writer {
         let mut lap = || std::mem::replace(&mut at, Instant::now()).elapsed();
         // One commit time per group, read at its start: each BatchCommit carries it, and those
         // frames are the bytes the sync makes durable, so it cannot be read after the sync. A
-        // shipped Batch keeps the Seq and commit time it carries.
+        // shipped Batch keeps the Seq and commit time it carries, and a committed entry's takes
+        // the replicated logical time (RS1).
         let now = self.shared.clock.now_ms();
-        let committed_at = |p: &Prepared| p.shipped.map_or(now, |(_, at)| at);
+        let committed_at = |p: &Prepared| {
+            (p.shipped.map(|(_, at)| at))
+                .or(p.entry.map(|(_, at)| at))
+                .unwrap_or(now)
+        };
         if self.file.len() == FileHeader::LEN as u64 {
             self.first_batch_at = Some(now);
         }
@@ -480,6 +632,7 @@ impl Writer {
                     actual_count: count,
                     batch_crc32c: crc,
                     committed_at_ms: committed_at(p),
+                    entry: p.entry.map(|(entry, _)| entry),
                 }),
             );
             self.file.append(&frame)?;
@@ -630,11 +783,20 @@ impl Writer {
         }
         let due =
             now.saturating_sub(self.last_sweep) >= log.op_id_sweep_interval.as_millis() as u64;
-        if self.sweep_pending || due {
+        // A Shard with a Replication group expires its Op ids by the retention its last entry
+        // carried, at its last Batch's commit time, none before an entry (RS1): a reopen
+        // restores that time and applies again the entries after that Batch, each at its own
+        // time, so a duplicate among them still finds its Op id (spec/recovery).
+        let expiry = match (self.shared.applied(), self.entry_retention_ms) {
+            (None, _) => Some((now, self.shared.ops.retention_ms())),
+            (Some(_), Some(retention)) => self.batch_at_ms.map(|at| (at, retention)),
+            (Some(_), None) => None,
+        };
+        if let Some((at, retention)) = expiry.filter(|_| self.sweep_pending || due) {
             // One bounded batch per tick, so a large expiry backlog never stalls a group commit.
             let limit = log.op_id_sweep_batch_entries as usize;
             self.shared.engine.wait_for_room()?;
-            let (swept, examined) = self.shared.ops.sweep(now, limit)?;
+            let (swept, examined) = self.shared.ops.sweep(at, retention, limit)?;
             self.shared.engine.note_batch();
             self.metrics.ops_swept.increment(swept as u64);
             if examined > 0 {
@@ -783,7 +945,7 @@ fn reply_err(request: Message, error: LogError) {
         Message::Settle { reply } => {
             let _ = reply.send(Err(error));
         }
-        Message::Batch(_) | Message::Ship { .. } | Message::Replica { .. } => {
+        Message::Batch(_) | Message::Apply(_) | Message::Ship { .. } | Message::Replica { .. } => {
             unreachable!("served by `serve`")
         }
     }

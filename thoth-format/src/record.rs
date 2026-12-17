@@ -198,7 +198,20 @@ pub struct BatchCommit {
     pub batch_crc32c: u32,
     /// Writer's wall clock at commit, Unix milliseconds. It starts the Op id's retention window,
     /// so a rebuilt Operation directory keeps the original expiry. Not monotonic: clocks step.
+    /// On a Shard with a Replication group, its replicated logical time instead: the same on
+    /// every Replica, and never lower than the Batch before.
     pub committed_at_ms: u64,
+    /// The Replication WAL entry that carried the Batch, on a Shard with a Replication group. A
+    /// trailing pair of `u64`, absent (`None`) from every other Batch, which encodes as before.
+    pub entry: Option<EntryId>,
+}
+
+/// An entry of a Shard's Replication WAL: the Primary term it was proposed under and its index.
+/// Indexes grow along the committed history, so one names the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntryId {
+    pub primary_term: u64,
+    pub index: u64,
 }
 
 mod tag {
@@ -530,6 +543,10 @@ impl LogRecord {
                 out.extend_from_slice(&b.actual_count.to_le_bytes());
                 out.extend_from_slice(&b.batch_crc32c.to_le_bytes());
                 out.extend_from_slice(&b.committed_at_ms.to_le_bytes());
+                if let Some(e) = b.entry {
+                    out.extend_from_slice(&e.primary_term.to_le_bytes());
+                    out.extend_from_slice(&e.index.to_le_bytes());
+                }
             }
             RecordBody::PrimaryTermMarker { primary_term } => {
                 out.extend_from_slice(&primary_term.to_le_bytes());
@@ -1016,6 +1033,14 @@ fn decode_body(frame: &[u8]) -> Result<LogRecord, FormatError> {
                 },
                 batch_crc32c: r.u32()?,
                 committed_at_ms: r.u64()?,
+                entry: (r.remaining() > 0)
+                    .then(|| {
+                        Ok::<_, FormatError>(EntryId {
+                            primary_term: r.u64()?,
+                            index: r.u64()?,
+                        })
+                    })
+                    .transpose()?,
             })
         }
         tag::PRIMARY_TERM_MARKER => RecordBody::PrimaryTermMarker {

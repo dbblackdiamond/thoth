@@ -415,13 +415,16 @@ pub(crate) fn append_error(e: AppendError) -> ApiError {
         },
         // Retryable: nothing was appended. Every Shard here is a Primary Replica at term 0 until
         // a cluster tells it otherwise.
-        AppendError::NotPrimaryReplica | AppendError::StalePrimaryTerm { .. } => {
-            ApiError::ShardUnavailable
-        }
-        // The coordinator builds Puts and DeleteByIds only, and ships no log.
-        AppendError::NotAMutation | AppendError::EngineRecord | AppendError::ShipRefused { .. } => {
-            ApiError::Internal(e.to_string())
-        }
+        AppendError::NotPrimaryReplica
+        | AppendError::StalePrimaryTerm { .. }
+        | AppendError::Replicated => ApiError::ShardUnavailable,
+        // The coordinator builds Puts and DeleteByIds only, ships no log and applies no
+        // Replication group's entries.
+        AppendError::NotAMutation
+        | AppendError::EngineRecord
+        | AppendError::ShipRefused { .. }
+        | AppendError::NotReplicated
+        | AppendError::EntryApplied { .. } => ApiError::Internal(e.to_string()),
     }
 }
 

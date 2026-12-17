@@ -85,16 +85,27 @@ fn body() -> impl Strategy<Value = RecordBody> {
                 })
             }
         ),
-        (bytes(128), 0..=10_000u32, any::<u32>(), any::<u64>()).prop_map(
-            |(op_id, actual_count, batch_crc32c, committed_at_ms)| {
-                RecordBody::BatchCommit(BatchCommit {
-                    op_id,
-                    actual_count,
-                    batch_crc32c,
-                    committed_at_ms,
-                })
-            }
-        ),
+        (
+            bytes(128),
+            0..=10_000u32,
+            any::<u32>(),
+            any::<u64>(),
+            any::<Option<(u64, u64)>>()
+        )
+            .prop_map(
+                |(op_id, actual_count, batch_crc32c, committed_at_ms, entry)| {
+                    RecordBody::BatchCommit(BatchCommit {
+                        op_id,
+                        actual_count,
+                        batch_crc32c,
+                        committed_at_ms,
+                        entry: entry.map(|(primary_term, index)| EntryId {
+                            primary_term,
+                            index,
+                        }),
+                    })
+                }
+            ),
         any::<u64>().prop_map(|primary_term| RecordBody::PrimaryTermMarker { primary_term }),
     ]
 }
@@ -322,6 +333,7 @@ fn peek_frame_reads_kind_seq_and_primary_key_of_every_record_type() {
                 actual_count: 2,
                 batch_crc32c: 9,
                 committed_at_ms: 5,
+                entry: None,
             }),
             RecordKind::BatchCommit,
             None,

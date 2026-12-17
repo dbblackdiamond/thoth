@@ -1157,7 +1157,14 @@ impl Compactor {
                                 return Err(malformed(&path, at as u64).into());
                             };
                             let committed_at_ms = commit.committed_at_ms;
-                            if batch_kept || !shared.ops.expired(committed_at_ms, now) {
+                            // shortcut: a Batch applied from a Replication group keeps its
+                            // framing past retention, so this Node's clock never drops an Op id
+                            // another Replica still answers (RS1), nor the Batch that names the
+                            // Applied position; expire it by replicated time once the Replication
+                            // checkpoint records that position (thoth-ng-5eyq.5, .7).
+                            let replicated = commit.entry.is_some();
+                            if batch_kept || replicated || !shared.ops.expired(committed_at_ms, now)
+                            {
                                 let kind = FrameKind::Commit { committed_at_ms };
                                 out.keep(&mut start, frame.seq)?.add(
                                     frame.bytes,

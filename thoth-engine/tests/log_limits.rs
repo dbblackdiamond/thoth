@@ -65,6 +65,7 @@ fn over_limit_batches_are_refused_with_typed_errors_and_append_nothing() {
                 actual_count: 0,
                 batch_crc32c: 0,
                 committed_at_ms: 0,
+                entry: None,
             })],
             |e| matches!(e, AppendError::NotAMutation),
         ),

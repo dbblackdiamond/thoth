@@ -183,6 +183,7 @@ fn batch_counts_beyond_the_batch_limit_are_refused() {
             actual_count: over,
             batch_crc32c: 0,
             committed_at_ms: 0,
+            entry: None,
         }),
     };
     assert_eq!(
@@ -222,6 +223,7 @@ fn batch_counts_beyond_the_batch_limit_are_refused() {
             actual_count: MAX_BATCH_RECORDS as u32,
             batch_crc32c: 0,
             committed_at_ms: 0,
+            entry: None,
         }),
     };
     assert!(encode(&at_limit).is_ok());
@@ -423,6 +425,7 @@ fn an_oversize_op_id_is_refused() {
             actual_count: 0,
             batch_crc32c: 0,
             committed_at_ms: 0,
+            entry: None,
         }),
     };
     let long = vec![b'o'; MAX_OP_ID_BYTES + 1];
@@ -951,4 +954,30 @@ fn a_put_head_whose_values_overrun_the_frame_is_refused() {
         PutHead::decode(&delete),
         Err(FormatError::Malformed(_))
     ));
+}
+
+/// A `BatchCommit`'s entry id is a trailing pair of `u64`: whole, or absent. Half of one is
+/// refused, not read as an entry.
+#[test]
+fn a_batch_commit_with_part_of_an_entry_id_is_refused() {
+    let mut body = 2u16.to_le_bytes().to_vec();
+    body.extend_from_slice(b"op");
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&7u64.to_le_bytes());
+    let decoded = |body: &[u8]| LogRecord::decode(&forge_frame(0x07, 3, body)).map(|(r, _)| r);
+    let entry = |r: LogRecord| match r.body {
+        RecordBody::BatchCommit(c) => c.entry,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(decoded(&body).map(entry), Ok(None));
+    body.extend_from_slice(&4u64.to_le_bytes());
+    let half = decoded(&body);
+    assert!(matches!(half, Err(FormatError::Malformed(_))), "{half:?}");
+    body.extend_from_slice(&9u64.to_le_bytes());
+    let whole = Some(EntryId {
+        primary_term: 4,
+        index: 9,
+    });
+    assert_eq!(decoded(&body).map(entry), Ok(whole));
 }

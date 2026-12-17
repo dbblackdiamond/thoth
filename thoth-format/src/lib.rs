@@ -62,7 +62,7 @@ pub use projection::{
 };
 pub use record::{
     frame_body_crc, peek_frame, peek_frame_head, restamp_frame_seq, BatchCommit, BatchStart,
-    DeleteByFilter, DeleteDocKeys, DeleteJobDone, FrameHead, InlineVector, LogRecord,
+    DeleteByFilter, DeleteDocKeys, DeleteJobDone, EntryId, FrameHead, InlineVector, LogRecord,
     PayloadEncoding, PeekedFrame, Put, PutHead, PutRef, RecordBody, RecordKind, VectorRef,
     ELEMENT_F16,
 };

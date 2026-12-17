@@ -1065,6 +1065,7 @@ fn manifest() -> Manifest {
             role: ReplicaRole::SecondaryReplica,
             primary_term: 3,
         },
+        replicated: false,
     }
 }
 
