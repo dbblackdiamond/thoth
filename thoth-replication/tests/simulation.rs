@@ -5,9 +5,11 @@
 //! so reordered, an Engine's writer stalled (in real time only, [`Sim::stall`]), a Replica's clock
 //! set hours from the group's, which moves on past an Op id's retention at times, a catch-up of
 //! hundreds of entries, a clean restart of a Replica (its Engine and Replication WAL closed and
-//! opened again). Clients write under Op ids, send a write left unanswered once more through
-//! another Replica, and get through the Primary Replica they see (`Replica::get`), which is at
-//! times cut off with gets in flight.
+//! opened again), a power cut on a Replica (both its disks back to what they synced, on
+//! `FaultFs`, at times its Engine's directories lost too, and its Node restarted; it must reopen
+//! at a consistent Applied position and serve, RS4). Clients write under Op ids, send a write
+//! left unanswered once more through another Replica, and get through the Primary Replica they
+//! see (`Replica::get`), which is at times cut off with gets in flight.
 //!
 //! The checks, at each settle (links healed, every Replica caught up) and at the end, against a
 //! model that decides each committed entry from the committed history alone, as RS1 says every
@@ -41,10 +43,14 @@
 //! the same step log. `THOTH_SIM_SEEDS=n` runs n seeds (`THOTH_SIM_FIRST_SEED`, `THOTH_SIM_STEPS`,
 //! `THOTH_SIM_THREADS`), `THOTH_SIM_SEED=s` runs seed s alone and prints its log.
 //!
-//! shortcut: the Engine and the Replication WAL run on the harness's filesystem, not `FaultFs`:
-//! no power is cut, so a missing durable wait goes unseen here (the threaded test
-//! `a_replica_applies_an_entry_only_once_its_own_replication_wal_holds_it_durably` catches it);
-//! power cuts come with recovery (thoth-ng-5eyq.5).
+//! shortcut: power is cut between steps only, where under `Syncer::blocking` every entry the
+//! state machine took is synced in both logs, so a cut loses the Engine's background work
+//! (seals, flushes, manifests and their Replication checkpoint) and never an entry in flight: a
+//! missing durable wait still goes unseen here (the threaded tests
+//! `a_replica_applies_an_entry_only_once_its_own_replication_wal_holds_it_durably` and
+//! `a_data_replica_cut_off_power_with_a_membership_change_before_a_batch_unsynced_reopens_and_serves`
+//! and the sweeps of `tests/recovery.rs` catch it); cut at a drawn sync once the Engine's writer
+//! runs on a tick the simulation drives, so a seed's file operations repeat (thoth-ng-5eyq.14).
 //!
 //! shortcut: a Shard here has no indexes (no Deriver runs): they are built from the Canonical log
 //! alone, which is checked; check them once searches join the simulation (thoth-ng-5eyq.14).
@@ -286,6 +292,9 @@ struct Sim {
     /// The model's expiry waves and Op ids written anew past their retention, at the last
     /// settle.
     expiry: (u64, u64),
+    /// The last entry each Replica applied before it last restarted, which [`Self::sample`]
+    /// logs until it applies past it.
+    applied_before: HashMap<NodeId, u64>,
 }
 
 impl Sim {
@@ -299,6 +308,7 @@ impl Sim {
         };
         let setup = Setup {
             budget,
+            power: true,
             ..Setup::paused(seed)
         };
         let group = Group::start(setup).await;
@@ -315,6 +325,7 @@ impl Sim {
             primaries: BTreeMap::new(),
             clock_ms: 0,
             expiry: (0, 0),
+            applied_before: HashMap::new(),
         };
         sim.log(format!("seed {seed}: budget of {entries} entries"));
         sim
@@ -517,7 +528,10 @@ impl Sim {
             }
             81..=83 => {
                 let id = self.pick(&ids);
-                self.restart(id).await;
+                match self.draw(3) {
+                    0 => self.restart(id).await,
+                    n => self.power_cut(id, n == 2).await,
+                }
             }
             84..=85 => self.catch_up().await,
             // Long enough for an election.
@@ -746,9 +760,35 @@ impl Sim {
     /// Stops a Replica, closes its Engine and Replication WAL, and starts it again.
     async fn restart(&mut self, id: NodeId) {
         self.log(format!("restart: Replica {id}"));
+        self.note_applied(id);
         self.group.stop_member(id).await;
         self.group.reopen_engine(id);
         self.group.start_member(id).await;
+    }
+
+    /// A restarted Replica reopens at its last Batch's entry or its durable Replication
+    /// checkpoint's, whichever is later (RS4), and which one depends on when its Engine last
+    /// published a manifest, in real time ([`TokioClock`]): the step log shows what it applied
+    /// before instead, until it applies past that again, so a seed's log repeats.
+    fn note_applied(&mut self, id: NodeId) {
+        if let Some(applied) = self.group.metrics(id).last_applied {
+            self.applied_before.insert(id, applied.index);
+        }
+    }
+
+    /// Cuts a Replica's power: its disks keep only what they synced (its Engine's directories
+    /// too, if `directories`, are lost and rebuilt from its Canonical log), and its Node restarts.
+    /// It must serve again: a reopen that finds no consistent Applied position fails the run.
+    async fn power_cut(&mut self, id: NodeId, directories: bool) {
+        let lost = if directories {
+            ", its directories lost"
+        } else {
+            ""
+        };
+        self.log(format!("power cut: Replica {id}{lost}"));
+        self.note_applied(id);
+        let served = self.group.power_cut(id, directories).await;
+        served.unwrap_or_else(|e| panic!("Replica {id} does not serve after a power cut: {e}"));
     }
 
     /// Cuts a Data Replica off, writes 100 to 300 entries without it, and lets it catch up on
@@ -829,7 +869,7 @@ impl Sim {
                 "term {} primary {:?} applied {:?}",
                 m.current_term,
                 m.current_leader,
-                m.last_applied.map(|l| l.index)
+                (m.last_applied.map(|l| l.index)).max(self.applied_before.get(&id).copied())
             );
             if self.seen.get(&id) != Some(&now) {
                 self.log(format!("Replica {id}: {now}"));
@@ -1268,6 +1308,8 @@ fn a_seed_run_twice_makes_the_same_schedule() {
     let again = run_seed(6, 150, limit).unwrap_or_else(|e| panic!("{e}"));
     for kind in [
         "restart:",
+        "power cut:",
+        "its directories lost",
         "stall:",
         "catch-up: every Replica applied",
         "clock:",
