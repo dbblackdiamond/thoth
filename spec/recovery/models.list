@@ -1,0 +1,12 @@
+# name                    module    expected               what it checks
+recovery                  Recovery  pass                   the design with its fixes: properties 1, 2 and 3 hold
+cover                     Recovery  NoReopenPastEveryKind  a reopen past the last Batch through each kind of entry is reached
+as_written                Recovery  OnceAtItsSeq           sweep and compaction at the Applied position's time: a duplicate gets a new Seq
+sweep_at_applied_time     Recovery  OnceAtItsSeq           the sweep alone at the Applied position's time
+compact_at_applied_time   Recovery  OnceAtItsSeq           compaction alone at the Applied position's time, derived/ lost
+apply_before_flush        Recovery  EvidenceKept           an entry applied before the Replica's own Replication WAL flushes it
+no_checkpoint             Recovery  PositionAgrees         a reopen from the last Batch alone loses a Membership change
+purge_past_checkpoint     Recovery  EvidenceKept           the Replication WAL purged past the durable checkpoint
+checkpoint_before_sync    Recovery  EvidenceKept           a checkpoint published before the Canonical sync it covers
+compact_past_checkpoint   Recovery  EvidenceKept           compaction drops a BatchCommit past the durable checkpoint
+no_log_id                 Recovery  EngineAgrees           no Raft log id in BatchCommit: the Engine is ahead of the position reported
