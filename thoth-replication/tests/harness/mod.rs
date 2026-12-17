@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
-use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
-use thoth_engine::log::{Engine, Shard, ShardIdentity};
+use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
+use thoth_engine::log::{Engine, LogError, Shard, ShardIdentity};
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
 use thoth_replication::group::{
@@ -187,16 +187,63 @@ impl FsFile for DiskFile {
     }
 }
 
+/// A Node's disks seen as one, so one power cut takes both: its Replication WAL's, under `wal`,
+/// and its Engine's, everywhere else.
+struct Split {
+    wal: PathBuf,
+    wal_fs: Arc<DiskFs>,
+    engine_fs: Arc<DiskFs>,
+}
+
+impl Split {
+    fn of(&self, path: &Path) -> &dyn Fs {
+        match path.starts_with(&self.wal) {
+            true => &*self.wal_fs,
+            false => &*self.engine_fs,
+        }
+    }
+}
+
+impl Fs for Split {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.of(path).create(path)
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.of(path).open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.of(path).open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        self.of(from).rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        self.of(path).remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        self.of(dir).list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        self.of(path).create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        self.of(dir).sync_dir(dir)
+    }
+}
+
 /// tokio's clock, paused or not, from [`EPOCH_MS`] plus a skew that can be set at any time:
 /// each Replica proposes at its own time, and its Shard reads the same clock.
 ///
 /// shortcut: the Engine's writer reads it on its own thread, off the runtime, where tokio's
 /// clock is the real one: there it decides when the active log seals by age, idle memtables
-/// flush, and manifest GC and the Op id sweep run, never a record, Seq, commit time or Op id
-/// outcome (RS1 decides those by logical time), so a seed's answers and step log repeat and
-/// its file layout may not; a clock the simulation moves would not change that, the writer's
-/// maintenance tick being real time; make layout repeat if power cuts need it (recovery,
-/// thoth-ng-5eyq.5).
+/// flush, manifests (each with the Replication checkpoint) publish, and manifest GC and the Op
+/// id sweep run, never a record, Seq, commit time or Op id outcome (RS1 decides those by
+/// logical time), so a seed's answers and step log repeat and its file layout may not, nor how
+/// far past its last Batch a power cut's reopen starts (RS3: the simulation's step log shows a
+/// restarted Replica's applied entry no lower than before); a clock the simulation moves would
+/// not change that, the writer's maintenance tick being real time; give the writer a tick the
+/// simulation drives once a power cut at a drawn sync needs file operations to repeat
+/// (thoth-ng-5eyq.14).
 pub struct TokioClock {
     start: tokio::time::Instant,
     skew_ms: Arc<AtomicI64>,
@@ -464,6 +511,9 @@ pub struct Member {
     /// The Canonical log's, and the Replication WAL's.
     pub engine_fs: Arc<DiskFs>,
     pub wal_fs: Arc<DiskFs>,
+    /// With [`Setup::power`], both seen as one disk that loses what it has not synced at a power
+    /// cut ([`Group::power_cut`]); a crash armed on it cuts the power of both.
+    pub power: Option<Arc<FaultFs>>,
     /// Its clock's skew, which [`Group::set_skew`] sets.
     skew_ms: Arc<AtomicI64>,
     shard: Option<Arc<Shard>>,
@@ -473,6 +523,23 @@ pub struct Member {
     pub wal: Option<LogStore<Types>>,
     /// Bumped at each start, so a restarted Replica draws from a seed of its own.
     starts: u64,
+}
+
+impl Member {
+    /// Where its Node keeps its files: `shard`, `wal` and `directories`.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Its two disks as one that loses power, both counted still.
+    fn disk(&self) -> Arc<FaultFs> {
+        let split = Split {
+            wal: self.root.join("wal"),
+            wal_fs: Arc::clone(&self.wal_fs),
+            engine_fs: Arc::clone(&self.engine_fs),
+        };
+        Arc::new(FaultFs::new(Arc::new(split)))
+    }
 }
 
 /// How a test's group is set up.
@@ -485,6 +552,8 @@ pub struct Setup {
     /// Each Replica's clock skew, which sets the time it proposes at.
     pub skews_ms: Vec<u64>,
     pub durable: bool,
+    /// Each Replica on a [`FaultFs`], which a power cut takes back to what it synced.
+    pub power: bool,
 }
 
 impl Setup {
@@ -497,6 +566,7 @@ impl Setup {
             syncer: Syncer::blocking(),
             skews_ms: vec![0, 0, 0],
             durable: false,
+            power: false,
         }
     }
 
@@ -556,18 +626,22 @@ impl Group {
                 Some(engines) => engines[i].clone(),
                 None => Engine::open(&root.join("directories"), engine_config()).unwrap(),
             };
-            let member = Member {
+            let mut member = Member {
                 id,
                 root,
                 engine: Some(engine),
                 engine_fs: DiskFs::new(setup.durable),
                 wal_fs: DiskFs::new(setup.durable),
+                power: None,
                 skew_ms: Arc::new(AtomicI64::new(skew_ms as i64)),
                 shard: None,
                 replica: None,
                 wal: None,
                 starts: 0,
             };
+            if setup.power {
+                member.power = Some(member.disk());
+            }
             members.insert(id, member);
         }
         let mut group = Self {
@@ -579,7 +653,7 @@ impl Group {
             start: tokio::time::Instant::now(),
         };
         for id in group.ids() {
-            group.open_shard(id);
+            group.open_shard(id).unwrap();
         }
         group
     }
@@ -599,15 +673,19 @@ impl Group {
         self.members.keys().copied().collect()
     }
 
-    fn open_shard(&mut self, id: NodeId) {
+    fn open_shard(&mut self, id: NodeId) -> Result<(), LogError> {
         let identity = identity(self.group);
         let clock = self.clock(id);
         let member = self.members.get_mut(&id).unwrap();
-        let fs: Arc<dyn Fs> = member.engine_fs.clone();
+        let fs: Arc<dyn Fs> = match &member.power {
+            Some(power) => power.clone(),
+            None => member.engine_fs.clone(),
+        };
         let root = member.root.join("shard");
         let engine = member.engine.as_ref().expect("an open Engine");
-        let shard = (engine.open_replicated_shard(fs, &root, identity, clock)).unwrap();
+        let shard = engine.open_replicated_shard(fs, &root, identity, clock)?;
         member.shard = Some(Arc::new(shard));
+        Ok(())
     }
 
     /// Replica `id`'s clock.
@@ -635,13 +713,22 @@ impl Group {
 
     /// Starts Replica `id`, its Shard and Replication WAL opened first if they are not.
     pub async fn start_member(&mut self, id: NodeId) {
+        self.try_start_member(id).await.unwrap()
+    }
+
+    /// [`Self::start_member`], or why Replica `id` does not serve: its Shard or its Raft refused
+    /// to open, and it stays stopped.
+    pub async fn try_start_member(&mut self, id: NodeId) -> Result<(), String> {
         if self.members[&id].shard.is_none() {
-            self.open_shard(id);
+            self.open_shard(id).map_err(|e| e.to_string())?;
         }
         let (setup, group, clock) = (&self.setup, self.group, self.clock(id));
         let member = self.members.get_mut(&id).unwrap();
         let shard = Arc::clone(member.shard.as_ref().unwrap());
-        let wal_fs: Arc<dyn Fs> = member.wal_fs.clone();
+        let wal_fs: Arc<dyn Fs> = match &member.power {
+            Some(power) => power.clone(),
+            None => member.wal_fs.clone(),
+        };
         let wal_dir = member.root.join("wal");
         let wal = LogStore::open(wal_fs, &wal_dir, &setup.syncer, SEGMENT_BYTES).unwrap();
         let network = Factory {
@@ -657,12 +744,43 @@ impl Group {
             clock,
         };
         member.starts += 1;
-        member.wal = Some(wal.clone());
-        let replica = Replica::open(id, shard, wal, network, options)
-            .await
-            .unwrap();
+        let replica = match Replica::open(id, shard, wal.clone(), network, options).await {
+            Ok(replica) => replica,
+            Err(e) => {
+                member.shard = None;
+                return Err(e.to_string());
+            }
+        };
+        member.wal = Some(wal);
         self.net.register(group, id, replica.raft().clone());
         member.replica = Some(Arc::new(replica));
+        Ok(())
+    }
+
+    /// Cuts Replica `id`'s power, which must run on [`Setup::power`]'s disk: both its disks go
+    /// back to what they synced, `directories` (its Engine's Operation and PK directories) is
+    /// lost too if asked, and its Node restarts: its Engine, Shard and Replica open again. Why
+    /// it does not serve, if it does not.
+    pub async fn power_cut(&mut self, id: NodeId, directories: bool) -> Result<(), String> {
+        let member = &self.members[&id];
+        member
+            .power
+            .as_ref()
+            .expect("on a disk that loses power")
+            .recover();
+        if member.replica.is_some() {
+            self.stop_member(id).await;
+        }
+        let member = self.members.get_mut(&id).unwrap();
+        member.shard = None;
+        drop(member.engine.take());
+        if directories {
+            std::fs::remove_dir_all(member.root.join("directories")).unwrap();
+        }
+        member.engine =
+            Some(Engine::open(&member.root.join("directories"), engine_config()).unwrap());
+        member.power = Some(member.disk());
+        self.try_start_member(id).await
     }
 
     /// Stops Replica `id`, and closes its Shard and Replication WAL.

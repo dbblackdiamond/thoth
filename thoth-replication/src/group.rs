@@ -28,7 +28,9 @@ use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
 use openraft::network::NetSnapshot;
 use openraft::raft::responder::Responder;
 use openraft::storage::{ApplyResponder, EntryResponder, RaftStateMachine};
-use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
+use openraft::type_config::alias::{
+    LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
+};
 use openraft::{
     EmptyNode, EntryPayload, LinearizerOption, OptionalSend, RaftLogReader, RaftNetworkFactory,
     RaftSnapshotBuilder, ReadPolicy, SnapshotPolicy, StoredMembership,
@@ -44,7 +46,8 @@ use std::time::{Duration, Instant};
 use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::log::{
-    Ack, AppendError, Appended, CommittedBatch, ReplicatedBatch, Revision, Shard,
+    Ack, AppendError, Appended, CommittedBatch, MembershipRecord, Reopened, ReplicatedBatch,
+    Revision, Shard,
 };
 use thoth_format::{EntryId, RecordBody};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
@@ -386,6 +389,12 @@ impl Replica {
         } = options;
         let applying = Arc::<Applying>::default();
         let blocking = wal.blocking();
+        // Purged only through what a power cut reopens from (RS3, spec/recovery).
+        let durable = Arc::downgrade(&shard);
+        wal.hold_purge_to(Box::new(move || {
+            let checkpoint = durable.upgrade()?.durable_checkpoint()?;
+            checkpoint.entry.map(|e| e.index)
+        }));
         let machine = StateMachine {
             shard: Arc::clone(&shard),
             blocking,
@@ -616,6 +625,34 @@ fn entry_id(log_id: &LogId) -> EntryId {
     }
 }
 
+fn log_id(entry: EntryId) -> LogId {
+    LogId::new_term_index(entry.primary_term, entry.index)
+}
+
+/// A Membership as the Replication checkpoint keeps it, which the Engine stores unread.
+fn encode_membership(m: &MembershipOf<Types>) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(m, &mut bytes).map_err(io::Error::other)?;
+    Ok(bytes)
+}
+
+fn decode_membership(bytes: &[u8]) -> io::Result<MembershipOf<Types>> {
+    ciborium::from_reader(bytes).map_err(|e| {
+        io::Error::other(format!(
+            "the Replication checkpoint's Membership does not decode: {e}"
+        ))
+    })
+}
+
+/// A Replica that does not serve: its Shard's open and its Replication WAL establish no one
+/// Applied position (RS3).
+fn unrecoverable(why: String) -> io::Error {
+    tracing::error!(%why, "Replication group: the Replica does not serve");
+    io::Error::other(format!(
+        "no consistent Applied position, the Replica does not serve: {why}"
+    ))
+}
+
 /// A Replica's state machine: its Engine Shard, which applies every committed entry that
 /// carries a Batch in the group's order (RS1, RS2).
 pub struct StateMachine {
@@ -640,10 +677,10 @@ struct Order {
     seq: u64,
 }
 
-/// The Engine's answer to an entry handed to it.
-type Answer = Pin<Box<dyn Future<Output = Result<Appended, AppendError>> + Send>>;
+/// The Engine's answer to an entry handed to it: its Batch's, `None` for one without.
+type Answer = Pin<Box<dyn Future<Output = Result<Option<Appended>, AppendError>> + Send>>;
 
-/// A committed entry handed to the Engine, or one without a Batch.
+/// A committed entry handed to the Engine.
 struct InFlight {
     entry: LogId,
     responder: Option<ApplyResponder<Types>>,
@@ -651,9 +688,8 @@ struct InFlight {
     sent: Instant,
 }
 
-/// An entry in flight with its Engine's answer, `None` for an entry without a Batch, and when
-/// the answer came.
-type Answered = (InFlight, Option<Result<Appended, AppendError>>, Instant);
+/// An entry in flight with its Engine's answer, and when the answer came.
+type Answered = (InFlight, Result<Option<Appended>, AppendError>, Instant);
 
 /// The entries one `apply` has handed over, answered in their order, and their frame bytes. What
 /// it still holds when it is dropped, an `apply` cut short, leaves `applying`.
@@ -674,20 +710,14 @@ impl Flight {
         }
     }
 
-    fn push(&mut self, entry: InFlight, answer: Option<Answer>) {
-        let Some(answer) = answer else {
-            let at = entry.sent;
-            self.answers
-                .push_back(Box::pin(std::future::ready((entry, None, at))));
-            return;
-        };
+    fn push(&mut self, entry: InFlight, answer: Answer) {
         let bytes = entry.bytes;
         (self.batches, self.bytes) = (self.batches + 1, self.bytes + bytes);
         self.applying.entries.fetch_add(1, Ordering::Relaxed);
         self.applying.bytes.fetch_add(bytes, Ordering::Relaxed);
         self.answers.push_back(Box::pin(async move {
             let answered = answer.await;
-            (entry, Some(answered), Instant::now())
+            (entry, answered, Instant::now())
         }));
     }
 
@@ -764,23 +794,19 @@ impl StateMachine {
     /// application on this Replica (RS2).
     fn answer(&self, flight: &mut Flight, answered: Answered) -> io::Result<()> {
         let (entry, answer, at) = answered;
+        flight.answered(entry.bytes);
         let outcome = match answer {
-            None => Outcome::NoBatch,
-            Some(answer) => {
-                flight.answered(entry.bytes);
-                match answer {
-                    Ok(Appended { ack, deduped }) => {
-                        self.answered_at(ack.first_seq, ack.last_seq, deduped);
-                        Outcome::Batch {
-                            first_seq: ack.first_seq,
-                            last_seq: ack.last_seq,
-                            deduped,
-                        }
-                    }
-                    Err(e) if conflict(&e) => Outcome::OpIdConflict,
-                    Err(e) => return Err(failed(&entry.entry, &e)),
+            Ok(None) => Outcome::NoBatch,
+            Ok(Some(Appended { ack, deduped })) => {
+                self.answered_at(ack.first_seq, ack.last_seq, deduped);
+                Outcome::Batch {
+                    first_seq: ack.first_seq,
+                    last_seq: ack.last_seq,
+                    deduped,
                 }
             }
+            Err(e) if conflict(&e) => Outcome::OpIdConflict,
+            Err(e) => return Err(failed(&entry.entry, &e)),
         };
         if let Some(responder) = entry.responder {
             responder.send(Response {
@@ -832,8 +858,9 @@ impl StateMachine {
         }
     }
 
-    /// Hands each committed entry of `entries` that carries a Batch to the Engine, in order,
-    /// once this Replica's Replication WAL holds it durably and the [`Budget`] has room, and
+    /// Hands each committed entry of `entries` to the Engine, in order, once this Replica's
+    /// Replication WAL holds it durably and the [`Budget`] has room: its Batch, or its
+    /// Membership change, or nothing, so its Replication checkpoint moves past it (RS3); and
     /// answers the entries in flight as their Engine does. An error on the first entry that
     /// fails, or that cannot be made durable: none after it is handed over.
     async fn hand_over<S>(&self, entries: &mut S, flight: &mut Flight) -> io::Result<()>
@@ -855,10 +882,11 @@ impl StateMachine {
             self.durable(flight, entry.log_id.index).await?;
             let log_id = entry.log_id;
             self.handing(&log_id);
-            let answer = match entry.payload {
+            let id = entry_id(&log_id);
+            let mut answer: Answer = match entry.payload {
                 EntryPayload::Normal(p) => {
                     let committed = CommittedBatch {
-                        entry: entry_id(&log_id),
+                        entry: id,
                         proposed_at_ms: p.proposed_at_ms,
                         op_id_retention_ms: p.op_id_retention_ms,
                         batch: ReplicatedBatch {
@@ -866,16 +894,28 @@ impl StateMachine {
                             frames: p.frames,
                         },
                     };
-                    let mut answer: Answer = Box::pin(self.shard.apply_committed(committed));
-                    match (&mut answer).now_or_never() {
-                        // Refused at once, before the writer: no later entry may reach it.
-                        Some(Err(e)) if !conflict(&e) => return Err(failed(&log_id, &e)),
-                        // Answered already: a future that ended is not polled again.
-                        Some(answered) => Some(Box::pin(std::future::ready(answered)) as Answer),
-                        None => Some(answer),
-                    }
+                    Box::pin(self.shard.apply_committed(committed).map(|r| r.map(Some)))
                 }
-                EntryPayload::Blank | EntryPayload::Membership(_) => None,
+                EntryPayload::Membership(m) => {
+                    let m = Some(encode_membership(&m)?);
+                    Box::pin(
+                        self.shard
+                            .apply_without_batch(id, m)
+                            .map(|r| r.map(|()| None)),
+                    )
+                }
+                EntryPayload::Blank => Box::pin(
+                    self.shard
+                        .apply_without_batch(id, None)
+                        .map(|r| r.map(|()| None)),
+                ),
+            };
+            let answer = match (&mut answer).now_or_never() {
+                // Refused at once, before the writer: no later entry may reach it.
+                Some(Err(e)) if !conflict(&e) => return Err(failed(&log_id, &e)),
+                // Answered already: a future that ended is not polled again.
+                Some(answered) => Box::pin(std::future::ready(answered)) as Answer,
+                None => answer,
             };
             let entry = InFlight {
                 entry: log_id,
@@ -907,30 +947,37 @@ impl StateMachine {
         handed.and(answered)
     }
 
-    /// The last Membership change the Replication WAL holds at or before `applied`, which the
-    /// Shard reports applied: openraft reads every later one from the WAL itself.
-    ///
-    /// shortcut: read back from the Replication WAL, which keeps every entry while nothing
-    /// purges it; the Replication checkpoint records the Membership (thoth-ng-5eyq.5).
-    async fn membership_at(
-        &mut self,
-        applied: Option<&LogId>,
-    ) -> io::Result<StoredMembershipOf<Types>> {
-        let Some(applied) = applied else {
-            return Ok(StoredMembership::default());
+    /// The last Membership change among the entries between the open's cut, its durable
+    /// Replication checkpoint, and its Applied position, the last Batch after it (RS3): from the
+    /// Replication WAL, which must hold every one, or the Replica does not serve. Never a gap
+    /// passed over: openraft would purge one at startup.
+    async fn changes_since_cut(&mut self, r: Reopened) -> io::Result<Option<MembershipRecord>> {
+        let Some(position) = r.position else {
+            return Ok(None);
         };
-        let mut end = applied.index + 1;
-        while end > 0 {
-            let start = end.saturating_sub(64);
-            let entries = self.wal.try_get_log_entries(start..end).await?;
-            for entry in entries.iter().rev() {
-                if let EntryPayload::Membership(m) = &entry.payload {
-                    return Ok(StoredMembership::new(Some(entry.log_id), m.clone()));
-                }
-            }
-            end = start;
+        let from = r.cut.map_or(0, |c| c.index + 1);
+        let entries = self.wal.try_get_log_entries(from..=position.index).await?;
+        let mut held = entries.iter().map(|e| e.log_id);
+        let missing = (from..=position.index).find(|&i| held.next().is_none_or(|l| l.index != i));
+        let last = entries.last().map(|e| entry_id(&e.log_id));
+        if let Some(index) = missing.or((last != Some(position)).then_some(position.index)) {
+            return Err(unrecoverable(format!(
+                "the Replication WAL lacks entry {index} of those between the Replication \
+                 checkpoint's entry {:?} and the Applied position {position:?}, which the \
+                 Canonical log's last BatchCommit names",
+                r.cut
+            )));
         }
-        Ok(StoredMembership::default())
+        let change = entries.iter().rev().find_map(|e| match &e.payload {
+            EntryPayload::Membership(m) => Some((entry_id(&e.log_id), m)),
+            _ => None,
+        });
+        change
+            .map(|(entry, m)| {
+                let encoded = encode_membership(m)?;
+                Ok(MembershipRecord { entry, encoded })
+            })
+            .transpose()
     }
 }
 
@@ -980,22 +1027,33 @@ impl RaftStateMachine<Types> for StateMachine {
     type SnapshotData = ();
     type SnapshotBuilder = NoSnapshot;
 
-    /// The Shard's own Applied position, never one this state machine keeps: after a reopen,
-    /// the entry of its last Batch, so openraft delivers again every entry after it, those
-    /// without a Batch, duplicates and conflicts included, and they restore the logical time
-    /// they brought (RS1). The Membership is the last change the Replication WAL holds up to it.
+    /// The Shard's own Applied position and Membership, its live Replication checkpoint's,
+    /// never what this state machine keeps (RS3): after a reopen, the entry of the last Batch
+    /// past its durable Replication checkpoint, or the checkpoint's own when there is none, so
+    /// openraft delivers again every entry after it, those without a Batch, duplicates and
+    /// conflicts included, and they restore the logical time they brought (RS1). The
+    /// Membership is the checkpoint's, replaced by the last change the Replication WAL holds up
+    /// to that entry; openraft reads the later ones from the WAL itself.
     async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembershipOf<Types>)> {
-        let applied = self
-            .shard
-            .applied()
-            .ok_or_else(|| io::Error::other("the Shard was opened without a Replication group"))?;
-        let (seq, applied) = (applied.seq, applied.entry);
-        let applied = applied.map(|e| LogId::new_term_index(e.primary_term, e.index));
+        let unreplicated = || io::Error::other("the Shard was opened without a Replication group");
+        let reopened = self.shard.reopened().ok_or_else(unreplicated)?;
+        if !reopened.membership_known {
+            let change = self.changes_since_cut(reopened).await?;
+            self.shard.recovered(change);
+        }
+        let checkpoint = (self.shard.replication_checkpoint()).ok_or_else(unreplicated)?;
+        let applied = checkpoint.entry.map(log_id);
         *self.order() = Order {
             entry: applied,
-            seq,
+            seq: checkpoint.seq,
         };
-        let membership = self.membership_at(applied.as_ref()).await?;
+        let membership = match checkpoint.membership {
+            None => StoredMembership::default(),
+            Some(m) => {
+                let membership = decode_membership(&m.encoded)?;
+                StoredMembership::new(Some(log_id(m.entry)), membership)
+            }
+        };
         Ok((applied, membership))
     }
 
@@ -1016,9 +1074,11 @@ impl RaftStateMachine<Types> for StateMachine {
             // This task blocks its thread and never yields, so it never takes tokio's
             // cooperative budget, which only a yield refills: a poll past it would wait for
             // that yield, for ever.
-            true => tokio::task::coop::unconstrained(self.apply_all(&mut entries)).await,
-            false => self.apply_all(&mut entries).await,
+            true => tokio::task::coop::unconstrained(self.apply_all(&mut entries)).await?,
+            false => self.apply_all(&mut entries).await?,
         }
+        // A purge held back for the durable Replication checkpoint, if one now covers more.
+        self.wal.purge_deferred().await
     }
 
     async fn get_snapshot_builder(&mut self) -> NoSnapshot {

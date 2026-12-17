@@ -495,8 +495,9 @@ fn a_batch_past_the_budget_in_bytes_is_refused_for_good_not_retryably() {
     });
 }
 
-/// A Replica restarted reports the Membership the Replication WAL holds up to its Shard's last
-/// Batch, however far back, and openraft takes any later change from the WAL.
+/// A Replica restarted reports the Membership its Replication checkpoint holds, replaced by the
+/// last change the Replication WAL holds up to its Shard's last Batch, however far back, and
+/// openraft takes any later change from the WAL (RS3).
 #[test]
 fn a_replica_restarted_keeps_its_membership_from_far_back_and_a_change_past_its_last_batch() {
     run(async {
@@ -527,9 +528,12 @@ fn a_replica_restarted_keeps_its_membership_from_far_back_and_a_change_past_its_
         let raft = group.replica(primary).raft();
         raft.add_learner(9, EmptyNode {}, false).await.unwrap();
         group.wait_all_applied(primary).await;
-        let last_batch = group.shard(restarted).applied().unwrap().entry.unwrap();
+        let last_batch = *entries(&records(group.shard(restarted))).last().unwrap();
         let change = membership(&group, primary).log_id().unwrap();
-        assert!(change.index > last_batch.index);
+        assert!(change.index > last_batch.1);
+        // Its Engine took the change: its Replication checkpoint holds it.
+        let checkpoint = group.shard(restarted).replication_checkpoint().unwrap();
+        assert_eq!(checkpoint.membership.unwrap().entry.index, change.index);
         group.stop_member(restarted).await;
         group.start_member(restarted).await;
         same(&group, restarted, primary).await;

@@ -94,7 +94,7 @@ use std::ops::RangeBounds;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use thoth_engine::fs::{Fs, FsError, FsFile};
 use tokio::sync::watch;
 
@@ -431,7 +431,7 @@ impl<C: RaftTypeConfig> Replay<C> {
 ///
 /// shortcut: every entry the Replication WAL retains is also held in memory, so the retained
 /// WAL must fit in memory; read entries back from their segments by an index of offsets once a
-/// Shard's retention (its snapshot policy, bead thoth-ng-5eyq.5) outgrows that.
+/// Shard's retention (its snapshot policy, bead thoth-ng-5eyq.8) outgrows that.
 pub struct LogStore<C: RaftTypeConfig> {
     shared: Arc<Shared<C>>,
 }
@@ -466,7 +466,15 @@ struct Shared<C: RaftTypeConfig> {
     /// (ADR-0016): a wait on it only ever sleeps behind a Syncer's threads, which no seeded
     /// harness runs, as under `Syncer::blocking` every entry is durable before it is applied.
     durable: watch::Sender<(Option<u64>, bool)>,
+    /// The highest index a purge may reach, `None` for none ([`LogStore::hold_purge_to`]);
+    /// unset, any.
+    bound: OnceLock<PurgeBound>,
+    /// A purge asked for past the bound, done once the bound reaches it.
+    deferred: Mutex<Option<LogIdOf<C>>>,
 }
+
+/// What [`LogStore::hold_purge_to`] reads at each purge.
+pub type PurgeBound = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 struct State<C: RaftTypeConfig> {
     log: Log<C>,
@@ -611,6 +619,8 @@ where
             removing: Mutex::new(()),
             poisoned: AtomicBool::new(false),
             durable,
+            bound: OnceLock::new(),
+            deferred: Mutex::new(None),
         };
         // Those a crash during a purge left.
         shared.remove_purged()?;
@@ -638,6 +648,52 @@ where
             Arc::clone(&self.shared).flush();
         }
         (rx.await).map_err(|_| io::Error::other("the Replication WAL's Syncer stopped"))?
+    }
+
+    /// Every later purge reaches at most the index `bound` gives then, none while it gives
+    /// `None`: a Replica's Replication WAL keeps every entry after its durable Replication
+    /// checkpoint, which a reopen needs (RS3). The rest of a purge waits for the bound to move
+    /// ([`Self::purge_deferred`]). Set once.
+    pub fn hold_purge_to(&self, bound: PurgeBound) {
+        let _ = self.shared.bound.set(bound);
+    }
+
+    /// Purges as far as the bound now allows towards the furthest purge asked for.
+    pub async fn purge_deferred(&self) -> io::Result<()> {
+        let Some(target) = lock(&self.shared.deferred).clone() else {
+            return Ok(());
+        };
+        let bound = self.shared.bound.get().map_or(Some(u64::MAX), |b| b());
+        let through = match bound >= Some(target.index()) {
+            true => Some(target.clone()),
+            false => {
+                let s = self.shared.state();
+                bound.and_then(|b| s.log.entries.get(&b).map(|e| e.log_id()))
+            }
+        };
+        let Some(through) = through else {
+            return Ok(());
+        };
+        if through.index() == target.index() {
+            let mut deferred = lock(&self.shared.deferred);
+            if deferred
+                .as_ref()
+                .is_some_and(|d| d.index() <= target.index())
+            {
+                *deferred = None;
+            }
+        }
+        // A purge whose sync failed holds in memory: a retry must not find it done.
+        self.shared.check()?;
+        let index = through.index();
+        let purged = self.shared.state().log.purged.as_ref().map(|p| p.index());
+        if purged < Some(index) {
+            let bytes = record(PURGE, &through)?;
+            (self.write_durably(bytes, |s| s.log.purge(through.clone()))).await?;
+            let mut s = self.shared.state();
+            s.removable = s.removable.max(Some(index));
+        }
+        self.shared.remove_purged()
     }
 
     /// Whether every wait on this store's disk blocks the thread ([`Syncer::blocking`]).
@@ -958,18 +1014,19 @@ where
         self.write_durably(bytes, truncate).await
     }
 
+    /// Purges through `through`, or as far as [`LogStore::hold_purge_to`]'s bound allows, the
+    /// rest once it moves.
     async fn purge(&mut self, through: LogIdOf<C>) -> io::Result<()> {
-        // A purge whose sync failed holds in memory: a retry must not find it done.
-        self.shared.check()?;
-        let index = through.index();
-        let purged = self.shared.state().log.purged.as_ref().map(|p| p.index());
-        if purged < Some(index) {
-            let bytes = record(PURGE, &through)?;
-            (self.write_durably(bytes, |s| s.log.purge(through.clone()))).await?;
-            let mut s = self.shared.state();
-            s.removable = s.removable.max(Some(index));
+        {
+            let mut deferred = lock(&self.shared.deferred);
+            if deferred
+                .as_ref()
+                .is_none_or(|d| d.index() < through.index())
+            {
+                *deferred = Some(through);
+            }
         }
-        self.shared.remove_purged()
+        self.purge_deferred().await
     }
 }
 
