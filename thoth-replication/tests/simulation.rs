@@ -1299,13 +1299,13 @@ fn seeded_runs_keep_every_acknowledged_write_and_every_replica_alike() {
 }
 
 /// A seed run twice makes the same step log: the same partitions, elections, commits and
-/// answers, through restarts, a stalled Engine, a catch-up, clocks hours apart and a Primary
-/// Replica cut off with gets in flight; and its Op ids expire in several waves.
+/// answers, through restarts, power cuts, a stalled Engine, a catch-up, clocks hours apart and a
+/// Primary Replica cut off with gets in flight; and its Op ids expire in several waves.
 #[test]
 fn a_seed_run_twice_makes_the_same_schedule() {
     let limit = Duration::from_secs(600);
-    let first = run_seed(6, 150, limit).unwrap_or_else(|e| panic!("{e}"));
-    let again = run_seed(6, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    let first = run_seed(5, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    let again = run_seed(5, 150, limit).unwrap_or_else(|e| panic!("{e}"));
     for kind in [
         "restart:",
         "power cut:",
