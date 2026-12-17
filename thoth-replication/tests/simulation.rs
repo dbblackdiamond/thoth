@@ -6,7 +6,8 @@
 //! set hours from the group's, which moves on past an Op id's retention at times, a catch-up of
 //! hundreds of entries, a clean restart of a Replica (its Engine and Replication WAL closed and
 //! opened again). Clients write under Op ids, send a write left unanswered once more through
-//! another Replica, and get.
+//! another Replica, and get through the Primary Replica they see (`Replica::get`), which is at
+//! times cut off with gets in flight.
 //!
 //! The checks, at each settle (links healed, every Replica caught up) and at the end, against a
 //! model that decides each committed entry from the committed history alone, as RS1 says every
@@ -24,14 +25,14 @@
 //! - no two Replicas are seen Primary Replica, nor answer writes as one, under one Primary term
 //!   (seen at the end of each step and at each settle);
 //! - no Replica stopped, and none counts an entry in flight once caught up;
-//! - a get reads only a committed Put, and never an older one than it read before on that
-//!   Replica, nor one older than a write acknowledged and applied there; none runs while an
-//!   entry is with an Engine;
+//! - a get answered reads a committed Put, and every write acknowledged before it was sent, and
+//!   no older Put than a get answered before it was sent read (RS3); one refused is refused
+//!   retryably within its deadline;
 //! - a catch-up's writes are all acknowledged, its Data Replica ends more than one AppendEntries
 //!   behind, and every Replica applies the whole log after.
 //!
-//! A write refused as none of the simulation's may be fails the run at the next settle, naming
-//! the refusal.
+//! A write or a get refused as none of the simulation's may be fails the run at the next settle,
+//! naming the refusal.
 //!
 //! The state machine's own debug assertions (entries in order, none twice, Seqs without a gap)
 //! run under every step. A failing seed prints itself and its step log; a seed run twice makes
@@ -58,10 +59,12 @@ use std::time::Duration;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::{EntryId, LogRecord, RecordBody};
-use thoth_replication::group::{self, Budget, NodeId, Proposal, Replica, WriteError};
+use thoth_replication::group::{self, Budget, GetError, NodeId, Proposal, Replica, WriteError};
 
 /// How long a client waits for a write's answer before it gives up.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A get's deadline.
+const GET_DEADLINE: Duration = Duration::from_secs(5);
 /// The Op ids clients draw from, so writes are sent again and collide.
 const OPS: u64 = 60;
 const SETTLE_EVERY: u64 = 50;
@@ -95,11 +98,38 @@ struct Attempt {
     answer: Option<Answer>,
 }
 
+/// A client's get.
+struct GetAttempt {
+    at: String,
+    pk: Vec<u8>,
+    /// The least Seq it may read its key at: of the Put of a write acknowledged, or that a get
+    /// answered read, before it was sent.
+    floor: u64,
+    /// `None` while in flight.
+    answer: Option<GetAnswer>,
+}
+
+/// What a get was answered.
+#[derive(Debug, Clone, PartialEq)]
+enum GetAnswer {
+    /// Its key's Put, its payload and Seq.
+    Read(Option<(Vec<u8>, u64)>),
+    /// Refused retryably within its deadline, or the Replica stopped: why.
+    Refused(String),
+    /// Refused as no get of the simulation may be, or past its deadline: the run fails at the
+    /// next settle.
+    Unexpected(String),
+}
+
 /// What the steps and the clients' tasks share, and what a failure prints.
 #[derive(Default)]
 struct Shared {
     log: Vec<String>,
     attempts: Vec<Attempt>,
+    gets: Vec<GetAttempt>,
+    /// Each key's least Seq a get sent now may read it at ([`GetAttempt::floor`]).
+    floor: HashMap<Vec<u8>, u64>,
+    /// Writes and gets.
     in_flight: usize,
 }
 
@@ -109,11 +139,10 @@ fn lock(shared: &Log) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a get read on a Replica: the Put's payload and Seq.
-struct Read {
-    at: String,
-    pk: Vec<u8>,
-    read: Option<(Vec<u8>, u64)>,
+/// Raises `pk`'s floor to `seq`.
+fn raise(floor: &mut HashMap<Vec<u8>, u64>, pk: Vec<u8>, seq: u64) {
+    let at = floor.entry(pk).or_default();
+    *at = (*at).max(seq);
 }
 
 /// What the committed history decides for an entry that carries a Batch.
@@ -240,11 +269,8 @@ struct Sim {
     step: u64,
     /// Each Replica's Primary term, Primary Replica and last applied entry, as last logged.
     seen: BTreeMap<NodeId, String>,
-    /// Every Op id written, and the reads since the last settle.
+    /// Every Op id written.
     ops: BTreeSet<String>,
-    reads: Vec<Read>,
-    /// The highest Seq each Replica read each key at.
-    read_seq: HashMap<(NodeId, Vec<u8>), u64>,
     /// The committed history at the last settle.
     history: Vec<(EntryId, Option<Proposal>)>,
     settles: u64,
@@ -279,8 +305,6 @@ impl Sim {
             step: 0,
             seen: BTreeMap::new(),
             ops: BTreeSet::new(),
-            reads: Vec::new(),
-            read_seq: HashMap::new(),
             history: Vec::new(),
             settles: 0,
             primaries: BTreeMap::new(),
@@ -376,6 +400,13 @@ impl Sim {
                 Ok(Err(e)) => Answer::Unexpected(e.to_string()),
             };
             let mut s = lock(&shared);
+            if let Answer::Acked { first, .. } = answer {
+                for (k, m) in mutations(&op, &value).into_iter().enumerate() {
+                    if let RecordBody::Put(p) = m {
+                        raise(&mut s.floor, p.pk, first + 1 + k as u64);
+                    }
+                }
+            }
             let line = format!(
                 "{:>8} ms      answer #{index} {op}={value} through {through}: {answer:?}",
                 start.elapsed().as_millis()
@@ -420,7 +451,14 @@ impl Sim {
                 }
             }
             33..=39 => self.retry(),
-            40..=51 => self.get(),
+            40..=49 => {
+                let through = self.target();
+                self.get(through);
+            }
+            50..=51 => match self.primary() {
+                Some(id) => self.cut_with_gets(id).await,
+                None => self.log("gets: no Primary Replica to cut off".to_owned()),
+            },
             52..=55 => {
                 let id = self.pick(&ids);
                 self.log(format!("partition: {id} cut off both ways"));
@@ -522,61 +560,97 @@ impl Sim {
         self.spawn_write(through, op, value);
     }
 
-    /// Reads a key on a running Replica, and checks what holds without a Read barrier.
-    ///
-    /// shortcut: a get may be stale, on a deposed Primary Replica or any other: it is checked
-    /// only to read a committed Put, never an older one than that Replica read or applied for
-    /// an acknowledged write; a get through the Primary Replica that reads every write
-    /// acknowledged before it began is checked once gets take a Read barrier
-    /// (thoth-ng-5eyq.4).
-    fn get(&mut self) {
-        let running = self.running();
-        let id = self.pick(&running);
+    /// Sends a get of a key through `through`, its answer recorded once it comes, with the least
+    /// Seq it may read the key at (RS3): a get answered reads every write acknowledged before it
+    /// was sent, whichever Primary Replica acknowledged it, and what every get answered before it
+    /// read; one refused is refused within its deadline.
+    fn get(&mut self, through: NodeId) {
         let pk = match self.draw(4) {
             0 => b"pk-shared".to_vec(),
             _ => format!("pk-op-{}", self.draw(OPS)).into_bytes(),
         };
-        // openraft hands an apply range over as `stream::iter` and every wait of the state
-        // machine blocks under `Syncer::blocking`, so a range is applied and answered within one
-        // poll: no get runs while an entry is with an Engine.
-        let applying = self.group.replica(id).applying();
-        assert_eq!(applying, (0, 0), "a get on {id} with entries in flight");
-        let shard = self.group.shard(id);
-        let applied = shard.applied().unwrap().seq;
-        let read = shard
-            .get(&pk)
-            .unwrap()
-            .map(|r| (r.payload, r.doc_key.put_seq));
-        let seq = read.as_ref().map_or(0, |r| r.1);
-        let at = format!(
-            "get on {id} of {} at step {}",
-            String::from_utf8_lossy(&pk),
-            self.step
-        );
-        self.log(format!("{at}: Seq {seq}"));
-        let before = self.read_seq.insert((id, pk.clone()), seq).unwrap_or(0);
-        assert!(seq >= before, "{at}: Seq {seq} after Seq {before}");
-        // Every acknowledged write this Replica has applied: its Put of `pk`, by its place.
-        let s = lock(&self.shared);
-        for a in &s.attempts {
-            let Some(Answer::Acked { first, last, .. }) = a.answer else {
-                continue;
-            };
-            let place = mutations(&a.op, &a.value).iter().position(|m| match m {
-                RecordBody::Put(p) => p.pk == pk,
-                _ => false,
+        self.get_of(through, pk);
+    }
+
+    fn get_of(&mut self, through: NodeId, pk: Vec<u8>) {
+        let replica: Arc<Replica> =
+            Arc::clone(self.group.members[&through].replica.as_ref().unwrap());
+        let (shared, start) = (Arc::clone(&self.shared), self.start);
+        let at = format!("get of {} through {through}", String::from_utf8_lossy(&pk));
+        let (index, floor) = {
+            let mut s = lock(&shared);
+            s.in_flight += 1;
+            let floor = s.floor.get(&pk).copied().unwrap_or(0);
+            let (at, pk) = (at.clone(), pk.clone());
+            s.gets.push(GetAttempt {
+                at,
+                pk,
+                floor,
+                answer: None,
             });
-            if let Some(k) = place.filter(|_| last <= applied) {
-                let put = first + 1 + k as u64;
-                assert!(
-                    seq >= put,
-                    "{at}: Seq {seq}, below write {}'s Put at {put}",
-                    a.op
-                );
+            (s.gets.len() - 1, floor)
+        };
+        self.log(format!("get #{index}: {at}, at Seq {floor} or later"));
+        tokio::spawn(async move {
+            let sent = tokio::time::Instant::now();
+            let got = replica.get(&pk, GET_DEADLINE).await;
+            let took = sent.elapsed();
+            let answer = match got {
+                _ if took > GET_DEADLINE => GetAnswer::Unexpected(format!("answered in {took:?}")),
+                Ok(read) => GetAnswer::Read(read.map(|r| (r.payload, r.doc_key.put_seq))),
+                Err(GetError::Read(e)) => GetAnswer::Unexpected(e.to_string()),
+                Err(e) => GetAnswer::Refused(e.to_string()),
+            };
+            let mut s = lock(&shared);
+            if let GetAnswer::Read(Some((_, seq))) = answer {
+                raise(&mut s.floor, pk, seq);
+            }
+            let line = match &answer {
+                GetAnswer::Read(read) => format!("Seq {:?}", read.as_ref().map(|r| r.1)),
+                other => format!("{other:?}"),
+            };
+            let line = format!(
+                "{:>8} ms      answer get #{index}: {line}",
+                start.elapsed().as_millis()
+            );
+            s.log.push(line);
+            s.gets[index].answer = Some(answer);
+            s.in_flight -= 1;
+        });
+    }
+
+    /// Sends gets through the Primary Replica `id` and cuts it off with them in flight: at once,
+    /// before they reach it, or once their rounds are on their way. Then sends gets to the next
+    /// Primary Replica the moment it sees itself one, before its first entry may have committed;
+    /// and once it acknowledged a write, gets of what the write changed through both, the one
+    /// cut off still seeing itself Primary Replica.
+    async fn cut_with_gets(&mut self, id: NodeId) {
+        for _ in 0..1 + self.draw(4) {
+            self.get(id);
+        }
+        let ms = self.pick(&[0, 0, 1, 5, 30]);
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        self.log(format!(
+            "partition: the Primary Replica {id} cut off, gets in flight"
+        ));
+        self.group.net.isolate(id, self.group.ids());
+        for _ in 0..15_000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if let Some(next) = self.primary().filter(|&p| p != id) {
+                for _ in 0..1 + self.draw(3) {
+                    self.get(next);
+                }
+                let (op, value) = self.draw_write();
+                self.write(next, op, value).await;
+                for through in [id, next] {
+                    self.get_of(through, b"pk-shared".to_vec());
+                }
+                return;
             }
         }
-        drop(s);
-        self.reads.push(Read { at, pk, read });
+        self.log("gets: no other Primary Replica within 15 s".to_owned());
     }
 
     /// Holds a Replica's Engine syncs for a few ms of real time: its writer stalls. On one
@@ -858,13 +932,24 @@ impl Sim {
                 ids[0]
             );
         }
-        // Each key at the model's latest Put on every Replica; never-committed ones nowhere.
+        // Each key at the model's latest Put on every Replica, and in a get through the Primary
+        // Replica; never-committed ones nowhere.
         let mut pks: BTreeSet<Vec<u8>> = (self.ops.iter())
             .map(|op| format!("pk-{op}").into_bytes())
             .collect();
         pks.insert(b"pk-shared".to_vec());
         for pk in &pks {
             let want = model.latest.get(pk).cloned();
+            let got = self.group.replica(primary).get(pk, GET_DEADLINE).await;
+            let got = got.map(|r| r.map(|r| (r.payload, r.doc_key.put_seq)));
+            assert!(
+                got.as_ref().is_ok_and(|got| got == &want),
+                "a get of {} through the Primary Replica {primary}, settled, answered {:?}, the \
+                 committed history at {:?}",
+                String::from_utf8_lossy(pk),
+                got.map(|g| g.map(|g| g.1)),
+                want.map(|w| w.1)
+            );
             for &id in &ids {
                 let got = self.group.shard(id).get(pk).unwrap();
                 let got = got.map(|r| (r.payload, r.doc_key.put_seq));
@@ -926,18 +1011,31 @@ impl Sim {
                 entry.primary_term
             );
         }
-        drop(s);
-        // Every get read a committed Put.
-        for r in self.reads.drain(..) {
-            if let Some((payload, seq)) = r.read {
-                let put = model.puts.get(&(r.pk, seq));
+        // Every get answered read a committed Put, at its floor or later.
+        for (i, g) in s.gets.iter().enumerate() {
+            let read = match &g.answer {
+                Some(GetAnswer::Read(read)) => read,
+                Some(GetAnswer::Unexpected(e)) => panic!("get #{i}, {}: refused: {e}", g.at),
+                _ => continue,
+            };
+            let seq = read.as_ref().map_or(0, |r| r.1);
+            assert!(
+                seq >= g.floor,
+                "get #{i}, {}: Seq {seq}, below Seq {} that a write acknowledged or a get \
+                 answered before it was sent put",
+                g.at,
+                g.floor
+            );
+            if let Some((payload, seq)) = read {
+                let put = model.puts.get(&(g.pk.clone(), *seq));
                 assert!(
-                    put == Some(&payload),
-                    "{}: Seq {seq}, which no committed Put wrote",
-                    r.at
+                    put == Some(payload),
+                    "get #{i}, {}: Seq {seq}, which no committed Put wrote",
+                    g.at
                 );
             }
         }
+        drop(s);
         self.log(format!(
             "checked: {} entries committed, {} Batches",
             self.history.len(),
@@ -1091,13 +1189,13 @@ fn seeded_runs_keep_every_acknowledged_write_and_every_replica_alike() {
 }
 
 /// A seed run twice makes the same step log: the same partitions, elections, commits and
-/// answers, through restarts, a stalled Engine, a catch-up and clocks hours apart; and its Op
-/// ids expire in several waves.
+/// answers, through restarts, a stalled Engine, a catch-up, clocks hours apart and a Primary
+/// Replica cut off with gets in flight; and its Op ids expire in several waves.
 #[test]
 fn a_seed_run_twice_makes_the_same_schedule() {
     let limit = Duration::from_secs(600);
-    let first = run_seed(5, 150, limit).unwrap_or_else(|e| panic!("{e}"));
-    let again = run_seed(5, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    let first = run_seed(6, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    let again = run_seed(6, 150, limit).unwrap_or_else(|e| panic!("{e}"));
     for kind in [
         "restart:",
         "stall:",
@@ -1105,6 +1203,7 @@ fn a_seed_run_twice_makes_the_same_schedule() {
         "clock:",
         "retry of",
         "partition:",
+        "gets in flight",
     ] {
         assert!(first.iter().any(|l| l.contains(kind)), "no {kind} step");
     }

@@ -131,12 +131,15 @@ fn a_primary_replica_cut_off_answers_no_get_sent_after_the_cut_each_refused_with
         let (mut before, mut after) = (0, 0);
         for get in gets {
             let (sent, read, took) = get.await.unwrap();
-            assert!(took <= WITHIN, "a get sent at {sent:?} took {took:?}");
+            let at = sent - start;
+            assert!(
+                took <= WITHIN,
+                "a get sent {at:?} into the run took {took:?}"
+            );
             if sent < cut_at {
                 assert_eq!(read.unwrap().map(|r| r.payload), value("1"));
                 before += 1;
             } else {
-                let at = sent - start;
                 assert!(
                     matches!(read, Err(GetError::NoReadBarrier)),
                     "a get sent {at:?} into the run, after the cut, answered {read:?}"
