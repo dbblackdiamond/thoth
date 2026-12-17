@@ -3,25 +3,31 @@
 //! the seeded runtime, on one thread in paused time ([`harness`]). Every step is drawn from the
 //! seed: a partition both ways or one way, the Primary Replica cut off, messages lost, delayed and
 //! so reordered, an Engine's writer stalled (in real time only, [`Sim::stall`]), a Replica's clock
-//! set hours from the group's, which moves on past an Op id's retention at times, a catch-up of
-//! hundreds of entries, a clean restart of a Replica (its Engine and Replication WAL closed and
-//! opened again), a power cut on a Replica (both its disks back to what they synced, on
-//! `FaultFs`, at times its Engine's directories lost too, and its Node restarted), between steps
-//! or with writes in flight, at times inside one of its Replication WAL's syncs
-//! ([`Sim::power_cut`]). Clients write under Op ids, send a write left unanswered once more
-//! through another Replica, and get through the Primary Replica they see (`Replica::get`), which
-//! is at times cut off with gets in flight.
+//! set up to five hours from the group's either way, past every Op id retention period, while
+//! the group's moves on past them at times, a catch-up of hundreds of entries, a clean restart of
+//! a Replica (its Engine and Replication WAL closed and opened again), a power cut on a Replica
+//! (both its disks back to what they synced, on `FaultFs`, at times its Engine's directories lost
+//! too and rebuilt, and its Node restarted), between steps or with writes in flight, at times
+//! inside one of its Replication WAL's syncs ([`Sim::power_cut`]); each Replica restarted
+//! proposes under a retention period drawn anew (30 minutes, an hour or three), and its Engine
+//! seals, sweeps Op ids and compacts by its own clock at times ([`Sim::maintain`]). Clients write
+//! under Op ids, send a write left unanswered once more through another Replica, send a write
+//! acknowledged once more through the next Primary Replica after an election, its clock set
+//! around the Op id's expiry ([`Sim::retry_around_an_election`]), and get through the Primary
+//! Replica they see (`Replica::get`), which is at times cut off with gets in flight.
 //!
 //! The checks, at each settle (links healed, every Replica caught up) and at the end, against a
 //! model that decides each committed entry from the committed history alone, as RS1 says every
 //! Replica decides it:
 //! - the committed history only grows: each settle's is the last one's and more;
-//! - every two Replicas' Canonical logs hold the same Batches as far as both go, the same entry
-//!   at the same Seqs (also reported when the Replication group cannot settle);
-//! - each Replica's Canonical log holds the model's Batches exactly, entry for entry and Seq for
-//!   Seq, and nothing else; its PK directory reads each key at the model's latest Put; an Op id
-//!   the group never committed (or that expired) is written anew with other content at the end,
-//!   so an Operation directory that kept it decides otherwise and its log differs;
+//! - every two Replicas' Canonical logs hold the same Batch at each entry and the same record at
+//!   each Seq both hold (also reported when the Replication group cannot settle);
+//! - each Replica's Canonical log holds the model's Batches, entry for entry and Seq for Seq, and
+//!   nothing else, but for those compaction may drop: none of their Puts a key's latest, their
+//!   Op id expired (RS4); its PK directory reads each key at the model's latest Put; an Op id the
+//!   group never committed, or that expired (a sample of a catch-up's), is written anew with
+//!   other content at the end, so an Operation directory that kept it decides otherwise and its
+//!   log differs, and one that lost it early writes a Batch where the others answer a duplicate;
 //! - every answer is the model's decision for the entry it names, which holds the write's own Op
 //!   id and frames: its Seq range, deduplicated or not, so a write sent again under its Op id is
 //!   answered the original Seq range while inside retention, or a conflict;
@@ -83,6 +89,13 @@ const GET_DEADLINE: Duration = Duration::from_secs(5);
 const OPS: u64 = 60;
 const SETTLE_EVERY: u64 = 50;
 const HOUR_MS: i64 = 3_600_000;
+/// The Op id retention periods a Replica proposes under, drawn at each start.
+const RETENTIONS: [Duration; 4] = [
+    Duration::from_secs(1_800),
+    RETENTION,
+    RETENTION,
+    Duration::from_secs(3 * 3_600),
+];
 
 /// What a client was answered.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,8 +188,9 @@ enum Decision {
 type Batch = (EntryId, Vec<u8>, u64, u64, u64);
 
 /// The committed history, decided entry by entry as RS1 says every Replica decides it: at the
-/// higher of its proposed time and the time before, its Op id live inside the retention it
-/// carries, a new Batch at the next Seqs.
+/// higher of its proposed time and the time before, its Op id live only if committed after every
+/// Batch entry's logical time so far less the retention period it carried, a new Batch at the
+/// next Seqs.
 #[derive(Default)]
 struct Model {
     decided: BTreeMap<EntryId, Decision>,
@@ -195,6 +209,8 @@ struct Model {
     /// expiring every Op id written before.
     waves: u64,
     time: u64,
+    /// Every Op id committed at or before it is expired.
+    through: Option<u64>,
 }
 
 impl Model {
@@ -205,9 +221,10 @@ impl Model {
             let at = p.proposed_at_ms.max(m.time);
             m.waves += u64::from(m.time > 0 && at >= m.time + p.op_id_retention_ms);
             m.time = at;
+            m.through = m.through.max(at.checked_sub(p.op_id_retention_ms));
             m.proposed
                 .insert(*entry, (p.op_id.clone(), p.frames.clone()));
-            let live = (m.ops.get(&p.op_id)).filter(|o| at < o.3 + p.op_id_retention_ms);
+            let live = (m.ops.get(&p.op_id)).filter(|o| m.live_at(o.3));
             let decision = match live {
                 Some(o) if o.0 != p.frames => Decision::Conflict,
                 Some(o) => Decision::Dedup {
@@ -240,10 +257,21 @@ impl Model {
         m
     }
 
-    /// Whether `op` names a Batch inside retention at the model's time.
+    /// Whether an Op id committed at `committed_at` is live.
+    fn live_at(&self, committed_at: u64) -> bool {
+        self.through.is_none_or(|h| committed_at > h)
+    }
+
+    /// Whether `op` names a live Batch.
     fn live(&self, op: &str) -> bool {
-        let retention = RETENTION.as_millis() as u64;
-        (self.ops.get(op.as_bytes())).is_some_and(|o| self.time < o.3 + retention)
+        (self.ops.get(op.as_bytes())).is_some_and(|o| self.live_at(o.3))
+    }
+
+    /// Whether compaction may have dropped `batch` whole: none of its Puts a key's latest, its
+    /// Op id expired (at the durable Replication checkpoint's time, at or before the model's).
+    fn droppable(&self, batch: &Batch, latest: &BTreeSet<u64>) -> bool {
+        let (_, _, first, last, at) = *batch;
+        !self.live_at(at) && latest.range(first..=last).next().is_none()
     }
 }
 
@@ -312,12 +340,23 @@ impl Sim {
             entries,
             ..Budget::of(&EngineConfig::default())
         };
-        let setup = Setup {
+        let mut setup = Setup {
             budget,
             power: true,
             ..Setup::paused(seed)
         };
-        let group = Group::start(setup).await;
+        // A writer sweeps whenever its clock moved since its last sweep.
+        setup.engine.log.op_id_sweep_interval = Duration::from_millis(1);
+        let mut group = Group::open(setup, Net::new(seed), 0, None);
+        let mut retentions = Vec::new();
+        for id in group.ids() {
+            let retention = RETENTIONS[rng.below(RETENTIONS.len() as u64) as usize];
+            group.members.get_mut(&id).unwrap().retention = retention;
+            retentions.push(retention.as_secs() / 60);
+        }
+        group.start_replicas().await;
+        group.initialize().await;
+        group.wait_primary(None).await;
         let sim = Self {
             group,
             rng,
@@ -333,8 +372,17 @@ impl Sim {
             expiry: (0, 0),
             reopened: HashMap::new(),
         };
-        sim.log(format!("seed {seed}: budget of {entries} entries"));
+        sim.log(format!(
+            "seed {seed}: budget of {entries} entries, retentions {retentions:?} min"
+        ));
         sim
+    }
+
+    /// Replica `id`, about to start again, proposes under a retention period drawn anew.
+    fn redraw_retention(&mut self, id: NodeId) -> String {
+        let retention = self.pick(&RETENTIONS);
+        self.group.members.get_mut(&id).unwrap().retention = retention;
+        format!("retention {} min", retention.as_secs() / 60)
     }
 
     fn now(&self) -> u128 {
@@ -446,7 +494,9 @@ impl Sim {
     /// An Op id from the pool, and mostly the one value every write of it carries: another
     /// one is refused as a conflict while the first is inside retention.
     fn draw_write(&mut self) -> (String, String) {
-        let op = format!("op-{}", self.draw(OPS));
+        // One in four of the shared key alone ([`mutations`]), soon wholly dead.
+        let pool = self.pick(&["op", "op", "op", "sh"]);
+        let op = format!("{pool}-{}", self.draw(OPS));
         let value = match self.draw(10) {
             0 => format!("other-{}", self.step),
             _ => "v".to_owned(),
@@ -460,7 +510,7 @@ impl Sim {
         tokio::time::sleep(pause).await;
         let ids: Vec<NodeId> = self.group.ids().into_iter().collect();
         let kind = self.draw(100);
-        if matches!(kind, 52..=77 | 81..=85) {
+        if matches!(kind, 52..=77 | 81..=85 | 97..=99) {
             self.disturb();
         }
         match kind {
@@ -519,13 +569,21 @@ impl Sim {
                 self.group.net.faults(lost, delay);
             }
             75..=77 => self.stall(),
-            // The group's clock moves on, at times past an Op id's retention of an hour, so the
-            // logical time a Replica set ahead brings expires Op ids several times a run; each
-            // Replica's clock sits hours from the group's.
+            // The group's clock moves on, at times past an Op id's retention, so the logical time
+            // a Replica set ahead brings expires Op ids several times a run; each Replica's clock
+            // sits up to five hours from the group's either way, past every retention period.
             78..=80 => {
                 self.clock_ms += self.pick(&[0, HOUR_MS / 2, 2 * HOUR_MS]);
                 let id = self.pick(&ids);
-                let skew = [-3 * HOUR_MS, -HOUR_MS, 0, HOUR_MS / 2, 2 * HOUR_MS];
+                let skew = [
+                    -5 * HOUR_MS,
+                    -3 * HOUR_MS,
+                    -HOUR_MS,
+                    0,
+                    HOUR_MS / 2,
+                    2 * HOUR_MS,
+                    4 * HOUR_MS,
+                ];
                 let skew = self.clock_ms + self.pick(&skew) + self.draw(60_000) as i64;
                 self.log(format!(
                     "clock: Replica {id} set {skew} ms from the epoch's"
@@ -536,7 +594,12 @@ impl Sim {
                 let id = self.pick(&ids);
                 match self.draw(3) {
                     0 => self.restart(id).await,
-                    n => self.power_cut(id, n == 2).await,
+                    1 => self.power_cut(id, Lost::Nothing).await,
+                    _ => {
+                        let lost = [Lost::Directories, Lost::OperationEntries];
+                        let lost = self.pick(&lost);
+                        self.power_cut(id, lost).await
+                    }
                 }
             }
             84..=85 => self.catch_up().await,
@@ -546,7 +609,8 @@ impl Sim {
                 self.log(format!("time passes: {secs} s"));
                 tokio::time::sleep(Duration::from_secs(secs)).await;
             }
-            _ => {}
+            94..=96 => self.maintain().await,
+            _ => self.retry_around_an_election().await,
         }
         self.sample();
         let s = lock(&self.shared);
@@ -763,9 +827,82 @@ impl Sim {
         });
     }
 
+    /// Runs a Replica's Engine maintenance by its own clock moved on 6 to 60 s
+    /// ([`Group::maintain`]): it seals its active log by age, publishes a manifest with its live
+    /// Replication checkpoint, sweeps the Op ids the durable one expires, and compacts every Pack.
+    /// What it removes follows the durable Replication checkpoint, which does not repeat from a
+    /// seed ([`TokioClock`]); what any Replica decides does not depend on it (RS1, RS4). One time
+    /// in three its power is cut next, its Operation directory lost: rebuilt from its Packs, the
+    /// PK directory flushed over them, it skips those whose Op ids are expired.
+    async fn maintain(&mut self) {
+        let running = self.running();
+        let id = self.pick(&running);
+        let secs = 6 + self.draw(55);
+        self.log(format!(
+            "maintenance: Replica {id}'s Engine, its clock {secs} s on"
+        ));
+        self.group.maintain(id, Duration::from_secs(secs));
+        if self.draw(3) == 0 {
+            self.disturb();
+            self.power_cut(id, Lost::OperationEntries).await;
+        }
+    }
+
+    /// Writes a new Op id through the Primary Replica, acknowledged, and cuts it off; once
+    /// another is elected and has applied the Batch, sets its clock around the Op id's expiry
+    /// under the retention period it proposes under (a minute or a millisecond before, at it, a
+    /// millisecond or a minute after) and sends the write again through it. Both entries reach
+    /// the log, and every Replica decides the second alike: the first Batch's duplicate inside
+    /// retention, a second Batch from the expiry on (RS1), which the settle checks.
+    async fn retry_around_an_election(&mut self) {
+        self.log("election retry: links healed, no message lost or delayed".to_owned());
+        self.group.net.heal();
+        self.group.net.faults(0, Duration::ZERO);
+        self.drain().await;
+        let (old, _) = self.caught_up().await;
+        let op = format!("el-{}", self.step);
+        self.ops.insert(op.clone());
+        let index = lock(&self.shared).attempts.len();
+        self.write(old, op.clone(), "v".into()).await;
+        let answer = lock(&self.shared).attempts[index].answer.clone();
+        let Some(Answer::Acked { entry, .. }) = answer else {
+            return self.log(format!("election retry: {op} not acknowledged"));
+        };
+        self.log(format!("election retry: the Primary Replica {old} cut off"));
+        self.group.net.isolate(old, self.group.ids());
+        let mut next = None;
+        for _ in 0..15_000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            next = self.primary().filter(|&p| p != old);
+            let applied = next.and_then(|p| self.group.shard(p).applied()?.entry);
+            if applied.is_some_and(|a| a.index >= entry.index) {
+                break;
+            }
+        }
+        let committed_at = next.and_then(|p| {
+            let records = records(self.group.shard(p));
+            records.iter().find_map(|r| match &r.body {
+                RecordBody::BatchCommit(c) if c.entry == Some(entry) => Some(c.committed_at_ms),
+                _ => None,
+            })
+        });
+        let (Some(new), Some(committed_at)) = (next, committed_at) else {
+            return self.log("election retry: no other Primary Replica applied it in 15 s".into());
+        };
+        let retention = self.group.members[&new].retention.as_millis() as i64;
+        let from_expiry = self.pick(&[-60_000, -1, 0, 1, 60_000]);
+        let at = committed_at as i64 + retention + from_expiry;
+        self.group.set_now(new, at as u64);
+        self.log(format!(
+            "election retry: {op} again through {new}, {from_expiry} ms from its expiry"
+        ));
+        self.write(new, op, "v".into()).await;
+    }
+
     /// Stops a Replica, closes its Engine and Replication WAL, and starts it again.
     async fn restart(&mut self, id: NodeId) {
-        self.log(format!("restart: Replica {id}"));
+        let retention = self.redraw_retention(id);
+        self.log(format!("restart: Replica {id}, {retention}"));
         let bounds = self.reopen_bounds(id);
         self.group.stop_member(id).await;
         self.group.reopen_engine(id);
@@ -816,17 +953,20 @@ impl Sim {
     }
 
     /// Cuts a Replica's power: its disks keep only what they synced (its Engine's directories
-    /// too, if `directories`, are lost and rebuilt from its Canonical log), and its Node restarts.
-    /// It must serve again, and reopen within [`Self::reopen_bounds`]: a reopen that finds no
-    /// consistent Applied position fails the run. The power goes between steps, every entry the
-    /// state machine took synced in both logs; or with writes in flight through the Primary
-    /// Replica a client sees, after a drawn wait, or inside a drawn Replication WAL sync of the
-    /// Replica's, as it appends one of them or one it is sent.
-    async fn power_cut(&mut self, id: NodeId, directories: bool) {
-        let lost = if directories {
-            ", its directories lost"
-        } else {
-            ""
+    /// too, or its Operation directory alone, if `lost` says so, rebuilt from its Canonical log),
+    /// and its Node restarts, proposing under a retention period drawn anew. It must serve again,
+    /// and reopen within [`Self::reopen_bounds`]: a reopen that finds no consistent Applied
+    /// position fails the run. The power goes between steps, every entry the state machine took
+    /// synced in both logs; or with writes in flight through the Primary Replica a client sees,
+    /// after a drawn wait, or inside a drawn Replication WAL sync of the Replica's, as it appends
+    /// one of them or one it is sent.
+    async fn power_cut(&mut self, id: NodeId, lost: Lost) {
+        let retention = self.redraw_retention(id);
+        let losing = lost;
+        let lost = match lost {
+            Lost::Nothing => format!(", {retention}"),
+            Lost::Directories => format!(", {retention}, its directories lost"),
+            Lost::OperationEntries => format!(", {retention}, its Operation directory lost"),
         };
         let how = self.draw(3);
         let through = self.target();
@@ -866,7 +1006,7 @@ impl Sim {
         }
         self.disturb();
         let bounds = self.reopen_bounds(id);
-        let served = self.group.power_cut(id, directories).await;
+        let served = self.group.power_cut_losing(id, losing).await;
         served.unwrap_or_else(|e| panic!("Replica {id} does not serve after a power cut: {e}"));
         self.check_reopen(id, bounds);
     }
@@ -1021,19 +1161,38 @@ impl Sim {
         panic!("not settled within 120 s, links up: {states}. {agree}");
     }
 
-    /// Whether every two Replicas' Canonical logs hold the same Batches as far as both go: the
-    /// same entries at the same Seqs, Op ids and commit times.
+    /// Whether every two Replicas' Canonical logs hold the same Batch at each entry both hold a
+    /// Batch at, and the same record at each Seq both hold: compaction drops records on each
+    /// Replica apart.
     fn agree(&self) -> Result<(), String> {
         let ids = self.running();
-        let held: Vec<_> = (ids.iter())
-            .map(|&id| batches(&records(self.group.shard(id))))
+        let logs: Vec<_> = (ids.iter())
+            .map(|&id| records(self.group.shard(id)))
             .collect();
-        for (a, ha) in ids.iter().zip(&held) {
-            for (b, hb) in ids.iter().zip(&held).filter(|(b, _)| *b > a) {
-                if let Some(i) = ha.iter().zip(hb).position(|(x, y)| x != y) {
+        let held: Vec<BTreeMap<EntryId, Batch>> = (logs.iter())
+            .map(|log| batches(log).into_iter().map(|b| (b.0, b)).collect())
+            .collect();
+        let by_seq: Vec<BTreeMap<u64, &LogRecord>> = (logs.iter())
+            .map(|log| log.iter().map(|r| (r.seq, r)).collect())
+            .collect();
+        for (i, a) in ids.iter().enumerate() {
+            for (j, b) in ids.iter().enumerate().skip(i + 1) {
+                let entry = held[i]
+                    .iter()
+                    .find(|(e, x)| held[j].get(e).is_some_and(|y| x != &y));
+                if let Some((e, x)) = entry {
                     return Err(format!(
-                        "Replicas {a} and {b} hold other Batches at their {i}th: {:?} against {:?}",
-                        ha[i], hb[i]
+                        "Replicas {a} and {b} hold other Batches at {e:?}: {x:?} against {:?}",
+                        held[j][e]
+                    ));
+                }
+                let seq = by_seq[i]
+                    .iter()
+                    .find(|(s, x)| by_seq[j].get(s).is_some_and(|y| x != &y));
+                if let Some((s, x)) = seq {
+                    return Err(format!(
+                        "Replicas {a} and {b} hold other records at Seq {s}: {x:?} against {:?}",
+                        by_seq[j][s]
                     ));
                 }
             }
@@ -1106,28 +1265,29 @@ impl Sim {
         self.history = history;
         let model = Model::of(&self.history);
         self.expiry = (model.waves, model.expired);
-        // Each Replica's Canonical log: the model's Batches, and every log alike.
-        let logs: Vec<_> = ids
-            .iter()
-            .map(|&id| records(self.group.shard(id)))
-            .collect();
-        for (log, &id) in logs.iter().zip(&ids) {
-            let held = batches(log);
-            if held != model.batches {
-                let at = held.iter().zip(&model.batches).position(|(a, b)| a != b);
-                panic!(
-                    "Replica {id}'s Canonical log holds {} Batches, the committed history {}; \
-                     first apart at {at:?}: {:?} against {:?}",
-                    held.len(),
-                    model.batches.len(),
-                    at.map(|i| &held[i]),
-                    at.map(|i| &model.batches[i])
+        // Each Replica's Canonical log: the model's Batches, but for those compaction may have
+        // dropped, and nothing else.
+        let latest: BTreeSet<u64> = model.latest.values().map(|l| l.1).collect();
+        for &id in &ids {
+            let held = batches(&records(self.group.shard(id)));
+            let mut rest = held.iter().peekable();
+            for b in &model.batches {
+                if rest.peek() == Some(&b) {
+                    rest.next();
+                    continue;
+                }
+                assert!(
+                    model.droppable(b, &latest),
+                    "Replica {id}'s Canonical log lacks the committed history's Batch {b:?}, \
+                     which compaction may not drop; it holds {:?} there",
+                    rest.peek()
                 );
             }
+            let extra = rest.next();
             assert!(
-                log == &logs[0],
-                "Replicas {} and {id} hold other records",
-                ids[0]
+                extra.is_none(),
+                "Replica {id}'s Canonical log holds a Batch the committed history does not: \
+                 {extra:?}"
             );
         }
         // Each key at the model's latest Put on every Replica, and in a get through the Primary
@@ -1260,14 +1420,12 @@ impl Sim {
                 writes.push((op, value));
             }
         }
-        // Those never committed, and the pool's expired ones.
-        //
-        // shortcut: a catch-up's Op ids are probed only if never committed, not once expired:
-        // hundreds a catch-up would double a run's writes; probe a sample of them if expiry is
-        // suspected there (Op id expiry at every site, thoth-ng-5eyq.7).
+        // Those never committed, the expired ones of the pool and the election retries, and one
+        // in ten of a catch-up's expired ones: all of those would double a run's writes.
         for op in self.ops.clone() {
             let committed = model.ops.contains_key(op.as_bytes());
-            if !model.live(&op) && (!committed || op.starts_with("op-")) {
+            let sample = !op.starts_with("cu-") || self.draw(10) == 0;
+            if !model.live(&op) && (!committed || sample) {
                 writes.push((op, format!("probe-{}", self.step)));
             }
         }
@@ -1388,20 +1546,27 @@ fn seeded_runs_keep_every_acknowledged_write_and_every_replica_alike() {
 
 /// A seed run twice makes the same step log: the same partitions, elections, commits and
 /// answers, through restarts, power cuts (with writes in flight, and inside a Replication WAL
-/// sync), a stalled Engine, a catch-up, clocks hours apart and a Primary Replica cut off with gets
-/// in flight; and its Op ids expire in several waves.
+/// sync, the directories or the Operation directory lost), a stalled Engine, a catch-up, clocks
+/// hours apart, Engines sealing, sweeping and compacting by their own clocks, a write sent again
+/// through the next Primary Replica around its Op id's expiry and a Primary Replica cut off with
+/// gets in flight; and its Op ids expire in several waves.
 #[test]
 fn a_seed_run_twice_makes_the_same_schedule() {
     let limit = Duration::from_secs(600);
-    let first = run_seed(5, 150, limit).unwrap_or_else(|e| panic!("{e}"));
-    let again = run_seed(5, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    // Seed 18 draws every kind of step since this bead's failures joined (thoth-ng-5eyq.7), and
+    // retries around an election both inside retention and past it.
+    let first = run_seed(18, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    let again = run_seed(18, 150, limit).unwrap_or_else(|e| panic!("{e}"));
     for kind in [
         "restart:",
         "power cut:",
         "its directories lost",
+        "its Operation directory lost",
         "stall:",
         "catch-up: every Replica applied",
         "clock:",
+        "maintenance:",
+        "ms from its expiry",
         "retry of",
         "partition:",
         "gets in flight",

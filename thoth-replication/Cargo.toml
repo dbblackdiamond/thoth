@@ -25,3 +25,5 @@ tracing.workspace = true
 # Paused time: openraft's storage suite sleeps a second after each purge.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
 tempfile.workspace = true
+# To lose a Shard's Operation directory alone, as its Engine keeps it.
+fjall.workspace = true

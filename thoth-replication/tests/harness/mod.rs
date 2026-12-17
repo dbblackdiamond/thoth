@@ -518,6 +518,8 @@ pub struct Member {
     pub power: Option<Arc<FaultFs>>,
     /// Its clock's skew, which [`Group::set_skew`] sets.
     skew_ms: Arc<AtomicI64>,
+    /// The Op id retention period it proposes Batches under from its next start.
+    pub retention: Duration,
     shard: Option<Arc<Shard>>,
     /// Shared with the writes in flight through it.
     pub replica: Option<Arc<Replica>>,
@@ -584,6 +586,17 @@ impl Setup {
     }
 }
 
+/// What a power cut loses of a Replica's Engine's directories beyond what they synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    Nothing,
+    /// Its Operation and PK directories: both rebuilt from every Pack.
+    Directories,
+    /// Every entry of its Operation directory, its applied Seq included, the PK directory kept:
+    /// rebuilt from the Packs whose Op ids are not expired (RS4).
+    OperationEntries,
+}
+
 /// A Shard's Replication group of three Replicas, ids 1 to 3.
 pub struct Group {
     _dir: tempfile::TempDir,
@@ -639,6 +652,7 @@ impl Group {
                 wal_fs: DiskFs::new(setup.durable),
                 power: None,
                 skew_ms: Arc::new(AtomicI64::new(skew_ms as i64)),
+                retention: RETENTION,
                 shard: None,
                 replica: None,
                 wal: None,
@@ -706,6 +720,34 @@ impl Group {
         self.members[&id].skew_ms.store(skew_ms, Ordering::Relaxed);
     }
 
+    pub fn skew(&self, id: NodeId) -> i64 {
+        self.members[&id].skew_ms.load(Ordering::Relaxed)
+    }
+
+    /// Sets Replica `id`'s clock to read `at_ms` now.
+    pub fn set_now(&self, id: NodeId, at_ms: u64) {
+        let now = self.clock(id).now_ms() as i64;
+        self.set_skew(id, self.skew(id) + at_ms as i64 - now);
+    }
+
+    /// Runs Replica `id`'s Engine maintenance as its Node would with its clock moved on by `by`:
+    /// seals its active log by age, publishes a manifest with the live Replication
+    /// checkpoint, sweeps the Op ids the durable one expires, and compacts every Pack (with the
+    /// PK directory flushed and the visibility worker caught up first, as compaction needs). The
+    /// clock moves only if `by` is not zero, so a slow clock is not brought forward.
+    pub fn maintain(&self, id: NodeId, by: Duration) {
+        if !by.is_zero() {
+            self.set_skew(id, self.skew(id) + by.as_millis() as i64);
+        }
+        let shard = self.shard(id);
+        shard.settle_seals().unwrap();
+        shard.publish(Default::default()).unwrap();
+        // The writer runs its maintenance, the sweep among it, after serving each request.
+        shard.settle_seals().unwrap();
+        shard.settle_seals().unwrap();
+        compact_all(shard, &self.setup.engine);
+    }
+
     /// Closes Replica `id`'s Engine and opens it again, as its Node's process restarted. The
     /// Replica must be stopped, and its Engine its own, not one of [`engines`].
     pub fn reopen_engine(&mut self, id: NodeId) {
@@ -746,7 +788,7 @@ impl Group {
             raft: Arc::clone(&setup.config),
             seed: seed_of(setup.seed, group, id, member.starts),
             budget: setup.budget,
-            op_id_retention: RETENTION,
+            op_id_retention: member.retention,
             clock,
         };
         member.starts += 1;
@@ -768,6 +810,16 @@ impl Group {
     /// lost too if asked, and its Node restarts: its Engine, Shard and Replica open again. Why
     /// it does not serve, if it does not.
     pub async fn power_cut(&mut self, id: NodeId, directories: bool) -> Result<(), String> {
+        let lost = match directories {
+            true => Lost::Directories,
+            false => Lost::Nothing,
+        };
+        self.power_cut_losing(id, lost).await
+    }
+
+    /// [`Self::power_cut`], losing `lost` of its Engine's directories.
+    pub async fn power_cut_losing(&mut self, id: NodeId, lost: Lost) -> Result<(), String> {
+        let ops = identity(self.group).keyspace_name("ops");
         let member = &self.members[&id];
         member
             .power
@@ -784,10 +836,22 @@ impl Group {
         // Back on, no sync fails: a cut inside one ([`Syncs::fail_from`]) is over.
         member.wal_fs.syncs.fail(false);
         member.engine_fs.syncs.fail(false);
-        if directories {
-            std::fs::remove_dir_all(member.root.join("directories")).unwrap();
+        let directories = member.root.join("directories");
+        match lost {
+            Lost::Nothing => {}
+            Lost::Directories => std::fs::remove_dir_all(&directories).unwrap(),
+            Lost::OperationEntries => {
+                let db = fjall::Database::builder(&directories).open().unwrap();
+                let keyspace = db.keyspace(&ops, fjall::KeyspaceCreateOptions::default);
+                let keyspace = keyspace.unwrap();
+                let keys = keyspace.iter().map(|kv| kv.into_inner().unwrap().0);
+                for k in keys.collect::<Vec<_>>() {
+                    keyspace.remove(k).unwrap();
+                }
+                db.persist(fjall::PersistMode::SyncAll).unwrap();
+            }
         }
-        member.engine = Some(Engine::open(&member.root.join("directories"), config).unwrap());
+        member.engine = Some(Engine::open(&directories, config).unwrap());
         member.power = Some(member.disk());
         self.try_start_member(id).await
     }
@@ -895,12 +959,15 @@ impl Group {
 }
 
 /// What a write of `value` under `op` holds: a Put of `pk-{op}` and one of a key it shares with
-/// every write, so later writes change what earlier ones wrote.
+/// every write, so later writes change what earlier ones wrote. Under an `sh-` Op id, the shared
+/// key's alone: its Batch is wholly dead once another write lands, and compaction drops it once
+/// its Op id expires.
 pub fn mutations(op: &str, value: &str) -> Vec<RecordBody> {
-    vec![
-        put(&format!("pk-{op}"), value),
-        put("pk-shared", &format!("{op}={value}")),
-    ]
+    let shared = put("pk-shared", &format!("{op}={value}"));
+    match op.starts_with("sh-") {
+        true => vec![shared],
+        false => vec![put(&format!("pk-{op}"), value), shared],
+    }
 }
 
 /// Holds `syncs` until dropped, so a test that fails lets its Engines close.
@@ -927,6 +994,40 @@ pub fn put(pk: &str, value: &str) -> RecordBody {
             ciborium::Value::Bytes(value.as_bytes().to_vec()),
         )]),
     })
+}
+
+/// Compacts every Pack of `shard`, once its PK directory is flushed and its visibility worker
+/// caught up. A Pack sealed meanwhile past the PK directory's Seq is refused: nothing then.
+pub fn compact_all(shard: &Shard, config: &EngineConfig) {
+    use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
+    shard.flush_pk_directory().unwrap();
+    let mut worker = VisibilityWorker::new(shard, None, config.clone()).unwrap();
+    while worker.step(shard).unwrap() != VisibilityStep::Idle {}
+    let ids: Vec<u64> = shard.packs().iter().map(|p| p.pack_id).collect();
+    if ids.is_empty() {
+        return;
+    }
+    match shard.compact_packs(&ids) {
+        Ok(_) | Err(LogError::CompactionRefused(_)) => {}
+        Err(e) => panic!("compaction failed: {e}"),
+    }
+}
+
+/// The new Batches of a Canonical log: each one's entry index, Op id and Seqs.
+pub fn batches_of(records: &[LogRecord]) -> Vec<(u64, String, u64, u64)> {
+    let (mut out, mut start) = (Vec::new(), None);
+    for r in records {
+        match &r.body {
+            RecordBody::BatchStart(s) => start = Some((s.op_id.clone(), r.seq)),
+            RecordBody::BatchCommit(c) => {
+                let (op, first) = start.take().expect("a BatchCommit closes a BatchStart");
+                let index = c.entry.map_or(0, |e| e.index);
+                out.push((index, String::from_utf8_lossy(&op).into(), first, r.seq));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every record of `shard`'s Canonical log, in order.
