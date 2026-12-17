@@ -1066,6 +1066,7 @@ fn manifest() -> Manifest {
             primary_term: 3,
         },
         replicated: false,
+        replication: None,
     }
 }
 

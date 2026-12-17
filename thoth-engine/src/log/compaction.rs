@@ -1041,6 +1041,8 @@ impl Compactor {
         let piece = config.block_target_max_bytes;
         let target = self.config.log.seal_size_bytes;
         let now = shared.clock.now_ms();
+        // `Some` on a Shard with a Replication group: its durable Replication checkpoint.
+        let replicated = shared.applied().map(|_| shared.durable_checkpoint());
         let mut report = CompactionReport {
             inputs: inputs.iter().map(|p| p.pack_id).collect(),
             outputs: Vec::new(),
@@ -1157,14 +1159,21 @@ impl Compactor {
                                 return Err(malformed(&path, at as u64).into());
                             };
                             let committed_at_ms = commit.committed_at_ms;
-                            // shortcut: a Batch applied from a Replication group keeps its
-                            // framing past retention, so this Node's clock never drops an Op id
-                            // another Replica still answers (RS1), nor the Batch that names the
-                            // Applied position; expire it by replicated time once the Replication
-                            // checkpoint records that position (thoth-ng-5eyq.5, .7).
-                            let replicated = commit.entry.is_some();
-                            if batch_kept || replicated || !shared.ops.expired(committed_at_ms, now)
-                            {
+                            // On a Shard with a Replication group, only a Batch the durable
+                            // Replication checkpoint covers, expired at its logical time: a reopen
+                            // needs every Batch after it, and this Node's clock decides nothing
+                            // (RS3).
+                            let expired = match &replicated {
+                                None => shared.ops.expired(committed_at_ms, now),
+                                Some(c) => {
+                                    let r = c.as_ref().and_then(|c| c.op_id_retention_ms);
+                                    let c = c.as_ref().filter(|c| frame.seq <= c.seq);
+                                    c.zip(r).is_some_and(|(c, r)| {
+                                        super::ops::expired(committed_at_ms, c.logical_time_ms, r)
+                                    })
+                                }
+                            };
+                            if batch_kept || !expired {
                                 let kind = FrameKind::Commit { committed_at_ms };
                                 out.keep(&mut start, frame.seq)?.add(
                                     frame.bytes,

@@ -20,7 +20,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Instant;
 use thoth_format::{
-    restamp_frame_seq, BatchCommit, BatchStart, DocKey, EntryId, FileHeader, LogRecord, RecordBody,
+    restamp_frame_seq, BatchCommit, BatchStart, DocKey, EntryId, FileHeader, LogRecord,
+    MembershipRecord, RecordBody,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -30,14 +31,25 @@ pub(crate) struct Request {
     pub _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 
-/// A committed entry's Batch for a Shard with a Replication group ([`super::Shard::apply_committed`]).
+/// A committed entry for a Shard with a Replication group: its Batch
+/// ([`super::Shard::apply_committed`]), or none and maybe a Membership change
+/// ([`super::Shard::apply_without_batch`]).
 pub(crate) struct Apply {
-    pub prepared: Prepared,
     pub entry: EntryId,
+    pub batch: Option<EntryBatch>,
+    /// A Membership change's encoding, kept in the Replication checkpoint unread.
+    pub membership: Option<Vec<u8>>,
+    pub reply: tokio::sync::oneshot::Sender<Result<Option<Appended>, AppendError>>,
+}
+
+pub(crate) struct EntryBatch {
+    pub prepared: Prepared,
     pub proposed_at_ms: u64,
     pub retention_ms: u64,
-    pub reply: tokio::sync::oneshot::Sender<Result<Appended, AppendError>>,
 }
+
+/// An [`Apply`]'s answer: its Batch's, `None` for an entry without one.
+pub(crate) type Answer = tokio::sync::oneshot::Receiver<Result<Option<Appended>, AppendError>>;
 
 /// What the writer serves. Compaction's requests go through it so they never race a seal.
 pub(crate) enum Message {
@@ -91,12 +103,6 @@ pub(crate) struct Writer {
     first_batch_at: Option<u64>,
     last_sweep: u64,
     last_gc: u64,
-    /// The Op id retention period the last committed entry applied carried, which the sweep of
-    /// a Shard with a Replication group uses; `None` until one is applied (RS1).
-    entry_retention_ms: Option<u64>,
-    /// The commit time of the last Batch a Replication group's entry made: the logical time a
-    /// reopen restores, at which the sweep of such a Shard judges expiry (RS1).
-    batch_at_ms: Option<u64>,
     /// The last sweep hit its batch limit: continue on the next tick.
     sweep_pending: bool,
     /// The committed and visibility-applied Seqs at the last tick that saw them move, and when;
@@ -119,8 +125,6 @@ impl Writer {
     ) -> Result<Self, LogError> {
         let now = shared.clock.now_ms();
         let replica = shared.replica();
-        // At open, a Shard with a Replication group's logical time is its last Batch's (RS1).
-        let batch_at_ms = shared.applied().map(|a| a.logical_time_ms);
         let empty = recovered.committed_len == FileHeader::LEN as u64;
         metrics.active_bytes.set(recovered.committed_len as f64);
         let (seal_tx, jobs) = mpsc::channel();
@@ -151,8 +155,6 @@ impl Writer {
             first_batch_at: (!empty).then_some(now),
             last_sweep: now,
             last_gc: now,
-            entry_retention_ms: None,
-            batch_at_ms,
             sweep_pending: false,
             quiet: ((0, 0), None),
             releasing: false,
@@ -384,7 +386,8 @@ impl Writer {
     /// entry's Op id is decided at the logical time it brings, the higher of its proposed time
     /// and the last entry's, under the retention period it carries: against the Batches this
     /// group writes first, then the Operation directory. The new Batches are written as one
-    /// group, stamped from the next Seq; then every entry is answered.
+    /// group, stamped from the next Seq; then the live Replication checkpoint moves past every
+    /// entry, and every entry is answered. An entry without a Batch moves it alone (RS3).
     fn apply_group(&mut self, applies: Vec<Apply>) {
         enum Decided {
             /// The `i`th Batch this group writes; `deduped` when an earlier entry wrote it.
@@ -394,6 +397,7 @@ impl Writer {
             },
             Recorded(Ack),
             Refused(AppendError),
+            NoBatch,
         }
         let answer_all = |applies: Vec<Apply>, e: AppendError| {
             for a in applies {
@@ -403,20 +407,19 @@ impl Writer {
         if let Some(e) = &self.failure {
             return answer_all(applies, AppendError::Failed(Arc::clone(e)));
         }
-        let Some(mut position) = self.shared.applied() else {
+        let Some(mut position) = self.shared.live_checkpoint() else {
             return answer_all(applies, AppendError::NotReplicated);
         };
-        let (mut batches, mut retention) = (Vec::new(), self.entry_retention_ms);
+        let mut batches = Vec::new();
         let (mut replies, mut decided) = (Vec::new(), Vec::new());
         // Op id -> (payload hash, Batch, commit time) of each Batch this group writes.
         let mut written: HashMap<Vec<u8>, ([u8; 32], usize, u64)> = HashMap::new();
         let mut applies = applies.into_iter();
         while let Some(a) = applies.next() {
             let Apply {
-                mut prepared,
                 entry,
-                proposed_at_ms,
-                retention_ms,
+                batch,
+                membership,
                 reply,
             } = a;
             replies.push(reply);
@@ -429,9 +432,22 @@ impl Writer {
                 }));
                 continue;
             }
+            position.entry = Some(entry);
+            let Some(EntryBatch {
+                mut prepared,
+                proposed_at_ms,
+                retention_ms,
+            }) = batch
+            else {
+                if let Some(encoded) = membership {
+                    position.membership = Some(MembershipRecord { entry, encoded });
+                }
+                decided.push(Decided::NoBatch);
+                continue;
+            };
             let at = proposed_at_ms.max(position.logical_time_ms);
-            (position.entry, position.logical_time_ms) = (Some(entry), at);
-            retention = Some(retention_ms);
+            position.logical_time_ms = at;
+            position.op_id_retention_ms = Some(retention_ms);
             let hash = prepared.payload_hash;
             let earlier = (written.get(&prepared.op_id))
                 .filter(|&&(_, _, t)| !super::ops::expired(t, at, retention_ms));
@@ -469,26 +485,21 @@ impl Writer {
             }),
         };
         if acks.is_ok() {
-            if let Some((_, at)) = batches.last().and_then(|p| p.entry) {
-                self.batch_at_ms = Some(at);
-            }
+            // After the Canonical sync: a manifest published from here on covers only synced
+            // Batches (RS3).
             position.seq = self.next_seq - 1;
-            *self
-                .shared
-                .applied
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(position);
-            self.entry_retention_ms = retention;
+            self.shared.set_live_checkpoint(position);
         }
         for (reply, d) in replies.into_iter().zip(decided) {
             let outcome = match (d, &acks) {
                 (_, Err(e)) => Err(e.clone()),
-                (Decided::Written { i, deduped }, Ok(acks)) => Ok(Appended {
+                (Decided::Written { i, deduped }, Ok(acks)) => Ok(Some(Appended {
                     ack: acks[i],
                     deduped,
-                }),
-                (Decided::Recorded(ack), Ok(_)) => Ok(Appended { ack, deduped: true }),
+                })),
+                (Decided::Recorded(ack), Ok(_)) => Ok(Some(Appended { ack, deduped: true })),
                 (Decided::Refused(e), Ok(_)) => Err(e),
+                (Decided::NoBatch, Ok(_)) => Ok(None),
             };
             let _ = reply.send(outcome);
         }
@@ -783,14 +794,13 @@ impl Writer {
         }
         let due =
             now.saturating_sub(self.last_sweep) >= log.op_id_sweep_interval.as_millis() as u64;
-        // A Shard with a Replication group expires its Op ids by the retention its last entry
-        // carried, at its last Batch's commit time, none before an entry (RS1): a reopen
-        // restores that time and applies again the entries after that Batch, each at its own
-        // time, so a duplicate among them still finds its Op id (spec/recovery).
-        let expiry = match (self.shared.applied(), self.entry_retention_ms) {
-            (None, _) => Some((now, self.shared.ops.retention_ms())),
-            (Some(_), Some(retention)) => self.batch_at_ms.map(|at| (at, retention)),
-            (Some(_), None) => None,
+        // A Shard with a Replication group expires its Op ids at its durable Replication
+        // checkpoint's logical time, under the retention it carries, none before an entry (RS3):
+        // a reopen applies again every entry after that checkpoint, each at a time no earlier,
+        // so a duplicate among them still finds its Op id (spec/recovery).
+        let expiry = match self.shared.applied() {
+            None => Some((now, self.shared.ops.retention_ms())),
+            Some(_) => self.shared.durable_expiry(),
         };
         if let Some((at, retention)) = expiry.filter(|_| self.sweep_pending || due) {
             // One bounded batch per tick, so a large expiry backlog never stalls a group commit.

@@ -3,18 +3,23 @@
 //! log record for record (Seqs, commit times, entry ids), the same Revision of every key and give
 //! the same Op id outcome to every entry, and all of it is what a reference model says. One
 //! Replica is handed each entry as it comes, the other runs of them at once, which its writer
-//! decides in groups.
+//! decides in groups. Each publishes its Replication checkpoint with its manifests, compacts and
+//! loses power, and reopens from that checkpoint and its Canonical log alike (RS3).
 mod common;
 use common::*;
 use proptest::prelude::*;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::clock::ManualClock;
-use thoth_engine::fs::{FaultFs, Fs, RealFs};
+use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{
-    Ack, AppendError, Appended, AppliedPosition, CommittedBatch, Engine, LogError, Shard,
+    Ack, AppendError, Appended, AppliedPosition, CommittedBatch, Engine, LogError,
+    MembershipRecord, ReplicationCheckpoint, Shard,
 };
+use thoth_engine::manifest::{ManifestDelta, ManifestStore};
 use thoth_format::{EntryId, LogRecord, RecordBody};
 
 const RETENTION_MS: u64 = 3_600_000;
@@ -63,16 +68,37 @@ fn apply(shard: &Shard, c: &CommittedBatch) -> Result<Appended, AppendError> {
     block_on(shard.apply_committed(c.clone()))
 }
 
-/// Hands every entry to the writer before awaiting the first answer, so it decides several in
-/// one group, and checks each answer.
-fn apply_all(shard: &Shard, entries: &[(CommittedBatch, Outcome)]) -> Result<(), TestCaseError> {
-    let sent: Vec<_> = (entries.iter())
-        .map(|(c, _)| shard.apply_committed(c.clone()))
-        .collect();
-    for (got, (_, want)) in sent.into_iter().zip(entries) {
-        prop_assert_eq!(outcome(block_on(got))?, want.clone());
+/// A committed entry as a Replication group delivers it: a Batch, or none and maybe a
+/// Membership change.
+#[derive(Debug, Clone)]
+enum Delivered {
+    Batch(CommittedBatch),
+    NoBatch(EntryId, Option<Vec<u8>>),
+}
+
+type Answer = Pin<Box<dyn Future<Output = Result<Option<Appended>, AppendError>> + Send>>;
+
+impl Delivered {
+    fn entry(&self) -> EntryId {
+        match self {
+            Self::Batch(c) => c.entry,
+            Self::NoBatch(e, _) => *e,
+        }
     }
-    Ok(())
+
+    /// Hands it to the writer now; the answer resolves once applied.
+    fn deliver(&self, shard: &Shard) -> Answer {
+        match self {
+            Self::Batch(c) => Box::pin({
+                let f = shard.apply_committed(c.clone());
+                async move { f.await.map(Some) }
+            }),
+            Self::NoBatch(e, m) => Box::pin({
+                let f = shard.apply_without_batch(*e, m.clone());
+                async move { f.await.map(|()| None) }
+            }),
+        }
+    }
 }
 
 fn records(shard: &Shard) -> Vec<LogRecord> {
@@ -96,18 +122,21 @@ enum Outcome {
     New(Ack),
     Duplicate(Ack),
     Conflict,
+    NoBatch,
 }
 
-fn outcome(r: Result<Appended, AppendError>) -> Result<Outcome, TestCaseError> {
+fn outcome(r: Result<Option<Appended>, AppendError>) -> Result<Outcome, TestCaseError> {
     match r {
-        Ok(a) if a.deduped => Ok(Outcome::Duplicate(a.ack)),
-        Ok(a) => Ok(Outcome::New(a.ack)),
+        Ok(None) => Ok(Outcome::NoBatch),
+        Ok(Some(a)) if a.deduped => Ok(Outcome::Duplicate(a.ack)),
+        Ok(Some(a)) => Ok(Outcome::New(a.ack)),
         Err(AppendError::OpIdConflict) => Ok(Outcome::Conflict),
         Err(e) => Err(TestCaseError::fail(format!("apply failed: {e}"))),
     }
 }
 
-/// RS1 as a reference: the logical time, the Op ids inside retention at it, the next Seq.
+/// RS1 as a reference: the logical time, the Op ids inside retention at it, the next Seq; and
+/// the last Membership change (RS3).
 #[derive(Default)]
 struct Model {
     logical_ms: u64,
@@ -115,6 +144,7 @@ struct Model {
     ops: HashMap<u16, (u8, Ack, u64)>,
     /// Each new Batch's commit time, by its first Seq.
     commit_times: HashMap<u64, u64>,
+    membership: Option<MembershipRecord>,
 }
 
 impl Model {
@@ -146,6 +176,8 @@ enum Step {
     Entry { op: u16, content: u8, step_ms: i64 },
     /// An entry of Op id `op` proposed when its record expires, or 1 ms before: the boundary.
     Edge { op: u16, content: u8, before: bool },
+    /// A committed entry without a Batch: a Membership change or a blank one.
+    NoBatch { membership: bool },
     /// Replica `which`'s clock jumps by `by_ms` and its maintenance runs: a sweep, if one is due.
     Clock { which: usize, by_ms: i64 },
     /// Replica `which` closes and opens again; the entries past its Applied position are applied
@@ -153,7 +185,28 @@ enum Step {
     Reopen { which: usize },
     /// An entry `back` before the last is delivered to both again.
     Redeliver { back: usize },
+    /// Both publish a manifest, with their Replication checkpoint.
+    Publish,
+    /// Both seal their active log and compact every Pack, after a publish.
+    Compact,
+    /// Replica `which` loses power at its `nth` next operation of kind `op` (a sync, a directory
+    /// sync or a rename), on whatever it is doing then, or now if it does nothing, and loses
+    /// `derived/` too if `derived`. It reopens and the entries past its Applied position are
+    /// applied again.
+    PowerCut {
+        which: usize,
+        op: usize,
+        nth: u64,
+        derived: bool,
+    },
 }
+
+const CUT_AT: [OpKind; 4] = [
+    OpKind::SyncData,
+    OpKind::SyncAll,
+    OpKind::SyncDir,
+    OpKind::Rename,
+];
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
@@ -161,10 +214,15 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(op, content, step_ms)| Step::Entry { op, content, step_ms }),
         2 => (0..5u16, 0..3u8, any::<bool>())
             .prop_map(|(op, content, before)| Step::Edge { op, content, before }),
+        2 => any::<bool>().prop_map(|membership| Step::NoBatch { membership }),
         2 => (0..2usize, -10 * HOUR_MS..10 * HOUR_MS)
             .prop_map(|(which, by_ms)| Step::Clock { which, by_ms }),
         1 => (0..2usize).prop_map(|which| Step::Reopen { which }),
         1 => (0..4usize).prop_map(|back| Step::Redeliver { back }),
+        2 => Just(Step::Publish),
+        1 => Just(Step::Compact),
+        2 => (0..2usize, 0..CUT_AT.len(), 1..4u64, any::<bool>())
+            .prop_map(|(which, op, nth, derived)| Step::PowerCut { which, op, nth, derived }),
     ]
 }
 
@@ -177,8 +235,10 @@ fn config() -> thoth_engine::config::EngineConfig {
     c
 }
 
+/// A Replica on a filesystem that loses what it has not synced at a power cut.
 struct Replica {
     h: Harness,
+    fault: Arc<FaultFs>,
     shard: Option<Shard>,
 }
 
@@ -186,13 +246,102 @@ impl Replica {
     fn new(clock_ms: u64) -> Self {
         let mut h = harness_with(config());
         h.clock = Arc::new(ManualClock::new(clock_ms));
-        let shard = Some(open_replicated(&h, Arc::new(RealFs)).unwrap());
-        Self { h, shard }
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let shard = Some(open_replicated(&h, fault.clone()).unwrap());
+        Self { h, fault, shard }
     }
 
     fn shard(&self) -> &Shard {
         self.shard.as_ref().unwrap()
     }
+
+    /// Closes the Shard and opens it again: after a power cut, from what was synced, without
+    /// `derived/` if `derived` is lost too; and gives it the Membership changes between its
+    /// cut and its Applied position from `log`, as its Replication group's WAL would.
+    fn reopen(&mut self, cut: bool, derived: bool, log: &[(Delivered, Outcome)]) {
+        self.shard = None;
+        let inner = match cut {
+            true => self.fault.recover(),
+            false => Arc::new(RealFs),
+        };
+        if derived {
+            std::fs::remove_dir_all(self.h.root.join("derived")).unwrap();
+        }
+        self.fault = Arc::new(FaultFs::new(inner));
+        self.shard = Some(open_replicated(&self.h, self.fault.clone()).unwrap());
+        let r = self.shard().reopened().unwrap();
+        // A test without a log gives the changes itself.
+        if !r.membership_known && !log.is_empty() {
+            let (from, to) = (r.cut.map_or(0, |c| c.index), r.position.unwrap().index);
+            let change = log[from as usize..to as usize]
+                .iter()
+                .rev()
+                .find_map(|(d, _)| match d {
+                    Delivered::NoBatch(entry, Some(m)) => Some(MembershipRecord {
+                        entry: *entry,
+                        encoded: m.clone(),
+                    }),
+                    _ => None,
+                });
+            self.shard().recovered(change);
+        }
+    }
+
+    /// Delivers every entry of `log` past its Applied position, all before awaiting the first
+    /// answer, so its writer decides several in one group, and checks each answer; after a
+    /// power cut on the way, reopens and delivers again from its new Applied position.
+    fn catch_up(&mut self, log: &[(Delivered, Outcome)]) -> Result<(), TestCaseError> {
+        loop {
+            // Entry indexes run from 1 with the log's positions.
+            let from = self.shard().applied().unwrap().entry.map_or(0, |e| e.index) as usize;
+            let sent: Vec<_> = log[from..]
+                .iter()
+                .map(|(d, _)| d.deliver(self.shard()))
+                .collect();
+            let got: Vec<_> = sent.into_iter().map(block_on).collect();
+            if self.fault.crashed() {
+                self.reopen(true, false, log);
+                continue;
+            }
+            for (got, (_, want)) in got.into_iter().zip(&log[from..]) {
+                prop_assert_eq!(outcome(got)?, want.clone());
+            }
+            return Ok(());
+        }
+    }
+
+    /// Runs `f` on the Shard; after a power cut meanwhile, reopens and catches up on `log`.
+    fn run<T>(
+        &mut self,
+        log: &[(Delivered, Outcome)],
+        f: impl FnOnce(&Shard) -> Result<T, String>,
+    ) -> Result<(), TestCaseError> {
+        let done = f(self.shard());
+        if self.fault.crashed() {
+            self.reopen(true, false, log);
+            return self.catch_up(log);
+        }
+        done.map(|_| ()).map_err(TestCaseError::fail)
+    }
+}
+
+/// Seals the active log, if it holds a Batch, and compacts every Pack, so two Replicas whose
+/// Packs differ compact the same records alike.
+fn seal_and_compact(h: &Harness, s: &Shard) -> Result<(), String> {
+    let e = |e: LogError| e.to_string();
+    // Aged by this clock however far it stepped back.
+    h.clock
+        .advance(Duration::from_millis(1_000 * HOUR_MS as u64));
+    s.settle_seals().map_err(e)?;
+    s.flush_pk_directory().map_err(e)?;
+    let mut w = thoth_engine::visibility::VisibilityWorker::new(s, None, h.config.clone())
+        .map_err(|e| e.to_string())?;
+    while w.step(s).map_err(|e| e.to_string())? != thoth_engine::visibility::VisibilityStep::Idle {}
+    let ids: Vec<u64> = s.packs().iter().map(|p| p.pack_id).collect();
+    if !ids.is_empty() {
+        s.compact_packs(&ids).map_err(e)?;
+    }
+    Ok(())
 }
 
 proptest! {
@@ -204,10 +353,8 @@ proptest! {
         // Seven hours apart, the retention one hour: either clock would expire Op ids early.
         let mut replicas = [Replica::new(start), Replica::new(start + 7 * HOUR_MS as u64)];
         let mut model = Model::default();
-        let mut log: Vec<(CommittedBatch, Outcome)> = Vec::new();
+        let mut log: Vec<(Delivered, Outcome)> = Vec::new();
         let mut proposed = start;
-        // Replica 1 is handed the entries from `pending` on, together, before any other step.
-        let mut pending = 0;
         for step in steps {
             let next = match step {
                 Step::Entry { op, content, step_ms } => {
@@ -217,44 +364,90 @@ proptest! {
                     .map(|&(_, _, t)| (op, content, t + RETENTION_MS - before as u64)),
                 _ => None,
             };
+            let index = log.len() as u64 + 1;
             if let Some((op, content, at)) = next {
                 proposed = at;
-                let c = committed(replicas[0].shard(), log.len() as u64 + 1, at, op, content);
-                let want = model.apply(op, content, at);
-                prop_assert_eq!(outcome(apply(replicas[0].shard(), &c))?, want.clone());
-                log.push((c, want));
+                let c = committed(replicas[0].shard(), index, at, op, content);
+                log.push((Delivered::Batch(c), model.apply(op, content, at)));
+                // Replica 0 is handed each entry as it comes; Replica 1 runs of them, before
+                // any other step.
+                replicas[0].catch_up(&log)?;
                 continue;
             }
-            apply_all(replicas[1].shard(), &log[pending..])?;
-            pending = log.len();
+            if let Step::NoBatch { membership } = step {
+                let m = membership.then(|| format!("members as of {index}").into_bytes());
+                if let Some(encoded) = m.clone() {
+                    model.membership = Some(MembershipRecord { entry: entry(index), encoded });
+                }
+                log.push((Delivered::NoBatch(entry(index), m), Outcome::NoBatch));
+                replicas[0].catch_up(&log)?;
+                continue;
+            }
+            replicas[1].catch_up(&log)?;
             match step {
-                Step::Entry { .. } | Step::Edge { .. } => {}
+                Step::Entry { .. } | Step::Edge { .. } | Step::NoBatch { .. } => {}
                 Step::Clock { which, by_ms } => {
                     let clock = &replicas[which].h.clock;
                     clock.set(thoth_engine::clock::Clock::now_ms(&**clock).saturating_add_signed(by_ms));
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Step::Reopen { which } => {
-                    let r = &mut replicas[which];
-                    r.shard = None;
-                    r.shard = Some(open_replicated(&r.h, Arc::new(RealFs)).unwrap());
-                    let from = r.shard().applied().unwrap().entry.map_or(0, |e| e.index);
-                    // Entry indexes run from 1 with the log's positions.
-                    apply_all(r.shard(), &log[from as usize..])?;
+                    replicas[which].reopen(false, false, &log);
+                    replicas[which].catch_up(&log)?;
                 }
                 Step::Redeliver { back } => {
                     let Some(i) = log.len().checked_sub(1 + back) else { continue };
                     for r in &replicas {
-                        let got = apply(r.shard(), &log[i].0);
+                        let got = block_on(log[i].0.deliver(r.shard()));
                         prop_assert!(
                             matches!(got, Err(AppendError::EntryApplied { .. })),
                             "an applied entry is never applied again: {:?}", got
                         );
                     }
                 }
+                Step::Publish => {
+                    for r in &mut replicas {
+                        r.run(&log, |s| s.publish(ManifestDelta::default()).map_err(|e| e.to_string()))?;
+                        let s = r.shard();
+                        prop_assert_eq!(s.durable_checkpoint(), s.replication_checkpoint());
+                    }
+                }
+                Step::Compact => {
+                    for r in &mut replicas {
+                        let h = &r.h;
+                        let shard = r.shard.as_ref().unwrap();
+                        let done = seal_and_compact(h, shard);
+                        if r.fault.crashed() {
+                            r.reopen(true, false, &log);
+                            r.catch_up(&log)?;
+                        } else {
+                            done.map_err(TestCaseError::fail)?;
+                        }
+                    }
+                }
+                Step::PowerCut { which, op, nth, derived } => {
+                    let r = &mut replicas[which];
+                    let durable = r.shard().durable_checkpoint().unwrap();
+                    let applied = r.shard().applied().unwrap();
+                    let op = CUT_AT[op];
+                    r.fault.crash_at(op, r.fault.op_count(op) + nth);
+                    // Whatever it does next: a publish, or nothing.
+                    let _ = r.shard().publish(ManifestDelta::default());
+                    r.reopen(true, derived, &log);
+                    // Never before the durable checkpoint, never past what was applied, and
+                    // at an entry the log holds a Batch of unless it is the checkpoint's.
+                    let reopened = r.shard().reopened().unwrap();
+                    prop_assert!(reopened.cut >= durable.entry && reopened.position <= applied.entry);
+                    prop_assert!(reopened.cut <= reopened.position);
+                    if reopened.position != reopened.cut {
+                        let at = reopened.position.unwrap().index as usize - 1;
+                        prop_assert!(matches!(log[at].0, Delivered::Batch(_)));
+                    }
+                    r.catch_up(&log)?;
+                }
             }
         }
-        apply_all(replicas[1].shard(), &log[pending..])?;
+        replicas[1].catch_up(&log)?;
         let [a, b] = &replicas;
         let (ra, rb) = (records(a.shard()), records(b.shard()));
         prop_assert_eq!(&ra, &rb, "the two logs are alike record for record");
@@ -267,12 +460,15 @@ proptest! {
             }
         }
         let want = AppliedPosition {
-            entry: log.last().map(|(c, _)| c.entry),
+            entry: log.last().map(|(d, _)| d.entry()),
             seq: model.next_seq.saturating_sub(1),
             logical_time_ms: model.logical_ms,
         };
-        prop_assert_eq!(a.shard().applied(), Some(want));
-        prop_assert_eq!(b.shard().applied(), Some(want));
+        for r in [a, b] {
+            prop_assert_eq!(r.shard().applied(), Some(want));
+            let checkpoint = r.shard().replication_checkpoint().unwrap();
+            prop_assert_eq!(checkpoint.membership, model.membership.clone());
+        }
     }
 }
 
@@ -466,63 +662,355 @@ fn a_shard_with_a_group_opens_only_with_one_and_one_with_batches_is_not_given_on
     append(&s, "op-2", vec![put("pk", b"w")]).unwrap();
 }
 
-/// Compaction drops a Batch whose mutations it drops all of once its commit time is past
-/// retention by this Node's clock; one a Replication group applied is kept, so the Shard still
-/// names its Applied position at the next open, its clock hours on.
-#[test]
-fn compaction_keeps_every_batch_a_group_applied() {
-    let mut r = Replica::new(1_000);
-    let s = r.shard();
-    let c = CommittedBatch {
-        entry: entry(1),
-        proposed_at_ms: 2_000,
-        op_id_retention_ms: RETENTION_MS,
-        batch: (s.prepare_replicated(b"op-1".to_vec(), vec![delete("never-written")])).unwrap(),
-    };
-    apply(s, &c).unwrap();
-    s.settle_seals().unwrap();
-    r.h.clock.advance(r.h.config.log.seal_age);
-    eventually("an age seal", || !s.packs().is_empty());
-    r.h.clock
-        .advance(Duration::from_millis(10 * HOUR_MS as u64));
-    flush_for_compaction(s, &r.h.config);
-    let ids: Vec<u64> = s.packs().iter().map(|p| p.pack_id).collect();
-    s.compact_packs(&ids).unwrap();
-    r.shard = None;
-    r.shard = Some(open_replicated(&r.h, Arc::new(RealFs)).unwrap());
-    assert_eq!(r.shard().applied().unwrap().entry, Some(entry(1)));
-    let commits: Vec<_> = (records(r.shard()).into_iter())
+fn dead(shard: &Shard, index: u64, at: u64, op: &str, retention_ms: u64) -> CommittedBatch {
+    CommittedBatch {
+        entry: entry(index),
+        proposed_at_ms: at,
+        op_id_retention_ms: retention_ms,
+        batch: (shard.prepare_replicated(op.as_bytes().to_vec(), vec![delete("never-written")]))
+            .unwrap(),
+    }
+}
+
+fn commits(shard: &Shard) -> Vec<Option<EntryId>> {
+    (records(shard).into_iter())
         .filter_map(|r| match r.body {
             RecordBody::BatchCommit(c) => Some(c.entry),
             _ => None,
         })
-        .collect();
-    assert_eq!(commits, [Some(entry(1))]);
+        .collect()
 }
 
-/// Entries after the last Batch move the logical time past an Op id's retention, and a sweep
-/// runs; then the Shard reopens at its last Batch and the entries after it are applied again, at
-/// their own times: each finds the Op id it found the first time (spec/recovery).
+fn publish(shard: &Shard) {
+    shard.publish(ManifestDelta::default()).unwrap();
+}
+
+/// Cuts the power: the Shard closes, then loses what it had not synced, and `derived/` too if
+/// `derived`; it reopens on the filesystem as the power cut left it.
+fn power_cut(r: &mut Replica, derived: bool) {
+    r.reopen(true, derived, &[]);
+}
+
+/// Seals the active log by age and compacts every Pack.
+fn compact_all(r: &Replica) {
+    let s = r.shard();
+    r.h.clock.advance(r.h.config.log.seal_age);
+    s.settle_seals().unwrap();
+    flush_for_compaction(s, &r.h.config);
+    let ids: Vec<u64> = s.packs().iter().map(|p| p.pack_id).collect();
+    s.compact_packs(&ids).unwrap();
+}
+
+/// Compaction drops a Batch whose mutations it drops all of only once the durable Replication
+/// checkpoint covers it and its commit time is past retention at the checkpoint's logical time,
+/// never by this Node's clock nor by the live checkpoint (RS3). Reopened past its durable
+/// checkpoint, before its group gave the Membership since, a Shard publishes no newer one:
+/// compacted then at the live time, a Batch after the cut would go, and the next power cut, with
+/// `derived/` lost, would leave a log that establishes no Applied position.
 #[test]
-fn a_sweep_removes_no_op_id_an_entry_applied_again_after_a_reopen_needs() {
+fn compaction_drops_a_batch_only_once_the_durable_checkpoint_covers_it_expired() {
     let mut r = Replica::new(1_000);
     let s = r.shard();
-    let entries = [
-        committed(s, 1, 10_000, 1, 0),
-        committed(s, 2, 20_000, 2, 0),
+    let t0 = 2_000;
+    apply(s, &dead(s, 1, t0, "op-1", RETENTION_MS)).unwrap();
+    publish(s);
+    apply(s, &dead(s, 2, t0 + 1, "op-2", RETENTION_MS)).unwrap();
+    // The logical time passes both Op ids' retention.
+    apply(s, &committed(s, 3, t0 + RETENTION_MS + 5, 3, 0)).unwrap();
+    power_cut(&mut r, true);
+    let reopened = r.shard().reopened().unwrap();
+    assert_eq!(
+        (reopened.cut, reopened.position),
+        (Some(entry(1)), Some(entry(3)))
+    );
+    // This Node's clock ten hours on.
+    r.h.clock
+        .advance(Duration::from_millis(10 * HOUR_MS as u64));
+    compact_all(&r);
+    assert_eq!(
+        r.shard().durable_checkpoint().unwrap().entry,
+        Some(entry(1))
+    );
+    let all = [Some(entry(1)), Some(entry(2)), Some(entry(3))];
+    assert_eq!(commits(r.shard()), all);
+    power_cut(&mut r, true);
+    assert_eq!(r.shard().applied().unwrap().entry, Some(entry(3)));
+
+    // Covered by the durable checkpoint and expired at its time, both go.
+    r.shard().recovered(None);
+    publish(r.shard());
+    compact_all(&r);
+    assert_eq!(commits(r.shard()), [Some(entry(3))]);
+    power_cut(&mut r, true);
+    assert_eq!(r.shard().applied().unwrap().entry, Some(entry(3)));
+}
+
+/// Entries after the durable Replication checkpoint move the logical time past an Op id's
+/// retention, and a sweep runs at the checkpoint's time; then the power is cut, the Shard reopens
+/// from the checkpoint and the entries after it are applied again, at their own times: each finds
+/// the Op id it found the first time (RS3, spec/recovery).
+#[test]
+fn a_sweep_with_the_checkpoint_lagging_removes_no_op_id_a_duplicate_after_it_needs() {
+    let mut r = Replica::new(1_000);
+    let s = r.shard();
+    let t0 = 10_000;
+    let before = [
+        committed(s, 1, t0, 0, 0),
+        committed(s, 2, t0 + RETENTION_MS, 1, 0),
+        committed(s, 3, t0 + RETENTION_MS + 10_000, 2, 0),
+    ];
+    let after = [
         // op-1 again, the last moment it is recorded.
-        committed(s, 3, 10_000 + RETENTION_MS - 1, 1, 0),
+        committed(s, 4, t0 + 2 * RETENTION_MS - 1, 1, 0),
         // op-2 again, recorded still: the logical time passes op-1's retention.
-        committed(s, 4, 15_000 + RETENTION_MS, 2, 0),
+        committed(s, 5, t0 + 2 * RETENTION_MS + 5_000, 2, 0),
     ];
     let deduped = |s: &Shard, c: &[CommittedBatch]| -> Vec<bool> {
         c.iter().map(|c| apply(s, c).unwrap().deduped).collect()
     };
-    assert_eq!(deduped(s, &entries), [false, false, true, true]);
+    assert_eq!(deduped(s, &before), [false, false, false]);
+    // Durable at op-2: op-0 is expired at its time, op-1 is not.
+    publish(s);
+    assert_eq!(deduped(s, &after), [true, true]);
     r.h.clock.advance(Duration::from_secs(1));
     std::thread::sleep(Duration::from_millis(100));
+    power_cut(&mut r, false);
+    assert_eq!(r.shard().applied().unwrap().entry, Some(entry(3)));
+    assert_eq!(deduped(r.shard(), &after), [true, true]);
+}
+
+/// The Operation directory lost alone: its rebuild skips a Pack only if its Batches are expired
+/// at the durable Replication checkpoint's logical time, never by this Node's clock (RS3).
+#[test]
+fn a_rebuild_skips_a_pack_only_if_expired_at_the_durable_checkpoints_time() {
+    let mut r = Replica::new(1_000);
+    let s = r.shard();
+    let t0 = 10_000;
+    apply(s, &committed(s, 1, t0, 1, 0)).unwrap();
+    s.settle_seals().unwrap();
+    r.h.clock.advance(r.h.config.log.seal_age);
+    eventually("an age seal", || !s.packs().is_empty());
+    apply(s, &committed(s, 2, t0 + 10, 2, 0)).unwrap();
+    publish(s);
     r.shard = None;
-    r.shard = Some(open_replicated(&r.h, Arc::new(RealFs)).unwrap());
-    assert_eq!(r.shard().applied().unwrap().entry, Some(entry(2)));
-    assert_eq!(deduped(r.shard(), &entries[2..]), [true, true]);
+    lose_only_the_operation_entries(&r.h);
+    // This Node's clock ten hours on: by it, the first Pack has expired.
+    r.h.clock
+        .advance(Duration::from_millis(10 * HOUR_MS as u64));
+    r.reopen(false, false, &[]);
+    let s = r.shard();
+    let dup = committed(s, 3, t0 + RETENTION_MS - 1, 1, 0);
+    assert!(apply(s, &dup).unwrap().deduped);
+}
+
+/// Empties the Operation directory's keyspace, applied Seq included, and keeps the PK directory,
+/// whose rebuild would read every Pack.
+fn lose_only_the_operation_entries(h: &Harness) {
+    let db = fjall::Database::builder(h.root.join("derived").join("directories"))
+        .open()
+        .unwrap();
+    let ops = db
+        .keyspace(
+            &IDENTITY.keyspace_name("ops"),
+            fjall::KeyspaceCreateOptions::default,
+        )
+        .unwrap();
+    let keys: Vec<_> = ops.iter().map(|kv| kv.into_inner().unwrap().0).collect();
+    for k in keys {
+        ops.remove(k).unwrap();
+    }
+    db.persist(fjall::PersistMode::SyncAll).unwrap();
+}
+
+/// Every Batch of a range compacted away, the last one too, its Op ids expired at the durable
+/// Replication checkpoint's time: after a power cut, the reopen still establishes the Applied
+/// position, from the checkpoint, and the next entry takes the next Seq.
+#[test]
+fn every_batch_of_a_range_compacted_away_then_a_power_cut_the_reopen_still_establishes_the_applied_position(
+) {
+    let mut r = Replica::new(1_000);
+    let s = r.shard();
+    for i in 1..=3 {
+        // Expired at once.
+        apply(s, &dead(s, i, 2_000 + i, &format!("op-{i}"), 0)).unwrap();
+    }
+    let end = s.committed_seq();
+    publish(s);
+    compact_all(&r);
+    assert_eq!(commits(r.shard()), [], "every Batch compacted away");
+    power_cut(&mut r, false);
+    let s = r.shard();
+    let applied = s.applied().unwrap();
+    assert_eq!((applied.entry, applied.seq), (Some(entry(3)), end));
+    let next = apply(s, &committed(s, 4, 3_000, 1, 0)).unwrap();
+    assert_eq!(next.ack.first_seq, end + 1);
+}
+
+/// A Membership change, a blank entry and a duplicate after the last Batch: the live Replication
+/// checkpoint moves past each, its Membership the change's. Published, then the power cut: the
+/// reopen reports that entry and that Membership. Not published: the reopen reports the last
+/// Batch, and the Membership once its Replication group gives the changes since the cut.
+#[test]
+fn entries_without_a_batch_move_the_checkpoint_and_a_power_cut_reopens_past_them_once_published() {
+    let mut r = Replica::new(1_000);
+    let s = r.shard();
+    let first = committed(s, 1, 10_000, 1, 0);
+    apply(s, &first).unwrap();
+    let change = MembershipRecord {
+        entry: entry(2),
+        encoded: b"members 1, 2, 3".to_vec(),
+    };
+    block_on(s.apply_without_batch(entry(2), Some(change.encoded.clone()))).unwrap();
+    block_on(s.apply_without_batch(entry(3), None)).unwrap();
+    let dup = CommittedBatch {
+        entry: entry(4),
+        proposed_at_ms: 20_000,
+        ..first.clone()
+    };
+    assert!(apply(s, &dup).unwrap().deduped);
+    let live = s.replication_checkpoint().unwrap();
+    assert_eq!(live.entry, Some(entry(4)));
+    assert_eq!(live.logical_time_ms, 20_000);
+    assert_eq!(live.membership.as_ref(), Some(&change));
+
+    // Not published: the cut is where the Shard started.
+    power_cut(&mut r, false);
+    let reopened = r.shard().reopened().unwrap();
+    assert_eq!((reopened.cut, reopened.position), (None, Some(entry(1))));
+    assert!(!reopened.membership_known);
+    assert_eq!(r.shard().durable_checkpoint().unwrap().entry, None);
+    // No manifest carries the checkpoint until the Membership is known.
+    publish(r.shard());
+    assert_eq!(r.shard().durable_checkpoint().unwrap().entry, None);
+    // No change between the cut and the last Batch: the group delivers the rest again.
+    r.shard().recovered(None);
+    let s = r.shard();
+    assert_eq!(s.replication_checkpoint().unwrap().membership, None);
+    block_on(s.apply_without_batch(entry(2), Some(change.encoded.clone()))).unwrap();
+    block_on(s.apply_without_batch(entry(3), None)).unwrap();
+    assert!(apply(s, &dup).unwrap().deduped);
+    publish(s);
+    assert_eq!(s.durable_checkpoint(), Some(live.clone()));
+
+    power_cut(&mut r, false);
+    let s = r.shard();
+    let reopened = s.reopened().unwrap();
+    assert_eq!(
+        (reopened.cut, reopened.position),
+        (Some(entry(4)), Some(entry(4)))
+    );
+    assert!(reopened.membership_known);
+    assert_eq!(s.replication_checkpoint(), Some(live));
+    assert!(matches!(
+        block_on(s.apply_without_batch(entry(3), None)),
+        Err(AppendError::EntryApplied { .. })
+    ));
+}
+
+/// Writes `bytes` as the Replication checkpoint of the closed Shard's committed manifest.
+fn set_checkpoint(h: &Harness, bytes: Vec<u8>) {
+    let store = ManifestStore::open(Arc::new(RealFs), &h.root, IDENTITY).unwrap();
+    store
+        .publish(ManifestDelta {
+            replication: Some(bytes),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+fn refusal(h: &Harness) -> String {
+    match open_replicated(h, Arc::new(RealFs)) {
+        Err(e @ LogError::NoAppliedPosition { .. }) => e.to_string(),
+        Err(e) => panic!("refused for another reason: {e}"),
+        Ok(_) => panic!("opened"),
+    }
+}
+
+/// A copy whose Replication checkpoint and Canonical log disagree does not serve, and says why;
+/// it never guesses a position (RS3): a checkpoint past the log's end, a Batch after the cut
+/// that is gone, a damaged checkpoint, or one applying entries by rules this build does not know.
+#[test]
+fn a_checkpoint_the_canonical_log_disagrees_with_or_damaged_is_refused_by_name() {
+    // Past the end: the log lost its last Batch, which the checkpoint covers.
+    let mut r = Replica::new(1_000);
+    let s = r.shard();
+    apply(s, &committed(s, 1, 10_000, 1, 0)).unwrap();
+    let ahead = ReplicationCheckpoint {
+        seq: s.committed_seq() + 5,
+        ..s.replication_checkpoint().unwrap()
+    };
+    r.shard = None;
+    set_checkpoint(&r.h, ahead.encode());
+    let why = refusal(&r.h);
+    assert!(why.contains("past the Canonical log's end"), "{why}");
+
+    // A Batch after the cut gone: compacted away under a newer checkpoint than the one the
+    // manifest holds now.
+    let mut r = Replica::new(1_000);
+    let s = r.shard();
+    apply(s, &dead(s, 1, 2_000, "op-1", 0)).unwrap();
+    let cut = s.replication_checkpoint().unwrap();
+    apply(s, &dead(s, 2, 2_001, "op-2", 0)).unwrap();
+    apply(s, &dead(s, 3, 2_002, "op-3", 0)).unwrap();
+    publish(s);
+    compact_all(&r);
+    assert_eq!(commits(r.shard()), []);
+    r.shard = None;
+    set_checkpoint(&r.h, cut.encode());
+    let why = refusal(&r.h);
+    assert!(why.contains("lost its BatchStart or BatchCommit"), "{why}");
+
+    // Damaged, or under other rules.
+    let mut r = Replica::new(1_000);
+    let s = r.shard();
+    apply(s, &committed(s, 1, 10_000, 1, 0)).unwrap();
+    let checkpoint = s.replication_checkpoint().unwrap();
+    r.shard = None;
+    let mut damaged = checkpoint.encode();
+    damaged[5] ^= 1;
+    set_checkpoint(&r.h, damaged);
+    let why = refusal(&r.h);
+    assert!(why.contains("does not decode"), "{why}");
+    let other_rules = ReplicationCheckpoint {
+        policy_version: 2,
+        ..checkpoint
+    };
+    set_checkpoint(&r.h, other_rules.encode());
+    let why = refusal(&r.h);
+    assert!(why.contains("policy version 2"), "{why}");
+}
+
+/// The Replication checkpoint adds no sync to a write: a Shard with a Replication group syncs
+/// as often per entry applied as one without a group per Batch appended, and a manifest that
+/// carries the checkpoint as often as one that does not.
+#[test]
+fn the_checkpoint_adds_no_sync_to_a_write_or_a_manifest_publish() {
+    let syncs = |f: &FaultFs| {
+        [OpKind::SyncData, OpKind::SyncAll, OpKind::SyncDir]
+            .iter()
+            .map(|&k| f.op_count(k))
+            .sum::<u64>()
+    };
+    let r = Replica::new(1_000);
+    let plain = harness_with(config());
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    let without = plain.open(fault.clone());
+    let s = r.shard();
+    let (n, with_0, without_0) = (50, syncs(&r.fault), syncs(&fault));
+    for i in 1..=n {
+        apply(s, &committed(s, i, 10_000, i as u16, 0)).unwrap();
+        append(&without, &format!("op-{i}"), mutations(i as u16, 0)).unwrap();
+    }
+    let (with, without_group) = (syncs(&r.fault) - with_0, syncs(&fault) - without_0);
+    println!(
+        "syncs per write: {} with the checkpoint, {} without a group",
+        with as f64 / n as f64,
+        without_group as f64 / n as f64
+    );
+    assert_eq!(with, without_group);
+    let (with_0, without_0) = (syncs(&r.fault), syncs(&fault));
+    publish(s);
+    without.publish(ManifestDelta::default()).unwrap();
+    assert_eq!(syncs(&r.fault) - with_0, syncs(&fault) - without_0);
+    assert_eq!(s.durable_checkpoint().unwrap().entry, Some(entry(n)));
 }

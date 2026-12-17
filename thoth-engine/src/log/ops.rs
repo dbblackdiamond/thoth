@@ -279,13 +279,14 @@ impl OpDirectory {
 /// Each Op id entry keeps the commit time its BatchCommit logged, so a rebuild records what the
 /// live directory recorded. A Pack whose newest commit is past retention is not read, unless the
 /// PK directory still needs its Puts: its Op id entries would read as absent, like entries the
-/// sweep already deleted. A Shard with a Replication group skips none: this Node's clock and
-/// retention decide nothing there, and a lookup expires an entry on read at logical time (RS1).
+/// sweep already deleted. `expiry` is the time and retention period that judge that: this
+/// Node's clock and the configured retention, or, on a Shard with a Replication group, its
+/// durable Replication checkpoint's, `None` before one carried a retention (RS3).
 pub(crate) fn catch_up(
     shared: &Shared,
     origin_shard_id: u32,
     chunk: usize,
-    replicated: bool,
+    expiry: Option<(u64, u64)>,
 ) -> Result<(), LogError> {
     let (ops, pk) = (&shared.ops, &shared.pk);
     let committed = shared.committed().seq;
@@ -303,7 +304,6 @@ pub(crate) fn catch_up(
     }
     let from = ops_applied.min(pk_applied);
     if from < committed {
-        let now = shared.clock.now_ms();
         // Each directory's applied Seq is that of the last Batch it took in the chunk, so a crash
         // mid-catch-up resumes.
         #[derive(Default)]
@@ -347,7 +347,10 @@ pub(crate) fn catch_up(
         shared.replay(
             from + 1,
             u64::MAX,
-            |p| !replicated && p.last_seq <= pk_applied && ops.expired(p.max_committed_at_ms, now),
+            |p| {
+                let expired = |(now, r)| expired(p.max_committed_at_ms, now, r);
+                p.last_seq <= pk_applied && expiry.is_some_and(expired)
+            },
             |r| match &r.body {
                 RecordBody::BatchStart(s) => {
                     start = Some((s.op_id.clone(), s.payload_hash, r.seq));

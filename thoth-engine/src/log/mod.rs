@@ -27,6 +27,7 @@ use thoth_format::{
     validate_payload, EntryId, FileHeader, FormatError, LogRecord, PeekedFrame, RecordBody,
     RecordKind,
 };
+pub use thoth_format::{MembershipRecord, ReplicationCheckpoint};
 use tokio::sync::OwnedSemaphorePermit;
 
 mod active;
@@ -134,6 +135,33 @@ pub struct AppliedPosition {
     pub logical_time_ms: u64,
 }
 
+/// What a Shard with a Replication group's open established from its durable Replication
+/// checkpoint and its Canonical log (INVARIANTS.md RS3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reopened {
+    /// The durable Replication checkpoint's entry: the cut the open started from.
+    pub cut: Option<EntryId>,
+    /// The Applied position: the entry of the last Batch past the cut, or the cut's when none.
+    pub position: Option<EntryId>,
+    /// Whether the Membership is known through `position`: none lies between it and `cut`, or
+    /// the Replication WAL gave the changes there ([`Shard::recovered`]). Until then no manifest
+    /// publishes the live Replication checkpoint, whose Membership may be older.
+    pub membership_known: bool,
+}
+
+/// A Shard with a Replication group's live Replication checkpoint, which every manifest
+/// published carries once its Membership is known, and what its open established.
+pub(crate) struct Live {
+    checkpoint: ReplicationCheckpoint,
+    reopened: Reopened,
+}
+
+type Applied = Arc<Mutex<Option<Live>>>;
+
+fn live(applied: &Applied) -> std::sync::MutexGuard<'_, Option<Live>> {
+    applied.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Where one [`Shard::append_shipped_timed`] spent its time, for a caller that sums it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ShipTimes {
@@ -205,6 +233,11 @@ pub enum LogError {
     /// The Shard holds Batches written without a Replication group: it is not opened with one.
     #[error("Shard {0:?} holds Batches written without a Replication group")]
     NotReplicated(ShardIdentity),
+    /// A Shard with a Replication group whose Replication checkpoint and Canonical log do not
+    /// establish one applied prefix: it does not serve, and names why; it never guesses a
+    /// position (RS3). A Shard snapshot recovers it (thoth-ng-5eyq.8).
+    #[error("{path}: no consistent Applied position, the Replica does not serve: {reason}")]
+    NoAppliedPosition { path: PathBuf, reason: String },
 }
 
 /// Why a Batch was not acknowledged.
@@ -358,8 +391,9 @@ pub(crate) struct Shared {
     /// sweep at open, by every handle of this Shard.
     install_locks: Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
     /// `Some` on a Shard with a Replication group: how far it has applied its committed
-    /// entries. Set at open, then moved by the writer alone, after each group it applies.
-    applied: Mutex<Option<AppliedPosition>>,
+    /// entries, its live Replication checkpoint. Set at open, then moved by the writer alone,
+    /// after each group it applies; read by every manifest publish (RS3).
+    applied: Applied,
 }
 
 impl Drop for Shared {
@@ -381,7 +415,40 @@ impl Shared {
 
     /// `Some` on a Shard with a Replication group: how far it has applied its entries.
     pub(crate) fn applied(&self) -> Option<AppliedPosition> {
-        *self.applied.lock().unwrap_or_else(|p| p.into_inner())
+        live(&self.applied).as_ref().map(|l| AppliedPosition {
+            entry: l.checkpoint.entry,
+            seq: l.checkpoint.seq,
+            logical_time_ms: l.checkpoint.logical_time_ms,
+        })
+    }
+
+    /// `Some` on a Shard with a Replication group: its live Replication checkpoint.
+    pub(crate) fn live_checkpoint(&self) -> Option<ReplicationCheckpoint> {
+        live(&self.applied).as_ref().map(|l| l.checkpoint.clone())
+    }
+
+    /// The writer's: `checkpoint` is now how far the Shard has applied.
+    pub(crate) fn set_live_checkpoint(&self, checkpoint: ReplicationCheckpoint) {
+        if let Some(l) = live(&self.applied).as_mut() {
+            l.checkpoint = checkpoint;
+        }
+    }
+
+    /// The Replication checkpoint of the committed manifest: what a power cut now would reopen
+    /// from. Sweeps, compaction of expired Batch metadata and a rebuild's skipped Packs judge
+    /// expiry at its logical time, never the live one (RS3, `spec/recovery`); `None` without a
+    /// group, or before any entry carried a retention period.
+    pub(crate) fn durable_checkpoint(&self) -> Option<ReplicationCheckpoint> {
+        let m = self.manifests.current()?;
+        m.replication_checkpoint().ok().flatten()
+    }
+
+    /// The logical time and retention period at which a Shard with a Replication group may
+    /// remove an Op id: its durable Replication checkpoint's, `None` until an entry carried a
+    /// retention period (RS3).
+    pub(crate) fn durable_expiry(&self) -> Option<(u64, u64)> {
+        let c = self.durable_checkpoint()?;
+        c.op_id_retention_ms.map(|r| (c.logical_time_ms, r))
     }
 
     /// Refuses an append on a Replica that is not its Shard's Primary Replica (CL7), and on a
@@ -1065,6 +1132,29 @@ impl Shard {
         let (on_disk, leftovers) =
             pack::open_packs(&*fs, &paths.segments, &identity, scanned.header())?;
         let manifests = ManifestStore::open(Arc::clone(&fs), root, identity)?;
+        // A Shard with a Replication group reopens from its durable Replication checkpoint, which
+        // covers only synced Batches: one past the Canonical log's end, or one this build cannot
+        // read, establishes no position (RS3).
+        let cut = match manifests.current() {
+            Some(m) if replicated && m.replicated => {
+                let refuse = |reason| LogError::NoAppliedPosition {
+                    path: root.to_owned(),
+                    reason,
+                };
+                let cut = m.replication_checkpoint().map_err(refuse)?;
+                let cut = cut.unwrap_or_default();
+                let end = scanned.recovered().committed_seq;
+                if cut.seq > end {
+                    return Err(refuse(format!(
+                        "the Replication checkpoint of manifest {} covers Seq {}, past the \
+                         Canonical log's end at Seq {end}",
+                        m.manifest_id, cut.seq
+                    )));
+                }
+                Some(cut)
+            }
+            _ => None,
+        };
         // Every check passes before the log or the segments are modified. Publishing first is
         // safe: the manifest names only the committed prefix that the cut keeps.
         let manifest = reconcile(
@@ -1158,17 +1248,42 @@ impl Shard {
             clock,
             engine: Arc::clone(&engine),
             install_locks: Mutex::default(),
-            applied: Mutex::default(),
+            applied: Arc::default(),
         });
+        // A Shard with a Replication group skips a Pack only if expired at its durable
+        // Replication checkpoint's time, never by this Node's clock (RS3).
+        let expiry = match &cut {
+            Some(c) => c.op_id_retention_ms.map(|r| (c.logical_time_ms, r)),
+            None if replicated => None,
+            None => Some((shared.clock.now_ms(), shared.ops.retention_ms())),
+        };
         ops::catch_up(
             &shared,
             identity.shard_id,
             config.log.op_directory_catch_up_batches as usize,
-            replicated,
+            expiry,
         )?;
         if replicated {
-            *shared.applied.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(applied_at_open(&shared)?);
+            let cut = cut.unwrap_or_else(|| ReplicationCheckpoint {
+                policy_version: crate::manifest::REPLICATION_POLICY_VERSION,
+                ..Default::default()
+            });
+            let checkpoint = applied_at_open(&shared, &cut)?;
+            let reopened = Reopened {
+                cut: cut.entry,
+                position: checkpoint.entry,
+                membership_known: checkpoint.entry == cut.entry,
+            };
+            *live(&shared.applied) = Some(Live {
+                checkpoint,
+                reopened,
+            });
+            let applied = Arc::clone(&shared.applied);
+            shared.manifests.publish_checkpoints(Box::new(move || {
+                let l = live(&applied);
+                let l = l.as_ref().filter(|l| l.reopened.membership_known)?;
+                Some(l.checkpoint.encode())
+            }));
         }
         // Not fatal: garbage left behind costs disk until the next run, which recomputes.
         if let Err(error) = shared.gc() {
@@ -1476,28 +1591,98 @@ impl Shard {
                 at += len;
             }
             let prepared = prepare(batch.op_id, records, false, &[])?;
-            let (reply, rx) = tokio::sync::oneshot::channel();
-            let apply = writer::Apply {
+            let batch = writer::EntryBatch {
                 prepared,
-                entry,
                 proposed_at_ms,
                 retention_ms: op_id_retention_ms,
-                reply,
             };
-            let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
-            tx.send(writer::Message::Apply(Box::new(apply)))
-                .map_err(|_| writer_gone())?;
-            Ok(rx)
+            self.send_apply(entry, Some(batch), None)
         })();
-        async move { sent?.await.unwrap_or_else(|_| Err(writer_gone())) }
+        async move {
+            let answer = sent?.await.unwrap_or_else(|_| Err(writer_gone()))?;
+            Ok(answer.expect("an entry with a Batch is answered with it"))
+        }
+    }
+
+    /// Applies a committed entry that carries no Batch, a Membership change (`membership`, its
+    /// encoding, which the Engine stores in the Replication checkpoint without reading it) or a
+    /// blank entry, in the group's order with [`Self::apply_committed`]: the Applied position
+    /// moves past it, and nothing is written. Resolves once the writer has taken it.
+    pub fn apply_without_batch(
+        &self,
+        entry: EntryId,
+        membership: Option<Vec<u8>>,
+    ) -> impl std::future::Future<Output = Result<(), AppendError>> + Send + 'static {
+        let sent = match self.shared.applied() {
+            None => Err(AppendError::NotReplicated),
+            Some(_) => self.send_apply(entry, None, membership),
+        };
+        async move {
+            sent?.await.unwrap_or_else(|_| Err(writer_gone()))?;
+            Ok(())
+        }
+    }
+
+    fn send_apply(
+        &self,
+        entry: EntryId,
+        batch: Option<writer::EntryBatch>,
+        membership: Option<Vec<u8>>,
+    ) -> Result<writer::Answer, AppendError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let apply = writer::Apply {
+            entry,
+            batch,
+            membership,
+            reply,
+        };
+        let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
+        tx.send(writer::Message::Apply(Box::new(apply)))
+            .map_err(|_| writer_gone())?;
+        Ok(rx)
     }
 
     /// How far this Shard has applied its Replication group's committed entries; `None` on a
-    /// Shard opened without a group. After a reopen, the entry and logical time of its last
-    /// Batch: the entries applied after it, which carried none, are to be delivered again
-    /// ([`Self::apply_committed`]).
+    /// Shard opened without a group. After a reopen, the entry and logical time of the last
+    /// Batch past its durable Replication checkpoint, or the checkpoint's own when there is
+    /// none: the entries applied after it are to be delivered again ([`Self::apply_committed`],
+    /// [`Self::apply_without_batch`]), and restore the logical time they brought (RS3).
     pub fn applied(&self) -> Option<AppliedPosition> {
         self.shared.applied()
+    }
+
+    /// The live Replication checkpoint of a Shard with a Replication group: its Applied
+    /// position, Membership and the rest, which the next manifest published carries once the
+    /// Membership is known ([`Reopened::membership_known`]).
+    pub fn replication_checkpoint(&self) -> Option<ReplicationCheckpoint> {
+        self.shared.live_checkpoint()
+    }
+
+    /// The Replication checkpoint of the committed manifest: what a power cut now reopens from,
+    /// and the bound of the Replication WAL's purge (RS3).
+    pub fn durable_checkpoint(&self) -> Option<ReplicationCheckpoint> {
+        self.shared.durable_checkpoint()
+    }
+
+    /// What this Shard's open established, on a Shard with a Replication group.
+    pub fn reopened(&self) -> Option<Reopened> {
+        live(&self.shared.applied).as_ref().map(|l| l.reopened)
+    }
+
+    /// The Replication group's word, from its Replication WAL, on the Membership changes between
+    /// the open's cut and its Applied position ([`Self::reopened`]): `change`, the last of them,
+    /// or none. The Membership is then known, and the next manifest publishes the live
+    /// Replication checkpoint (RS3).
+    pub fn recovered(&self, change: Option<MembershipRecord>) {
+        let mut l = live(&self.shared.applied);
+        let Some(l) = l.as_mut() else { return };
+        if let Some(change) = change.filter(|c| Some(c.entry) <= l.checkpoint.entry) {
+            let newer = (l.checkpoint.membership.as_ref()).is_none_or(|m| m.entry < change.entry);
+            if newer {
+                l.checkpoint.membership = Some(change);
+            }
+        }
+        l.reopened.membership_known = true;
     }
 
     /// This Replica's role and its Shard's Primary term. A Shard never told them is the
@@ -1913,43 +2098,62 @@ impl Shard {
     }
 }
 
-/// The Applied position of a Shard with a Replication group at open: the entry and commit time
-/// of its last Batch, read from the BatchCommit at the committed Seq.
-///
-/// shortcut: an entry applied after the last Batch (a duplicate Op id) is not known here, so the
-/// caller delivers it again, to the same outcome and logical time; the Replication checkpoint
-/// records the whole position (thoth-ng-5eyq.5). Compaction keeps every Batch a group applied,
-/// so the last one is always here.
-fn applied_at_open(shared: &Shared) -> Result<AppliedPosition, LogError> {
-    let seq = shared.committed().seq;
-    if seq == 0 {
-        return Ok(AppliedPosition::default());
+/// The live Replication checkpoint of a Shard with a Replication group at open, from its durable
+/// one, `cut` (RS3): the whole Batches after the cut's Seq, each a `BatchStart` right after the
+/// last Batch's `BatchCommit`, and the entry and commit time of the last one's `BatchCommit`; the
+/// cut's own entry and time when there is none. Its Membership is the cut's until the Replication
+/// WAL gives the changes between the cut and that entry ([`Shard::recovered`]). Every Seq after
+/// the cut must lie in a Batch whose `BatchCommit` names its entry: compaction drops a Batch's
+/// framing only once a durable checkpoint covers it, so a gap there establishes no position.
+fn applied_at_open(
+    shared: &Shared,
+    cut: &ReplicationCheckpoint,
+) -> Result<ReplicationCheckpoint, LogError> {
+    let end = shared.committed().seq;
+    let mut at = cut.clone();
+    at.seq = end;
+    if end == cut.seq {
+        return Ok(at);
     }
-    let mut last = None;
-    shared.replay(
-        seq,
-        seq,
+    // The first Seq not yet in a whole Batch, and the BatchStart that opened the Batch read.
+    let (mut next, mut start) = (cut.seq + 1, None);
+    let mut broken = None;
+    shared.replay_while(
+        cut.seq + 1,
+        end,
         |_| false,
         |r| {
-            if let RecordBody::BatchCommit(c) = &r.body {
-                last = c.entry.map(|e| (e, c.committed_at_ms));
+            match &r.body {
+                RecordBody::BatchStart(s) if r.seq == next && start.is_none() => {
+                    start = Some((r.seq, s.expected_count));
+                }
+                RecordBody::BatchCommit(c) => match (start.take(), c.entry) {
+                    (Some((first, count)), Some(entry))
+                        if r.seq == first + u64::from(count) + 1
+                            && at.entry.is_none_or(|e| e.index < entry.index) =>
+                    {
+                        (at.entry, at.logical_time_ms) = (Some(entry), c.committed_at_ms);
+                        next = r.seq + 1;
+                    }
+                    _ => broken = Some(r.seq),
+                },
+                _ if start.is_some() => {}
+                _ => broken = Some(r.seq),
             }
+            broken.is_none()
         },
     )?;
-    let Some((entry, logical_time_ms)) = last else {
-        return Err(LogError::Inconsistent {
-            path: shared.paths.root.clone(),
-            reason: format!(
-                "the Batch ending at Seq {seq} names no Replication WAL entry: the Shard's \
-                 Applied position is unknown"
-            ),
-        });
-    };
-    Ok(AppliedPosition {
-        entry: Some(entry),
-        seq,
-        logical_time_ms,
-    })
+    if broken.is_some() || next != end + 1 {
+        let path = shared.paths.root.clone();
+        let reason = format!(
+            "the Batch at Seq {next}, past the Replication checkpoint's Seq {}, has lost its \
+             BatchStart or BatchCommit, or names no entry after the last: the Canonical log \
+             establishes no Applied position past entry {:?}",
+            cut.seq, at.entry
+        );
+        return Err(LogError::NoAppliedPosition { path, reason });
+    }
+    Ok(at)
 }
 
 /// Admits `prepared` against the Operation directory and hands it to the writer.

@@ -17,7 +17,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use thoth_format::ReplicationCheckpoint;
+
+/// The version of the rules a Replica of a Shard with a Replication group applies each entry by
+/// (INVARIANTS.md RS1, RS3): the logical time, an Op id looked up at its entry's time under the
+/// retention the entry carries, and Op ids removed at the durable Replication checkpoint's time.
+pub const REPLICATION_POLICY_VERSION: u32 = 1;
 
 const MAGIC: &[u8; 4] = b"THMF";
 const VERSION: u16 = 1;
@@ -444,6 +450,49 @@ pub struct Manifest {
     /// a Shard without a group encodes its manifest as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replicated: bool,
+    /// A Shard with a Replication group's Replication checkpoint, as `thoth_format` encodes it:
+    /// how far the Replica had applied its Shard's history when this manifest was published
+    /// (INVARIANTS.md RS3). Kept encoded, so a damaged or later one refuses the Shard's open by
+    /// name ([`Self::replication_checkpoint`]), not the manifest. Absent without a group.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
+    pub replication: Option<Vec<u8>>,
+}
+
+/// CBOR byte strings for `Option<Vec<u8>>`, which serde would write as an array of numbers.
+mod opt_bytes {
+    use serde::de::{Deserializer, Error, Visitor};
+    use serde::Serializer;
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(b) => s.serialize_bytes(b),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        struct Bytes;
+        impl Visitor<'_> for Bytes {
+            type Value = Option<Vec<u8>>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(Some(v.to_vec()))
+            }
+            fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+        }
+        d.deserialize_any(Bytes)
+    }
 }
 
 impl Manifest {
@@ -472,7 +521,28 @@ impl Manifest {
             schema: Schema::default(),
             replica: ReplicaState::default(),
             replicated: false,
+            replication: None,
         }
+    }
+
+    /// Its Replication checkpoint, `None` without a Replication group; an error names a damaged
+    /// one, or one of a version or rules this build does not know.
+    pub fn replication_checkpoint(&self) -> Result<Option<ReplicationCheckpoint>, String> {
+        let Some(bytes) = &self.replication else {
+            return Ok(None);
+        };
+        let id = self.manifest_id;
+        let c = ReplicationCheckpoint::decode(bytes).map_err(|e| {
+            format!("the Replication checkpoint of manifest {id} does not decode: {e}")
+        })?;
+        if c.policy_version != REPLICATION_POLICY_VERSION {
+            return Err(format!(
+                "the Replication checkpoint of manifest {id} applies entries by policy version \
+                 {}, not {REPLICATION_POLICY_VERSION}, this build's",
+                c.policy_version
+            ));
+        }
+        Ok(Some(c))
     }
 
     /// Last Seq whose Puts have `field` projected. A field no chunk has seen is absent from
@@ -676,6 +746,10 @@ pub struct ManifestDelta {
     pub replica: Option<ReplicaState>,
     /// Marks the Shard as one with a Replication group, for good (RS1).
     pub replicated: bool,
+    /// Replaces the encoded Replication checkpoint of a Shard with a Replication group that is
+    /// not open, as a Shard snapshot's install will (thoth-ng-5eyq.8), and tests do. An open
+    /// Shard's publishes carry its live one instead.
+    pub replication: Option<Vec<u8>>,
 }
 
 impl ManifestDelta {
@@ -782,7 +856,18 @@ impl ManifestDelta {
             }
             m.replica = r;
         }
+        if self.replicated && !m.replicated {
+            // Nothing applied yet, under this build's rules.
+            let start = ReplicationCheckpoint {
+                policy_version: REPLICATION_POLICY_VERSION,
+                ..Default::default()
+            };
+            m.replication = Some(start.encode());
+        }
         m.replicated |= self.replicated;
+        if let Some(c) = self.replication.as_ref().filter(|_| m.replicated) {
+            m.replication = Some(c.clone());
+        }
         self.apply_derived(base, &mut m)?;
         m.retire_replaced();
         Ok(m)
@@ -1094,7 +1179,15 @@ pub struct ManifestStore {
     pins: Arc<Mutex<Pins>>,
     /// `latest.closed`, read without waiting out a publish: the trainer polls it in k-means.
     closed: AtomicBool,
+    /// A Shard with a Replication group's encoded live Replication checkpoint, which every
+    /// publish carries once set: it is published with whatever publishes a manifest, and adds
+    /// no sync of its own (RS3).
+    checkpoint: OnceLock<CheckpointSource>,
 }
+
+/// What [`ManifestStore::publish_checkpoints`] reads at each publish: `None` keeps the latest
+/// manifest's.
+pub(crate) type CheckpointSource = Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -1140,6 +1233,7 @@ impl ManifestStore {
             committed: Mutex::new(None),
             pins: Arc::default(),
             closed: AtomicBool::new(false),
+            checkpoint: OnceLock::new(),
         };
         if names.iter().any(|n| n == CURRENT) {
             let current = store.load_current(&ids)?;
@@ -1301,6 +1395,13 @@ impl ManifestStore {
         self.publish_with(|_| Ok(m))
     }
 
+    /// Every later publish of a manifest of a Shard with a Replication group carries the
+    /// Replication checkpoint `source` gives then, or keeps the latest manifest's if it gives
+    /// none. Set once.
+    pub(crate) fn publish_checkpoints(&self, source: CheckpointSource) {
+        let _ = self.checkpoint.set(source);
+    }
+
     /// Commits `next` of the latest manifest durably, under the next manifest id.
     fn publish_with(
         &self,
@@ -1314,6 +1415,9 @@ impl ManifestStore {
             .cloned()
             .unwrap_or_else(|| Manifest::empty(self.identity));
         let mut next = next(&base)?;
+        if let Some(source) = self.checkpoint.get().filter(|_| next.replicated) {
+            next.replication = source().or(next.replication);
+        }
         next.manifest_id = latest.next_id;
         // The id is spent even if the publish fails, so a retry never meets a leftover file.
         latest.next_id += 1;
