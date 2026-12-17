@@ -1,0 +1,25 @@
+# name  module  expected  what it checks
+# The rule as designed (section 6 for searches, section 4 for gets).
+rule                              Freshness.tla  pass            no unflagged search on the Search-only Replica misses a write acknowledged more than the bound before it was sent
+rule_data_replica                 Freshness.tla  pass            the same on a Data Replica: the Primary Replica, a deposed one or a follower
+rule_restart                      Freshness.tla  pass            the same on the Search-only Replica with a restart of any Replica
+rule_gets                         Freshness.tla  pass            a get reads every write acknowledged before it was sent
+# The clock assumption.
+slow_clock                        Freshness.tla  NoStaleSearch   a Replica's clock one tick slow over the bound, nothing taken off the bound
+slow_clock_margin                 Freshness.tla  pass            the same clock, one tick taken off the bound
+slow_clock_short_margin           Freshness.tla  NoStaleSearch   a Replica's clock two ticks slow over the bound, one tick taken off it
+fast_clock                        Freshness.tla  pass            a Replica's clock two ticks fast over the bound: two Replicas' clocks drift apart freely
+# The model bites: each rule broken alone.
+heartbeat_renews_search_only      Freshness.tla  NoStaleSearch   heartbeats renew: the Search-only Replica cut off with a deposed Primary Replica
+heartbeat_renews_deposed_primary  Freshness.tla  NoStaleSearch   heartbeats renew: the deposed Primary Replica cut off with the Search-only Replica
+age_from_answer                   Freshness.tla  NoStaleSearch   a Confirmation aged from its answer: a delayed answer
+round_before_request              Freshness.tla  NoStaleSearch   a probe answered from a quorum round finished before it arrived
+no_noop_wait                      Freshness.tla  NoStaleSearch   a probe answered before the Primary Replica's first entry of its term commits
+view_not_checked                  Freshness.tla  NoStaleSearch   a fresh Confirmation the view does not cover
+visibility_not_checked            Freshness.tla  NoStaleSearch   a Confirmation the Segments cover and the Visibility generation does not
+seq_from_applied                  Freshness.tla  NoStaleSearch   a Confirmation mapped to a Seq through an Applied position short of it
+kept_across_restart               Freshness.tla  NoStaleSearch   Confirmations kept across a restart that sets the clock back
+answer_from_before_restart        Freshness.tla  NoStaleSearch   an answer to a probe sent before a restart matched by its id
+get_round_before_request          Freshness.tla  NoStaleGet      a get answered from a quorum round finished before it arrived
+get_no_noop_wait                  Freshness.tla  NoStaleGet      a get's Read barrier taken before the Primary Replica's first entry of its term commits
+get_on_confirmation               Freshness.tla  NoStaleGet      a get resting on a search Confirmation
