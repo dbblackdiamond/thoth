@@ -17,9 +17,10 @@ use openraft::{OptionalSend, RaftMetrics, RaftNetworkFactory, RaftNetworkV2, Ser
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use thoth_engine::clock::{Clock, SystemClock};
+use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::{Engine, Shard, ShardIdentity};
@@ -181,16 +182,17 @@ impl FsFile for DiskFile {
     }
 }
 
-/// tokio's clock, paused or not, from [`EPOCH_MS`] plus a skew: each Replica proposes at its
-/// own time.
+/// tokio's clock, paused or not, from [`EPOCH_MS`] plus a skew that can be set at any time:
+/// each Replica proposes at its own time, and its Shard reads the same clock.
 pub struct TokioClock {
     start: tokio::time::Instant,
-    skew_ms: u64,
+    skew_ms: Arc<AtomicI64>,
 }
 
 impl Clock for TokioClock {
     fn now_ms(&self) -> u64 {
-        EPOCH_MS + self.skew_ms + self.start.elapsed().as_millis() as u64
+        let skewed = EPOCH_MS as i64 + self.skew_ms.load(Ordering::Relaxed);
+        skewed as u64 + self.start.elapsed().as_millis() as u64
     }
 }
 
@@ -409,13 +411,18 @@ impl RaftNetworkV2<Types> for Conn {
 pub struct Member {
     pub id: NodeId,
     root: PathBuf,
-    engine: Engine,
+    /// `None` only while [`Group::reopen_engine`] closes it.
+    engine: Option<Engine>,
     /// The Canonical log's, and the Replication WAL's.
     pub engine_fs: Arc<DiskFs>,
     pub wal_fs: Arc<DiskFs>,
-    pub skew_ms: u64,
+    /// Its clock's skew, which [`Group::set_skew`] sets.
+    skew_ms: Arc<AtomicI64>,
     shard: Option<Arc<Shard>>,
-    pub replica: Option<Replica>,
+    /// Shared with the writes in flight through it.
+    pub replica: Option<Arc<Replica>>,
+    /// The running Replica's Replication WAL, which a test reads back.
+    pub wal: Option<LogStore<Types>>,
     /// Bumped at each start, so a restarted Replica draws from a seed of its own.
     starts: u64,
 }
@@ -504,12 +511,13 @@ impl Group {
             let member = Member {
                 id,
                 root,
-                engine,
+                engine: Some(engine),
                 engine_fs: DiskFs::new(setup.durable),
                 wal_fs: DiskFs::new(setup.durable),
-                skew_ms,
+                skew_ms: Arc::new(AtomicI64::new(skew_ms as i64)),
                 shard: None,
                 replica: None,
+                wal: None,
                 starts: 0,
             };
             members.insert(id, member);
@@ -545,13 +553,36 @@ impl Group {
 
     fn open_shard(&mut self, id: NodeId) {
         let identity = identity(self.group);
+        let clock = self.clock(id);
         let member = self.members.get_mut(&id).unwrap();
         let fs: Arc<dyn Fs> = member.engine_fs.clone();
         let root = member.root.join("shard");
-        let shard = (member.engine)
-            .open_replicated_shard(fs, &root, identity, Arc::new(SystemClock))
-            .unwrap();
+        let engine = member.engine.as_ref().expect("an open Engine");
+        let shard = (engine.open_replicated_shard(fs, &root, identity, clock)).unwrap();
         member.shard = Some(Arc::new(shard));
+    }
+
+    /// Replica `id`'s clock.
+    fn clock(&self, id: NodeId) -> Arc<TokioClock> {
+        Arc::new(TokioClock {
+            start: self.start,
+            skew_ms: Arc::clone(&self.members[&id].skew_ms),
+        })
+    }
+
+    /// Sets Replica `id`'s clock `skew_ms` from [`EPOCH_MS`] plus the time elapsed.
+    pub fn set_skew(&self, id: NodeId, skew_ms: i64) {
+        self.members[&id].skew_ms.store(skew_ms, Ordering::Relaxed);
+    }
+
+    /// Closes Replica `id`'s Engine and opens it again, as its Node's process restarted. The
+    /// Replica must be stopped, and its Engine its own, not one of [`engines`].
+    pub fn reopen_engine(&mut self, id: NodeId) {
+        let member = self.members.get_mut(&id).unwrap();
+        assert!(member.shard.is_none(), "Replica {id} is stopped first");
+        drop(member.engine.take());
+        let engine = Engine::open(&member.root.join("directories"), engine_config()).unwrap();
+        member.engine = Some(engine);
     }
 
     /// Starts Replica `id`, its Shard and Replication WAL opened first if they are not.
@@ -559,7 +590,7 @@ impl Group {
         if self.members[&id].shard.is_none() {
             self.open_shard(id);
         }
-        let (setup, start, group) = (&self.setup, self.start, self.group);
+        let (setup, group, clock) = (&self.setup, self.group, self.clock(id));
         let member = self.members.get_mut(&id).unwrap();
         let shard = Arc::clone(member.shard.as_ref().unwrap());
         let wal_fs: Arc<dyn Fs> = member.wal_fs.clone();
@@ -575,17 +606,15 @@ impl Group {
             seed: seed_of(setup.seed, group, id, member.starts),
             budget: setup.budget,
             op_id_retention: RETENTION,
-            clock: Arc::new(TokioClock {
-                start,
-                skew_ms: member.skew_ms,
-            }),
+            clock,
         };
         member.starts += 1;
+        member.wal = Some(wal.clone());
         let replica = Replica::open(id, shard, wal, network, options)
             .await
             .unwrap();
         self.net.register(group, id, replica.raft().clone());
-        member.replica = Some(replica);
+        member.replica = Some(Arc::new(replica));
     }
 
     /// Stops Replica `id`, and closes its Shard and Replication WAL.
@@ -594,9 +623,11 @@ impl Group {
         let member = self.members.get_mut(&id).unwrap();
         let replica = member.replica.take().unwrap();
         let shard = member.shard.take().unwrap();
+        member.wal = None;
         replica.shutdown().await;
         drop(replica);
-        // The state machine's task lets go of the Shard once it ends.
+        // The state machine's task lets go of the Shard once it ends, and the writes in flight
+        // through the Replica once they are answered.
         while Arc::strong_count(&shard) > 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -604,7 +635,7 @@ impl Group {
     }
 
     pub fn replica(&self, id: NodeId) -> &Replica {
-        self.members[&id].replica.as_ref().expect("running")
+        self.members[&id].replica.as_deref().expect("running")
     }
 
     pub fn shard(&self, id: NodeId) -> &Shard {

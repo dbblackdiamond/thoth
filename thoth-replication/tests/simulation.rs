@@ -1,0 +1,1009 @@
+//! The simulation of one Shard's Replication group (thoth-ng-5eyq.23): three Data Replicas in one
+//! process, each a real Engine Shard over a directory of its own, on the in-memory network and
+//! the seeded runtime, on one thread in paused time ([`harness`]). Every step is drawn from the
+//! seed: a partition both ways or one way, the Primary Replica cut off, messages lost, delayed and
+//! so reordered, an Engine's writer stalled, a Replica's clock set hours from the others', a
+//! catch-up of hundreds of entries, a clean restart of a Replica (its Engine and Replication WAL
+//! closed and opened again). Clients write under Op ids, send a write left unanswered once more
+//! through another Replica, and get.
+//!
+//! The checks, at each settle (links healed, every Replica caught up) and at the end, against a
+//! model that decides each committed entry from the committed history alone, as RS1 says every
+//! Replica decides it:
+//! - the committed history only grows: each settle's is the last one's and more;
+//! - every two Replicas' Canonical logs hold the same Batches as far as both go, the same entry
+//!   at the same Seqs (also reported when a group cannot settle);
+//! - each Replica's Canonical log holds the model's Batches exactly, entry for entry and Seq for
+//!   Seq, and nothing else; its PK directory reads each key at the model's latest Put; an Op id
+//!   the group never committed (or that expired) is written anew with other content at the end,
+//!   so an Operation directory that kept it decides otherwise and its log differs;
+//! - every acknowledged write is the model's decision for its entry: its Seq range, deduplicated
+//!   or not, so a write sent again under its Op id is answered the original Seq range while
+//!   inside retention; a refused conflict is one the model decided;
+//! - no two Replicas acknowledge writes under one Primary term;
+//! - no Replica stopped, and none counts an entry in flight once caught up;
+//! - a get reads only a committed Put, and never an older one than it read before on that
+//!   Replica, nor one older than a write acknowledged and applied there.
+//!
+//! The state machine's own debug assertions (entries in order, none twice, Seqs without a gap)
+//! run under every step. A failing seed prints itself and its step log; a seed run twice makes
+//! the same step log. `THOTH_SIM_SEEDS=n` runs n seeds (`THOTH_SIM_FIRST_SEED`, `THOTH_SIM_STEPS`,
+//! `THOTH_SIM_THREADS`), `THOTH_SIM_SEED=s` runs seed s alone and prints its log.
+//!
+//! shortcut: the Engine and the Replication WAL run on the harness's filesystem, not `FaultFs`:
+//! no power is cut, so a missing durable wait goes unseen here (the threaded test
+//! `a_replica_applies_an_entry_only_once_its_own_replication_wal_holds_it_durably` catches it);
+//! power cuts come with recovery (thoth-ng-5eyq.5).
+//!
+//! shortcut: a Shard here has no indexes (no Deriver runs): they are built from the Canonical log
+//! alone, which is checked; check them once searches join the simulation (thoth-ng-5eyq.14).
+mod common;
+mod harness;
+
+use futures_util::future::join_all;
+use harness::*;
+use openraft::{EntryPayload, RaftLogReader};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use thoth_engine::config::EngineConfig;
+use thoth_engine::log::AppendError;
+use thoth_engine::vector::kmeans::Rng;
+use thoth_format::{EntryId, LogRecord, RecordBody};
+use thoth_replication::group::{Budget, NodeId, Proposal, Replica, WriteError};
+
+/// How long a client waits for a write's answer before it gives up.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The Op ids clients draw from, so writes are sent again and collide.
+const OPS: u64 = 60;
+const SETTLE_EVERY: u64 = 50;
+const HOUR_MS: i64 = 3_600_000;
+
+/// What a client was answered.
+#[derive(Debug, Clone, PartialEq)]
+enum Answer {
+    Acked {
+        entry: EntryId,
+        first: u64,
+        last: u64,
+        deduped: bool,
+    },
+    /// Its Op id is used for other content.
+    Conflict,
+    /// Not proposed: not the Primary Replica, or past the budget.
+    NotTaken,
+    /// It may have committed: the Primary Replica changed, stopped, or the client gave up.
+    Unanswered,
+}
+
+/// A client's write.
+struct Attempt {
+    op: String,
+    value: String,
+    through: NodeId,
+    /// `None` while in flight.
+    answer: Option<Answer>,
+}
+
+/// What the steps and the clients' tasks share, and what a failure prints.
+#[derive(Default)]
+struct Shared {
+    log: Vec<String>,
+    attempts: Vec<Attempt>,
+    in_flight: usize,
+}
+
+type Log = Arc<Mutex<Shared>>;
+
+fn lock(shared: &Log) -> MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a get read on a Replica: the Put's payload and Seq.
+struct Read {
+    at: String,
+    pk: Vec<u8>,
+    read: Option<(Vec<u8>, u64)>,
+}
+
+/// What the committed history decides for an entry that carries a Batch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Decision {
+    New { first: u64, last: u64 },
+    Dedup { first: u64, last: u64 },
+    Conflict,
+}
+
+/// A new Batch: its entry, Op id, Seqs and commit time, as its `BatchStart` and `BatchCommit`
+/// record it.
+type Batch = (EntryId, Vec<u8>, u64, u64, u64);
+
+/// The committed history, decided entry by entry as RS1 says every Replica decides it: at the
+/// higher of its proposed time and the time before, its Op id live inside the retention it
+/// carries, a new Batch at the next Seqs.
+#[derive(Default)]
+struct Model {
+    decided: BTreeMap<EntryId, Decision>,
+    batches: Vec<Batch>,
+    /// Each Put's payload, by key and Seq.
+    puts: BTreeMap<(Vec<u8>, u64), Vec<u8>>,
+    /// Each key's latest Put: its payload and Seq.
+    latest: BTreeMap<Vec<u8>, (Vec<u8>, u64)>,
+    /// Each Op id's latest new Batch: its frames, Seqs and commit time.
+    ops: HashMap<Vec<u8>, (Vec<u8>, u64, u64, u64)>,
+    conflicts: BTreeSet<Vec<u8>>,
+    time: u64,
+}
+
+impl Model {
+    fn of(history: &[(EntryId, Option<Proposal>)]) -> Self {
+        let (mut m, mut next) = (Self::default(), 1);
+        for (entry, p) in history {
+            let Some(p) = p else { continue };
+            let at = p.proposed_at_ms.max(m.time);
+            m.time = at;
+            let live = (m.ops.get(&p.op_id)).filter(|o| at < o.3 + p.op_id_retention_ms);
+            let decision = match live {
+                Some(o) if o.0 != p.frames => {
+                    m.conflicts.insert(p.op_id.clone());
+                    Decision::Conflict
+                }
+                Some(o) => Decision::Dedup {
+                    first: o.1,
+                    last: o.2,
+                },
+                None => {
+                    let mutations = decode(&p.frames);
+                    // A BatchStart, its mutations, then its BatchCommit.
+                    let (first, last) = (next, next + mutations.len() as u64 + 1);
+                    next = last + 1;
+                    for (k, body) in mutations.into_iter().enumerate() {
+                        let RecordBody::Put(put) = body else {
+                            panic!("the simulation writes Puts only")
+                        };
+                        let seq = first + 1 + k as u64;
+                        m.puts.insert((put.pk.clone(), seq), put.payload.clone());
+                        m.latest.insert(put.pk, (put.payload, seq));
+                    }
+                    let op = p.op_id.clone();
+                    m.ops
+                        .insert(op.clone(), (p.frames.clone(), first, last, at));
+                    m.batches.push((*entry, op, first, last, at));
+                    Decision::New { first, last }
+                }
+            };
+            m.decided.insert(*entry, decision);
+        }
+        m
+    }
+
+    /// Whether `op` names a Batch inside retention at the model's time.
+    fn live(&self, op: &str) -> bool {
+        let retention = RETENTION.as_millis() as u64;
+        (self.ops.get(op.as_bytes())).is_some_and(|o| self.time < o.3 + retention)
+    }
+}
+
+/// The mutations of a Batch's frames.
+fn decode(frames: &[u8]) -> Vec<RecordBody> {
+    let (mut out, mut at) = (Vec::new(), 0);
+    while at < frames.len() {
+        let (record, len) = LogRecord::decode(&frames[at..]).unwrap();
+        out.push(record.body);
+        at += len;
+    }
+    out
+}
+
+/// The new Batches of a Canonical log, as [`Model::batches`] lists them.
+fn batches(records: &[LogRecord]) -> Vec<Batch> {
+    let (mut out, mut start) = (Vec::new(), None);
+    for r in records {
+        match &r.body {
+            RecordBody::BatchStart(s) => start = Some((s.op_id.clone(), r.seq)),
+            RecordBody::BatchCommit(c) => {
+                let (op, first) = start.take().expect("a BatchCommit closes a BatchStart");
+                let entry = c
+                    .entry
+                    .expect("a Batch of a Replication group names its entry");
+                out.push((entry, op, first, r.seq, c.committed_at_ms));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A run of one seed.
+struct Sim {
+    group: Group,
+    rng: Rng,
+    shared: Log,
+    start: tokio::time::Instant,
+    step: u64,
+    /// Each Replica's Primary term, Primary Replica and last applied entry, as last logged.
+    seen: BTreeMap<NodeId, String>,
+    /// Every Op id written, and the reads since the last settle.
+    ops: BTreeSet<String>,
+    reads: Vec<Read>,
+    /// The highest Seq each Replica read each key at.
+    read_seq: HashMap<(NodeId, Vec<u8>), u64>,
+    /// The committed history at the last settle.
+    history: Vec<(EntryId, Option<Proposal>)>,
+    settles: u64,
+}
+
+impl Sim {
+    async fn start(seed: u64, shared: Log) -> Self {
+        let mut rng = Rng::new(seed);
+        // Small budgets make the state machine wait for room in a catch-up.
+        let entries = [8, 32, 1_024][rng.below(3) as usize];
+        let budget = Budget {
+            entries,
+            ..Budget::of(&EngineConfig::default())
+        };
+        let setup = Setup {
+            budget,
+            ..Setup::paused(seed)
+        };
+        let group = Group::start(setup).await;
+        let sim = Self {
+            group,
+            rng,
+            shared,
+            start: tokio::time::Instant::now(),
+            step: 0,
+            seen: BTreeMap::new(),
+            ops: BTreeSet::new(),
+            reads: Vec::new(),
+            read_seq: HashMap::new(),
+            history: Vec::new(),
+            settles: 0,
+        };
+        sim.log(format!("seed {seed}: budget of {entries} entries"));
+        sim
+    }
+
+    fn now(&self) -> u128 {
+        self.start.elapsed().as_millis()
+    }
+
+    fn log(&self, line: String) {
+        let line = format!("{:>8} ms {:>4} {line}", self.now(), self.step);
+        lock(&self.shared).log.push(line);
+    }
+
+    fn draw(&mut self, n: u64) -> u64 {
+        self.rng.below(n)
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.draw(from.len() as u64) as usize]
+    }
+
+    fn running(&self) -> Vec<NodeId> {
+        let members = self.group.members.values();
+        members
+            .filter(|m| m.replica.is_some())
+            .map(|m| m.id)
+            .collect()
+    }
+
+    /// The running Replica that sees itself Primary Replica under the highest Primary term.
+    fn primary(&self) -> Option<NodeId> {
+        let mut primaries = self.group.primaries();
+        primaries.sort_by_key(|&(_, term)| term);
+        primaries.last().map(|&(id, _)| id)
+    }
+
+    /// Where a client sends a write: the Primary Replica it sees, or any Replica.
+    fn target(&mut self) -> NodeId {
+        match self.primary() {
+            Some(id) if self.draw(10) > 0 => id,
+            _ => {
+                let running = self.running();
+                self.pick(&running)
+            }
+        }
+    }
+
+    /// A write of `value` under `op` through `through`, its answer recorded once it comes.
+    fn write(
+        &self,
+        through: NodeId,
+        op: String,
+        value: String,
+    ) -> impl std::future::Future<Output = ()> {
+        let replica: Arc<Replica> =
+            Arc::clone(self.group.members[&through].replica.as_ref().unwrap());
+        let (shared, start) = (Arc::clone(&self.shared), self.start);
+        let index = {
+            let mut s = lock(&shared);
+            s.in_flight += 1;
+            s.attempts.push(Attempt {
+                op: op.clone(),
+                value: value.clone(),
+                through,
+                answer: None,
+            });
+            s.attempts.len() - 1
+        };
+        self.log(format!("write #{index} {op}={value} through {through}"));
+        async move {
+            let write = replica.write(op.clone().into(), mutations(&op, &value));
+            let answer = match tokio::time::timeout(CLIENT_TIMEOUT, write).await {
+                Ok(Ok(w)) => Answer::Acked {
+                    entry: w.entry,
+                    first: w.appended.ack.first_seq,
+                    last: w.appended.ack.last_seq,
+                    deduped: w.appended.deduped,
+                },
+                Ok(Err(WriteError::Refused(AppendError::OpIdConflict))) => Answer::Conflict,
+                Ok(Err(WriteError::NotPrimaryReplica { .. } | WriteError::Backpressure)) => {
+                    Answer::NotTaken
+                }
+                Ok(Err(WriteError::Unknown { .. } | WriteError::Stopped(_))) | Err(_) => {
+                    Answer::Unanswered
+                }
+                Ok(Err(e)) => panic!("write #{index} {op}={value}: refused: {e}"),
+            };
+            let mut s = lock(&shared);
+            let line = format!(
+                "{:>8} ms      answer #{index} {op}={value} through {through}: {answer:?}",
+                start.elapsed().as_millis()
+            );
+            s.log.push(line);
+            s.attempts[index].answer = Some(answer);
+            s.in_flight -= 1;
+        }
+    }
+
+    fn spawn_write(&self, through: NodeId, op: String, value: String) {
+        tokio::spawn(self.write(through, op, value));
+    }
+
+    /// An Op id from the pool, and mostly the one value every write of it carries: another
+    /// one is refused as a conflict while the first is inside retention.
+    fn draw_write(&mut self) -> (String, String) {
+        let op = format!("op-{}", self.draw(OPS));
+        let value = match self.draw(10) {
+            0 => format!("other-{}", self.step),
+            _ => "v".to_owned(),
+        };
+        self.ops.insert(op.clone());
+        (op, value)
+    }
+
+    async fn step(&mut self) {
+        let pause = Duration::from_millis(self.draw(800));
+        tokio::time::sleep(pause).await;
+        let ids: Vec<NodeId> = self.group.ids().into_iter().collect();
+        match self.draw(100) {
+            0..=27 => {
+                let (op, value) = self.draw_write();
+                let through = self.target();
+                self.spawn_write(through, op, value);
+            }
+            28..=32 => {
+                let through = self.target();
+                for _ in 0..2 + self.draw(15) {
+                    let (op, value) = self.draw_write();
+                    self.spawn_write(through, op, value);
+                }
+            }
+            33..=39 => self.retry(),
+            40..=51 => self.get(),
+            52..=55 => {
+                let id = self.pick(&ids);
+                self.log(format!("partition: {id} cut off both ways"));
+                self.group.net.isolate(id, ids.iter().copied());
+            }
+            56..=61 => match self.primary() {
+                Some(id) => {
+                    self.log(format!("partition: the Primary Replica {id} cut off"));
+                    self.group.net.isolate(id, ids.iter().copied());
+                }
+                None => self.log("partition: no Primary Replica to cut off".to_owned()),
+            },
+            62..=66 => {
+                let (from, to) = self.pair(&ids);
+                let link = match self.draw(2) {
+                    0 => Link::Cut,
+                    _ => Link::Deaf,
+                };
+                self.log(format!("partition: {from} to {to} one way, {link:?}"));
+                self.group.net.set(from, to, link);
+            }
+            67..=70 => {
+                self.log("heal".to_owned());
+                self.group.net.heal();
+            }
+            71..=74 => {
+                let lost = [0, 0, 20, 100, 300][self.draw(5) as usize];
+                let delay = Duration::from_millis([0, 5, 50, 300][self.draw(4) as usize]);
+                self.log(format!(
+                    "messages: {lost} in 1000 lost, delays up to {delay:?}"
+                ));
+                self.group.net.faults(lost, delay);
+            }
+            75..=77 => self.stall(),
+            78..=80 => {
+                let id = self.pick(&ids);
+                let skew = [
+                    -3 * HOUR_MS,
+                    -HOUR_MS,
+                    0,
+                    HOUR_MS / 2,
+                    2 * HOUR_MS,
+                    5 * HOUR_MS,
+                ];
+                let skew = self.pick(&skew) + self.draw(60_000) as i64;
+                self.log(format!(
+                    "clock: Replica {id} set {skew} ms from the epoch's"
+                ));
+                self.group.set_skew(id, skew);
+            }
+            81..=83 => {
+                let id = self.pick(&ids);
+                self.restart(id).await;
+            }
+            84..=85 => self.catch_up().await,
+            // Long enough for an election.
+            86..=93 => {
+                let secs = 1 + self.draw(10);
+                self.log(format!("time passes: {secs} s"));
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+            }
+            _ => {}
+        }
+        self.sample();
+    }
+
+    fn pair(&mut self, ids: &[NodeId]) -> (NodeId, NodeId) {
+        let from = self.pick(ids);
+        let others: Vec<_> = ids.iter().copied().filter(|&i| i != from).collect();
+        (from, self.pick(&others))
+    }
+
+    /// Sends a write left unanswered, or still in flight, once more under its Op id, through
+    /// another Replica than the first time.
+    fn retry(&mut self) {
+        let open: Vec<(usize, String, String, NodeId)> = {
+            let s = lock(&self.shared);
+            let open = s
+                .attempts
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| matches!(a.answer, None | Some(Answer::Unanswered)));
+            open.map(|(i, a)| (i, a.op.clone(), a.value.clone(), a.through))
+                .collect()
+        };
+        if open.is_empty() {
+            return;
+        }
+        let (i, op, value, before) = open[self.draw(open.len() as u64) as usize].clone();
+        let through = match self.primary() {
+            Some(p) if p != before => p,
+            _ => {
+                let others: Vec<_> = self
+                    .running()
+                    .into_iter()
+                    .filter(|&r| r != before)
+                    .collect();
+                self.pick(&others)
+            }
+        };
+        self.log(format!("retry of #{i}"));
+        self.spawn_write(through, op, value);
+    }
+
+    /// Reads a key on a running Replica, and checks what holds without a Read barrier.
+    ///
+    /// shortcut: a get may be stale, on a deposed Primary Replica or any other: it is checked
+    /// only to read a committed Put, never an older one than that Replica read or applied for
+    /// an acknowledged write; a get through the Primary Replica that reads every write
+    /// acknowledged before it began is checked once gets take a Read barrier
+    /// (thoth-ng-5eyq.4).
+    fn get(&mut self) {
+        let running = self.running();
+        let id = self.pick(&running);
+        let pk = match self.draw(4) {
+            0 => b"pk-shared".to_vec(),
+            _ => format!("pk-op-{}", self.draw(OPS)).into_bytes(),
+        };
+        let shard = self.group.shard(id);
+        let applied = shard.applied().unwrap().seq;
+        let read = shard
+            .get(&pk)
+            .unwrap()
+            .map(|r| (r.payload, r.doc_key.put_seq));
+        let seq = read.as_ref().map_or(0, |r| r.1);
+        let at = format!(
+            "get on {id} of {} at step {}",
+            String::from_utf8_lossy(&pk),
+            self.step
+        );
+        self.log(format!("{at}: Seq {seq}"));
+        let before = self.read_seq.insert((id, pk.clone()), seq).unwrap_or(0);
+        assert!(seq >= before, "{at}: Seq {seq} after Seq {before}");
+        // Every acknowledged write this Replica has applied: its Put of `pk`, by its place.
+        let s = lock(&self.shared);
+        for a in &s.attempts {
+            let Some(Answer::Acked { first, last, .. }) = a.answer else {
+                continue;
+            };
+            let place = mutations(&a.op, &a.value).iter().position(|m| match m {
+                RecordBody::Put(p) => p.pk == pk,
+                _ => false,
+            });
+            if let Some(k) = place.filter(|_| last <= applied) {
+                let put = first + 1 + k as u64;
+                assert!(
+                    seq >= put,
+                    "{at}: Seq {seq}, below write {}'s Put at {put}",
+                    a.op
+                );
+            }
+        }
+        drop(s);
+        self.reads.push(Read { at, pk, read });
+    }
+
+    /// Holds a Replica's Engine syncs for a few ms of real time: its writer stalls. On one
+    /// thread, a state machine waiting for it blocks every Replica, in no virtual time.
+    fn stall(&mut self) {
+        let id = self.pick(&self.running());
+        let ms = 1 + self.draw(20);
+        self.log(format!("stall: Replica {id}'s Engine"));
+        let syncs = Arc::clone(&self.group.members[&id].engine_fs.syncs);
+        syncs.hold(true);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(ms));
+            syncs.hold(false);
+        });
+    }
+
+    /// Stops a Replica, closes its Engine and Replication WAL, and starts it again.
+    async fn restart(&mut self, id: NodeId) {
+        self.log(format!("restart: Replica {id}"));
+        self.group.stop_member(id).await;
+        self.group.reopen_engine(id);
+        self.group.start_member(id).await;
+    }
+
+    /// Cuts a Data Replica off, writes hundreds of entries without it, and lets it catch up
+    /// on them: several apply ranges, past the budget of entries.
+    async fn catch_up(&mut self) {
+        self.log("catch-up: links healed".to_owned());
+        self.group.net.heal();
+        let (primary, _) = self.caught_up().await;
+        let followers: Vec<_> = self
+            .running()
+            .into_iter()
+            .filter(|&r| r != primary)
+            .collect();
+        let behind = self.pick(&followers);
+        let n = 100 + self.draw(200);
+        self.log(format!(
+            "catch-up: Replica {behind} cut off, {n} writes through {primary}"
+        ));
+        self.group.net.isolate(behind, self.group.ids());
+        let ops: Vec<_> = (0..n).map(|k| format!("cu-{}-{k}", self.step)).collect();
+        self.ops.extend(ops.iter().cloned());
+        for wave in ops.chunks(self.group.setup.budget.entries as usize) {
+            let wave = wave
+                .iter()
+                .map(|op| self.write(primary, op.clone(), "v".into()));
+            join_all(wave.collect::<Vec<_>>()).await;
+        }
+        self.log(format!("catch-up: Replica {behind} rejoins"));
+        self.group.net.heal();
+    }
+
+    /// Logs each Replica's Primary term, Primary Replica and last applied entry as they change.
+    fn sample(&mut self) {
+        for id in self.running() {
+            let m = self.group.metrics(id);
+            let now = format!(
+                "term {} primary {:?} applied {:?}",
+                m.current_term,
+                m.current_leader,
+                m.last_applied.map(|l| l.index)
+            );
+            if self.seen.get(&id) != Some(&now) {
+                self.log(format!("Replica {id}: {now}"));
+                self.seen.insert(id, now);
+            }
+        }
+    }
+
+    /// Waits, with every link up, for a Primary Replica every Replica knows and has applied the
+    /// whole log of; its id and last entry. Fails at once if a Replica stopped, and after two
+    /// minutes of virtual time: the group cannot settle.
+    async fn caught_up(&self) -> (NodeId, u64) {
+        for _ in 0..1_200 {
+            let ids = self.running();
+            let metrics: Vec<_> = ids.iter().map(|&id| self.group.metrics(id)).collect();
+            for m in &metrics {
+                assert!(
+                    m.running_state.is_ok(),
+                    "Replica {} stopped: {:?}",
+                    m.id,
+                    m.running_state
+                );
+            }
+            let leader = metrics[0].current_leader;
+            let primary = leader.and_then(|l| metrics.iter().find(|m| m.id == l));
+            if let Some(p) = primary.filter(|p| p.state == openraft::ServerState::Leader) {
+                let last = p.last_log_index;
+                let agreed = metrics.iter().all(|m| {
+                    m.current_leader == leader
+                        && m.current_term == p.current_term
+                        && m.last_applied.map(|a| a.index) == last
+                });
+                if agreed {
+                    return (p.id, last.unwrap());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let ids = self.running();
+        let states = ids.iter().map(|&id| {
+            let m = self.group.metrics(id);
+            format!(
+                "Replica {id}: {:?} term {} primary {:?} last {:?} applied {:?}",
+                m.state, m.current_term, m.current_leader, m.last_log_index, m.last_applied
+            )
+        });
+        let states = states.collect::<Vec<_>>().join("; ");
+        let agree = self.agree().err().unwrap_or_default();
+        panic!("not settled within 120 s, links up: {states}. {agree}");
+    }
+
+    /// Whether every two Replicas' Canonical logs hold the same Batches as far as both go: the
+    /// same entries at the same Seqs, Op ids and commit times.
+    fn agree(&self) -> Result<(), String> {
+        let ids = self.running();
+        let held: Vec<_> = (ids.iter())
+            .map(|&id| batches(&records(self.group.shard(id))))
+            .collect();
+        for (a, ha) in ids.iter().zip(&held) {
+            for (b, hb) in ids.iter().zip(&held).filter(|(b, _)| *b > a) {
+                if let Some(i) = ha.iter().zip(hb).position(|(x, y)| x != y) {
+                    return Err(format!(
+                        "Replicas {a} and {b} hold other Batches at their {i}th: {:?} against {:?}",
+                        ha[i], hb[i]
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Heals every link, lets the clients' writes end, waits for a Primary Replica that every
+    /// Replica applied the whole history of, and checks.
+    async fn settle(&mut self) {
+        self.log("settle".to_owned());
+        self.group.net.heal();
+        self.group.net.faults(0, Duration::ZERO);
+        while lock(&self.shared).in_flight > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (primary, last) = self.caught_up().await;
+        self.sample();
+        self.check(primary, last).await;
+        self.settles += 1;
+    }
+
+    async fn check(&mut self, primary: NodeId, last: u64) {
+        self.agree().unwrap_or_else(|e| panic!("{e}"));
+        let ids = self.running();
+        for &id in &ids {
+            let m = self.group.metrics(id);
+            assert!(
+                m.running_state.is_ok(),
+                "Replica {id} stopped: {:?}",
+                m.running_state
+            );
+            let applying = self.group.replica(id).applying();
+            assert_eq!(
+                applying,
+                (0, 0),
+                "Replica {id} counts entries in flight, caught up"
+            );
+        }
+        // The committed history: what every Replica applied.
+        let mut wal = self.group.members[&primary].wal.clone().unwrap();
+        let entries = wal.try_get_log_entries(0..=last).await.unwrap();
+        let history: Vec<_> = (entries.into_iter())
+            .map(|e| {
+                let entry = EntryId {
+                    primary_term: e.log_id.leader_id.term,
+                    index: e.log_id.index,
+                };
+                let proposal = match e.payload {
+                    EntryPayload::Normal(p) => Some(p),
+                    _ => None,
+                };
+                (entry, proposal)
+            })
+            .collect();
+        assert!(
+            history.starts_with(&self.history),
+            "the committed history changed: {} entries at the last settle, of which the first \
+             not kept is {:?}",
+            self.history.len(),
+            (self.history.iter().zip(&history)).find(|(a, b)| a != b)
+        );
+        self.history = history;
+        let model = Model::of(&self.history);
+        // Each Replica's Canonical log: the model's Batches, and every log alike.
+        let logs: Vec<_> = ids
+            .iter()
+            .map(|&id| records(self.group.shard(id)))
+            .collect();
+        for (log, &id) in logs.iter().zip(&ids) {
+            let held = batches(log);
+            if held != model.batches {
+                let at = held.iter().zip(&model.batches).position(|(a, b)| a != b);
+                panic!(
+                    "Replica {id}'s Canonical log holds {} Batches, the committed history {}; \
+                     first apart at {at:?}: {:?} against {:?}",
+                    held.len(),
+                    model.batches.len(),
+                    at.map(|i| &held[i]),
+                    at.map(|i| &model.batches[i])
+                );
+            }
+            assert!(
+                log == &logs[0],
+                "Replicas {} and {id} hold other records",
+                ids[0]
+            );
+        }
+        // Each key at the model's latest Put on every Replica; never-committed ones nowhere.
+        let mut pks: BTreeSet<Vec<u8>> = (self.ops.iter())
+            .map(|op| format!("pk-{op}").into_bytes())
+            .collect();
+        pks.insert(b"pk-shared".to_vec());
+        for pk in &pks {
+            let want = model.latest.get(pk).cloned();
+            for &id in &ids {
+                let got = self.group.shard(id).get(pk).unwrap();
+                let got = got.map(|r| (r.payload, r.doc_key.put_seq));
+                assert!(
+                    got == want,
+                    "Replica {id} reads {} at {:?}, the committed history at {:?}",
+                    String::from_utf8_lossy(pk),
+                    got.map(|g| g.1),
+                    want.map(|w| w.1)
+                );
+            }
+        }
+        // What clients were answered.
+        let s = lock(&self.shared);
+        let mut terms: BTreeMap<u64, NodeId> = BTreeMap::new();
+        for (i, a) in s.attempts.iter().enumerate() {
+            match &a.answer {
+                Some(Answer::Acked {
+                    entry,
+                    first,
+                    last,
+                    deduped,
+                }) => {
+                    let decided = model.decided.get(entry);
+                    let want = match deduped {
+                        false => Decision::New {
+                            first: *first,
+                            last: *last,
+                        },
+                        true => Decision::Dedup {
+                            first: *first,
+                            last: *last,
+                        },
+                    };
+                    assert!(
+                        decided == Some(&want),
+                        "write #{i} {}={} acknowledged as {want:?} at {entry:?}; the committed \
+                         history decides {decided:?}",
+                        a.op,
+                        a.value
+                    );
+                    let other = terms.insert(entry.primary_term, a.through);
+                    assert!(
+                        other.is_none_or(|o| o == a.through),
+                        "Replicas {other:?} and {} both acknowledged writes as Primary Replica \
+                         under Primary term {}",
+                        a.through,
+                        entry.primary_term
+                    );
+                }
+                Some(Answer::Conflict) => assert!(
+                    model.conflicts.contains(a.op.as_bytes()),
+                    "write #{i} {}={} refused as a conflict the committed history never decided",
+                    a.op,
+                    a.value
+                ),
+                _ => {}
+            }
+        }
+        drop(s);
+        // Every get read a committed Put.
+        for r in self.reads.drain(..) {
+            if let Some((payload, seq)) = r.read {
+                let put = model.puts.get(&(r.pk, seq));
+                assert!(
+                    put == Some(&payload),
+                    "{}: Seq {seq}, which no committed Put wrote",
+                    r.at
+                );
+            }
+        }
+        self.log(format!(
+            "checked: {} entries committed, {} Batches",
+            self.history.len(),
+            model.batches.len()
+        ));
+    }
+
+    /// Settles, sends once more every write left unanswered, a sample of those acknowledged,
+    /// and writes every Op id that names no live Batch with other content, then settles again.
+    async fn finish(&mut self) {
+        self.settle().await;
+        let model = Model::of(&self.history);
+        let again: Vec<(String, String, Option<Answer>)> = {
+            let s = lock(&self.shared);
+            (s.attempts.iter())
+                .map(|a| (a.op.clone(), a.value.clone(), a.answer.clone()))
+                .collect()
+        };
+        let mut writes = Vec::new();
+        for (op, value, answer) in again {
+            let acked = matches!(answer, Some(Answer::Acked { .. }));
+            let unanswered = answer == Some(Answer::Unanswered);
+            if unanswered || (acked && self.draw(20) == 0) {
+                writes.push((op, value));
+            }
+        }
+        // Those never committed, and the pool's expired ones.
+        for op in self.ops.clone() {
+            let committed = model.ops.contains_key(op.as_bytes());
+            if !model.live(&op) && (!committed || op.starts_with("op-")) {
+                writes.push((op, format!("probe-{}", self.step)));
+            }
+        }
+        self.log(format!(
+            "finish: {} writes sent again or probing",
+            writes.len()
+        ));
+        let (primary, _) = self.caught_up().await;
+        for chunk in writes.chunks(self.group.setup.budget.entries as usize) {
+            let wave: Vec<_> = (chunk.iter().cloned())
+                .map(|(op, value)| self.write(primary, op, value))
+                .collect();
+            join_all(wave).await;
+        }
+        self.settle().await;
+    }
+}
+
+/// Runs `seed` for `steps` steps on one thread in paused time.
+async fn simulate(seed: u64, steps: u64, shared: Log) {
+    let mut sim = Sim::start(seed, shared).await;
+    for step in 0..steps {
+        sim.step = step;
+        sim.step().await;
+        if step % SETTLE_EVERY == SETTLE_EVERY - 1 {
+            sim.settle().await;
+        }
+    }
+    sim.step = steps;
+    sim.finish().await;
+    let acked = (lock(&sim.shared).attempts.iter())
+        .filter(|a| matches!(a.answer, Some(Answer::Acked { .. })))
+        .count();
+    sim.log(format!("done: {acked} writes acknowledged"));
+}
+
+/// The step log of `seed`, or why it failed with its step log so far. A seed still running
+/// after `limit` of real time fails.
+fn run_seed(seed: u64, steps: u64, limit: Duration) -> Result<Vec<String>, String> {
+    let shared = Log::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let in_thread = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            run(simulate(seed, steps, in_thread));
+        }));
+        let _ = tx.send(ran.map_err(|e| {
+            let text = e.downcast_ref::<String>().cloned();
+            text.or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        }));
+    });
+    let why = match rx.recv_timeout(limit) {
+        Ok(Ok(())) => return Ok(std::mem::take(&mut lock(&shared).log)),
+        Ok(Err(why)) => why,
+        Err(_) => format!("still running after {limit:?}"),
+    };
+    let log = lock(&shared).log.join("\n");
+    Err(format!(
+        "seed {seed} failed: {why}\nreplay: THOTH_SIM_SEED={seed} THOTH_SIM_STEPS={steps} cargo \
+         test -p thoth-replication --test simulation\nstep log:\n{log}"
+    ))
+}
+
+fn env(name: &str) -> Option<u64> {
+    std::env::var(name).ok().map(|v| v.parse().expect(name))
+}
+
+/// Seeds 0 to 3, or those the environment names: `THOTH_SIM_SEEDS` seeds from
+/// `THOTH_SIM_FIRST_SEED`, on `THOTH_SIM_THREADS` threads, or `THOTH_SIM_SEED` alone.
+#[test]
+fn seeded_runs_keep_every_acknowledged_write_and_every_replica_alike() {
+    let steps = env("THOTH_SIM_STEPS").unwrap_or(150);
+    let limit = Duration::from_secs(600);
+    if let Some(seed) = env("THOTH_SIM_SEED") {
+        let log = run_seed(seed, steps, limit).unwrap_or_else(|e| panic!("{e}"));
+        println!("{}", log.join("\n"));
+        return;
+    }
+    let first = env("THOTH_SIM_FIRST_SEED").unwrap_or(0);
+    let count = env("THOTH_SIM_SEEDS").unwrap_or(4);
+    let threads = env("THOTH_SIM_THREADS").unwrap_or(2).max(1);
+    let next = Arc::new(Mutex::new(first..first + count));
+    let failures = Arc::new(Mutex::new(Vec::new()));
+    let started = std::time::Instant::now();
+    let workers: Vec<_> = (0..threads)
+        .map(|_| {
+            let (next, failures) = (Arc::clone(&next), Arc::clone(&failures));
+            std::thread::spawn(move || loop {
+                let Some(seed) = next.lock().unwrap().next() else {
+                    return;
+                };
+                if let Err(e) = run_seed(seed, steps, limit) {
+                    eprintln!("{e}");
+                    failures.lock().unwrap().push(seed);
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    let failed = failures.lock().unwrap().clone();
+    println!(
+        "{count} seeds from {first}, {steps} steps each: {} failed {failed:?}, in {:?}",
+        failed.len(),
+        started.elapsed()
+    );
+    assert!(failed.is_empty(), "seeds failed: {failed:?}");
+}
+
+/// A seed run twice makes the same step log: the same partitions, elections, commits and
+/// answers, through restarts, a stalled Engine, a catch-up and clocks hours apart.
+#[test]
+fn a_seed_run_twice_makes_the_same_schedule() {
+    let limit = Duration::from_secs(600);
+    let first = run_seed(5, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    let again = run_seed(5, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    for kind in [
+        "restart:",
+        "stall:",
+        "catch-up:",
+        "clock:",
+        "retry of",
+        "partition:",
+    ] {
+        assert!(first.iter().any(|l| l.contains(kind)), "no {kind} step");
+    }
+    if let Some(i) = (0..first.len().max(again.len())).find(|&i| first.get(i) != again.get(i)) {
+        panic!(
+            "the runs part at line {i}:\n{:?}\n{:?}\n\nfirst run:\n{}",
+            first.get(i),
+            again.get(i),
+            first.join("\n")
+        );
+    }
+}
