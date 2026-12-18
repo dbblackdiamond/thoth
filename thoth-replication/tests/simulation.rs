@@ -14,7 +14,12 @@
 //! under Op ids, send a write left unanswered once more through another Replica, send a write
 //! acknowledged once more through the next Primary Replica after an election, its clock set
 //! around the Op id's expiry ([`Sim::retry_around_an_election`]), and get through the Primary
-//! Replica they see (`Replica::get`), which is at times cut off with gets in flight.
+//! Replica they see (`Replica::get`), which is at times cut off with gets in flight. Every
+//! Replica's Replication WAL is purged at times, all caught up ([`Sim::purge`]), and up to two
+//! Search-only Replicas join the group mid-run, each on a Node of its own with its directories
+//! empty ([`Sim::add_search_only`]): after a purge it is sent a Shard snapshot, whose first
+//! transfer may be damaged, cut short, or held while the receiving or the sending Replica loses
+//! power; before any, it applies every entry from the first.
 //!
 //! The checks, at each settle (links healed, every Replica caught up) and at the end, against a
 //! model that decides each committed entry from the committed history alone, as RS1 says every
@@ -46,7 +51,11 @@
 //!   every Replica running, every link up and no message lost, is answered unless a fault began
 //!   before its answer;
 //! - a catch-up's writes are all acknowledged, its Data Replica ends more than one AppendEntries
-//!   behind, and every Replica applies the whole log after.
+//!   behind, and every Replica applies the whole log after;
+//! - a Search-only Replica is checked as every Replica is, so it reads alike once caught up, and
+//!   is never Primary Replica; the Data Replicas are the three the group started with (RS6);
+//! - no Replica's Replication WAL is purged past its durable Replication checkpoint (RS5), and no
+//!   Shard snapshot's retention pin outlives its transfer, nor a Replica's power cut (RS6).
 //!
 //! A write refused as none of the simulation's may be fails the run at the next settle, a get so
 //! refused at the end of the step it was answered in, naming the refusal.
@@ -74,6 +83,7 @@ mod harness;
 
 use futures_util::future::join_all;
 use harness::*;
+use openraft::storage::RaftLogStorage;
 use openraft::{EntryPayload, Instant as _, RaftLogReader};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
@@ -83,6 +93,7 @@ use thoth_engine::config::EngineConfig;
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::{EntryId, LogRecord, RecordBody};
 use thoth_replication::group::{self, Budget, GetError, NodeId, Proposal, Replica, WriteError};
+use thoth_replication::snapshot::PIN_HOLDER;
 
 /// How long a client waits for a write's answer before it gives up.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -333,6 +344,8 @@ struct Sim {
     /// The last entry each Replica restarted applied before, until it applies past it
     /// ([`Self::reopen_bounds`]).
     reopened: HashMap<NodeId, u64>,
+    /// The entry every Replication WAL was last purged through ([`Self::purge`]).
+    purged: Option<u64>,
 }
 
 impl Sim {
@@ -351,6 +364,11 @@ impl Sim {
         };
         // A writer sweeps whenever its clock moved since its last sweep.
         setup.engine.log.op_id_sweep_interval = Duration::from_millis(1);
+        // Purged by [`Sim::purge`] alone, all caught up: a Data Replica behind a purge is sent a
+        // Shard snapshot it cannot install over its state (thoth-ng-5eyq.9).
+        let mut config = (*setup.config).clone();
+        config.max_in_snapshot_log_to_keep = 1_000_000;
+        setup.config = Arc::new(config.validate().unwrap());
         let mut group = Group::open(setup, Net::new(seed), 0, None);
         let mut retentions = Vec::new();
         for id in group.ids() {
@@ -375,6 +393,7 @@ impl Sim {
             clock_ms: 0,
             expiry: (0, 0),
             reopened: HashMap::new(),
+            purged: None,
         };
         sim.log(format!(
             "seed {seed}: budget of {entries} entries, retentions {retentions:?} min"
@@ -608,11 +627,13 @@ impl Sim {
             }
             84..=85 => self.catch_up().await,
             // Long enough for an election.
-            86..=93 => {
+            86..=91 => {
                 let secs = 1 + self.draw(10);
                 self.log(format!("time passes: {secs} s"));
                 tokio::time::sleep(Duration::from_secs(secs)).await;
             }
+            92 => self.purge().await,
+            93 => self.add_search_only().await,
             94..=96 => self.maintain().await,
             _ => self.retry_around_an_election().await,
         }
@@ -839,7 +860,9 @@ impl Sim {
     /// in three its power is cut next, its Operation directory lost: rebuilt from its Packs, the
     /// PK directory flushed over them, it skips those whose Op ids are expired.
     async fn maintain(&mut self) {
-        let running = self.running();
+        let running: Vec<_> = (self.running().into_iter())
+            .filter(|&id| self.group.replica(id).shard().is_some())
+            .collect();
         let id = self.pick(&running);
         let secs = 6 + self.draw(55);
         self.log(format!(
@@ -925,7 +948,8 @@ impl Sim {
     /// Its Engine's Applied position, not openraft's, which learns of an apply a moment later:
     /// on this thread no entry is in flight in the Engine here, every one handed answered.
     fn reopen_bounds(&mut self, id: NodeId) -> (u64, u64) {
-        let applied = self.group.shard(id).applied().and_then(|a| a.entry);
+        let shard = self.group.replica(id).shard();
+        let applied = shard.and_then(|s| s.applied()?.entry);
         let applied = applied.map_or(0, |e| e.index);
         self.reopened.insert(id, applied);
         let shared = lock(&self.shared);
@@ -947,8 +971,12 @@ impl Sim {
         (floor, committed)
     }
 
+    /// A Search-only Replica that held no Shard holds none after.
     fn check_reopen(&self, id: NodeId, (floor, committed): (u64, u64)) {
-        let reopened = self.group.shard(id).reopened().unwrap();
+        let Some(shard) = self.group.replica(id).shard() else {
+            return assert_eq!(floor, 0, "Replica {id} lost its Shard");
+        };
+        let reopened = shard.reopened().unwrap();
         let at = reopened.position.map_or(0, |e| e.index);
         assert!(
             floor <= at && at <= committed,
@@ -1228,10 +1256,26 @@ impl Sim {
     }
 
     /// The entries through `last` of Replica `id`'s Replication WAL, which must have committed
-    /// them, as [`Model::of`] reads them.
+    /// them, as [`Model::of`] reads them; those it purged, the committed history's at the last
+    /// settle or purge, which holds every one a purge removed.
     async fn history(&self, id: NodeId, last: u64) -> Vec<(EntryId, Option<Proposal>)> {
         let mut wal = self.group.members[&id].wal.clone().unwrap();
-        let entries = wal.try_get_log_entries(0..=last).await.unwrap();
+        let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
+        let from = purged.map_or(0, |p| p.index + 1);
+        assert!(
+            from as usize <= self.history.len(),
+            "Replica {id}'s Replication WAL is purged through entry {}, past the committed \
+             history kept, {} entries",
+            from - 1,
+            self.history.len()
+        );
+        let entries = match from <= last {
+            true => wal.try_get_log_entries(from..=last).await.unwrap(),
+            false => Vec::new(),
+        };
+        let kept = self.history[..(from as usize).min(last as usize + 1)]
+            .iter()
+            .cloned();
         let history = (entries.into_iter()).map(|e| {
             let entry = EntryId {
                 primary_term: e.log_id.leader_id.term,
@@ -1243,7 +1287,110 @@ impl Sim {
             };
             (entry, proposal)
         });
-        history.collect()
+        kept.chain(history).collect()
+    }
+
+    /// Keeps `history`, which must hold the committed history kept so far.
+    fn keep(&mut self, history: Vec<(EntryId, Option<Proposal>)>) {
+        assert!(
+            history.starts_with(&self.history),
+            "the committed history changed: {} entries at the last settle, of which the first \
+             not kept is {:?}",
+            self.history.len(),
+            (self.history.iter().zip(&history)).find(|(a, b)| a != b)
+        );
+        self.history = history;
+    }
+
+    /// Purges every Replica's Replication WAL through the committed history's last entry, all
+    /// caught up, so none is sent a Shard snapshot over its state (thoth-ng-5eyq.9): each builds
+    /// a snapshot, which publishes its live Replication checkpoint, and openraft purges through
+    /// it (RS5). The committed history is kept first: its entries are read from no WAL again.
+    async fn purge(&mut self) {
+        self.log("purge: links healed, no message lost or delayed".to_owned());
+        self.group.net.heal();
+        self.group.net.faults(0, Duration::ZERO);
+        self.drain().await;
+        let (primary, last) = self.caught_up().await;
+        let history = self.history(primary, last).await;
+        self.keep(history);
+        self.group.purge(last).await;
+        self.purged = Some(last);
+        self.log(format!("purge: every Replication WAL through entry {last}"));
+    }
+
+    /// Adds a Search-only Replica on a Node of its own, its directories empty, through the
+    /// Primary Replica, all caught up (`Raft::add_learner`), up to two a run. Once a purge removed
+    /// the Replication WALs' beginning, it is sent a Shard snapshot, whose first transfer is
+    /// whole, damaged, cut short, or held while the receiving or the sending Replica loses power;
+    /// before any, it applies every entry from the first, its Shard opened empty. It catches up
+    /// and reads alike by the next settle, the Data Replicas and the quorum unchanged (RS6).
+    async fn add_search_only(&mut self) {
+        let id = self.group.ids().into_iter().max().unwrap_or(0) + 1;
+        if id > 5 {
+            return self.log("search-only: two added already".to_owned());
+        }
+        self.log("search-only: links healed, no message lost or delayed".to_owned());
+        self.group.net.heal();
+        self.group.net.faults(0, Duration::ZERO);
+        self.drain().await;
+        let (primary, _) = self.caught_up().await;
+        let n = self.draw(3) as usize;
+        let fault = match self.purged {
+            Some(_) => self.draw(5),
+            None => 0,
+        };
+        let plan = match fault {
+            1 => Some(Transfer::Damaged(n)),
+            2 => Some(Transfer::CutShort(n)),
+            3 | 4 => Some(Transfer::Held(n)),
+            _ => None,
+        };
+        let how = match self.purged {
+            None => "its entries from the first".to_owned(),
+            Some(p) => format!("behind the purge through entry {p}, its first transfer {plan:?}"),
+        };
+        self.log(format!(
+            "search-only: Replica {id} added through {primary}, {how}"
+        ));
+        self.group.net.plan_transfers(plan);
+        self.group.add_member(id).await;
+        let added = self
+            .group
+            .replica(primary)
+            .raft()
+            .add_learner(id, Default::default(), false);
+        if let Err(e) = added.await {
+            panic!("Search-only Replica {id} not added through {primary}, settled: {e}");
+        }
+        if fault < 3 {
+            return;
+        }
+        let mut held = false;
+        for _ in 0..30_000 {
+            held = self
+                .group
+                .net
+                .holding
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if held {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if !held {
+            self.group.net.clear_transfers();
+            return self.log("search-only: no transfer begun within 30 s".to_owned());
+        }
+        let (who, side) = match fault {
+            3 => (id, "receiving"),
+            _ => (primary, "sending"),
+        };
+        self.log(format!(
+            "search-only: the {side} Replica {who} loses power mid-transfer"
+        ));
+        self.power_cut(who, Lost::Nothing).await;
+        self.group.net.release();
     }
 
     async fn check(&mut self, primary: NodeId, last: u64) {
@@ -1265,14 +1412,39 @@ impl Sim {
         }
         // The committed history: what every Replica applied.
         let history = self.history(primary, last).await;
-        assert!(
-            history.starts_with(&self.history),
-            "the committed history changed: {} entries at the last settle, of which the first \
-             not kept is {:?}",
-            self.history.len(),
-            (self.history.iter().zip(&history)).find(|(a, b)| a != b)
+        self.keep(history);
+        // No Replication WAL purged past its durable Replication checkpoint (RS5), no Shard
+        // snapshot's retention pin left once no transfer is in flight (RS6), and the Data
+        // Replicas the three the group started with, a Search-only Replica never Primary Replica.
+        self.group.net.clear_transfers();
+        for &id in &ids {
+            let shard = self.group.shard(id);
+            let pins = shard.retention_pins().into_iter().map(|p| p.holder);
+            let pins: Vec<_> = pins.filter(|h| h.starts_with(PIN_HOLDER)).collect();
+            assert!(
+                pins.is_empty(),
+                "Replica {id} holds Shard snapshot pins {pins:?}"
+            );
+            let mut wal = self.group.members[&id].wal.clone().unwrap();
+            let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
+            let durable = shard.durable_checkpoint().and_then(|c| c.entry);
+            assert!(
+                purged.map(|p| p.index) <= durable.map(|e| e.index),
+                "Replica {id}'s Replication WAL is purged through {purged:?}, past its durable \
+                 Replication checkpoint's entry {durable:?}"
+            );
+        }
+        let metrics = self.group.metrics(primary);
+        let voters = metrics.membership_config.membership().voter_ids();
+        assert_eq!(
+            voters.collect::<BTreeSet<_>>(),
+            BTreeSet::from([1, 2, 3]),
+            "the Data Replicas changed"
         );
-        self.history = history;
+        assert!(
+            primary <= 3,
+            "the Search-only Replica {primary} is Primary Replica"
+        );
         let model = Model::of(&self.history);
         self.expiry = (model.waves, model.expired);
         // Each Replica's Canonical log: the model's Batches, but for those compaction may have
@@ -1592,15 +1764,15 @@ fn seeded_runs_keep_every_acknowledged_write_and_every_replica_alike() {
 /// answers, through restarts, power cuts (with writes in flight, and inside a Replication WAL
 /// sync, the directories or the Operation directory lost), a stalled Engine, a catch-up, clocks
 /// hours apart, Engines sealing, sweeping and compacting by their own clocks, a write sent again
-/// through the next Primary Replica around its Op id's expiry and a Primary Replica cut off with
-/// gets in flight; and its Op ids expire in several waves.
+/// through the next Primary Replica around its Op id's expiry, a Primary Replica cut off with
+/// gets in flight, purges, and a Search-only Replica added behind one, sent a Shard snapshot
+/// whose sender loses power mid-transfer; and its Op ids expire in several waves.
 #[test]
 fn a_seed_run_twice_makes_the_same_schedule() {
     let limit = Duration::from_secs(600);
-    // Seed 18 draws every kind of step since this bead's failures joined (thoth-ng-5eyq.7), and
-    // retries around an election both inside retention and past it.
-    let first = run_seed(18, 150, limit).unwrap_or_else(|e| panic!("{e}"));
-    let again = run_seed(18, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    // Seed 1 draws every kind of step since Shard snapshots joined (thoth-ng-5eyq.8).
+    let first = run_seed(1, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    let again = run_seed(1, 150, limit).unwrap_or_else(|e| panic!("{e}"));
     for kind in [
         "restart:",
         "power cut:",
@@ -1616,6 +1788,10 @@ fn a_seed_run_twice_makes_the_same_schedule() {
         "gets in flight",
         "writes in flight",
         "inside its Replication WAL's sync",
+        "purge: every Replication WAL",
+        "search-only: Replica 4 added through",
+        "behind the purge",
+        "loses power mid-transfer",
     ] {
         assert!(first.iter().any(|l| l.contains(kind)), "no {kind} step");
     }

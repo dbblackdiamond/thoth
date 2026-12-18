@@ -177,6 +177,12 @@ impl MemFs {
         })
     }
 
+    /// Flips a bit of byte `at` of the file at `path`, in place: under its open handles too.
+    #[allow(dead_code)]
+    pub fn flip(&self, path: &Path, at: usize) {
+        self.files.lock().unwrap()[path].lock().unwrap()[at] ^= 1;
+    }
+
     fn file(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
         let files = self.files.lock().unwrap();
         let file = files.get(path).ok_or_else(|| not_found(path))?;

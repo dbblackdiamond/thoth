@@ -160,6 +160,30 @@ fn a_purge_removes_the_segments_it_empties_and_a_reopen_reports_the_purged_log_i
     });
 }
 
+/// The store holds in memory only where each entry lies, and reads it back from its segment each
+/// time: damage to a record on disk after it was written is found and named, where an entry held
+/// in memory would be returned whole. The others still read.
+#[test]
+fn entries_are_read_back_from_their_segments_and_damage_there_is_found() {
+    let fs = MemFs::new();
+    let syncer = Syncer::new(1).unwrap();
+    run(async {
+        let mut store = open(fs.clone(), &syncer, SEGMENT_BYTES).unwrap();
+        append(&mut store, (0..6).map(|i| entry(1, i)).collect()).await;
+        let path = segments(&*fs).pop().unwrap();
+        let starts = records(&read(&*fs, &path));
+        let all: Vec<Entry> = (0..6).map(|i| entry(1, i)).collect();
+        assert_eq!(store.try_get_log_entries(..).await.unwrap(), all);
+        // Record 0 is the segment's BEGIN; entry 2 is record 3.
+        fs.flip(&path, starts[3] + 12);
+        let e = store.try_get_log_entries(..).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("no entry T1-N0.2 at byte"), "{e}");
+        let rest = store.try_get_log_entries(3..).await.unwrap();
+        assert_eq!(rest, all[3..]);
+    });
+}
+
 /// A segment of six entries, each in a record of its own.
 fn six_entries() -> (Arc<MemFs>, PathBuf, Vec<u8>) {
     let fs = MemFs::new();

@@ -271,14 +271,16 @@ fn a_data_replica_cut_off_power_with_a_membership_change_before_a_batch_unsynced
 }
 
 /// openraft's purge of the Replication WAL reaches no further than the durable Replication
-/// checkpoint, which a reopen starts from; the rest waits for a newer one.
-///
-/// shortcut: no power cut after the purge, as openraft restarts on a purged log only with a Shard
-/// snapshot covering it; cut the power here once snapshots come (thoth-ng-5eyq.8).
+/// checkpoint, which a reopen starts from; the rest waits for a newer one. Cut off power once
+/// purged, the Replica reopens at that checkpoint, which covers the purge, and catches up (RS5).
 #[test]
 fn the_replication_wal_is_purged_no_further_than_the_durable_checkpoint() {
     run(async {
-        let group = Group::start(Setup::paused(24)).await;
+        let setup = Setup {
+            power: true,
+            ..Setup::paused(24)
+        };
+        let mut group = Group::start(setup).await;
         let primary = group.wait_primary(None).await;
         let data = others(&group, primary)[0];
         for i in 0..3 {
@@ -318,6 +320,13 @@ fn the_replication_wal_is_purged_no_further_than_the_durable_checkpoint() {
         write(&group, primary, "w6").await;
         group.wait_all_applied(primary).await;
         assert_eq!(purged(&group).await, Some(last));
+        group.power_cut(data, false).await.unwrap();
+        let reopened = group.shard(data).reopened().unwrap();
+        assert!(reopened.cut.map(|c| c.index) >= Some(last), "{reopened:?}");
+        assert_eq!(purged(&group).await, Some(last));
+        write(&group, primary, "w7").await;
+        group.wait_all_applied(primary).await;
+        assert_eq!(records(group.shard(data)), records(group.shard(primary)));
     });
 }
 

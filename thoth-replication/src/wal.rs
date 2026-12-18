@@ -198,12 +198,23 @@ fn read(fs: &dyn Fs, path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Where the record of an entry the log holds lies: its segment, offset and length; and the
+/// entry's log id. The entry itself is read back from there ([`LogStore::try_get_log_entries`]),
+/// so the store holds in memory only this much of each entry it keeps.
+#[derive(Clone)]
+struct Loc<C: RaftTypeConfig> {
+    n: u64,
+    at: u64,
+    len: usize,
+    log_id: LogIdOf<C>,
+}
+
 /// The log as the records written so far have made it: what the store serves, and what a reopen
 /// replays.
 struct Log<C: RaftTypeConfig> {
     vote: Option<VoteOf<C>>,
     purged: Option<LogIdOf<C>>,
-    entries: BTreeMap<u64, C::Entry>,
+    entries: BTreeMap<u64, Loc<C>>,
 }
 
 impl<C: RaftTypeConfig> Default for Log<C> {
@@ -227,7 +238,7 @@ impl<C: RaftTypeConfig> Log<C> {
     }
 
     fn last(&self) -> Option<LogIdOf<C>> {
-        let last = self.entries.values().next_back().map(|e| e.log_id());
+        let last = self.entries.values().next_back().map(|e| e.log_id.clone());
         last.or_else(|| self.purged.clone())
     }
 
@@ -243,11 +254,11 @@ impl<C: RaftTypeConfig> Log<C> {
         Ok(())
     }
 
-    /// Holds `entry` in place of every entry at or after its index.
-    fn hold(&mut self, entry: C::Entry) {
-        let index = entry.index();
+    /// Holds the entry at `loc` in place of every entry at or after its index.
+    fn hold(&mut self, loc: Loc<C>) {
+        let index = loc.log_id.index();
         drop(self.entries.split_off(&index));
-        self.entries.insert(index, entry);
+        self.entries.insert(index, loc);
     }
 
     fn truncate_after(&mut self, last: Option<&LogIdOf<C>>) {
@@ -325,7 +336,8 @@ impl<C: RaftTypeConfig> Replay<C> {
                     "a record of kind {kind} at byte {at}: a segment holds one BEGIN, first"
                 ));
             }
-            let index = (self.record(n, kind, body, first))
+            let loc = (n, at as u64, end - at);
+            let index = (self.record(loc, kind, body, first))
                 .map_err(|e| format!("the record at byte {at}: {e}"))?;
             scanned.max = scanned.max.max(index);
             if at == 0 {
@@ -341,10 +353,11 @@ impl<C: RaftTypeConfig> Replay<C> {
         Ok(scanned)
     }
 
-    /// Replays one record; the index of the entry it holds, if any.
+    /// Replays one record, which lies in segment `n` at `at` for `len` bytes; the index of the
+    /// entry it holds, if any.
     fn record(
         &mut self,
-        n: u64,
+        (n, at, len): (u64, u64, usize),
         kind: u8,
         body: &[u8],
         first: bool,
@@ -382,7 +395,8 @@ impl<C: RaftTypeConfig> Replay<C> {
                     self.keep_missing_through(index.checked_sub(1));
                 }
                 self.entered = true;
-                self.log.hold(entry);
+                let log_id = entry.log_id();
+                self.log.hold(Loc { n, at, len, log_id });
                 return Ok(Some(index));
             }
             TRUNCATE => {
@@ -427,11 +441,8 @@ impl<C: RaftTypeConfig> Replay<C> {
 }
 
 /// One Replica's Replication WAL for its Replication group: openraft's log store, and its log
-/// reader as a clone. Every store of a process is synced by one [`Syncer`].
-///
-/// shortcut: every entry the Replication WAL retains is also held in memory, so what it retains
-/// must fit in memory; read entries back from their segments by an index of offsets once a Shard's
-/// retention (its snapshot policy, bead thoth-ng-5eyq.8) outgrows that.
+/// reader as a clone. Every store of a process is synced by one [`Syncer`]. It holds in memory
+/// only where each entry it keeps lies, and reads the entries back from their segments.
 pub struct LogStore<C: RaftTypeConfig> {
     shared: Arc<Shared<C>>,
 }
@@ -478,9 +489,8 @@ pub type PurgeBound = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 struct State<C: RaftTypeConfig> {
     log: Log<C>,
-    /// The segments before the active one, oldest first: each one's number and highest entry
-    /// index.
-    sealed: VecDeque<(u64, Option<u64>)>,
+    /// The segments before the active one, oldest first.
+    sealed: VecDeque<Sealed>,
     /// The index the log is durably purged through: segments are removed only up to it.
     removable: Option<u64>,
     active: Active,
@@ -491,6 +501,15 @@ struct State<C: RaftTypeConfig> {
     /// The lowest durable bound an entry superseded or truncated since the running sync began
     /// has set: that sync makes durable no entry above it. `None` if none was.
     cap: Option<Option<u64>>,
+}
+
+/// A segment before the active one.
+struct Sealed {
+    n: u64,
+    /// The highest entry index in it.
+    max: Option<u64>,
+    /// Entries are read back through it.
+    file: Arc<dyn FsFile>,
 }
 
 /// The segment records are appended to.
@@ -588,7 +607,12 @@ where
             if is_last {
                 last = Some((n, scanned, bytes.len()));
             } else {
-                sealed.push_back((n, scanned.max));
+                let file = Arc::from(fs.open(&path).map_err(io)?);
+                sealed.push_back(Sealed {
+                    n,
+                    max: scanned.max,
+                    file,
+                });
             }
         }
         let log = replay.finish()?;
@@ -668,7 +692,7 @@ where
             true => Some(target.clone()),
             false => {
                 let s = self.shared.state();
-                bound.and_then(|b| s.log.entries.get(&b).map(|e| e.log_id()))
+                bound.and_then(|b| s.log.entries.get(&b).map(|e| e.log_id.clone()))
             }
         };
         let Some(through) = through else {
@@ -770,16 +794,17 @@ impl<C: RaftTypeConfig> Shared<C> {
     }
 
     /// Appends `bytes`, whole records holding entries up to `max`, to the active segment, sealed
-    /// first if they would take it past its size.
-    fn write(&self, s: &mut State<C>, bytes: &[u8], max: Option<u64>) -> io::Result<()> {
+    /// first if they would take it past its size; the segment and offset they went to.
+    fn write(&self, s: &mut State<C>, bytes: &[u8], max: Option<u64>) -> io::Result<(u64, u64)> {
         self.check()?;
         let len = s.active.file.len();
         if len > s.active.begin_end && len + bytes.len() as u64 > self.segment_bytes {
             self.seal(s).map_err(|e| self.poison(e))?;
         }
+        let at = s.active.file.len();
         s.active.file.append(bytes).map_err(|e| self.poison(e))?;
         s.active.max = s.active.max.max(max);
-        Ok(())
+        Ok((s.active.n, at))
     }
 
     /// Seals the active segment and starts the next.
@@ -793,7 +818,11 @@ impl<C: RaftTypeConfig> Shared<C> {
         // The new name is durable before an entry in it is acknowledged.
         self.fs.sync_dir(&self.dir)?;
         let sealed = std::mem::replace(&mut s.active, next);
-        s.sealed.push_back((sealed.n, sealed.max));
+        s.sealed.push_back(Sealed {
+            n: sealed.n,
+            max: sealed.max,
+            file: sealed.sync,
+        });
         Ok(())
     }
 
@@ -831,7 +860,7 @@ impl<C: RaftTypeConfig> Shared<C> {
             let mut s = self.state();
             let purged = s.removable;
             let mut gone = Vec::new();
-            while let Some(&(n, max)) = s.sealed.front() {
+            while let Some(&Sealed { n, max, .. }) = s.sealed.front() {
                 // Not before a purge, even a segment of no entry: replay takes a first segment
                 // other than segment 1 for a purge's work (rule 5).
                 if purged.is_none() || max > purged {
@@ -917,12 +946,61 @@ impl<C: RaftTypeConfig> RaftLogReader<C> for LogStore<C>
 where
     C::Entry: Clone,
 {
+    /// Reads the entries held in `range` back from their segments, one read for each run of
+    /// adjacent records.
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
     ) -> io::Result<Vec<C::Entry>> {
-        let s = self.shared.state();
-        Ok(s.log.entries.range(range).map(|(_, e)| e.clone()).collect())
+        // No segment is removed under the reads; a record, once written, never changes.
+        let _alone = lock(&self.shared.removing);
+        let (locs, active, sealed) = {
+            let s = self.shared.state();
+            let locs: Vec<Loc<C>> = s.log.entries.range(range).map(|(_, l)| l.clone()).collect();
+            let first = locs.first().map_or(u64::MAX, |l| l.n);
+            let sealed: Vec<(u64, Arc<dyn FsFile>)> = (s.sealed.iter())
+                .filter(|seg| seg.n >= first)
+                .map(|seg| (seg.n, Arc::clone(&seg.file)))
+                .collect();
+            (locs, (s.active.n, Arc::clone(&s.active.sync)), sealed)
+        };
+        let file = |n: u64| match n == active.0 {
+            true => Ok(&active.1),
+            false => (sealed.iter().find(|(m, _)| *m == n).map(|(_, f)| f))
+                .ok_or_else(|| invalid(format!("an entry held in segment {n}, which is gone"))),
+        };
+        let mut entries = Vec::with_capacity(locs.len());
+        let mut runs = locs.as_slice();
+        while let Some(first) = runs.first() {
+            let mut end = 1;
+            while (runs.get(end)).is_some_and(|l| {
+                let before = &runs[end - 1];
+                l.n == first.n && l.at == before.at + before.len as u64
+            }) {
+                end += 1;
+            }
+            let (run, rest) = runs.split_at(end);
+            let last = &run[end - 1];
+            let mut bytes = vec![0; (last.at - first.at) as usize + last.len];
+            file(first.n)?.read_at(first.at, &mut bytes).map_err(io)?;
+            for loc in run {
+                let at = (loc.at - first.at) as usize;
+                let entry = match frame(&bytes, at) {
+                    Some((FORMAT_VERSION, ENTRY, body, _)) => decode::<C::Entry>(body).ok(),
+                    _ => None,
+                };
+                let entry = entry.filter(|e| e.log_id() == loc.log_id).ok_or_else(|| {
+                    let n = loc.n;
+                    invalid(format!(
+                        "segment {n} holds no entry {} at byte {}",
+                        loc.log_id, loc.at
+                    ))
+                })?;
+                entries.push(entry);
+            }
+            runs = rest;
+        }
+        Ok(entries)
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<VoteOf<C>>> {
@@ -959,10 +1037,12 @@ where
         I::IntoIter: OptionalSend,
     {
         let entries: Vec<C::Entry> = entries.into_iter().collect();
-        let mut bytes = Vec::new();
+        let (mut bytes, mut starts) = (Vec::new(), Vec::with_capacity(entries.len()));
         for entry in &entries {
+            starts.push(bytes.len());
             encode(&mut bytes, ENTRY, entry)?;
         }
+        starts.push(bytes.len());
         let inline = {
             let mut s = self.shared.state();
             let mut next = s.log.next();
@@ -971,15 +1051,20 @@ where
                 next = Some(entry.index() + 1);
             }
             let max = entries.last().map(|e| e.index());
-            self.shared.write(&mut s, &bytes, max)?;
+            let (n, at) = self.shared.write(&mut s, &bytes, max)?;
             // The entries held from the first index on are superseded.
             if let Some(first) = entries.first().map(|e| e.index()) {
                 if s.log.next() > Some(first) {
                     self.shared.lower_durable(&mut s, first.checked_sub(1));
                 }
             }
-            for entry in entries {
-                s.log.hold(entry);
+            for (i, entry) in entries.iter().enumerate() {
+                s.log.hold(Loc {
+                    n,
+                    at: at + starts[i] as u64,
+                    len: starts[i + 1] - starts[i],
+                    log_id: entry.log_id(),
+                });
             }
             s.pending.push(callback);
             Shared::enqueue(&self.shared, &mut s)?

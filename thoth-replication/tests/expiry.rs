@@ -259,6 +259,76 @@ fn a_longer_retention_after_a_shorter_one_expired_an_op_id_finds_it_expired_on_e
     });
 }
 
+/// A Search-only Replica brought up from a Shard snapshot, its clock ten days ahead of the
+/// Primary Replica's, expires Op ids as the Replica that exported it did: from the snapshot's
+/// Replication checkpoint, the time Op ids are expired through included, then by the entries it
+/// applies, never by its clock, through its sweeps and its Operation directory's rebuild. op-old,
+/// expired under an hour by op-live's entry before the snapshot, is sent again under three hours
+/// through a Primary Replica whose own retention alone keeps it live: every Replica writes it
+/// anew alike, the copy too, which holds op-old in its Operation directory but knows the time Op
+/// ids are expired through from the snapshot alone. op-live, live, is answered its Batch
+/// (RS1, RS4, RS6).
+#[test]
+fn a_replica_installed_from_a_shard_snapshot_expires_op_ids_as_its_exporter_did() {
+    run(async {
+        let mut group = Group::open(setup(51), Net::new(51), 0, None);
+        let long = 3;
+        group.members.get_mut(&long).unwrap().retention = 3 * RETENTION;
+        group.start_replicas().await;
+        group.initialize().await;
+        let mut p = group.wait_primary(None).await;
+        if p == long {
+            group.transfer(long, 1).await;
+            p = 1;
+        }
+        let old = send(&group, p, "op-old").await;
+        group.wait_all_applied(p).await;
+        let t0 = commit_time(&records(group.shard(p)), old.entry);
+        group.set_now(p, t0 + 72 * MINUTE_MS);
+        let live = send(&group, p, "op-live").await;
+        group.wait_all_applied(p).await;
+        let last = group.metrics(p).last_log_index.unwrap();
+        group.purge(last).await;
+        group.add_member(4).await;
+        group.set_skew(4, (10 * DAY_MS) as i64);
+        let added = group
+            .replica(p)
+            .raft()
+            .add_learner(4, Default::default(), true);
+        let added = added.await.unwrap();
+        group.wait_applied(4, added.log_id.index).await;
+        let captured = group.net.captured.lock().unwrap()[0].clone();
+        assert!(
+            captured.op_ids_expired_through_ms >= Some(t0),
+            "{captured:?}"
+        );
+        let installed = group.shard(4).durable_checkpoint().unwrap();
+        let through = installed.op_ids_expired_through_ms;
+        assert_eq!(through, captured.op_ids_expired_through_ms);
+        group.maintain(4, MAINTENANCE);
+        group
+            .power_cut_losing(4, Lost::OperationEntries)
+            .await
+            .unwrap();
+        group.maintain(4, MAINTENANCE);
+        let held = group.shard(4).op_id_record(b"op-live").unwrap();
+        assert!(held.is_some(), "op-live expired by the clock of Replica 4");
+        // op-old's entry is the first after the snapshot that carries a Batch.
+        group.transfer(p, long).await;
+        group.set_now(long, t0 + 90 * MINUTE_MS);
+        let anew = send(&group, long, "op-old").await;
+        assert!(!anew.appended.deduped, "{anew:?}");
+        let again = send(&group, long, "op-live").await;
+        assert!(again.appended.deduped, "{again:?}");
+        assert_eq!(again.appended.ack, live.appended.ack);
+        group.wait_all_applied(long).await;
+        let held = batches_past(&group, 0);
+        assert_eq!(held[0].len(), 3, "{held:?}");
+        alike(&held);
+        reads_alike(&group, &["op-old", "op-live"]);
+    });
+}
+
 /// Threaded: a write with a vector commits, and the Primary Replica hands its role over to one
 /// whose Engine has not applied it, its syncs held, and which has a vector definition registered
 /// that refuses the vector. The write sent again through it is not refused as invalid: it waits

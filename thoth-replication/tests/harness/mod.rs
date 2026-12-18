@@ -14,7 +14,7 @@ use openraft::raft::{
 };
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use openraft::{OptionalSend, RaftMetrics, RaftNetworkFactory, RaftNetworkV2, ServerState};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -23,12 +23,13 @@ use std::time::Duration;
 use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
-use thoth_engine::log::{Engine, LogError, Shard, ShardIdentity};
+use thoth_engine::log::{Engine, LogError, ReplicationCheckpoint, Shard, ShardIdentity};
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
 use thoth_replication::group::{
     self, Budget, NodeId, Options, Raft, Replica, Types, WriteError, Written,
 };
+use thoth_replication::snapshot::{Placement, Receiver, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
 
 /// The Shard of group `group`: groups sharing an Engine hold Shards of their own.
@@ -272,10 +273,41 @@ pub enum Link {
     Slow(Duration),
 }
 
+/// What becomes of the next Shard snapshot sent ([`Net::plan_transfers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    Whole,
+    /// A byte of its record `n`, counted from 0, flipped.
+    Damaged(usize),
+    /// It stops before its record `n`.
+    CutShort(usize),
+    /// It is held before its record `n` until [`Net::release`].
+    Held(usize),
+}
+
+/// A Shard snapshot sent whole: the bytes of its records; the time from its first record read to
+/// its last staged on the receiver; and its installation there, until the receiver answered.
+#[derive(Debug, Clone, Copy)]
+pub struct Timed {
+    pub bytes: u64,
+    pub transfer: Duration,
+    pub install: Duration,
+}
+
+/// A running Replica as the network reaches it: its Raft, where it stages a Shard snapshot, and
+/// which start of its Node's it is.
+#[derive(Clone)]
+pub struct Target {
+    pub raft: Raft,
+    pub fs: Arc<dyn Fs>,
+    pub staging: PathBuf,
+    pub start: u64,
+}
+
 /// Every Replica of every group of a test, reached by group and id; the links between them,
 /// directed; and the seeded draws of delays and losses.
 pub struct Net {
-    rafts: Mutex<HashMap<(u64, NodeId), Raft>>,
+    rafts: Mutex<HashMap<(u64, NodeId), Target>>,
     links: Mutex<HashMap<(NodeId, NodeId), Link>>,
     faults: Mutex<Faults>,
     /// AppendEntries without entries delivered: heartbeats, the quorum rounds of Read barriers
@@ -285,6 +317,20 @@ pub struct Net {
     /// next millisecond: for measurements. Off, a message always yields to a timer, as the
     /// seeded schedules were drawn with.
     at_once: AtomicBool,
+    /// What becomes of the next Shard snapshots sent, in order; then each is sent whole.
+    transfers: Mutex<VecDeque<Transfer>>,
+    /// Shard snapshots sent whole, and records sent.
+    pub sent: AtomicU64,
+    pub records: AtomicU64,
+    /// Set while a transfer is held ([`Transfer::Held`]).
+    pub holding: AtomicBool,
+    /// The Replication checkpoint of each Shard snapshot sent whole, in order.
+    pub captured: Mutex<Vec<ReplicationCheckpoint>>,
+    /// Why each transfer that failed did, in order.
+    pub refused: Mutex<Vec<String>>,
+    /// Each Shard snapshot sent whole, in real time, in order.
+    pub timed: Mutex<Vec<Timed>>,
+    release: tokio::sync::Notify,
 }
 
 /// Random delays and losses, drawn from a seed in the order messages are sent.
@@ -307,7 +353,32 @@ impl Net {
             }),
             empty_appends: AtomicU64::new(0),
             at_once: AtomicBool::new(false),
+            transfers: Mutex::default(),
+            sent: AtomicU64::new(0),
+            records: AtomicU64::new(0),
+            holding: AtomicBool::new(false),
+            captured: Mutex::default(),
+            refused: Mutex::default(),
+            timed: Mutex::default(),
+            release: tokio::sync::Notify::new(),
         })
+    }
+
+    /// The next Shard snapshots sent go as `transfers` says, in order.
+    pub fn plan_transfers(&self, transfers: impl IntoIterator<Item = Transfer>) {
+        self.transfers.lock().unwrap().extend(transfers);
+    }
+
+    /// Lets a transfer held go on ([`Transfer::Held`]).
+    /// A transfer cancelled while held is let go of with its sender: none is let go of later.
+    pub fn release(&self) {
+        self.holding.store(false, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+
+    /// The next Shard snapshots sent go whole.
+    pub fn clear_transfers(&self) {
+        self.transfers.lock().unwrap().clear();
     }
 
     pub fn empty_appends(&self) -> u64 {
@@ -323,8 +394,8 @@ impl Net {
         (f.lost_per_mille, f.max_delay) = (lost_per_mille, max_delay);
     }
 
-    pub fn register(&self, group: u64, id: NodeId, raft: Raft) {
-        self.rafts.lock().unwrap().insert((group, id), raft);
+    pub fn register(&self, group: u64, id: NodeId, target: Target) {
+        self.rafts.lock().unwrap().insert((group, id), target);
     }
 
     pub fn unregister(&self, group: u64, id: NodeId) {
@@ -423,15 +494,26 @@ impl Conn {
         if !delay.is_zero() || !self.net.at_once.load(Ordering::SeqCst) {
             tokio::time::sleep(delay).await;
         }
-        let raft = self
+        let raft = self.target()?.raft;
+        let answer = call(raft).await.map_err(unreachable)?;
+        self.answer(option).await?;
+        Ok(answer)
+    }
+
+    /// The Replica at the other end, running.
+    fn target(&self) -> Result<Target, Unreachable<Types>> {
+        let target = self
             .net
             .rafts
             .lock()
             .unwrap()
             .get(&(self.group, self.to))
             .cloned();
-        let raft = raft.ok_or_else(|| unreachable("not running"))?;
-        let answer = call(raft).await.map_err(unreachable)?;
+        target.ok_or_else(|| unreachable("not running"))
+    }
+
+    /// An answer's way back, as the link is now.
+    async fn answer(&self, option: &RPCOption) -> Result<(), Unreachable<Types>> {
         match self.net.link(self.from, self.to) {
             Link::Up => {}
             Link::Slow(held) => tokio::time::sleep(held).await,
@@ -440,12 +522,82 @@ impl Conn {
                 return Err(unreachable("answer lost"));
             }
         }
+        Ok(())
+    }
+
+    /// Sends `snapshot` record by record to the Replica at the other end, which checks and
+    /// stages each ([`Receiver`]), as [`Net::plan_transfers`] says, then installs it there and
+    /// answers. A transfer refused or cut short is unreachable: openraft sends it again.
+    async fn send_snapshot(
+        &self,
+        vote: VoteOf<Types>,
+        snapshot: SnapshotOf<Types, ShardSnapshot>,
+        option: &RPCOption,
+    ) -> Result<SnapshotResponse<Types>, Unreachable<Types>> {
+        let (delay, lost) = self.net.draw();
+        if lost || self.net.link(self.from, self.to) == Link::Cut {
+            tokio::time::sleep(option.soft_ttl()).await;
+            return Err(unreachable("lost"));
+        }
+        tokio::time::sleep(delay).await;
+        let target = self.target()?;
+        let plan = self.net.transfers.lock().unwrap().pop_front();
+        let (started, mut bytes) = (std::time::Instant::now(), 0);
+        let fs = Arc::clone(&target.fs);
+        let mut receiver = Receiver::create(fs, &target.staging).map_err(unreachable)?;
+        let records = snapshot.snapshot.records().map_err(unreachable)?;
+        for (i, record) in records.enumerate() {
+            let mut record = record.map_err(unreachable)?;
+            match plan {
+                Some(Transfer::Damaged(n)) if n == i => {
+                    let at = record.len() / 2;
+                    record[at] ^= 0x40;
+                }
+                Some(Transfer::CutShort(n)) if n == i => return Err(unreachable("cut short")),
+                Some(Transfer::Held(n)) if n == i => {
+                    self.net.holding.store(true, Ordering::SeqCst);
+                    self.net.release.notified().await;
+                }
+                _ => {}
+            }
+            receiver.receive(&record).map_err(unreachable)?;
+            bytes += record.len() as u64;
+            self.net.records.fetch_add(1, Ordering::SeqCst);
+            // Other tasks go on meanwhile: writes, heartbeats.
+            tokio::task::yield_now().await;
+        }
+        let (meta, data) = receiver.finish().map_err(unreachable)?;
+        let transfer = started.elapsed();
+        let captured = snapshot.snapshot.checkpoint().expect("captured");
+        // A Replica started again meanwhile lost the connection, and what it staged with it.
+        let now = self.target()?;
+        if now.start != target.start {
+            return Err(unreachable("the receiving Replica started again"));
+        }
+        let raft = now.raft;
+        let snapshot = SnapshotOf::<Types, ShardSnapshot> {
+            meta,
+            snapshot: data,
+        };
+        let installing = std::time::Instant::now();
+        let answer = raft.install_full_snapshot(vote, snapshot).await;
+        let answer = answer.map_err(unreachable)?;
+        let install = installing.elapsed();
+        self.answer(option).await?;
+        self.net.sent.fetch_add(1, Ordering::SeqCst);
+        self.net.captured.lock().unwrap().push(captured);
+        let timed = Timed {
+            bytes,
+            transfer,
+            install,
+        };
+        self.net.timed.lock().unwrap().push(timed);
         Ok(answer)
     }
 }
 
 impl RaftNetworkV2<Types> for Conn {
-    type SnapshotData = ();
+    type SnapshotData = ShardSnapshot;
 
     async fn append_entries(
         &mut self,
@@ -491,14 +643,25 @@ impl RaftNetworkV2<Types> for Conn {
         Ok(self.deliver(&option, call).await?)
     }
 
+    /// Ends as openraft cancels it, so a Replica stopped lets go of the snapshot it sends.
     async fn full_snapshot(
         &mut self,
-        _vote: VoteOf<Types>,
-        _snapshot: SnapshotOf<Types, ()>,
-        _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
-        _option: RPCOption,
+        vote: VoteOf<Types>,
+        snapshot: SnapshotOf<Types, ShardSnapshot>,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        Err(unreachable("no Shard snapshot yet").into())
+        let send = std::pin::pin!(self.send_snapshot(vote, snapshot, &option));
+        let cancel = std::pin::pin!(cancel);
+        match futures_util::future::select(cancel, send).await {
+            futures_util::future::Either::Left((closed, _)) => Err(StreamingError::Closed(closed)),
+            futures_util::future::Either::Right((sent, _)) => {
+                if let Err(e) = &sent {
+                    self.net.refused.lock().unwrap().push(e.to_string());
+                }
+                Ok(sent?)
+            }
+        }
     }
 }
 
@@ -520,6 +683,8 @@ pub struct Member {
     skew_ms: Arc<AtomicI64>,
     /// The Op id retention period it proposes Batches under from its next start.
     pub retention: Duration,
+    /// A Search-only Replica's, brought up from an empty directory ([`Group::add_member`]).
+    pub search_only: bool,
     shard: Option<Arc<Shard>>,
     /// Shared with the writes in flight through it.
     pub replica: Option<Arc<Replica>>,
@@ -530,6 +695,52 @@ pub struct Member {
 }
 
 impl Member {
+    fn new(dir: &Path, id: NodeId, skew_ms: i64, engine: Option<Engine>, setup: &Setup) -> Self {
+        let root = dir.join(format!("node-{id}"));
+        let engine = engine.unwrap_or_else(|| {
+            Engine::open(&root.join("directories"), setup.engine.clone()).unwrap()
+        });
+        let mut member = Member {
+            id,
+            root,
+            engine: Some(engine),
+            engine_fs: DiskFs::new(setup.durable),
+            wal_fs: DiskFs::new(setup.durable),
+            power: None,
+            skew_ms: Arc::new(AtomicI64::new(skew_ms)),
+            retention: RETENTION,
+            search_only: false,
+            shard: None,
+            replica: None,
+            wal: None,
+            starts: 0,
+        };
+        if setup.power {
+            member.power = Some(member.disk());
+        }
+        member
+    }
+
+    /// Its Engine's filesystem: on its power, if it has one.
+    fn fs(&self) -> Arc<dyn Fs> {
+        match &self.power {
+            Some(power) => power.clone(),
+            None => self.engine_fs.clone(),
+        }
+    }
+
+    /// Where its Shard is kept, as its Replica sees it.
+    fn placement(&self, identity: ShardIdentity, clock: Arc<dyn Clock>) -> Placement {
+        Placement {
+            engine: self.engine.clone().expect("an open Engine"),
+            fs: self.fs(),
+            root: self.root.join("shard"),
+            identity,
+            clock,
+            staging: self.root.join("snapshot.staged"),
+        }
+    }
+
     /// Where its Node keeps its files: `shard`, `wal` and `directories`.
     pub fn root(&self) -> &Path {
         &self.root
@@ -560,6 +771,8 @@ pub struct Setup {
     pub power: bool,
     /// Each Replica's Engine's.
     pub engine: EngineConfig,
+    /// The size of a segment of each Replica's Replication WAL.
+    pub segment_bytes: u64,
 }
 
 impl Setup {
@@ -574,6 +787,7 @@ impl Setup {
             durable: false,
             power: false,
             engine: engine_config(),
+            segment_bytes: SEGMENT_BYTES,
         }
     }
 
@@ -639,28 +853,8 @@ impl Group {
         let mut members = BTreeMap::new();
         for (i, &skew_ms) in setup.skews_ms.iter().enumerate() {
             let id = i as NodeId + 1;
-            let root = dir.path().join(format!("node-{id}"));
-            let engine = match engines {
-                Some(engines) => engines[i].clone(),
-                None => Engine::open(&root.join("directories"), setup.engine.clone()).unwrap(),
-            };
-            let mut member = Member {
-                id,
-                root,
-                engine: Some(engine),
-                engine_fs: DiskFs::new(setup.durable),
-                wal_fs: DiskFs::new(setup.durable),
-                power: None,
-                skew_ms: Arc::new(AtomicI64::new(skew_ms as i64)),
-                retention: RETENTION,
-                shard: None,
-                replica: None,
-                wal: None,
-                starts: 0,
-            };
-            if setup.power {
-                member.power = Some(member.disk());
-            }
+            let engine = engines.map(|e| e[i].clone());
+            let member = Member::new(dir.path(), id, skew_ms as i64, engine, &setup);
             members.insert(id, member);
         }
         let mut group = Self {
@@ -696,11 +890,14 @@ impl Group {
         let identity = identity(self.group);
         let clock = self.clock(id);
         let member = self.members.get_mut(&id).unwrap();
-        let fs: Arc<dyn Fs> = match &member.power {
-            Some(power) => power.clone(),
-            None => member.engine_fs.clone(),
-        };
+        let fs = member.fs();
         let root = member.root.join("shard");
+        // A Search-only Replica's directory holds a Shard once a snapshot was installed there,
+        // or its first entry applied, and the import finished.
+        let held = root.join("CURRENT").exists() && !thoth_engine::log::importing(&*fs, &root)?;
+        if member.search_only && !held {
+            return Ok(());
+        }
         let engine = member.engine.as_ref().expect("an open Engine");
         let shard = engine.open_replicated_shard(fs, &root, identity, clock)?;
         member.shard = Some(Arc::new(shard));
@@ -778,13 +975,14 @@ impl Group {
         }
         let (setup, group, clock) = (&self.setup, self.group, self.clock(id));
         let member = self.members.get_mut(&id).unwrap();
-        let shard = Arc::clone(member.shard.as_ref().unwrap());
+        let shard = member.shard.clone();
+        let placement = member.placement(identity(group), clock.clone());
         let wal_fs: Arc<dyn Fs> = match &member.power {
             Some(power) => power.clone(),
             None => member.wal_fs.clone(),
         };
         let wal_dir = member.root.join("wal");
-        let wal = LogStore::open(wal_fs, &wal_dir, &setup.syncer, SEGMENT_BYTES).unwrap();
+        let wal = LogStore::open(wal_fs, &wal_dir, &setup.syncer, setup.segment_bytes).unwrap();
         let network = Factory {
             net: Arc::clone(&self.net),
             group,
@@ -798,7 +996,8 @@ impl Group {
             clock,
         };
         member.starts += 1;
-        let replica = match Replica::open(id, shard, wal.clone(), network, options).await {
+        let opened = Replica::open(id, shard, placement.clone(), wal.clone(), network, options);
+        let replica = match opened.await {
             Ok(replica) => replica,
             Err(e) => {
                 member.shard = None;
@@ -806,7 +1005,13 @@ impl Group {
             }
         };
         member.wal = Some(wal);
-        self.net.register(group, id, replica.raft().clone());
+        let target = Target {
+            raft: replica.raft().clone(),
+            fs: placement.fs,
+            staging: placement.staging,
+            start: member.starts,
+        };
+        self.net.register(group, id, target);
         member.replica = Some(Arc::new(replica));
         Ok(())
     }
@@ -867,27 +1072,79 @@ impl Group {
         self.net.unregister(self.group, id);
         let member = self.members.get_mut(&id).unwrap();
         let replica = member.replica.take().unwrap();
-        let shard = member.shard.take().unwrap();
+        let shard = member.shard.take().or_else(|| replica.shard().cloned());
         member.wal = None;
         replica.shutdown().await;
         drop(replica);
-        // The state machine's task lets go of the Shard once it ends, and the writes in flight
-        // through the Replica once they are answered.
+        // The state machine's task lets go of the Shard once it ends, the writes in flight
+        // through the Replica once they are answered, and a Shard snapshot it sends once
+        // openraft cancels the transfer.
         //
         // shortcut: waits without bound, so a task that never lets go hangs the run until its
         // limit; bound it and name the holder if a stop ever races a stuck apply.
-        while Arc::strong_count(&shard) > 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        if let Some(shard) = shard {
+            while Arc::strong_count(&shard) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
-        drop(shard);
+    }
+
+    /// Adds Replica `id` on a Node of its own, its directories empty, as a Search-only Replica
+    /// brought up from its group's Primary Replica, and starts it: it holds no Shard until it
+    /// installs a Shard snapshot or applies its first entry. A member of the group's Membership
+    /// once the Primary Replica adds it (`Raft::add_learner`).
+    pub async fn add_member(&mut self, id: NodeId) {
+        let mut member = Member::new(self._dir.path(), id, 0, None, &self.setup);
+        member.search_only = true;
+        self.members.insert(id, member);
+        self.start_member(id).await;
+    }
+
+    /// Adds Replica `id` ([`Self::add_member`]) to the group through its Primary Replica
+    /// `primary`, as a Search-only Replica, and waits until it has applied every entry committed
+    /// when it was added.
+    pub async fn add_search_only(&mut self, primary: NodeId, id: NodeId) {
+        self.add_member(id).await;
+        let added = self
+            .replica(primary)
+            .raft()
+            .add_learner(id, Default::default(), true);
+        let added = added.await.unwrap();
+        self.wait_applied(id, added.log_id.index).await;
+    }
+
+    /// Builds a snapshot on every running Replica, which publishes its live Replication
+    /// checkpoint, and purges its Replication WAL through `upto`, which each must have applied.
+    pub async fn purge(&self, upto: u64) {
+        for id in self.running() {
+            let raft = self.replica(id).raft();
+            raft.trigger().snapshot().await.unwrap();
+            let wait = raft.wait(Some(Duration::from_secs(60)));
+            let built = |m: &RaftMetrics<Types>| m.snapshot.is_some_and(|s| s.index >= upto);
+            wait.metrics(built, format!("Replica {id} snapshots"))
+                .await
+                .unwrap();
+            raft.trigger().purge_log(upto).await.unwrap();
+            let purged = |m: &RaftMetrics<Types>| m.purged.is_some_and(|p| p.index >= upto);
+            wait.metrics(purged, format!("Replica {id} purges"))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The running Replicas.
+    pub fn running(&self) -> Vec<NodeId> {
+        let running = self.members.values().filter(|m| m.replica.is_some());
+        running.map(|m| m.id).collect()
     }
 
     pub fn replica(&self, id: NodeId) -> &Replica {
         self.members[&id].replica.as_deref().expect("running")
     }
 
+    /// Replica `id`'s Shard, which it must hold.
     pub fn shard(&self, id: NodeId) -> &Shard {
-        self.replica(id).shard()
+        self.replica(id).shard().expect("a Shard")
     }
 
     pub fn metrics(&self, id: NodeId) -> RaftMetrics<Types> {

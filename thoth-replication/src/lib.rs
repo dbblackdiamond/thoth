@@ -4,6 +4,7 @@
 //! Raft group of a process, the Catalog's included, runs on one seeded [`Runtime`].
 pub mod group;
 pub mod runtime;
+pub mod snapshot;
 mod syncer;
 pub mod wal;
 
