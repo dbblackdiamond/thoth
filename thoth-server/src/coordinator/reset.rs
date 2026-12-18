@@ -58,6 +58,9 @@ impl Coordinator {
         })?;
         let state = (catalog.nodes.get(&node).map(|n| n.state))
             .ok_or_else(|| ApiError::NotFound(format!("no Node {node} in the cluster")))?;
+        if let Some(why) = c.refuses(crate::catalog::RESET) {
+            return Err(ApiError::ResetRefused(why));
+        }
         let (s, identity) = (&c.shards[at], c.identity(at));
         let refused = |why| {
             ApiError::ResetRefused(format!(

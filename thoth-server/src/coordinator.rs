@@ -93,6 +93,10 @@ pub struct CollectionDecl {
     pub shards: u32,
     #[serde(default)]
     pub fields: BTreeMap<String, FieldDecl>,
+    /// The Data Replicas of each Shard: above 1, each Shard runs a Replication group of that
+    /// many on distinct Nodes (thoth-ng-5eyq.6).
+    #[serde(default = "one")]
+    pub data_replicas: u32,
 }
 
 fn one() -> u32 {
@@ -109,6 +113,13 @@ pub struct CollectionInfo {
     /// The catalog version that last changed it.
     pub version: u64,
     pub fields: BTreeMap<String, FieldInfo>,
+    /// Not written for 1, so a Collection of one Replica per Shard reads as before.
+    #[serde(skip_serializing_if = "is_one")]
+    pub data_replicas: u32,
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -426,6 +437,17 @@ impl CollectionDecl {
         }
         if !(1..=max_shards).contains(&self.shards) {
             return refuse(format!("`shards` must be 1 to {max_shards}"));
+        }
+        if self.data_replicas == 0 {
+            return refuse("`data_replicas` is at least 1".into());
+        }
+        // shortcut: no vector field where `data_replicas` is above 1, whose Codebooks no Node
+        // trains yet (thoth-ng-5eyq.19).
+        let vector = self.fields.iter().find(|(_, d)| d.vector.is_some());
+        if let Some((name, _)) = vector.filter(|_| self.data_replicas > 1) {
+            return refuse(format!(
+                "field `{name}`: a vector field is refused where `data_replicas` is above 1, as its Codebooks are not trained for such a Collection yet"
+            ));
         }
         Self::validate_fields(&self.fields)
     }
@@ -1319,6 +1341,7 @@ impl Coordinator {
             shards: c.shards.len() as u32,
             version: c.version,
             fields: c.fields.iter().map(field).collect(),
+            data_replicas: c.data_replicas,
         })
     }
 
@@ -1371,6 +1394,9 @@ impl Coordinator {
             let why = "every Node is draining: no Node can hold a Shard".into();
             return Err(ApiError::ClusterUnavailable(why));
         }
+        if let Some(why) = catalog.refuses_data_replicas(decl.data_replicas) {
+            return Err(ApiError::InvalidRequest(why));
+        }
         let id = Uuid::now_v7();
         let collection = Collection {
             tenant_id,
@@ -1386,6 +1412,7 @@ impl Coordinator {
             reported: Default::default(),
             codebooks: Default::default(),
             version: 0,
+            data_replicas: decl.data_replicas,
         };
         let change = Change::Create {
             collection,
@@ -1421,8 +1448,9 @@ impl Coordinator {
             if existing.state == CollectionState::Dropping {
                 return Err(ApiError::CollectionDropping(decl.name.clone()));
             }
-            let same =
-                existing.shards.len() == decl.shards as usize && existing.fields == decl.fields;
+            let same = existing.shards.len() == decl.shards as usize
+                && existing.fields == decl.fields
+                && existing.data_replicas == decl.data_replicas;
             return match same {
                 true => Ok(Some(existing.clone())),
                 false => Err(ApiError::CollectionExists(decl.name.clone())),

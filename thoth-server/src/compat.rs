@@ -363,6 +363,7 @@ fn collection() -> Collection {
             },
         )]),
         version: 38,
+        data_replicas: 1,
     }
 }
 
@@ -383,6 +384,7 @@ fn dropping() -> Collection {
         reported: BTreeMap::new(),
         codebooks: BTreeMap::new(),
         version: 39,
+        data_replicas: 1,
     }
 }
 

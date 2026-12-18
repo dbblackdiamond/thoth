@@ -612,6 +612,7 @@ fn change(name: &str) -> Change {
         reported: Default::default(),
         codebooks: Default::default(),
         version: 0,
+        data_replicas: 1,
     };
     Change::Create {
         collection,

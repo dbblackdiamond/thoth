@@ -149,6 +149,9 @@ impl Coordinator {
     ) -> Result<DeleteJob, ApiError> {
         let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let c = self.active(&catalog, tenant, collection)?;
+        if let Some(why) = c.refuses(crate::catalog::DELETE_JOB) {
+            return Err(ApiError::InvalidRequest(why));
+        }
         let filter = match filter {
             FilterIn::All(true) => Filter::And(vec![]),
             FilterIn::All(false) => {
@@ -222,6 +225,9 @@ impl Coordinator {
     ) -> Result<DeleteJob, ApiError> {
         let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let c = self.active(&catalog, tenant, collection)?;
+        if let Some(why) = c.refuses(crate::catalog::DELETE_JOB) {
+            return Err(ApiError::InvalidRequest(why));
+        }
         let not_found = || ApiError::NotFound(format!("no Delete job `{job_id}`"));
         let id = parse_job_id(job_id).ok_or_else(not_found)?;
         let shards = self.job_states(&catalog, c, id, start).await?;
@@ -261,6 +267,9 @@ impl Coordinator {
     ) -> Result<Vec<DeleteJob>, ApiError> {
         let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let c = self.active(&catalog, tenant, collection)?;
+        if let Some(why) = c.refuses(crate::catalog::DELETE_JOB) {
+            return Err(ApiError::InvalidRequest(why));
+        }
         // Each job, in the order first seen, with its state on each Shard and its encoded
         // filter if a Shard has it pending.
         let mut jobs = Vec::new();

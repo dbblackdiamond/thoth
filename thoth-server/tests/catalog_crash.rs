@@ -32,6 +32,7 @@ fn collection(i: usize) -> Collection {
         reported: Default::default(),
         codebooks: Default::default(),
         version: i as u64 + 1,
+        data_replicas: 1,
     }
 }
 
@@ -407,6 +408,7 @@ fn articles_of_before(dir: &Path) {
         reported: Default::default(),
         codebooks: Default::default(),
         version: 1,
+        data_replicas: 1,
     };
     let fields = dir.join("collections").join(articles.id.to_string());
     let local = FieldDictionaryStore::open(

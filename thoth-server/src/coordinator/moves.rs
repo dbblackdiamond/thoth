@@ -102,7 +102,10 @@ impl Coordinator {
         };
         for shard in &host.shards {
             let shard_id = shard.identity.shard_id;
-            let Some(s) = c.shards.iter().find(|s| s.shard_id == shard_id) else {
+            // A replicated Shard is never moved, and its group, not the Catalog, names its
+            // Primary Replica: nothing to hold, and no pin of a Move to release.
+            let Some(s) = (c.shards.iter()).find(|s| s.shard_id == shard_id && !s.replicated())
+            else {
                 continue;
             };
             let Err(cause) = self.hold_move(s, &shard.shard) else {

@@ -214,6 +214,7 @@ fn create(name: &str, max_collections: u32) -> Change {
         reported: Default::default(),
         codebooks: Default::default(),
         version: 0,
+        data_replicas: 1,
     };
     Change::Create {
         collection,

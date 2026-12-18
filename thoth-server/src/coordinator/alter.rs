@@ -71,6 +71,9 @@ impl Coordinator {
         let current = (catalog.collection(tenant_id, name))
             .filter(|c| c.state == CollectionState::Active)
             .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?;
+        if let Some(why) = current.refuses(crate::catalog::ALTER) {
+            return Err(ApiError::InvalidRequest(why));
+        }
         let refuse = |why: String| Err(ApiError::InvalidRequest(why));
         let mut altered = current.clone();
         for field in &alter.drop_fields {

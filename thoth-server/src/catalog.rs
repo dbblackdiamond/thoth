@@ -406,6 +406,23 @@ pub struct Collection {
     pub codebooks: BTreeMap<u64, CodebookVersion>,
     /// The catalog version that last changed it.
     pub version: u64,
+    /// The Data Replicas of each of its Shards, set at its create: above 1, each Shard runs a
+    /// Replication group of that many on distinct Nodes ([`ShardRange::data_replicas`]); 1, not
+    /// written, is one Replica per Shard, as before.
+    ///
+    /// shortcut: a Node of an earlier release reads a create of more than 1 as one of a single
+    /// Replica and places it otherwise; propose one only at the cluster level of the release
+    /// that adds it ([`Catalog::at_least`]) once the hardening bead names it (thoth-ng-5eyq.26).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub data_replicas: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 
 /// A Codebook version as the Catalog names it for a vector definition of a Collection.
@@ -459,6 +476,12 @@ pub struct ShardRange {
     /// that reset and lost with its documents (`coordinator::delete_jobs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<u64>,
+    /// The Nodes of the Data Replicas of its Replication group, as its create placed them, its
+    /// Placement too; empty for a Shard of one Replica. A replicated Shard keeps no Primary
+    /// Replica, Primary term or In-sync set here: its group elects its Primary Replica, which
+    /// the Catalog never names (replication design section 2).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub data_replicas: BTreeSet<Uuid>,
 }
 
 /// A Move of a Shard from one Node to another, as the Catalog lists it (clustering design
@@ -515,6 +538,11 @@ impl ShardRange {
         let copying = (self.moving.as_ref())
             .is_some_and(|m| m.destination == node && m.step == MoveStep::Bootstrap);
         self.placement.contains(&node) && !copying
+    }
+
+    /// Whether it runs a Replication group ([`ShardRange::data_replicas`]).
+    pub fn replicated(&self) -> bool {
+        !self.data_replicas.is_empty()
     }
 }
 
@@ -713,6 +741,9 @@ impl Catalog {
                 if !self.nodes.is_empty() && !active {
                     return Err("every Node is draining: no Node can hold a Shard".into());
                 }
+                if let Some(why) = self.refuses_data_replicas(c.data_replicas) {
+                    return Err(why);
+                }
                 self.place(&mut c);
                 c.version = version;
                 self.collections.push(c);
@@ -723,6 +754,9 @@ impl Catalog {
                 dropped_fields,
             } => {
                 let c = self.find(id, CollectionState::Active)?;
+                if let Some(why) = c.refuses(ALTER) {
+                    return Err(why);
+                }
                 let mut altered = c.clone();
                 (altered.fields, altered.dropped_fields) = (fields, dropped_fields);
                 altered.assign_field_ids()?;
@@ -770,6 +804,7 @@ impl Catalog {
                     s.placement.remove(&node);
                     s.in_sync.remove(&node);
                     s.primary_replica = s.primary_replica.filter(|p| *p != node);
+                    s.data_replicas.remove(&node);
                 }
                 c.version = version;
                 self.take_out_dropped();
@@ -823,6 +858,9 @@ impl Catalog {
                     .and_then(|s| s.primary_replica);
                 let refused = primary.and_then(|source| self.refuses_move(source, destination));
                 let c = self.find(id, CollectionState::Active)?;
+                if let Some(why) = c.refuses(MOVE) {
+                    return Err(why);
+                }
                 let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
                     .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
                 let named = format!("Shard {shard} of Collection {id}");
@@ -863,6 +901,9 @@ impl Catalog {
                 let c = (self.collections.iter())
                     .find(|c| c.id == id && c.state == CollectionState::Active)
                     .ok_or_else(|| format!("no active Collection {id}"))?;
+                if let Some(why) = c.refuses(CODEBOOK) {
+                    return Err(why);
+                }
                 let vectors = c.vector_definitions();
                 if !vectors.iter().any(|v| v.definition_id() == definition) {
                     return Err(format!("{id} declares no vector definition {definition}"));
@@ -952,6 +993,9 @@ impl Catalog {
             Change::ResetShard { id, shard, node } => {
                 let state = self.nodes.get(&node).map(|n| n.state);
                 let c = self.find(id, CollectionState::Active)?;
+                if let Some(why) = c.refuses(RESET) {
+                    return Err(why);
+                }
                 let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
                     .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
                 let named = format!("Shard {shard} of Collection {id}");
@@ -1110,8 +1154,10 @@ impl Catalog {
 
     /// The Node that trains `c`'s Codebooks: the one holding the Primary Replica of its
     /// lowest-numbered Shard, a Node alone in its Catalog too (clustering design section 7.3).
-    /// None while that Shard has no Primary Replica.
+    /// None while that Shard has no Primary Replica, and for a Collection whose Shards run
+    /// Replication groups, which declares no vector field ([`CODEBOOK`]).
     pub fn trainer(&self, c: &Collection) -> Option<Uuid> {
+        c.refuses(CODEBOOK).is_none().then_some(())?;
         c.shards.iter().min_by_key(|s| s.shard_id)?.primary_replica
     }
 
@@ -1119,8 +1165,10 @@ impl Catalog {
     /// down by the Leader: the one holding the Primary Replica of the lowest-numbered Shard whose
     /// Primary Replica is on none of them; the trainer when it is not down (clustering design
     /// section 7.3). A trainer lost before naming a version is so stood in for, no Primary
-    /// Replica moving; a version named, nothing retrains until it returns.
+    /// Replica moving; a version named, nothing retrains until it returns. None for a
+    /// Collection whose Shards run Replication groups, as [`Catalog::trainer`].
     pub fn stand_in(&self, c: &Collection, down: &BTreeSet<Uuid>) -> Option<Uuid> {
+        c.refuses(CODEBOOK).is_none().then_some(())?;
         let up = |s: &&ShardRange| s.primary_replica.is_some_and(|n| !down.contains(&n));
         c.shards
             .iter()
@@ -1130,9 +1178,11 @@ impl Catalog {
     }
 
     /// Places each of `c`'s Shards on the active Node holding the fewest Replicas, the lowest
-    /// Node id breaking ties ([`ShardRange::place`], clustering design section 6.4). It reads
-    /// only this Catalog, so every Node applying the change places alike. Without a Node, places
-    /// none.
+    /// Node id breaking ties ([`ShardRange::place`], clustering design section 6.4); one with
+    /// `data_replicas` above 1 on that many such Nodes, each taken in turn by the same rule and
+    /// never two of one Shard on one Node, as its Placement and its Data Replicas
+    /// ([`ShardRange::data_replicas`]). It reads only this Catalog, so every Node applying the
+    /// change places alike. Without a Node, places none.
     fn place(&self, c: &mut Collection) {
         let active = self
             .nodes
@@ -1146,12 +1196,43 @@ impl Catalog {
             }
         }
         for shard in &mut c.shards {
-            // The first of the fewest, in id order.
-            let Some((&id, n)) = held.iter_mut().min_by_key(|(_, n)| **n) else {
-                return;
-            };
-            *n += 1;
-            shard.place(id);
+            let mut placed = BTreeSet::new();
+            while placed.len() < c.data_replicas.max(1) as usize {
+                // The first of the fewest, in id order, of the Nodes it is not on yet.
+                let fewest = (held.iter_mut())
+                    .filter(|(id, _)| !placed.contains(*id))
+                    .min_by_key(|(_, n)| **n);
+                let Some((&id, n)) = fewest else {
+                    break;
+                };
+                *n += 1;
+                placed.insert(id);
+            }
+            match (c.data_replicas, placed.first()) {
+                (_, None) => return,
+                (0 | 1, Some(&id)) => shard.place(id),
+                (_, Some(_)) => {
+                    shard.placement.clone_from(&placed);
+                    shard.data_replicas = placed;
+                }
+            }
+        }
+    }
+
+    /// Why a create of `data_replicas` Data Replicas per Shard is refused, if it is: none, or
+    /// more than the Nodes not draining, as two of one Shard never share a Node. One is always
+    /// taken, by a Node alone too.
+    pub fn refuses_data_replicas(&self, data_replicas: u32) -> Option<String> {
+        let active = (self.nodes.values())
+            .filter(|n| n.state == NodeState::Active)
+            .count();
+        match data_replicas {
+            0 => Some("`data_replicas` is at least 1".into()),
+            1 => None,
+            n if n as usize > active => Some(format!(
+                "`data_replicas` is {n}, more than the {active} Nodes of the cluster not draining: two Data Replicas of a Shard never share a Node"
+            )),
+            _ => None,
         }
     }
 
@@ -1292,11 +1373,34 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
             in_sync: BTreeSet::new(),
             moving: None,
             reset: None,
+            data_replicas: BTreeSet::new(),
         })
         .collect()
 }
 
+/// What a Collection whose Shards run Replication groups refuses ([`Collection::refuses`]).
+pub const ALTER: &str = "an alter";
+pub const MOVE: &str = "a Move of one of its Shards";
+pub const RESET: &str = "a reset of one of its Shards";
+pub const CODEBOOK: &str = "a Codebook, or a vector field";
+pub const DELETE_JOB: &str = "a Delete job by filter";
+
 impl Collection {
+    /// Why this Collection refuses `what` ([`ALTER`], [`MOVE`], [`RESET`], [`CODEBOOK`],
+    /// [`DELETE_JOB`]), if it does: one whose Shards run Replication groups serves only writes,
+    /// gets and searches for now.
+    ///
+    /// shortcut: a replicated Collection takes no alter, Move, reset or Delete job by filter
+    /// (thoth-ng-5eyq.26 owes them), and no vector field or Codebook (thoth-ng-5eyq.19).
+    pub fn refuses(&self, what: &str) -> Option<String> {
+        (self.data_replicas > 1).then(|| {
+            format!(
+                "Collection `{}` has {} Data Replicas per Shard, each Shard a Replication group: {what} is refused for it, as only writes, gets and searches are served for such a Collection yet",
+                self.name, self.data_replicas
+            )
+        })
+    }
+
     /// The identity of the Shard at `at` in `shards`.
     pub fn identity(&self, at: usize) -> ShardIdentity {
         ShardIdentity {
@@ -1324,8 +1428,9 @@ impl Collection {
         let declared = self
             .declared_ids()
             .map_or_else(Vec::new, |ids| self.definitions(&ids));
+        // A replicated Shard's every Data Replica serves its searches' definitions.
         let mut holders: BTreeSet<Uuid> = (self.shards.iter())
-            .flat_map(|s| s.in_sync.iter().copied())
+            .flat_map(|s| s.in_sync.iter().chain(&s.data_replicas).copied())
             .collect();
         if holders.is_empty() {
             holders.clone_from(alone);
@@ -2271,6 +2376,7 @@ mod tests {
             reported: Default::default(),
             codebooks: Default::default(),
             version: 0,
+            data_replicas: 1,
         }
     }
 
@@ -2358,6 +2464,7 @@ mod tests {
             reported: Default::default(),
             codebooks: Default::default(),
             version: 1,
+            data_replicas: 1,
         };
         let keys = ["", "a", "doc-1", "doc-2", "é", "another key", "k7", "k8"];
         let at = |shards| -> Vec<usize> {
@@ -2858,6 +2965,86 @@ mod tests {
         assert_eq!(on("two"), [ids[0], ids[1]]);
         assert_eq!(on("three"), [ids[2], ids[3], ids[0]]);
         assert_eq!(on("five"), [ids[1]]);
+    }
+
+    /// thoth-ng-5eyq.6: a Shard of a Collection of several Data Replicas is placed on that many
+    /// Nodes, each taken by the rule of one Replica, never two on one Node, and keeps no Primary
+    /// Replica, Primary term or In-sync set; more than the Nodes not draining is refused alike on
+    /// every Node, and a Collection of one is placed and encoded as before.
+    #[test]
+    fn a_replicated_shard_is_placed_on_distinct_nodes_holding_the_fewest_replicas() {
+        let ids: Vec<Uuid> = (1..=4).map(Uuid::from_u128).collect();
+        let node = |state| NodeRecord {
+            addr: NodeAddr::default(),
+            state,
+            voter: false,
+            joined: 0,
+        };
+        let mut nodes: BTreeMap<Uuid, NodeRecord> = ids
+            .iter()
+            .map(|id| (*id, node(NodeState::Active)))
+            .collect();
+        nodes.insert(ids[3], node(NodeState::Draining));
+        let catalog = Catalog {
+            nodes,
+            ..Default::default()
+        };
+        let with = |name: &str, shards, data_replicas| Change::Create {
+            collection: Collection {
+                shards: shard_ranges(shards),
+                data_replicas,
+                ..collection(name)
+            },
+            max_collections: 9,
+        };
+        let changes = [
+            with("one", 1, 1),
+            with("three", 2, 3),
+            with("four", 1, 4),
+            with("zero", 1, 0),
+            with("two", 2, 2),
+        ];
+        let (mut one, mut other) = (catalog.clone(), catalog);
+        let outcomes: Vec<_> = (changes.iter())
+            .map(|change| one.apply(change.clone()).map(|_| ()))
+            .collect();
+        for change in changes {
+            let _ = other.apply(change);
+        }
+        assert_eq!(one, other, "every Node places and refuses alike");
+        assert!(outcomes[2]
+            .as_ref()
+            .unwrap_err()
+            .contains("more than the 3 Nodes"));
+        assert!(outcomes[3].is_err());
+        assert!(
+            [0, 1, 4].iter().all(|i| outcomes[*i].is_ok()),
+            "{outcomes:?}"
+        );
+        let shards = |name: &str| one.collection(1, name).unwrap().shards.clone();
+        let placed = |ns: &[usize]| ns.iter().map(|n| ids[*n]).collect::<BTreeSet<_>>();
+        // Node 1 holds "one"'s Replica: each Shard of "three" takes all three Nodes not
+        // draining; then "two" the two holding the fewest, the lowest ids first.
+        let [first, second] = [&shards("two")[0], &shards("two")[1]];
+        for (s, on) in [
+            (&shards("three")[0], placed(&[0, 1, 2])),
+            (&shards("three")[1], placed(&[0, 1, 2])),
+            (first, placed(&[1, 2])),
+            (second, placed(&[0, 1])),
+        ] {
+            assert_eq!((&s.placement, &s.data_replicas), (&on, &on));
+            assert_eq!((s.primary_replica, s.primary_term), (None, 0));
+            assert!(s.in_sync.is_empty() && s.replicated());
+        }
+        let alone = &shards("one")[0];
+        assert!(!alone.replicated() && alone.primary_replica == Some(ids[0]));
+        // A Collection of one Replica per Shard writes neither new field.
+        let names = |name: &str| {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(one.collection(1, name).unwrap(), &mut bytes).unwrap();
+            String::from_utf8_lossy(&bytes).contains("data_replicas")
+        };
+        assert_eq!((names("one"), names("three")), (false, true));
     }
 
     #[test]
