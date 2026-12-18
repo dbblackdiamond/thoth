@@ -24,10 +24,13 @@
 //!   each Seq both hold (also reported when the Replication group cannot settle);
 //! - each Replica's Canonical log holds the model's Batches, entry for entry and Seq for Seq, and
 //!   nothing else, but for those compaction may drop: none of their Puts a key's latest, their
-//!   Op id expired (RS4); its PK directory reads each key at the model's latest Put; an Op id the
-//!   group never committed, or that expired (a sample of a catch-up's), is written anew with
-//!   other content at the end, so an Operation directory that kept it decides otherwise and its
-//!   log differs, and one that lost it early writes a Batch where the others answer a duplicate;
+//!   Op id expired at the time the Replica's durable Replication checkpoint expires Op ids
+//!   through, read after its log (RS4); its Operation directory holds every Op id whose last
+//!   Batch was committed after that time, at that Batch's Seqs, read without a write, so every
+//!   Op id live at the model's time; its PK directory reads each key at the model's latest Put;
+//!   an Op id the group never committed, or that expired (a sample of a catch-up's), is written
+//!   anew with other content at the end, so an Operation directory that kept it decides
+//!   otherwise and its log differs;
 //! - every answer is the model's decision for the entry it names, which holds the write's own Op
 //!   id and frames: its Seq range, deduplicated or not, so a write sent again under its Op id is
 //!   answered the original Seq range while inside retention, or a conflict;
@@ -267,11 +270,12 @@ impl Model {
         (self.ops.get(op.as_bytes())).is_some_and(|o| self.live_at(o.3))
     }
 
-    /// Whether compaction may have dropped `batch` whole: none of its Puts a key's latest, its
-    /// Op id expired (at the durable Replication checkpoint's time, at or before the model's).
-    fn droppable(&self, batch: &Batch, latest: &BTreeSet<u64>) -> bool {
+    /// Whether compaction may have dropped `batch` whole from a Replica whose durable
+    /// Replication checkpoint expires Op ids `through`, the only time it drops one at (RS4), at
+    /// or before the model's: none of its Puts a key's latest, its Op id expired there.
+    fn droppable(batch: &Batch, latest: &BTreeSet<u64>, through: Option<u64>) -> bool {
         let (_, _, first, last, at) = *batch;
-        !self.live_at(at) && latest.range(first..=last).next().is_none()
+        through.is_some_and(|h| at <= h) && latest.range(first..=last).next().is_none()
     }
 }
 
@@ -879,16 +883,17 @@ impl Sim {
                 break;
             }
         }
-        let committed_at = next.and_then(|p| {
-            let records = records(self.group.shard(p));
-            records.iter().find_map(|r| match &r.body {
-                RecordBody::BatchCommit(c) if c.entry == Some(entry) => Some(c.committed_at_ms),
-                _ => None,
-            })
+        let applied = next.filter(|&p| {
+            let a = self.group.shard(p).applied().and_then(|a| a.entry);
+            a.is_some_and(|a| a.index >= entry.index)
         });
-        let (Some(new), Some(committed_at)) = (next, committed_at) else {
+        let Some(new) = applied else {
             return self.log("election retry: no other Primary Replica applied it in 15 s".into());
         };
+        // Its commit time as the committed history decides it, not as a Replica's Canonical log
+        // holds it, whose compaction may have dropped it at a time no seed repeats.
+        let history = self.history(new, entry.index).await;
+        let committed_at = Model::of(&history).ops[op.as_bytes()].3;
         let retention = self.group.members[&new].retention.as_millis() as i64;
         let from_expiry = self.pick(&[-60_000, -1, 0, 1, 60_000]);
         let at = committed_at as i64 + retention + from_expiry;
@@ -1222,6 +1227,25 @@ impl Sim {
         self.settles += 1;
     }
 
+    /// The entries through `last` of Replica `id`'s Replication WAL, which must have committed
+    /// them, as [`Model::of`] reads them.
+    async fn history(&self, id: NodeId, last: u64) -> Vec<(EntryId, Option<Proposal>)> {
+        let mut wal = self.group.members[&id].wal.clone().unwrap();
+        let entries = wal.try_get_log_entries(0..=last).await.unwrap();
+        let history = (entries.into_iter()).map(|e| {
+            let entry = EntryId {
+                primary_term: e.log_id.leader_id.term,
+                index: e.log_id.index,
+            };
+            let proposal = match e.payload {
+                EntryPayload::Normal(p) => Some(p),
+                _ => None,
+            };
+            (entry, proposal)
+        });
+        history.collect()
+    }
+
     async fn check(&mut self, primary: NodeId, last: u64) {
         self.agree().unwrap_or_else(|e| panic!("{e}"));
         let ids = self.running();
@@ -1240,21 +1264,7 @@ impl Sim {
             );
         }
         // The committed history: what every Replica applied.
-        let mut wal = self.group.members[&primary].wal.clone().unwrap();
-        let entries = wal.try_get_log_entries(0..=last).await.unwrap();
-        let history: Vec<_> = (entries.into_iter())
-            .map(|e| {
-                let entry = EntryId {
-                    primary_term: e.log_id.leader_id.term,
-                    index: e.log_id.index,
-                };
-                let proposal = match e.payload {
-                    EntryPayload::Normal(p) => Some(p),
-                    _ => None,
-                };
-                (entry, proposal)
-            })
-            .collect();
+        let history = self.history(primary, last).await;
         assert!(
             history.starts_with(&self.history),
             "the committed history changed: {} entries at the last settle, of which the first \
@@ -1270,6 +1280,9 @@ impl Sim {
         let latest: BTreeSet<u64> = model.latest.values().map(|l| l.1).collect();
         for &id in &ids {
             let held = batches(&records(self.group.shard(id)));
+            // Read after the records: no compaction before them dropped a Batch past it.
+            let durable = self.group.shard(id).durable_checkpoint();
+            let through = durable.and_then(|c| c.op_ids_expired_through_ms);
             let mut rest = held.iter().peekable();
             for b in &model.batches {
                 if rest.peek() == Some(&b) {
@@ -1277,9 +1290,10 @@ impl Sim {
                     continue;
                 }
                 assert!(
-                    model.droppable(b, &latest),
+                    Model::droppable(b, &latest, through),
                     "Replica {id}'s Canonical log lacks the committed history's Batch {b:?}, \
-                     which compaction may not drop; it holds {:?} there",
+                     which compaction may not drop where its durable Replication checkpoint \
+                     expires Op ids, {through:?}; it holds {:?} there",
                     rest.peek()
                 );
             }
@@ -1289,6 +1303,33 @@ impl Sim {
                 "Replica {id}'s Canonical log holds a Batch the committed history does not: \
                  {extra:?}"
             );
+        }
+        // Every Op id whose last Batch the committed history wrote after the time a Replica's
+        // durable Replication checkpoint expires Op ids through, the only one it removes a record
+        // at (RS4), is in its Operation directory at that Batch's Seqs and commit time, read
+        // without a write; so is every Op id live at the model's time, never earlier (RS1). That
+        // time is read after the records: no sweep before them removed one past it.
+        for &id in &ids {
+            let shard = self.group.shard(id);
+            let held: BTreeMap<&Vec<u8>, _> = (model.ops.keys())
+                .map(|op| (op, shard.op_id_record(op).unwrap()))
+                .collect();
+            let durable = shard.durable_checkpoint();
+            let through = durable.and_then(|c| c.op_ids_expired_through_ms);
+            for (op, held) in held {
+                let o = &model.ops[op];
+                let held = held.map(|(ack, at)| (ack.first_seq, ack.last_seq, at));
+                assert!(
+                    held == Some((o.1, o.2, o.3)) || through.is_some_and(|h| o.3 <= h),
+                    "Replica {id}'s Operation directory holds {} as {held:?}; the committed \
+                     history's last Batch of it is at Seqs {}..={}, committed at {}, after \
+                     {through:?}, where its durable Replication checkpoint expires Op ids",
+                    String::from_utf8_lossy(op),
+                    o.1,
+                    o.2,
+                    o.3
+                );
+            }
         }
         // Each key at the model's latest Put on every Replica, and in a get through the Primary
         // Replica; never-committed ones nowhere.
@@ -1421,7 +1462,10 @@ impl Sim {
             }
         }
         // Those never committed, the expired ones of the pool and the election retries, and one
-        // in ten of a catch-up's expired ones: all of those would double a run's writes.
+        // in ten of a catch-up's expired ones.
+        // shortcut: nine in ten of a catch-up's expired Op ids are never probed, as all of them
+        // would double a run's writes and the sweep's time; probe every one once a seed runs fast
+        // enough to spare it, or once a catch-up writes fewer Op ids.
         for op in self.ops.clone() {
             let committed = model.ops.contains_key(op.as_bytes());
             let sample = !op.starts_with("cu-") || self.draw(10) == 0;

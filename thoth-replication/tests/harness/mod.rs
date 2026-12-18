@@ -735,6 +735,12 @@ impl Group {
     /// checkpoint, sweeps the Op ids the durable one expires, and compacts every Pack (with the
     /// PK directory flushed and the visibility worker caught up first, as compaction needs). The
     /// clock moves only if `by` is not zero, so a slow clock is not brought forward.
+    ///
+    /// shortcut: it compacts right after a manifest publication, so the durable Replication
+    /// checkpoint never lags the live one when it does and compaction at the live one's time
+    /// passes the simulation (`compaction_drops_a_batch_only_once_the_durable_checkpoint_covers_
+    /// it_expired` catches it); compact with entries applied since the last publication once the
+    /// simulation drives the Engine's maintenance itself (thoth-ng-5eyq.13).
     pub fn maintain(&self, id: NodeId, by: Duration) {
         if !by.is_zero() {
             self.set_skew(id, self.skew(id) + by.as_millis() as i64);
