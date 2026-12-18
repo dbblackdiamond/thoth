@@ -287,7 +287,9 @@ pub struct Groups {
     /// The Coordinator's Shards not open: a Replica that does not start is listed there.
     not_open: Arc<Mutex<Vec<NotOpen>>>,
     /// The hand-overs of this Node's planned stop, once begun ([`Self::leave_all`]).
-    leaving: Mutex<Option<tokio::task::JoinHandle<Vec<()>>>>,
+    leaving: Mutex<Option<tokio::task::JoinHandle<Vec<Option<bool>>>>>,
+    /// The Primary Replicas held here as the planned stop began, and those handed over.
+    handed_over: OnceLock<(usize, usize)>,
     /// Numbers each start, so that an open a stop overtook knows it.
     starts: AtomicU64,
     /// Each Shard's open and stop, one at a time: an open waits for the open and the stop
@@ -331,10 +333,20 @@ fn not_open(
 /// initializing a group again from nothing: refused, saying why.
 pub(crate) fn wal_dir(fs: &dyn Fs, root: &Path) -> Result<PathBuf, String> {
     let wal = root.join("wal");
-    if wal.is_dir() {
+    let held = match fs.list(root) {
+        Ok(names) => names,
+        Err(thoth_engine::fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Vec::new()
+        }
+        Err(e) => return Err(format!("listing its Shard's directory: {e}")),
+    };
+    // shortcut: a Shard directory lost whole, or a `wal/` emptied with nothing applied, starts
+    // its Replica empty, though it may have voted; a durable record that the Replica ran here
+    // refuses it, lifted by thoth-ng-5eyq.9's durable selection record.
+    if held.iter().any(|n| n == "wal") {
         return Ok(wal);
     }
-    if root.join("docs").exists() {
+    if held.iter().any(|n| n == "docs") {
         return Err(format!(
             "its Replication WAL is missing ({}): its Replica does not start, as it may have \
              voted or acknowledged entries it no longer holds",
@@ -382,6 +394,7 @@ impl Groups {
             members: Arc::default(),
             not_open,
             leaving: Mutex::default(),
+            handed_over: OnceLock::new(),
             starts: AtomicU64::new(0),
             gates: Mutex::default(),
             routes: Mutex::default(),
@@ -674,24 +687,37 @@ impl Groups {
         };
         let mut leaving = lock(&self.leaving);
         if leaving.is_none() {
+            // A Replica still `Starting` runs no group yet, so holds no role to hand over; one
+            // that starts meanwhile stops with the rest, its group electing.
             let replicas = self.running_replicas().into_iter();
-            let all = futures_util::future::join_all(replicas.map(|(i, r)| leave(i, r)));
+            let by = tokio::time::Instant::now() + LEAVE_WITHIN;
+            let all = futures_util::future::join_all(replicas.map(|(i, r)| leave(i, r, by)));
             *leaving = Some(running.runtime.spawn(all));
         }
     }
 
     /// Stops every Replica here ([`Self::stop`]) once the hand-overs of the planned stop
-    /// ([`Self::leave_all`]), begun now if not yet, ended: each within [`HAND_OVER_WITHIN`] for
-    /// each Data Replica it tries, past which its Replica stops all the same and its group
-    /// elects. Blocking.
+    /// ([`Self::leave_all`]), begun now if not yet, ended: within [`LEAVE_WITHIN`] of their
+    /// start, past which each Replica stops all the same and its group elects. Blocking.
     pub fn stop_all(&self) {
         self.leave_all();
         let leaving = lock(&self.leaving).take();
         if let (Some(running), Some(leaving)) = (self.running.get(), leaving) {
+            // Each `leave` ends by its bound; this one stands for them all, should one not.
+            let bounded = async {
+                tokio::time::timeout(LEAVE_WITHIN + Duration::from_secs(1), leaving).await
+            };
             // Waiting on a runtime may not happen on an async thread: on a thread of its own.
-            std::thread::scope(|s| {
-                s.spawn(|| running.runtime.block_on(leaving));
-            });
+            let left = std::thread::scope(|s| s.spawn(|| running.runtime.block_on(bounded)).join());
+            let left = left.ok().and_then(|l| l.ok()?.ok()).unwrap_or_default();
+            let led = left.iter().flatten().count();
+            let handed = left.iter().flatten().filter(|h| **h).count();
+            tracing::info!(
+                led,
+                handed,
+                "a planned stop handed over the Primary Replicas here"
+            );
+            let _ = self.handed_over.set((led, handed));
         }
         let identities: Vec<_> = lock(&self.members).keys().copied().collect();
         for identity in identities {
@@ -712,7 +738,15 @@ impl Groups {
             .borrow_watched()
             .running_state
             .clone();
-        matches!(state, Err(fatal) if fatal != openraft::errors::Fatal::Stopped)
+        let failed = matches!(state, Err(fatal) if fatal != openraft::errors::Fatal::Stopped);
+        failed && replica.refused().is_none()
+    }
+
+    /// Once a planned stop's hand-overs ended ([`Self::stop_all`]): the Primary Replicas held
+    /// here as they began, and those handed to another Data Replica. What tests read.
+    #[doc(hidden)]
+    pub fn handed_over(&self) -> Option<(usize, usize)> {
+        self.handed_over.get().copied()
     }
 
     /// The Replicas running here, by Shard: what tests and measures read.
@@ -759,18 +793,26 @@ impl Drop for Groups {
 /// ([`leave`]): two heartbeat intervals, where a healthy hand-over takes a few round trips.
 const HAND_OVER_WITHIN: Duration = Duration::from_secs(2);
 
+/// How long a planned stop waits for its hand-overs in all ([`Groups::stop_all`]): one
+/// Data Replica that does not answer, then the next.
+const LEAVE_WITHIN: Duration = Duration::from_secs(5);
+
 /// Takes `replica`, of Shard `identity`, out of its group's elections, as its Node stops, and
 /// if it is the Primary Replica hands its role to another Data Replica, the most caught up
 /// first, the next if one does not answer in time ([`Replica::hand_over`]). Within
-/// [`HAND_OVER_WITHIN`] for each; a hand-over that does not complete is logged, and the Replica
-/// stops all the same.
-async fn leave(identity: ShardIdentity, replica: Arc<Replica>) {
+/// [`HAND_OVER_WITHIN`] for each, and by `by` for all; a hand-over that does not complete is
+/// logged, and the Replica stops all the same. Whether it handed the role over, if it held it.
+async fn leave(
+    identity: ShardIdentity,
+    replica: Arc<Replica>,
+    by: tokio::time::Instant,
+) -> Option<bool> {
     let raft = replica.raft();
     // Taken back, the role would cost its group an election once this Replica stops.
     raft.runtime_config().elect(false);
     let m = raft.metrics().borrow_watched().clone();
     if m.current_leader != Some(m.id) {
-        return;
+        return None;
     }
     let matched = |to: &NodeId| {
         let replication = m.replication.as_ref();
@@ -780,20 +822,23 @@ async fn leave(identity: ShardIdentity, replica: Arc<Replica>) {
     let mut others: Vec<NodeId> = voters.filter(|v| *v != m.id).collect();
     others.sort_by_key(|to| std::cmp::Reverse(matched(to)));
     for to in others {
-        match replica.hand_over(to, HAND_OVER_WITHIN).await {
+        let within =
+            HAND_OVER_WITHIN.min(by.saturating_duration_since(tokio::time::Instant::now()));
+        match replica.hand_over(to, within).await {
             Ok(()) => {
                 let to = Uuid::from_u128(to);
                 tracing::info!(shard = %identity.label(), %to, "the Primary Replica here is handed over: this Node stops");
-                return;
+                return Some(true);
             }
             Err(HandOverError::Unheard) => continue,
             Err(e) => {
                 tracing::warn!(shard = %identity.label(), error = %e, "the Primary Replica here was not handed over: this Node stops all the same, and its group elects");
-                return;
+                return Some(false);
             }
         }
     }
     tracing::warn!(shard = %identity.label(), "no Data Replica answered the hand-over of the Primary Replica here: this Node stops all the same, and its group elects");
+    Some(false)
 }
 
 /// Whether `replica`, Node `here`'s Replica of Shard `identity`, is its Primary Replica, as its
@@ -886,6 +931,15 @@ pub(crate) fn stopped(replica: &Replica, identity: ShardIdentity, why: impl Disp
             tracing::warn!(shard = %identity.label(), %why, "the Replication group stopped on this Replica");
             ApiError::ShardUnavailable
         }
+        // Halted by its Engine refusing a committed entry (RS2): the entry, not this Node's
+        // storage, is at fault, and every Replica of its release halts on it alike; stopping
+        // their Nodes would stop the cluster for one Shard (INVARIANTS RS2).
+        Err(_) if replica.refused().is_some() => {
+            let entry = replica.refused().unwrap_or_default();
+            crate::host::shard_open_gauge(identity).set(0.0);
+            tracing::error!(shard = %identity.label(), entry, "the Replica halted at a committed entry its Engine refused: its Shard is unavailable here");
+            ApiError::ShardUnavailable
+        }
         Err(fatal) => ApiError::ShardFailed(format!("its Replication group stopped: {fatal}")),
     }
 }
@@ -934,6 +988,27 @@ pub(crate) fn get_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Replication WAL's directory is looked for through the Node's `Fs`, as every other file
+    /// is: made on a Shard's first open, kept after, refused once gone beside the Engine's files,
+    /// and a Shard directory that does not list is refused, not taken for a new one.
+    #[test]
+    fn a_replication_wal_directory_is_looked_for_through_the_node_s_fs() {
+        use thoth_engine::fs::{FaultFs, OpKind, RealFs};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("collections/c/shard-1");
+        let fs = FaultFs::new(Arc::new(RealFs));
+        assert_eq!(wal_dir(&fs, &root), Ok(root.join("wal")));
+        assert_eq!(wal_dir(&fs, &root), Ok(root.join("wal")));
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::remove_dir(root.join("wal")).unwrap();
+        let missing = wal_dir(&fs, &root).unwrap_err();
+        assert!(missing.contains("Replication WAL is missing"), "{missing}");
+        std::fs::create_dir(root.join("wal")).unwrap();
+        fs.fail_at(OpKind::List, fs.op_count(OpKind::List) + 1);
+        let unlisted = wal_dir(&fs, &root).unwrap_err();
+        assert!(unlisted.contains("listing"), "{unlisted}");
+    }
 
     /// Each Shard's group is initialized by one of its Data Replicas, Shard by Shard in turn, and
     /// each Raft takes a seed of its own.

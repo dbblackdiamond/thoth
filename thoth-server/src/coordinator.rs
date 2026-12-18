@@ -810,6 +810,13 @@ impl Coordinator {
             let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
             self.unstage_exports(&catalog);
             self.groups.prune(&catalog);
+            // A Shard of a Collection no longer Active is not to open: its drop removes it.
+            // Listed at a start on an older Catalog (its last snapshot's), or before the drop.
+            let active = |id| {
+                (catalog.collections.iter())
+                    .any(|c| c.id == id && c.state == CollectionState::Active)
+            };
+            lock(&self.not_open).retain(|n| active(n.collection_id));
             if !lock(&self.not_open).is_empty() {
                 return false;
             }

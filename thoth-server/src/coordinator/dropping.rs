@@ -17,7 +17,7 @@ use crate::host::ShardHost;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
@@ -323,17 +323,28 @@ impl Coordinator {
     /// held by the caller, nor the reconcile may. Claimed in `drops` while it runs; a step that
     /// fails is taken up at the next reconcile.
     pub(super) fn remove_dropped_replicated(self: &Arc<Self>) {
+        // Run even while a Shard here is not open, where the reconcile stops short: a Shard of
+        // a Collection dropped is no reason to keep what the drop left.
         let dropped = self.dropped_here().into_iter().filter(|d| d.2);
         for (collection, shards, _) in dropped {
             if !lock(&self.drops).insert(collection.1) {
                 continue;
             }
-            let this = Arc::downgrade(self);
-            let remove = move || {
-                if let Some(this) = this.upgrade() {
-                    this.remove_lost(collection, shards);
-                    lock(&this.drops).remove(&collection.1);
+            /// Lets go of the claim in `drops`, the removal ended or not (a panic included).
+            struct Claim(Weak<Coordinator>, Uuid);
+            impl Drop for Claim {
+                fn drop(&mut self) {
+                    if let Some(this) = self.0.upgrade() {
+                        lock(&this.drops).remove(&self.1);
+                    }
                 }
+            }
+            let claim = Claim(Arc::downgrade(self), collection.1);
+            let remove = move || {
+                if let Some(this) = claim.0.upgrade() {
+                    this.remove_lost(collection, shards);
+                }
+                drop(claim);
             };
             let task = std::thread::Builder::new().name("thoth-drop".into());
             task.spawn(remove).expect("a thread for the drop task");
