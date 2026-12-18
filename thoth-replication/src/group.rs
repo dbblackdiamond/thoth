@@ -37,8 +37,8 @@ use openraft::type_config::alias::{
     LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
 };
 use openraft::{
-    EmptyNode, EntryPayload, LinearizerOption, OptionalSend, RaftLogReader, RaftNetworkFactory,
-    RaftSnapshotBuilder, ReadPolicy, SnapshotPolicy, StoredMembership,
+    EmptyNode, EntryPayload, LinearizerOption, OptionalSend, RaftLogReader, RaftMetrics,
+    RaftNetworkFactory, RaftSnapshotBuilder, ReadPolicy, SnapshotPolicy, StoredMembership,
 };
 use serde::{Deserialize, Serialize};
 use std::future::{poll_fn, Future};
@@ -369,6 +369,34 @@ impl std::fmt::Display for GetError {
 
 impl std::error::Error for GetError {}
 
+/// Why a hand-over of the Primary Replica's role did not complete ([`Replica::hand_over`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandOverError {
+    /// This Replica is not its Shard's Primary Replica: nothing was handed over.
+    NotPrimaryReplica,
+    /// The Data Replica did not acknowledge a heartbeat sent after the call, in time: down, cut
+    /// off or slow. Nothing was handed over; another Data Replica may take it.
+    Unheard,
+    /// Handed over, and the Data Replica did not take the role in time: the group elects, and
+    /// this Replica may lead again.
+    NotTaken,
+    /// The Replication group stopped on this Replica.
+    Stopped(String),
+}
+
+impl std::fmt::Display for HandOverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPrimaryReplica => f.write_str("not the Shard's Primary Replica"),
+            Self::Unheard => f.write_str("the Data Replica did not answer a heartbeat in time"),
+            Self::NotTaken => f.write_str("the Data Replica did not take the role in time"),
+            Self::Stopped(why) => write!(f, "the Replication group stopped: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for HandOverError {}
+
 /// The entries a state machine has handed its Engine and not yet seen answered, and their
 /// frame bytes.
 #[derive(Debug, Default)]
@@ -612,6 +640,46 @@ impl Replica {
                 }
             }
         }
+    }
+
+    /// Hands this Replica's role of Primary Replica to the Data Replica `to`, and returns once
+    /// this Replica hears that `to` took it, within `within`. The one way to hand the role over
+    /// on purpose (a planned stop, a Data Replica removed): [`Self::step_down`] alone, cut off
+    /// from a majority, hands it to whichever answers.
+    ///
+    /// openraft (0.10.2) starts a restarted Raft with no flushed log id, and a target refuses
+    /// the hand-over until an AppendEntries flushes one, while the Primary Replica sends no
+    /// heartbeat once it hands over (thoth-ng-5eyq.30): so `to` first acknowledges a heartbeat
+    /// sent after this call, whose answer comes once it flushed through the heartbeat's entry.
+    pub async fn hand_over(&self, to: NodeId, within: Duration) -> Result<(), HandOverError> {
+        let deadline = tokio::time::Instant::now() + within;
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        let m = self.raft.metrics().borrow_watched().clone();
+        if m.current_leader != Some(self.id) {
+            return Err(HandOverError::NotPrimaryReplica);
+        }
+        let stopped = |e: openraft::errors::Fatal<Types>| HandOverError::Stopped(e.to_string());
+        let asked = tokio::time::Instant::now();
+        self.raft.trigger().heartbeat().await.map_err(stopped)?;
+        // Sent at `asked` or later: openraft records an acknowledged heartbeat's sending time.
+        let heard = |m: &RaftMetrics<Types>| {
+            let since = asked.elapsed();
+            let acked = m.heartbeat.as_ref().and_then(|h| *h.get(&to)?);
+            acked.is_some_and(|at| openraft::Instant::elapsed(&*at) <= since)
+        };
+        let wait = self.raft.wait(Some(left()));
+        (wait.metrics(heard, "a heartbeat acknowledged").await)
+            .map_err(|_| HandOverError::Unheard)?;
+        self.raft
+            .trigger()
+            .transfer_leader(to)
+            .await
+            .map_err(stopped)?;
+        let term = m.current_term;
+        let taken = |m: &RaftMetrics<Types>| m.current_leader == Some(to) && m.current_term > term;
+        let wait = self.raft.wait(Some(left()));
+        (wait.metrics(taken, "the role taken").await).map_err(|_| HandOverError::NotTaken)?;
+        Ok(())
     }
 
     pub fn raft(&self) -> &Raft {

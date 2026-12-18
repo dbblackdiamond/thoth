@@ -1,0 +1,137 @@
+//! A planned hand-over of the Primary Replica ([`Replica::hand_over`]) to a Data Replica that was
+//! restarted or power-cut (thoth-ng-5eyq.30): it completes within one election timeout, by the
+//! hand-over alone, never by an election the old Primary Replica wins. Each test runs on one
+//! thread in paused time, a function of its seed.
+//!
+//! [`Replica::hand_over`]: thoth_replication::group::Replica::hand_over
+mod common;
+mod harness;
+
+use harness::*;
+use openraft::ServerState;
+use std::time::Duration;
+use thoth_replication::group::{HandOverError, NodeId};
+
+/// The longest election timeout of a Shard's group (`group::config`).
+const ELECTION_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn other(group: &Group, not: NodeId) -> NodeId {
+    group.ids().into_iter().find(|&id| id != not).unwrap()
+}
+
+/// Hands the Primary Replica's role from `from` to `to` and checks that `to` takes it within one
+/// election timeout, in the next Primary term: the hand-over's, not an election's after it.
+async fn hands_over_in_time(group: &Group, from: NodeId, to: NodeId) {
+    let term = group.metrics(from).current_term;
+    let started = tokio::time::Instant::now();
+    let handed = group.replica(from).hand_over(to, ELECTION_TIMEOUT).await;
+    assert_eq!(handed, Ok(()), "Replica {from}: {:?}", group.metrics(from));
+    assert!(
+        started.elapsed() < ELECTION_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(group.metrics(to).state, ServerState::Leader);
+    assert_eq!(group.metrics(to).current_term, term + 1, "one term on");
+    assert_eq!(group.wait_primary(Some(from)).await, to);
+}
+
+/// Restarted, caught up on writes made since, then handed the role.
+#[test]
+fn a_hand_over_to_a_data_replica_restarted_then_caught_up_completes_within_an_election_timeout() {
+    run(async {
+        let mut group = Group::start(Setup::paused(51)).await;
+        let p = group.wait_primary(None).await;
+        let d = other(&group, p);
+        group.write(p, "a", "1").await.unwrap();
+        group.wait_all_applied(p).await;
+        group.stop_member(d).await;
+        group.start_member(d).await;
+        group.write(p, "b", "1").await.unwrap();
+        group.wait_all_applied(p).await;
+        hands_over_in_time(&group, p, d).await;
+        group.write(d, "c", "1").await.unwrap();
+    });
+}
+
+/// Restarted holding every entry, no write since: only heartbeats reach it before the hand-over.
+#[test]
+fn a_hand_over_to_a_data_replica_restarted_holding_every_entry_completes_within_an_election_timeout(
+) {
+    run(async {
+        let mut group = Group::start(Setup::paused(52)).await;
+        let p = group.wait_primary(None).await;
+        let d = other(&group, p);
+        group.write(p, "a", "1").await.unwrap();
+        group.wait_all_applied(p).await;
+        group.stop_member(d).await;
+        group.start_member(d).await;
+        group.wait_all_applied(p).await;
+        // A few heartbeats.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        hands_over_in_time(&group, p, d).await;
+        group.write(d, "c", "1").await.unwrap();
+    });
+}
+
+/// Restarted, then handed the role at once, before any message from the Primary Replica.
+#[test]
+fn a_hand_over_to_a_data_replica_right_after_its_restart_completes_within_an_election_timeout() {
+    run(async {
+        let mut group = Group::start(Setup::paused(54)).await;
+        let p = group.wait_primary(None).await;
+        let d = other(&group, p);
+        group.write(p, "a", "1").await.unwrap();
+        group.wait_all_applied(p).await;
+        group.stop_member(d).await;
+        group.start_member(d).await;
+        hands_over_in_time(&group, p, d).await;
+        group.write(d, "c", "1").await.unwrap();
+    });
+}
+
+/// Power cut, back on, then handed the role at once.
+#[test]
+fn a_hand_over_to_a_data_replica_right_after_a_power_cut_completes_within_an_election_timeout() {
+    run(async {
+        let setup = Setup {
+            power: true,
+            ..Setup::paused(53)
+        };
+        let mut group = Group::start(setup).await;
+        let p = group.wait_primary(None).await;
+        let d = other(&group, p);
+        group.write(p, "a", "1").await.unwrap();
+        group.wait_all_applied(p).await;
+        group.power_cut(d, false).await.unwrap();
+        group.wait_all_applied(p).await;
+        hands_over_in_time(&group, p, d).await;
+        group.write(d, "c", "1").await.unwrap();
+    });
+}
+
+/// A Data Replica that is down is not handed the role: the hand-over says so in time, and this
+/// Replica goes on as the Primary Replica.
+#[test]
+fn a_hand_over_to_a_data_replica_that_is_down_is_refused_in_time_and_the_primary_replica_goes_on() {
+    run(async {
+        let mut group = Group::start(Setup::paused(55)).await;
+        let p = group.wait_primary(None).await;
+        let d = other(&group, p);
+        group.write(p, "a", "1").await.unwrap();
+        group.wait_all_applied(p).await;
+        group.stop_member(d).await;
+        let started = tokio::time::Instant::now();
+        let within = Duration::from_secs(2);
+        let handed = group.replica(p).hand_over(d, within).await;
+        assert_eq!(handed, Err(HandOverError::Unheard));
+        assert!(started.elapsed() <= within + Duration::from_millis(100));
+        group.write(p, "b", "1").await.unwrap();
+        // Only the Primary Replica hands the role over.
+        let o = (group.ids().into_iter())
+            .find(|&id| id != p && id != d)
+            .unwrap();
+        let handed = group.replica(o).hand_over(p, within).await;
+        assert_eq!(handed, Err(HandOverError::NotPrimaryReplica));
+    });
+}
