@@ -365,7 +365,16 @@ pub struct Replica {
     op_id_retention_ms: u64,
     clock: Arc<dyn Clock>,
     applying: Arc<Applying>,
+    /// Raised each time this Replica steps down ([`Self::step_down`]): its pending writes are
+    /// answered then.
+    stepped_down: tokio::sync::watch::Sender<u64>,
 }
+
+/// How long a Primary Replica goes without an answer from a majority of its Data Replicas before
+/// it steps down ([`Replica::step_down`]): the Catalog's group's margin, `QUORUM_LOST_AFTER` in
+/// `thoth-server`, 10 s at a 500 ms heartbeat, scaled to this group's 1 s heartbeat: twenty
+/// heartbeats, five times the longest election timeout ([`config`]).
+pub const QUORUM_LOST_AFTER: Duration = Duration::from_secs(20);
 
 impl Replica {
     /// Starts the Replica `id` of `shard`'s Replication group, its Shard opened with a group
@@ -420,7 +429,69 @@ impl Replica {
             op_id_retention_ms: op_id_retention.as_millis() as u64,
             clock,
             applying,
+            stepped_down: tokio::sync::watch::Sender::new(0),
         })
+    }
+
+    /// Steps this Replica down once it has led for `after` ([`QUORUM_LOST_AFTER`]) without an
+    /// answer from a majority of its Data Replicas, as the Catalog's Leader does (INVARIANTS.md
+    /// RG3, `thoth-server`'s `raft::step_down`): openraft 0.10 never does, and such a Primary
+    /// Replica, its lease run out, refuses new writes yet leaves the ones it proposed waiting
+    /// until it hears of a later Primary term. It hands the role to another Data Replica,
+    /// openraft's one way to stop leading: from then on it takes no write and confirms no Read
+    /// barrier, and its pending writes are answered [`WriteError::Unknown`] at once
+    /// ([`Self::write`]); once an election timeout passes it asks the others (Pre-Vote), leading
+    /// again only once a majority votes for it. A Primary Replica that is its group's only Data
+    /// Replica never steps down. Runs until the group stops; spawn it beside the Replica.
+    pub fn step_down(&self, after: Duration) -> impl Future<Output = ()> + Send + 'static {
+        let (raft, stepped_down) = (self.raft.clone(), self.stepped_down.clone());
+        async move {
+            let mut metrics = raft.metrics();
+            // The term this Replica leads under, since when, and whether it stepped down in it:
+            // openraft reports no majority's answer before the first.
+            let mut led: Option<(u64, tokio::time::Instant, bool)> = None;
+            loop {
+                let to = {
+                    let m = metrics.borrow_watched();
+                    let mut voters = m.membership_config.membership().voter_ids();
+                    let other = voters.find(|v| *v != m.id);
+                    match other.filter(|_| m.current_leader == Some(m.id)) {
+                        None => {
+                            led = None;
+                            None
+                        }
+                        Some(to) => {
+                            if led.is_none_or(|(term, ..)| term != m.current_term) {
+                                led = Some((m.current_term, tokio::time::Instant::now(), false));
+                            }
+                            let (_, since, handed) = led.as_mut().expect("set above");
+                            let acked = m.last_quorum_acked.as_ref();
+                            let quiet = acked.map_or_else(
+                                || since.elapsed(),
+                                |at| openraft::Instant::elapsed(&**at),
+                            );
+                            let due = !*handed && quiet > after;
+                            *handed |= due;
+                            due.then_some(to)
+                        }
+                    }
+                };
+                if let Some(to) = to {
+                    tracing::warn!(?after, "no majority of the Data Replicas answers this Primary Replica: it steps down");
+                    if raft.trigger().transfer_leader(to).await.is_err() {
+                        return;
+                    }
+                    stepped_down.send_modify(|n| *n += 1);
+                }
+                // A heartbeat: a Primary Replica that hears from no one sees its metrics change
+                // no more.
+                let changed =
+                    tokio::time::timeout(Duration::from_millis(1_000), metrics.changed()).await;
+                if let Ok(Err(_)) = changed {
+                    return;
+                }
+            }
+        }
     }
 
     pub fn raft(&self) -> &Raft {
@@ -445,12 +516,9 @@ impl Replica {
     /// answers once the group committed it and this Replica's Engine applied it. A retry under
     /// the same Op id and content, through whichever Replica is then the Primary Replica,
     /// answers the original Seq range, deduplicated, as long as the Op id is inside retention.
-    ///
-    /// shortcut: a Primary Replica cut off from its group answers its pending writes only once
-    /// it hears of a later Primary term (openraft 0.10 leads on, as INVARIANTS.md RG3 says of
-    /// the Catalog's group), so until then only the caller's timeout ends the wait, the write's
-    /// outcome unknown; step down as the Catalog's group does once writes are routed to groups
-    /// between Nodes (thoth-ng-5eyq.6).
+    /// A Primary Replica cut off from its group answers its pending writes
+    /// [`WriteError::Unknown`] once it steps down ([`Self::step_down`]), or once it hears of a
+    /// later Primary term, whichever comes first.
     pub async fn write(
         &self,
         op_id: Vec<u8>,
@@ -486,9 +554,16 @@ impl Replica {
             _budget: budget,
             tx,
         };
+        let mut stepped_down = self.stepped_down.subscribe();
         (self.raft.client_write_ff(proposal, Some(responder)).await)
             .map_err(|e| WriteError::Stopped(e.to_string()))?;
-        let (response, entry) = match answer.await {
+        // Its entry stays with openraft, holding its budget, and may still commit.
+        let answer = match futures_util::future::select(answer, pin!(stepped_down.changed())).await
+        {
+            Either::Left((answer, _)) => answer,
+            Either::Right(_) => return Err(WriteError::Unknown { leader: None }),
+        };
+        let (response, entry) = match answer {
             Ok(Ok(written)) => (written.data, entry_id(&written.log_id)),
             Ok(Err(ClientWriteError::ForwardToLeader(f))) => {
                 return Err(WriteError::NotPrimaryReplica {
