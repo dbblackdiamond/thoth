@@ -288,6 +288,9 @@ fn an_entry_that_fails_to_apply_stops_the_later_ones_on_every_replica_and_is_rep
             let stopped = wait.metrics(|m| m.running_state.is_err(), "stopped").await;
             let why = stopped.unwrap().running_state.unwrap_err().to_string();
             assert!(why.contains("failed to apply"), "{why}");
+            // Its Engine refused the entry itself: kept, for the Server to tell from a disk.
+            let refused = group.replica(id).refused().unwrap_or_default();
+            assert!(refused.contains(&format!(".{bad_index}: ")), "{refused}");
             // Applied through the entry before the failed one, and not one past it.
             let at = group.shard(id).applied().unwrap().entry.unwrap();
             assert_eq!(at.index, bad_index - 1);
@@ -295,6 +298,120 @@ fn an_entry_that_fails_to_apply_stops_the_later_ones_on_every_replica_and_is_rep
             assert_eq!(group.replica(id).applying(), (0, 0));
         }
         assert!(batch_of(&log, "b").is_some() && batch_of(&log, "later").is_none());
+    });
+}
+
+/// Pins why a Replica halted by a refusal stops no Node (RS2): a write through
+/// [`group::Replica::write`] that an Engine of its release would refuse at apply, for the entry
+/// alone, is refused before it is proposed, so within one release no committed entry is. The
+/// group proposes nothing for any of them and goes on serving.
+#[test]
+fn each_refusal_an_engine_decides_from_an_entry_alone_is_refused_before_a_write_is_proposed() {
+    use thoth_engine::log::{AppendError, RESERVED_OP_ID_PREFIX};
+    use thoth_format::limits::{MAX_BATCH_BYTES, MAX_BATCH_RECORDS, MAX_OP_ID_BYTES};
+    use thoth_format::{BatchStart, FormatError, Put};
+    run(async {
+        let group = Group::start(Setup::paused(56)).await;
+        let primary = group.wait_primary(None).await;
+        group.write(primary, "before", "1").await.unwrap();
+        let sized = |pk: &str, bytes: usize| {
+            RecordBody::Put(Put {
+                pk: pk.into(),
+                payload: vec![0; bytes],
+                ..match put(pk, "") {
+                    RecordBody::Put(p) => p,
+                    _ => unreachable!(),
+                }
+            })
+        };
+        let half = sized("half", MAX_BATCH_BYTES / 2 + 1);
+        let reserved = [RESERVED_OP_ID_PREFIX, b"forged"].concat();
+        let start = RecordBody::BatchStart(BatchStart {
+            op_id: b"start".to_vec(),
+            expected_count: 1,
+            payload_hash: [0; 32],
+        });
+        let cases: Vec<(&str, Vec<u8>, Vec<RecordBody>)> = vec![
+            ("empty Op id", vec![], vec![put("a", "1")]),
+            ("reserved Op id", reserved.clone(), vec![put("a", "1")]),
+            (
+                "Op id over its limit",
+                vec![b'o'; MAX_OP_ID_BYTES + 1],
+                vec![put("a", "1")],
+            ),
+            (
+                "records over their limit",
+                b"many".to_vec(),
+                vec![put("a", "1"); MAX_BATCH_RECORDS + 1],
+            ),
+            (
+                "record over its limit",
+                b"big".to_vec(),
+                vec![sized("big", MAX_BATCH_BYTES + 1)],
+            ),
+            (
+                "Batch bytes over their limit",
+                b"bytes".to_vec(),
+                vec![half.clone(), half],
+            ),
+            (
+                "payload not a map",
+                b"payload".to_vec(),
+                vec![sized("p", 3)],
+            ),
+            ("framing", b"framing".to_vec(), vec![start]),
+            (
+                "an engine record",
+                b"marker".to_vec(),
+                vec![RecordBody::PrimaryTermMarker { primary_term: 9 }],
+            ),
+        ];
+        let last = group.metrics(primary).last_log_index;
+        for (what, op_id, mutations) in cases {
+            let written = group.replica(primary).write(op_id, mutations).await;
+            let refused = match written {
+                Err(WriteError::Refused(e)) => e,
+                other => panic!("{what}: {other:?}"),
+            };
+            let expected = match what {
+                "empty Op id" => matches!(refused, AppendError::EmptyOpId),
+                "reserved Op id" => matches!(refused, AppendError::ReservedOpId),
+                "Op id over its limit" => {
+                    matches!(
+                        refused,
+                        AppendError::Refused(FormatError::OpIdTooLarge { .. })
+                    )
+                }
+                "records over their limit" => {
+                    matches!(
+                        refused,
+                        AppendError::Refused(FormatError::BatchTooLarge { .. })
+                    )
+                }
+                "record over its limit" => {
+                    matches!(
+                        refused,
+                        AppendError::Refused(FormatError::RecordTooLarge { .. })
+                    )
+                }
+                "Batch bytes over their limit" => {
+                    matches!(refused, AppendError::BatchBytesTooLarge { .. })
+                }
+                "payload not a map" => matches!(refused, AppendError::Refused(_)),
+                "framing" => matches!(refused, AppendError::NotAMutation),
+                _ => matches!(refused, AppendError::EngineRecord),
+            };
+            assert!(expected, "{what}: {refused:?}");
+            assert_eq!(
+                group.metrics(primary).last_log_index,
+                last,
+                "{what}: proposed"
+            );
+        }
+        group.write(primary, "after", "1").await.unwrap();
+        for id in group.ids() {
+            assert!(group.replica(id).refused().is_none());
+        }
     });
 }
 

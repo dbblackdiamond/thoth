@@ -403,6 +403,8 @@ impl std::error::Error for HandOverError {}
 struct Applying {
     entries: AtomicU64,
     bytes: AtomicU64,
+    /// The committed entry its Engine refused, and why, which stopped the Replica (RS2).
+    refused: OnceLock<String>,
 }
 
 /// A Replica's Engine Shard, once it has one: a Replica brought up from a Shard snapshot has none
@@ -660,7 +662,11 @@ impl Replica {
         }
         let stopped = |e: openraft::errors::Fatal<Types>| HandOverError::Stopped(e.to_string());
         let asked = tokio::time::Instant::now();
-        self.raft.trigger().heartbeat().await.map_err(stopped)?;
+        // Every wait within `within`: a trigger waits while openraft's API channel is full.
+        let triggered = tokio::time::timeout(left(), self.raft.trigger().heartbeat()).await;
+        triggered
+            .map_err(|_| HandOverError::Unheard)?
+            .map_err(stopped)?;
         // Sent at `asked` or later: openraft records an acknowledged heartbeat's sending time.
         let heard = |m: &RaftMetrics<Types>| {
             let since = asked.elapsed();
@@ -670,10 +676,10 @@ impl Replica {
         let wait = self.raft.wait(Some(left()));
         (wait.metrics(heard, "a heartbeat acknowledged").await)
             .map_err(|_| HandOverError::Unheard)?;
-        self.raft
-            .trigger()
-            .transfer_leader(to)
-            .await
+        let trigger = self.raft.trigger();
+        let triggered = tokio::time::timeout(left(), trigger.transfer_leader(to)).await;
+        triggered
+            .map_err(|_| HandOverError::NotTaken)?
             .map_err(stopped)?;
         let term = m.current_term;
         let taken = |m: &RaftMetrics<Types>| m.current_leader == Some(to) && m.current_term > term;
@@ -698,6 +704,14 @@ impl Replica {
         (self.shard.get()).ok_or_else(|| WriteError::NotPrimaryReplica {
             leader: elsewhere(self.id, primary()),
         })
+    }
+
+    /// The committed entry its Engine refused, and why, if one stopped this Replica (RS2): a
+    /// refusal decided from the entry alone, never its storage failing. Within one release no
+    /// entry [`Self::write`] proposes is refused so, as every check runs before it proposes; an
+    /// entry a Replica of another release decodes or limits otherwise may be.
+    pub fn refused(&self) -> Option<&str> {
+        self.applying.refused.get().map(String::as_str)
     }
 
     /// The entries this Replica's state machine has handed its Engine and not yet seen
@@ -1113,6 +1127,28 @@ impl StateMachine {
         }
     }
 
+    /// The error that stops this Replica's application at committed entry `entry`, which its
+    /// Engine failed to apply for `e` (RS2); a refusal of the entry itself, one its Engine
+    /// decides from the entry alone, not its storage failing, is kept ([`Replica::refused`]).
+    fn failed(&self, entry: &LogId, e: &AppendError) -> io::Error {
+        let what = format!("committed entry {entry} failed to apply, and no later one is: {e}");
+        tracing::error!(%entry, error = %e, "Replication group: a committed entry failed to apply");
+        let refusal = matches!(
+            e,
+            AppendError::Refused(_)
+                | AppendError::BatchBytesTooLarge { .. }
+                | AppendError::NotAMutation
+                | AppendError::InvalidVector { .. }
+                | AppendError::EmptyOpId
+                | AppendError::ReservedOpId
+                | AppendError::EngineRecord
+        );
+        if refusal {
+            let _ = self.applying.refused.set(format!("entry {entry}: {e}"));
+        }
+        io::Error::other(what)
+    }
+
     /// Answers `answered`'s entry: an error if it failed to apply, which stops the group's
     /// application on this Replica (RS2).
     fn answer(&self, flight: &mut Flight, answered: Answered) -> io::Result<()> {
@@ -1129,7 +1165,7 @@ impl StateMachine {
                 }
             }
             Err(e) if conflict(&e) => Outcome::OpIdConflict,
-            Err(e) => return Err(failed(&entry.entry, &e)),
+            Err(e) => return Err(self.failed(&entry.entry, &e)),
         };
         if let Some(responder) = entry.responder {
             responder.send(Response {
@@ -1236,7 +1272,7 @@ impl StateMachine {
             };
             let answer = match (&mut answer).now_or_never() {
                 // Refused at once, before the writer: no later entry may reach it.
-                Some(Err(e)) if !conflict(&e) => return Err(failed(&log_id, &e)),
+                Some(Err(e)) if !conflict(&e) => return Err(self.failed(&log_id, &e)),
                 // Answered already: a future that ended is not polled again.
                 Some(answered) => Box::pin(std::future::ready(answered)) as Answer,
                 None => answer,
@@ -1362,12 +1398,6 @@ type Recovered = (Option<MembershipRecord>, Vec<(u64, u64)>);
 
 fn conflict(e: &AppendError) -> bool {
     matches!(e, AppendError::OpIdConflict)
-}
-
-fn failed(entry: &LogId, e: &AppendError) -> io::Error {
-    let what = format!("committed entry {entry} failed to apply, and no later one is: {e}");
-    tracing::error!(%entry, error = %e, "Replication group: a committed entry failed to apply");
-    io::Error::other(what)
 }
 
 /// Runs `future` to its end on this thread.

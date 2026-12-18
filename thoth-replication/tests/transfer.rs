@@ -135,3 +135,46 @@ fn a_hand_over_to_a_data_replica_that_is_down_is_refused_in_time_and_the_primary
         assert_eq!(handed, Err(HandOverError::NotPrimaryReplica));
     });
 }
+
+/// A hand-over returns within its bound though its Raft takes no call: openraft's API channel
+/// full, the Raft's core stuck (held here on a thread of the runtime, as on a disk that hangs),
+/// where each trigger waits for room. A planned stop waits for nothing longer. On a group's
+/// threads: a core held on the one thread of a paused test would hold the test too.
+#[test]
+fn a_hand_over_returns_within_its_bound_though_its_raft_takes_no_call() {
+    run_threaded(async {
+        let mut setup = Setup::threaded(57);
+        let config = (*setup.config).clone();
+        setup.config = std::sync::Arc::new(openraft::Config {
+            api_channel_size: Some(2),
+            ..config
+        });
+        let group = Group::start(setup).await;
+        let p = group.wait_primary(None).await;
+        let d = other(&group, p);
+        group.write(p, "a", "1").await.unwrap();
+        group.wait_all_applied(p).await;
+        let raft = group.replica(p).raft();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        raft.external_request(move |_| {
+            let _ = held.recv();
+        })
+        .await
+        .unwrap();
+        let full = Duration::from_millis(100);
+        while tokio::time::timeout(full, raft.trigger().heartbeat())
+            .await
+            .is_ok()
+        {}
+        let started = std::time::Instant::now();
+        let within = Duration::from_secs(1);
+        let handing = group.replica(p).hand_over(d, within);
+        let handed = tokio::time::timeout(within * 10, handing).await;
+        release.send(()).unwrap();
+        assert_eq!(handed, Ok(Err(HandOverError::Unheard)));
+        assert!(started.elapsed() < within * 2, "{:?}", started.elapsed());
+        // Its core goes on once it is let go.
+        let p = group.wait_primary(None).await;
+        group.write(p, "b", "1").await.unwrap();
+    });
+}
