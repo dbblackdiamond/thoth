@@ -303,12 +303,13 @@ impl Coordinator {
     /// Replica that refuses it names the Primary Replica it knows, which the op is sent to at
     /// once, or none, and the op goes to the next Data Replica after a pause; so does one not
     /// reached, one that does not answer within half the time left before nine tenths of the
-    /// request deadline (so that one silent leaves time to ask another), and one whose Catalog
-    /// does not place the Shard yet, which names its version, waited for if this Node's is
-    /// behind it. The pauses grow from 10 ms to half a second, until nine tenths of the request
-    /// deadline from `start`, past the ingest wait that [`Coordinator::served`] holds a call
-    /// for: an election takes up to the group's election timeout, as a Move's hand-over does;
-    /// then [`ApiError::NoPrimaryReplica`]. A write not answered, or refused with its outcome
+    /// request deadline (so that one silent leaves time to ask another), one whose Shard failed
+    /// there, and one whose Catalog does not place the Shard yet, which names its version,
+    /// waited for if this Node's is behind it; this Node's own Shard failed stops this Node
+    /// ([`Coordinator::failed`]). The pauses grow from 10 ms to half a second, until nine
+    /// tenths of the request deadline from `start`, past the ingest wait that
+    /// [`Coordinator::served`] holds a call for: an election takes up to the group's election
+    /// timeout, as a Move's hand-over does; then [`ApiError::NoPrimaryReplica`]. A write not answered, or refused with its outcome
     /// unknown, is sent again under its Op id, which deduplicates it.
     ///
     /// [`Groups::route`]: crate::groups::Groups::route
@@ -350,8 +351,13 @@ impl Coordinator {
                         continue;
                     }
                 }
-                // Not reached, not answering, or its Replica is not open there.
-                Err(ApiError::ShardUnavailable | ApiError::Deadline) => {
+                // Failed here: this Node stops ([`Coordinator::failed`]).
+                Err(e @ ApiError::ShardFailed(_)) if to == here => {
+                    return Err(self.failed(c, at, e))
+                }
+                // Not reached, not answering, its Replica not open there, or failed there,
+                // which stops that Node, and the group elects among the others.
+                Err(ApiError::ShardUnavailable | ApiError::Deadline | ApiError::ShardFailed(_)) => {
                     self.groups.refused(identity, replicas, (to, 0), None)
                 }
                 // Its Catalog is behind this one's, or this one's behind it.

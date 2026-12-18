@@ -21,7 +21,7 @@ use thoth_engine::log::ShardIdentity;
 use thoth_engine::vector::kmeans::Rng;
 use thoth_server::catalog::{Catalog, CodebookVersion, Collection};
 use thoth_server::config::Config;
-use thoth_server::coordinator::{ApiError, Coordinator};
+use thoth_server::coordinator::{ApiError, Coordinator, Stop};
 use thoth_server::shard_ops::Clauses;
 use thoth_server::shard_service::{ShardClient, ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
@@ -185,6 +185,17 @@ fn led(nodes: &[Node], identity: ShardIdentity) -> usize {
             "no Primary Replica"
         );
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Makes `nodes[k]` the Primary Replica of Shard `identity`, by a hand-over if it is not.
+fn hand_to(nodes: &[Node], k: usize, identity: ShardIdentity) {
+    let p = led(nodes, identity);
+    if p != k {
+        let replica = replica_on(&nodes[p], identity);
+        let to = nodes[k].id().as_u128();
+        let handed = runtime().block_on(replica.hand_over(to, Duration::from_secs(10)));
+        assert_eq!(handed, Ok(()));
     }
 }
 
@@ -815,6 +826,8 @@ struct HeldFs {
     released: Condvar,
     /// The files and directories whose syncs waited.
     waited: Mutex<Vec<PathBuf>>,
+    /// The directory under which every sync fails, as a disk that fails.
+    failing: Mutex<Option<PathBuf>>,
 }
 
 impl HeldFs {
@@ -827,9 +840,16 @@ impl HeldFs {
         self.released.notify_all();
     }
 
-    /// Waits while `path` is under the held directory.
-    fn sync(&self, path: &Path) {
+    fn fail(&self, dir: PathBuf) {
+        *self.failing.lock().unwrap() = Some(dir);
+    }
+
+    /// Waits while `path` is under the held directory; fails under the failing one.
+    fn sync(&self, path: &Path) -> Result<(), FsError> {
         let under = |held: &Option<PathBuf>| held.as_ref().is_some_and(|d| path.starts_with(d));
+        if under(&self.failing.lock().unwrap()) {
+            return Err(FsError::Io(std::io::Error::other("the disk failed")));
+        }
         let mut held = self.held.lock().unwrap();
         if under(&held) {
             self.waited.lock().unwrap().push(path.to_owned());
@@ -837,6 +857,7 @@ impl HeldFs {
         while under(&held) {
             held = self.released.wait(held).unwrap();
         }
+        Ok(())
     }
 }
 
@@ -880,7 +901,7 @@ impl Fs for Held {
         RealFs.create_dir_all(path)
     }
     fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
-        self.0.sync(dir);
+        self.0.sync(dir)?;
         RealFs.sync_dir(dir)
     }
 }
@@ -902,11 +923,11 @@ impl FsFile for HeldFile {
         self.file.set_len(len)
     }
     fn sync_data(&self) -> Result<(), FsError> {
-        self.fs.sync(&self.path);
+        self.fs.sync(&self.path)?;
         self.file.sync_data()
     }
     fn sync_all(&self) -> Result<(), FsError> {
-        self.fs.sync(&self.path);
+        self.fs.sync(&self.path)?;
         self.file.sync_all()
     }
 }
@@ -1196,34 +1217,176 @@ impl Fs for NoWal {
     }
 }
 
-#[test]
-fn a_node_whose_replica_did_not_open_sends_its_writes_and_gets_to_the_other_data_replicas() {
+/// Node `node`'s `/readyz`: its status and body.
+fn readyz(node: &Node) -> (StatusCode, Value) {
+    let started = thoth_server::admin::Started::default();
+    let _ = started.set(Arc::clone(&node.coordinator));
+    let telemetry = thoth_engine::telemetry::Telemetry::new();
+    let admin = thoth_server::admin::router(started, telemetry);
+    runtime().block_on(call(&admin, "GET", "/readyz", ""))
+}
+
+/// The Shard's Primary Replica's Node, of three holding a Collection of one Shard written
+/// `writes` times, is stopped, `damage` done to its Replication WAL directory, and restarted
+/// on `fs`: its Replica does not start, saying `cause`. The Node lists the Shard not open, is
+/// not ready and refuses calls; it neither stands for election nor initializes a group, though
+/// it initialized this one; the two others go on serving.
+fn refused_at_its_restart(writes: u64, damage: fn(&Path), fs: Arc<dyn Fs>, cause: &str) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let deadline = Duration::from_secs(30);
     let mut nodes = cluster(&network, &dirs, deadline);
     create(&nodes[0], &decl("replicated", 1, 3));
-    let identity = same(&nodes)
-        .collection(1, "replicated")
-        .unwrap()
-        .identity(0);
-    // A Data Replica's Node restarts, and its Replica does not open.
-    let k = (led(&nodes, identity) + 1) % 3;
-    let stopped = nodes.remove(k);
-    network.stop(&stopped.id().to_string());
-    stop(stopped);
-    let fs = Arc::new(NoWal::default());
-    let restarted = up(fs.clone(), &node_config(dirs[k].path(), deadline), &network);
-    until(
-        Duration::from_secs(60),
-        "its Replica was not opened",
-        || fs.refused.load(Ordering::SeqCst) >= 1,
-    );
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    // With no write, the Data Replica that initialized the group.
+    let k = led(&nodes, c.identity(0));
     runtime().block_on(async {
-        for i in 0..10 {
-            let (status, written) = put(&restarted, "replicated", i, "").await;
+        for i in 0..writes {
+            assert_eq!(put(&nodes[k], "replicated", i, "").await.0, StatusCode::OK);
+        }
+    });
+    let down = nodes.remove(k);
+    network.stop(&down.id().to_string());
+    stop(down);
+    // The two others elect, and serve.
+    runtime().block_on(async {
+        let put = || put(&nodes[0], "replicated", 100, "");
+        assert_eq!(
+            until_ok(Duration::from_secs(60), put).await.0,
+            StatusCode::OK
+        );
+    });
+    let wal = (dirs[k].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1")
+        .join("wal");
+    damage(&wal);
+    // From now on, any vote or Pre-Vote is the restarted Node's.
+    let votes = Arc::new(AtomicU64::new(0));
+    for node in &nodes {
+        let counted = Arc::clone(&votes);
+        wrap(&network, node.id(), move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                if matches!(group_message(&request).as_deref(), Some("Vote" | "PreVote")) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                handler(request)
+            })
+        });
+    }
+    let back = up(fs, &node_config(dirs[k].path(), deadline), &network);
+    until(Duration::from_secs(60), "the Shard is not listed", || {
+        !back.coordinator.not_open().is_empty()
+    });
+    let listed = back.coordinator.not_open();
+    assert_eq!(
+        (listed.len(), listed[0].collection_id),
+        (1, c.id),
+        "{listed:?}"
+    );
+    assert_eq!(listed[0].collection, "replicated");
+    assert!(listed[0].cause.contains(cause), "{listed:?}");
+    let (status, ready) = readyz(&back);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+    assert_eq!(ready["ready"], json!(false), "{ready}");
+    // Longer than an election timeout.
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(back.coordinator.groups().running_replicas().is_empty());
+    assert_eq!(votes.load(Ordering::SeqCst), 0);
+    runtime().block_on(async {
+        for i in 0..5 {
+            let node = &nodes[i as usize % 2];
+            let (status, written) = put(node, "replicated", i, "").await;
             assert_eq!(status, StatusCode::OK, "{written}");
-            let (status, got) = get(&restarted, "replicated", i).await;
+            let (status, got) = get(&nodes[1 - i as usize % 2], "replicated", i).await;
+            assert_eq!(status, StatusCode::OK, "{got}");
+        }
+        let (status, refused) = put(&back, "replicated", 9, "").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    });
+}
+
+#[test]
+fn a_replica_whose_replication_wal_was_removed_while_its_node_was_down_does_not_start() {
+    let removed: fn(&Path) = |wal| std::fs::remove_dir_all(wal).unwrap();
+    let cause = "its Replication WAL is missing";
+    refused_at_its_restart(0, removed, Arc::new(RealFs), cause);
+}
+
+#[test]
+fn a_replica_whose_replication_wal_lost_entries_its_engine_applied_does_not_start() {
+    // The last record, the last write's entry, torn.
+    let torn: fn(&Path) = |wal| {
+        let mut segments: Vec<_> = (std::fs::read_dir(wal).unwrap())
+            .map(|e| e.unwrap().path())
+            .collect();
+        segments.sort();
+        let segment = segments.last().unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(segment);
+        let len = std::fs::metadata(segment).unwrap().len();
+        file.unwrap().set_len(len - 1).unwrap();
+    };
+    // Refused by the Replica ("does not serve") or, first, by openraft, which would rebuild a
+    // Replication checkpoint over the hole and finds Shard snapshots not built (thoth-ng-5eyq.8).
+    refused_at_its_restart(5, torn, Arc::new(RealFs), "");
+}
+
+#[test]
+fn a_replica_whose_replication_wal_does_not_open_does_not_start() {
+    let fs = Arc::new(NoWal::default());
+    refused_at_its_restart(2, |_| (), fs.clone(), "no Replication WAL here");
+    assert!(fs.refused.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn a_shard_whose_replica_s_disk_fails_stops_its_node_and_its_group_elects_among_the_others() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let disk = Arc::new(HeldFs::default());
+    let fs = Arc::clone(&disk);
+    let nodes = cluster_on(&network, &configs, move |i| match i {
+        2 => Arc::new(Held(Arc::clone(&fs))),
+        _ => Arc::new(RealFs),
+    });
+    create(&nodes[0], &decl("failing", 1, 3));
+    let c = same(&nodes).collection(1, "failing").unwrap().clone();
+    let identity = c.identity(0);
+    runtime().block_on(async {
+        assert_eq!(put(&nodes[0], "failing", 0, "").await.0, StatusCode::OK);
+    });
+    // Node 2 holds the Primary Replica, and its disk fails.
+    hand_to(&nodes, 2, identity);
+    let shard = (dirs[2].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1");
+    disk.fail(shard);
+    // Writes through Node 0 find the Shard failed on Node 2, which stops as a Node whose Shard
+    // of one copy failed does; each is answered by the Primary Replica the others elect.
+    let start = Instant::now();
+    let mut i = 1;
+    while nodes[2].coordinator.stopping().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(60), "Node 2 serves");
+        runtime().block_on(async {
+            let (status, written) = put(&nodes[0], "failing", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        });
+        i += 1;
+    }
+    assert_eq!(nodes[2].coordinator.stopping(), Some(Stop::ShardFailed));
+    let listed = nodes[2].coordinator.not_open();
+    assert_eq!(
+        (listed.len(), listed[0].collection_id),
+        (1, c.id),
+        "{listed:?}"
+    );
+    assert_eq!(readyz(&nodes[2]).0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(led(&nodes[..2], identity) < 2);
+    runtime().block_on(async {
+        for j in 0..i {
+            let (status, got) = get(&nodes[1], "failing", j).await;
             assert_eq!(status, StatusCode::OK, "{got}");
         }
     });
@@ -2129,13 +2292,7 @@ fn a_node_cut_off_during_a_drop_stops_its_replica_off_its_catalog_changes_and_re
         assert_eq!(put(&nodes[0], "held", 0, "").await.0, StatusCode::OK);
     });
     // Node 2 holds the Primary Replica, and its disk stops syncing while writes go to it.
-    let p = led(&nodes, identity);
-    if p != 2 {
-        let replica = replica_on(&nodes[p], identity);
-        let to = nodes[2].id().as_u128();
-        let handed = runtime().block_on(replica.hand_over(to, Duration::from_secs(10)));
-        assert_eq!(handed, Ok(()));
-    }
+    hand_to(&nodes, 2, identity);
     let shard = (dirs[2].path().join("collections"))
         .join(c.id.to_string())
         .join("shard-1");
@@ -2195,4 +2352,156 @@ fn a_node_cut_off_during_a_drop_stops_its_replica_off_its_catalog_changes_and_re
     for dir in &dirs {
         nothing_left(dir.path(), c.id, 1, "after the drop");
     }
+}
+
+/// Stops `node` as a SIGTERM does, once its calls drained: it stops serving, closes, which hands
+/// each Primary Replica it holds to another Data Replica first, then leaves the network. How
+/// long its close took.
+fn planned_stop(network: &InMemoryNetwork, node: Node) -> Duration {
+    node.coordinator.stop(Stop::Terminated);
+    let start = Instant::now();
+    node.coordinator.close();
+    let closed = start.elapsed();
+    network.stop(&node.id().to_string());
+    stop(node);
+    closed
+}
+
+/// The shortest and longest election timeouts of a Shard's group (`group::config`).
+const ELECTION_TIMEOUT_MIN: Duration = Duration::from_secs(3);
+const ELECTION_TIMEOUT_MAX: Duration = Duration::from_secs(4);
+
+/// Waits until `node`, restarted, is ready, and its Replica of each Shard of `c` hears from a
+/// Primary Replica and applied what it had applied when the wait began.
+fn caught_up(nodes: &[&Node], node: &Node, c: &thoth_server::catalog::Collection) {
+    until(Duration::from_secs(60), "not ready", || {
+        readyz(node).0 == StatusCode::OK
+    });
+    for at in 0..c.shards.len() {
+        let identity = c.identity(at);
+        let applied = |n: &Node| {
+            let m = replica_on(n, identity)
+                .raft()
+                .metrics()
+                .borrow_watched()
+                .clone();
+            (m.current_leader, m.last_applied.map_or(0, |l| l.index))
+        };
+        let target = (nodes.iter()).map(|n| applied(n).1).max().unwrap_or(0);
+        until(Duration::from_secs(60), "not caught up", || {
+            let (leader, index) = applied(node);
+            leader.is_some() && index >= target
+        });
+    }
+}
+
+#[test]
+fn three_nodes_restarted_one_after_another_by_a_planned_stop_fail_no_write_or_get() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let mut nodes = cluster(&network, &dirs, deadline);
+    create(&nodes[0], &decl("rolling", 2, 3));
+    let c = same(&nodes).collection(1, "rolling").unwrap().clone();
+    // The Nodes up, by id. A call holds the read side, so a Node leaves once the calls through
+    // it drained, as a SIGTERM's drain and a load balancer that skips a Node not ready see to.
+    let routers = (nodes.iter()).map(|n| (n.id(), n.api.clone())).collect();
+    let serving = Arc::new(tokio::sync::RwLock::new(routers));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A client writes, then gets what it wrote through another Node, one call after another.
+    let client = std::thread::spawn({
+        let (serving, done) = (Arc::clone(&serving), Arc::clone(&done));
+        move || {
+            let serving: Arc<tokio::sync::RwLock<Vec<(Uuid, Router)>>> = serving;
+            let (mut i, mut longest, mut failed) = (0u64, [Duration::ZERO; 2], Vec::new());
+            runtime().block_on(async {
+                while !done.load(Ordering::SeqCst) {
+                    let routers = serving.read().await;
+                    let (path, body) = (path("rolling", &format!("pk-{i}")), doc(i).to_string());
+                    let op = format!("op-{i}");
+                    let write = &routers[i as usize % routers.len()].1;
+                    let at = Instant::now();
+                    let put = call_with(write, "PUT", &path, &[("Op-Id", &op)], &body).await;
+                    longest[0] = longest[0].max(at.elapsed());
+                    if put.0 != StatusCode::OK {
+                        failed.push(format!("put {i}: {} {}", put.0, put.1));
+                    }
+                    let read = &routers[(i as usize + 1) % routers.len()].1;
+                    let at = Instant::now();
+                    let (status, got) = call(read, "GET", &path, "").await;
+                    longest[1] = longest[1].max(at.elapsed());
+                    if (status, &got["fields"]) != (StatusCode::OK, &doc(i)["fields"]) {
+                        failed.push(format!("get {i}: {status} {got}"));
+                    }
+                    drop(routers);
+                    i += 1;
+                }
+            });
+            (i, longest, failed)
+        }
+    });
+    for (k, dir) in dirs.iter().enumerate() {
+        std::thread::sleep(Duration::from_secs(1));
+        // Node k holds each Shard's Primary Replica, so its stop has every one to hand over.
+        for at in 0..c.shards.len() {
+            hand_to(&nodes, k, c.identity(at));
+        }
+        let leaving = nodes.remove(k);
+        serving.blocking_write().retain(|(n, _)| *n != leaving.id());
+        let closed = planned_stop(&network, leaving);
+        eprintln!("Node {k} closed in {closed:?}");
+        // Down as long as a real restart, at least an election timeout: a former Primary
+        // Replica back sooner takes its role back at once (openraft restores it), which would
+        // hide what a stop that hands nothing over costs.
+        std::thread::sleep(ELECTION_TIMEOUT_MAX);
+        let back = up(
+            Arc::new(RealFs),
+            &node_config(dir.path(), deadline),
+            &network,
+        );
+        caught_up(&nodes.iter().collect::<Vec<_>>(), &back, &c);
+        serving.blocking_write().push((back.id(), back.api.clone()));
+        nodes.insert(k, back);
+    }
+    done.store(true, Ordering::SeqCst);
+    let (writes, [put, get], failed) = client.join().unwrap();
+    eprintln!(
+        "{writes} writes and gets through three planned restarts: the longest write took \
+         {put:?}, the longest get {get:?}, beside an election timeout of 3 to 4 s"
+    );
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert!(put.max(get) < ELECTION_TIMEOUT_MIN, "{put:?} {get:?}");
+}
+
+#[test]
+fn a_planned_stop_whose_hand_over_no_data_replica_answers_stops_all_the_same_in_its_bound() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let identity = same(&nodes)
+        .collection(1, "replicated")
+        .unwrap()
+        .identity(0);
+    runtime().block_on(async {
+        assert_eq!(put(&nodes[0], "replicated", 0, "").await.0, StatusCode::OK);
+    });
+    // The Primary Replica's Node is cut off from the others, then stopped as planned: no Data
+    // Replica answers its hand-over, each tried for 2 s, and it stops all the same.
+    let p = led(&nodes, identity);
+    let cut_off = nodes.remove(p);
+    for node in &nodes {
+        network.partition(&cut_off.id().to_string(), &node.id().to_string());
+    }
+    let closed = planned_stop(&network, cut_off);
+    assert!(closed < Duration::from_secs(10), "{closed:?}");
+    network.heal();
+    // The others elect and serve.
+    runtime().block_on(async {
+        let put = || put(&nodes[0], "replicated", 1, "");
+        assert_eq!(
+            until_ok(Duration::from_secs(60), put).await.0,
+            StatusCode::OK
+        );
+    });
 }

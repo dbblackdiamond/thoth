@@ -384,7 +384,8 @@ pub struct Coordinator {
     /// Tests only (`server.shard_ops_through_transport`): the shard ops go to this Server's own
     /// Shards through an in-memory network, rather than being called.
     remote: Option<(ShardClient, Arc<InMemoryNetwork>)>,
-    not_open: Mutex<Vec<NotOpen>>,
+    /// Shared with the groups, which list a Replica that does not start.
+    not_open: Arc<Mutex<Vec<NotOpen>>>,
     /// Held across a catalog change and its reconcile, and across each reconcile.
     changes: Mutex<()>,
     /// The `dropping` Collections whose drop task started on this Node since its start: each
@@ -611,12 +612,14 @@ impl Coordinator {
         let turns = config.engine.cpu.searching_cores();
         let searches_per_node = (config.server.searches_per_search_turn * turns) as usize;
         let hosts = Arc::<Mutex<_>>::default();
+        let not_open = Arc::<Mutex<_>>::default();
         let groups = Arc::new(Groups::new(
             catalog.id(),
             Arc::clone(&fs),
             Arc::clone(&transport),
             Arc::downgrade(&catalog),
             &config.engine,
+            Arc::clone(&not_open),
         ));
         let service = Arc::new(ShardService {
             hosts: Arc::clone(&hosts),
@@ -652,7 +655,7 @@ impl Coordinator {
             service,
             groups,
             remote,
-            not_open: Mutex::default(),
+            not_open,
             changes: Mutex::default(),
             drops: Mutex::default(),
             codebooks: Mutex::default(),
@@ -1125,8 +1128,10 @@ impl Coordinator {
         tenant == self.server.tenant.name
     }
 
-    /// Stops serving: readiness fails from now on and [`Coordinator::stopped`] resolves.
+    /// Stops serving: readiness fails from now on and [`Coordinator::stopped`] resolves; each
+    /// Primary Replica here is handed to another Data Replica meanwhile ([`Groups::leave_all`]).
     pub fn stop(&self, why: Stop) {
+        self.groups.leave_all();
         // A failure outranks a clean stop: the exit status must say what failed.
         self.stop.send_modify(|stop| {
             if matches!(stop, None | Some(Stop::Terminated)) {
@@ -1262,11 +1267,15 @@ impl Coordinator {
             let opened = match &fields {
                 Err(cause) => Err(cause.clone()),
                 Ok((_, ids)) => self.make_way(c, range, identity).and_then(|()| {
+                    let root = self.shard_root(c.id, range.shard_id);
+                    if range.replicated() {
+                        crate::groups::wal_dir(&*self.fs, &root)?;
+                    }
                     ShardHost::open(
                         &self.engine,
                         &self.engine_config,
                         Arc::clone(&self.fs),
-                        &self.shard_root(c.id, range.shard_id),
+                        &root,
                         (identity, range.replicated()),
                         (ids, c.definitions(ids), &c.active),
                     )

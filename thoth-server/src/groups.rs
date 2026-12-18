@@ -9,7 +9,7 @@
 //! timeout asks first, so healed it rejoins without deposing the Primary Replica) and
 //! `transfer_leader` (a planned hand-over, and a step-down, cost no election timeout).
 use crate::catalog::{Catalog, CatalogStore, Collection};
-use crate::coordinator::ApiError;
+use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
 use crate::shard_ops::Clauses;
 use crate::transport::{Handler, Transport};
@@ -31,7 +31,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -40,7 +40,8 @@ use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Shard, ShardIdentity};
 use thoth_replication::group::{
-    self, Budget, GetError, NodeId, Options, Raft, Replica, Types, WriteError, QUORUM_LOST_AFTER,
+    self, Budget, GetError, HandOverError, NodeId, Options, Raft, Replica, Types, WriteError,
+    QUORUM_LOST_AFTER,
 };
 use thoth_replication::snapshot::{Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
@@ -283,6 +284,10 @@ pub struct Groups {
     budget: Budget,
     op_id_retention: Duration,
     members: Arc<Mutex<HashMap<ShardIdentity, Member>>>,
+    /// The Coordinator's Shards not open: a Replica that does not start is listed there.
+    not_open: Arc<Mutex<Vec<NotOpen>>>,
+    /// The hand-overs of this Node's planned stop, once begun ([`Self::leave_all`]).
+    leaving: Mutex<Option<tokio::task::JoinHandle<Vec<()>>>>,
     /// Numbers each start, so that an open a stop overtook knows it.
     starts: AtomicU64,
     /// Each Shard's open and stop, one at a time: an open waits for the open and the stop
@@ -298,6 +303,54 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Lists Shard `identity` in `list`, the Shards not open, for `why`, its Collection named as
+/// `catalog` holds it: its Replica did not start.
+fn not_open(
+    list: &Mutex<Vec<NotOpen>>,
+    catalog: &Weak<CatalogStore>,
+    identity: ShardIdentity,
+    why: String,
+) {
+    crate::host::shard_open_gauge(identity).set(0.0);
+    let catalog = catalog.upgrade().map(|c| c.snapshot());
+    let located = catalog
+        .as_deref()
+        .and_then(|c| crate::coordinator::locate(c, identity));
+    lock(list).push(NotOpen {
+        collection: located.map(|(c, _)| c.name.clone()).unwrap_or_default(),
+        collection_id: Uuid::from_u128(identity.collection_id),
+        shard: identity.shard_id,
+        cause: why,
+    });
+}
+
+/// The Replication WAL directory of the replicated Shard whose directory is `root`, made, and
+/// made durable, before its Engine Shard first opens there (`docs`): so one whose Engine Shard
+/// opened before and whose Replication WAL is gone lost it, while the Node was down, and with
+/// it what its Replica voted and acknowledged. Such a Replica does not start, never voting or
+/// initializing a group again from nothing: refused, saying why.
+pub(crate) fn wal_dir(fs: &dyn Fs, root: &Path) -> Result<PathBuf, String> {
+    let wal = root.join("wal");
+    if wal.is_dir() {
+        return Ok(wal);
+    }
+    if root.join("docs").exists() {
+        return Err(format!(
+            "its Replication WAL is missing ({}): its Replica does not start, as it may have \
+             voted or acknowledged entries it no longer holds",
+            wal.display()
+        ));
+    }
+    let made = (fs.create_dir_all(&wal)).and_then(|()| {
+        // Each directory made, durable in its parent, up to `collections`.
+        root.ancestors()
+            .take(3)
+            .try_for_each(|dir| fs.sync_dir(dir))
+    });
+    made.map_err(|e| format!("making its Replication WAL: {e}"))?;
+    Ok(wal)
+}
+
 /// How long a search's check that a Replica is its Shard's Primary Replica waits for a majority
 /// to confirm it once its lease has run out ([`leading`]).
 const LEADING_WAIT: Duration = Duration::from_secs(1);
@@ -309,13 +362,14 @@ pub(crate) const GET_WITHIN: Duration = Duration::from_secs(2);
 impl Groups {
     /// The groups of the Node `node`, reaching the others through `transport` at the addresses
     /// its Catalog `catalog` records, their files through `fs`, their ingest budget and Op id
-    /// retention from `config`.
+    /// retention from `config`; a Replica that does not start is listed in `not_open`.
     pub fn new(
         node: Uuid,
         fs: Arc<dyn Fs>,
         transport: Arc<dyn Transport>,
         catalog: Weak<CatalogStore>,
         config: &EngineConfig,
+        not_open: Arc<Mutex<Vec<NotOpen>>>,
     ) -> Self {
         Self {
             node,
@@ -326,6 +380,8 @@ impl Groups {
             budget: Budget::of(config),
             op_id_retention: config.log.op_id_retention,
             members: Arc::default(),
+            not_open,
+            leaving: Mutex::default(),
             starts: AtomicU64::new(0),
             gates: Mutex::default(),
             routes: Mutex::default(),
@@ -359,7 +415,9 @@ impl Groups {
     /// unless it runs or is starting already. Returns at once: the Replica opens on the groups'
     /// runtime, and the group is initialized there with `voters` if this Node is the one of them
     /// that [`initializes`] it and the Replica holds no group yet. A Replica that does not open
-    /// is logged and refuses its Shard's ops, saying why.
+    /// is logged and listed among the Shards not open, so its Node is not ready and serves no
+    /// call until it is restarted, as for a Shard that did not open; it refuses its Shard's ops
+    /// from other Nodes, which ask the next Data Replica.
     pub fn start(
         &self,
         identity: ShardIdentity,
@@ -385,6 +443,7 @@ impl Groups {
                 let why = format!("its runtime did not start: {e}");
                 tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
                 lock(&self.members).insert(identity, Member::Failed);
+                not_open(&self.not_open, &self.catalog, identity, why);
                 return;
             }
         };
@@ -405,6 +464,7 @@ impl Groups {
             clock: Arc::new(SystemClock),
         };
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
+        let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
         let open = async move {
             let opened = tokio::task::spawn_blocking(move || {
                 LogStore::open(fs, &wal, &syncer, SEGMENT_BYTES)
@@ -446,6 +506,7 @@ impl Groups {
                         }
                         Err(why) => {
                             tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
+                            not_open(&listed, &catalog, identity, why);
                             Member::Failed
                         }
                     };
@@ -471,10 +532,7 @@ impl Groups {
                 term: 0,
             }),
             // Unavailable here, as one not reached: the routing Node asks the next Data
-            // Replica. Why it did not open was logged then.
-            //
-            // shortcut: a Replica that did not open stays so, its Node still ready; open it
-            // again, or list it among the Shards not open (thoth-ng-5eyq.18).
+            // Replica. One that did not open is listed among the Shards not open ([`Self::start`]).
             Some(Member::Failed) | None => Err(ApiError::ShardUnavailable),
         }
     }
@@ -606,8 +664,35 @@ impl Groups {
         }
     }
 
-    /// Stops every Replica here ([`Self::stop`]).
+    /// Begins this Node's planned stop, once: each Replica here stops standing for election,
+    /// and each Primary Replica here hands its role to another Data Replica ([`leave`]), all at
+    /// once on the groups' runtime, so no group waits out an election timeout. Returns at once:
+    /// called as the Node stops serving, the hand-overs run while its calls in flight drain.
+    pub fn leave_all(&self) {
+        let Some(running) = self.running.get() else {
+            return;
+        };
+        let mut leaving = lock(&self.leaving);
+        if leaving.is_none() {
+            let replicas = self.running_replicas().into_iter();
+            let all = futures_util::future::join_all(replicas.map(|(i, r)| leave(i, r)));
+            *leaving = Some(running.runtime.spawn(all));
+        }
+    }
+
+    /// Stops every Replica here ([`Self::stop`]) once the hand-overs of the planned stop
+    /// ([`Self::leave_all`]), begun now if not yet, ended: each within [`HAND_OVER_WITHIN`] for
+    /// each Data Replica it tries, past which its Replica stops all the same and its group
+    /// elects. Blocking.
     pub fn stop_all(&self) {
+        self.leave_all();
+        let leaving = lock(&self.leaving).take();
+        if let (Some(running), Some(leaving)) = (self.running.get(), leaving) {
+            // Waiting on a runtime may not happen on an async thread: on a thread of its own.
+            std::thread::scope(|s| {
+                s.spawn(|| running.runtime.block_on(leaving));
+            });
+        }
         let identities: Vec<_> = lock(&self.members).keys().copied().collect();
         for identity in identities {
             self.stop(identity);
@@ -654,6 +739,47 @@ impl Drop for Groups {
     }
 }
 
+/// How long a planned stop waits for each Data Replica it hands a Primary Replica's role to
+/// ([`leave`]): two heartbeat intervals, where a healthy hand-over takes a few round trips.
+const HAND_OVER_WITHIN: Duration = Duration::from_secs(2);
+
+/// Takes `replica`, of Shard `identity`, out of its group's elections, as its Node stops, and
+/// if it is the Primary Replica hands its role to another Data Replica, the most caught up
+/// first, the next if one does not answer in time ([`Replica::hand_over`]). Within
+/// [`HAND_OVER_WITHIN`] for each; a hand-over that does not complete is logged, and the Replica
+/// stops all the same.
+async fn leave(identity: ShardIdentity, replica: Arc<Replica>) {
+    let raft = replica.raft();
+    // Taken back, the role would cost its group an election once this Replica stops.
+    raft.runtime_config().elect(false);
+    let m = raft.metrics().borrow_watched().clone();
+    if m.current_leader != Some(m.id) {
+        return;
+    }
+    let matched = |to: &NodeId| {
+        let replication = m.replication.as_ref();
+        replication.and_then(|r| r.get(to).cloned().flatten())
+    };
+    let voters = m.membership_config.membership().voter_ids();
+    let mut others: Vec<NodeId> = voters.filter(|v| *v != m.id).collect();
+    others.sort_by_key(|to| std::cmp::Reverse(matched(to)));
+    for to in others {
+        match replica.hand_over(to, HAND_OVER_WITHIN).await {
+            Ok(()) => {
+                let to = Uuid::from_u128(to);
+                tracing::info!(shard = %identity.label(), %to, "the Primary Replica here is handed over: this Node stops");
+                return;
+            }
+            Err(HandOverError::Unheard) => continue,
+            Err(e) => {
+                tracing::warn!(shard = %identity.label(), error = %e, "the Primary Replica here was not handed over: this Node stops all the same, and its group elects");
+                return;
+            }
+        }
+    }
+    tracing::warn!(shard = %identity.label(), "no Data Replica answered the hand-over of the Primary Replica here: this Node stops all the same, and its group elects");
+}
+
 /// Whether `replica`, Node `here`'s Replica of Shard `identity`, is its Primary Replica, as its
 /// leader lease says, never as openraft's metrics do (thoth-ng-5eyq.28): a lease run out is
 /// confirmed by a majority within [`LEADING_WAIT`]. Refused otherwise, naming the Primary
@@ -671,7 +797,7 @@ pub(crate) async fn leading(
             Err(not_primary(replica, identity, here, leader))
         }
         Err(RaftError::APIError(_)) => Err(not_primary(replica, identity, here, None)),
-        Err(RaftError::Fatal(e)) => Err(stopped(identity, e)),
+        Err(RaftError::Fatal(e)) => Err(stopped(replica, identity, e)),
     }
 }
 
@@ -727,13 +853,25 @@ pub(crate) fn not_primary(
     }
 }
 
-/// A Replica whose group stopped: its storage failed, or the Node is stopping.
-///
-/// shortcut: answered as an unavailable Shard, which the routing Node takes to the next Data
-/// Replica, its own Node still serving; stop the Node as for a failed Shard (thoth-ng-5eyq.18).
-pub(crate) fn stopped(identity: ShardIdentity, why: impl Display) -> ApiError {
-    tracing::warn!(shard = %identity.label(), %why, "the Replication group stopped on this Replica");
-    ApiError::ShardUnavailable
+/// `replica`, of Shard `identity`, whose group stopped, for `why`: shut down, as its Node stops
+/// or its Collection is dropped here, it is unavailable, and the routing Node asks the next Data
+/// Replica; stopped by its storage (its Replication WAL or its Engine) or a panic, its Shard
+/// failed, which stops its Node as on a Shard of one copy (`Coordinator::failed`), and the
+/// group elects among the other Data Replicas.
+pub(crate) fn stopped(replica: &Replica, identity: ShardIdentity, why: impl Display) -> ApiError {
+    let state = replica
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .running_state
+        .clone();
+    match state {
+        Ok(()) | Err(openraft::errors::Fatal::Stopped) => {
+            tracing::warn!(shard = %identity.label(), %why, "the Replication group stopped on this Replica");
+            ApiError::ShardUnavailable
+        }
+        Err(fatal) => ApiError::ShardFailed(format!("its Replication group stopped: {fatal}")),
+    }
 }
 
 /// A write's refusal by `replica`, Node `here`'s Replica of Shard `identity`, as the routing
@@ -756,7 +894,7 @@ pub(crate) fn write_error(
         WriteError::NotPrimaryReplica { leader } | WriteError::Unknown { leader } => {
             not_primary(replica, identity, here, leader)
         }
-        WriteError::Stopped(why) => stopped(identity, why),
+        WriteError::Stopped(why) => stopped(replica, identity, why),
     }
 }
 
@@ -772,7 +910,7 @@ pub(crate) fn get_error(
         GetError::NotPrimaryReplica { leader } => not_primary(replica, identity, here, leader),
         GetError::NoReadBarrier => not_primary(replica, identity, here, None),
         GetError::Behind => not_primary(replica, identity, here, Some(here.as_u128())),
-        GetError::Stopped(why) => stopped(identity, why),
+        GetError::Stopped(why) => stopped(replica, identity, why),
         GetError::Read(e) => crate::shard_ops::read_error(e),
     }
 }
@@ -814,6 +952,7 @@ mod tests {
             network.transport("2"),
             Weak::new(),
             &EngineConfig::default(),
+            Arc::default(),
         );
         let identity = ShardIdentity {
             tenant_id: 1,
