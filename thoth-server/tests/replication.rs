@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
+use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::vector::kmeans::Rng;
 use thoth_server::catalog::{Catalog, CodebookVersion, Collection};
@@ -1876,5 +1876,323 @@ fn vector_searches_on_a_replicated_collection_answer_throughout_a_retrain() {
     done.store(true, Ordering::SeqCst);
     for searches in searching {
         assert!(searches.join().unwrap() > 0);
+    }
+}
+
+/// The Collection `name`'s id, as `node`'s Catalog holds it.
+fn id_of(node: &Node, name: &str) -> Uuid {
+    node.coordinator.catalog().collection(1, name).unwrap().id
+}
+
+/// Drops Collection `name` through `node`.
+fn drop_through(node: &Node, name: &str) {
+    let path = format!("{COLLECTIONS}/{name}");
+    let (status, dropping) = runtime().block_on(call(&node.api, "DELETE", &path, ""));
+    assert_eq!(status, StatusCode::ACCEPTED, "{dropping}");
+}
+
+/// Waits until no Catalog of `nodes` holds a Collection.
+fn until_gone(nodes: &[&Node]) {
+    until(
+        Duration::from_secs(90),
+        "the Collection is still held",
+        || (nodes.iter()).all(|n| n.coordinator.catalog().collections.is_empty()),
+    );
+}
+
+/// The Replication WAL of each Shard of Collection `id`, of `shards` Shards, holds a segment in
+/// `dir`: what a drop must remove, the vote with it.
+fn holds_wals(dir: &Path, id: Uuid, shards: u32) {
+    let collection = dir.join("collections").join(id.to_string());
+    for shard in 1..=shards {
+        let wal = collection.join(format!("shard-{shard}")).join("wal");
+        let segments = std::fs::read_dir(&wal).map(|d| d.count()).unwrap_or(0);
+        assert!(segments > 0, "{wal:?}");
+    }
+}
+
+/// The files under `dir`, counted down every directory.
+fn files_under(dir: &Path) -> u64 {
+    let mut files = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        files += match path.is_dir() {
+            true => files_under(&path),
+            false => 1,
+        };
+    }
+    files
+}
+
+#[test]
+fn a_replicated_collection_dropped_leaves_nothing_on_any_node_and_its_name_created_again_starts_empty(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    create(&nodes[0], &decl("replicated", 2, 3));
+    let id = id_of(&nodes[0], "replicated");
+    runtime().block_on(async {
+        for i in 0..10 {
+            let (status, written) = put(&nodes[i as usize % 3], "replicated", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    for dir in &dirs {
+        holds_wals(dir.path(), id, 2);
+    }
+    drop_through(&nodes[1], "replicated");
+    until_gone(&nodes.iter().collect::<Vec<_>>());
+    for node in &nodes {
+        assert!(node.coordinator.groups().running_replicas().is_empty());
+    }
+    // Created again under its name: a new Collection, which holds nothing of the one dropped.
+    create(&nodes[2], &decl("replicated", 2, 3));
+    assert_ne!(id_of(&nodes[0], "replicated"), id);
+    runtime().block_on(async {
+        for node in &nodes {
+            for i in 0..10 {
+                let (status, got) = get(node, "replicated", i).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{got}");
+            }
+        }
+    });
+    let query = json!({ "text": { "query": "replicated" }, "top_k": 50 });
+    let (status, found) = search(&nodes[0], "replicated", &query);
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["hits"], json!([]), "{found}");
+    for node in nodes {
+        stop(node);
+    }
+    for dir in &dirs {
+        nothing_left(dir.path(), id, 2, "after the drop");
+    }
+}
+
+/// A replicated Collection's drop on Node 2 of three, cut by a power cut where `arm` arms its
+/// filesystem, given the files Node 2 holds of the Collection; Node 2 is then restarted on what
+/// the cut left, and the drop ends with nothing left on any Node.
+fn replicated_drop_cut_then_restart(what: &str, arm: Arm) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let on = Arc::clone(&fault);
+    let mut nodes = cluster_on(&network, &configs, move |i| match i {
+        2 => on.clone(),
+        _ => Arc::new(RealFs),
+    });
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let id = id_of(&nodes[0], "replicated");
+    runtime().block_on(async {
+        for i in 0..5 {
+            assert_eq!(put(&nodes[0], "replicated", i, "").await.0, StatusCode::OK);
+        }
+    });
+    holds_wals(dirs[2].path(), id, 1);
+    let files = dirs[2].path().join("collections").join(id.to_string());
+    arm(&fault, files_under(&files));
+    drop_through(&nodes[0], "replicated");
+    until(Duration::from_secs(60), what, || fault.crashed());
+    let cut = nodes.remove(2);
+    network.stop(&cut.id().to_string());
+    stop(cut);
+    nodes.push(up(fault.recover(), &configs[2], &network));
+    until_gone(&nodes.iter().collect::<Vec<_>>());
+    until(Duration::from_secs(60), what, || !files.exists());
+    assert!(
+        nodes.iter().all(|n| n.coordinator.not_open().is_empty()),
+        "{what}"
+    );
+    create(&nodes[1], &decl("replicated", 1, 3));
+    runtime().block_on(async {
+        for node in &nodes {
+            assert_eq!(get(node, "replicated", 0).await.0, StatusCode::NOT_FOUND);
+        }
+    });
+    for node in nodes {
+        stop(node);
+    }
+    for dir in &dirs {
+        nothing_left(dir.path(), id, 1, what);
+    }
+}
+
+/// Where a drop is cut on a Node, given the files it holds of the Collection.
+type Arm = fn(&FaultFs, u64);
+
+#[test]
+fn a_replicated_collection_s_drop_cut_at_each_step_on_a_node_is_finished_at_its_next_start() {
+    let cuts: [(&str, Arm); 4] = [
+        ("its Shard's keyspaces removed", |fault, _| {
+            let hits = fault.crash_point_hits("drop.keyspaces_removed");
+            fault.arm_crash_point_at("drop.keyspaces_removed", hits + 1)
+        }),
+        ("its first file deleted", |fault, _| {
+            fault.crash_at(OpKind::Remove, fault.op_count(OpKind::Remove) + 1)
+        }),
+        ("half its files deleted", |fault, files| {
+            fault.crash_at(OpKind::Remove, fault.op_count(OpKind::Remove) + files / 2)
+        }),
+        ("its last file deleted", |fault, files| {
+            fault.crash_at(OpKind::Remove, fault.op_count(OpKind::Remove) + files)
+        }),
+    ];
+    for (what, arm) in cuts {
+        replicated_drop_cut_then_restart(what, arm);
+    }
+}
+
+#[test]
+fn a_node_down_during_a_drop_removes_what_it_holds_at_its_return_and_its_replica_joins_no_group() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let mut nodes = cluster(&network, &dirs, deadline);
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let id = id_of(&nodes[0], "replicated");
+    runtime().block_on(async {
+        for i in 0..5 {
+            assert_eq!(put(&nodes[0], "replicated", i, "").await.0, StatusCode::OK);
+        }
+    });
+    // Node 2 stops, as a process killed.
+    let down = nodes.remove(2);
+    network.stop(&down.id().to_string());
+    for node in &nodes {
+        network.partition(&down.id().to_string(), &node.id().to_string());
+    }
+    stop(down);
+    // Dropped: Nodes 0 and 1 report their drop, and the Leader reports Node 2's for it.
+    drop_through(&nodes[0], "replicated");
+    until_gone(&nodes.iter().collect::<Vec<_>>());
+    network.heal();
+    // No Replication group runs on Nodes 0 and 1 any more: any group message is Node 2's.
+    let messages = Arc::new(AtomicU64::new(0));
+    for node in &nodes {
+        let counted = Arc::clone(&messages);
+        wrap(&network, node.id(), move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                if group_message(&request).is_some() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                handler(request)
+            })
+        });
+    }
+    let files = dirs[2].path().join("collections").join(id.to_string());
+    assert!(files.exists());
+    let back = up(
+        Arc::new(RealFs),
+        &node_config(dirs[2].path(), deadline),
+        &network,
+    );
+    until(Duration::from_secs(60), "Node 2 holds its files", || {
+        !files.exists()
+    });
+    // Longer than an election timeout: a Replica that ran would have stood for election.
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(back.coordinator.groups().running_replicas().is_empty());
+    assert_eq!(messages.load(Ordering::SeqCst), 0);
+    assert!(back.coordinator.not_open().is_empty());
+    nodes.push(back);
+    for node in nodes {
+        stop(node);
+    }
+    for dir in &dirs {
+        nothing_left(dir.path(), id, 1, "after the drop");
+    }
+}
+
+/// A Node cut off while a Collection is dropped, whose Leader reported its drop for it, hears of
+/// it once healed, and stops its Replica, which waits on its disk, off its Catalog changes: it
+/// applies and serves a create meanwhile, and once its disk answers removes what it held.
+#[test]
+fn a_node_cut_off_during_a_drop_stops_its_replica_off_its_catalog_changes_and_removes_it() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(10)))
+        .collect();
+    let held = Arc::new(HeldFs::default());
+    let fs = Arc::clone(&held);
+    let nodes = cluster_on(&network, &configs, move |i| match i {
+        2 => Arc::new(Held(Arc::clone(&fs))),
+        _ => Arc::new(RealFs),
+    });
+    create(&nodes[0], &decl("held", 1, 3));
+    let c = same(&nodes).collection(1, "held").unwrap().clone();
+    let identity = c.identity(0);
+    runtime().block_on(async {
+        assert_eq!(put(&nodes[0], "held", 0, "").await.0, StatusCode::OK);
+    });
+    // Node 2 holds the Primary Replica, and its disk stops syncing while writes go to it.
+    let p = led(&nodes, identity);
+    if p != 2 {
+        let replica = replica_on(&nodes[p], identity);
+        let to = nodes[2].id().as_u128();
+        let handed = runtime().block_on(replica.hand_over(to, Duration::from_secs(10)));
+        assert_eq!(handed, Ok(()));
+    }
+    let shard = (dirs[2].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1");
+    held.hold(shard.clone());
+    let writing = std::thread::spawn({
+        let api = nodes[0].api.clone();
+        move || {
+            runtime().block_on(async {
+                for i in 1..5 {
+                    let (path, doc) = (path("held", &format!("pk-{i}")), doc(i).to_string());
+                    call(&api, "PUT", &path, &doc).await;
+                }
+            })
+        }
+    });
+    until(Duration::from_secs(60), "no sync held", || {
+        !held.waited.lock().unwrap().is_empty()
+    });
+    // Cut off, Node 2 misses the drop, which the Leader reports for it.
+    for node in &nodes[..2] {
+        network.partition(&nodes[2].id().to_string(), &node.id().to_string());
+    }
+    drop_through(&nodes[0], "held");
+    until_gone(&[&nodes[0], &nodes[1]]);
+    assert_eq!(nodes[2].coordinator.catalog().collections.len(), 1);
+    network.heal();
+    // Healed, it hears of the drop while its Replica's stop waits on its disk: it applies a
+    // create, opens its Replicas and serves them all the same.
+    until_gone(&[&nodes[2]]);
+    std::thread::sleep(Duration::from_secs(1));
+    let body = decl("after", 1, 3).to_string();
+    let start = Instant::now();
+    loop {
+        let (status, _, created) =
+            runtime().block_on(send(&nodes[1].api, "POST", COLLECTIONS, &[], &body));
+        if status == StatusCode::CREATED {
+            break;
+        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{created}");
+        assert!(start.elapsed() < Duration::from_secs(40), "{created}");
+    }
+    runtime().block_on(async {
+        let put = || put(&nodes[2], "after", 0, "");
+        let (status, written) = until_ok(Duration::from_secs(30), put).await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+    });
+    let files = dirs[2].path().join("collections").join(c.id.to_string());
+    assert!(files.exists(), "removed while its disk is held");
+    held.release();
+    writing.join().unwrap();
+    until(Duration::from_secs(60), "Node 2 holds its files", || {
+        !files.exists()
+    });
+    for node in nodes {
+        stop(node);
+    }
+    for dir in &dirs {
+        nothing_left(dir.path(), c.id, 1, "after the drop");
     }
 }

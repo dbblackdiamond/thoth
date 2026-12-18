@@ -694,8 +694,10 @@ impl Coordinator {
     /// Reconciles what the Catalog places on this Node after each change it applies, on a
     /// thread of its own, until the Coordinator is dropped or stops
     /// ([`Coordinator::reconcile_placed`]), and starts the drop task of each `dropping`
-    /// Collection placed here, and the bootstrap of each Move to this Node, each on a thread of
-    /// its own ([`Coordinator::drops`], [`Coordinator::bootstraps`]); and while a
+    /// Collection placed here, the removal of each replicated one dropped while this Node was
+    /// lost, and the bootstrap of each Move to this Node, each on a thread of its own
+    /// ([`Coordinator::drops`], [`Coordinator::remove_dropped_replicated`],
+    /// [`Coordinator::bootstraps`]); and while a
     /// definition its Replicas are building is not active for its Collection, every
     /// [`REPORT_EVERY`] too, to report it once built. It starts the Codebook thread too, which
     /// it wakes after each change applied (`coordinator::codebooks`). It stops the Server once
@@ -766,6 +768,7 @@ impl Coordinator {
                                 let task = task.spawn(finish);
                                 task.expect("a thread for the drop task");
                             }
+                            this.remove_dropped_replicated();
                             this.run_moves();
                         }
                         change.is_some()
@@ -794,7 +797,9 @@ impl Coordinator {
     /// version; then reports the definitions its Replicas hold Active ([`Coordinator::report`]),
     /// and reconciles again what that changed. A `dropping` Collection is left to its drop task
     /// ([`Coordinator::drops`]), and what this Node holds of one dropped while it was lost is
-    /// removed ([`Coordinator::remove_dropped`]). A Move's copy held here for no Move listed is let go
+    /// removed ([`Coordinator::remove_dropped`]), on a thread of its own if a Replication group
+    /// runs on it ([`Coordinator::remove_dropped_replicated`]). A Move's copy held here for no
+    /// Move listed is let go
     /// ([`Coordinator::unstage_exports`]). Idempotent; run under `changes` after each change this
     /// Node makes and each one it applies. Whether a definition here is still building.
     fn reconcile_placed(&self) -> bool {

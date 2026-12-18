@@ -261,22 +261,22 @@ impl Coordinator {
         }
     }
 
-    /// Removes, as a drop does, what this Node holds, files or hosts, of each Collection its
-    /// Catalog lists no more, or lists `dropping` placing none of its Shards here, but one whose
-    /// drop or Move's bootstrap runs here: what a drop the Leader reported for this Node while
-    /// it was lost left ([`Coordinator::report_lost_drops`]). Only while its Catalog holds every
-    /// entry its Raft log does ([`CatalogStore::holds_its_log`]): a Node started with no Leader
-    /// holds an older Catalog, which may lack a Collection it holds. Under `changes`; a step
-    /// that fails is taken up at the next reconcile.
+    /// What this Node holds, files or hosts, of each Collection its Catalog lists no more, or
+    /// lists `dropping` placing none of its Shards here, but one whose drop or Move's bootstrap
+    /// runs here: what a drop the Leader reported for this Node while it was lost left
+    /// ([`Coordinator::report_lost_drops`]). Each by its Tenant's id and id, its Shards here,
+    /// and whether one runs a Replication group. Only while its Catalog holds every entry its
+    /// Raft log does ([`CatalogStore::holds_its_log`]): a Node started with no Leader holds an
+    /// older Catalog, which may lack a Collection it holds.
     ///
     /// [`CatalogStore::holds_its_log`]: crate::catalog::CatalogStore::holds_its_log
-    pub(super) fn remove_dropped(&self) {
+    fn dropped_here(&self) -> Vec<((u64, Uuid), BTreeSet<u32>, bool)> {
         let collections = self.server.data_dir.join("collections");
         let listed = self.fs.list(&collections).unwrap_or_default();
         let mut held: BTreeSet<Uuid> = listed.iter().filter_map(|n| n.parse().ok()).collect();
         held.extend(lock(&self.hosts).keys());
         if held.is_empty() || !self.catalog.holds_its_log() {
-            return;
+            return Vec::new();
         }
         // Read after what it holds: each was listed in this Catalog's past.
         let catalog = self.catalog.snapshot();
@@ -285,6 +285,7 @@ impl Coordinator {
         let placed = |c: &Collection| {
             c.state == CollectionState::Active || c.shards.iter().any(|s| self.placed_here(s))
         };
+        let mut dropped = Vec::new();
         for id in held {
             let c = catalog.collections.iter().find(|c| c.id == id);
             if c.is_some_and(placed) || claimed.contains(&id) || running(&id) {
@@ -292,6 +293,7 @@ impl Coordinator {
             }
             let hosted = lock(&self.hosts).get(&id).cloned();
             let hosted = hosted.iter().flat_map(|h| &h.shards);
+            let replicated = hosted.clone().any(|s| s.replicated);
             let mut shards: BTreeSet<u32> = hosted.map(|s| s.identity.shard_id).collect();
             let files = (self.fs.list(&collections.join(id.to_string()))).unwrap_or_default();
             let on_disk = files
@@ -300,25 +302,61 @@ impl Coordinator {
             shards.extend(on_disk.collect::<Vec<u32>>());
             // A Collection no longer listed is of the one Tenant a Node serves.
             let tenant_id = c.map_or(self.server.tenant.id, |c| c.tenant_id);
-            match self.remove_here((tenant_id, id), shards) {
-                Ok(()) => {
-                    tracing::info!(collection_id = %id, "the Replicas here of a Collection dropped while this Node was lost are removed")
+            dropped.push(((tenant_id, id), shards, replicated));
+        }
+        dropped
+    }
+
+    /// Removes, as a drop does, what this Node holds of each Collection dropped while it was
+    /// lost ([`Self::dropped_here`]) on which no Replication group runs here: one that does is
+    /// left to [`Self::remove_dropped_replicated`]. Under `changes`; a step that fails is taken
+    /// up at the next reconcile.
+    pub(super) fn remove_dropped(&self) {
+        for (collection, shards, _) in self.dropped_here().into_iter().filter(|d| !d.2) {
+            self.remove_lost(collection, shards);
+        }
+    }
+
+    /// Starts, each on a thread of its own, the removal of what this Node holds of each
+    /// Collection dropped while it was lost on which a Replication group runs here
+    /// ([`Self::dropped_here`]): stopping a Replica waits on its disk, which neither `changes`,
+    /// held by the caller, nor the reconcile may. Claimed in `drops` while it runs; a step that
+    /// fails is taken up at the next reconcile.
+    pub(super) fn remove_dropped_replicated(self: &Arc<Self>) {
+        let dropped = self.dropped_here().into_iter().filter(|d| d.2);
+        for (collection, shards, _) in dropped {
+            if !lock(&self.drops).insert(collection.1) {
+                continue;
+            }
+            let this = Arc::downgrade(self);
+            let remove = move || {
+                if let Some(this) = this.upgrade() {
+                    this.remove_lost(collection, shards);
+                    lock(&this.drops).remove(&collection.1);
                 }
-                Err(cause) => {
-                    tracing::error!(collection_id = %id, cause, "the Replicas here of a Collection dropped while this Node was lost are not removed yet: the next reconcile resumes it")
-                }
+            };
+            let task = std::thread::Builder::new().name("thoth-drop".into());
+            task.spawn(remove).expect("a thread for the drop task");
+        }
+    }
+
+    /// Removes what this Node holds of Collection `id` of Tenant `tenant_id`, dropped while it
+    /// was lost, its Shards `shards` ([`Self::remove_here`]).
+    fn remove_lost(&self, (tenant_id, id): (u64, Uuid), shards: BTreeSet<u32>) {
+        match self.remove_here((tenant_id, id), shards) {
+            Ok(()) => {
+                tracing::info!(collection_id = %id, "the Replicas here of a Collection dropped while this Node was lost are removed")
+            }
+            Err(cause) => {
+                tracing::error!(collection_id = %id, cause, "the Replicas here of a Collection dropped while this Node was lost are not removed yet: the next reconcile resumes it")
             }
         }
     }
 
     /// Drops `shard`, which closes it, once no call in flight holds it.
     pub(super) fn close_shard(&self, mut shard: Arc<ShardHost>) -> Result<(), String> {
-        // Its Replica, for a replicated Shard, holds the Shard too.
-        //
-        // shortcut: stopping a Replica waits for its Raft to stop, which waits on its disk: on
-        // the drop's own thread, but under `changes` for a Collection dropped while this Node
-        // was lost (`remove_dropped`); stop it off `changes` with the lifecycle of a replicated
-        // Collection (thoth-ng-5eyq.18).
+        // Its Replica, for a replicated Shard, holds the Shard too: stopping it waits on its
+        // disk, never under `changes` ([`Self::remove_dropped_replicated`]).
         self.groups.stop(shard.identity);
         loop {
             match Arc::try_unwrap(shard) {
