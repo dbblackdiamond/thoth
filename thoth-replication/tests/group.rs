@@ -117,6 +117,31 @@ fn with_one_data_replica_cut_off_writes_go_on_and_it_catches_up_from_the_wal_whe
     });
 }
 
+/// A Data Replica cut off past its election timeout campaigns only by Pre-Vote, which the others
+/// refuse while they hear from the Primary Replica: healed, it rejoins under the same Primary
+/// Replica and Primary term instead of deposing it (thoth-ng-5eyq.32).
+#[test]
+fn a_data_replica_cut_off_past_its_election_timeout_rejoins_without_deposing_the_primary_replica() {
+    run(async {
+        let group = Group::start(Setup::paused(3)).await;
+        let primary = group.wait_primary(None).await;
+        let term = group.metrics(primary).current_term;
+        let cut = others(&group, primary)[0];
+        group.net.isolate(cut, group.ids());
+        for i in 0..10 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            group.write(primary, &format!("w{i}"), "x").await.unwrap();
+        }
+        group.net.heal();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(group.primaries(), vec![(primary, term)]);
+        group.write(primary, "after", "x").await.unwrap();
+        group.wait_all_applied(primary).await;
+        assert_eq!(group.metrics(cut).current_term, term);
+        assert_eq!(records(group.shard(cut)), records(group.shard(primary)));
+    });
+}
+
 /// A Replica catching up takes hundreds of entries in one `apply`: on one thread, where every
 /// wait blocks, it must never wait on tokio's cooperative budget, which only a yield refills.
 #[test]

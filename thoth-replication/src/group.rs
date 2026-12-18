@@ -89,6 +89,9 @@ pub fn config() -> Arc<openraft::Config> {
         // takes per AppendEntries, in memory and in one commit advance, stays a few Batches'
         // worth (openraft still merges adjacent commit advances into one apply).
         max_payload_entries: 64,
+        // A Data Replica cut off past its election timeout asks first (Pre-Vote), refused while
+        // the others hear from the Primary Replica, so healed it rejoins instead of deposing it.
+        enable_pre_vote: Some(true),
         ..Default::default()
     };
     Arc::new(config.validate().expect("a valid Raft configuration"))
