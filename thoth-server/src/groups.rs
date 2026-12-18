@@ -726,6 +726,9 @@ mod tests {
             n(1),
             "round to the lowest"
         );
+        // A refusal by Node 2 answered late, the route moved past it since: it stays.
+        groups.refused(identity, &replicas, n(2), None);
+        assert_eq!(groups.route(identity, &replicas), n(1));
         groups.refused(identity, &replicas, n(1), Some(n(3)));
         assert_eq!(groups.route(identity, &replicas), n(3));
         groups.refused(identity, &replicas, n(3), Some(n(9)));
