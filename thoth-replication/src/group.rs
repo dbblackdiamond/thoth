@@ -456,7 +456,20 @@ impl Replica {
         let (proposed_at_ms, op_id_retention_ms) = (self.clock.now_ms(), self.op_id_retention_ms);
         let prepared =
             (self.shard).prepare_replicated(op_id, mutations, proposed_at_ms, op_id_retention_ms);
-        let ReplicatedBatch { op_id, frames } = prepared.map_err(WriteError::Refused)?;
+        let (ReplicatedBatch { op_id, frames }, refused) = prepared.map_err(WriteError::Refused)?;
+        if let Some(refused) = refused {
+            // A Primary Replica newly elected may not have applied the Batch a retry names yet:
+            // it looks again once applied through every entry committed, as a get waits (SC7).
+            self.barrier(None).await.map_err(|e| match e {
+                GetError::NotPrimaryReplica { leader } => WriteError::NotPrimaryReplica { leader },
+                GetError::Stopped(why) => WriteError::Stopped(why),
+                _ => WriteError::NotPrimaryReplica { leader: None },
+            })?;
+            let ack = (self.shard).op_id_ack(&op_id, proposed_at_ms, op_id_retention_ms);
+            if ack.map_err(WriteError::Refused)?.is_none() {
+                return Err(WriteError::Refused(refused));
+            }
+        }
         let budget = self.reserve(frames.len())?;
         let started = Instant::now();
         let proposal = Proposal {
@@ -525,10 +538,25 @@ impl Replica {
     /// Replica). Answered or refused within `within`, but for the read itself, which no deadline
     /// cuts short.
     pub async fn get(&self, pk: &[u8], within: Duration) -> Result<Option<Revision>, GetError> {
-        let deadline = tokio::time::Instant::now() + within;
-        let option = LinearizerOption::from(ReadPolicy::ReadIndex).with_wait_timeout(within);
-        let barrier = tokio::time::timeout_at(deadline, self.raft.get_read_linearizer(option));
-        let linearizer = match barrier.await {
+        self.barrier(Some(within)).await?;
+        self.read(pk).await
+    }
+
+    /// Waits for a Read barrier of this call's own, then for this Replica's Engine to have
+    /// applied through it ([`Self::get`]): every entry committed when the call arrived. Within
+    /// `within`, or for as long as the caller waits.
+    async fn barrier(&self, within: Option<Duration>) -> Result<(), GetError> {
+        let deadline = within.map(|w| tokio::time::Instant::now() + w);
+        let mut option = LinearizerOption::from(ReadPolicy::ReadIndex);
+        if let Some(within) = within {
+            option = option.with_wait_timeout(within);
+        }
+        let barrier = self.raft.get_read_linearizer(option);
+        let barrier = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, barrier).await,
+            None => Ok(barrier.await),
+        };
+        let linearizer = match barrier {
             Ok(Ok(linearizer)) => linearizer,
             Ok(Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f)))) => {
                 return Err(GetError::NotPrimaryReplica {
@@ -540,9 +568,9 @@ impl Replica {
             }
             Ok(Err(RaftError::Fatal(e))) => return Err(GetError::Stopped(e.to_string())),
         };
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match linearizer.try_await_ready(&self.raft, Some(left)).await {
-            Ok(Ok(_)) => self.read(pk).await,
+        let left = deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+        match linearizer.try_await_ready(&self.raft, left).await {
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(_)) => Err(GetError::Behind),
             Err(e) => Err(GetError::Stopped(e.to_string())),
         }

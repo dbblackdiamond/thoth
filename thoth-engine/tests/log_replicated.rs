@@ -72,7 +72,9 @@ fn committed_under(
         entry: entry(index),
         proposed_at_ms: at,
         op_id_retention_ms: retention_ms,
-        batch: (shard.prepare_replicated(op_id, mutations(op, content), at, retention_ms)).unwrap(),
+        batch: (shard.prepare_replicated(op_id, mutations(op, content), at, retention_ms))
+            .unwrap()
+            .0,
     }
 }
 
@@ -769,7 +771,8 @@ fn dead(shard: &Shard, index: u64, at: u64, op: &str, retention_ms: u64) -> Comm
                 at,
                 retention_ms,
             )
-            .unwrap(),
+            .unwrap()
+            .0,
     }
 }
 
@@ -1129,7 +1132,11 @@ fn a_retry_of_a_batch_committed_before_a_vector_registration_is_answered_its_ack
         }
         vec![m]
     };
-    let batch = |op: &str, pk, at| s.prepare_replicated(op.into(), vectored(pk), at, RETENTION_MS);
+    let batch = |op: &str, pk, at| {
+        let prepared = s.prepare_replicated(op.into(), vectored(pk), at, RETENTION_MS);
+        let (batch, refused) = prepared.unwrap();
+        refused.map_or(Ok(batch), Err)
+    };
     let first = CommittedBatch {
         entry: entry(1),
         proposed_at_ms: 10_000,
@@ -1311,11 +1318,23 @@ fn a_checkpoint_the_canonical_log_disagrees_with_or_damaged_is_refused_by_name()
     assert!(why.contains("does not decode"), "{why}");
     let other_rules = ReplicationCheckpoint {
         policy_version: thoth_engine::manifest::REPLICATION_POLICY_VERSION + 1,
-        ..checkpoint
+        ..checkpoint.clone()
     };
     set_checkpoint(&r.h, other_rules.encode());
     let why = refusal(&r.h);
     assert!(why.contains("policy version 3"), "{why}");
+    // Version 1, from a build before this one: its CRC sound, named for its version.
+    let mut v1 = checkpoint.encode();
+    v1.truncate(v1.len() - 4);
+    v1[..2].copy_from_slice(&1u16.to_le_bytes());
+    let crc = crc32c::crc32c(&v1);
+    v1.extend_from_slice(&crc.to_le_bytes());
+    set_checkpoint(&r.h, v1);
+    let why = refusal(&r.h);
+    assert!(
+        why.contains("is version 1, from a build before this one, which this build does not read"),
+        "{why}"
+    );
 }
 
 /// A Shard with a Replication group whose manifest a build before Replication checkpoints wrote,

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use thoth_format::ReplicationCheckpoint;
+use thoth_format::{FormatError, ReplicationCheckpoint, REPLICATION_CHECKPOINT_VERSION};
 
 /// The version of the rules a Replica of a Shard with a Replication group applies each entry by
 /// (INVARIANTS.md RS1, RS4): the logical time; an Op id live for an entry only if committed after
@@ -545,8 +545,12 @@ impl Manifest {
             return Ok(None);
         };
         let id = self.manifest_id;
-        let c = ReplicationCheckpoint::decode(bytes).map_err(|e| {
-            format!("the Replication checkpoint of manifest {id} does not decode: {e}")
+        let c = ReplicationCheckpoint::decode(bytes).map_err(|e| match e {
+            FormatError::UnsupportedVersion(v) if v < REPLICATION_CHECKPOINT_VERSION => format!(
+                "the Replication checkpoint of manifest {id} is version {v}, from a build before \
+                 this one, which this build does not read"
+            ),
+            e => format!("the Replication checkpoint of manifest {id} does not decode: {e}"),
         })?;
         if c.policy_version != REPLICATION_POLICY_VERSION {
             return Err(format!(

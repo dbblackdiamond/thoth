@@ -1529,46 +1529,69 @@ impl Shard {
     /// checks it: what its Primary Replica proposes at `proposed_at_ms` under
     /// `op_id_retention_ms`, and every Replica applies ([`Self::apply_committed`]).
     ///
-    /// A vector the registered definitions refuse (SC7) is refused only if its Op id is not
-    /// live where the entry would be applied now, past this Replica's Applied position at the
-    /// time it proposes: a retry of a Batch committed before that registration is proposed, and
-    /// its apply answers it that Batch's Ack, or a conflict. The apply decides, here as for every
-    /// Op id: one it finds expired, past entries this Replica had not applied, is written anew,
-    /// vector and all, as a Batch committed just before the registration is (SC7).
+    /// A vector the registered definitions refuse (SC7) comes back as a refusal beside the
+    /// Batch, unless its Op id names a live Batch where the entry would be applied now
+    /// ([`Self::op_id_ack`]): a retry of a Batch committed before that registration is proposed,
+    /// and its apply answers it that Batch's Ack, or a conflict. This Replica may not have
+    /// applied that Batch yet, a Primary Replica newly elected: the caller proposes nothing on
+    /// the refusal until it has applied every entry committed and looked again. The apply
+    /// decides, here as for every Op id: one it finds expired, past entries this Replica had
+    /// not applied, is written anew, vector and all, as a Batch committed just before the
+    /// registration is (SC7).
     pub fn prepare_replicated(
         &self,
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
         proposed_at_ms: u64,
         op_id_retention_ms: u64,
-    ) -> Result<ReplicatedBatch, AppendError> {
+    ) -> Result<(ReplicatedBatch, Option<AppendError>), AppendError> {
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
             return Err(AppendError::ReservedOpId);
         }
-        let shared = &self.shared;
-        let rules = (shared.manifests.current())
+        let rules = (self.shared.manifests.current())
             .map(|m| m.schema.vector_rules())
             .unwrap_or_default();
         let prepared = prepare(op_id, mutations, true, &rules)?;
-        if let Some(e) = prepared.refused {
-            let Some(c) = shared.live_checkpoint() else {
-                return Err(e);
-            };
-            let at = proposed_at_ms.max(c.logical_time_ms);
-            let through =
-                (c.op_ids_expired_through_ms).max(ops::expired_through(at, op_id_retention_ms));
-            let failed = |e| AppendError::Failed(Arc::new(LogError::OpDirectory(e)));
-            if (shared.ops.lookup_at(&prepared.op_id, through))
-                .map_err(failed)?
-                .is_none()
-            {
-                return Err(e);
+        let refused = match prepared.refused {
+            Some(e) => {
+                let ack = self.op_id_ack(&prepared.op_id, proposed_at_ms, op_id_retention_ms)?;
+                ack.is_none().then_some(e)
             }
-        }
-        Ok(ReplicatedBatch {
+            None => None,
+        };
+        let batch = ReplicatedBatch {
             op_id: prepared.op_id,
             frames: prepared.frames,
-        })
+        };
+        Ok((batch, refused))
+    }
+
+    /// The Ack of the live Batch `op_id` names in this Replica's Operation directory, looked up
+    /// as an entry proposed at `proposed_at_ms` under `op_id_retention_ms` would be applied now,
+    /// past this Replica's Applied position (RS1); `None` if none is, or on a Shard without a
+    /// Replication group. Writes nothing.
+    pub fn op_id_ack(
+        &self,
+        op_id: &[u8],
+        proposed_at_ms: u64,
+        op_id_retention_ms: u64,
+    ) -> Result<Option<Ack>, AppendError> {
+        let Some(c) = self.shared.live_checkpoint() else {
+            return Ok(None);
+        };
+        let at = proposed_at_ms.max(c.logical_time_ms);
+        let through =
+            (c.op_ids_expired_through_ms).max(ops::expired_through(at, op_id_retention_ms));
+        let failed = |e| AppendError::Failed(Arc::new(LogError::OpDirectory(e)));
+        let record = self.shared.ops.lookup_at(op_id, through).map_err(failed)?;
+        Ok(record.map(|r| r.ack))
+    }
+
+    /// `op_id`'s record in this Shard's Operation directory, expired or not: the Ack and commit
+    /// time of the last Batch it names, until the sweep removes it. Writes nothing.
+    pub fn op_id_record(&self, op_id: &[u8]) -> Result<Option<(Ack, u64)>, LogError> {
+        let record = self.shared.ops.lookup_at(op_id, None)?;
+        Ok(record.map(|r| (r.ack, r.committed_at)))
     }
 
     /// Applies a committed entry's Batch on a Shard with a Replication group, in the order of

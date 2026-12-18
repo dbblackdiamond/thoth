@@ -2,7 +2,7 @@
 //! Replica judges an Op id expired by the logical time of the entries it applies and the
 //! retention periods they carry, never by its Node's clock, in its lookups, its sweep, its
 //! compaction and its Operation directory's rebuild (INVARIANTS.md RS1, RS4). Each test runs on
-//! one thread in paused time, a function of its seed.
+//! one thread in paused time, a function of its seed, but the one named threaded.
 mod common;
 mod harness;
 
@@ -256,5 +256,53 @@ fn a_longer_retention_after_a_shorter_one_expired_an_op_id_finds_it_expired_on_e
         assert_eq!(held[0].len(), 1, "{held:?}");
         alike(&held);
         reads_alike(&group, &["op-1", "op-2"]);
+    });
+}
+
+/// Threaded: a write with a vector commits, and the Primary Replica hands its role over to one
+/// whose Engine has not applied it, its syncs held, and which has a vector definition registered
+/// that refuses the vector. The write sent again through it is not refused as invalid: it waits
+/// until its Engine has applied every entry committed, finds the Op id live and is answered the
+/// first Batch's Ack (SC7, RS1).
+#[test]
+fn a_retry_through_a_new_primary_replica_behind_on_a_batch_before_a_vector_registration_gets_its_ack(
+) {
+    use std::sync::Arc;
+    use thoth_engine::log::Appended;
+    use thoth_engine::search::IndexDefinition;
+    use thoth_format::{InlineVector, Metric};
+    const DENSE: u16 = 100;
+    let vectored = || {
+        let mut m = put("pk-v", "v");
+        if let RecordBody::Put(p) = &mut m {
+            p.vectors = vec![InlineVector::f32(DENSE, vec![1.0; 3])];
+        }
+        vec![m]
+    };
+    run_threaded(async move {
+        let group = Arc::new(Group::start(Setup::threaded(35)).await);
+        let a = group.wait_primary(None).await;
+        let b = others(&group, a)[0];
+        // Four dimensions where the write has three.
+        let definition = IndexDefinition::vector(DENSE, 4, Metric::L2);
+        group.shard(b).add_index(definition).unwrap();
+        let held = hold(&group.members[&b].engine_fs.syncs);
+        let first = group.replica(a).write("op-v".into(), vectored()).await;
+        let first = first.unwrap();
+        group.transfer(a, b).await;
+        let again = {
+            let group = Arc::clone(&group);
+            tokio::spawn(async move { group.replica(b).write("op-v".into(), vectored()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !again.is_finished(),
+            "answered before its Engine applied the first Batch: {:?}",
+            again.await
+        );
+        drop(held);
+        let again = again.await.unwrap().unwrap();
+        let ack = first.appended.ack;
+        assert_eq!(again.appended, Appended { ack, deduped: true });
     });
 }
