@@ -279,8 +279,9 @@ pub enum ApiError {
     /// names for the vector definition the search reads (replication design section 9,
     /// "Codebooks"; thoth-ng-5eyq.19). The routing Node asks the next Data Replica.
     ///
-    /// shortcut: sent between Nodes, where a Node of an earlier release cannot read it, as
-    /// [`ApiError::NotPrimaryReplica`] (thoth-ng-5eyq.26).
+    /// shortcut: sent between Nodes, where a Node of an earlier release cannot read it; send it
+    /// only at the cluster level of the release that adds it, as [`ApiError::NotPrimaryReplica`]
+    /// (thoth-ng-5eyq.26).
     #[error("Node {from}'s Replica of Shard {} is not eligible for this search: {why}", shard.label())]
     NotEligible {
         shard: thoth_engine::log::ShardIdentity,
