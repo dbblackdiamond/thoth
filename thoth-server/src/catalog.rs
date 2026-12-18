@@ -909,6 +909,10 @@ impl Catalog {
                 let c = (self.collections.iter())
                     .find(|c| c.id == id && c.state == CollectionState::Active)
                     .ok_or_else(|| format!("no active Collection {id}"))?;
+                // shortcut: a Node of an earlier release refuses this change, and a vector field,
+                // for a replicated Collection, so they apply alike only on a cluster of this
+                // release; gate them at its cluster level with the rest of replicated
+                // Collections (thoth-ng-5eyq.26).
                 let vectors = c.vector_definitions();
                 if !vectors.iter().any(|v| v.definition_id() == definition) {
                     return Err(format!("{id} declares no vector definition {definition}"));

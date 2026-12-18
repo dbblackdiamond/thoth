@@ -199,14 +199,21 @@ fn coverage(missing: &BTreeSet<usize>) -> u64 {
 }
 
 /// `answer`, or, for a search with `allow_partial` (`out` set), none once `ats` are added to
-/// `out` when it says they did not answer: unavailable or failed.
+/// `out` when it says they did not answer: unavailable, failed, or a Replica not eligible for it.
 fn kept<T>(
     out: &mut Option<&mut BTreeSet<usize>>,
     ats: &[usize],
     answer: Result<T, ApiError>,
 ) -> Result<Option<T>, ApiError> {
     match (answer, out) {
-        (Err(ApiError::ShardUnavailable | ApiError::ShardFailed(_)), Some(out)) => {
+        (
+            Err(
+                ApiError::ShardUnavailable
+                | ApiError::ShardFailed(_)
+                | ApiError::NotEligible { .. },
+            ),
+            Some(out),
+        ) => {
             out.extend(ats);
             Ok(None)
         }
@@ -551,8 +558,13 @@ impl Coordinator {
         // the Primary Replica named asked at once, else the next Data Replica after a pause,
         // until nine tenths of the request deadline, so a search waits out an election.
         let bound = start + self.server.request_deadline * 9 / 10;
+        // shortcut: a Replica not eligible for the search is waited out to half the bound, and
+        // its refusal answered: only the Primary Replica serves a search, so the next Data
+        // Replica names it again and it is never routed around, until any Replica serves
+        // searches (thoth-ng-5eyq.11).
+        let ineligible_bound = start + (bound - start) / 2;
         let (mut pause, mut hops) = (Duration::from_millis(10), 0);
-        // The last Replica's refusal that said why it is not eligible, answered at the bound.
+        // The refusal of a Replica not eligible for the search, while the last refusal is it.
         let mut ineligible = None;
         loop {
             let refused = match &found {
@@ -563,7 +575,10 @@ impl Coordinator {
                     from,
                     leader,
                     term,
-                }) => Some((*shard, *from, *leader, *term)),
+                }) => {
+                    ineligible = None;
+                    Some((*shard, *from, *leader, *term))
+                }
                 // Or not eligible for the search: the next Data Replica is asked.
                 Err(e @ ApiError::NotEligible { shard, from, .. }) => {
                     ineligible = Some(e.clone());
@@ -584,6 +599,7 @@ impl Coordinator {
                         hops += 1;
                     } else {
                         let now = Instant::now();
+                        let bound = ineligible.as_ref().map_or(bound, |_| ineligible_bound);
                         if now >= bound {
                             return Err(ineligible.unwrap_or(ApiError::ShardUnavailable));
                         }
@@ -701,25 +717,30 @@ impl Coordinator {
         missing.extend(lost);
         // The Shards this Node answers for, a Shard found failed among them stopping it, and
         // their hosts, in order: every Shard's, by its position, when it answers for all.
-        let ours: &[usize] = match route.first() {
-            Some((None, ats)) => ats,
-            _ => &[],
+        let ours: Vec<usize> = match route.first() {
+            Some((None, ats)) => ats.clone(),
+            _ => Vec::new(),
         };
         let (mut here, mut shards) = (vec![false; c.shards.len()], Vec::new());
         for at in ours {
-            here[*at] = true;
-            shards.push(self.service.shard(c.identity(*at))?);
+            let shard = self.service.shard(c.identity(at))?;
             // A replicated Shard is read here only through its Primary Replica, as its lease
             // confirms it (thoth-ng-5eyq.28); through the transport, the shard service checks.
-            if c.shards[*at].replicated() && self.remote().is_none() {
-                let identity = c.identity(*at);
-                let unrouted = |e| self.unrouted(c, (self.node_id(), &[*at]), partial, e);
+            if c.shards[at].replicated() && self.remote().is_none() {
+                let identity = c.identity(at);
+                let unrouted = |e| self.unrouted(c, (self.node_id(), &[at]), partial, e);
                 let replica = self.groups.replica(identity).map_err(unrouted)?;
                 crate::groups::leading(&replica, identity, self.node_id()).await?;
-                let shard = shards.last().expect("pushed above");
-                crate::groups::eligible(shard, c, clauses, self.node_id())?;
+                let eligible = crate::groups::eligible(&shard, c, clauses, self.node_id());
+                if kept(&mut partial.then_some(&mut missing), &[at], eligible)?.is_none() {
+                    route[0].1.retain(|a| *a != at);
+                    continue;
+                }
             }
+            here[at] = true;
+            shards.push(shard);
         }
+        route.retain(|(_, ats)| !ats.is_empty());
         let failed = |at: usize, e: ApiError| match here[at] {
             true => self.failed(c, at, e),
             false => e,

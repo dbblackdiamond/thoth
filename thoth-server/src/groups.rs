@@ -672,10 +672,13 @@ pub(crate) async fn leading(
 
 /// Whether `shard`, Node `here`'s Replica of a replicated Shard of `c`, is eligible for a search
 /// of `clauses`: it holds the Codebook version `c` names for the vector definition the vector
-/// clause reads, or a later one. A Replica that opened, or was installed, after the Catalog named
-/// it does not until its Node installs it (`coordinator::codebooks`), and a lost one never
+/// clause reads, the one before it, so a retrain does not stop vector searches while each Node
+/// installs the next version, as on a Collection of one copy, or a later one. A Replica that
+/// opened, or was installed, after the Catalog named a version holds none until its Node
+/// installs it (`coordinator::codebooks`), and one that lost its Codebook holds none either
 /// (replication design section 9, "Codebooks"). Refused otherwise, saying so, for the routing
-/// Node to ask the next Data Replica.
+/// Node to ask the next Data Replica, or a partial search to leave the Shard out (RT2). `c` is
+/// as Node `here`'s Catalog has it, which may lag the routing Node's, as RT2 tolerates.
 pub(crate) fn eligible(
     shard: &ShardHost,
     c: &Collection,
@@ -690,14 +693,16 @@ pub(crate) fn eligible(
         return Ok(());
     };
     let held = (index.codebook().ok().flatten()).map_or(0, |cb| cb.version());
-    match held >= named {
-        true => Ok(()),
-        false => Err(ApiError::NotEligible {
-            shard: shard.identity,
-            from: here,
-            why: format!("it holds Codebook v{held} of vector definition {definition}, not v{named}, which the Catalog names"),
-        }),
-    }
+    let why = match held {
+        0 => format!("it holds no Codebook of vector definition {definition}, of which the Catalog names v{named}"),
+        _ if held + 1 >= named => return Ok(()),
+        _ => format!("it holds Codebook v{held} of vector definition {definition}, two or more behind v{named}, which the Catalog names"),
+    };
+    Err(ApiError::NotEligible {
+        shard: shard.identity,
+        from: here,
+        why,
+    })
 }
 
 /// A refusal of an op of Shard `identity` by `replica`, Node `here`'s, which is not its Shard's

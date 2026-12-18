@@ -1353,11 +1353,17 @@ fn write_documents(node: &Node, documents: &[Value]) {
 /// The Codebook version every Node's Catalog names for `vectors`' vector definition, with that
 /// Catalog and its Collection, once there is one.
 fn named(nodes: &[Node]) -> (Arc<Catalog>, Collection, CodebookVersion) {
+    named_from(nodes, 1)
+}
+
+/// [`named`], once it is `version` or later.
+fn named_from(nodes: &[Node], version: u64) -> (Arc<Catalog>, Collection, CodebookVersion) {
     let start = Instant::now();
     loop {
         let catalog = same(nodes);
         let c = catalog.collection(1, "vectors").unwrap().clone();
-        if let Some(named) = c.codebooks.values().next().cloned() {
+        let named = c.codebooks.values().next().cloned();
+        if let Some(named) = named.filter(|n| n.version >= version) {
             return (catalog, c, named);
         }
         assert!(start.elapsed() < Duration::from_secs(120), "{c:?}");
@@ -1607,12 +1613,42 @@ fn file_read(request: &[u8]) -> bool {
     }
 }
 
+/// Has each of `nodes` refuse every file another Node asks of it while the flag returned is set,
+/// and count the search rounds sent to them.
+fn hold_files(network: &Arc<InMemoryNetwork>, nodes: &[Node]) -> (Arc<AtomicBool>, Arc<AtomicU64>) {
+    let held_back = Arc::new(AtomicBool::new(true));
+    let searched = Arc::new(AtomicU64::new(0));
+    for node in nodes {
+        let (held_back, searched) = (Arc::clone(&held_back), Arc::clone(&searched));
+        wrap(network, node.id(), move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                if held_back.load(Ordering::SeqCst) && file_read(&request) {
+                    let mut refused = Vec::new();
+                    ciborium::into_writer(&Err::<(), _>("held back"), &mut refused).unwrap();
+                    return Box::pin(std::future::ready(refused));
+                }
+                if shard_op(&request).as_deref() == Some("Search") {
+                    searched.fetch_add(1, Ordering::SeqCst);
+                }
+                handler(request)
+            })
+        });
+    }
+    (held_back, searched)
+}
+
+/// A vector search of `vectors` for `values`, its `top_k` 10.
+fn vector_search(values: &Value, partial: bool) -> Value {
+    let vector = json!({ "field": "embedding", "values": values });
+    json!({ "vector": vector, "top_k": 10, "allow_partial": partial })
+}
+
 /// thoth-ng-5eyq.19: a Replica that opens after its Collection's Codebook version is named, and
 /// cannot copy its file yet, holds no Codebook: as the Primary Replica of its Shard it refuses a
 /// vector search's round, saying why, and serves a text search's; a vector search through a Node
-/// holding no Replica moves on to the next Data Replica, which names it again, until nine tenths
-/// of the request deadline, then answers 503 saying why. Once a Node serves the file it installs
-/// the version and answers the vector search.
+/// holding no Replica moves on to the next Data Replica, which names it again, until half of nine
+/// tenths of the request deadline, then answers 503 saying why. Once a Node serves the file it
+/// installs the version and answers the vector search.
 #[test]
 fn a_replica_without_the_codebook_version_named_refuses_a_vector_search_saying_so_until_it_installs_it(
 ) {
@@ -1637,25 +1673,7 @@ fn a_replica_without_the_codebook_version_named_refuses_a_vector_search_saying_s
     write_documents(&nodes[through], &documents);
     let (_, c, named) = named(&nodes);
     everywhere(&nodes, &c, &named);
-    // No Node serves a file while `held_back`, and each counts the search rounds it is sent.
-    let held_back = Arc::new(AtomicBool::new(true));
-    let searched = Arc::new(AtomicU64::new(0));
-    for node in &nodes {
-        let (held_back, searched) = (Arc::clone(&held_back), Arc::clone(&searched));
-        wrap(&network, node.id(), move |handler| {
-            Arc::new(move |request: Vec<u8>| {
-                if held_back.load(Ordering::SeqCst) && file_read(&request) {
-                    let mut refused = Vec::new();
-                    ciborium::into_writer(&Err::<(), _>("held back"), &mut refused).unwrap();
-                    return Box::pin(std::future::ready(refused));
-                }
-                if shard_op(&request).as_deref() == Some("Search") {
-                    searched.fetch_add(1, Ordering::SeqCst);
-                }
-                handler(request)
-            })
-        });
-    }
+    let (held_back, searched) = hold_files(&network, &nodes);
     // `b` returns and leads its Shard, with no Codebook.
     let config = vector_config(dirs[b].path(), deadline);
     nodes.insert(b, up(Arc::new(RealFs), &config, &network));
@@ -1679,13 +1697,14 @@ fn a_replica_without_the_codebook_version_named_refuses_a_vector_search_saying_s
         top_k: 10,
         active: Some(c.active_ids()),
     };
-    match runtime().block_on(client.search(vec![identity], vec![0], clauses, true)) {
-        Err(ApiError::NotEligible { shard, from, why }) => {
+    let searched_once = client.search(vec![identity], vec![0], clauses, true);
+    match runtime()
+        .block_on(searched_once)
+        .map(|mut lists| lists.pop())
+    {
+        Ok(Some(Err(ApiError::NotEligible { shard, from, why }))) => {
             assert_eq!((shard, from), (identity, ids[b]));
-            assert!(
-                why.contains("Codebook v0") && why.contains("not v1"),
-                "{why}"
-            );
+            assert!(why.contains("no Codebook") && why.contains("v1"), "{why}");
         }
         other => panic!("{other:?}"),
     }
@@ -1694,13 +1713,19 @@ fn a_replica_without_the_codebook_version_named_refuses_a_vector_search_saying_s
     until(Duration::from_secs(60), "no text hits", || {
         hits(&nodes[n], &text).is_some_and(|h| !h.is_empty())
     });
-    // A vector search through `n` moves on to another Data Replica, and answers 503 saying why.
-    let vector = json!({ "vector": { "field": "embedding", "values": query }, "top_k": 10 });
-    let before = searched.load(Ordering::SeqCst);
+    // A vector search through `n` moves on to another Data Replica, and answers 503 saying why
+    // by half of nine tenths of the request deadline, 2.25 s.
+    let vector = vector_search(query, false);
+    let (before, start) = (searched.load(Ordering::SeqCst), Instant::now());
     let (status, refused) = search(&nodes[n], "vectors", &vector);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
     let message = refused["error"]["message"].as_str().unwrap();
-    let says = message.contains("not eligible") && message.contains("Codebook v0");
+    let says = message.contains("not eligible") && message.contains("no Codebook");
     assert!(says, "{message}");
     assert!(searched.load(Ordering::SeqCst) > before, "never moved on");
     assert_eq!(held(&nodes[b], &c), [0]);
@@ -1711,4 +1736,144 @@ fn a_replica_without_the_codebook_version_named_refuses_a_vector_search_saying_s
     });
     assert_eq!(held(&nodes[b], &c), [1]);
     assert_eq!(primary_of(&nodes, identity), Some(b));
+}
+
+/// thoth-ng-5eyq.19: a search with `allow_partial` leaves out a Shard whose Replica is not
+/// eligible for it, as one whose clauses round is not read (RT2), and answers from the other;
+/// without it the search answers 503 saying why. Through the Node of that Replica, which reads
+/// it as its own round, and through another, whose round that Node refuses.
+#[test]
+fn a_partial_search_leaves_out_a_shard_whose_replica_is_not_eligible_for_it() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(5);
+    let mut nodes = vector_cluster(&network, &dirs, deadline);
+    create(&nodes[0], &vectors_decl(2));
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "vectors").unwrap().clone();
+    let trainer = catalog.trainer(&c).unwrap();
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    // `b`, which does not train, is down while the version is trained; `a` is another Node.
+    let b = (1..3).find(|i| ids[*i] != trainer).unwrap();
+    let a = (0..3).find(|i| *i != b).unwrap();
+    network.stop(&ids[b].to_string());
+    stop(nodes.remove(b));
+    let documents = vector_documents(120, 17);
+    write_documents(&nodes[0], &documents);
+    let (_, c, named) = named(&nodes);
+    everywhere(&nodes, &c, &named);
+    let (held_back, _) = hold_files(&network, &nodes);
+    let config = vector_config(dirs[b].path(), deadline);
+    nodes.insert(b, up(Arc::new(RealFs), &config, &network));
+    // `b` leads Shard 1 with no Codebook, `a` Shard 2 on the version named.
+    lead_on(&nodes, c.identity(0), b);
+    lead_on(&nodes, c.identity(1), a);
+    until(Duration::from_secs(60), "not open", || {
+        held(&nodes[b], &c) == [0, 0]
+    });
+    let query = &documents[0]["vectors"]["embedding"];
+    for through in [b, a] {
+        let (status, found) = search(&nodes[through], "vectors", &vector_search(query, true));
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["partial"], json!(true), "{found}");
+        let coverage = json!({ "shards_answered": 1, "shards_total": 2 });
+        assert_eq!(found["coverage"], coverage, "{found}");
+        let (status, refused) = search(&nodes[through], "vectors", &vector_search(query, false));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("no Codebook"), "{message}");
+    }
+    assert_eq!(
+        primary_of(&nodes, c.identity(0)),
+        Some(b),
+        "moved meanwhile"
+    );
+    // Served the file, `b` installs the version, and the search answers from both Shards.
+    held_back.store(false, Ordering::SeqCst);
+    everywhere(&nodes, &c, &named);
+    let (status, found) = search(&nodes[b], "vectors", &vector_search(query, true));
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["partial"], json!(false), "{found}");
+}
+
+/// thoth-ng-5eyq.19: a replicated Collection retrains its Codebook as it grows, and vector
+/// searches through every Node answer throughout: a Replica holding the version before the one
+/// named serves them while its Node copies the next, as on a Collection of one copy; here the
+/// Shard's Primary Replica, on a Node that does not train, held on it until it is let copy.
+#[test]
+fn vector_searches_on_a_replicated_collection_answer_throughout_a_retrain() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // Codebooks of 4 lists, retrained to 8 once the Collection holds 75 vectors
+    // (tests/codebooks.rs, `growing`).
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| {
+            let mut config = vector_config(d.path(), Duration::from_secs(5));
+            let v = &mut config.engine.vector;
+            (v.training_sample_vectors, v.ivf_list_count, v.nprobe) = (48, 4, 4);
+            config.validate().unwrap();
+            config
+        })
+        .collect();
+    let nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &vectors_decl(1));
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "vectors").unwrap().clone();
+    let trainer = catalog.trainer(&c).unwrap();
+    let t = nodes.iter().position(|n| n.id() == trainer).unwrap();
+    let p = (t + 1) % 3;
+    lead_on(&nodes, c.identity(0), p);
+    let documents = vector_documents(75, 19);
+    write_documents(&nodes[0], &documents[..54]);
+    let (_, c, first) = named(&nodes);
+    everywhere(&nodes, &c, &first);
+    // Searches through every Node from now on, each answered.
+    let (held_back, _) = hold_files(&network, &nodes);
+    let done = Arc::new(AtomicBool::new(false));
+    let path = format!("{COLLECTIONS}/vectors/search");
+    let body = vector_search(&documents[0]["vectors"]["embedding"], false).to_string();
+    let searching: Vec<_> = (nodes.iter())
+        .map(|node| {
+            let (api, done, path, body) = (
+                node.api.clone(),
+                Arc::clone(&done),
+                path.clone(),
+                body.clone(),
+            );
+            std::thread::spawn(move || {
+                let mut answered = 0;
+                while !done.load(Ordering::SeqCst) {
+                    let (status, found) = runtime().block_on(call(&api, "POST", &path, &body));
+                    assert_eq!(status, StatusCode::OK, "{found}");
+                    answered += 1;
+                }
+                answered
+            })
+        })
+        .collect();
+    write_documents(&nodes[0], &documents[54..]);
+    let (_, c, second) = named_from(&nodes, 2);
+    assert_eq!((second.version, second.node), (2, trainer));
+    // The Primary Replica cannot copy the version named, and serves on the one before it.
+    assert_eq!(held(&nodes[p], &c), [1]);
+    for node in &nodes {
+        let (status, found) = search(
+            node,
+            "vectors",
+            &vector_search(&documents[0]["vectors"]["embedding"], false),
+        );
+        assert_eq!(status, StatusCode::OK, "{found}");
+    }
+    assert_eq!(held(&nodes[p], &c), [1]);
+    assert_eq!(
+        primary_of(&nodes, c.identity(0)),
+        Some(p),
+        "moved meanwhile"
+    );
+    held_back.store(false, Ordering::SeqCst);
+    everywhere(&nodes, &c, &second);
+    done.store(true, Ordering::SeqCst);
+    for searches in searching {
+        assert!(searches.join().unwrap() > 0);
+    }
 }

@@ -834,24 +834,38 @@ impl ShardService {
                 let shards: Vec<_> = (self.searchable(shards, &primary_terms).await?.into_iter())
                     .map(|(s, ())| s)
                     .collect();
-                for shard in shards.iter().filter(|s| s.replicated) {
-                    let catalog = self.catalog.upgrade().map(|store| store.snapshot());
-                    let c = catalog
-                        .as_deref()
-                        .and_then(|c| crate::coordinator::locate(c, shard.identity));
-                    if let Some((c, _)) = c {
-                        groups::eligible(shard, c, &clauses, self.groups.node())?;
-                    }
-                }
+                // A replicated Shard's Replica not eligible for a vector search refuses that
+                // Shard's round alone, so a partial search leaves only it out; its Collection not
+                // in this Node's Catalog, it is not served unchecked.
+                let refused: Vec<Option<ApiError>> = (shards.iter())
+                    .map(|shard| {
+                        if !shard.replicated || clauses.vector.is_none() {
+                            return None;
+                        }
+                        let catalog = self.catalog.upgrade().map(|store| store.snapshot());
+                        let c = (catalog.as_deref())
+                            .and_then(|c| crate::coordinator::locate(c, shard.identity));
+                        let Some((c, _)) = c else {
+                            return Some(ApiError::ShardUnavailable);
+                        };
+                        groups::eligible(shard, c, &clauses, self.groups.node()).err()
+                    })
+                    .collect();
+                let shards: Vec<_> = (shards.into_iter().zip(&refused))
+                    .filter(|(_, refused)| refused.is_none())
+                    .map(|(s, _)| s)
+                    .collect();
                 let lists = blocking(move || {
                     let searched = shard_ops::search_shards(&engine, &shards, &clauses, rerank);
                     (searched.into_iter())
                         .map(|s| s.map(|(_, lists)| lists))
-                        .collect()
+                        .collect::<Vec<_>>()
                 });
-                A::Search {
-                    lists: lists.await?,
-                }
+                let mut lists = lists.await?.into_iter();
+                let lists = (refused.into_iter())
+                    .map(|refused| refused.map_or_else(|| lists.next().expect("searched"), Err))
+                    .collect();
+                A::Search { lists }
             }
             Q::SearchRandom {
                 shards,

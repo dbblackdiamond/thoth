@@ -91,6 +91,10 @@ fn file_version(file: &str) -> Option<(u64, u64)> {
 /// Each Shard's answer in `held`, what each Replica reached holds by its Shard's position
 /// ([`Coordinator::held`]): its Primary Replica's when reached. What the list-count schedule
 /// counts and the sample weighs, a Shard once.
+///
+/// shortcut: a replicated Shard's answer is its first Data Replica's reached, this Node's
+/// first ([`Coordinator::data_replicas`]), which may lag the Shard's commits; take the most
+/// applied one's once replicated Collections are hardened (thoth-ng-5eyq.26).
 fn shards(held: &[(usize, Held)]) -> impl Iterator<Item = &(usize, Held)> {
     held.chunk_by(|a, b| a.0 == b.0)
         .map(|replicas| &replicas[0])
@@ -603,6 +607,10 @@ impl Coordinator {
     /// Shard's, which has none in the Catalog, by each of its Data Replicas in turn until one
     /// answers ([`Self::data_replicas`]): any one's applied state serves a sample. One without
     /// room for it (`Overloaded`) answers for the Shard, as a Primary Replica does.
+    ///
+    /// shortcut: the first Data Replica that answers samples the Shard, though it may lag its
+    /// commits; sample the most applied one once replicated Collections are hardened
+    /// (thoth-ng-5eyq.26).
     fn shard_call(
         &self,
         rt: &tokio::runtime::Runtime,
