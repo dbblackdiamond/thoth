@@ -85,6 +85,19 @@ pub(crate) fn abandon(
     Ok(())
 }
 
+/// [`super::Engine::reject_import`]: marked again first, so a crash anywhere leaves an import
+/// that did not finish, to clear again.
+pub(crate) fn reject(
+    engine: Arc<EngineInner>,
+    fs: Arc<dyn Fs>,
+    root: &Path,
+    identity: ShardIdentity,
+) -> Result<(), LogError> {
+    drop(fs.create(&root.join(IMPORTING))?);
+    fs.sync_dir(root)?;
+    abandon(engine, fs, root, identity)
+}
+
 /// Removes `path`, a file, or every file under it, keeping the directories, which the next
 /// import fills again.
 fn remove_files(fs: &dyn Fs, path: &Path) -> Result<(), FsError> {

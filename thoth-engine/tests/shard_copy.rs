@@ -664,6 +664,34 @@ fn an_import_abandoned_leaves_a_directory_where_a_shard_opens_empty() {
     assert!(replica.get(b"k-new").unwrap().is_some());
 }
 
+/// An import that finished, its Shard opened and closed again, rejected
+/// (`Engine::reject_import`), leaves its directory without a file and the identity's keyspaces
+/// empty: a Shard opens there empty, holding nothing the import loaded.
+#[test]
+fn an_import_rejected_once_finished_leaves_a_directory_where_a_shard_opens_empty() {
+    let h = harness();
+    let src = h.open(unsynced_fs());
+    for i in 0..20 {
+        append(&src, &format!("op-{i}"), vec![put(&format!("k{i}"), b"v")]).unwrap();
+    }
+    settle(&src);
+    let export = src.export(MOVE).unwrap();
+    let c = copied(&src, &export);
+    let engine = Engine::open(&h.root.with_file_name("directories"), h.config.clone()).unwrap();
+    let (fs, dst) = (unsynced_fs(), h.root.with_file_name("replica"));
+    import_copied(&c, &h.root, &engine, fs.clone(), &dst).unwrap();
+    let open = || engine.open_shard(fs.clone(), &dst, IDENTITY, h.clock.clone());
+    let replica = open().unwrap();
+    assert!(replica.get(b"k7").unwrap().is_some());
+    drop(replica);
+    engine.reject_import(fs.clone(), &dst, IDENTITY).unwrap();
+    assert!(!thoth_engine::log::importing(&*fs, &dst).unwrap());
+    assert_eq!(files_under(&dst), Vec::<std::path::PathBuf>::new());
+    let replica = open().unwrap();
+    assert_eq!(replica.get(b"k7").unwrap(), None);
+    assert_eq!(replica.op_id_record(b"op-7").unwrap(), None);
+}
+
 /// A Replica retired from an Engine (`Engine::retire_shard_keyspaces`) opens there again only
 /// once an import has copied it anew, over what a removal cut short left, after a restart too;
 /// one dropped (`Engine::remove_shard_keyspaces`) is claimed by no import, and stays dropped

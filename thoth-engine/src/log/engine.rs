@@ -310,6 +310,19 @@ impl Engine {
     ) -> Result<(), LogError> {
         super::shard_copy::abandon(Arc::clone(&self.inner), fs, root, identity)
     }
+
+    /// Undoes an import into `root` that finished, whose Shard its caller refuses once opened and
+    /// closed again (a Shard snapshot that does not open at its Replication checkpoint): marked
+    /// an import that did not finish, then abandoned ([`Self::abandon_import`]), so nothing of it
+    /// opens and a Shard opens there empty. Refused while the identity is open.
+    pub fn reject_import(
+        &self,
+        fs: Arc<dyn Fs>,
+        root: &Path,
+        identity: ShardIdentity,
+    ) -> Result<(), LogError> {
+        super::shard_copy::reject(Arc::clone(&self.inner), fs, root, identity)
+    }
 }
 
 /// The `dropped` keyspace's mark of an identity a drop removed: never claimed again.
