@@ -667,10 +667,23 @@ impl ShardService {
         identity: ShardIdentity,
         primary_term: u64,
     ) -> Result<Arc<ShardHost>, ApiError> {
-        if self.replicated(identity) {
-            return Err(crate::coordinator::not_for_replicated(identity));
-        }
-        let shard = self.placed(identity, primary_term, holds_primary)?;
+        // Asked only once refused: a Shard of one copy pays nothing for it.
+        let shard = (self.placed(identity, primary_term, holds_primary)).map_err(|e| match self
+            .replicated(identity)
+        {
+            true => crate::coordinator::not_for_replicated(identity),
+            false => e,
+        })?;
+        self.unfenced(shard, primary_term)
+    }
+
+    /// `shard`, unless its Replica has taken a Primary term later than `primary_term`
+    /// ([`fenced`]): refused then, naming the Catalog's version.
+    fn unfenced(
+        &self,
+        shard: Arc<ShardHost>,
+        primary_term: u64,
+    ) -> Result<Arc<ShardHost>, ApiError> {
         match fenced(&shard, primary_term) {
             false => Ok(shard),
             true => {
@@ -702,28 +715,30 @@ impl ShardService {
         }
     }
 
-    /// Whether this Node's Catalog holds Shard `identity` active and replicated: an op of its
-    /// Primary Replica as the Catalog names one is not served for it.
+    /// Whether this Node hosts Shard `identity` with a Replication group: a Data Replica of it
+    /// is placed here ([`ShardHost::replicated`]).
     fn replicated(&self, identity: ShardIdentity) -> bool {
-        let Some(store) = self.catalog.upgrade() else {
-            return false;
-        };
-        let catalog = store.snapshot();
-        crate::coordinator::locate(&catalog, identity)
-            .is_some_and(|(c, at)| c.shards[at].replicated())
+        self.shard(identity).is_ok_and(|s| s.replicated)
     }
 
-    /// This Node's Replica of the replicated Shard `identity`, when its Catalog holds its
-    /// Collection active and places a Data Replica of it here; `None` for a Shard that is not
-    /// replicated; refused otherwise, naming the Catalog's version.
-    fn group(&self, identity: ShardIdentity) -> Result<Option<Arc<Replica>>, ApiError> {
-        let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
-        let (catalog, here) = (store.snapshot(), store.id());
-        drop(store);
-        match crate::coordinator::locate(&catalog, identity).map(|(c, at)| &c.shards[at]) {
-            Some(s) if !s.replicated() => Ok(None),
-            Some(s) if s.data_replicas.contains(&here) => self.groups.replica(identity).map(Some),
-            _ => Err(ApiError::Misrouted(catalog.version)),
+    /// Where a write or a get of Shard `identity` is served here: by the hosted Shard of one
+    /// copy when this Node's Catalog places its Primary Replica here at `primary_term`
+    /// ([`Self::primary`]); else by this Node's Replica of it if it is replicated and hosted
+    /// here, which serves while it is the Primary Replica its group elected; refused otherwise,
+    /// naming the Catalog's version.
+    fn served(
+        &self,
+        identity: ShardIdentity,
+        primary_term: u64,
+    ) -> Result<Result<Arc<ShardHost>, Arc<Replica>>, ApiError> {
+        // As `primary`: the Catalog's check first, all a Shard of one copy pays.
+        let refused = match self.placed(identity, primary_term, holds_primary) {
+            Ok(shard) => return self.unfenced(shard, primary_term).map(Ok),
+            Err(e) => e,
+        };
+        match self.replicated(identity) {
+            true => Ok(Err(self.groups.replica(identity)?)),
+            false => Err(refused),
         }
     }
 
@@ -735,10 +750,9 @@ impl ShardService {
         primary_terms: &[u64],
     ) -> Result<Vec<(Arc<ShardHost>, T)>, ApiError> {
         let parts = self.in_sync(parts, primary_terms)?;
-        for (shard, _) in &parts {
-            if let Some(replica) = self.group(shard.identity)? {
-                groups::leading(&replica, shard.identity, self.groups.node()).await?;
-            }
+        for (shard, _) in parts.iter().filter(|(s, _)| s.replicated) {
+            let replica = self.groups.replica(shard.identity)?;
+            groups::leading(&replica, shard.identity, self.groups.node()).await?;
         }
         Ok(parts)
     }
@@ -771,12 +785,7 @@ impl ShardService {
                 mutations,
                 wait,
             } => {
-                let replica = self.group(shard)?;
-                let identity = shard;
-                let shard = match replica {
-                    Some(_) => None,
-                    None => Some(self.primary(shard, primary_term)?),
-                };
+                let (identity, served) = (shard, self.served(shard, primary_term)?);
                 let decoded = mutations.into_iter().map(|frame| {
                     let record = LogRecord::decode_owned(frame);
                     record.map(|r| r.body).map_err(|e| {
@@ -784,17 +793,19 @@ impl ShardService {
                     })
                 });
                 let mutations = decoded.collect::<Result<_, _>>()?;
-                let (Some(shard), None) = (shard, &replica) else {
-                    let replica = replica.expect("a replicated Shard's Replica");
-                    let written = replica.write(op_id, mutations).await;
-                    let here = (identity, self.groups.node());
-                    let written = written.map_err(|e| groups::write_error(&replica, here, e))?;
-                    return Ok(A::Append {
-                        appended: written.appended,
-                    });
+                let appended = match served {
+                    Ok(shard) => {
+                        let appended =
+                            shard_ops::append(&shard, primary_term, op_id, mutations, wait);
+                        appended.await.map_err(|e| self.stale(e))?
+                    }
+                    Err(replica) => {
+                        let written = replica.write(op_id, mutations).await;
+                        let here = (identity, self.groups.node());
+                        let written = written.map_err(|e| groups::write_error(&replica, here, e));
+                        written?.appended
+                    }
                 };
-                let appended = shard_ops::append(&shard, primary_term, op_id, mutations, wait);
-                let appended = appended.await.map_err(|e| self.stale(e))?;
                 A::Append { appended }
             }
             Q::Get {
@@ -802,15 +813,14 @@ impl ShardService {
                 primary_term,
                 pk,
             } => {
-                if let Some(replica) = self.group(shard)? {
-                    let here = (shard, self.groups.node());
-                    let revision = replica.get(&pk, groups::GET_WITHIN).await;
-                    let revision = revision.map_err(|e| groups::get_error(&replica, here, e))?;
-                    let revision = revision.map(|r| RevisionFrame::of(r, false)).transpose()?;
-                    return Ok(A::Get { revision });
-                }
-                let shard = self.primary(shard, primary_term)?;
-                let revision = blocking(move || shard_ops::get(&shard, &pk)).await??;
+                let revision = match self.served(shard, primary_term)? {
+                    Ok(shard) => blocking(move || shard_ops::get(&shard, &pk)).await??,
+                    Err(replica) => {
+                        let here = (shard, self.groups.node());
+                        let revision = replica.get(&pk, groups::GET_WITHIN).await;
+                        revision.map_err(|e| groups::get_error(&replica, here, e))?
+                    }
+                };
                 let revision = revision.map(|r| RevisionFrame::of(r, false)).transpose()?;
                 A::Get { revision }
             }

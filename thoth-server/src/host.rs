@@ -23,6 +23,9 @@ pub struct ShardHost {
     /// Shared with its Replica, for a replicated Shard (`crate::groups`): closed once both let
     /// go of it.
     pub shard: Arc<Shard>,
+    /// Whether it runs a Replication group, which serves its writes, gets and searches: read
+    /// here, not from the Catalog, so a Shard of one copy pays nothing for it.
+    pub replicated: bool,
     pub searcher: Searcher,
     /// One per vector definition declared; the reconcile adds the ones an alter declares.
     vectors: Mutex<Vec<VectorIndex>>,
@@ -135,6 +138,7 @@ impl ShardHost {
             _worker: DerivedWorker::start(deriver, config),
             identity,
             shard,
+            replicated,
             searcher,
             vectors: Mutex::new(vectors),
             open,
