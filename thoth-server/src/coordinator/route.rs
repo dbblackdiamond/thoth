@@ -576,8 +576,13 @@ impl Coordinator {
             false => Some(self.round_slot().await?),
         };
         let answer = self.service.serve(request).await;
-        // An op of one Shard fails whole; a search's round answers each Shard's outcome.
+        // An op of one Shard fails whole; a search's round answers each Shard's outcome, or
+        // fails whole for a replicated Shard's Replica: each whose group failed here.
         let failures: Vec<_> = match &answer {
+            Err(e @ ApiError::ShardFailed(_)) if shard.is_none() => (named.iter())
+                .filter(|s| self.groups.failed_here(**s))
+                .map(|s| (*s, e))
+                .collect(),
             Err(e) => shard.map(|s| (s, e)).into_iter().collect(),
             Ok(a) => (named.into_iter().zip(a.refusals()))
                 .filter_map(|(s, e)| Some((s, e?)))

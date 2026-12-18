@@ -1392,6 +1392,85 @@ fn a_shard_whose_replica_s_disk_fails_stops_its_node_and_its_group_elects_among_
     });
 }
 
+/// Node 2, of three, holds the Primary Replica of a Collection of one Shard, whose group fails
+/// there on its disk with no call that finds it; then a search through Node `through` finds
+/// it failed. Node 2 stops as a Node whose Shard of one copy failed does, and the others elect:
+/// the search, through Node 0, is answered by the Primary Replica they elect.
+fn a_search_finds_a_replica_s_group_failed(through: usize) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let disk = Arc::new(HeldFs::default());
+    let fs = Arc::clone(&disk);
+    let nodes = cluster_on(&network, &configs, move |i| match i {
+        2 => Arc::new(Held(Arc::clone(&fs))),
+        _ => Arc::new(RealFs),
+    });
+    create(&nodes[0], &decl("failing", 1, 3));
+    let c = same(&nodes).collection(1, "failing").unwrap().clone();
+    let identity = c.identity(0);
+    runtime().block_on(async {
+        assert_eq!(put(&nodes[0], "failing", 0, "").await.0, StatusCode::OK);
+    });
+    let query = json!({ "text": { "query": "replicated" }, "top_k": 5 });
+    let hits = |n: &Node| {
+        search(n, "failing", &query).1["hits"]
+            .as_array()
+            .map(Vec::len)
+    };
+    until(Duration::from_secs(60), "not searchable", || {
+        hits(&nodes[0]) == Some(1)
+    });
+    hand_to(&nodes, 2, identity);
+    let shard = (dirs[2].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1");
+    disk.fail(shard);
+    // Written to past the Server, the Replica's group fails on its Replication WAL's sync; a
+    // write the Primary Replica just handed the role refuses at first is written again.
+    let replica = replica_on(&nodes[2], identity);
+    until(Duration::from_secs(10), "its group runs", || {
+        let write = replica.write(b"past-the-server".to_vec(), Vec::new());
+        let written = runtime().block_on(write);
+        assert!(written.is_err(), "{written:?}");
+        replica
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .running_state
+            .is_err()
+    });
+    assert_eq!(nodes[2].coordinator.stopping(), None);
+    let (status, found) = search(&nodes[through], "failing", &query);
+    eprintln!("the search through Node {through}: {status} {found}");
+    assert_eq!(nodes[2].coordinator.stopping(), Some(Stop::ShardFailed));
+    let listed = nodes[2].coordinator.not_open();
+    assert_eq!(
+        (listed.len(), listed[0].collection_id),
+        (1, c.id),
+        "{listed:?}"
+    );
+    if through == 0 {
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["hits"].as_array().map(Vec::len), Some(1), "{found}");
+    }
+    assert!(led(&nodes[..2], identity) < 2);
+    assert_eq!(hits(&nodes[1]), Some(1));
+}
+
+#[test]
+fn a_search_that_finds_another_node_s_replica_failed_stops_that_node_and_is_answered_by_the_one_the_others_elect(
+) {
+    a_search_finds_a_replica_s_group_failed(0);
+}
+
+#[test]
+fn a_search_that_finds_its_own_node_s_replica_failed_stops_its_node() {
+    a_search_finds_a_replica_s_group_failed(2);
+}
+
 #[test]
 fn a_search_through_any_node_waits_out_an_election_as_writes_and_gets_do() {
     let network = InMemoryNetwork::new(0, Faults::default());

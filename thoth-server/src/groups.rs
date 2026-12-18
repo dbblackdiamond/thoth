@@ -699,6 +699,22 @@ impl Groups {
         }
     }
 
+    /// Whether this Node's Replica of Shard `identity` runs a group stopped by its storage or a
+    /// panic ([`stopped`]): its Shard failed here.
+    pub(crate) fn failed_here(&self, identity: ShardIdentity) -> bool {
+        let replica = match lock(&self.members).get(&identity) {
+            Some(Member::Running(replica)) => Arc::clone(replica),
+            _ => return false,
+        };
+        let state = replica
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .running_state
+            .clone();
+        matches!(state, Err(fatal) if fatal != openraft::errors::Fatal::Stopped)
+    }
+
     /// The Replicas running here, by Shard: what tests and measures read.
     #[doc(hidden)]
     pub fn running_replicas(&self) -> Vec<(ShardIdentity, Arc<Replica>)> {

@@ -628,9 +628,10 @@ impl Coordinator {
     }
 
     /// `e`, the failure of a search round sent to Node `from` for the Shards `ats` of `c`: for
-    /// a replicated Shard among them whose Node was not reached, did not answer, or holds no
-    /// Replica that serves, a refusal naming no Primary Replica, so that the search asks the
-    /// next Data Replica ([`Groups::refused`]); every other Shard of `ats` that is replicated
+    /// a replicated Shard among them whose Node was not reached, did not answer, holds no
+    /// Replica that serves, or holds one whose group failed (which stops that Node, and the
+    /// group elects among the others), a refusal naming no Primary Replica, so that the search
+    /// asks the next Data Replica ([`Groups::refused`]); every other Shard of `ats` that is replicated
     /// is routed on too, so that one round's stale routes are all taken up at once. A search
     /// that allows partial results leaves such Shards out instead.
     ///
@@ -646,9 +647,10 @@ impl Coordinator {
             .filter(|at| c.shards[*at].replicated())
             .collect();
         match (e, replicated.split_first()) {
-            (ApiError::ShardUnavailable | ApiError::Deadline, Some((first, others)))
-                if !partial =>
-            {
+            (
+                ApiError::ShardUnavailable | ApiError::Deadline | ApiError::ShardFailed(_),
+                Some((first, others)),
+            ) if !partial => {
                 for at in others {
                     let replicas = &c.shards[*at].data_replicas;
                     self.groups
@@ -730,7 +732,12 @@ impl Coordinator {
                 let identity = c.identity(at);
                 let unrouted = |e| self.unrouted(c, (self.node_id(), &[at]), partial, e);
                 let replica = self.groups.replica(identity).map_err(unrouted)?;
-                crate::groups::leading(&replica, identity, self.node_id()).await?;
+                let leading = crate::groups::leading(&replica, identity, self.node_id()).await;
+                // Its group failed here: this Node stops, as for a Shard of one copy.
+                leading.map_err(|e| match e {
+                    e @ ApiError::ShardFailed(_) => self.failed(c, at, e),
+                    e => e,
+                })?;
                 let eligible = crate::groups::eligible(&shard, c, clauses, self.node_id());
                 if kept(&mut partial.then_some(&mut missing), &[at], eligible)?.is_none() {
                     route[0].1.retain(|a| *a != at);
