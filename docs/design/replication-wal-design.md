@@ -434,6 +434,8 @@ On `main` the Node holding the Primary Replica of the Collection's lowest-number
 
 Codebooks stay out of the Raft history. They shape only each copy's own indexes, which ADR-0018 already lets differ. A copy without the version named is not eligible for a vector search (section 6), one just installed from a snapshot included.
 
+Built in `thoth-ng-5eyq.19`. An install writes the Codebook file and publishes a manifest naming it, as a Segment build does: derived state of that Replica alone, never a Batch, so the Engine still sees committed Batches only. A Replica refuses a search's round reading a vector definition while it holds a version below the one its Node's Catalog names, saying so (`NotEligible`), and the routing Node asks the next Data Replica. Each Node's Codebook look installs the version named on every Replica it holds below it, whatever opened or installed that Replica, so a Search-only Replica needs nothing more.
+
 ### Drop, planned stops and a member that cannot open
 
 - **Drop.** The Catalog drives it as today, with no membership change. Each Node holding a copy stops its member, removes the Shard's files, keyspaces, WAL, vote and checkpoint, and reports. A Collection id is never reused, so a late message finds no group.

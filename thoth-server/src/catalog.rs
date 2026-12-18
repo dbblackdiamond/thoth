@@ -2888,8 +2888,12 @@ mod tests {
         c.fields = BTreeMap::from([("embedding".to_string(), vector.clone())]);
         c.field_ids = Some(BTreeMap::new());
         catalog.apply(creating(c)).unwrap();
-        // Shard n is on Node n, which holds its Primary Replica.
+        // Shard n is on Node n, which holds its Primary Replica, and trains through it alone.
         let created = catalog.collections[0].clone();
+        for s in &created.shards {
+            let trainers: Vec<Uuid> = s.trainers().collect();
+            assert_eq!(trainers, [s.primary_replica.unwrap()]);
+        }
         let down = |n: &[usize]| n.iter().map(|at| nodes[*at]).collect::<BTreeSet<_>>();
         assert_eq!(catalog.stand_in(&created, &down(&[])), Some(nodes[0]));
         assert_eq!(catalog.stand_in(&created, &down(&[0])), Some(nodes[1]));

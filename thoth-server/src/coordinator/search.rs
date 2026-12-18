@@ -552,6 +552,8 @@ impl Coordinator {
         // until nine tenths of the request deadline, so a search waits out an election.
         let bound = start + self.server.request_deadline * 9 / 10;
         let (mut pause, mut hops) = (Duration::from_millis(10), 0);
+        // The last Replica's refusal that said why it is not eligible, answered at the bound.
+        let mut ineligible = None;
         loop {
             let refused = match &found {
                 // A replicated Shard's Replica that is not its Primary Replica, not sure it is,
@@ -563,7 +565,10 @@ impl Coordinator {
                     term,
                 }) => Some((*shard, *from, *leader, *term)),
                 // Or not eligible for the search: the next Data Replica is asked.
-                Err(ApiError::NotEligible { shard, from, .. }) => Some((*shard, *from, None, 0)),
+                Err(e @ ApiError::NotEligible { shard, from, .. }) => {
+                    ineligible = Some(e.clone());
+                    Some((*shard, *from, None, 0))
+                }
                 _ => None,
             };
             let version = match (&found, refused) {
@@ -580,11 +585,7 @@ impl Coordinator {
                     } else {
                         let now = Instant::now();
                         if now >= bound {
-                            // Why the last Replica asked did not serve it, when it says.
-                            return Err(match found {
-                                Err(e @ ApiError::NotEligible { .. }) => e,
-                                _ => ApiError::ShardUnavailable,
-                            });
+                            return Err(ineligible.unwrap_or(ApiError::ShardUnavailable));
                         }
                         tokio::time::sleep_until((now + pause).min(bound).into()).await;
                         (pause, hops) = ((pause * 2).min(Duration::from_millis(500)), 0);

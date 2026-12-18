@@ -42,8 +42,9 @@ pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
 
 /// The refusal of an op served by the Primary Replica the Catalog names, for the replicated
 /// Shard `identity`, whose Catalog names none: its writes and gets go through its Replication
-/// group ([`Coordinator::on_group`]), and its other such ops (a Delete job's, a Codebook's) are
-/// not served for a replicated Collection yet.
+/// group ([`Coordinator::on_group`]), a Codebook's go to its Data Replicas
+/// (`coordinator::codebooks`), and its other such ops (a Delete job's) are not served for a
+/// replicated Collection yet.
 pub(crate) fn not_for_replicated(identity: ShardIdentity) -> ApiError {
     ApiError::InvalidRequest(format!(
         "Shard {} is replicated: its Primary Replica is its Replication group's, which the Catalog does not name, and this op is not served for a replicated Collection yet",
