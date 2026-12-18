@@ -1272,11 +1272,24 @@ impl Catalog {
                 "Node {node} is not draining: mark it draining first"
             ));
         }
-        let held: Vec<String> = (self.collections.iter())
-            .flat_map(|c| c.shards.iter().map(move |s| (c, s)))
-            .filter(|(_, s)| s.placement.contains(&node))
-            .map(|(c, s)| format!("`{}` ({}) Shard {}", c.name, c.id, s.shard_id))
-            .collect();
+        let (mut held, mut replicated) = (Vec::new(), Vec::new());
+        let shards = (self.collections.iter()).flat_map(|c| c.shards.iter().map(move |s| (c, s)));
+        for (c, s) in shards.filter(|(_, s)| s.placement.contains(&node)) {
+            let shard = format!("`{}` ({}) Shard {}", c.name, c.id, s.shard_id);
+            match s.replicated() {
+                true => replicated.push(shard),
+                false => held.push(shard),
+            }
+        }
+        // shortcut: a Data Replica does not move off a Node yet, as a Move of a replicated
+        // Collection is refused; move it as a change of its group's Data Replicas
+        // (thoth-ng-5eyq.26).
+        if !replicated.is_empty() {
+            return Err(format!(
+                "Node {node} holds Data Replicas of the replicated Shards {}, which do not move off a Node yet: drop their Collections first",
+                replicated.join(", ")
+            ));
+        }
         match held.is_empty() {
             true => Ok(()),
             false => Err(format!(
@@ -3045,6 +3058,14 @@ mod tests {
             String::from_utf8_lossy(&bytes).contains("data_replicas")
         };
         assert_eq!((names("one"), names("three")), (false, true));
+        // A draining Node holding Data Replicas is told they do not move, not to move them.
+        one.nodes.get_mut(&ids[1]).unwrap().state = NodeState::Draining;
+        let why = one.removable(ids[1]).unwrap_err();
+        assert!(why.contains("do not move off a Node yet"), "{why}");
+        assert!(
+            why.contains("`three`") && !why.contains("move them off"),
+            "{why}"
+        );
     }
 
     #[test]
