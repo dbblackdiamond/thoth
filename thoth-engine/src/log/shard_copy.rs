@@ -62,6 +62,29 @@ pub fn importing(fs: &dyn Fs, root: &Path) -> Result<bool, LogError> {
     Ok(names(fs, root)?.iter().any(|n| n == IMPORTING))
 }
 
+/// [`super::Engine::abandon_import`]. The marker goes last: a crash before leaves the import
+/// marked, to clear again.
+pub(crate) fn abandon(
+    engine: Arc<EngineInner>,
+    fs: Arc<dyn Fs>,
+    root: &Path,
+    identity: ShardIdentity,
+) -> Result<(), LogError> {
+    let names = names(&*fs, root)?;
+    if !names.iter().any(|n| n == IMPORTING) {
+        return Ok(());
+    }
+    // Claimed with its keyspaces cleared, then let go for the open.
+    drop(engine.claim(identity, true)?);
+    for name in names.iter().filter(|n| *n != IMPORTING) {
+        remove_files(&*fs, &root.join(name))?;
+    }
+    fs.sync_dir(root)?;
+    fs.remove(&root.join(IMPORTING))?;
+    fs.sync_dir(root)?;
+    Ok(())
+}
+
 /// Removes `path`, a file, or every file under it, keeping the directories, which the next
 /// import fills again.
 fn remove_files(fs: &dyn Fs, path: &Path) -> Result<(), FsError> {

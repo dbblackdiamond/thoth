@@ -298,6 +298,18 @@ impl Engine {
     ) -> Result<ShardImport, LogError> {
         ShardImport::begin(Arc::clone(&self.inner), fs, root, manifest, through)
     }
+
+    /// Clears what an import into `root` that did not finish left there ([`ShardImport`]): the
+    /// identity's keyspaces, every file under `root`, then the marker, so a Shard opens there
+    /// empty. Nothing if no import is marked there. Refused while the identity is open.
+    pub fn abandon_import(
+        &self,
+        fs: Arc<dyn Fs>,
+        root: &Path,
+        identity: ShardIdentity,
+    ) -> Result<(), LogError> {
+        super::shard_copy::abandon(Arc::clone(&self.inner), fs, root, identity)
+    }
 }
 
 /// The `dropped` keyspace's mark of an identity a drop removed: never claimed again.

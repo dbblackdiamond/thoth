@@ -236,7 +236,7 @@ pub enum LogError {
     NotReplicated(ShardIdentity),
     /// A Shard with a Replication group whose Replication checkpoint and Canonical log do not
     /// establish one applied prefix: it does not serve, and names why; it never guesses a
-    /// position (RS4). A Shard snapshot recovers it (thoth-ng-5eyq.8).
+    /// position (RS4). A Shard snapshot installed over it will recover it (thoth-ng-5eyq.9).
     #[error("{path}: no consistent Applied position, the Replica does not serve: {reason}")]
     NoAppliedPosition { path: PathBuf, reason: String },
 }
@@ -1251,11 +1251,9 @@ impl Shard {
             applied: Arc::default(),
         });
         // A Shard with a Replication group skips a Pack only if expired at its durable Replication
-        // checkpoint, never by this Node's clock (RS4).
-        //
-        // shortcut: no Shard snapshot is restored yet; one (thoth-ng-5eyq.8) installs its
-        // Replication checkpoint as this cut, so its rebuild expires Op ids as the Replica that
-        // exported it did: hook it in here.
+        // checkpoint, never by this Node's clock (RS4). A Shard installed from a Shard snapshot
+        // opens at the snapshot's Replication checkpoint, which the import's Manifest keeps, so
+        // its rebuild expires Op ids as the Replica that exported it did (RS6).
         let expiry = match &cut {
             Some(c) => c.op_ids_expired_through_ms,
             None if replicated => None,

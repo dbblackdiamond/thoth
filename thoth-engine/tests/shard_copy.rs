@@ -610,6 +610,60 @@ fn an_import_refuses_a_shard_directory_a_gap_in_its_frames_and_a_missing_directo
     );
 }
 
+/// The files under `dir`, in its subdirectories too.
+fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => files.extend(files_under(&path)),
+            false => files.push(path),
+        }
+    }
+    files
+}
+
+/// An import that did not finish, abandoned (`Engine::abandon_import`), leaves its directory
+/// without a file and the identity's keyspaces empty, its marker removed last: a Shard opens
+/// there empty, holding nothing the import loaded. With no import marked, it changes nothing.
+#[test]
+fn an_import_abandoned_leaves_a_directory_where_a_shard_opens_empty() {
+    let h = harness();
+    let src = h.open(unsynced_fs());
+    for i in 0..20 {
+        append(&src, &format!("op-{i}"), vec![put(&format!("k{i}"), b"v")]).unwrap();
+    }
+    settle(&src);
+    let export = src.export(MOVE).unwrap();
+    let c = copied(&src, &export);
+    let engine = Engine::open(&h.root.with_file_name("directories"), h.config.clone()).unwrap();
+    let fs = unsynced_fs();
+    let dst = h.root.with_file_name("replica");
+    let begin = engine.import_shard(fs.clone(), &dst, c.manifest.clone(), c.through);
+    let mut import = begin.unwrap();
+    copy_files(&h.root, &c.manifest, &dst);
+    for (d, e) in Directory::ALL.into_iter().zip(&c.directories) {
+        let entries = e.iter().map(|(k, v)| Ok((k, v)));
+        import.load_directory(d, entries).unwrap();
+    }
+    drop(import);
+    assert!(thoth_engine::log::importing(&*fs, &dst).unwrap());
+    engine.abandon_import(fs.clone(), &dst, IDENTITY).unwrap();
+    assert!(!thoth_engine::log::importing(&*fs, &dst).unwrap());
+    assert_eq!(files_under(&dst), Vec::<std::path::PathBuf>::new());
+    let opened = engine.open_shard(fs.clone(), &dst, IDENTITY, h.clock.clone());
+    let replica = opened.unwrap();
+    assert_eq!(replica.get(b"k7").unwrap(), None);
+    assert_eq!(replica.op_id_record(b"op-7").unwrap(), None);
+    append(&replica, "op-new", vec![put("k-new", b"v")]).unwrap();
+    drop(replica);
+    engine.abandon_import(fs.clone(), &dst, IDENTITY).unwrap();
+    let replica = engine
+        .open_shard(fs, &dst, IDENTITY, h.clock.clone())
+        .unwrap();
+    assert!(replica.get(b"k-new").unwrap().is_some());
+}
+
 /// A Replica retired from an Engine (`Engine::retire_shard_keyspaces`) opens there again only
 /// once an import has copied it anew, over what a removal cut short left, after a restart too;
 /// one dropped (`Engine::remove_shard_keyspaces`) is claimed by no import, and stays dropped

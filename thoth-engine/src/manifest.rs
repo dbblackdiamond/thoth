@@ -764,8 +764,8 @@ pub struct ManifestDelta {
     /// Marks the Shard as one with a Replication group, for good (RS1).
     pub replicated: bool,
     /// Replaces the encoded Replication checkpoint of a Shard with a Replication group that is
-    /// not open, as a Shard snapshot's install will (thoth-ng-5eyq.8), and tests do. An open
-    /// Shard's publishes carry its live one instead.
+    /// not open, as tests do. An open Shard's publishes carry its live one instead, and a Shard
+    /// snapshot's install the exporter's, in the Manifest it imports (RS6).
     pub replication: Option<Vec<u8>>,
 }
 
