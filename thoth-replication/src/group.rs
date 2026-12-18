@@ -371,10 +371,13 @@ pub struct Replica {
 }
 
 /// How long a Primary Replica goes without an answer from a majority of its Data Replicas before
-/// it steps down ([`Replica::step_down`]): the Catalog's group's margin, `QUORUM_LOST_AFTER` in
-/// `thoth-server`, 10 s at a 500 ms heartbeat, scaled to this group's 1 s heartbeat: twenty
-/// heartbeats, five times the longest election timeout ([`config`]).
-pub const QUORUM_LOST_AFTER: Duration = Duration::from_secs(20);
+/// it steps down ([`Replica::step_down`]): by the rationale of the Catalog's margin
+/// (`QUORUM_LOST_AFTER` in `thoth-server`), three times the longest election timeout
+/// ([`config`], 4 s), past which a Data Replica that heard nothing stands for election already,
+/// and well above the slowest write measured (1.15 s). The smallest margin that meets it: a
+/// write pending on a Primary Replica cut off holds its caller this long before it is sent to
+/// another under its Op id (replication design section 11, "Losing a quorum").
+pub const QUORUM_LOST_AFTER: Duration = Duration::from_secs(12);
 
 impl Replica {
     /// Starts the Replica `id` of `shard`'s Replication group, its Shard opened with a group
