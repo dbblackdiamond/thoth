@@ -22,25 +22,29 @@
 //!
 //! in the order HEAD, every directory in [`Directory::ALL`]'s order, each file with its data, the
 //! frames, END. The Replica receiving it checks each record and stages it in a file outside its
-//! Shard directory ([`Receiver`]); a record damaged, out of place, or a transfer that stops before
-//! END is refused there, and openraft sends the snapshot again. The state machine then installs
-//! the staged snapshot into its empty Shard directory (`Engine::import_shard`): until the import
-//! finishes, the directory holds a marker that refuses an open, so nothing is served from a
-//! snapshot installed in part.
+//! Shard directory ([`Receiver`]): a record damaged, past [`MAX_RECORD`] or out of place, a head
+//! whose last Seq is not its Replication checkpoint's, a file the Manifest does not name, one of
+//! another length than its record or the Manifest says, one missing, or a transfer that stops
+//! before END is refused there, and openraft sends the snapshot again. The state machine then
+//! installs the staged snapshot into its empty Shard directory (`Engine::import_shard`): until
+//! the import finishes, the directory holds a marker that refuses an open, so nothing is served
+//! from a snapshot installed in part.
 use crate::group::Types;
 use openraft::type_config::alias::SnapshotMetaOf;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use thoth_engine::clock::Clock;
 use thoth_engine::fs::{Fs, FsError, FsFile};
 use thoth_engine::log::{
-    Directory, Engine, LogError, ReplicationCheckpoint, Shard, ShardExport, ShardIdentity,
+    Directory, Engine, LogError, Reopened, ReplicationCheckpoint, Shard, ShardExport, ShardIdentity,
 };
 use thoth_engine::manifest::Manifest;
+use thoth_format::limits::MAX_FRAME_BYTES;
 use thoth_format::LogRecord;
 
 /// The format version of a transfer.
@@ -55,6 +59,10 @@ const END: u8 = 6;
 const RECORD_HEAD: usize = 8;
 /// A DIRECTORY, DATA or FRAMES record carries about this many bytes.
 const CHUNK: usize = 1 << 20;
+/// The longest record taken, its head included: a FRAMES record holds frames up to [`CHUNK`]
+/// and one more, which may be the largest frame, a Batch's whole; every other record is about
+/// [`CHUNK`]. A length past it is refused before anything is read or allocated for it.
+pub const MAX_RECORD: usize = MAX_FRAME_BYTES + 2 * CHUNK;
 
 /// The holder of a Shard snapshot's retention pin is named with this and a number: a Replica
 /// opened releases every such pin its Shard holds, which a Replica stopped or cut off power in a
@@ -91,10 +99,41 @@ pub struct Placement {
     pub staging: PathBuf,
 }
 
+/// Whether `path` is gone, or is removed now.
+fn remove_if_there(fs: &dyn Fs, path: &Path) -> io::Result<()> {
+    match fs.remove(path) {
+        Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed.map_err(io),
+    }
+}
+
 impl Placement {
-    /// Opens a Shard with a Replication group, empty, where none is: an import that did not
-    /// finish there is cleared first.
+    /// Its Shard, opened with a Replication group, if its directory holds one committed: not an
+    /// import that did not finish there. `None` otherwise, for a Replica that holds no Shard.
+    pub fn open_if_held(&self) -> io::Result<Option<Shard>> {
+        let (fs, root) = (Arc::clone(&self.fs), &self.root);
+        let names = match fs.list(root) {
+            Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            listed => listed.map_err(io)?,
+        };
+        let committed = names.iter().any(|n| n == "CURRENT");
+        if !committed || thoth_engine::log::importing(&*fs, root).map_err(log)? {
+            return Ok(None);
+        }
+        let clock = Arc::clone(&self.clock);
+        let shard = (self.engine).open_replicated_shard(fs, root, self.identity, clock);
+        shard.map(Some).map_err(log)
+    }
+
+    /// Removes what a transfer left staged: one cut short, or the Replica stopped in it.
+    pub(crate) fn clear_staging(&self) -> io::Result<()> {
+        remove_if_there(&*self.fs, &self.staging)
+    }
+
+    /// Opens a Shard with a Replication group, empty, where none is: what a transfer staged and
+    /// an import that did not finish there are cleared first.
     pub(crate) fn open_empty(&self) -> io::Result<Shard> {
+        self.clear_staging()?;
         let (fs, root) = (Arc::clone(&self.fs), &self.root);
         if thoth_engine::log::importing(&*fs, root).map_err(log)? {
             (self
@@ -123,8 +162,19 @@ fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A record of `len` bytes after its head is refused past [`MAX_RECORD`].
+fn within_max(len: usize) -> io::Result<()> {
+    if RECORD_HEAD + len > MAX_RECORD {
+        return Err(invalid(format!(
+            "a record of {len} bytes, past the largest a transfer holds, {MAX_RECORD}"
+        )));
+    }
+    Ok(())
+}
+
 /// The kind and payload of the record `bytes` holds whole, with a valid checksum.
 fn parse(bytes: &[u8]) -> io::Result<(u8, &[u8])> {
+    within_max(bytes.len().saturating_sub(RECORD_HEAD))?;
     let head = bytes
         .get(..RECORD_HEAD)
         .ok_or_else(|| invalid("a record shorter than its head"))?;
@@ -157,6 +207,124 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
+/// A HEAD record's, checked: of this format's version, its Manifest's Replication checkpoint at
+/// its meta's entry and at its own last Seq, where the copy's log ends, so a copy opens at the
+/// checkpoint (RS6). Where a transfer's checks begin: from another Node, nothing is trusted.
+fn check_head(payload: &[u8]) -> io::Result<(Head, Manifest)> {
+    let head: Head = ciborium::from_reader(payload)
+        .map_err(|e| invalid(format!("HEAD does not decode: {e}")))?;
+    if head.version != VERSION {
+        return Err(invalid(format!(
+            "a Shard snapshot of format version {}, which this build cannot read",
+            head.version
+        )));
+    }
+    let manifest = Manifest::decode(&head.manifest).map_err(invalid)?;
+    let checkpoint = manifest.replication_checkpoint().map_err(invalid)?;
+    let at = checkpoint.as_ref().map(|c| (c.entry, c.seq));
+    let entry = head.meta.last_log_id.map(|l| crate::group::entry_id(&l));
+    if entry.is_none() || at != Some((entry, head.through)) {
+        return Err(invalid(format!(
+            "a Shard snapshot at entry {entry:?}, its log through Seq {}, whose Manifest holds \
+             the Replication checkpoint at {at:?}",
+            head.through
+        )));
+    }
+    Ok((head, manifest))
+}
+
+/// The files a transfer's Manifest names, each to come once and whole: of the length its FILE
+/// record says, which for a Pack's log must be the one the Manifest records (RS6).
+///
+/// shortcut: the Manifest records the length of a Pack's log alone, and the CRC of a Codebook
+/// alone, which the Engine checks as it loads one; every other file is taken at the length its
+/// FILE record says, each record's CRC32C checked, as a Move's bootstrap takes them (MV1).
+/// Record each file's length and CRC in the Manifest once Shard snapshots cross Nodes on the
+/// Node transport (thoth-ng-5eyq.10).
+struct Files {
+    /// Those not come yet, with the length the Manifest records, if it does.
+    left: BTreeMap<String, Option<u64>>,
+    /// The one coming: its path, its length and its bytes come so far.
+    current: Option<(String, u64, u64)>,
+}
+
+impl Files {
+    fn of(m: &Manifest) -> Self {
+        let mut left: BTreeMap<String, Option<u64>> = m.files().map(|f| (f, None)).collect();
+        for p in &m.packs {
+            // As `Manifest::files` names a Pack's log.
+            let log = format!("docs/segments/doc-{:06}.pack", p.pack_id);
+            if let Some(len) = left.get_mut(&log) {
+                *len = Some(p.bytes);
+            }
+        }
+        Self {
+            left,
+            current: None,
+        }
+    }
+
+    /// A FILE record's: `rel` comes, `len` bytes, once the one before came whole.
+    fn begin(&mut self, rel: &str, len: u64) -> io::Result<()> {
+        self.ended()?;
+        // From another Node: only a file the Manifest names, under the Shard directory.
+        let under = Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+        let Some(want) = self.left.remove(rel).filter(|_| under) else {
+            return Err(invalid(format!(
+                "a file {rel:?} the Manifest does not name, or that came already"
+            )));
+        };
+        if want.is_some_and(|w| w != len) {
+            return Err(invalid(format!(
+                "{rel}: {len} bytes, where the Manifest records {want:?}"
+            )));
+        }
+        self.current = Some((rel.to_owned(), len, 0));
+        Ok(())
+    }
+
+    /// A DATA record's `n` bytes, of the file coming.
+    fn data(&mut self, n: u64) -> io::Result<()> {
+        let Some((rel, len, came)) = &mut self.current else {
+            return Err(invalid("a DATA record outside a file"));
+        };
+        *came += n;
+        if *came > *len {
+            return Err(invalid(format!("{rel}: more bytes than its {len}")));
+        }
+        Ok(())
+    }
+
+    /// The file coming, if any, came whole.
+    fn ended(&mut self) -> io::Result<()> {
+        match self.current.take() {
+            Some((rel, len, came)) if came != len => {
+                Err(invalid(format!("{rel}: {came} bytes of its {len}")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Every file came whole.
+    fn all(&mut self) -> io::Result<()> {
+        self.ended()?;
+        match self.left.keys().next() {
+            Some(rel) => Err(invalid(format!("the Manifest's file {rel} never came"))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A FILE record's length and path.
+fn file_of(payload: &[u8]) -> io::Result<(u64, &str)> {
+    let len = u64_at(payload, 0).ok_or_else(|| invalid("a FILE record without a length"))?;
+    let rel =
+        std::str::from_utf8(&payload[8..]).map_err(|_| invalid("a file's path is not UTF-8"))?;
+    Ok((len, rel))
+}
+
 /// A Shard snapshot's data, as openraft carries it from the Replica that captured it to the one
 /// that installs it.
 pub struct ShardSnapshot(Inner);
@@ -171,7 +339,25 @@ enum Inner {
     Received { fs: Arc<dyn Fs>, path: PathBuf },
 }
 
-/// A Shard's export, under a retention pin released once it is dropped (RS6).
+/// The entries of the Shard snapshots a Replica captured and has not dropped, by their pins'
+/// holders: while one is in transfer, its Replica's snapshot builds wait rather than let openraft
+/// purge past it (RS5), or the Replica installing it would be behind the purge again.
+#[derive(Default)]
+pub(crate) struct Transfers(Mutex<BTreeMap<String, u64>>);
+
+impl Transfers {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The entry of the oldest one.
+    pub(crate) fn oldest(&self) -> Option<u64> {
+        self.lock().values().min().copied()
+    }
+}
+
+/// A Shard's export, under a retention pin released once it is dropped (RS6), and counted in its
+/// Replica's [`Transfers`] until then.
 struct Captured {
     shard: Arc<Shard>,
     holder: String,
@@ -179,13 +365,28 @@ struct Captured {
     fs: Arc<dyn Fs>,
     root: PathBuf,
     head: Vec<u8>,
+    transfers: Arc<Transfers>,
+    /// Every wait on a disk blocks the thread (`Syncer::blocking`).
+    blocking: bool,
+    /// The capture's time: the export's, its manifest published.
+    took: Duration,
 }
 
 impl Drop for Captured {
     fn drop(&mut self) {
-        // Not fatal: a pin left behind is released when the Replica opens next.
-        if let Err(error) = self.shard.release_retention_pin(&self.holder) {
-            tracing::warn!(%error, holder = self.holder, "Shard snapshot: its pin not released");
+        self.transfers.lock().remove(&self.holder);
+        let (shard, holder) = (Arc::clone(&self.shard), std::mem::take(&mut self.holder));
+        let release = move || {
+            // Not fatal: a pin left behind is released when the Replica opens next.
+            if let Err(error) = shard.release_retention_pin(&holder) {
+                tracing::warn!(%error, holder, "Shard snapshot: its pin not released");
+            }
+        };
+        // It publishes a manifest and syncs it: off the runtime's threads, whichever task drops
+        // it, but where every wait on a disk blocks the thread, a seed's harness on one.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) if !self.blocking => drop(runtime.spawn_blocking(release)),
+            _ => release(),
         }
     }
 }
@@ -198,18 +399,30 @@ impl ShardSnapshot {
     }
 
     /// Captures `shard`, a Replica's at `placement`, whose live Replication checkpoint `meta`
-    /// describes: its export, under a retention pin of a holder of its own. The export's
-    /// Manifest must hold that checkpoint, at its last Seq: no apply is in flight.
+    /// describes: its export, under a retention pin of a holder of its own, counted in
+    /// `transfers` until it is dropped. The export's Manifest must hold that checkpoint, at its
+    /// last Seq: no apply is in flight.
     pub(crate) fn capture(
         shard: Arc<Shard>,
         placement: &Placement,
         meta: SnapshotMetaOf<Types>,
+        transfers: &Arc<Transfers>,
+        blocking: bool,
     ) -> io::Result<Self> {
+        let started = Instant::now();
         let holder = format!(
             "{PIN_HOLDER}{}",
             NEXT_HOLDER.fetch_add(1, Ordering::Relaxed)
         );
-        let export = shard.export(&holder).map_err(log)?;
+        let entry = meta.last_log_id.map_or(0, |l| l.index);
+        transfers.lock().insert(holder.clone(), entry);
+        let export = match shard.export(&holder) {
+            Ok(export) => export,
+            Err(e) => {
+                transfers.lock().remove(&holder);
+                return Err(log(e));
+            }
+        };
         let mut captured = Captured {
             shard,
             holder,
@@ -217,6 +430,9 @@ impl ShardSnapshot {
             fs: Arc::clone(&placement.fs),
             root: placement.root.clone(),
             head: Vec::new(),
+            transfers: Arc::clone(transfers),
+            blocking,
+            took: Duration::ZERO,
         };
         let m = captured.export.manifest();
         let checkpoint = m.replication_checkpoint().map_err(invalid)?;
@@ -238,7 +454,17 @@ impl ShardSnapshot {
         let mut bytes = Vec::new();
         ciborium::into_writer(&head, &mut bytes).map_err(io::Error::other)?;
         captured.head = record(HEAD, &bytes);
+        captured.took = started.elapsed();
         Ok(Self(Inner::Captured(Box::new(captured))))
+    }
+
+    /// How long the capture of a snapshot captured here took: its export, the manifest that pins
+    /// it published.
+    pub fn capture_time(&self) -> Option<Duration> {
+        match &self.0 {
+            Inner::Captured(c) => Some(c.took),
+            _ => None,
+        }
     }
 
     /// The records a transfer sends, each whole, in order, read as they are taken: a snapshot
@@ -417,7 +643,7 @@ impl Iterator for Records<'_> {
 ///
 /// shortcut: the whole snapshot is staged before it is installed, so the receiver's disk holds
 /// the Shard's bytes twice meanwhile; stream the records into the import once transfers cross
-/// Nodes on the cluster's transport (thoth-ng-5eyq.6).
+/// Nodes on the Node transport (thoth-ng-5eyq.10).
 pub struct Receiver {
     fs: Arc<dyn Fs>,
     path: PathBuf,
@@ -425,15 +651,19 @@ pub struct Receiver {
     meta: Option<SnapshotMetaOf<Types>>,
     count: u64,
     ended: bool,
+    /// The Manifest's, once HEAD came.
+    files: Option<Files>,
+    /// Whether the receiving Replica takes a snapshot of HEAD's meta.
+    admit: Option<Admit>,
 }
+
+/// Whether a Replica takes a Shard snapshot of a meta: refused with why.
+pub(crate) type Admit = Box<dyn Fn(&SnapshotMetaOf<Types>) -> io::Result<()> + Send + Sync>;
 
 impl Receiver {
     /// Stages a transfer at `path`, in place of any earlier one.
     pub fn create(fs: Arc<dyn Fs>, path: &Path) -> io::Result<Self> {
-        match fs.remove(path) {
-            Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
-            removed => removed.map_err(io)?,
-        }
+        remove_if_there(&*fs, path)?;
         if let Some(dir) = path.parent() {
             fs.create_dir_all(dir).map_err(io)?;
         }
@@ -445,29 +675,45 @@ impl Receiver {
             meta: None,
             count: 0,
             ended: false,
+            files: None,
+            admit: None,
         })
     }
 
-    /// Takes the transfer's next record, sent whole. Refused if it is damaged, or out of place:
-    /// HEAD first and once, of this format's version, END last, counting those before it.
+    /// Refuses a transfer at its HEAD unless `admit` takes its meta.
+    pub(crate) fn admitting(mut self, admit: Admit) -> Self {
+        self.admit = Some(admit);
+        self
+    }
+
+    /// Takes the transfer's next record, sent whole. Refused if it is damaged, past
+    /// [`MAX_RECORD`] or out of place: HEAD first and once, checked ([`check_head`]) and admitted
+    /// by the receiving Replica, then each file the Manifest names once and whole, at the length
+    /// its record and the Manifest say, every one before the frames, and END last, counting those
+    /// before it.
     pub fn receive(&mut self, bytes: &[u8]) -> io::Result<()> {
         let (kind, payload) = parse(bytes)?;
         let first = self.count == 0;
         match kind {
             _ if self.ended => return Err(invalid("a record past END")),
             HEAD if first => {
-                let head: Head = ciborium::from_reader(payload)
-                    .map_err(|e| invalid(format!("HEAD does not decode: {e}")))?;
-                if head.version != VERSION {
-                    return Err(invalid(format!(
-                        "a Shard snapshot of format version {}, which this build cannot read",
-                        head.version
-                    )));
+                let (head, manifest) = check_head(payload)?;
+                if let Some(admit) = &self.admit {
+                    admit(&head.meta)?;
                 }
+                self.files = Some(Files::of(&manifest));
                 self.meta = Some(head.meta);
             }
             _ if first => return Err(invalid(format!("a record of kind {kind} before HEAD"))),
+            DIRECTORY => {}
+            FILE => {
+                let (len, rel) = file_of(payload)?;
+                self.files().begin(rel, len)?;
+            }
+            DATA => self.files().data(payload.len() as u64)?,
+            FRAMES => self.files().all()?,
             END => {
+                self.files().all()?;
                 if u64_at(payload, 0) != Some(self.count) {
                     return Err(invalid(format!(
                         "END counts {:?} records before it, where {} came",
@@ -477,7 +723,6 @@ impl Receiver {
                 }
                 self.ended = true;
             }
-            DIRECTORY | FILE | DATA | FRAMES => {}
             _ => return Err(invalid(format!("a record of kind {kind}"))),
         }
         self.file.append(bytes).map_err(io)?;
@@ -485,8 +730,18 @@ impl Receiver {
         Ok(())
     }
 
-    /// The snapshot received, staged, to install; refused if the transfer stopped before END.
+    /// The Manifest's files: set once HEAD came, before any other record is taken.
+    fn files(&mut self) -> &mut Files {
+        self.files.as_mut().expect("HEAD came first")
+    }
+
+    /// The snapshot received, staged, to install; refused if the transfer stopped before END, or
+    /// if the receiving Replica no longer takes it: it may have started applying entries
+    /// meanwhile.
     pub fn finish(self) -> io::Result<(SnapshotMetaOf<Types>, ShardSnapshot)> {
+        if let (Some(admit), Some(meta)) = (&self.admit, &self.meta) {
+            admit(meta)?;
+        }
         match (self.meta, self.ended) {
             (Some(meta), true) => Ok((
                 meta,
@@ -522,6 +777,7 @@ impl Staged {
         let mut head = [0; RECORD_HEAD];
         self.file.read_at(self.at, &mut head).map_err(io)?;
         let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+        within_max(len)?;
         let mut bytes = vec![0; RECORD_HEAD + len];
         self.file.read_at(self.at, &mut bytes).map_err(io)?;
         let (kind, payload) = parse(&bytes)?;
@@ -672,8 +928,11 @@ fn frames(staged: &mut Staged) -> impl Iterator<Item = Result<LogRecord, LogErro
 /// Installs the Shard snapshot staged at `path` into `placement`'s Shard directory, which must
 /// hold no Shard, as the snapshot `meta` describes, and opens it: the Manifest's Replication
 /// checkpoint, at `meta`'s entry, is its durable one, so a reopen starts there and expires Op
-/// ids as the Replica that captured it did (RS4, RS6). Anything amiss refuses it, and the
-/// directory keeps the import's marker: nothing opens from it.
+/// ids as the Replica that captured it did (RS4, RS6). The staged records are checked again as
+/// they were received, and the Shard opened must be at that checkpoint, its Applied position
+/// its entry with nothing to recover: anything amiss refuses it, the directory keeping the
+/// import's marker, or cleared once the import finished (`Engine::reject_import`), so nothing
+/// opens from it.
 pub(crate) fn install(
     placement: &Placement,
     staged_fs: &dyn Fs,
@@ -687,15 +946,13 @@ pub(crate) fn install(
         peeked: None,
         count: 0,
     };
-    let head: Head = ciborium::from_reader(&staged.expect(HEAD)?[..])
-        .map_err(|e| invalid(format!("HEAD does not decode: {e}")))?;
-    if head.version != VERSION || &head.meta != meta {
+    let (head, manifest) = check_head(&staged.expect(HEAD)?)?;
+    if &head.meta != meta {
         return Err(invalid(format!(
-            "a Shard snapshot of version {} at {:?}, not the one openraft installs, at {:?}",
-            head.version, head.meta.last_log_id, meta.last_log_id
+            "a Shard snapshot at {:?}, not the one openraft installs, at {:?}",
+            head.meta.last_log_id, meta.last_log_id
         )));
     }
-    let manifest = Manifest::decode(&head.manifest).map_err(invalid)?;
     let identity = ShardIdentity {
         tenant_id: manifest.tenant_id,
         collection_id: manifest.collection_id,
@@ -707,16 +964,9 @@ pub(crate) fn install(
             placement.identity
         )));
     }
-    let checkpoint = manifest.replication_checkpoint().map_err(invalid)?;
-    let entry = checkpoint.as_ref().and_then(|c| c.entry);
-    if entry != meta.last_log_id.map(|l| crate::group::entry_id(&l)) {
-        return Err(invalid(format!(
-            "a Shard snapshot whose Manifest holds the Replication checkpoint at {entry:?}, \
-             where its meta says {:?}",
-            meta.last_log_id
-        )));
-    }
-    let names: BTreeSet<String> = manifest.files().collect();
+    // Checked by `check_head`: the checkpoint's entry is the meta's, its Seq the log's last.
+    let entry = meta.last_log_id.map(|l| crate::group::entry_id(&l));
+    let mut files = Files::of(&manifest);
     let (fs, root) = (&placement.fs, &placement.root);
     let mut import = (placement.engine)
         .import_shard(Arc::clone(fs), root, manifest, head.through)
@@ -728,18 +978,8 @@ pub(crate) fn install(
     }
     while staged.peek()?.is_some_and(|(k, _)| *k == FILE) {
         let payload = staged.expect(FILE)?;
-        let len = u64_at(&payload, 0).ok_or_else(|| invalid("a FILE record without a length"))?;
-        let rel = std::str::from_utf8(&payload[8..])
-            .map_err(|_| invalid("a file's path is not UTF-8"))?;
-        // From another Node: only a file the Manifest names, under the Shard directory.
-        let under = Path::new(rel)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)));
-        if !under || !names.contains(rel) {
-            return Err(invalid(format!(
-                "a file {rel:?} the Manifest does not name"
-            )));
-        }
+        let (len, rel) = file_of(&payload)?;
+        files.begin(rel, len)?;
         let path = root.join(rel);
         if let Some(dir) = path.parent() {
             fs.create_dir_all(dir).map_err(io)?;
@@ -748,18 +988,36 @@ pub(crate) fn install(
         let mut left = len;
         while left > 0 {
             let data = staged.expect(DATA)?;
-            if data.len() as u64 > left {
-                return Err(invalid(format!("{rel}: more bytes than its {len}")));
-            }
+            files.data(data.len() as u64)?;
             file.append(&data).map_err(io)?;
             left -= data.len() as u64;
         }
     }
+    files.all()?;
     import.finish(frames(&mut staged)).map_err(log)?;
     let clock = Arc::clone(&placement.clock);
     let shard = (placement.engine)
         .open_replicated_shard(Arc::clone(fs), root, placement.identity, clock)
         .map_err(log)?;
+    let at = Reopened {
+        cut: entry,
+        position: entry,
+        membership_known: true,
+    };
+    let opened = (
+        shard.reopened(),
+        shard.replication_checkpoint().map(|c| c.seq),
+    );
+    if opened != (Some(at), Some(head.through)) {
+        drop(shard);
+        (placement.engine)
+            .reject_import(Arc::clone(fs), root, placement.identity)
+            .map_err(log)?;
+        return Err(invalid(format!(
+            "a Shard snapshot at {at:?}, Seq {}, whose import opened at {opened:?}",
+            head.through
+        )));
+    }
     Ok(shard)
 }
 
@@ -791,5 +1049,32 @@ mod tests {
         }
         assert!(parse(&r[..r.len() - 1]).is_err());
         assert!(parse(&[&r[..], b"x"].concat()).is_err());
+    }
+
+    /// A record past the largest a transfer holds is refused by name, as it is received and as a
+    /// staged one is read back, before anything is allocated for the length its head claims.
+    #[test]
+    fn a_record_past_the_largest_is_refused_before_it_is_read() {
+        let fs: Arc<dyn Fs> = Arc::new(thoth_engine::fs::RealFs);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staged");
+        let mut receiver = Receiver::create(Arc::clone(&fs), &path).unwrap();
+        let long = record(DATA, &vec![7; MAX_RECORD]);
+        let refused = receiver.receive(&long).unwrap_err().to_string();
+        assert!(refused.contains("past the largest"), "{refused}");
+        // A staged record whose head claims more than the file holds, and than the largest.
+        let path = dir.path().join("forged");
+        let mut file = fs.create(&path).unwrap();
+        let claimed = (MAX_RECORD as u32).to_le_bytes();
+        file.append(&[&claimed[..], &[0; 4], &[DATA]].concat())
+            .unwrap();
+        let mut staged = Staged {
+            file: fs.open(&path).unwrap(),
+            at: 0,
+            peeked: None,
+            count: 0,
+        };
+        let refused = staged.next().unwrap_err().to_string();
+        assert!(refused.contains("past the largest"), "{refused}");
     }
 }

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
@@ -29,7 +29,7 @@ use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
 use thoth_replication::group::{
     self, Budget, NodeId, Options, Raft, Replica, Types, WriteError, Written,
 };
-use thoth_replication::snapshot::{Placement, Receiver, ShardSnapshot};
+use thoth_replication::snapshot::{Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
 
 /// The Shard of group `group`: groups sharing an Engine hold Shards of their own.
@@ -98,23 +98,34 @@ pub struct DiskFs {
     pub syncs: Arc<Syncs>,
     /// Its files' reads, held as syncs are.
     pub reads: Arc<Syncs>,
+    /// The bytes of the longest read of its files from past their first byte, so not a whole
+    /// file's, until a test sets it back.
+    pub longest_read: Arc<AtomicU64>,
     durable: bool,
 }
 
-struct DiskFile(Box<dyn FsFile>, Arc<Syncs>, bool, Arc<Syncs>);
+struct DiskFile(
+    Box<dyn FsFile>,
+    Arc<Syncs>,
+    bool,
+    Arc<Syncs>,
+    Arc<AtomicU64>,
+);
 
 impl DiskFs {
     pub fn new(durable: bool) -> Arc<Self> {
         Arc::new(Self {
             syncs: Arc::default(),
             reads: Arc::default(),
+            longest_read: Arc::default(),
             durable,
         })
     }
 
     fn wrap(&self, file: Box<dyn FsFile>) -> Box<dyn FsFile> {
         let (syncs, reads) = (Arc::clone(&self.syncs), Arc::clone(&self.reads));
-        Box::new(DiskFile(file, syncs, self.durable, reads))
+        let longest = Arc::clone(&self.longest_read);
+        Box::new(DiskFile(file, syncs, self.durable, reads, longest))
     }
 }
 
@@ -157,6 +168,9 @@ impl FsFile for DiskFile {
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
         self.3.pass();
+        if offset > 0 {
+            self.4.fetch_max(buf.len() as u64, Ordering::SeqCst);
+        }
         self.0.read_at(offset, buf)
     }
     fn set_len(&mut self, len: u64) -> Result<(), FsError> {
@@ -285,22 +299,23 @@ pub enum Transfer {
     Held(usize),
 }
 
-/// A Shard snapshot sent whole: the bytes of its records; the time from its first record read to
-/// its last staged on the receiver; and its installation there, until the receiver answered.
+/// A Shard snapshot sent whole: the bytes of its records; its capture on the sender, the one the
+/// transfer sent; the time from its first record read to its last staged on the receiver; and
+/// its installation there, until the receiver answered.
 #[derive(Debug, Clone, Copy)]
 pub struct Timed {
     pub bytes: u64,
+    pub capture: Duration,
     pub transfer: Duration,
     pub install: Duration,
 }
 
-/// A running Replica as the network reaches it: its Raft, where it stages a Shard snapshot, and
-/// which start of its Node's it is.
+/// A running Replica as the network reaches it: its Raft, the Replica that takes a Shard
+/// snapshot sent to it, and which start of its Node's it is.
 #[derive(Clone)]
 pub struct Target {
     pub raft: Raft,
-    pub fs: Arc<dyn Fs>,
-    pub staging: PathBuf,
+    pub replica: Weak<Replica>,
     pub start: u64,
 }
 
@@ -321,6 +336,8 @@ pub struct Net {
     transfers: Mutex<VecDeque<Transfer>>,
     /// Shard snapshots sent whole, and records sent.
     pub sent: AtomicU64,
+    /// Shard snapshots openraft asked to send, whatever became of them.
+    pub tries: AtomicU64,
     pub records: AtomicU64,
     /// Set while a transfer is held ([`Transfer::Held`]).
     pub holding: AtomicBool,
@@ -355,6 +372,7 @@ impl Net {
             at_once: AtomicBool::new(false),
             transfers: Mutex::default(),
             sent: AtomicU64::new(0),
+            tries: AtomicU64::new(0),
             records: AtomicU64::new(0),
             holding: AtomicBool::new(false),
             captured: Mutex::default(),
@@ -526,14 +544,16 @@ impl Conn {
     }
 
     /// Sends `snapshot` record by record to the Replica at the other end, which checks and
-    /// stages each ([`Receiver`]), as [`Net::plan_transfers`] says, then installs it there and
-    /// answers. A transfer refused or cut short is unreachable: openraft sends it again.
+    /// stages each ([`Replica::receive_snapshot`]), as [`Net::plan_transfers`] says, then
+    /// installs it there and answers. A transfer refused or cut short is unreachable: openraft
+    /// sends it again.
     async fn send_snapshot(
         &self,
         vote: VoteOf<Types>,
         snapshot: SnapshotOf<Types, ShardSnapshot>,
         option: &RPCOption,
     ) -> Result<SnapshotResponse<Types>, Unreachable<Types>> {
+        self.net.tries.fetch_add(1, Ordering::SeqCst);
         let (delay, lost) = self.net.draw();
         if lost || self.net.link(self.from, self.to) == Link::Cut {
             tokio::time::sleep(option.soft_ttl()).await;
@@ -543,8 +563,13 @@ impl Conn {
         let target = self.target()?;
         let plan = self.net.transfers.lock().unwrap().pop_front();
         let (started, mut bytes) = (std::time::Instant::now(), 0);
-        let fs = Arc::clone(&target.fs);
-        let mut receiver = Receiver::create(fs, &target.staging).map_err(unreachable)?;
+        let replica = target
+            .replica
+            .upgrade()
+            .ok_or_else(|| unreachable("not running"))?;
+        let mut receiver = replica.receive_snapshot().map_err(unreachable)?;
+        drop(replica);
+        let capture = snapshot.snapshot.capture_time().expect("captured here");
         let records = snapshot.snapshot.records().map_err(unreachable)?;
         for (i, record) in records.enumerate() {
             let mut record = record.map_err(unreachable)?;
@@ -588,6 +613,7 @@ impl Conn {
         self.net.captured.lock().unwrap().push(captured);
         let timed = Timed {
             bytes,
+            capture,
             transfer,
             install,
         };
@@ -892,10 +918,9 @@ impl Group {
         let member = self.members.get_mut(&id).unwrap();
         let fs = member.fs();
         let root = member.root.join("shard");
-        // A Search-only Replica's directory holds a Shard once a snapshot was installed there,
-        // or its first entry applied, and the import finished.
-        let held = root.join("CURRENT").exists() && !thoth_engine::log::importing(&*fs, &root)?;
-        if member.search_only && !held {
+        // A Search-only Replica's Shard, once a snapshot was installed in its directory or its
+        // first entry applied there, is opened by its Replica (`Placement::open_if_held`).
+        if member.search_only {
             return Ok(());
         }
         let engine = member.engine.as_ref().expect("an open Engine");
@@ -1005,14 +1030,14 @@ impl Group {
             }
         };
         member.wal = Some(wal);
+        let replica = Arc::new(replica);
         let target = Target {
             raft: replica.raft().clone(),
-            fs: placement.fs,
-            staging: placement.staging,
+            replica: Arc::downgrade(&replica),
             start: member.starts,
         };
         self.net.register(group, id, target);
-        member.replica = Some(Arc::new(replica));
+        member.replica = Some(replica);
         Ok(())
     }
 
@@ -1115,15 +1140,20 @@ impl Group {
 
     /// Builds a snapshot on every running Replica, which publishes its live Replication
     /// checkpoint, and purges its Replication WAL through `upto`, which each must have applied.
+    /// A build that waits for a Shard snapshot in transfer is asked for again.
     pub async fn purge(&self, upto: u64) {
         for id in self.running() {
             let raft = self.replica(id).raft();
-            raft.trigger().snapshot().await.unwrap();
-            let wait = raft.wait(Some(Duration::from_secs(60)));
             let built = |m: &RaftMetrics<Types>| m.snapshot.is_some_and(|s| s.index >= upto);
-            wait.metrics(built, format!("Replica {id} snapshots"))
-                .await
-                .unwrap();
+            for tries in 0.. {
+                raft.trigger().snapshot().await.unwrap();
+                let wait = raft.wait(Some(Duration::from_secs(1)));
+                if wait.metrics(built, "a snapshot").await.is_ok() {
+                    break;
+                }
+                assert!(tries < 60, "Replica {id} built no snapshot within 60 s");
+            }
+            let wait = raft.wait(Some(Duration::from_secs(60)));
             raft.trigger().purge_log(upto).await.unwrap();
             let purged = |m: &RaftMetrics<Types>| m.purged.is_some_and(|p| p.index >= upto);
             wait.metrics(purged, format!("Replica {id} purges"))

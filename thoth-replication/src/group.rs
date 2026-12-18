@@ -83,14 +83,22 @@ type LogId = LogIdOf<Types>;
 /// Every 1,000 entries committed, a Replica builds a snapshot: it publishes a manifest, which
 /// makes its live Replication checkpoint durable (a Shard snapshot's data is captured only for a
 /// Replica that needs one, [`StateMachine::get_current_snapshot`]). openraft then purges its
-/// Replication WAL through 1,000 entries before that checkpoint, never past the durable one
-/// ([`LogStore::hold_purge_to`]): a Replica's Replication WAL holds some 2,000 entries at most,
-/// however rarely its Engine seals, and a Data Replica up to 1,000 entries behind catches up from
-/// it, not from a Shard snapshot (RS5).
+/// Replication WAL through the 10,000th entry before that checkpoint, never past the durable one
+/// ([`LogStore::hold_purge_to`]), nor while that would pass a Shard snapshot it sends
+/// ([`StateMachine::try_create_snapshot_builder`]): a Replica's Replication WAL holds some 11,000
+/// entries at most, however rarely its Engine seals, and a Replica up to 10,000 entries behind,
+/// a Data Replica stopped meanwhile among them, catches up from it, not from a Shard snapshot
+/// (RS5). Every Replica keeps as many, as any may be the next Primary Replica, which knows how
+/// far behind the others are only once elected; openraft's Primary Replica purges nothing a
+/// Replica it replicates to may still be sent.
 ///
-/// shortcut: a Data Replica further behind than the Primary Replica's purge is sent a Shard
-/// snapshot, which installs only into an empty Shard directory, so the group stops on it until it
-/// is opened again from an empty one; install over a Replica's state (thoth-ng-5eyq.9).
+/// shortcut: the retention is counted in entries, each up to a Batch's frames, and each costs
+/// the Replication WAL's index some 50 bytes of memory; count it in bytes, and size it per Node
+/// for its many groups (thoth-ng-5eyq.26). An unreachable Replica holds its Primary Replica's
+/// purge until it is reached again or leaves the group, so that Replication WAL grows meanwhile
+/// (thoth-ng-5eyq.26). A Replica further behind holds a Shard that a Shard
+/// snapshot does not install over: it refuses the snapshot and serves nothing, its Raft running
+/// on ([`Replica::receive_snapshot`]), until it is installed over its state (thoth-ng-5eyq.9).
 pub fn config() -> Arc<openraft::Config> {
     let config = openraft::Config {
         cluster_name: "shard".to_owned(),
@@ -98,7 +106,7 @@ pub fn config() -> Arc<openraft::Config> {
         election_timeout_min: 3_000,
         election_timeout_max: 4_000,
         snapshot_policy: SnapshotPolicy::LogsSinceLast(1_000),
-        max_in_snapshot_log_to_keep: 1_000,
+        max_in_snapshot_log_to_keep: 10_000,
         // A message carries at most 64 Batches, not openraft's 300: what a lagging Data Replica
         // takes per AppendEntries, in memory and in one commit advance, stays a few Batches'
         // worth (openraft still merges adjacent commit advances into one apply).
@@ -204,9 +212,13 @@ pub(crate) mod bytes {
 /// once ([`WriteError::Backpressure`]), so the entries proposed and not yet answered stay within
 /// it. On every Replica, the state machine hands its Engine at most this much at a time.
 ///
-/// It bounds no other memory: openraft reads each committed range it applies into memory whole
-/// (and reads ahead up to 1,024 entries, counted in entries, not bytes). The Replication WAL holds
-/// in memory only where each entry it keeps lies (`LogStore`).
+/// It bounds no other memory. The Replication WAL holds in memory only where each entry it keeps
+/// lies (`LogStore`).
+///
+/// shortcut: openraft reads each committed range it applies into memory whole, and reads ahead
+/// up to 1,024 entries, counted in entries, not bytes, so a Replica catching up holds up to
+/// 1,024 Batches' frames; bound it in bytes, in the log reader openraft is given
+/// (thoth-ng-5eyq.26).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
     pub entries: u32,
@@ -282,7 +294,7 @@ pub enum WriteError {
     /// Primary Replica, which answers the original Seq range if it did.
     Unknown { leader: Option<NodeId> },
     /// The Replication group stopped on this Replica: an entry failed to apply, its storage
-    /// failed, or it was shut down.
+    /// failed, or it was shut down; or it is behind its group's purge ([`Replica::behind`]).
     Stopped(String),
 }
 
@@ -332,7 +344,8 @@ pub enum GetError {
     /// document state through it by the deadline, which has passed: send the get again, under a
     /// new deadline.
     Behind,
-    /// The Replication group stopped on this Replica.
+    /// The Replication group stopped on this Replica, or it is behind its group's purge
+    /// ([`Replica::behind`]).
     Stopped(String),
     /// The Engine failed to read.
     Read(thoth_engine::log::LogError),
@@ -385,7 +398,14 @@ pub struct Replica {
     /// Raised each time this Replica steps down ([`Self::step_down`]): its pending writes are
     /// answered then.
     stepped_down: tokio::sync::watch::Sender<u64>,
+    placement: Arc<Placement>,
+    behind: Arc<Behind>,
 }
+
+/// The entry of the last Shard snapshot a Replica refused, holding a Shard short of it, and
+/// why: until it applies through that entry, it is behind its group's purge
+/// ([`Replica::behind`]).
+type Behind = Mutex<Option<(u64, String)>>;
 
 /// How long a Primary Replica goes without an answer from a majority of its Data Replicas before
 /// it steps down ([`Replica::step_down`]): by the rationale of the Catalog's margin
@@ -424,7 +444,18 @@ impl Replica {
         } = options;
         let applying = Arc::<Applying>::default();
         let blocking = wal.blocking();
+        let placement = Arc::new(placement);
         let slot = Slot::default();
+        let (keep, p) = (config.max_in_snapshot_log_to_keep, Arc::clone(&placement));
+        // What a transfer staged is not taken again; and without a Shard given, the one its
+        // directory holds, if an import finished there, opened off the runtime.
+        placement.clear_staging()?;
+        let shard = match shard {
+            None => on_disk(blocking, move || p.open_if_held())
+                .await?
+                .map(Arc::new),
+            given => given,
+        };
         if let Some(shard) = shard {
             snapshot::release_pins(&shard)?;
             let _ = slot.set(shard);
@@ -439,13 +470,15 @@ impl Replica {
         let serving = Arc::new(AtomicBool::new(false));
         let machine = StateMachine {
             shard: Arc::clone(&slot),
-            placement: Arc::new(placement),
+            placement: Arc::clone(&placement),
             serving: Arc::clone(&serving),
             blocking,
             wal: wal.clone(),
             budget,
             applying: Arc::clone(&applying),
             order: Mutex::default(),
+            transfers: Arc::default(),
+            keep,
         };
         let raft = Raft::new(id, config, network, wal, machine);
         let raft = Runtime::scope(seed, raft).await.map_err(io::Error::other)?;
@@ -463,7 +496,61 @@ impl Replica {
             clock,
             applying,
             stepped_down: tokio::sync::watch::Sender::new(0),
+            placement,
+            behind: Arc::default(),
         })
+    }
+
+    /// Takes a Shard snapshot sent to this Replica, record by record, staged at its placement
+    /// ([`snapshot::Receiver`]), for its Raft's `install_full_snapshot` once whole. Refused at
+    /// its HEAD, and again once whole, if this Replica holds a Shard, or applies committed
+    /// entries into one, short of the snapshot's entry, which openraft would hand its state
+    /// machine to install: a Shard snapshot installs only into an empty directory, and openraft
+    /// stops the group on a refused install. Such a Replica is behind its group's purge: it serves
+    /// nothing until it applies through that entry ([`Self::behind`]), and its Raft runs on.
+    ///
+    /// shortcut: a Replica behind the purge stays so until the Replica sending it entries holds
+    /// them, its sender capturing a Shard snapshot at each of openraft's retries, every 200 ms;
+    /// install over its state (thoth-ng-5eyq.9). And openraft's committed entry is read from its
+    /// metrics, which may lag its core by one message: a Replica without a Shard that commits its
+    /// first entries as a snapshot comes whole may take both, and stop; thoth-ng-5eyq.9 installs
+    /// over the Shard opened meanwhile.
+    pub fn receive_snapshot(&self) -> io::Result<snapshot::Receiver> {
+        let (raft, shard, behind) = (
+            self.raft.clone(),
+            Arc::clone(&self.shard),
+            Arc::clone(&self.behind),
+        );
+        let admit = move |meta: &SnapshotMetaOf<Types>| {
+            let committed = raft.metrics().borrow_watched().local_committed;
+            let committed = committed.map(|l| l.index);
+            let entry = meta.last_log_id.map_or(0, |l| l.index);
+            let holds = shard.get().is_some() || committed.is_some();
+            if !holds || committed >= Some(entry) {
+                return Ok(());
+            }
+            let why = format!(
+                "behind its group's purge: sent a Shard snapshot at entry {entry}, it holds a \
+                 Shard committed through entry {committed:?}, which a Shard snapshot does not \
+                 install over (thoth-ng-5eyq.9)"
+            );
+            tracing::warn!(%why, "Replication group: the Replica does not serve");
+            *behind.lock().unwrap_or_else(PoisonError::into_inner) = Some((entry, why.clone()));
+            Err(io::Error::other(why))
+        };
+        let (fs, staging) = (Arc::clone(&self.placement.fs), &self.placement.staging);
+        Ok(snapshot::Receiver::create(fs, staging)?.admitting(Box::new(admit)))
+    }
+
+    /// Why this Replica serves nothing, if it is behind its group's purge: it refused a Shard
+    /// snapshot, holding a Shard short of it ([`Self::receive_snapshot`]), and has not applied
+    /// through its entry since.
+    pub fn behind(&self) -> Option<String> {
+        let refused = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
+        let (entry, why) = refused.as_ref()?;
+        let applied = self.shard.get().and_then(|s| s.replication_checkpoint());
+        let applied = applied.and_then(|c| c.entry).map_or(0, |e| e.index);
+        (applied < *entry).then(|| why.clone())
     }
 
     /// Steps this Replica down once it has led for `after` ([`QUORUM_LOST_AFTER`]) without an
@@ -567,6 +654,9 @@ impl Replica {
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
     ) -> Result<Written, WriteError> {
+        if let Some(why) = self.behind() {
+            return Err(WriteError::Stopped(why));
+        }
         let (proposed_at_ms, op_id_retention_ms) = (self.clock.now_ms(), self.op_id_retention_ms);
         let shard = self.the_shard()?;
         let prepared =
@@ -660,6 +750,9 @@ impl Replica {
     /// Replica). Answered or refused within `within`, but for the read itself, which no deadline
     /// cuts short.
     pub async fn get(&self, pk: &[u8], within: Duration) -> Result<Option<Revision>, GetError> {
+        if let Some(why) = self.behind() {
+            return Err(GetError::Stopped(why));
+        }
         self.barrier(Some(within)).await?;
         self.read(pk).await
     }
@@ -821,6 +914,11 @@ pub struct StateMachine {
     blocking: bool,
     applying: Arc<Applying>,
     order: Mutex<Order>,
+    /// The Shard snapshots it captured that are in transfer.
+    transfers: Arc<snapshot::Transfers>,
+    /// openraft's `max_in_snapshot_log_to_keep`: it purges through as many entries before each
+    /// snapshot it builds.
+    keep: u64,
 }
 
 /// How far a state machine has handed entries to its Engine and seen Batches answered, which a
@@ -1110,39 +1208,36 @@ impl StateMachine {
     /// Replication checkpoint, and its Applied position, the last Batch after it (RS4), and the
     /// proposed time and Op id retention of each that carries a Batch (RS1): from the Replication
     /// WAL, which must hold every one, or the Replica does not serve. Never a gap passed over:
-    /// openraft would purge one at startup.
+    /// openraft would purge one at startup. Read one entry at a time, so a reopen holds one
+    /// Batch's frames in memory at most, however many lie past the cut (RS5).
     async fn changes_since_cut(&mut self, r: Reopened) -> io::Result<Recovered> {
         let Some(position) = r.position else {
             return Ok((None, Vec::new()));
         };
         let from = r.cut.map_or(0, |c| c.index + 1);
-        let entries = self.wal.try_get_log_entries(from..=position.index).await?;
-        let mut held = entries.iter().map(|e| e.log_id);
-        let missing = (from..=position.index).find(|&i| held.next().is_none_or(|l| l.index != i));
-        let last = entries.last().map(|e| entry_id(&e.log_id));
-        if let Some(index) = missing.or((last != Some(position)).then_some(position.index)) {
-            return Err(unrecoverable(format!(
-                "the Replication WAL lacks entry {index} of those between the Replication \
-                 checkpoint's entry {:?} and the Applied position {position:?}, which the \
-                 Canonical log's last BatchCommit names",
-                r.cut
-            )));
+        let (mut change, mut batches) = (None, Vec::new());
+        for index in from..=position.index {
+            let entry = self.wal.try_get_log_entries(index..=index).await?.pop();
+            let last = index == position.index;
+            let Some(e) = entry.filter(|e| !last || entry_id(&e.log_id) == position) else {
+                return Err(unrecoverable(format!(
+                    "the Replication WAL lacks entry {index} of those between the Replication \
+                     checkpoint's entry {:?} and the Applied position {position:?}, which the \
+                     Canonical log's last BatchCommit names",
+                    r.cut
+                )));
+            };
+            match e.payload {
+                EntryPayload::Membership(m) => {
+                    let encoded = encode_membership(&m)?;
+                    let entry = entry_id(&e.log_id);
+                    change = Some(MembershipRecord { entry, encoded });
+                }
+                EntryPayload::Normal(p) => batches.push((p.proposed_at_ms, p.op_id_retention_ms)),
+                EntryPayload::Blank => {}
+            }
         }
-        let change = entries.iter().rev().find_map(|e| match &e.payload {
-            EntryPayload::Membership(m) => Some((entry_id(&e.log_id), m)),
-            _ => None,
-        });
-        let batches = entries.iter().filter_map(|e| match &e.payload {
-            EntryPayload::Normal(p) => Some((p.proposed_at_ms, p.op_id_retention_ms)),
-            _ => None,
-        });
-        let change = change
-            .map(|(entry, m)| {
-                let encoded = encode_membership(m)?;
-                io::Result::Ok(MembershipRecord { entry, encoded })
-            })
-            .transpose()?;
-        Ok((change, batches.collect()))
+        Ok((change, batches))
     }
 }
 
@@ -1349,14 +1444,27 @@ impl RaftStateMachine<Types> for StateMachine {
         }
     }
 
+    /// [`Self::get_snapshot_builder`], unless openraft would then purge past a Shard snapshot
+    /// in transfer, through `keep` entries before the build's: the Replica installing it would
+    /// be behind the purge again (RS5). The build waits for openraft's next try, as many entries
+    /// later as its policy says, so the Replication WAL holds more meanwhile; a transfer ends,
+    /// or openraft drops it.
+    async fn try_create_snapshot_builder(&mut self, _force: bool) -> Option<Checkpointer> {
+        let builder = self.get_snapshot_builder().await;
+        let at = builder.at.as_ref().and_then(|(_, m)| m.last_log_id);
+        let purge = at.map_or(0, |l| l.index).saturating_sub(self.keep);
+        match self.transfers.oldest() {
+            Some(sent) if purge > sent => None,
+            _ => Some(builder),
+        }
+    }
+
     /// Installs a Shard snapshot received ([`crate::snapshot::Receiver`]) into the Replica's
     /// Shard directory, which must hold no Shard, opens it, and purges the Replication WAL through
     /// its entry, now the Shard's durable Replication checkpoint (RS6). Refused, nothing served,
     /// if anything is amiss: openraft stops the group on this Replica, and the directory keeps
-    /// the import's marker until the next install or open clears it.
-    ///
-    /// shortcut: a Replica that holds a Shard is refused one, so a Replica behind a purge stops;
-    /// install over a Replica's state with thoth-ng-5eyq.9.
+    /// the import's marker until the next install or open clears it. A Replica that holds a
+    /// Shard refuses the transfer before openraft hands it here ([`Replica::receive_snapshot`]).
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMetaOf<Types>,
@@ -1401,16 +1509,16 @@ impl RaftStateMachine<Types> for StateMachine {
             return Ok(None);
         };
         let (placement, at) = (Arc::clone(&self.placement), meta.clone());
-        // Entries applied since the last manifest, a Membership change among them, are published
-        // first: an export is at its Manifest's Replication checkpoint.
+        let (transfers, blocking) = (Arc::clone(&self.transfers), self.blocking);
+        // An export copies the manifest committed before the one that pins it (`Shard::export`):
+        // the entries applied since the last, a Membership change among them, are published
+        // first, so it is at `meta`, no apply being in flight.
         let capture = move || {
             let durable = shard.durable_checkpoint().and_then(|c| c.entry);
             if durable.map(log_id) != at.last_log_id {
-                shard
-                    .publish(Default::default())
-                    .map_err(io::Error::other)?;
+                (shard.publish(Default::default())).map_err(io::Error::other)?;
             }
-            ShardSnapshot::capture(shard, &placement, at)
+            ShardSnapshot::capture(shard, &placement, at, &transfers, blocking)
         };
         let snapshot = on_disk(self.blocking, capture).await?;
         Ok(Some(SnapshotOf::<Types, ShardSnapshot> { meta, snapshot }))

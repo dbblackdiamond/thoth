@@ -330,6 +330,49 @@ fn the_replication_wal_is_purged_no_further_than_the_durable_checkpoint() {
     });
 }
 
+/// A Replica cut off power with Batches of 128 KiB past its durable Replication checkpoint reads
+/// them back from its Replication WAL one at a time as it reopens, for the Membership and the
+/// times they bring: it holds one Batch's frames in memory at most, however many lie past its
+/// cut (RS5).
+#[test]
+fn a_reopen_reads_the_entries_past_its_cut_one_at_a_time() {
+    run(async {
+        let mut setup = Setup {
+            power: true,
+            ..Setup::paused(29)
+        };
+        setup.engine.log.seal_age = Duration::from_secs(86_400);
+        let mut group = Group::start(setup).await;
+        let primary = group.wait_primary(None).await;
+        let data = others(&group, primary)[0];
+        write(&group, primary, "w0").await;
+        group.wait_all_applied(primary).await;
+        publish(&group, data);
+        let value = "x".repeat(64 << 10);
+        for i in 1..9 {
+            group
+                .write(primary, &format!("w{i}"), &value)
+                .await
+                .unwrap();
+        }
+        group.wait_all_applied(primary).await;
+        let longest = Arc::clone(&group.members[&data].wal_fs.longest_read);
+        longest.store(0, std::sync::atomic::Ordering::SeqCst);
+        group.power_cut(data, false).await.unwrap();
+        let reopened = group.shard(data).reopened().unwrap();
+        let (cut, position) = (reopened.cut.unwrap(), reopened.position.unwrap());
+        assert!(position.index >= cut.index + 8, "{reopened:?}");
+        let longest = longest.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (128 << 10..256 << 10).contains(&longest),
+            "the longest read of the Replication WAL was {longest} bytes"
+        );
+        group.write(primary, "after", "v").await.unwrap();
+        group.wait_all_applied(primary).await;
+        assert_eq!(records(group.shard(data)), records(group.shard(primary)));
+    });
+}
+
 /// A Replica whose Replication WAL lost entries its Engine applied after its durable Replication
 /// checkpoint does not serve, and names the first one missing: openraft would purge the gap at
 /// startup and go on. The two others go on.

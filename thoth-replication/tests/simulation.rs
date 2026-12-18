@@ -14,12 +14,14 @@
 //! under Op ids, send a write left unanswered once more through another Replica, send a write
 //! acknowledged once more through the next Primary Replica after an election, its clock set
 //! around the Op id's expiry ([`Sim::retry_around_an_election`]), and get through the Primary
-//! Replica they see (`Replica::get`), which is at times cut off with gets in flight. Every
-//! Replica's Replication WAL is purged at times, all caught up ([`Sim::purge`]), and up to two
-//! Search-only Replicas join the group mid-run, each on a Node of its own with its directories
-//! empty ([`Sim::add_search_only`]): after a purge it is sent a Shard snapshot, whose first
-//! transfer may be damaged, cut short, or held while the receiving or the sending Replica loses
-//! power; before any, it applies every entry from the first.
+//! Replica they see (`Replica::get`), which is at times cut off with gets in flight. openraft
+//! builds a snapshot and purges each Replica's Replication WAL on its own, at the production
+//! cadence scaled to a run ([`BUILD_EVERY`], [`KEEP`]), while Replicas lag; every one is purged
+//! through its last entry at times, all caught up ([`Sim::purge`]); and up to two Search-only
+//! Replicas join the group mid-run, each on a Node of its own with its directories empty
+//! ([`Sim::add_search_only`]): after a purge it is sent a Shard snapshot, whose first transfer
+//! may be damaged, cut short, held while the receiving or the sending Replica loses power, or
+//! held while hundreds of writes commit; before any, it applies every entry from the first.
 //!
 //! The checks, at each settle (links healed, every Replica caught up) and at the end, against a
 //! model that decides each committed entry from the committed history alone, as RS1 says every
@@ -54,8 +56,9 @@
 //!   behind, and every Replica applies the whole log after;
 //! - a Search-only Replica is checked as every Replica is, so it reads alike once caught up, and
 //!   is never Primary Replica; the Data Replicas are the three the group started with (RS6);
-//! - no Replica's Replication WAL is purged past its durable Replication checkpoint (RS5), and no
-//!   Shard snapshot's retention pin outlives its transfer, nor a Replica's power cut (RS6).
+//! - no Replica's Replication WAL is purged past its durable Replication checkpoint, nor any
+//!   Replica left behind its group's purge (RS5), and no Shard snapshot's retention pin outlives
+//!   its transfer, nor a Replica's power cut (RS6).
 //!
 //! A write refused as none of the simulation's may be fails the run at the next settle, a get so
 //! refused at the end of the step it was answered in, naming the refusal.
@@ -102,6 +105,12 @@ const GET_DEADLINE: Duration = Duration::from_secs(5);
 /// The Op ids clients draw from, so writes are sent again and collide.
 const OPS: u64 = 60;
 const SETTLE_EVERY: u64 = 50;
+/// A snapshot every 40 entries, and the 400 before it kept ([`Sim::start`]).
+const BUILD_EVERY: u64 = 40;
+const KEEP: u64 = 400;
+/// The most writes sent at once between two observations of the committed history
+/// ([`Sim::observe`]), well within what openraft keeps.
+const OBSERVED_EVERY: usize = KEEP as usize / 4;
 const HOUR_MS: i64 = 3_600_000;
 /// The Op id retention periods a Replica proposes under, drawn at each start.
 const RETENTIONS: [Duration; 4] = [
@@ -344,8 +353,6 @@ struct Sim {
     /// The last entry each Replica restarted applied before, until it applies past it
     /// ([`Self::reopen_bounds`]).
     reopened: HashMap<NodeId, u64>,
-    /// The entry every Replication WAL was last purged through ([`Self::purge`]).
-    purged: Option<u64>,
 }
 
 impl Sim {
@@ -364,10 +371,12 @@ impl Sim {
         };
         // A writer sweeps whenever its clock moved since its last sweep.
         setup.engine.log.op_id_sweep_interval = Duration::from_millis(1);
-        // Purged by [`Sim::purge`] alone, all caught up: a Data Replica behind a purge is sent a
-        // Shard snapshot it cannot install over its state (thoth-ng-5eyq.9).
+        // The production cadence scaled to a run's entries, a tenth of the retention between
+        // builds as in `group::config`: openraft builds and purges on its own, a catch-up's Data
+        // Replica, 300 entries behind at most, catching up from the Replication WAL.
         let mut config = (*setup.config).clone();
-        config.max_in_snapshot_log_to_keep = 1_000_000;
+        config.snapshot_policy = openraft::SnapshotPolicy::LogsSinceLast(BUILD_EVERY);
+        config.max_in_snapshot_log_to_keep = KEEP;
         setup.config = Arc::new(config.validate().unwrap());
         let mut group = Group::open(setup, Net::new(seed), 0, None);
         let mut retentions = Vec::new();
@@ -393,7 +402,6 @@ impl Sim {
             clock_ms: 0,
             expiry: (0, 0),
             reopened: HashMap::new(),
-            purged: None,
         };
         sim.log(format!(
             "seed {seed}: budget of {entries} entries, retentions {retentions:?} min"
@@ -637,6 +645,7 @@ impl Sim {
             94..=96 => self.maintain().await,
             _ => self.retry_around_an_election().await,
         }
+        self.observe().await;
         self.sample();
         let s = lock(&self.shared);
         let refused = s
@@ -1185,8 +1194,13 @@ impl Sim {
         let states = ids.iter().map(|&id| {
             let m = self.group.metrics(id);
             format!(
-                "Replica {id}: {:?} term {} primary {:?} last {:?} applied {:?}",
-                m.state, m.current_term, m.current_leader, m.last_log_index, m.last_applied
+                "Replica {id}: {:?} term {} primary {:?} last {:?} applied {:?} behind {:?}",
+                m.state,
+                m.current_term,
+                m.current_leader,
+                m.last_log_index,
+                m.last_applied,
+                self.group.replica(id).behind()
             )
         });
         let states = states.collect::<Vec<_>>().join("; ");
@@ -1290,6 +1304,26 @@ impl Sim {
         kept.chain(history).collect()
     }
 
+    /// Keeps the committed history as it grows, read from a running Replica whose Replication
+    /// WAL holds the entries it committed past what is kept: openraft purges every one on its
+    /// own, through [`KEEP`] entries before each snapshot it builds, more than a step commits.
+    async fn observe(&mut self) {
+        let from = self.history.len() as u64;
+        for id in self.running() {
+            let committed = self.group.metrics(id).local_committed.map(|l| l.index);
+            let Some(last) = committed.filter(|&c| c >= from) else {
+                continue;
+            };
+            let mut wal = self.group.members[&id].wal.clone().unwrap();
+            let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
+            if purged.is_some_and(|p| p.index >= from) {
+                continue;
+            }
+            let history = self.history(id, last).await;
+            return self.keep(history);
+        }
+    }
+
     /// Keeps `history`, which must hold the committed history kept so far.
     fn keep(&mut self, history: Vec<(EntryId, Option<Proposal>)>) {
         assert!(
@@ -1306,6 +1340,7 @@ impl Sim {
     /// caught up, so none is sent a Shard snapshot over its state (thoth-ng-5eyq.9): each builds
     /// a snapshot, which publishes its live Replication checkpoint, and openraft purges through
     /// it (RS5). The committed history is kept first: its entries are read from no WAL again.
+    /// Beside the purges openraft makes on its own ([`BUILD_EVERY`], [`KEEP`]).
     async fn purge(&mut self) {
         self.log("purge: links healed, no message lost or delayed".to_owned());
         self.group.net.heal();
@@ -1315,16 +1350,24 @@ impl Sim {
         let history = self.history(primary, last).await;
         self.keep(history);
         self.group.purge(last).await;
-        self.purged = Some(last);
         self.log(format!("purge: every Replication WAL through entry {last}"));
+    }
+
+    /// The entry the Replication WAL of Replica `id` is purged through.
+    async fn purged(&self, id: NodeId) -> Option<u64> {
+        let mut wal = self.group.members[&id].wal.clone().unwrap();
+        let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
+        purged.map(|p| p.index)
     }
 
     /// Adds a Search-only Replica on a Node of its own, its directories empty, through the
     /// Primary Replica, all caught up (`Raft::add_learner`), up to two a run. Once a purge removed
     /// the Replication WALs' beginning, it is sent a Shard snapshot, whose first transfer is
-    /// whole, damaged, cut short, or held while the receiving or the sending Replica loses power;
-    /// before any, it applies every entry from the first, its Shard opened empty. It catches up
-    /// and reads alike by the next settle, the Data Replicas and the quorum unchanged (RS6).
+    /// whole, damaged, cut short, held while the receiving or the sending Replica loses power, or
+    /// held while up to 600 writes commit, past [`KEEP`] at times, which the sender's builds wait
+    /// for (RS5); before any, it applies every entry from the first, its Shard opened empty. It
+    /// catches up and reads alike by the next settle, the Data Replicas and the quorum unchanged
+    /// (RS6).
     async fn add_search_only(&mut self) {
         let id = self.group.ids().into_iter().max().unwrap_or(0) + 1;
         if id > 5 {
@@ -1335,18 +1378,19 @@ impl Sim {
         self.group.net.faults(0, Duration::ZERO);
         self.drain().await;
         let (primary, _) = self.caught_up().await;
+        let purged = self.purged(primary).await;
         let n = self.draw(3) as usize;
-        let fault = match self.purged {
-            Some(_) => self.draw(5),
+        let fault = match purged {
+            Some(_) => self.draw(6),
             None => 0,
         };
         let plan = match fault {
             1 => Some(Transfer::Damaged(n)),
             2 => Some(Transfer::CutShort(n)),
-            3 | 4 => Some(Transfer::Held(n)),
+            3..=5 => Some(Transfer::Held(n)),
             _ => None,
         };
-        let how = match self.purged {
+        let how = match purged {
             None => "its entries from the first".to_owned(),
             Some(p) => format!("behind the purge through entry {p}, its first transfer {plan:?}"),
         };
@@ -1382,6 +1426,26 @@ impl Sim {
             self.group.net.clear_transfers();
             return self.log("search-only: no transfer begun within 30 s".to_owned());
         }
+        if fault == 5 {
+            let n = 100 + self.draw(500);
+            self.log(format!(
+                "search-only: the transfer to Replica {id} held while {n} writes commit"
+            ));
+            let ops: Vec<_> = (0..n).map(|k| format!("held-{}-{k}", self.step)).collect();
+            self.ops.extend(ops.iter().cloned());
+            // The committed history is kept through the snapshot's entry first: past it, only
+            // the sender's Replication WAL holds every entry until the transfer ends (RS5).
+            self.observe().await;
+            let wave = (self.group.setup.budget.entries as usize).min(OBSERVED_EVERY);
+            for wave in ops.chunks(wave) {
+                let wave = wave
+                    .iter()
+                    .map(|op| self.write(primary, op.clone(), "v".into()));
+                join_all(wave.collect::<Vec<_>>()).await;
+                self.observe().await;
+            }
+            return self.group.net.release();
+        }
         let (who, side) = match fault {
             3 => (id, "receiving"),
             _ => (primary, "sending"),
@@ -1409,6 +1473,10 @@ impl Sim {
                 (0, 0),
                 "Replica {id} counts entries in flight, caught up"
             );
+            // A Shard snapshot in transfer holds its sender's purge, and the retention a
+            // Replica a catch-up leaves behind (RS5).
+            let behind = self.group.replica(id).behind();
+            assert_eq!(behind, None, "Replica {id} is behind the purge");
         }
         // The committed history: what every Replica applied.
         let history = self.history(primary, last).await;
@@ -1650,11 +1718,14 @@ impl Sim {
             writes.len()
         ));
         let (primary, _) = self.caught_up().await;
-        for chunk in writes.chunks(self.group.setup.budget.entries as usize) {
+        let wave = (self.group.setup.budget.entries as usize).min(OBSERVED_EVERY);
+        for chunk in writes.chunks(wave) {
             let wave: Vec<_> = (chunk.iter().cloned())
                 .map(|(op, value)| self.write(primary, op, value))
                 .collect();
             join_all(wave).await;
+            // Kept as it commits: hundreds of entries at once would pass openraft's purge.
+            self.observe().await;
         }
         self.settle().await;
     }
@@ -1770,9 +1841,10 @@ fn seeded_runs_keep_every_acknowledged_write_and_every_replica_alike() {
 #[test]
 fn a_seed_run_twice_makes_the_same_schedule() {
     let limit = Duration::from_secs(600);
-    // Seed 1 draws every kind of step since Shard snapshots joined (thoth-ng-5eyq.8).
-    let first = run_seed(1, 150, limit).unwrap_or_else(|e| panic!("{e}"));
-    let again = run_seed(1, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    // Seed 11 draws every kind of step since the simulation purges at openraft's cadence
+    // (thoth-ng-5eyq.8).
+    let first = run_seed(11, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    let again = run_seed(11, 150, limit).unwrap_or_else(|e| panic!("{e}"));
     for kind in [
         "restart:",
         "power cut:",

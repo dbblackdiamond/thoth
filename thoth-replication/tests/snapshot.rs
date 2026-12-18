@@ -215,6 +215,267 @@ fn a_transfer_damaged_or_cut_short_is_refused_and_nothing_is_served_from_it() {
     });
 }
 
+/// `config` with a snapshot every `every` entries and the `keep` before it kept.
+fn purging(every: u64, keep: u64) -> Arc<openraft::Config> {
+    let mut config = (*group::config()).clone();
+    config.snapshot_policy = openraft::SnapshotPolicy::LogsSinceLast(every);
+    config.max_in_snapshot_log_to_keep = keep;
+    Arc::new(config.validate().unwrap())
+}
+
+/// A transfer held while 2,100 writes commit, under a retention of 1,000 entries, which would
+/// purge past its snapshot's entry: the sender's snapshot builds wait for it, so its Replication
+/// WAL still holds every entry after the snapshot once it installs, and the Search-only Replica
+/// catches up from it, sent one Shard snapshot alone, never behind the purge (RS5).
+#[test]
+fn a_transfer_held_while_2100_writes_commit_installs_once_and_its_replica_catches_up_from_the_log()
+{
+    run(async {
+        let mut setup = Setup::paused(9);
+        setup.config = purging(1_000, 1_000);
+        let (mut g, p, acked) = purged_group(setup).await;
+        g.net.plan_transfers([Transfer::Held(1)]);
+        start_adding(&mut g, p, 4).await;
+        until_held(&g).await;
+        let during = write_all(&g, p, "held", 2_100).await;
+        let held = g.metrics(p).purged.map(|l| l.index);
+        g.net.release();
+        g.wait_all_applied(p).await;
+        let sent = g.net.captured.lock().unwrap()[0].entry.map(|e| e.index);
+        assert!(held <= sent, "purged through {held:?}, sending {sent:?}");
+        assert_eq!(g.replica(4).behind(), None);
+        assert_eq!(g.net.tries.load(Ordering::SeqCst), 1, "one transfer");
+        assert_eq!(g.net.sent.load(Ordering::SeqCst), 1);
+        assert_eq!(records(g.shard(4)), records(g.shard(p)));
+        let all: Vec<_> = acked.iter().chain(&during).cloned().collect();
+        assert_eq!(read(&g, 4, &keys(&all)), read(&g, p, &keys(&all)));
+        // Once the transfer ended, the builds and the purge go on past its entry.
+        write_all(&g, p, "after", 1_000).await;
+        g.wait_all_applied(p).await;
+        let purged = g.metrics(p).purged.map(|l| l.index);
+        assert!(purged > sent, "purged through {purged:?} still");
+    });
+}
+
+/// The Data Replicas of a fresh group of `setup`: the Primary Replica `p`, `d`, stopped after
+/// 10 writes while `n` more commit, and `q`, to which the Primary Replica's role then passes, and
+/// `d` started again. openraft's Primary Replica purges no entry a Replica it replicates to may
+/// still be sent, so `d` is behind only one that purged its Replication WAL as a Data Replica.
+async fn handed_over_while_down(setup: Setup, n: usize) -> (Group, [NodeId; 3]) {
+    let mut g = Group::start(setup).await;
+    let p = g.wait_primary(None).await;
+    write_all(&g, p, "op", 10).await;
+    g.wait_all_applied(p).await;
+    let others: Vec<NodeId> = (g.ids().into_iter()).filter(|&id| id != p).collect();
+    let (d, q) = (others[0], others[1]);
+    g.stop_member(d).await;
+    write_all(&g, p, "past", n).await;
+    g.transfer(p, q).await;
+    g.start_member(d).await;
+    (g, [p, d, q])
+}
+
+/// A Data Replica stopped while its group commits past the retention of the Replication WAL,
+/// then sent a Shard snapshot by a Primary Replica that purged as a Data Replica, refuses it
+/// before its Raft takes it, as it holds a Shard: it serves nothing and says why, its Raft runs
+/// on, and the group commits on through the two others (thoth-ng-5eyq.9 installs over its
+/// state).
+#[test]
+fn a_data_replica_behind_the_purge_refuses_a_shard_snapshot_serves_nothing_and_runs_on() {
+    run(async {
+        let mut setup = Setup::paused(10);
+        setup.config = purging(16, 16);
+        let (g, [_, d, q]) = handed_over_while_down(setup, 100).await;
+        assert!(g.metrics(q).purged.is_some_and(|l| l.index > 20));
+        let mut why = None;
+        for _ in 0..600 {
+            why = g.replica(d).behind();
+            if why.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let why = why.expect("Replica behind the purge within 60 s");
+        assert!(why.contains("behind its group's purge"), "{why}");
+        assert!(why.contains("thoth-ng-5eyq.9"), "{why}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(g.metrics(d).running_state.is_ok(), "{:?}", g.metrics(d));
+        assert_eq!(g.net.sent.load(Ordering::SeqCst), 0);
+        let refused = g.net.refused.lock().unwrap().clone();
+        let behind = |r: &String| r.contains("behind its group's purge");
+        assert!(
+            !refused.is_empty() && refused.iter().all(behind),
+            "{refused:?}"
+        );
+        let get = g.replica(d).get(b"pk-shared", Duration::from_secs(1)).await;
+        assert!(
+            matches!(&get, Err(group::GetError::Stopped(w)) if behind(w)),
+            "{get:?}"
+        );
+        let write = g.write(d, "through-d", "v").await;
+        assert!(
+            matches!(&write, Err(group::WriteError::Stopped(w)) if behind(w)),
+            "{write:?}"
+        );
+        write_all(&g, q, "on", 5).await;
+    });
+}
+
+/// A Data Replica stopped while 2,100 entries commit, past the 1,000 a retention of 1,000
+/// entries keeps once a snapshot is built near entry 2,000, catches up from the Replication WAL of
+/// a Primary Replica that purged it as a Data Replica meanwhile, which keeps 10,000 entries
+/// before each snapshot (`group::config`): it is sent no Shard snapshot (RS5).
+#[test]
+fn a_data_replica_down_for_2100_entries_catches_up_from_the_replication_wal() {
+    run(async {
+        let setup = unsealed(Setup::paused(11));
+        let (g, [_, d, q]) = handed_over_while_down(setup, 2_100).await;
+        let snapshot = g.metrics(q).snapshot;
+        assert!(snapshot.is_some_and(|s| s.index >= 1_900), "{snapshot:?}");
+        g.wait_all_applied(q).await;
+        assert_eq!(
+            g.net.tries.load(Ordering::SeqCst),
+            0,
+            "a Shard snapshot sent"
+        );
+        assert_eq!(g.replica(d).behind(), None);
+        assert_eq!(records(g.shard(d)), records(g.shard(q)));
+    });
+}
+
+/// A record as a transfer sends it: `len | CRC32C | kind | payload` (`snapshot::record`).
+fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let len = 1 + payload.len() as u32;
+    let body = [&[kind], payload].concat();
+    let crc = crc32c::crc32c_append(crc32c::crc32c(&len.to_le_bytes()), &body);
+    [&len.to_le_bytes()[..], &crc.to_le_bytes(), &body].concat()
+}
+
+/// The kind and payload of a record.
+fn parts(r: &[u8]) -> (u8, &[u8]) {
+    (r[8], &r[9..])
+}
+
+/// Feeds `records` to a Receiver staging in a directory of its own; why it refused one.
+fn refused(records: &[Vec<u8>]) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let fs: Arc<dyn Fs> = Arc::new(RealFs);
+    let mut receiver = Receiver::create(fs, &dir.path().join("staged")).unwrap();
+    for r in records {
+        if let Err(e) = receiver.receive(r) {
+            return Some(e.to_string());
+        }
+    }
+    receiver.finish().err().map(|e| e.to_string())
+}
+
+/// A transfer whose records are each whole and checksummed but whose head or files are not the
+/// Manifest's is refused as it comes, before anything installs: a head whose last Seq is not
+/// its Replication checkpoint's; a Pack's log of another length than the Manifest records; a
+/// file the Manifest does not name; and a file it names never sent (RS6).
+#[test]
+fn a_transfer_whose_head_or_files_are_not_its_manifest_s_is_refused_as_it_comes() {
+    run(async {
+        let g = Group::start(Setup::paused(12)).await;
+        let p = g.wait_primary(None).await;
+        write_all(&g, p, "op", 5).await;
+        g.wait_all_applied(p).await;
+        g.set_skew(p, g.skew(p) + 10_000);
+        g.shard(p).settle_seals().unwrap();
+        assert!(!g.shard(p).packs().is_empty(), "a Pack sealed");
+        let raft = g.replica(p).raft();
+        let snapshot = raft.get_snapshot().await.unwrap().unwrap();
+        let whole: Vec<Vec<u8>> = (snapshot.snapshot.records().unwrap())
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(refused(&whole), None);
+        let (file, end) = (3, 6);
+        let at = |what: &str| {
+            let is = |r: &Vec<u8>| parts(r).0 == file && parts(r).1[8..].ends_with(what.as_bytes());
+            whole.iter().position(is).unwrap()
+        };
+
+        // A head whose last Seq is one past its Replication checkpoint's.
+        let mut head: ciborium::Value = ciborium::from_reader(parts(&whole[0]).1).unwrap();
+        for (k, v) in head.as_map_mut().unwrap() {
+            if k.as_text() == Some("through") {
+                let through = u64::try_from(v.as_integer().unwrap()).unwrap();
+                *v = ciborium::Value::Integer((through + 1).into());
+            }
+        }
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&head, &mut bytes).unwrap();
+        let forged = [vec![record(1, &bytes)], whole[1..].to_vec()].concat();
+        let why = refused(&forged).expect("refused");
+        assert!(
+            why.contains("whose Manifest holds the Replication checkpoint"),
+            "{why}"
+        );
+
+        // A Pack's log a byte short, its FILE record and its last DATA record saying so.
+        let pack = at(".pack");
+        let mut forged = whole.clone();
+        let len = u64::from_le_bytes(parts(&whole[pack]).1[..8].try_into().unwrap());
+        let path = &parts(&whole[pack]).1[8..];
+        forged[pack] = record(file, &[&(len - 1).to_le_bytes()[..], path].concat());
+        let last = (pack + 1..).find(|&i| parts(&whole[i + 1]).0 != 4).unwrap();
+        let data = parts(&whole[last]).1;
+        forged[last] = record(4, &data[..data.len() - 1]);
+        let why = refused(&forged).expect("refused");
+        assert!(why.contains("where the Manifest records"), "{why}");
+
+        // A file the Manifest does not name.
+        let mut forged = whole.clone();
+        let renamed = String::from_utf8(path.to_vec())
+            .unwrap()
+            .replace(".pack", ".pick");
+        let payload = [&len.to_le_bytes()[..], renamed.as_bytes()].concat();
+        forged[pack] = record(file, &payload);
+        let why = refused(&forged).expect("refused");
+        assert!(why.contains("the Manifest does not name"), "{why}");
+
+        // A file the Manifest names never sent, END counting the records sent.
+        let dir = at(".dir");
+        let next = (dir + 1..).find(|&i| parts(&whole[i]).0 != 4).unwrap();
+        let mut forged = [&whole[..dir], &whole[next..]].concat();
+        let n = forged.len() as u64 - 1;
+        *forged.last_mut().unwrap() = record(end, &n.to_le_bytes());
+        let why = refused(&forged).expect("refused");
+        assert!(why.contains("never came"), "{why}");
+    });
+}
+
+/// A Shard snapshot dropped on the runtime returns at once: the release of its retention pin,
+/// which publishes a manifest and syncs it, runs on a blocking thread, so a disk slow to sync
+/// holds no thread of the runtime; the pin goes once the sync passes.
+#[test]
+fn a_shard_snapshot_dropped_on_the_runtime_releases_its_pin_off_it() {
+    within(Duration::from_secs(120), || {
+        run_threaded(async {
+            let g = Group::start(Setup::threaded(13)).await;
+            let p = g.wait_primary(None).await;
+            write_all(&g, p, "op", 5).await;
+            g.wait_all_applied(p).await;
+            let snapshot = g.replica(p).raft().get_snapshot().await.unwrap().unwrap();
+            assert_eq!(snapshot_pins(&g, p).len(), 1);
+            let held = hold(&g.members[&p].engine_fs.syncs);
+            let dropping = std::time::Instant::now();
+            drop(snapshot);
+            let took = dropping.elapsed();
+            assert_eq!(snapshot_pins(&g, p).len(), 1, "released with its sync held");
+            drop(held);
+            for _ in 0..500 {
+                if snapshot_pins(&g, p).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(snapshot_pins(&g, p), Vec::<String>::new());
+            assert!(took < Duration::from_millis(500), "the drop took {took:?}");
+        })
+    });
+}
+
 /// A Shard snapshot's retention pin keeps the files of its Manifest while it is held: the
 /// Primary Replica's compaction merges the Packs it names, and the snapshot is still read whole.
 /// The pin goes once the snapshot is dropped, sent or not, and the files only it kept with it.
@@ -333,7 +594,8 @@ fn a_sender_or_receiver_cut_off_power_mid_transfer_leaves_no_pin_and_a_directory
 
 /// A Search-only Replica cut off power right after it installed a Shard snapshot, before its
 /// Engine published a manifest of its own, reopens from the snapshot's Replication checkpoint,
-/// its cut, with its Replication WAL purged through exactly that entry (RS4, RS6), and serves.
+/// its cut, with its Replication WAL purged through exactly that entry (RS4, RS6), and serves;
+/// what a transfer left staged is removed as it opens.
 #[test]
 fn a_replica_installed_from_a_shard_snapshot_reopens_at_its_cut_with_its_wal_purged_through_it() {
     run(async {
@@ -349,7 +611,10 @@ fn a_replica_installed_from_a_shard_snapshot_reopens_at_its_cut_with_its_wal_pur
         let mut wal = g.members[&4].wal.clone().unwrap();
         let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
         assert_eq!(purged.map(|p| p.index), Some(cut.index));
+        let staged = g.members[&4].root().join("snapshot.staged");
+        std::fs::write(&staged, b"a transfer cut short").unwrap();
         g.power_cut(4, false).await.unwrap();
+        assert!(!staged.exists(), "what a transfer staged, kept");
         let reopened = g.shard(4).reopened().unwrap();
         assert_eq!(reopened.cut, Some(cut));
         let after = write_all(&g, p, "after", 5).await;
@@ -363,16 +628,14 @@ fn a_replica_installed_from_a_shard_snapshot_reopens_at_its_cut_with_its_wal_pur
 /// With a snapshot every 16 entries and the 16 before it kept, and an Engine that never seals
 /// in the run, each Replica's Replication WAL holds a bounded number of entries and segments
 /// under continuous writes: a snapshot build publishes the live Replication checkpoint, without
-/// a Pack, and the purge follows it, never past the durable one (RS5).
+/// a Pack, and the purge follows it, never past the durable one (RS5), even asked for through
+/// the last entry, as openraft asks before it installs a Shard snapshot.
 #[test]
 fn the_replication_wal_stays_bounded_under_continuous_writes_however_rarely_the_engine_seals() {
     run(async {
         const EVERY: u64 = 16;
         let mut setup = Setup::paused(5);
-        let mut config = (*group::config()).clone();
-        config.snapshot_policy = openraft::SnapshotPolicy::LogsSinceLast(EVERY);
-        config.max_in_snapshot_log_to_keep = EVERY;
-        setup.config = Arc::new(config.validate().unwrap());
+        setup.config = purging(EVERY, EVERY);
         setup.engine.log.seal_age = Duration::from_secs(86_400);
         setup.segment_bytes = 4 << 10;
         let g = Group::start(setup).await;
@@ -411,6 +674,26 @@ fn the_replication_wal_stays_bounded_under_continuous_writes_however_rarely_the_
             most_segments <= 8,
             "a Replication WAL held {most_segments} segments"
         );
+        // A purge asked for through the last entry, past the durable Replication checkpoint,
+        // reaches no further than it (`LogStore::hold_purge_to`).
+        let mut wal = g.members[&1].wal.clone().unwrap();
+        let (mut last, mut durable) = (None, None);
+        for i in 0..3 {
+            g.write(p, &format!("op-last-{i}"), "v").await.unwrap();
+            g.wait_all_applied(p).await;
+            last = wal.get_log_state().await.unwrap().last_log_id;
+            durable = g.shard(1).durable_checkpoint().and_then(|c| c.entry);
+            if durable.map(|e| e.index) < last.map(|l| l.index) {
+                break;
+            }
+        }
+        assert!(
+            durable.map(|e| e.index) < last.map(|l| l.index),
+            "{durable:?}"
+        );
+        wal.purge(last.unwrap()).await.unwrap();
+        let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
+        assert_eq!(purged.map(|p| p.index), durable.map(|e| e.index));
     });
 }
 
@@ -525,23 +808,21 @@ fn measure_a_shard_snapshot_of_a_gigabyte() {
         };
         tokio::time::sleep(Duration::from_secs(3)).await;
         phase.store(1, Ordering::SeqCst);
-        let capturing = std::time::Instant::now();
-        let snapshot = g.replica(p).raft().get_snapshot().await.unwrap().unwrap();
-        let capture = capturing.elapsed();
-        drop(snapshot);
         let adding = std::time::Instant::now();
         g.add_search_only(p, 4).await;
         let added = adding.elapsed();
         phase.store(2, Ordering::SeqCst);
         let [mut before, mut during] = writer.await.unwrap();
         let timed = g.net.timed.lock().unwrap().clone();
-        let t = timed.last().expect("a Shard snapshot sent");
+        let tries = g.net.tries.load(Ordering::SeqCst);
+        assert_eq!((tries, timed.len()), (1, 1), "one transfer, sent whole");
+        let t = timed[0];
         let installed = bytes_under(&g.members[&4].root().join("shard"));
         let mb = |b: u64| b as f64 / 1e6;
         let rate = |b: u64, d: Duration| b as f64 / 1e6 / d.as_secs_f64();
         println!(
-            "capture: {:.1} ms (a manifest published, the export pinned)",
-            capture.as_secs_f64() * 1e3
+            "capture: {:.1} ms (the transfer's: the export pinned by a manifest published)",
+            t.capture.as_secs_f64() * 1e3
         );
         println!(
             "transfer: {:.0} MB of records in {:.2} s, {:.0} MB/s (read on the sender, checked \
@@ -557,9 +838,8 @@ fn measure_a_shard_snapshot_of_a_gigabyte() {
             mb(installed)
         );
         println!(
-            "added, from add_learner to every entry committed applied: {:.2} s; {} transfers",
-            added.as_secs_f64(),
-            timed.len()
+            "added, from add_learner to every entry committed applied: {:.2} s",
+            added.as_secs_f64()
         );
         println!("writes before: {}", quantiles(&mut before));
         println!(
