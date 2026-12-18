@@ -8,8 +8,10 @@
 //! and Node id: `append_entries`, `vote`, `pre_vote` (a Data Replica cut off past its election
 //! timeout asks first, so healed it rejoins without deposing the Primary Replica) and
 //! `transfer_leader` (a planned hand-over, and a step-down, cost no election timeout).
-use crate::catalog::{Catalog, CatalogStore};
+use crate::catalog::{Catalog, CatalogStore, Collection};
 use crate::coordinator::ApiError;
+use crate::host::ShardHost;
+use crate::shard_ops::Clauses;
 use crate::transport::{Handler, Transport};
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{
@@ -665,6 +667,36 @@ pub(crate) async fn leading(
         }
         Err(RaftError::APIError(_)) => Err(not_primary(replica, identity, here, None)),
         Err(RaftError::Fatal(e)) => Err(stopped(identity, e)),
+    }
+}
+
+/// Whether `shard`, Node `here`'s Replica of a replicated Shard of `c`, is eligible for a search
+/// of `clauses`: it holds the Codebook version `c` names for the vector definition the vector
+/// clause reads, or a later one. A Replica that opened, or was installed, after the Catalog named
+/// it does not until its Node installs it (`coordinator::codebooks`), and a lost one never
+/// (replication design section 9, "Codebooks"). Refused otherwise, saying so, for the routing
+/// Node to ask the next Data Replica.
+pub(crate) fn eligible(
+    shard: &ShardHost,
+    c: &Collection,
+    clauses: &Clauses,
+    here: Uuid,
+) -> Result<(), ApiError> {
+    let Some(index) = (clauses.vector.as_ref()).and_then(|(field, ..)| shard.vector(*field)) else {
+        return Ok(());
+    };
+    let definition = index.definition().definition_id;
+    let Some(named) = c.codebooks.get(&definition).map(|n| n.version) else {
+        return Ok(());
+    };
+    let held = (index.codebook().ok().flatten()).map_or(0, |cb| cb.version());
+    match held >= named {
+        true => Ok(()),
+        false => Err(ApiError::NotEligible {
+            shard: shard.identity,
+            from: here,
+            why: format!("it holds Codebook v{held} of vector definition {definition}, not v{named}, which the Catalog names"),
+        }),
     }
 }
 

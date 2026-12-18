@@ -256,9 +256,9 @@ pub enum Change {
     /// The Codebook version the Replicas of the active Collection `id` install for its vector
     /// definition `definition`, proposed by the Node that trained it (clustering design section
     /// 7.3). Refused unless that Node trains the Collection's Codebooks ([`Catalog::trainer`]),
-    /// or, for a first version, holds the Primary Replica of one of its Shards (a stand-in,
-    /// [`Catalog::stand_in`]), the definition is a declared vector definition, and the version
-    /// advances the one named.
+    /// or, for a first version, holds the Primary Replica of one of its Shards, or a Data
+    /// Replica of a replicated one (a stand-in, [`Catalog::stand_in`]), the definition is a
+    /// declared vector definition, and the version advances the one named.
     Codebook {
         id: Uuid,
         definition: u64,
@@ -543,6 +543,14 @@ impl ShardRange {
     /// Whether it runs a Replication group ([`ShardRange::data_replicas`]).
     pub fn replicated(&self) -> bool {
         !self.data_replicas.is_empty()
+    }
+
+    /// The Nodes that train its Collection's Codebooks through it, in turn ([`Catalog::trainer`],
+    /// [`Catalog::stand_in`]): its Primary Replica's; a replicated Shard's Data Replicas', lowest
+    /// Node id first, as the Catalog names no Primary Replica for it, so every Node applying a
+    /// change names them alike and nothing is elected (thoth-ng-5eyq.19).
+    pub fn trainers(&self) -> impl Iterator<Item = Uuid> + '_ {
+        (self.primary_replica.into_iter()).chain(self.data_replicas.iter().copied())
     }
 }
 
@@ -901,16 +909,13 @@ impl Catalog {
                 let c = (self.collections.iter())
                     .find(|c| c.id == id && c.state == CollectionState::Active)
                     .ok_or_else(|| format!("no active Collection {id}"))?;
-                if let Some(why) = c.refuses(CODEBOOK) {
-                    return Err(why);
-                }
                 let vectors = c.vector_definitions();
                 if !vectors.iter().any(|v| v.definition_id() == definition) {
                     return Err(format!("{id} declares no vector definition {definition}"));
                 }
                 let named = c.codebooks.get(&definition).map_or(0, |n| n.version);
-                let primary = |s: &ShardRange| s.primary_replica == Some(codebook.node);
-                let stand_in = named == 0 && c.shards.iter().any(primary);
+                let trains = |s: &ShardRange| s.trainers().any(|n| n == codebook.node);
+                let stand_in = named == 0 && c.shards.iter().any(trains);
                 if self.trainer(c) != Some(codebook.node) && !stand_in {
                     let node = codebook.node;
                     return Err(format!("Node {node} does not train the Codebooks of {id}"));
@@ -1153,28 +1158,30 @@ impl Catalog {
     }
 
     /// The Node that trains `c`'s Codebooks: the one holding the Primary Replica of its
-    /// lowest-numbered Shard, a Node alone in its Catalog too (clustering design section 7.3).
-    /// None while that Shard has no Primary Replica, and for a Collection whose Shards run
-    /// Replication groups, which declares no vector field ([`CODEBOOK`]).
+    /// lowest-numbered Shard, a Node alone in its Catalog too (clustering design section 7.3);
+    /// for a Collection whose Shards run Replication groups, the lowest Node id among that
+    /// Shard's Data Replicas ([`ShardRange::trainers`]). None while that Shard has no Primary
+    /// Replica.
     pub fn trainer(&self, c: &Collection) -> Option<Uuid> {
-        c.refuses(CODEBOOK).is_none().then_some(())?;
-        c.shards.iter().min_by_key(|s| s.shard_id)?.primary_replica
+        c.shards
+            .iter()
+            .min_by_key(|s| s.shard_id)?
+            .trainers()
+            .next()
     }
 
     /// The Node that trains a first Codebook version of `c` while the Nodes `down` are counted
-    /// down by the Leader: the one holding the Primary Replica of the lowest-numbered Shard whose
-    /// Primary Replica is on none of them; the trainer when it is not down (clustering design
-    /// section 7.3). A trainer lost before naming a version is so stood in for, no Primary
-    /// Replica moving; a version named, nothing retrains until it returns. None for a
-    /// Collection whose Shards run Replication groups, as [`Catalog::trainer`].
+    /// down by the Leader: the first of the Shards' [`ShardRange::trainers`], lowest-numbered
+    /// Shard first, on none of them, so the one holding the Primary Replica of the lowest Shard
+    /// whose Primary Replica is up, or the next Data Replica up of a replicated Collection; the
+    /// trainer when it is not down (clustering design section 7.3). A trainer lost before naming
+    /// a version is so stood in for, no Primary Replica moving; a version named, nothing
+    /// retrains until it returns.
     pub fn stand_in(&self, c: &Collection, down: &BTreeSet<Uuid>) -> Option<Uuid> {
-        c.refuses(CODEBOOK).is_none().then_some(())?;
-        let up = |s: &&ShardRange| s.primary_replica.is_some_and(|n| !down.contains(&n));
-        c.shards
-            .iter()
-            .filter(up)
-            .min_by_key(|s| s.shard_id)?
-            .primary_replica
+        let mut shards: Vec<&ShardRange> = c.shards.iter().collect();
+        shards.sort_by_key(|s| s.shard_id);
+        let mut trainers = shards.into_iter().flat_map(ShardRange::trainers);
+        trainers.find(|n| !down.contains(n))
     }
 
     /// Places each of `c`'s Shards on the active Node holding the fewest Replicas, the lowest
@@ -1395,16 +1402,15 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
 pub const ALTER: &str = "an alter";
 pub const MOVE: &str = "a Move of one of its Shards";
 pub const RESET: &str = "a reset of one of its Shards";
-pub const CODEBOOK: &str = "a Codebook, or a vector field";
 pub const DELETE_JOB: &str = "a Delete job by filter";
 
 impl Collection {
-    /// Why this Collection refuses `what` ([`ALTER`], [`MOVE`], [`RESET`], [`CODEBOOK`],
-    /// [`DELETE_JOB`]), if it does: one whose Shards run Replication groups serves only writes,
-    /// gets and searches for now.
+    /// Why this Collection refuses `what` ([`ALTER`], [`MOVE`], [`RESET`], [`DELETE_JOB`]), if it
+    /// does: one whose Shards run Replication groups serves only writes, gets, searches and
+    /// Codebooks for now.
     ///
     /// shortcut: a replicated Collection takes no alter, Move, reset or Delete job by filter
-    /// (thoth-ng-5eyq.26 owes them), and no vector field or Codebook (thoth-ng-5eyq.19).
+    /// (thoth-ng-5eyq.26 owes them).
     pub fn refuses(&self, what: &str) -> Option<String> {
         (self.data_replicas > 1).then(|| {
             format!(
@@ -2913,6 +2919,79 @@ mod tests {
         .collect();
         assert_eq!(outcomes, [false, true, false, true]);
         assert_eq!(catalog.collections[0].codebooks[&embedding].node, nodes[0]);
+    }
+
+    /// thoth-ng-5eyq.19: a replicated Collection's Codebooks are trained by the lowest Node id
+    /// among the Data Replicas of its lowest Shard, stood in for by the next Data Replica up,
+    /// that Shard's then the next Shard's, all named from the Catalog alone; a first version is
+    /// taken from any Data Replica of the Collection, and the next only from the trainer.
+    #[test]
+    fn a_replicated_collection_s_codebook_is_named_by_its_lowest_data_replica_or_a_stand_in() {
+        let nodes: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let node = NodeRecord {
+            addr: NodeAddr::default(),
+            state: NodeState::Active,
+            voter: false,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: nodes.iter().map(|id| (*id, node.clone())).collect(),
+            ..Default::default()
+        };
+        let vector = FieldDecl {
+            vector: Some(VectorDecl {
+                dims: 8,
+                metric: Metric::L2,
+            }),
+            ..Default::default()
+        };
+        let mut c = collection("a");
+        let id = c.id;
+        (c.shards, c.dropped_fields, c.data_replicas) = (shard_ranges(2), BTreeSet::new(), 2);
+        c.fields = BTreeMap::from([("embedding".to_string(), vector.clone())]);
+        c.field_ids = Some(BTreeMap::new());
+        catalog.apply(creating(c)).unwrap();
+        // Shard 1 on Nodes 1 and 2, Shard 2 on Nodes 3 and 1: no Primary Replica named.
+        let created = catalog.collections[0].clone();
+        let placed = |at: &[usize]| at.iter().map(|n| nodes[*n]).collect::<BTreeSet<_>>();
+        assert_eq!(created.shards[0].data_replicas, placed(&[0, 1]));
+        assert_eq!(created.shards[1].data_replicas, placed(&[0, 2]));
+        assert_eq!(catalog.trainer(&created), Some(nodes[0]));
+        let down = |n: &[usize]| n.iter().map(|at| nodes[*at]).collect::<BTreeSet<_>>();
+        assert_eq!(catalog.stand_in(&created, &down(&[])), Some(nodes[0]));
+        assert_eq!(catalog.stand_in(&created, &down(&[0])), Some(nodes[1]));
+        assert_eq!(catalog.stand_in(&created, &down(&[0, 1])), Some(nodes[2]));
+        assert_eq!(catalog.stand_in(&created, &down(&[0, 1, 2])), None);
+        let embedding = vector.definitions(0)[0].definition_id();
+        let proposed = |version, node| Change::Codebook {
+            id,
+            definition: embedding,
+            codebook: CodebookVersion {
+                version,
+                hash: [version as u8; 32],
+                bytes: 1_000 + version,
+                node,
+            },
+        };
+        let log = [
+            // A Node holding no Data Replica of it stands in for none.
+            proposed(1, Uuid::from_u128(9)),
+            // A Data Replica of the second Shard stands in.
+            proposed(1, nodes[2]),
+            // Named: only the trainer names the next, not another Data Replica of Shard 1.
+            proposed(2, nodes[1]),
+            proposed(2, nodes[0]),
+        ];
+        let mut other = catalog.clone();
+        let outcomes: Vec<bool> = (log.iter())
+            .map(|change| catalog.apply(change.clone()).is_ok())
+            .collect();
+        assert_eq!(outcomes, [false, true, false, true]);
+        assert_eq!(catalog.collections[0].codebooks[&embedding].node, nodes[0]);
+        for change in log {
+            let _ = other.apply(change);
+        }
+        assert_eq!(other, catalog, "every Node applying the log names alike");
     }
 
     #[test]

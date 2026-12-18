@@ -834,6 +834,15 @@ impl ShardService {
                 let shards: Vec<_> = (self.searchable(shards, &primary_terms).await?.into_iter())
                     .map(|(s, ())| s)
                     .collect();
+                for shard in shards.iter().filter(|s| s.replicated) {
+                    let catalog = self.catalog.upgrade().map(|store| store.snapshot());
+                    let c = catalog
+                        .as_deref()
+                        .and_then(|c| crate::coordinator::locate(c, shard.identity));
+                    if let Some((c, _)) = c {
+                        groups::eligible(shard, c, &clauses, self.groups.node())?;
+                    }
+                }
                 let lists = blocking(move || {
                     let searched = shard_ops::search_shards(&engine, &shards, &clauses, rerank);
                     (searched.into_iter())

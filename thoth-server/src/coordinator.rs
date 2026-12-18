@@ -274,6 +274,19 @@ pub enum ApiError {
         leader: Option<Uuid>,
         term: u64,
     },
+    /// A search's round on replicated Shard `shard` refused by Node `from`'s Replica, which is
+    /// not eligible for it, and says `why`: it does not hold the Codebook version the Catalog
+    /// names for the vector definition the search reads (replication design section 9,
+    /// "Codebooks"; thoth-ng-5eyq.19). The routing Node asks the next Data Replica.
+    ///
+    /// shortcut: sent between Nodes, where a Node of an earlier release cannot read it, as
+    /// [`ApiError::NotPrimaryReplica`] (thoth-ng-5eyq.26).
+    #[error("Node {from}'s Replica of Shard {} is not eligible for this search: {why}", shard.label())]
+    NotEligible {
+        shard: thoth_engine::log::ShardIdentity,
+        from: Uuid,
+        why: String,
+    },
     /// A page of a search with `allow_partial` whose Shards answering differ from those its
     /// pagination token's page was ranked over (clustering design section 6.2). Answered where
     /// the search is coordinated, never sent between Nodes.
@@ -460,14 +473,6 @@ impl CollectionDecl {
         }
         if self.data_replicas == 0 {
             return refuse("`data_replicas` is at least 1".into());
-        }
-        // shortcut: no vector field where `data_replicas` is above 1, whose Codebooks no Node
-        // trains yet (thoth-ng-5eyq.19).
-        let vector = self.fields.iter().find(|(_, d)| d.vector.is_some());
-        if let Some((name, _)) = vector.filter(|_| self.data_replicas > 1) {
-            return refuse(format!(
-                "field `{name}`: a vector field is refused where `data_replicas` is above 1, as its Codebooks are not trained for such a Collection yet"
-            ));
         }
         Self::validate_fields(&self.fields)
     }

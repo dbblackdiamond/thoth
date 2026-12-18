@@ -124,7 +124,7 @@ fn stop(node: Node) {
 }
 
 /// A Collection `name` of `shards` Shards and `data_replicas` Data Replicas each, with no vector
-/// field: a replicated Collection takes none yet.
+/// field.
 fn decl(name: &str, shards: u32, data_replicas: u32) -> Value {
     json!({
         "name": name,
@@ -716,12 +716,6 @@ fn what_a_replicated_collection_does_not_serve_yet_is_refused_saying_so() {
     let message = |answer: &Value| answer["error"]["message"].as_str().unwrap().to_owned();
     runtime().block_on(async {
         let base = format!("{COLLECTIONS}/replicated");
-        // A vector field, at the create.
-        let mut vectors = decl("vectors", 1, 3);
-        vectors["fields"]["embedding"] = json!({ "vector": { "dims": 2, "metric": "l2" } });
-        let vectors = vectors.to_string();
-        let (status, refused) = call(&nodes[0].api, "POST", COLLECTIONS, &vectors).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
         // An alter.
         let alter = json!({ "put_fields": { "author": {} } }).to_string();
         let (status, refused) = call(&nodes[1].api, "PATCH", &base, &alter).await;

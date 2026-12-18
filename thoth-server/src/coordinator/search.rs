@@ -553,8 +553,7 @@ impl Coordinator {
         let bound = start + self.server.request_deadline * 9 / 10;
         let (mut pause, mut hops) = (Duration::from_millis(10), 0);
         loop {
-            let version = match &found {
-                Err(ApiError::Misrouted(version)) => *version,
+            let refused = match &found {
                 // A replicated Shard's Replica that is not its Primary Replica, not sure it is,
                 // or not reached ([`Coordinator::unrouted`]).
                 Err(ApiError::NotPrimaryReplica {
@@ -562,20 +561,30 @@ impl Coordinator {
                     from,
                     leader,
                     term,
-                }) => {
+                }) => Some((*shard, *from, *leader, *term)),
+                // Or not eligible for the search: the next Data Replica is asked.
+                Err(ApiError::NotEligible { shard, from, .. }) => Some((*shard, *from, None, 0)),
+                _ => None,
+            };
+            let version = match (&found, refused) {
+                (Err(ApiError::Misrouted(version)), _) => *version,
+                (_, Some((shard, from, leader, term))) => {
                     let catalog = self.catalog.snapshot();
-                    let named = locate(&catalog, *shard).is_some_and(|(c, at)| {
+                    let named = locate(&catalog, shard).is_some_and(|(c, at)| {
                         let replicas = &c.shards[at].data_replicas;
-                        self.groups
-                            .refused(*shard, replicas, (*from, *term), *leader);
-                        leader.is_some_and(|l| l != *from && replicas.contains(&l))
+                        self.groups.refused(shard, replicas, (from, term), leader);
+                        leader.is_some_and(|l| l != from && replicas.contains(&l))
                     });
                     if named && hops < 3 {
                         hops += 1;
                     } else {
                         let now = Instant::now();
                         if now >= bound {
-                            return Err(ApiError::ShardUnavailable);
+                            // Why the last Replica asked did not serve it, when it says.
+                            return Err(match found {
+                                Err(e @ ApiError::NotEligible { .. }) => e,
+                                _ => ApiError::ShardUnavailable,
+                            });
                         }
                         tokio::time::sleep_until((now + pause).min(bound).into()).await;
                         (pause, hops) = ((pause * 2).min(Duration::from_millis(500)), 0);
@@ -706,6 +715,8 @@ impl Coordinator {
                 let unrouted = |e| self.unrouted(c, (self.node_id(), &[*at]), partial, e);
                 let replica = self.groups.replica(identity).map_err(unrouted)?;
                 crate::groups::leading(&replica, identity, self.node_id()).await?;
+                let shard = shards.last().expect("pushed above");
+                crate::groups::eligible(shard, c, clauses, self.node_id())?;
             }
         }
         let failed = |at: usize, e: ApiError| match here[at] {

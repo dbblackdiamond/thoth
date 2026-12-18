@@ -6,7 +6,10 @@
 //! every Replica of every Shard what it holds, and samples each Shard through the shard ops
 //! sent to whichever Node holds its Primary Replica; trains the version above every Shard's floor; writes the file and
 //! offers it; and names the version and the file's hash in the Catalog, one change
-//! ([`Change::Codebook`]). Every Node holding a Replica of the Collection then copies the file
+//! ([`Change::Codebook`]). A replicated Collection's Shards have no Primary Replica in the
+//! Catalog: its trainer is the lowest Node id among the Data Replicas of its lowest Shard, the
+//! next Data Replica stands in, and each Shard is asked and sampled at any Data Replica, this
+//! Node's first (thoth-ng-5eyq.19). Every Node holding a Replica of the Collection then copies the file
 //! ([`file_copy::fetch`], which checks its hash) from that Node, else from another placed on the
 //! Collection, a Node the Leader counts down skipped, installs the version on each Replica it
 //! holds below it, and offers the file in turn: a Node that needs the version later copies it
@@ -182,13 +185,7 @@ impl Coordinator {
         let catalog = self.catalog.snapshot();
         let active = catalog.collections.iter();
         let mut trained = BTreeSet::new();
-        // A replicated Collection has no vector field, so no Codebook: its Shards keep no Primary
-        // Replica in the Catalog for the trainer and the look at what each holds.
-        let codebooks = |c: &&Collection| c.refuses(crate::catalog::CODEBOOK).is_none();
-        for c in active
-            .filter(|c| c.state == CollectionState::Active)
-            .filter(codebooks)
-        {
+        for c in active.filter(|c| c.state == CollectionState::Active) {
             let Some(host) = lock(&self.hosts).get(&c.id).cloned() else {
                 continue;
             };
@@ -225,10 +222,11 @@ impl Coordinator {
 
     /// Whether this Node trains the first Codebook version of `c`'s definition `d` in place of
     /// its trainer, lost before naming one ([`Catalog::stand_in`]): this Node holds the Primary
-    /// Replica of a Shard of `c` and vectors of `d`, and the Leader counts down the Node of the
-    /// Primary Replica of every Shard below it. The Leader is asked again once `down`, its last
-    /// answer, is older than it takes to count a Node down, so a Collection that never holds a
-    /// sample costs a call every few seconds, not one a look.
+    /// Replica of a Shard of `c`, or a Data Replica of a replicated one, and vectors of `d`, and
+    /// the Leader counts down every Node before it in [`ShardRange::trainers`] order. The Leader
+    /// is asked again once `down`, its last answer, is older than it takes to count a Node
+    /// down, so a Collection that never holds a sample costs a call every few seconds, not one a
+    /// look.
     fn stands_in(
         &self,
         catalog: &Catalog,
@@ -237,7 +235,7 @@ impl Coordinator {
         down: &mut Down,
     ) -> bool {
         let here = self.node_id();
-        let primary = c.shards.iter().any(|s| s.primary_replica == Some(here));
+        let primary = (c.shards.iter()).any(|s| s.trainers().any(|n| n == here));
         let held = |s: &Arc<ShardHost>| s.vector(d.field_id).is_some_and(|i| i.held().weight > 0);
         if !primary || !host.shards.iter().any(held) {
             return false;
@@ -364,7 +362,8 @@ impl Coordinator {
     /// Shards reached hold `vector.training_sample_vectors` vectors together
     /// ([`Self::train_codebook`]); its file is written, offered, and named in the Catalog with
     /// its hash, before any Replica installs it. It trains through this Node's Replica of the
-    /// lowest Shard whose Primary Replica is here: the lowest Shard, for the trainer. A file
+    /// lowest Shard whose Primary Replica, or a Data Replica of which, is here: the lowest
+    /// Shard, for the trainer ([`ShardRange::trainers`]). A file
     /// written before a cut is named as it is, and so is a Codebook that Replica holds above the
     /// version named: a Collection of before, which the Engine trained. The Shards are asked what
     /// they hold as [`Self::ask`] backs off, `asks` its record.
@@ -380,11 +379,12 @@ impl Coordinator {
         if v.trainer_interval.is_zero() {
             return Ok(());
         }
-        let here = |at: &usize| c.shards[*at].primary_replica == Some(self.node_id());
+        let here = |at: &usize| c.shards[*at].trainers().any(|n| n == self.node_id());
         let lowest = (0..c.shards.len())
             .filter(here)
             .min_by_key(|at| c.shards[*at].shard_id);
-        let identity = c.identity(lowest.ok_or("no Primary Replica of the Collection is here")?);
+        let identity =
+            c.identity(lowest.ok_or("no Replica of the Collection that trains is here")?);
         let own = host.shards.iter().find(|s| s.identity == identity);
         let own = own.ok_or_else(|| format!("Shard {} is not open here", identity.shard_id))?;
         let index = (own.vector(d.field_id)).ok_or("the definition has no handle here")?;
@@ -560,7 +560,8 @@ impl Coordinator {
 
     /// What each Replica of `c` reached holds of the vector definition of field `field`, with
     /// its Shard's position in `c`'s Shards, in that order, a Shard's Primary Replica first: a
-    /// Codebook lost or drifting on a Secondary Replica is seen too (`thoth-ng-q7wx`).
+    /// Codebook lost or drifting on a Secondary Replica is seen too (`thoth-ng-q7wx`). A
+    /// replicated Shard's Data Replicas, this Node's first ([`Self::data_replicas`]).
     fn held(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -570,8 +571,13 @@ impl Coordinator {
     ) -> Vec<(usize, Held)> {
         let replicas = c.shards.iter().enumerate().flat_map(|(at, s)| {
             let secondary = |n: &&Uuid| s.primary_replica != Some(**n) && s.hosted_on(**n);
-            let secondaries = s.placement.iter().filter(secondary);
-            std::iter::once((at, None)).chain(secondaries.map(move |n| (at, Some(*n))))
+            let nodes: Vec<Option<Uuid>> = match s.replicated() {
+                true => self.data_replicas(s).map(Some).collect(),
+                false => (std::iter::once(None))
+                    .chain(s.placement.iter().filter(secondary).map(|n| Some(*n)))
+                    .collect(),
+            };
+            nodes.into_iter().map(move |node| (at, node))
         });
         let held = replicas.map(|(at, node)| {
             let request = ShardRequest::VectorHeld {
@@ -593,7 +599,10 @@ impl Coordinator {
     }
 
     /// `request`, an op of Shard `at` of `c`, served where `catalog` places its Primary
-    /// Replica: here by this Node's shard service, as another Node's serves it.
+    /// Replica: here by this Node's shard service, as another Node's serves it. A replicated
+    /// Shard's, which has none in the Catalog, by each of its Data Replicas in turn until one
+    /// answers ([`Self::data_replicas`]): any one's applied state serves a sample. One without
+    /// room for it (`Overloaded`) answers for the Shard, as a Primary Replica does.
     fn shard_call(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -601,7 +610,27 @@ impl Coordinator {
         (c, at): (&Collection, usize),
         request: ShardRequest,
     ) -> Result<ShardResponse, ApiError> {
-        self.replica_call(rt, catalog, (c, at, None), request)
+        let s = &c.shards[at];
+        if !s.replicated() {
+            return self.replica_call(rt, catalog, (c, at, None), request);
+        }
+        let mut answer = Err(ApiError::ShardUnavailable);
+        for node in self.data_replicas(s) {
+            answer = self.replica_call(rt, catalog, (c, at, Some(node)), request.clone());
+            if matches!(answer, Ok(_) | Err(ApiError::Overloaded)) {
+                break;
+            }
+        }
+        answer
+    }
+
+    /// The Data Replicas of replicated Shard `s`, this Node's first, then the others by Node id:
+    /// where a training asks what the Shard holds and samples it (thoth-ng-5eyq.19).
+    fn data_replicas<'a>(&self, s: &'a ShardRange) -> impl Iterator<Item = Uuid> + 'a {
+        let here = self.node_id();
+        let own = s.data_replicas.contains(&here).then_some(here);
+        let others = s.data_replicas.iter().copied().filter(move |n| *n != here);
+        own.into_iter().chain(others)
     }
 
     /// [`Self::shard_call`], served by `node`'s Replica of the Shard, or by its Primary Replica
