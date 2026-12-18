@@ -1271,10 +1271,18 @@ impl Coordinator {
                 Ok(host) => {
                     // Opens on the groups' runtime: the reconcile waits on no group.
                     if range.replicated() {
-                        let wal = self.shard_root(c.id, range.shard_id).join("wal");
-                        let shard = Arc::clone(&host.shard);
-                        self.groups
-                            .start(identity, shard, wal, &range.data_replicas);
+                        let root = self.shard_root(c.id, range.shard_id);
+                        let (shard, wal) = (Arc::clone(&host.shard), root.join("wal"));
+                        let placement = thoth_replication::snapshot::Placement {
+                            engine: self.engine.clone(),
+                            fs: Arc::clone(&self.fs),
+                            staging: root.with_extension("snapshot.staged"),
+                            root,
+                            identity,
+                            clock: Arc::new(thoth_engine::clock::SystemClock),
+                        };
+                        let voters = &range.data_replicas;
+                        self.groups.start(identity, shard, placement, wal, voters);
                     }
                     shards.push(Arc::new(host))
                 }

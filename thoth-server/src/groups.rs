@@ -42,6 +42,7 @@ use thoth_engine::log::{Shard, ShardIdentity};
 use thoth_replication::group::{
     self, Budget, GetError, NodeId, Options, Raft, Replica, Types, WriteError, QUORUM_LOST_AFTER,
 };
+use thoth_replication::snapshot::{Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
 use uuid::Uuid;
 
@@ -172,7 +173,7 @@ impl ToReplica {
 }
 
 impl RaftNetworkV2<Types> for ToReplica {
-    type SnapshotData = ();
+    type SnapshotData = ShardSnapshot;
 
     async fn append_entries(
         &mut self,
@@ -216,13 +217,13 @@ impl RaftNetworkV2<Types> for ToReplica {
             .await?)
     }
 
-    /// shortcut: no Shard snapshot crosses the Node transport, as `snapshot_policy` is `Never`
-    /// and the Replication WAL is never purged; carry it with Search-only Replicas, which copy
-    /// one (thoth-ng-5eyq.10).
+    /// shortcut: no Shard snapshot crosses the Node transport, so a Data Replica further behind
+    /// than the Replication WAL's retention (`group::config`) does not catch up; carry it with
+    /// Search-only Replicas, which copy one (thoth-ng-5eyq.10).
     async fn full_snapshot(
         &mut self,
         _vote: VoteOf<Types>,
-        _snapshot: SnapshotOf<Types, ()>,
+        _snapshot: SnapshotOf<Types, ShardSnapshot>,
         _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
@@ -353,16 +354,17 @@ impl Groups {
         Ok(self.running.get().expect("set above"))
     }
 
-    /// Starts this Node's Replica of the replicated Shard `identity`, open as `shard`, its
-    /// Replication WAL in `wal`, in the group of the Data Replicas on `voters`, unless it runs
-    /// or is starting already. Returns at once: the Replica opens on the groups' runtime, and
-    /// the group is initialized there with `voters` if this Node is the one of them that
-    /// [`initializes`] it and the Replica holds no group yet. A Replica that does not open is
-    /// logged and refuses its Shard's ops, saying why.
+    /// Starts this Node's Replica of the replicated Shard `identity`, open as `shard`, kept at
+    /// `placement`, its Replication WAL in `wal`, in the group of the Data Replicas on `voters`,
+    /// unless it runs or is starting already. Returns at once: the Replica opens on the groups'
+    /// runtime, and the group is initialized there with `voters` if this Node is the one of them
+    /// that [`initializes`] it and the Replica holds no group yet. A Replica that does not open
+    /// is logged and refuses its Shard's ops, saying why.
     pub fn start(
         &self,
         identity: ShardIdentity,
         shard: Arc<Shard>,
+        placement: Placement,
         wal: PathBuf,
         voters: &BTreeSet<Uuid>,
     ) {
@@ -409,7 +411,7 @@ impl Groups {
             });
             let wal = opened.await.map_err(|e| e.to_string())?;
             let wal = wal.map_err(|e| format!("its Replication WAL: {e}"))?;
-            let replica = Replica::open(id, shard, wal, network, options).await;
+            let replica = Replica::open(id, Some(shard), placement, wal, network, options).await;
             let replica = replica.map_err(|e| e.to_string())?;
             let raft = replica.raft();
             let held = raft.is_initialized().await.map_err(|e| e.to_string())?;
@@ -574,7 +576,10 @@ impl Groups {
     pub fn stop(&self, identity: ShardIdentity) {
         let member = lock(&self.members).remove(&identity);
         let (replica, shard) = match member {
-            Some(Member::Running(r)) => (Some(Arc::clone(&r)), Arc::downgrade(r.shard())),
+            Some(Member::Running(r)) => {
+                let shard = r.shard().map_or_else(Weak::new, Arc::downgrade);
+                (Some(Arc::clone(&r)), shard)
+            }
             Some(Member::Starting(_, shard)) => (None, shard),
             Some(Member::Failed) | None => (None, Weak::new()),
         };

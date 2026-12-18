@@ -461,7 +461,8 @@ fn the_primary_replica_s_node_killed_writes_and_gets_resume_and_the_node_restart
     let replica = replica_on(&restarted, identity);
     let held = |i: u64| {
         let pk = format!("pk-{i}");
-        replica.shard().get(pk.as_bytes()).unwrap().is_some()
+        let shard = replica.shard().expect("a Data Replica holds its Shard");
+        shard.get(pk.as_bytes()).unwrap().is_some()
     };
     let start = Instant::now();
     while !(0..30).all(held) {
