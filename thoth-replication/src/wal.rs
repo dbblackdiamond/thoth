@@ -308,7 +308,7 @@ impl<C: RaftTypeConfig> Replay<C> {
                 // shortcut: a whole record past the damage refuses the log even where the damage
                 // lies in an unsynced tail whose later page the filesystem persisted, so that log
                 // never opens again; keep a durable synced-through offset (in the next BEGIN, say)
-                // and refuse only damage at or before it, in hardening (thoth-ng-5eyq.26).
+                // and refuse only damage at or before it, in hardening (thoth-ng-5eyq.27).
                 if let Some(next) = (at + 1..bytes.len()).find(|&o| frame(bytes, o).is_some()) {
                     return Err(format!("{broken}, before the one at byte {next}"));
                 }
