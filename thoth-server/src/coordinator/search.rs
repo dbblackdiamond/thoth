@@ -547,7 +547,26 @@ impl Coordinator {
         }
         let search = (&codec, &request, &clauses, token, (clauses_until, until));
         let (mut found, mut held) = (self.rounds(&catalog, c, search).await, None);
-        while let Err(ApiError::Misrouted(version)) = found {
+        loop {
+            let version = match &found {
+                Err(ApiError::Misrouted(version)) => *version,
+                // A replicated Shard's Replica that is not its Primary Replica, or not sure it
+                // is: the search goes to the one it names, or the next Data Replica.
+                Err(ApiError::NotPrimaryReplica {
+                    shard,
+                    from,
+                    leader,
+                    ..
+                }) => {
+                    let catalog = self.catalog.snapshot();
+                    if let Some((c, at)) = locate(&catalog, *shard) {
+                        let replicas = &c.shards[at].data_replicas;
+                        self.groups.refused(*shard, replicas, *from, *leader);
+                    }
+                    0
+                }
+                _ => break,
+            };
             let catalog =
                 (self.route_again(&mut held, version, start).await).map_err(|e| match e {
                     ApiError::NoPrimaryReplica => ApiError::ShardUnavailable,
@@ -621,6 +640,13 @@ impl Coordinator {
         for at in ours {
             here[*at] = true;
             shards.push(self.service.shard(c.identity(*at))?);
+            // A replicated Shard is read here only through its Primary Replica, as its lease
+            // confirms it (thoth-ng-5eyq.28); through the transport, the shard service checks.
+            if c.shards[*at].replicated() && self.remote().is_none() {
+                let identity = c.identity(*at);
+                let replica = self.groups.replica(identity)?;
+                crate::groups::leading(&replica, identity, self.node_id()).await?;
+            }
         }
         let failed = |at: usize, e: ApiError| match here[at] {
             true => self.failed(c, at, e),

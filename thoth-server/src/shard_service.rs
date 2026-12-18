@@ -12,6 +12,7 @@
 use crate::catalog::{CatalogStore, CollectionState, ShardRange};
 use crate::coordinator::{fenced, holds_in_sync, holds_primary, ApiError};
 use crate::file_copy::Offered;
+use crate::groups::{self, Groups};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops::{self, append_error, Clauses, ShardJob};
 use crate::transport::{CallError, Handler, Transport};
@@ -28,6 +29,7 @@ use thoth_engine::schema::IndexState;
 use thoth_engine::search::{ClauseLists, Filter};
 use thoth_engine::vector::{Held, RowCodes, Sample};
 use thoth_format::{DocKey, LogRecord, Put, RecordBody};
+use thoth_replication::group::Replica;
 use uuid::Uuid;
 
 /// A shard op sent to a Node, by the Shards it names. Each is answered by the
@@ -615,6 +617,9 @@ pub struct ShardService {
     pub config: EngineConfig,
     /// This Node's Catalog, which an op its Shard's Primary Replica serves is checked against.
     pub catalog: Weak<CatalogStore>,
+    /// The Replicas of this Node's replicated Shards, which serve their writes, gets and
+    /// searches while they are the Primary Replica.
+    pub groups: Arc<Groups>,
 }
 
 impl ShardService {
@@ -662,6 +667,9 @@ impl ShardService {
         identity: ShardIdentity,
         primary_term: u64,
     ) -> Result<Arc<ShardHost>, ApiError> {
+        if self.replicated(identity) {
+            return Err(crate::coordinator::not_for_replicated(identity));
+        }
         let shard = self.placed(identity, primary_term, holds_primary)?;
         match fenced(&shard, primary_term) {
             false => Ok(shard),
@@ -694,6 +702,47 @@ impl ShardService {
         }
     }
 
+    /// Whether this Node's Catalog holds Shard `identity` active and replicated: an op of its
+    /// Primary Replica as the Catalog names one is not served for it.
+    fn replicated(&self, identity: ShardIdentity) -> bool {
+        let Some(store) = self.catalog.upgrade() else {
+            return false;
+        };
+        let catalog = store.snapshot();
+        crate::coordinator::locate(&catalog, identity)
+            .is_some_and(|(c, at)| c.shards[at].replicated())
+    }
+
+    /// This Node's Replica of the replicated Shard `identity`, when its Catalog holds its
+    /// Collection active and places a Data Replica of it here; `None` for a Shard that is not
+    /// replicated; refused otherwise, naming the Catalog's version.
+    fn group(&self, identity: ShardIdentity) -> Result<Option<Arc<Replica>>, ApiError> {
+        let store = self.catalog.upgrade().ok_or(ApiError::ShardUnavailable)?;
+        let (catalog, here) = (store.snapshot(), store.id());
+        drop(store);
+        match crate::coordinator::locate(&catalog, identity).map(|(c, at)| &c.shards[at]) {
+            Some(s) if !s.replicated() => Ok(None),
+            Some(s) if s.data_replicas.contains(&here) => self.groups.replica(identity).map(Some),
+            _ => Err(ApiError::Misrouted(catalog.version)),
+        }
+    }
+
+    /// [`Self::in_sync`], each replicated Shard's Replica here confirmed its Primary Replica
+    /// by its lease (thoth-ng-5eyq.28): a search reads no other copy of it yet.
+    async fn searchable<T>(
+        &self,
+        parts: Vec<(ShardIdentity, T)>,
+        primary_terms: &[u64],
+    ) -> Result<Vec<(Arc<ShardHost>, T)>, ApiError> {
+        let parts = self.in_sync(parts, primary_terms)?;
+        for (shard, _) in &parts {
+            if let Some(replica) = self.group(shard.identity)? {
+                groups::leading(&replica, shard.identity, self.groups.node()).await?;
+            }
+        }
+        Ok(parts)
+    }
+
     /// The hosted Shards of `parts`, each where this Node holds an in-sync Replica of it at the
     /// Primary term `primary_terms` gives it, in their order, 0 past its end; refused otherwise,
     /// naming the Catalog's version (clustering design section 6.2).
@@ -722,7 +771,12 @@ impl ShardService {
                 mutations,
                 wait,
             } => {
-                let shard = self.primary(shard, primary_term)?;
+                let replica = self.group(shard)?;
+                let identity = shard;
+                let shard = match replica {
+                    Some(_) => None,
+                    None => Some(self.primary(shard, primary_term)?),
+                };
                 let decoded = mutations.into_iter().map(|frame| {
                     let record = LogRecord::decode_owned(frame);
                     record.map(|r| r.body).map_err(|e| {
@@ -730,6 +784,15 @@ impl ShardService {
                     })
                 });
                 let mutations = decoded.collect::<Result<_, _>>()?;
+                let (Some(shard), None) = (shard, &replica) else {
+                    let replica = replica.expect("a replicated Shard's Replica");
+                    let written = replica.write(op_id, mutations).await;
+                    let here = (identity, self.groups.node());
+                    let written = written.map_err(|e| groups::write_error(&replica, here, e))?;
+                    return Ok(A::Append {
+                        appended: written.appended,
+                    });
+                };
                 let appended = shard_ops::append(&shard, primary_term, op_id, mutations, wait);
                 let appended = appended.await.map_err(|e| self.stale(e))?;
                 A::Append { appended }
@@ -739,6 +802,13 @@ impl ShardService {
                 primary_term,
                 pk,
             } => {
+                if let Some(replica) = self.group(shard)? {
+                    let here = (shard, self.groups.node());
+                    let revision = replica.get(&pk, groups::GET_WITHIN).await;
+                    let revision = revision.map_err(|e| groups::get_error(&replica, here, e))?;
+                    let revision = revision.map(|r| RevisionFrame::of(r, false)).transpose()?;
+                    return Ok(A::Get { revision });
+                }
                 let shard = self.primary(shard, primary_term)?;
                 let revision = blocking(move || shard_ops::get(&shard, &pk)).await??;
                 let revision = revision.map(|r| RevisionFrame::of(r, false)).transpose()?;
@@ -751,7 +821,7 @@ impl ShardService {
                 rerank,
             } => {
                 let shards = shards.into_iter().map(|s| (s, ())).collect();
-                let shards: Vec<_> = (self.in_sync(shards, &primary_terms)?.into_iter())
+                let shards: Vec<_> = (self.searchable(shards, &primary_terms).await?.into_iter())
                     .map(|(s, ())| s)
                     .collect();
                 let lists = blocking(move || {
@@ -769,7 +839,7 @@ impl ShardService {
                 primary_terms,
                 top_k,
             } => {
-                let shards = self.in_sync(shards, &primary_terms)?;
+                let shards = self.searchable(shards, &primary_terms).await?;
                 let lists = blocking(move || {
                     engine.search_each(shards, |(shard, seed)| {
                         shard_ops::search_random(shard, *seed, top_k).map(|(_, lists)| lists)
@@ -784,7 +854,7 @@ impl ShardService {
                 keys,
                 primary_terms,
             } => {
-                let parts = self.in_sync(keys, &primary_terms)?;
+                let parts = self.searchable(keys, &primary_terms).await?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rerank_by_key(shard, clauses.clone(), keys.clone())
@@ -797,7 +867,7 @@ impl ShardService {
                 keys,
                 primary_terms,
             } => {
-                let parts = self.in_sync(keys, &primary_terms)?;
+                let parts = self.searchable(keys, &primary_terms).await?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rescore_by_key(shard, clauses.clone(), keys.clone())
@@ -811,7 +881,7 @@ impl ShardService {
                 without_vectors,
             } => {
                 // Each Shard's part at once, as the Coordinator reads its own Shards'.
-                let reads: Vec<_> = (self.in_sync(keys, &primary_terms)?.into_iter())
+                let reads: Vec<_> = (self.searchable(keys, &primary_terms).await?.into_iter())
                     .map(|(shard, keys)| {
                         tokio::task::spawn_blocking(move || {
                             let read = thoth_engine::fs::for_search(|| {

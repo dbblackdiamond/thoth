@@ -7,6 +7,7 @@ use crate::catalog::{
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
+use crate::groups::Groups;
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
 use crate::shard_service::{ShardClient, ShardRequest, ShardService};
@@ -50,7 +51,7 @@ pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
 pub use reset::Reset;
 use route::To;
-pub(crate) use route::{fenced, holds_in_sync, holds_primary};
+pub(crate) use route::{fenced, holds_in_sync, holds_primary, locate, not_for_replicated};
 pub use search::{SearchRequest, SearchResults};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.
@@ -256,6 +257,23 @@ pub enum ApiError {
     /// coordinated, never sent between Nodes.
     #[error("no Replica serves the Shard's writes and gets as this Node's Catalog routes them now, as during a Move's hand-over; retry shortly, a write with the same Op id")]
     NoPrimaryReplica,
+    /// An op of replicated Shard `shard` refused by Node `from`'s Replica, which is not the
+    /// Primary Replica its Replication group elected, has not confirmed it is, or stopped being
+    /// it before a write's outcome was known (retried under the same Op id, the write is
+    /// deduplicated): it names `leader`, the Primary Replica it knows, itself when it is but has
+    /// not applied far enough yet, and its Raft term. The routing Node keeps that as its hint and
+    /// sends the op there (replication design section 9).
+    ///
+    /// shortcut: sent between Nodes, where a Node of an earlier release cannot read it; send it
+    /// only at the cluster level of the release that adds it, with a fixture, once the hardening
+    /// bead names it (thoth-ng-5eyq.26).
+    #[error("Node {from}'s Replica of Shard {} is not its Primary Replica; the one it knows is {leader:?}, at Raft term {term}", shard.label())]
+    NotPrimaryReplica {
+        shard: thoth_engine::log::ShardIdentity,
+        from: Uuid,
+        leader: Option<Uuid>,
+        term: u64,
+    },
     /// A page of a search with `allow_partial` whose Shards answering differ from those its
     /// pagination token's page was ranked over (clustering design section 6.2). Answered where
     /// the search is coordinated, never sent between Nodes.
@@ -347,6 +365,8 @@ pub struct Coordinator {
     hosts: Arc<Mutex<HashMap<Uuid, Arc<CollectionHost>>>>,
     /// The shard ops of this Node's Shards, as other Nodes call them.
     service: Arc<ShardService>,
+    /// The Replication groups of this Node's replicated Shards, shared with the shard service.
+    groups: Arc<Groups>,
     /// Tests only (`server.shard_ops_through_transport`): the shard ops go to this Server's own
     /// Shards through an in-memory network, rather than being called.
     remote: Option<(ShardClient, Arc<InMemoryNetwork>)>,
@@ -585,11 +605,19 @@ impl Coordinator {
         let turns = config.engine.cpu.searching_cores();
         let searches_per_node = (config.server.searches_per_search_turn * turns) as usize;
         let hosts = Arc::<Mutex<_>>::default();
+        let groups = Arc::new(Groups::new(
+            catalog.id(),
+            Arc::clone(&fs),
+            Arc::clone(&transport),
+            Arc::downgrade(&catalog),
+            &config.engine,
+        ));
         let service = Arc::new(ShardService {
             hosts: Arc::clone(&hosts),
             engine: engine.clone(),
             config: config.engine.clone(),
             catalog: Arc::downgrade(&catalog),
+            groups: Arc::clone(&groups),
         });
         let remote = config.server.shard_ops_through_transport.then(|| {
             // Each message held up to a millisecond, so concurrent ones reorder.
@@ -616,6 +644,7 @@ impl Coordinator {
             transport,
             hosts,
             service,
+            groups,
             remote,
             not_open: Mutex::default(),
             changes: Mutex::default(),
@@ -1035,6 +1064,12 @@ impl Coordinator {
         self.catalog.id()
     }
 
+    /// Tests and measures only: the Replication groups of this Node's replicated Shards.
+    #[doc(hidden)]
+    pub fn groups(&self) -> &Groups {
+        &self.groups
+    }
+
     /// Tests only: the in-memory network of `server.shard_ops_through_transport`.
     #[doc(hidden)]
     pub fn in_memory_network(&self) -> Option<&Arc<InMemoryNetwork>> {
@@ -1103,6 +1138,8 @@ impl Coordinator {
     /// its host until it ends; a Move's pin publish under way ends first, and no other starts
     /// (`catch_up.rs`). Blocking.
     pub fn close(&self) {
+        // Each replicated Shard's Replica holds its Shard too.
+        self.groups.stop_all();
         let hosts = std::mem::take(&mut *lock(&self.hosts));
         drop(hosts);
         while !lock(&self.pins).is_empty() {
@@ -1218,13 +1255,22 @@ impl Coordinator {
                         &self.engine_config,
                         Arc::clone(&self.fs),
                         &self.shard_root(c.id, range.shard_id),
-                        identity,
+                        (identity, range.replicated()),
                         (ids, c.definitions(ids), &c.active),
                     )
                 }),
             };
             match opened {
-                Ok(host) => shards.push(Arc::new(host)),
+                Ok(host) => {
+                    // Opens on the groups' runtime: the reconcile waits on no group.
+                    if range.replicated() {
+                        let wal = self.shard_root(c.id, range.shard_id).join("wal");
+                        let shard = Arc::clone(&host.shard);
+                        self.groups
+                            .start(identity, shard, wal, &range.data_replicas);
+                    }
+                    shards.push(Arc::new(host))
+                }
                 Err(cause) => {
                     crate::host::shard_open_gauge(identity).set(0.0);
                     tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard did not open");
@@ -1355,7 +1401,8 @@ impl Coordinator {
         tenant: &str,
         decl: CollectionDecl,
     ) -> Result<CollectionInfo, ApiError> {
-        let until = Instant::now() + self.server.request_deadline * 9 / 10;
+        let start = Instant::now();
+        let until = start + self.server.request_deadline * 9 / 10;
         let (this, tenant, span) = (
             Arc::clone(self),
             tenant.to_owned(),
@@ -1373,7 +1420,40 @@ impl Coordinator {
         let created = created
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))??;
+        if created.data_replicas > 1 {
+            self.led(&created, start).await?;
+        }
         self.info(&created).await
+    }
+
+    /// Returns once each Shard of the replicated Collection `c` has a Primary Replica, which
+    /// answered a get through a Read barrier of its own, so the first write after it is
+    /// answered; refused as a create whose Replicas are not open yet once nine tenths of the
+    /// request deadline from `start` have passed.
+    async fn led(&self, c: &Collection, start: Instant) -> Result<(), ApiError> {
+        let catalog = self.catalog.snapshot();
+        let gets = (0..c.shards.len()).map(|at| {
+            let request = ShardRequest::Get {
+                shard: c.identity(at),
+                primary_term: 0,
+                pk: Vec::new(),
+            };
+            self.on_group(&catalog, (c, at), request, start)
+        });
+        let answers = futures_util::future::join_all(gets).await;
+        let late: Vec<String> = (answers.iter().zip(&c.shards))
+            .filter(|(answer, _)| answer.is_err())
+            .map(|(_, s)| s.shard_id.to_string())
+            .collect();
+        if late.is_empty() {
+            return Ok(());
+        }
+        Err(ApiError::ClusterUnavailable(format!(
+            "Collection `{}` is created (Catalog version {}), and the Replication group of its Shard {} has no Primary Replica yet; the same create, sent again, returns once each has",
+            c.name,
+            c.version,
+            late.join(", ")
+        )))
     }
 
     /// The Collection created, or the existing one of the same declaration.
@@ -1634,10 +1714,20 @@ impl Coordinator {
         let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let collection = self.active(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
-        let (to, primary_term) = self.primary(&catalog, collection, at)?;
         let (codec, key) = (self.codec(collection)?, pk.as_bytes().to_vec());
         let document = |r: Revision| codec.document(&r, vectors);
         let identity = collection.identity(at);
+        if collection.shards[at].replicated() {
+            let request = ShardRequest::Get {
+                shard: identity,
+                primary_term: 0,
+                pk: key,
+            };
+            let revision = self.on_group(&catalog, (collection, at), request, start);
+            let document = revision.await?.revision()?.map(document).transpose()?;
+            return document.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")));
+        }
+        let (to, primary_term) = self.primary(&catalog, collection, at)?;
         let document = match (to, self.remote()) {
             // Reads files and decodes a payload: blocking.
             (To::Here(shard), None) if !fenced(&shard, primary_term) => {

@@ -12,6 +12,8 @@
 //! transport      Node-to-Node messages behind a seam: in memory, or the cluster listener (its
 //!                own port) and its HTTP/2 client
 //! raft          the Catalog's Raft group: openraft over Fs and the transport
+//! groups        each replicated Shard's Replication group: its Replica, its Raft messages
+//!                over the transport, and where its ops go
 //! stats          uptime, documents ingested and their rates, for /stats
 //! host           per Shard: Shard + Searcher + VectorIndex(es) + DerivedWorker
 //! catalog        Collections: name -> ids, Shards, fields, Index definitions
@@ -25,6 +27,7 @@ pub mod config;
 pub mod coordinator;
 pub mod file_copy;
 pub mod filter;
+pub mod groups;
 pub mod host;
 pub mod http;
 pub mod raft;

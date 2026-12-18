@@ -1,0 +1,738 @@
+//! The Replication groups of the replicated Shards a Node holds (replication design sections 2,
+//! 9 and 11; thoth-ng-5eyq.6): each Shard placed here as a Data Replica runs its Replica, its
+//! Replication WAL in the Shard's directory (`wal`), on a runtime of this Node's groups, apart
+//! from the reconcile and every Catalog change, which never wait on a group's quorum or disk.
+//! The Catalog asks for the group's Data Replicas; the group alone elects its Primary Replica.
+//!
+//! The Node transport carries each group's Raft messages to the Replica they are for, by Shard
+//! and Node id: `append_entries`, `vote`, `pre_vote` (a Data Replica cut off past its election
+//! timeout asks first, so healed it rejoins without deposing the Primary Replica) and
+//! `transfer_leader` (a planned hand-over, and a step-down, cost no election timeout).
+use crate::catalog::CatalogStore;
+use crate::coordinator::ApiError;
+use crate::transport::{Handler, Transport};
+use openraft::async_runtime::WatchReceiver;
+use openraft::errors::{
+    LinearizableReadError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
+};
+use openraft::network::RPCOption;
+use openraft::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult,
+    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+};
+use openraft::type_config::alias::{SnapshotOf, VoteOf};
+use openraft::ReadPolicy;
+use openraft::{EmptyNode, LinearizerOption, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Display;
+use std::future::Future;
+use std::hash::BuildHasher;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant};
+use thoth_engine::clock::SystemClock;
+use thoth_engine::config::EngineConfig;
+use thoth_engine::fs::Fs;
+use thoth_engine::log::{Shard, ShardIdentity};
+use thoth_replication::group::{
+    self, Budget, GetError, NodeId, Options, Raft, Replica, Types, WriteError, QUORUM_LOST_AFTER,
+};
+use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
+use uuid::Uuid;
+
+/// A Raft message of a Shard's Replication group, as the network between Nodes carries it: a
+/// variant of its own, so that no other message a Node serves (a shard op, the Catalog's Raft,
+/// a join, a file read) decodes as one.
+///
+/// shortcut: a Node of an earlier release answers it as a message it does not know; send it
+/// only at the cluster level of the release that adds it ([`crate::catalog::Catalog::at_least`])
+/// once the hardening bead names it (thoth-ng-5eyq.26).
+#[derive(Serialize, Deserialize)]
+pub(crate) enum GroupCall {
+    /// For the Replica on Node `to` of Shard `shard`'s group.
+    ShardGroup {
+        shard: ShardIdentity,
+        to: NodeId,
+        message: GroupMessage,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum GroupMessage {
+    Append(AppendEntriesRequest<Types>),
+    Vote(VoteRequest<Types>),
+    PreVote(VoteRequest<Types>),
+    TransferLeader(TransferLeaderRequest<Types>),
+}
+
+fn cbor(message: &impl Serialize) -> Vec<u8> {
+    let mut out = Vec::new();
+    ciborium::into_writer(message, &mut out).expect("a message encodes");
+    out
+}
+
+/// What a Node serves: each group's Raft messages, answered by the Raft `find` gives for the
+/// Shard and Node they name (an error once it holds none: the caller takes the Replica to be
+/// unreachable), and every other request through `rest`.
+pub(crate) fn handler<F>(find: F, rest: Handler) -> Handler
+where
+    F: Fn(ShardIdentity, NodeId) -> Result<Raft, String> + Send + Sync + 'static,
+{
+    let find = Arc::new(find);
+    Arc::new(move |request: Vec<u8>| {
+        let Ok(GroupCall::ShardGroup { shard, to, message }) =
+            ciborium::from_reader::<GroupCall, _>(&request[..])
+        else {
+            return rest(request);
+        };
+        let raft = find(shard, to);
+        Box::pin(async move {
+            fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
+                cbor(&answer.map_err(|e| e.to_string()))
+            }
+            let raft = match raft {
+                Ok(raft) => raft,
+                Err(why) => return answer::<()>(Err(why)),
+            };
+            match message {
+                GroupMessage::Append(rpc) => answer(
+                    (raft.append_entries(rpc).await)
+                        .map(|r| -> StreamAppendResult<Types> { r.map_err(Into::into) }),
+                ),
+                GroupMessage::Vote(rpc) => answer(raft.vote(rpc).await),
+                GroupMessage::PreVote(rpc) => answer(raft.pre_vote(rpc).await),
+                GroupMessage::TransferLeader(rpc) => answer(raft.handle_transfer_leader(rpc).await),
+            }
+        })
+    })
+}
+
+/// A Replica's side of its group's messages: it reaches the other Data Replicas at the cluster
+/// address this Node's Catalog records for their Node, read at each message, so a Node that
+/// restarts elsewhere is reached there.
+struct Network {
+    shard: ShardIdentity,
+    transport: Arc<dyn Transport>,
+    catalog: Weak<CatalogStore>,
+}
+
+impl RaftNetworkFactory<Types> for Network {
+    type Network = ToReplica;
+
+    async fn new_client(&mut self, target: NodeId, _node: &EmptyNode) -> ToReplica {
+        ToReplica {
+            shard: self.shard,
+            to: target,
+            transport: Arc::clone(&self.transport),
+            catalog: self.catalog.clone(),
+        }
+    }
+}
+
+/// The messages to the Replica on Node `to`. An answer that does not come back within the
+/// deadline openraft gives (`RPCOption::soft_ttl`), or that is an error, makes the Replica
+/// unreachable to openraft, as for the Catalog's group (`raft::ToNode`).
+struct ToReplica {
+    shard: ShardIdentity,
+    to: NodeId,
+    transport: Arc<dyn Transport>,
+    catalog: Weak<CatalogStore>,
+}
+
+impl ToReplica {
+    async fn call<T: DeserializeOwned>(
+        &self,
+        message: GroupMessage,
+        option: &RPCOption,
+    ) -> Result<T, Unreachable<Types>> {
+        let unreachable = |e: &dyn Display| Unreachable::from_string(e);
+        let node = Uuid::from_u128(self.to);
+        let address = (self.catalog.upgrade())
+            .and_then(|store| store.snapshot().nodes.get(&node)?.addr.cluster.clone())
+            .ok_or_else(|| unreachable(&format!("no cluster address for Node {node}")))?;
+        let call = GroupCall::ShardGroup {
+            shard: self.shard,
+            to: self.to,
+            message,
+        };
+        let ttl = option.soft_ttl();
+        let answer = tokio::time::timeout(ttl, self.transport.call(&address, cbor(&call))).await;
+        let late = |_| unreachable(&format!("no answer from `{address}` within {ttl:?}"));
+        let answer = answer.map_err(late)?;
+        let answer = answer.map_err(|e| unreachable(&e))?;
+        let answer: Result<T, String> =
+            ciborium::from_reader(answer.as_slice()).map_err(|e| unreachable(&e))?;
+        answer.map_err(|e| unreachable(&e))
+    }
+}
+
+impl RaftNetworkV2<Types> for ToReplica {
+    type SnapshotData = ();
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<Types>,
+        option: RPCOption,
+    ) -> Result<AppendResult<Types>, RPCError<Types>> {
+        // No conflict hint on the wire, as for the Catalog's group: the Primary Replica finds the
+        // matching entry by search.
+        let appended: StreamAppendResult<Types> =
+            self.call(GroupMessage::Append(rpc), &option).await?;
+        Ok(appended.map_err(Into::into))
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<Types>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        Ok(self.call(GroupMessage::Vote(rpc), &option).await?)
+    }
+
+    /// Carried, where openraft's default grants every Pre-Vote, which turns it off
+    /// (thoth-ng-5eyq.32).
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<Types>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        Ok(self.call(GroupMessage::PreVote(rpc), &option).await?)
+    }
+
+    /// Carried, where openraft's default drops it: a planned hand-over and a step-down then
+    /// cost no election timeout.
+    async fn transfer_leader(
+        &mut self,
+        rpc: TransferLeaderRequest<Types>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<Types>, RPCError<Types>> {
+        Ok(self
+            .call(GroupMessage::TransferLeader(rpc), &option)
+            .await?)
+    }
+
+    /// shortcut: no Shard snapshot crosses the Node transport, as `snapshot_policy` is `Never`
+    /// and the Replication WAL is never purged; carry it with Search-only Replicas, which copy
+    /// one (thoth-ng-5eyq.10).
+    async fn full_snapshot(
+        &mut self,
+        _vote: VoteOf<Types>,
+        _snapshot: SnapshotOf<Types, ()>,
+        _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        _option: RPCOption,
+    ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
+        let why = "no Shard snapshot crosses the Node transport yet";
+        Err(Unreachable::<Types>::from_string(why).into())
+    }
+}
+
+/// The Data Replica of `voters` that initializes Shard `identity`'s group, and so is its first
+/// Primary Replica: the others hold no group until it reaches them, and stand for no election.
+/// Shard by Shard in turn from one the Collection's id picks, so the first Primary Replicas of a
+/// Collection, and of Collections of one Shard, are spread over their Nodes.
+fn initializes(identity: ShardIdentity, voters: &BTreeSet<Uuid>) -> Option<Uuid> {
+    let turn = (identity.collection_id as u64).wrapping_add(identity.shard_id.into());
+    let n = voters.len().max(1) as u64;
+    voters.iter().nth((turn % n) as usize).copied()
+}
+
+/// A Raft's seed in the seeded runtime: its own, or every group elects the same Node after a
+/// loss (replication design section 11).
+fn seed() -> u64 {
+    std::hash::RandomState::new().hash_one(0u8)
+}
+
+/// A Replica of this Node, by its Shard.
+enum Member {
+    /// Opening its Replication WAL and Raft.
+    Starting,
+    Running(Arc<Replica>),
+    /// Did not open: why.
+    Failed(String),
+}
+
+/// What runs the groups, made at the first group's start, so a Node of no replicated Shard
+/// runs no thread for them.
+struct Running {
+    runtime: tokio::runtime::Runtime,
+    syncer: Syncer,
+}
+
+/// The Replication groups of this Node's replicated Shards ([`Groups::start`]), and where this
+/// Node sends each replicated Shard's ops ([`Groups::route`]).
+pub struct Groups {
+    node: Uuid,
+    /// Each Raft's tasks, its step-down and its start run on its runtime, never on the
+    /// reconcile thread or under the Coordinator's `changes`.
+    running: OnceLock<Running>,
+    fs: Arc<dyn Fs>,
+    transport: Arc<dyn Transport>,
+    catalog: Weak<CatalogStore>,
+    budget: Budget,
+    op_id_retention: Duration,
+    members: Arc<Mutex<HashMap<ShardIdentity, Member>>>,
+    /// The Node each replicated Shard's next op goes to: its Primary Replica as last heard of.
+    routes: Mutex<HashMap<ShardIdentity, Uuid>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// How long a search's check that a Replica is its Shard's Primary Replica waits for a majority
+/// to confirm it once its lease has run out ([`leading`]).
+const LEADING_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a get waits for its Read barrier and for its Replica to apply through it, before it
+/// is refused for the routing Node to try another Data Replica ([`Replica::get`]).
+pub(crate) const GET_WITHIN: Duration = Duration::from_secs(2);
+
+impl Groups {
+    /// The groups of the Node `node`, reaching the others through `transport` at the addresses
+    /// its Catalog `catalog` records, their files through `fs`, their ingest budget and Op id
+    /// retention from `config`.
+    pub fn new(
+        node: Uuid,
+        fs: Arc<dyn Fs>,
+        transport: Arc<dyn Transport>,
+        catalog: Weak<CatalogStore>,
+        config: &EngineConfig,
+    ) -> Self {
+        Self {
+            node,
+            running: OnceLock::new(),
+            fs,
+            transport,
+            catalog,
+            budget: Budget::of(config),
+            op_id_retention: config.log.op_id_retention,
+            members: Arc::default(),
+            routes: Mutex::default(),
+        }
+    }
+
+    /// This Node's id, its Replicas' id in their groups.
+    pub(crate) fn node(&self) -> Uuid {
+        self.node
+    }
+
+    /// The runtime and syncer of the groups, made at the first call.
+    fn running(&self) -> std::io::Result<&Running> {
+        if let Some(running) = self.running.get() {
+            return Ok(running);
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("thoth-replication")
+            .enable_all()
+            .build()?;
+        // A Replica whose disk holds its sync holds one thread: the others sync the other groups.
+        let syncer = Syncer::new(4)?;
+        // Only the reconcile starts groups, one at a time: no other start makes one meanwhile.
+        let _ = self.running.set(Running { runtime, syncer });
+        Ok(self.running.get().expect("set above"))
+    }
+
+    /// Starts this Node's Replica of the replicated Shard `identity`, open as `shard`, its
+    /// Replication WAL in `wal`, in the group of the Data Replicas on `voters`, unless it runs
+    /// or is starting already. Returns at once: the Replica opens on the groups' runtime, and
+    /// the group is initialized there with `voters` if this Node is the one of them that
+    /// [`initializes`] it and the Replica holds no group yet. A Replica that does not open is
+    /// logged and refuses its Shard's ops, saying why.
+    pub fn start(
+        &self,
+        identity: ShardIdentity,
+        shard: Arc<Shard>,
+        wal: PathBuf,
+        voters: &BTreeSet<Uuid>,
+    ) {
+        {
+            let mut members = lock(&self.members);
+            if matches!(
+                members.get(&identity),
+                Some(Member::Starting | Member::Running(_))
+            ) {
+                return;
+            }
+            members.insert(identity, Member::Starting);
+        }
+        let running = match self.running() {
+            Ok(running) => running,
+            Err(e) => {
+                let why = format!("its runtime did not start: {e}");
+                tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
+                lock(&self.members).insert(identity, Member::Failed(why));
+                return;
+            }
+        };
+        let id = self.node.as_u128();
+        let initialize = initializes(identity, voters) == Some(self.node);
+        let voters: BTreeSet<NodeId> = voters.iter().map(Uuid::as_u128).collect();
+        let (fs, syncer) = (Arc::clone(&self.fs), running.syncer.clone());
+        let network = Network {
+            shard: identity,
+            transport: Arc::clone(&self.transport),
+            catalog: self.catalog.clone(),
+        };
+        let options = Options {
+            raft: group::config(),
+            seed: seed(),
+            budget: self.budget,
+            op_id_retention: self.op_id_retention,
+            clock: Arc::new(SystemClock),
+        };
+        let members = Arc::clone(&self.members);
+        let open = async move {
+            let opened = tokio::task::spawn_blocking(move || {
+                LogStore::open(fs, &wal, &syncer, SEGMENT_BYTES)
+            });
+            let wal = opened.await.map_err(|e| e.to_string())?;
+            let wal = wal.map_err(|e| format!("its Replication WAL: {e}"))?;
+            let replica = Replica::open(id, shard, wal, network, options).await;
+            let replica = replica.map_err(|e| e.to_string())?;
+            let raft = replica.raft();
+            let held = raft.is_initialized().await.map_err(|e| e.to_string())?;
+            if initialize && !held {
+                let initialized = raft.initialize(voters).await;
+                initialized.map_err(|e| format!("initializing its group: {e}"))?;
+            }
+            tokio::spawn(replica.step_down(QUORUM_LOST_AFTER));
+            Ok::<_, String>(replica)
+        };
+        running.runtime.spawn(async move {
+            let opened = open.await;
+            let stopped = {
+                let mut members = lock(&members);
+                // Stopped while it started: it stops at once.
+                if !matches!(members.get(&identity), Some(Member::Starting)) {
+                    opened.ok()
+                } else {
+                    let member = match opened {
+                        Ok(replica) => {
+                            tracing::info!(shard = %identity.label(), "the Replica of a replicated Shard runs");
+                            Member::Running(Arc::new(replica))
+                        }
+                        Err(why) => {
+                            tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
+                            Member::Failed(why)
+                        }
+                    };
+                    members.insert(identity, member);
+                    None
+                }
+            };
+            if let Some(replica) = stopped {
+                replica.shutdown().await;
+            }
+        });
+    }
+
+    /// The running Replica of Shard `identity` here, or why there is none, as a refusal the
+    /// routing Node takes up: one starting has no Primary Replica to name yet.
+    pub(crate) fn replica(&self, identity: ShardIdentity) -> Result<Arc<Replica>, ApiError> {
+        match lock(&self.members).get(&identity) {
+            Some(Member::Running(replica)) => Ok(Arc::clone(replica)),
+            Some(Member::Starting) => Err(ApiError::NotPrimaryReplica {
+                shard: identity,
+                from: self.node,
+                leader: None,
+                term: 0,
+            }),
+            // shortcut: a Replica that did not open refuses its Shard's ops, its Node still
+            // ready; list it among the Shards not open (thoth-ng-5eyq.18).
+            Some(Member::Failed(why)) => Err(ApiError::Internal(format!(
+                "the Replica of Shard {} did not start: {why}",
+                identity.label()
+            ))),
+            None => Err(ApiError::ShardUnavailable),
+        }
+    }
+
+    /// The Raft of this Node's Replica of Shard `identity`, for a message to Node `to`.
+    pub(crate) fn raft(&self, identity: ShardIdentity, to: NodeId) -> Result<Raft, String> {
+        if to != self.node.as_u128() {
+            let to = Uuid::from_u128(to);
+            return Err(format!(
+                "this is Node {}, not Node {to}: a message for another Node",
+                self.node
+            ));
+        }
+        match lock(&self.members).get(&identity) {
+            Some(Member::Running(replica)) => Ok(replica.raft().clone()),
+            _ => Err(format!(
+                "no Replica of Shard {} runs on Node {}",
+                identity.label(),
+                self.node
+            )),
+        }
+    }
+
+    /// The Node the next op of replicated Shard `identity`, of the Data Replicas `replicas`,
+    /// goes to: the Primary Replica this Node last heard of, else the one its own Replica
+    /// knows, else its own Replica, else the lowest Data Replica (replication design section
+    /// 9). A hint only: the Replica there checks it is the Primary Replica, by its lease or a
+    /// Read barrier, never by openraft's metrics (thoth-ng-5eyq.28).
+    pub(crate) fn route(&self, identity: ShardIdentity, replicas: &BTreeSet<Uuid>) -> Uuid {
+        let heard = lock(&self.routes).get(&identity).copied();
+        let known = (self.replica(identity).ok())
+            .and_then(|r| r.raft().metrics().borrow_watched().current_leader)
+            .map(Uuid::from_u128);
+        [heard, known, Some(self.node)]
+            .into_iter()
+            .flatten()
+            .find(|n| replicas.contains(n))
+            .or_else(|| replicas.first().copied())
+            .unwrap_or(self.node)
+    }
+
+    /// Node `from` refused an op of replicated Shard `identity`, naming `leader` as its Primary
+    /// Replica, or none (it does not know one, or did not answer): the next op goes to `leader`
+    /// if it is one of the Data Replicas `replicas`, else to the Data Replica after `from`, in
+    /// id order, unless another op's refusal moved the route already.
+    pub(crate) fn refused(
+        &self,
+        identity: ShardIdentity,
+        replicas: &BTreeSet<Uuid>,
+        from: Uuid,
+        leader: Option<Uuid>,
+    ) {
+        let mut routes = lock(&self.routes);
+        if let Some(leader) = leader.filter(|l| replicas.contains(l)) {
+            routes.insert(identity, leader);
+            return;
+        }
+        if routes.get(&identity).is_some_and(|n| *n != from) {
+            return;
+        }
+        let after = replicas.range(from..).filter(|n| **n != from);
+        if let Some(next) = after.chain(replicas).find(|n| **n != from) {
+            routes.insert(identity, *next);
+        }
+    }
+
+    /// Stops this Node's Replica of Shard `identity`, if any, and returns once it no longer
+    /// holds its Shard. Blocking: waits for its Raft to stop, which waits on its storage.
+    pub fn stop(&self, identity: ShardIdentity) {
+        let member = lock(&self.members).remove(&identity);
+        let (Some(Member::Running(replica)), Some(running)) = (member, self.running.get()) else {
+            return;
+        };
+        let shard = Arc::downgrade(replica.shard());
+        // Waiting on a runtime may not happen on an async thread: on a thread of its own.
+        std::thread::scope(|s| {
+            s.spawn(|| running.runtime.block_on(replica.shutdown()));
+        });
+        drop(replica);
+        // Its state machine's task lets go of the Shard soon after the Raft stops.
+        let start = Instant::now();
+        while Weak::strong_count(&shard) > 1 && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Stops every Replica here ([`Self::stop`]).
+    pub fn stop_all(&self) {
+        let identities: Vec<_> = lock(&self.members).keys().copied().collect();
+        for identity in identities {
+            self.stop(identity);
+        }
+    }
+
+    /// The Replicas running here, by Shard: what tests and measures read.
+    #[doc(hidden)]
+    pub fn running_replicas(&self) -> Vec<(ShardIdentity, Arc<Replica>)> {
+        let members = lock(&self.members);
+        let running = members.iter().filter_map(|(identity, m)| match m {
+            Member::Running(replica) => Some((*identity, Arc::clone(replica))),
+            _ => None,
+        });
+        running.collect()
+    }
+}
+
+impl Drop for Groups {
+    /// Stops every Replica, so nothing writes to the data directory once this returns.
+    fn drop(&mut self) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        let replicas: Vec<_> = lock(&self.members)
+            .drain()
+            .filter_map(|(_, m)| match m {
+                Member::Running(replica) => Some(replica),
+                _ => None,
+            })
+            .collect();
+        // Neither waiting on a runtime nor dropping one may happen on an async thread: on a
+        // thread of its own.
+        let stopped = std::thread::spawn(move || {
+            running.runtime.block_on(async {
+                for replica in &replicas {
+                    replica.shutdown().await;
+                }
+            });
+            drop(replicas);
+            drop(running);
+        });
+        let _ = stopped.join();
+    }
+}
+
+/// Whether `replica`, Node `here`'s Replica of Shard `identity`, is its Primary Replica, as its
+/// leader lease says, never as openraft's metrics do (thoth-ng-5eyq.28): a lease run out is
+/// confirmed by a majority within [`LEADING_WAIT`]. Refused otherwise, naming the Primary
+/// Replica this Replica knows, if any.
+pub(crate) async fn leading(
+    replica: &Replica,
+    identity: ShardIdentity,
+    here: Uuid,
+) -> Result<(), ApiError> {
+    let option = LinearizerOption::from(ReadPolicy::LeaseRead).with_wait_timeout(LEADING_WAIT);
+    match replica.raft().get_read_linearizer(option).await {
+        Ok(_) => Ok(()),
+        Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f))) => {
+            let leader = f.leader_id.filter(|l| *l != here.as_u128());
+            Err(not_primary(replica, identity, here, leader))
+        }
+        Err(RaftError::APIError(_)) => Err(not_primary(replica, identity, here, None)),
+        Err(RaftError::Fatal(e)) => Err(stopped(identity, e)),
+    }
+}
+
+/// A refusal of an op of Shard `identity` by `replica`, Node `here`'s, which is not its Shard's
+/// Primary Replica: it names `leader`, the one it knows, and its Raft term.
+pub(crate) fn not_primary(
+    replica: &Replica,
+    identity: ShardIdentity,
+    here: Uuid,
+    leader: Option<NodeId>,
+) -> ApiError {
+    let term = replica.raft().metrics().borrow_watched().current_term;
+    ApiError::NotPrimaryReplica {
+        shard: identity,
+        from: here,
+        leader: leader.map(Uuid::from_u128),
+        term,
+    }
+}
+
+/// A Replica whose group stopped: its storage failed, or the Node is stopping.
+///
+/// shortcut: answered as an unavailable Shard, which the routing Node takes to the next Data
+/// Replica, its own Node still serving; stop the Node as for a failed Shard (thoth-ng-5eyq.18).
+pub(crate) fn stopped(identity: ShardIdentity, why: impl Display) -> ApiError {
+    tracing::warn!(shard = %identity.label(), %why, "the Replication group stopped on this Replica");
+    ApiError::ShardUnavailable
+}
+
+/// A write's refusal by `replica`, Node `here`'s Replica of Shard `identity`, as the routing
+/// Node takes it: one this Replica did not take as the Primary Replica, or whose outcome it
+/// does not know, names the Primary Replica it knows, to send it to under the same Op id.
+pub(crate) fn write_error(
+    replica: &Replica,
+    (identity, here): (ShardIdentity, Uuid),
+    e: WriteError,
+) -> ApiError {
+    match e {
+        WriteError::Refused(e) => crate::shard_ops::append_error(e),
+        WriteError::OpIdConflict { .. } => ApiError::OpIdConflict,
+        // shortcut: refused at once, where `main` waits the ingest wait for its budget; wait as
+        // it does once a Node's groups share the Engine's budget (thoth-ng-5eyq.15).
+        WriteError::Backpressure => ApiError::Backpressure {
+            retry_after_secs: 1,
+        },
+        e @ WriteError::TooLarge { .. } => ApiError::TooLarge(e.to_string()),
+        WriteError::NotPrimaryReplica { leader } | WriteError::Unknown { leader } => {
+            not_primary(replica, identity, here, leader)
+        }
+        WriteError::Stopped(why) => stopped(identity, why),
+    }
+}
+
+/// A get's refusal by `replica`, Node `here`'s Replica of Shard `identity`, as the routing Node
+/// takes it: a Primary Replica not applied through its Read barrier in time names itself, to be
+/// asked again; one that could not confirm it is the Primary Replica names none.
+pub(crate) fn get_error(
+    replica: &Replica,
+    (identity, here): (ShardIdentity, Uuid),
+    e: GetError,
+) -> ApiError {
+    match e {
+        GetError::NotPrimaryReplica { leader } => not_primary(replica, identity, here, leader),
+        GetError::NoReadBarrier => not_primary(replica, identity, here, None),
+        GetError::Behind => not_primary(replica, identity, here, Some(here.as_u128())),
+        GetError::Stopped(why) => stopped(identity, why),
+        GetError::Read(e) => crate::shard_ops::read_error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each Shard's group is initialized by one of its Data Replicas, Shard by Shard in turn, and
+    /// each Raft takes a seed of its own.
+    #[test]
+    fn groups_are_initialized_on_their_data_replicas_in_turn_and_each_raft_takes_its_own_seed() {
+        let n = Uuid::from_u128;
+        let voters = BTreeSet::from([n(4), n(2), n(9)]);
+        let shard = |collection_id, shard_id| ShardIdentity {
+            tenant_id: 1,
+            collection_id,
+            shard_id,
+        };
+        let first: Vec<_> = (0..4).map(|s| initializes(shard(7, s), &voters)).collect();
+        assert_eq!(first, [n(4), n(9), n(2), n(4)].map(Some));
+        let one: Vec<_> = (0..3).map(|c| initializes(shard(c, 0), &voters)).collect();
+        assert_eq!(one, [n(2), n(4), n(9)].map(Some));
+        assert_eq!(initializes(shard(7, 1), &BTreeSet::new()), None);
+        let seeds: BTreeSet<u64> = (0..100).map(|_| seed()).collect();
+        assert_eq!(seeds.len(), 100);
+    }
+
+    /// A replicated Shard's op goes to the Primary Replica last named, else this Node's own
+    /// Data Replica, else the lowest; a refusal naming none moves it to the next Data Replica,
+    /// once for all the ops it refused together, and one naming a Data Replica moves it there.
+    #[test]
+    fn a_refusal_moves_the_route_to_the_primary_replica_named_or_the_next_data_replica() {
+        let n = Uuid::from_u128;
+        let network = crate::transport::InMemoryNetwork::new(1, Default::default());
+        let groups = Groups::new(
+            n(2),
+            Arc::new(thoth_engine::fs::RealFs),
+            network.transport("2"),
+            Weak::new(),
+            &EngineConfig::default(),
+        );
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 7,
+            shard_id: 0,
+        };
+        let replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        assert_eq!(groups.route(identity, &replicas), n(2), "its own Replica");
+        let elsewhere = BTreeSet::from([n(3), n(4), n(5)]);
+        assert_eq!(groups.route(identity, &elsewhere), n(3), "the lowest");
+        groups.refused(identity, &replicas, n(2), None);
+        assert_eq!(groups.route(identity, &replicas), n(3));
+        // Another op refused by Node 2 before the first's refusal moved the route.
+        groups.refused(identity, &replicas, n(2), None);
+        assert_eq!(groups.route(identity, &replicas), n(3));
+        groups.refused(identity, &replicas, n(3), None);
+        assert_eq!(
+            groups.route(identity, &replicas),
+            n(1),
+            "round to the lowest"
+        );
+        groups.refused(identity, &replicas, n(1), Some(n(3)));
+        assert_eq!(groups.route(identity, &replicas), n(3));
+        groups.refused(identity, &replicas, n(3), Some(n(9)));
+        assert_eq!(
+            groups.route(identity, &replicas),
+            n(1),
+            "no Data Replica named"
+        );
+    }
+}

@@ -20,7 +20,9 @@ pub struct ShardHost {
     /// Declared first: dropped before the Shard.
     _worker: DerivedWorker,
     pub identity: ShardIdentity,
-    pub shard: Shard,
+    /// Shared with its Replica, for a replicated Shard (`crate::groups`): closed once both let
+    /// go of it.
+    pub shard: Arc<Shard>,
     pub searcher: Searcher,
     /// One per vector definition declared; the reconcile adds the ones an alter declares.
     vectors: Mutex<Vec<VectorIndex>>,
@@ -85,17 +87,24 @@ pub fn align(
 impl ShardHost {
     /// Opens the Shard at `root` (an empty root creates it), brings its Schema into line with
     /// the declared `fields` and `definitions` and the `active` ones ([`align`]) and starts its
-    /// derived worker. The error is the cause, for the readiness probe.
+    /// derived worker. The error is the cause, for the readiness probe. A `replicated` Shard is
+    /// opened with a Replication group (`Engine::open_replicated_shard`), which the caller
+    /// starts (`crate::groups::Groups::start`).
     pub fn open(
         engine: &Engine,
         config: &EngineConfig,
         fs: Arc<dyn Fs>,
         root: &Path,
-        identity: ShardIdentity,
+        (identity, replicated): (ShardIdentity, bool),
         (fields, definitions, active): (&[u16], Vec<IndexDefinition>, &[IndexDefinition]),
     ) -> Result<Self, String> {
-        let shard = match engine.open_shard(fs, root, identity, Arc::new(SystemClock)) {
-            Ok(shard) => shard,
+        // A replicated Shard takes Batches only as its Replication group's committed entries.
+        let opened = match replicated {
+            false => engine.open_shard(fs, root, identity, Arc::new(SystemClock)),
+            true => engine.open_replicated_shard(fs, root, identity, Arc::new(SystemClock)),
+        };
+        let shard = match opened {
+            Ok(shard) => Arc::new(shard),
             // Only an active Collection's Shards are opened, so the catalog and the Engine
             // disagree. The mark is for good: the Shard is not hosted and never retried.
             Err(e @ LogError::Dropped(_)) => {

@@ -313,6 +313,13 @@ impl Coordinator {
 
     /// Drops `shard`, which closes it, once no call in flight holds it.
     pub(super) fn close_shard(&self, mut shard: Arc<ShardHost>) -> Result<(), String> {
+        // Its Replica, for a replicated Shard, holds the Shard too.
+        //
+        // shortcut: stopping a Replica waits for its Raft to stop, which waits on its disk: on
+        // the drop's own thread, but under `changes` for a Collection dropped while this Node
+        // was lost (`remove_dropped`); stop it off `changes` with the lifecycle of a replicated
+        // Collection (thoth-ng-5eyq.18).
+        self.groups.stop(shard.identity);
         loop {
             match Arc::try_unwrap(shard) {
                 Ok(host) => {

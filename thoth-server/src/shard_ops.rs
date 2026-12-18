@@ -283,7 +283,7 @@ pub fn vector_held(
     Ok(index.held())
 }
 
-fn read_error(e: LogError) -> ApiError {
+pub(crate) fn read_error(e: LogError) -> ApiError {
     match e {
         LogError::WriterStopped(_) => ApiError::ShardFailed(e.to_string()),
         e => ApiError::Internal(e.to_string()),

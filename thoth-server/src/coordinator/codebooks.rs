@@ -182,7 +182,13 @@ impl Coordinator {
         let catalog = self.catalog.snapshot();
         let active = catalog.collections.iter();
         let mut trained = BTreeSet::new();
-        for c in active.filter(|c| c.state == CollectionState::Active) {
+        // A replicated Collection has no vector field, so no Codebook: its Shards keep no Primary
+        // Replica in the Catalog for the trainer and the look at what each holds.
+        let codebooks = |c: &&Collection| c.refuses(crate::catalog::CODEBOOK).is_none();
+        for c in active
+            .filter(|c| c.state == CollectionState::Active)
+            .filter(codebooks)
+        {
             let Some(host) = lock(&self.hosts).get(&c.id).cloned() else {
                 continue;
             };

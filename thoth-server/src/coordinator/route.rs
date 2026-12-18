@@ -33,9 +33,22 @@ pub(crate) fn fenced(shard: &ShardHost, primary_term: u64) -> bool {
 }
 
 /// Whether Node `node` holds an in-sync Replica of Shard `s` as its Catalog places it, which a
-/// search may read; a Node alone in its Catalog too ([`holds_primary`]).
+/// search may read; a Node alone in its Catalog too ([`holds_primary`]). For a replicated Shard,
+/// whether it holds a Data Replica, which a search reads once it confirms it is the Primary
+/// Replica (`ShardService::searchable`).
 pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
-    s.in_sync.contains(&node)
+    s.in_sync.contains(&node) || s.data_replicas.contains(&node)
+}
+
+/// The refusal of an op served by the Primary Replica the Catalog names, for the replicated
+/// Shard `identity`, whose Catalog names none: its writes and gets go through its Replication
+/// group ([`Coordinator::on_group`]), and its other such ops (a Delete job's, a Codebook's) are
+/// not served for a replicated Collection yet.
+pub(crate) fn not_for_replicated(identity: ShardIdentity) -> ApiError {
+    ApiError::InvalidRequest(format!(
+        "Shard {} is replicated: its Primary Replica is its Replication group's, which the Catalog does not name, and this op is not served for a replicated Collection yet",
+        identity.label()
+    ))
 }
 
 /// The Nodes a search goes to, each with the positions of the Shards it answers for: `None` is
@@ -51,7 +64,7 @@ pub(crate) enum To {
 }
 
 /// The Collection of Shard `identity` in `catalog`, if active, and the Shard's position in it.
-pub(super) fn locate(catalog: &Catalog, identity: ShardIdentity) -> Option<(&Collection, usize)> {
+pub(crate) fn locate(catalog: &Catalog, identity: ShardIdentity) -> Option<(&Collection, usize)> {
     let c = (catalog.collections.iter())
         .find(|c| c.id.as_u128() == identity.collection_id && c.state == CollectionState::Active)?;
     let at = (c.shards.iter()).position(|s| s.shard_id == identity.shard_id)?;
@@ -115,6 +128,9 @@ impl Coordinator {
         at: usize,
     ) -> Result<(To, u64), ApiError> {
         let s = &c.shards[at];
+        if s.replicated() {
+            return Err(not_for_replicated(c.identity(at)));
+        }
         let to = match holds_primary(s, self.node_id()) {
             true => To::Here(self.service.shard(c.identity(at))?),
             false => To::Node(self.client(catalog, s.primary_replica)?),
@@ -150,6 +166,15 @@ impl Coordinator {
         let here = self.node_id();
         let (mut nodes, mut missing) = (BTreeMap::<_, Vec<usize>>::new(), BTreeSet::new());
         for (at, s) in c.shards.iter().enumerate() {
+            // To its Primary Replica as last heard of, which checks it is (thoth-ng-5eyq.28).
+            if s.replicated() {
+                let to = self.groups.route(c.identity(at), &s.data_replicas);
+                nodes
+                    .entry((to != here).then_some(to))
+                    .or_default()
+                    .push(at);
+                continue;
+            }
             let node = match (holds_in_sync(s, here), s.in_sync.first()) {
                 (true, _) => None,
                 (false, Some(node)) => Some(*node),
@@ -195,6 +220,11 @@ impl Coordinator {
         wait: Duration,
     ) -> Result<Appended, ApiError> {
         let identity = c.identity(at);
+        if c.shards[at].replicated() {
+            let request = ShardRequest::append(identity, 0, op_id, mutations, wait)?;
+            let answer = self.on_group(catalog, (c, at), request, Instant::now());
+            return answer.await?.appended();
+        }
         let (to, primary_term) = self.primary(catalog, c, at)?;
         if let (To::Here(shard), None) = (&to, self.remote()) {
             // A Move's source may fence it under the call (its hand-over): through the shard
@@ -263,6 +293,76 @@ impl Coordinator {
             let (to, term) = self.primary(&catalog, c, at)?;
             *primary_term = term;
             answer = self.send((c, at), to, &request, start).await;
+        }
+    }
+
+    /// `request`, a write or a get of the replicated Shard `at` of `c`, as `catalog` places it,
+    /// for a request begun at `start`, sent to the Data Replica this Node takes for its
+    /// Primary Replica ([`Groups::route`]), this Node's a call to its own shard service. A
+    /// Replica that refuses it names the Primary Replica it knows, which the op is sent to at
+    /// once, or none, and the op goes to the next Data Replica after a pause; so does one not
+    /// reached. The pauses grow from 10 ms to half a second, until nine tenths of the request
+    /// deadline from `start`, past the ingest wait that [`Coordinator::served`] holds a call
+    /// for: an election takes up to the group's election timeout, as a Move's hand-over does;
+    /// then [`ApiError::NoPrimaryReplica`]. A write refused with its outcome unknown is sent
+    /// again under its Op id, which deduplicates it. A Node whose Catalog does not place the
+    /// Shard yet refuses it, naming its version, as for any Primary Replica's op.
+    ///
+    /// [`Groups::route`]: crate::groups::Groups::route
+    pub(crate) async fn on_group(
+        &self,
+        catalog: &Catalog,
+        (c, at): (&Collection, usize),
+        request: ShardRequest,
+        start: Instant,
+    ) -> Result<ShardResponse, ApiError> {
+        let identity = c.identity(at);
+        let bound = start + self.server.request_deadline * 9 / 10;
+        let (here, mut catalog) = (self.node_id(), Arc::new(catalog.clone()));
+        let (mut pause, mut hops) = (Duration::from_millis(10), 0);
+        loop {
+            let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
+            let replicas = &c.shards[at].data_replicas;
+            let to = self.groups.route(identity, replicas);
+            let answer = match (to == here, self.remote()) {
+                (true, Some(remote)) => remote.call(&request).await,
+                (true, None) => {
+                    let deadline = start + self.server.request_deadline;
+                    let served = self.service.serve(request.clone());
+                    let served = tokio::time::timeout_at(deadline.into(), served).await;
+                    served.unwrap_or(Err(ApiError::Deadline))
+                }
+                (false, _) => match self.client(&catalog, Some(to)) {
+                    Ok(client) => self.sent((c, at), &client, &request, start).await,
+                    Err(e) => Err(e),
+                },
+            };
+            match answer {
+                Err(ApiError::NotPrimaryReplica { leader, .. }) => {
+                    self.groups.refused(identity, replicas, to, leader);
+                    // A Primary Replica named elsewhere is asked at once, a few times.
+                    if leader.is_some_and(|l| l != to && replicas.contains(&l)) && hops < 3 {
+                        hops += 1;
+                        continue;
+                    }
+                }
+                // Not reached, or its Replica is not open there.
+                Err(ApiError::ShardUnavailable) => {
+                    self.groups.refused(identity, replicas, to, None)
+                }
+                Err(ApiError::Misrouted(version)) => {
+                    catalog = self.catalog_at(version, bound).await?;
+                }
+                Err(e) if to == here => return Err(self.failed(c, at, e)),
+                answer => return answer,
+            }
+            let now = Instant::now();
+            if now >= bound {
+                tracing::warn!(shard = %identity.label(), "no Data Replica served a replicated Shard's op as its Primary Replica by nine tenths of the request deadline: answered 503");
+                return Err(ApiError::NoPrimaryReplica);
+            }
+            tokio::time::sleep_until((now + pause).min(bound).into()).await;
+            (pause, hops) = ((pause * 2).min(Duration::from_millis(500)), 0);
         }
     }
 
@@ -500,6 +600,14 @@ impl Network for ShardOps {
                 coordinator.serve_shard(request).await
             }
         };
+        // Each replicated Shard's Raft messages, to the Replica they name here.
+        let coordinator = Arc::clone(&self.coordinator);
+        let find = move |shard, to| {
+            let coordinator = coordinator.get().and_then(Weak::upgrade);
+            let coordinator = coordinator.ok_or("the Node is starting or stopped")?;
+            coordinator.groups.raft(shard, to)
+        };
+        let rest = crate::groups::handler(find, rest);
         self.network
             .serve(address, shard_service::handler(serve, rest));
     }
