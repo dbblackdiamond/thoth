@@ -8,7 +8,7 @@
 //! and Node id: `append_entries`, `vote`, `pre_vote` (a Data Replica cut off past its election
 //! timeout asks first, so healed it rejoins without deposing the Primary Replica) and
 //! `transfer_leader` (a planned hand-over, and a step-down, cost no election timeout).
-use crate::catalog::CatalogStore;
+use crate::catalog::{Catalog, CatalogStore};
 use crate::coordinator::ApiError;
 use crate::transport::{Handler, Transport};
 use openraft::async_runtime::WatchReceiver;
@@ -30,6 +30,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::SystemClock;
@@ -231,7 +232,13 @@ impl RaftNetworkV2<Types> for ToReplica {
 /// The Data Replica of `voters` that initializes Shard `identity`'s group, and so is its first
 /// Primary Replica: the others hold no group until it reaches them, and stand for no election.
 /// Shard by Shard in turn from one the Collection's id picks, so the first Primary Replicas of a
-/// Collection, and of Collections of one Shard, are spread over their Nodes.
+/// Collection, and of Collections of one Shard, are spread over their Nodes. One alone, so that
+/// a Node that lost its data never starts a second history of the Shard (replication design
+/// section 9, "Lossy recovery under a new Shard incarnation").
+///
+/// shortcut: a group whose initializing Node is down at the create does not form until it
+/// returns, and never if it is lost for good; let another Data Replica initialize it once the
+/// Catalog can say that no history of the Shard exists yet (thoth-ng-5eyq.26).
 fn initializes(identity: ShardIdentity, voters: &BTreeSet<Uuid>) -> Option<Uuid> {
     let turn = (identity.collection_id as u64).wrapping_add(identity.shard_id.into());
     let n = voters.len().max(1) as u64;
@@ -246,11 +253,11 @@ fn seed() -> u64 {
 
 /// A Replica of this Node, by its Shard.
 enum Member {
-    /// Opening its Replication WAL and Raft.
-    Starting,
+    /// Opening its Replication WAL and Raft, for the start numbered so, over its Shard.
+    Starting(u64, Weak<Shard>),
     Running(Arc<Replica>),
-    /// Did not open: why.
-    Failed(String),
+    /// Did not open, logged with why then.
+    Failed,
 }
 
 /// What runs the groups, made at the first group's start, so a Node of no replicated Shard
@@ -273,8 +280,15 @@ pub struct Groups {
     budget: Budget,
     op_id_retention: Duration,
     members: Arc<Mutex<HashMap<ShardIdentity, Member>>>,
-    /// The Node each replicated Shard's next op goes to: its Primary Replica as last heard of.
-    routes: Mutex<HashMap<ShardIdentity, Uuid>>,
+    /// Numbers each start, so that an open a stop overtook knows it.
+    starts: AtomicU64,
+    /// Each Shard's open and stop, one at a time: an open waits for the open and the stop
+    /// before it to end, so two Replicas never hold one Replication WAL. Kept while the Shard's
+    /// Collection is active or a Replica of it is here ([`Self::prune`]).
+    gates: Mutex<HashMap<ShardIdentity, Arc<tokio::sync::Mutex<()>>>>,
+    /// The Node each replicated Shard's next op goes to, and the Raft term it was heard at: its
+    /// Primary Replica as last heard of.
+    routes: Mutex<HashMap<ShardIdentity, (u64, Uuid)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -309,6 +323,8 @@ impl Groups {
             budget: Budget::of(config),
             op_id_retention: config.log.op_id_retention,
             members: Arc::default(),
+            starts: AtomicU64::new(0),
+            gates: Mutex::default(),
             routes: Mutex::default(),
         }
     }
@@ -348,22 +364,23 @@ impl Groups {
         wal: PathBuf,
         voters: &BTreeSet<Uuid>,
     ) {
+        let start = self.starts.fetch_add(1, Ordering::Relaxed);
         {
             let mut members = lock(&self.members);
             if matches!(
                 members.get(&identity),
-                Some(Member::Starting | Member::Running(_))
+                Some(Member::Starting(..) | Member::Running(_))
             ) {
                 return;
             }
-            members.insert(identity, Member::Starting);
+            members.insert(identity, Member::Starting(start, Arc::downgrade(&shard)));
         }
         let running = match self.running() {
             Ok(running) => running,
             Err(e) => {
                 let why = format!("its runtime did not start: {e}");
                 tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
-                lock(&self.members).insert(identity, Member::Failed(why));
+                lock(&self.members).insert(identity, Member::Failed);
                 return;
             }
         };
@@ -383,7 +400,7 @@ impl Groups {
             op_id_retention: self.op_id_retention,
             clock: Arc::new(SystemClock),
         };
-        let members = Arc::clone(&self.members);
+        let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let open = async move {
             let opened = tokio::task::spawn_blocking(move || {
                 LogStore::open(fs, &wal, &syncer, SEGMENT_BYTES)
@@ -402,11 +419,20 @@ impl Groups {
             Ok::<_, String>(replica)
         };
         running.runtime.spawn(async move {
+            // Held until its Replica runs, or, overtaken by a stop, has stopped.
+            let _one = gate.lock_owned().await;
+            let current = |members: &HashMap<ShardIdentity, Member>| {
+                matches!(members.get(&identity), Some(Member::Starting(s, _)) if *s == start)
+            };
+            // Stopped before it opened: it does not.
+            if !current(&lock(&members)) {
+                return;
+            }
             let opened = open.await;
             let stopped = {
                 let mut members = lock(&members);
-                // Stopped while it started: it stops at once.
-                if !matches!(members.get(&identity), Some(Member::Starting)) {
+                // Stopped while it opened, and perhaps started again since: it stops at once.
+                if !current(&members) {
                     opened.ok()
                 } else {
                     let member = match opened {
@@ -416,7 +442,7 @@ impl Groups {
                         }
                         Err(why) => {
                             tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
-                            Member::Failed(why)
+                            Member::Failed
                         }
                     };
                     members.insert(identity, member);
@@ -434,19 +460,18 @@ impl Groups {
     pub(crate) fn replica(&self, identity: ShardIdentity) -> Result<Arc<Replica>, ApiError> {
         match lock(&self.members).get(&identity) {
             Some(Member::Running(replica)) => Ok(Arc::clone(replica)),
-            Some(Member::Starting) => Err(ApiError::NotPrimaryReplica {
+            Some(Member::Starting(..)) => Err(ApiError::NotPrimaryReplica {
                 shard: identity,
                 from: self.node,
                 leader: None,
                 term: 0,
             }),
-            // shortcut: a Replica that did not open refuses its Shard's ops, its Node still
-            // ready; list it among the Shards not open (thoth-ng-5eyq.18).
-            Some(Member::Failed(why)) => Err(ApiError::Internal(format!(
-                "the Replica of Shard {} did not start: {why}",
-                identity.label()
-            ))),
-            None => Err(ApiError::ShardUnavailable),
+            // Unavailable here, as one not reached: the routing Node asks the next Data
+            // Replica. Why it did not open was logged then.
+            //
+            // shortcut: a Replica that did not open stays so, its Node still ready; open it
+            // again, or list it among the Shards not open (thoth-ng-5eyq.18).
+            Some(Member::Failed) | None => Err(ApiError::ShardUnavailable),
         }
     }
 
@@ -475,7 +500,7 @@ impl Groups {
     /// 9). A hint only: the Replica there checks it is the Primary Replica, by its lease or a
     /// Read barrier, never by openraft's metrics (thoth-ng-5eyq.28).
     pub(crate) fn route(&self, identity: ShardIdentity, replicas: &BTreeSet<Uuid>) -> Uuid {
-        let heard = lock(&self.routes).get(&identity).copied();
+        let heard = lock(&self.routes).get(&identity).map(|(_, node)| *node);
         let known = (self.replica(identity).ok())
             .and_then(|r| r.raft().metrics().borrow_watched().current_leader)
             .map(Uuid::from_u128);
@@ -487,42 +512,84 @@ impl Groups {
             .unwrap_or(self.node)
     }
 
-    /// Node `from` refused an op of replicated Shard `identity`, naming `leader` as its Primary
-    /// Replica, or none (it does not know one, or did not answer): the next op goes to `leader`
-    /// if it is one of the Data Replicas `replicas`, else to the Data Replica after `from`, in
-    /// id order, unless another op's refusal moved the route already.
+    /// Node `from` refused an op of replicated Shard `identity` at Raft term `term`, naming
+    /// `leader` as its Primary Replica, or none (it does not know one, did not answer, or holds
+    /// no Replica that serves): the next op goes to `leader` if it is one of the Data Replicas
+    /// `replicas` and `term` is no earlier than the route's, so that a refusal answered late
+    /// never takes the route back to an earlier Primary Replica; else to the Data Replica after
+    /// `from`, in id order, unless another op's refusal moved the route already.
     pub(crate) fn refused(
         &self,
         identity: ShardIdentity,
         replicas: &BTreeSet<Uuid>,
-        from: Uuid,
+        (from, term): (Uuid, u64),
         leader: Option<Uuid>,
     ) {
         let mut routes = lock(&self.routes);
+        let heard = routes.get(&identity).copied();
         if let Some(leader) = leader.filter(|l| replicas.contains(l)) {
-            routes.insert(identity, leader);
+            if heard.is_none_or(|(at, _)| term >= at) {
+                routes.insert(identity, (term, leader));
+            }
             return;
         }
-        if routes.get(&identity).is_some_and(|n| *n != from) {
+        if heard.is_some_and(|(_, node)| node != from) {
             return;
         }
         let after = replicas.range(from..).filter(|n| **n != from);
         if let Some(next) = after.chain(replicas).find(|n| **n != from) {
-            routes.insert(identity, *next);
+            // No later term heard of: the route's stays.
+            routes.insert(identity, (heard.map_or(0, |(at, _)| at), *next));
         }
     }
 
-    /// Stops this Node's Replica of Shard `identity`, if any, and returns once it no longer
-    /// holds its Shard. Blocking: waits for its Raft to stop, which waits on its storage.
+    /// Forgets the routes of the Shards whose Collection `catalog` holds active no more: a
+    /// dropped Collection's; and their gates once no Replica of them is here, starting or
+    /// stopping: such a Shard never starts again, as a replicated Collection is only created,
+    /// then dropped. Run at each reconcile.
+    pub(crate) fn prune(&self, catalog: &Catalog) {
+        let held = |identity: &ShardIdentity| crate::coordinator::locate(catalog, *identity);
+        lock(&self.routes).retain(|identity, _| held(identity).is_some());
+        let members = lock(&self.members);
+        lock(&self.gates).retain(|identity, gate| {
+            held(identity).is_some()
+                || members.contains_key(identity)
+                || Arc::strong_count(gate) > 1
+        });
+    }
+
+    /// The gate of Shard `identity`'s opens and stops ([`Self::gates`]).
+    fn gate(&self, identity: ShardIdentity) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(lock(&self.gates).entry(identity).or_default())
+    }
+
+    /// Stops this Node's Replica of Shard `identity`, if any, one starting included, and
+    /// returns once it no longer holds its Shard. Blocking: waits for its Raft to stop, which
+    /// waits on its storage. An open under way ends first, under the Shard's gate, and finding
+    /// its start overtaken stops its Replica itself; a start after this one opens only once
+    /// this stop has passed the gate, so no two opens of one Replication WAL overlap: the gate
+    /// stays, one per Shard, as long as a start may follow.
     pub fn stop(&self, identity: ShardIdentity) {
         let member = lock(&self.members).remove(&identity);
-        let (Some(Member::Running(replica)), Some(running)) = (member, self.running.get()) else {
+        let (replica, shard) = match member {
+            Some(Member::Running(r)) => (Some(Arc::clone(&r)), Arc::downgrade(r.shard())),
+            Some(Member::Starting(_, shard)) => (None, shard),
+            Some(Member::Failed) | None => (None, Weak::new()),
+        };
+        let Some(running) = self.running.get() else {
             return;
         };
-        let shard = Arc::downgrade(replica.shard());
+        let gate = self.gate(identity);
         // Waiting on a runtime may not happen on an async thread: on a thread of its own.
         std::thread::scope(|s| {
-            s.spawn(|| running.runtime.block_on(replica.shutdown()));
+            s.spawn(|| {
+                running.runtime.block_on(async {
+                    let _one = gate.lock().await;
+                    if let Some(replica) = &replica {
+                        replica.shutdown().await;
+                    }
+                })
+            });
         });
         drop(replica);
         // Its state machine's task lets go of the Shard soon after the Raft stops.
@@ -715,27 +782,40 @@ mod tests {
         assert_eq!(groups.route(identity, &replicas), n(2), "its own Replica");
         let elsewhere = BTreeSet::from([n(3), n(4), n(5)]);
         assert_eq!(groups.route(identity, &elsewhere), n(3), "the lowest");
-        groups.refused(identity, &replicas, n(2), None);
+        groups.refused(identity, &replicas, (n(2), 0), None);
         assert_eq!(groups.route(identity, &replicas), n(3));
         // Another op refused by Node 2 before the first's refusal moved the route.
-        groups.refused(identity, &replicas, n(2), None);
+        groups.refused(identity, &replicas, (n(2), 0), None);
         assert_eq!(groups.route(identity, &replicas), n(3));
-        groups.refused(identity, &replicas, n(3), None);
+        groups.refused(identity, &replicas, (n(3), 0), None);
         assert_eq!(
             groups.route(identity, &replicas),
             n(1),
             "round to the lowest"
         );
         // A refusal by Node 2 answered late, the route moved past it since: it stays.
-        groups.refused(identity, &replicas, n(2), None);
+        groups.refused(identity, &replicas, (n(2), 0), None);
         assert_eq!(groups.route(identity, &replicas), n(1));
-        groups.refused(identity, &replicas, n(1), Some(n(3)));
+        groups.refused(identity, &replicas, (n(1), 4), Some(n(3)));
         assert_eq!(groups.route(identity, &replicas), n(3));
-        groups.refused(identity, &replicas, n(3), Some(n(9)));
+        // A Primary Replica of a later term, then one of an earlier term named late.
+        groups.refused(identity, &replicas, (n(3), 5), Some(n(2)));
+        assert_eq!(groups.route(identity, &replicas), n(2));
+        groups.refused(identity, &replicas, (n(1), 4), Some(n(3)));
+        assert_eq!(groups.route(identity, &replicas), n(2), "an earlier term");
+        groups.refused(identity, &replicas, (n(2), 5), Some(n(9)));
         assert_eq!(
             groups.route(identity, &replicas),
-            n(1),
+            n(3),
             "no Data Replica named"
         );
+        // Its Collection dropped: the route is forgotten, and its gate once no Replica holds it.
+        let gate = groups.gate(identity);
+        groups.prune(&Catalog::default());
+        assert!(lock(&groups.routes).is_empty());
+        assert_eq!(lock(&groups.gates).len(), 1, "a stop or an open holds it");
+        drop(gate);
+        groups.prune(&Catalog::default());
+        assert!(lock(&groups.gates).is_empty());
     }
 }

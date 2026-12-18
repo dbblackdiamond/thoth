@@ -21,7 +21,7 @@ use thoth_engine::log::ShardIdentity;
 use thoth_server::catalog::Catalog;
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator};
-use thoth_server::shard_service::{ShardClient, ShardRequest};
+use thoth_server::shard_service::{ShardClient, ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -282,13 +282,60 @@ fn shard_op(request: &[u8]) -> Option<String> {
     }
 }
 
-/// Whether `request` is a Raft message of a Shard's Replication group.
-fn group_message(request: &[u8]) -> bool {
+/// The kind of a Shard's Replication group's Raft message `request` carries, if it is one:
+/// `Append`, `Vote`, `PreVote` or `TransferLeader`.
+fn group_message(request: &[u8]) -> Option<String> {
     use ciborium::Value;
     let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
-        return false;
+        return None;
     };
-    matches!(call.first(), Some((Value::Text(call), _)) if call == "ShardGroup")
+    let (Value::Text(name), Value::Map(fields)) = call.first()? else {
+        return None;
+    };
+    let message = fields.iter().find(|(k, _)| k.as_text() == Some("message"));
+    match (name.as_str(), message) {
+        ("ShardGroup", Some((_, Value::Map(message)))) => {
+            message.first()?.0.as_text().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `answer`, to a vote or a Pre-Vote, granted it.
+fn granted(answer: &[u8]) -> Option<bool> {
+    use ciborium::Value;
+    fn find(v: &Value) -> Option<bool> {
+        match v {
+            Value::Map(m) => m.iter().find_map(|(k, v)| match (k.as_text(), v) {
+                (Some("vote_granted"), Value::Bool(b)) => Some(*b),
+                _ => find(v),
+            }),
+            Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(&ciborium::from_reader::<Value, _>(answer).ok()?)
+}
+
+/// A handler that counts in `counted` the group messages of kind `kind` it is sent, then
+/// serves them with `handler`.
+fn counting(kind: &'static str, counted: &Arc<AtomicU64>, handler: Handler) -> Handler {
+    let counted = Arc::clone(counted);
+    Arc::new(move |request: Vec<u8>| {
+        if group_message(&request).as_deref() == Some(kind) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        handler(request)
+    })
+}
+
+/// Waits until `done`, for at most `within`, a bound a loaded machine stays well inside.
+fn until(within: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < within, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Node `node` of `network` serves with what `wrap` makes of its handler; returns the handler
@@ -433,16 +480,19 @@ fn a_write_with_no_answer_sent_again_through_another_node_returns_its_original_s
         .identity(0);
     let p = led(&nodes, identity);
     let (a, b) = ((p + 1) % 3, (p + 2) % 3);
-    // The Primary Replica's Node writes the first write it is sent, and its answer is lost.
+    // The Primary Replica's Node writes each write it is sent, and its answers are lost: the
+    // routing Node asks again under the write's Op id until nine tenths of the deadline.
     let lost = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&lost);
     let saved = wrap(&network, nodes[p].id(), move |handler| {
         Arc::new(move |request: Vec<u8>| {
-            let (handler, counted) = (Arc::clone(&handler), Arc::clone(&counted));
-            let lose = shard_op(&request).as_deref() == Some("Append")
-                && counted.fetch_add(1, Ordering::SeqCst) == 0;
+            let lose = shard_op(&request).as_deref() == Some("Append");
+            if lose {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            let answer = handler(request);
             Box::pin(async move {
-                let answer = handler(request).await;
+                let answer = answer.await;
                 if lose {
                     std::future::pending::<()>().await;
                 }
@@ -450,25 +500,34 @@ fn a_write_with_no_answer_sent_again_through_another_node_returns_its_original_s
             })
         })
     });
+    // The Leadership transfers that reach Node `a`.
+    let transfers = Arc::new(AtomicU64::new(0));
+    wrap(&network, nodes[a].id(), |h| {
+        counting("TransferLeader", &transfers, h)
+    });
     runtime().block_on(async {
         let (status, unanswered) = put(&nodes[a], "replicated", 1, "lost").await;
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{unanswered}");
-        assert_eq!(lost.load(Ordering::SeqCst), 1, "its answer was lost");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{unanswered}");
+        assert!(lost.load(Ordering::SeqCst) >= 1, "its answer was lost");
+        restore(&network, nodes[p].id(), saved);
         // A later write, then the group's Primary Replica handed to another Data Replica.
         let (status, later) = put(&nodes[a], "replicated", 2, "later").await;
         assert_eq!(status, StatusCode::OK, "{later}");
-        restore(&network, nodes[p].id(), saved);
         let raft = replica_on(&nodes[p], identity).raft().clone();
         raft.trigger()
             .transfer_leader(nodes[a].id().as_u128())
             .await
             .unwrap();
-        // Within less than an election timeout (3 s): the hand-over crossed the Node transport.
+        // The hand-over crossed the Node transport, which openraft's default drops.
         let start = Instant::now();
         while primary_of(&nodes, identity) != Some(a) {
-            assert!(start.elapsed() < Duration::from_secs(2), "not handed over");
+            assert!(start.elapsed() < Duration::from_secs(30), "not handed over");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(
+            transfers.load(Ordering::SeqCst) >= 1,
+            "no transfer reached it"
+        );
         // Sent again through each other Node, under its Op id: the original Seq, below the
         // later write's, from the new Primary Replica.
         let retry = || put(&nodes[b], "replicated", 1, "lost");
@@ -575,7 +634,7 @@ fn a_create_of_more_data_replicas_than_nodes_is_refused_and_a_node_holding_no_co
 }
 
 #[test]
-fn a_data_replica_cut_off_past_its_election_timeout_rejoins_through_the_node_transport_without_deposing_the_primary_replica(
+fn a_data_replica_that_hears_no_primary_replica_asks_by_pre_vote_through_the_node_transport_and_deposes_none(
 ) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -587,24 +646,58 @@ fn a_data_replica_cut_off_past_its_election_timeout_rejoins_through_the_node_tra
         .identity(0);
     let p = led(&nodes, identity);
     let before = term_on(&nodes[p], identity);
-    let d = (p + 1) % 3;
-    for o in [p, (p + 2) % 3] {
-        network.partition(&nodes[d].id().to_string(), &nodes[o].id().to_string());
+    let (d, o) = ((p + 1) % 3, (p + 2) % 3);
+    // The Pre-Votes that reach the Primary Replica and the other Data Replica, and those they
+    // grant.
+    let (asked, given) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    for n in [p, o] {
+        let (asked, given) = (Arc::clone(&asked), Arc::clone(&given));
+        wrap(&network, nodes[n].id(), move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let pre_vote = group_message(&request).as_deref() == Some("PreVote");
+                let (answer, asked, given) = (handler(request), asked.clone(), given.clone());
+                Box::pin(async move {
+                    let answer = answer.await;
+                    if pre_vote {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        if granted(&answer) != Some(false) {
+                            given.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    answer
+                })
+            })
+        });
     }
-    // Past its election timeout (3 to 4 s), twice over: it asks, and nobody hears it.
-    std::thread::sleep(Duration::from_secs(9));
-    network.heal();
-    std::thread::sleep(Duration::from_secs(6));
+    // Data Replica `d` hears nothing from the Primary Replica, which the others still hear:
+    // past its election timeout it asks them first, and both refuse. Without Pre-Vote on the
+    // Node transport it would raise its term and depose the Primary Replica once heard again.
+    let saved = wrap(&network, nodes[d].id(), |handler| {
+        Arc::new(
+            move |request: Vec<u8>| match group_message(&request).as_deref() {
+                Some("Append") => Box::pin(std::future::pending()),
+                _ => handler(request),
+            },
+        )
+    });
+    until(Duration::from_secs(60), "no Pre-Vote asked", || {
+        asked.load(Ordering::SeqCst) >= 2
+    });
+    assert_eq!(given.load(Ordering::SeqCst), 0, "a Pre-Vote was granted");
+    restore(&network, nodes[d].id(), saved);
+    // It follows the Primary Replica again, at the same term, which leads on.
+    runtime().block_on(async {
+        let write = || put(&nodes[d], "replicated", 1, "");
+        let (status, written) = until_ok(Duration::from_secs(30), write).await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+    });
+    until(Duration::from_secs(30), "it does not follow", || {
+        term_on(&nodes[d], identity) == before
+    });
     assert_eq!(
         term_on(&nodes[p], identity),
         before,
         "the Primary Replica leads on"
-    );
-    let (_, known) = term_on(&nodes[d], identity);
-    assert_eq!(
-        known,
-        Some(nodes[p].id()),
-        "it follows the Primary Replica again"
     );
 }
 
@@ -690,8 +783,8 @@ fn a_create_returns_once_each_shard_s_group_has_a_primary_replica_and_answers_50
     // No group message reaches any Node: no group elects.
     let unheard = |handler: Handler| -> Handler {
         Arc::new(move |request: Vec<u8>| match group_message(&request) {
-            true => Box::pin(std::future::pending()),
-            false => handler(request),
+            Some(_) => Box::pin(std::future::pending()),
+            None => handler(request),
         })
     };
     let saved: Vec<Handler> = (nodes.iter())
@@ -723,7 +816,8 @@ fn a_create_returns_once_each_shard_s_group_has_a_primary_replica_and_answers_50
 struct HeldFs {
     held: Mutex<Option<PathBuf>>,
     released: Condvar,
-    waited: AtomicU64,
+    /// The files and directories whose syncs waited.
+    waited: Mutex<Vec<PathBuf>>,
 }
 
 impl HeldFs {
@@ -741,7 +835,7 @@ impl HeldFs {
         let under = |held: &Option<PathBuf>| held.as_ref().is_some_and(|d| path.starts_with(d));
         let mut held = self.held.lock().unwrap();
         if under(&held) {
-            self.waited.fetch_add(1, Ordering::SeqCst);
+            self.waited.lock().unwrap().push(path.to_owned());
         }
         while under(&held) {
             held = self.released.wait(held).unwrap();
@@ -841,13 +935,26 @@ fn with_one_group_s_disk_held_a_node_still_applies_catalog_changes_and_serves_it
             assert_eq!(put(&nodes[0], c, 0, "").await.0, StatusCode::OK);
         }
     });
-    // Node 0's Replication WAL of Collection `held` stops syncing, and writes go on to it.
-    let wal = (dirs[0].path().join("collections"))
+    // Node 0 holds the Primary Replica of Collection `held`.
+    let identity = held_c.identity(0);
+    let p = led(&nodes, identity);
+    if p != 0 {
+        let raft = replica_on(&nodes[p], identity).raft().clone();
+        let to = nodes[0].id().as_u128();
+        runtime()
+            .block_on(raft.trigger().transfer_leader(to))
+            .unwrap();
+    }
+    until(Duration::from_secs(60), "not handed over", || {
+        primary_of(&nodes, identity) == Some(0)
+    });
+    // Its disk there stops syncing: its Replication WAL's files and its Engine's, and writes
+    // go on to it.
+    let shard = (dirs[0].path().join("collections"))
         .join(held_c.id.to_string())
-        .join(format!("shard-{}", held_c.shards[0].shard_id))
-        .join("wal");
-    assert!(wal.is_dir(), "{wal:?}");
-    held.hold(wal);
+        .join(format!("shard-{}", held_c.shards[0].shard_id));
+    assert!(shard.join("wal").is_dir(), "{shard:?}");
+    held.hold(shard.clone());
     let writing = std::thread::spawn({
         let api = nodes[2].api.clone();
         move || {
@@ -859,11 +966,12 @@ fn with_one_group_s_disk_held_a_node_still_applies_catalog_changes_and_serves_it
             })
         }
     });
-    let start = Instant::now();
-    while held.waited.load(Ordering::SeqCst) == 0 {
-        assert!(start.elapsed() < Duration::from_secs(30), "no sync held");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let wal = shard.join("wal");
+    until(Duration::from_secs(60), "no sync held", || {
+        let waited = held.waited.lock().unwrap();
+        let (wal, engine): (Vec<&PathBuf>, _) = waited.iter().partition(|p| p.starts_with(&wal));
+        !wal.is_empty() && !engine.is_empty()
+    });
     // Node 0 applies a create made through another Node: the create returns once each Node
     // opened the Replicas placed on it.
     create(&nodes[1], &decl("third", 1, 3));
@@ -919,7 +1027,7 @@ fn idle_replication_groups_cost() {
             let counted = Arc::clone(&messages);
             wrap(&network, node.id(), move |handler| {
                 Arc::new(move |request: Vec<u8>| {
-                    if group_message(&request) {
+                    if group_message(&request).is_some() {
                         counted.fetch_add(1, Ordering::Relaxed);
                     }
                     handler(request)
@@ -943,4 +1051,219 @@ fn idle_replication_groups_cost() {
             stop(node);
         }
     }
+}
+
+/// Its Nodes with Node `n` as the one holding no copy of a Collection of one Shard of 3 Data
+/// Replicas, created on 4 Nodes whose request deadline is `deadline`; the Shard's identity and
+/// Data Replicas.
+fn outside(
+    network: &Arc<InMemoryNetwork>,
+    dirs: &[tempfile::TempDir],
+    deadline: Duration,
+) -> (Vec<Node>, usize, ShardIdentity, BTreeSet<Uuid>) {
+    let nodes = cluster(network, dirs, deadline);
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "replicated").unwrap();
+    let replicas = c.shards[0].data_replicas.clone();
+    let n = (nodes.iter())
+        .position(|n| !replicas.contains(&n.id()))
+        .unwrap();
+    (nodes, n, c.identity(0), replicas)
+}
+
+#[test]
+fn a_node_moves_on_from_a_data_replica_that_takes_its_ops_and_never_answers() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(10);
+    let (nodes, n, identity, replicas) = outside(&network, &dirs, deadline);
+    // Node `n` routes the Shard's ops to its Primary Replica.
+    runtime().block_on(async {
+        assert_eq!(put(&nodes[n], "replicated", 0, "").await.0, StatusCode::OK);
+    });
+    let p = led(&nodes, identity);
+    let others: Vec<usize> = (0..4)
+        .filter(|i| *i != p && replicas.contains(&nodes[*i].id()))
+        .collect();
+    // It is cut off from the other Data Replicas, which elect another, and takes Node `n`'s
+    // shard ops without ever answering them.
+    for o in &others {
+        network.partition(&nodes[p].id().to_string(), &nodes[*o].id().to_string());
+    }
+    wrap(&network, nodes[p].id(), |handler| {
+        Arc::new(move |request: Vec<u8>| match shard_op(&request) {
+            Some(_) => Box::pin(std::future::pending()),
+            None => handler(request),
+        })
+    });
+    until(Duration::from_secs(60), "no other Primary Replica", || {
+        let leads = |i: &usize| term_on(&nodes[*i], identity).1 == Some(nodes[*i].id());
+        others.iter().any(leads)
+    });
+    runtime().block_on(async {
+        // Asked for half the time left, then the next Data Replica: answered in the deadline.
+        let start = Instant::now();
+        let (status, written) = put(&nodes[n], "replicated", 1, "after").await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        assert!(start.elapsed() < deadline, "{:?}", start.elapsed());
+        // The route moved on: the next op is not held.
+        let start = Instant::now();
+        let (status, got) = get(&nodes[n], "replicated", 1).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+    });
+}
+
+#[test]
+fn a_node_moves_on_from_a_data_replica_whose_catalog_lags() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, n, identity, replicas) = outside(&network, &dirs, Duration::from_secs(10));
+    // Node `n` sends its first op to the lowest Data Replica, which is not the Primary Replica.
+    let lowest = (nodes.iter())
+        .position(|node| Some(&node.id()) == replicas.first())
+        .unwrap();
+    let p = led(&nodes, identity);
+    if p == lowest {
+        let to = (0..4)
+            .find(|i| *i != p && replicas.contains(&nodes[*i].id()))
+            .unwrap();
+        let raft = replica_on(&nodes[p], identity).raft().clone();
+        let id = nodes[to].id().as_u128();
+        runtime()
+            .block_on(raft.trigger().transfer_leader(id))
+            .unwrap();
+        until(Duration::from_secs(60), "not handed over", || {
+            primary_of(&nodes, identity) == Some(to)
+        });
+    }
+    // It answers every shard op as a Node whose Catalog does not place the Shard yet.
+    let mut lagging = Vec::new();
+    let refused = Err::<ShardResponse, ApiError>(ApiError::Misrouted(0));
+    ciborium::into_writer(&refused, &mut lagging).unwrap();
+    wrap(&network, nodes[lowest].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| match shard_op(&request) {
+            Some(_) => Box::pin(std::future::ready(lagging.clone())),
+            None => handler(request),
+        })
+    });
+    runtime().block_on(async {
+        let (status, written) = put(&nodes[n], "replicated", 1, "").await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        let (status, got) = get(&nodes[n], "replicated", 1).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+    });
+}
+
+/// A filesystem on the real one on which no Replication WAL opens: its directory is never made.
+#[derive(Default)]
+struct NoWal {
+    refused: AtomicU64,
+}
+
+impl Fs for NoWal {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.create(path)
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        RealFs.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        RealFs.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        if path.file_name().is_some_and(|n| n == "wal") {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err(FsError::Io(std::io::Error::other(
+                "no Replication WAL here",
+            )));
+        }
+        RealFs.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        RealFs.sync_dir(dir)
+    }
+}
+
+#[test]
+fn a_node_whose_replica_did_not_open_sends_its_writes_and_gets_to_the_other_data_replicas() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let mut nodes = cluster(&network, &dirs, deadline);
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let identity = same(&nodes)
+        .collection(1, "replicated")
+        .unwrap()
+        .identity(0);
+    // A Data Replica's Node restarts, and its Replica does not open.
+    let k = (led(&nodes, identity) + 1) % 3;
+    let stopped = nodes.remove(k);
+    network.stop(&stopped.id().to_string());
+    stop(stopped);
+    let fs = Arc::new(NoWal::default());
+    let restarted = up(fs.clone(), &node_config(dirs[k].path(), deadline), &network);
+    until(
+        Duration::from_secs(60),
+        "its Replica was not opened",
+        || fs.refused.load(Ordering::SeqCst) >= 1,
+    );
+    runtime().block_on(async {
+        for i in 0..10 {
+            let (status, written) = put(&restarted, "replicated", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+            let (status, got) = get(&restarted, "replicated", i).await;
+            assert_eq!(status, StatusCode::OK, "{got}");
+        }
+    });
+}
+
+#[test]
+fn a_search_through_any_node_waits_out_an_election_as_writes_and_gets_do() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let identity = same(&nodes)
+        .collection(1, "replicated")
+        .unwrap()
+        .identity(0);
+    runtime().block_on(async {
+        assert_eq!(put(&nodes[0], "replicated", 1, "").await.0, StatusCode::OK);
+    });
+    let query = json!({ "text": { "query": "replicated" }, "top_k": 5 });
+    until(Duration::from_secs(60), "not searchable", || {
+        search(&nodes[0], "replicated", &query).1["hits"]
+            .as_array()
+            .map(Vec::len)
+            == Some(1)
+    });
+    // The Primary Replica's Node stops: through each other Node, a search waits for the next
+    // to be elected, within the request deadline.
+    let killed = nodes.remove(led(&nodes, identity));
+    network.stop(&killed.id().to_string());
+    for node in &nodes {
+        network.partition(&killed.id().to_string(), &node.id().to_string());
+    }
+    let stopped = std::thread::spawn(move || stop(killed));
+    for node in &nodes {
+        let (status, found) = search(node, "replicated", &query);
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["hits"].as_array().map(Vec::len), Some(1), "{found}");
+    }
+    stopped.join().unwrap();
 }

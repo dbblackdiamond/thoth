@@ -22,7 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thoth_engine::config::TextIndexConfig;
 use thoth_engine::hybrid::rrf;
 use thoth_engine::log::{SearchView, ShardIdentity};
@@ -547,23 +547,44 @@ impl Coordinator {
         }
         let search = (&codec, &request, &clauses, token, (clauses_until, until));
         let (mut found, mut held) = (self.rounds(&catalog, c, search).await, None);
+        // A replicated Shard's stale route is taken up as a write's is (`Coordinator::on_group`):
+        // the Primary Replica named asked at once, else the next Data Replica after a pause,
+        // until nine tenths of the request deadline, so a search waits out an election.
+        let bound = start + self.server.request_deadline * 9 / 10;
+        let (mut pause, mut hops) = (Duration::from_millis(10), 0);
         loop {
             let version = match &found {
                 Err(ApiError::Misrouted(version)) => *version,
-                // A replicated Shard's Replica that is not its Primary Replica, or not sure it
-                // is: the search goes to the one it names, or the next Data Replica.
+                // A replicated Shard's Replica that is not its Primary Replica, not sure it is,
+                // or not reached ([`Coordinator::unrouted`]).
                 Err(ApiError::NotPrimaryReplica {
                     shard,
                     from,
                     leader,
-                    ..
+                    term,
                 }) => {
                     let catalog = self.catalog.snapshot();
-                    if let Some((c, at)) = locate(&catalog, *shard) {
+                    let named = locate(&catalog, *shard).is_some_and(|(c, at)| {
                         let replicas = &c.shards[at].data_replicas;
-                        self.groups.refused(*shard, replicas, *from, *leader);
+                        self.groups
+                            .refused(*shard, replicas, (*from, *term), *leader);
+                        leader.is_some_and(|l| l != *from && replicas.contains(&l))
+                    });
+                    if named && hops < 3 {
+                        hops += 1;
+                    } else {
+                        let now = Instant::now();
+                        if now >= bound {
+                            return Err(ApiError::ShardUnavailable);
+                        }
+                        tokio::time::sleep_until((now + pause).min(bound).into()).await;
+                        (pause, hops) = ((pause * 2).min(Duration::from_millis(500)), 0);
                     }
-                    0
+                    let catalog = self.catalog.snapshot();
+                    let (c, _) =
+                        locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
+                    found = self.rounds(&catalog, c, search).await;
+                    continue;
                 }
                 _ => break,
             };
@@ -578,6 +599,44 @@ impl Coordinator {
         let found = found?;
         self.stats.record_search();
         Ok(found)
+    }
+
+    /// `e`, the failure of a search round sent to Node `from` for the Shards `ats` of `c`: for
+    /// a replicated Shard among them whose Node was not reached, did not answer, or holds no
+    /// Replica that serves, a refusal naming no Primary Replica, so that the search asks the
+    /// next Data Replica ([`Groups::refused`]); every other Shard of `ats` that is replicated
+    /// is routed on too, so that one round's stale routes are all taken up at once. A search
+    /// that allows partial results leaves such Shards out instead.
+    ///
+    /// [`Groups::refused`]: crate::groups::Groups::refused
+    fn unrouted(
+        &self,
+        c: &Collection,
+        (from, ats): (Uuid, &[usize]),
+        partial: bool,
+        e: ApiError,
+    ) -> ApiError {
+        let replicated: Vec<usize> = (ats.iter().copied())
+            .filter(|at| c.shards[*at].replicated())
+            .collect();
+        match (e, replicated.split_first()) {
+            (ApiError::ShardUnavailable | ApiError::Deadline, Some((first, others)))
+                if !partial =>
+            {
+                for at in others {
+                    let replicas = &c.shards[*at].data_replicas;
+                    self.groups
+                        .refused(c.identity(*at), replicas, (from, 0), None);
+                }
+                ApiError::NotPrimaryReplica {
+                    shard: c.identity(*first),
+                    from,
+                    leader: None,
+                    term: 0,
+                }
+            }
+            (e, _) => e,
+        }
     }
 
     /// The rounds of a search of `c`, its Shards as `catalog` places them
@@ -644,7 +703,8 @@ impl Coordinator {
             // confirms it (thoth-ng-5eyq.28); through the transport, the shard service checks.
             if c.shards[*at].replicated() && self.remote().is_none() {
                 let identity = c.identity(*at);
-                let replica = self.groups.replica(identity)?;
+                let unrouted = |e| self.unrouted(c, (self.node_id(), &[*at]), partial, e);
+                let replica = self.groups.replica(identity).map_err(unrouted)?;
                 crate::groups::leading(&replica, identity, self.node_id()).await?;
             }
         }
@@ -689,7 +749,10 @@ impl Coordinator {
         let mut views: Vec<Option<SearchView>> = (0..n).map(|_| None).collect();
         let mut lists = vec![unanswered(); n];
         let mut left_out = partial.then_some(&mut missing);
-        for ((_, ats), found) in route.iter().zip(join_all(rounds).await) {
+        for ((node, ats), found) in route.iter().zip(join_all(rounds).await) {
+            let from = node.as_ref().or(self.remote()).map(|n| n.node().parse());
+            let from = from.and_then(Result::ok).unwrap_or(self.node_id());
+            let found = found.map_err(|e| self.unrouted(c, (from, ats), partial, e));
             let Some(found) = kept(&mut left_out, ats, found)? else {
                 continue;
             };

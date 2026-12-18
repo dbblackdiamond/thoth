@@ -301,12 +301,14 @@ impl Coordinator {
     /// Primary Replica ([`Groups::route`]), this Node's a call to its own shard service. A
     /// Replica that refuses it names the Primary Replica it knows, which the op is sent to at
     /// once, or none, and the op goes to the next Data Replica after a pause; so does one not
-    /// reached. The pauses grow from 10 ms to half a second, until nine tenths of the request
+    /// reached, one that does not answer within half the time left before nine tenths of the
+    /// request deadline (so that one silent leaves time to ask another), and one whose Catalog
+    /// does not place the Shard yet, which names its version, waited for if this Node's is
+    /// behind it. The pauses grow from 10 ms to half a second, until nine tenths of the request
     /// deadline from `start`, past the ingest wait that [`Coordinator::served`] holds a call
     /// for: an election takes up to the group's election timeout, as a Move's hand-over does;
-    /// then [`ApiError::NoPrimaryReplica`]. A write refused with its outcome unknown is sent
-    /// again under its Op id, which deduplicates it. A Node whose Catalog does not place the
-    /// Shard yet refuses it, naming its version, as for any Primary Replica's op.
+    /// then [`ApiError::NoPrimaryReplica`]. A write not answered, or refused with its outcome
+    /// unknown, is sent again under its Op id, which deduplicates it.
     ///
     /// [`Groups::route`]: crate::groups::Groups::route
     pub(crate) async fn on_group(
@@ -324,33 +326,36 @@ impl Coordinator {
             let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
             let replicas = &c.shards[at].data_replicas;
             let to = self.groups.route(identity, replicas);
-            let answer = match (to == here, self.remote()) {
-                (true, Some(remote)) => remote.call(&request).await,
-                (true, None) => {
-                    let deadline = start + self.server.request_deadline;
-                    let served = self.service.serve(request.clone());
-                    let served = tokio::time::timeout_at(deadline.into(), served).await;
-                    served.unwrap_or(Err(ApiError::Deadline))
+            let call = async {
+                match (to == here, self.remote()) {
+                    (true, Some(remote)) => remote.call(&request).await,
+                    (true, None) => self.service.serve(request.clone()).await,
+                    (false, _) => self.client(&catalog, Some(to))?.call(&request).await,
                 }
-                (false, _) => match self.client(&catalog, Some(to)) {
-                    Ok(client) => self.sent((c, at), &client, &request, start).await,
-                    Err(e) => Err(e),
-                },
             };
+            let now = Instant::now();
+            let attempt = now + bound.saturating_duration_since(now) / 2;
+            let answer = tokio::time::timeout_at(attempt.into(), call).await;
+            let answer = answer.unwrap_or_else(|_| {
+                tracing::warn!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica did not answer a replicated Shard's op within half the time left: the next is asked");
+                Err(ApiError::Deadline)
+            });
             match answer {
-                Err(ApiError::NotPrimaryReplica { leader, .. }) => {
-                    self.groups.refused(identity, replicas, to, leader);
+                Err(ApiError::NotPrimaryReplica { leader, term, .. }) => {
+                    self.groups.refused(identity, replicas, (to, term), leader);
                     // A Primary Replica named elsewhere is asked at once, a few times.
                     if leader.is_some_and(|l| l != to && replicas.contains(&l)) && hops < 3 {
                         hops += 1;
                         continue;
                     }
                 }
-                // Not reached, or its Replica is not open there.
-                Err(ApiError::ShardUnavailable) => {
-                    self.groups.refused(identity, replicas, to, None)
+                // Not reached, not answering, or its Replica is not open there.
+                Err(ApiError::ShardUnavailable | ApiError::Deadline) => {
+                    self.groups.refused(identity, replicas, (to, 0), None)
                 }
+                // Its Catalog is behind this one's, or this one's behind it.
                 Err(ApiError::Misrouted(version)) => {
+                    self.groups.refused(identity, replicas, (to, 0), None);
                     catalog = self.catalog_at(version, bound).await?;
                 }
                 Err(e) if to == here => return Err(self.failed(c, at, e)),

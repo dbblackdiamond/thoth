@@ -795,6 +795,7 @@ impl Coordinator {
         loop {
             let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
             self.unstage_exports(&catalog);
+            self.groups.prune(&catalog);
             if !lock(&self.not_open).is_empty() {
                 return false;
             }
