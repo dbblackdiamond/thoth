@@ -44,3 +44,5 @@ tokio = { workspace = true, features = ["test-util"] }
 fjall.workspace = true
 tower.workspace = true
 proptest.workspace = true
+# The CPU time of the process, which the idle cost of Replication groups is measured in.
+libc.workspace = true
