@@ -792,7 +792,17 @@ impl Coordinator {
         for ((node, ats), found) in route.iter().zip(join_all(rounds).await) {
             let from = node.as_ref().or(self.remote()).map(|n| n.node().parse());
             let from = from.and_then(Result::ok).unwrap_or(self.node_id());
-            let found = found.map_err(|e| self.unrouted(c, (from, ats), partial, e));
+            let found = found.map_err(|e| {
+                // This Node's group found failed through the transport stops it, as the check
+                // above does without one.
+                let failed_here = |at: &&usize| self.groups.failed_here(c.identity(**at));
+                match (node, ats.iter().find(failed_here)) {
+                    (None, Some(at)) if matches!(e, ApiError::ShardFailed(_)) => {
+                        self.failed(c, *at, e)
+                    }
+                    _ => self.unrouted(c, (from, ats), partial, e),
+                }
+            });
             let Some(found) = kept(&mut left_out, ats, found)? else {
                 continue;
             };
