@@ -50,9 +50,10 @@ use std::task::{Context, Poll, Wake};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
+use thoth_engine::fs::FsError;
 use thoth_engine::log::{
-    Ack, AppendError, Appended, CommittedBatch, MembershipRecord, Reopened, ReplicatedBatch,
-    ReplicationCheckpoint, Revision, Shard,
+    Ack, AppendError, Appended, CommittedBatch, LogError, MembershipRecord, Reopened,
+    ReplicatedBatch, ReplicationCheckpoint, Revision, Shard,
 };
 use thoth_format::{EntryId, RecordBody};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
@@ -403,8 +404,8 @@ impl std::error::Error for HandOverError {}
 struct Applying {
     entries: AtomicU64,
     bytes: AtomicU64,
-    /// The committed entry its Engine refused, and why, which stopped the Replica (RS2).
-    refused: OnceLock<String>,
+    /// Why the Replica's group stopped, if not on its storage ([`Replica::halted`]).
+    halted: OnceLock<String>,
 }
 
 /// A Replica's Engine Shard, once it has one: a Replica brought up from a Shard snapshot has none
@@ -706,12 +707,13 @@ impl Replica {
         })
     }
 
-    /// The committed entry its Engine refused, and why, if one stopped this Replica (RS2): a
-    /// refusal decided from the entry alone, never its storage failing. Within one release no
+    /// Why this Replica's group stopped, if neither its storage nor a panic stopped it: its
+    /// Engine refused a committed entry for the entry itself (RS2), or a Shard snapshot's
+    /// capture, build or install failed a check, not on its disk (RS6). Within one release no
     /// entry [`Self::write`] proposes is refused so, as every check runs before it proposes; an
     /// entry a Replica of another release decodes or limits otherwise may be.
-    pub fn refused(&self) -> Option<&str> {
-        self.applying.refused.get().map(String::as_str)
+    pub fn halted(&self) -> Option<&str> {
+        self.applying.halted.get().map(String::as_str)
     }
 
     /// The entries this Replica's state machine has handed its Engine and not yet seen
@@ -1129,7 +1131,7 @@ impl StateMachine {
 
     /// The error that stops this Replica's application at committed entry `entry`, which its
     /// Engine failed to apply for `e` (RS2); a refusal of the entry itself, one its Engine
-    /// decides from the entry alone, not its storage failing, is kept ([`Replica::refused`]).
+    /// decides from the entry alone, not its storage failing, is kept ([`Replica::halted`]).
     fn failed(&self, entry: &LogId, e: &AppendError) -> io::Error {
         let what = format!("committed entry {entry} failed to apply, and no later one is: {e}");
         tracing::error!(%entry, error = %e, "Replication group: a committed entry failed to apply");
@@ -1144,9 +1146,15 @@ impl StateMachine {
                 | AppendError::EngineRecord
         );
         if refusal {
-            let _ = self.applying.refused.set(format!("entry {entry}: {e}"));
+            let _ = self.applying.halted.set(format!("entry {entry}: {e}"));
         }
         io::Error::other(what)
+    }
+
+    /// `e`, which stops this Replica's group at a Shard snapshot's `what`: kept as why it
+    /// halted ([`Replica::halted`]) unless its storage failed ([`storage_failed`]).
+    fn snapshot_failed(&self, what: &str, e: io::Error) -> io::Error {
+        halt(&self.applying, what, e)
     }
 
     /// Answers `answered`'s entry: an error if it failed to apply, which stops the group's
@@ -1400,6 +1408,58 @@ fn conflict(e: &AppendError) -> bool {
     matches!(e, AppendError::OpIdConflict)
 }
 
+/// `e`, which stops a Replica's group at a Shard snapshot's `what`, kept in `applying` as why
+/// it halted unless its storage failed.
+fn halt(applying: &Applying, what: &str, e: io::Error) -> io::Error {
+    if !storage_failed(&e) {
+        let _ = applying.halted.set(format!("{what}: {e}"));
+    }
+    e
+}
+
+/// Whether `e` comes from a disk, down its causes: an OS error, a filesystem's, or the Engine's
+/// storage, corrupt or its writer stopped. Not a check that refused (a transfer that does not
+/// verify, a checkpoint that does not agree, a Shard dropped meanwhile).
+fn storage_failed(e: &io::Error) -> bool {
+    use thoth_engine::manifest::ManifestError;
+    let manifest = |m: &ManifestError| {
+        matches!(
+            m,
+            ManifestError::Fs(_) | ManifestError::Corrupt { .. } | ManifestError::InDoubt(_)
+        )
+    };
+    let mut at: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(error) = at {
+        if let Some(io) = error.downcast_ref::<io::Error>() {
+            if io.raw_os_error().is_some() {
+                return true;
+            }
+            // An `io::Error`'s `source` skips the error it wraps.
+            at = io
+                .get_ref()
+                .map(|e| e as &(dyn std::error::Error + 'static));
+            continue;
+        }
+        // Their transparent variants pass `source` on past what they wrap: matched here.
+        let storage = match error.downcast_ref::<LogError>() {
+            Some(LogError::Manifest(m)) => manifest(m),
+            Some(l) => matches!(
+                l,
+                LogError::Fs(_)
+                    | LogError::Corrupt { .. }
+                    | LogError::WriterStopped(_)
+                    | LogError::OpDirectory(_)
+            ),
+            None => error.downcast_ref::<ManifestError>().is_some_and(manifest),
+        };
+        if storage || error.is::<FsError>() {
+            return true;
+        }
+        at = error.source();
+    }
+    false
+}
+
 /// Runs `future` to its end on this thread.
 fn block_on<F: Future>(future: F) -> F::Output {
     struct Unpark(std::thread::Thread);
@@ -1424,6 +1484,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 pub struct Checkpointer {
     at: Option<(Arc<Shard>, SnapshotMetaOf<Types>)>,
     blocking: bool,
+    applying: Arc<Applying>,
 }
 
 impl RaftSnapshotBuilder<Types> for Checkpointer {
@@ -1432,8 +1493,11 @@ impl RaftSnapshotBuilder<Types> for Checkpointer {
     /// Publishes a manifest, which holds the live Replication checkpoint, unless the durable
     /// one already covers the build's.
     async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<Types, ShardSnapshot>> {
+        let failed = |e| halt(&self.applying, "building a Shard snapshot", e);
         let (shard, meta) = self.at.clone().ok_or_else(|| {
-            io::Error::other("no Shard, or no Membership applied yet: no snapshot to build")
+            failed(io::Error::other(
+                "no Shard, or no Membership applied yet: no snapshot to build",
+            ))
         })?;
         let at = meta.last_log_id.map(|l| l.index);
         let durable = shard
@@ -1441,9 +1505,8 @@ impl RaftSnapshotBuilder<Types> for Checkpointer {
             .and_then(|c| c.entry.map(|e| e.index));
         if durable < at {
             let publish = move || shard.publish(Default::default()).map(drop);
-            on_disk(self.blocking, publish)
-                .await
-                .map_err(io::Error::other)?;
+            let published = on_disk(self.blocking, publish).await;
+            published.map_err(|e| failed(io::Error::other(e)))?;
         }
         Ok(SnapshotOf::<Types, ShardSnapshot> {
             meta,
@@ -1539,6 +1602,7 @@ impl RaftStateMachine<Types> for StateMachine {
         Checkpointer {
             at: self.meta().ok().flatten(),
             blocking: self.blocking,
+            applying: Arc::clone(&self.applying),
         }
     }
 
@@ -1574,7 +1638,8 @@ impl RaftStateMachine<Types> for StateMachine {
                  (thoth-ng-5eyq.9)",
             ));
         }
-        let (fs, staged) = snapshot.staged()?;
+        let failed = |e| self.snapshot_failed("installing a Shard snapshot", e);
+        let (fs, staged) = snapshot.staged().map_err(failed)?;
         let (placement, at) = (Arc::clone(&self.placement), meta.clone());
         let install = move || {
             let shard = snapshot::install(&placement, &*fs, &staged, &at)?;
@@ -1582,7 +1647,10 @@ impl RaftStateMachine<Types> for StateMachine {
             let _ = fs.remove(&staged);
             io::Result::Ok(shard)
         };
-        let shard = Arc::new(on_disk(self.blocking, install).await?);
+        let installed = on_disk(self.blocking, install).await;
+        let shard = Arc::new(
+            installed.map_err(|e| self.snapshot_failed("installing a Shard snapshot", e))?,
+        );
         let checkpoint = shard.replication_checkpoint();
         *self.order() = Order {
             entry: checkpoint.as_ref().and_then(|c| c.entry).map(log_id),
@@ -1618,7 +1686,9 @@ impl RaftStateMachine<Types> for StateMachine {
             }
             ShardSnapshot::capture(shard, &placement, at, &transfers, blocking)
         };
-        let snapshot = on_disk(self.blocking, capture).await?;
+        let captured = on_disk(self.blocking, capture).await;
+        let snapshot =
+            captured.map_err(|e| self.snapshot_failed("capturing a Shard snapshot", e))?;
         Ok(Some(SnapshotOf::<Types, ShardSnapshot> { meta, snapshot }))
     }
 }
@@ -1626,6 +1696,46 @@ impl RaftStateMachine<Types> for StateMachine {
 #[cfg(test)]
 mod tests {
     use super::elsewhere;
+
+    /// A Shard snapshot's capture, build or install that fails on a disk stops its Replica's
+    /// Node, so whether it did is read down the error's causes; one a check refused halts the
+    /// Replica alone (`Replica::halted`).
+    #[test]
+    fn a_snapshot_failure_counts_as_a_storage_failure_only_from_a_disk() {
+        use super::{storage_failed, LogError};
+        use std::io;
+        use thoth_engine::fs::{FsError, OpKind};
+        use thoth_engine::manifest::ManifestError;
+        let injected = || FsError::Injected {
+            op: OpKind::SyncData,
+            nth: 1,
+        };
+        let from_disk = [
+            io::Error::from_raw_os_error(5),
+            io::Error::other(injected()),
+            io::Error::other(LogError::Fs(injected())),
+            io::Error::other(LogError::Fs(FsError::Io(io::Error::from_raw_os_error(28)))),
+            io::Error::other(LogError::WriterStopped("its sync failed".into())),
+            io::Error::other(LogError::Manifest(ManifestError::Fs(injected()))),
+        ];
+        for e in &from_disk {
+            assert!(storage_failed(e), "{e}");
+        }
+        let shard = thoth_engine::log::ShardIdentity {
+            tenant_id: 1,
+            collection_id: 2,
+            shard_id: 1,
+        };
+        let refused = [
+            io::Error::other(LogError::Dropped(shard)),
+            io::Error::new(io::ErrorKind::InvalidData, "a frame does not decode"),
+            io::Error::other("a Shard snapshot at entry 7 whose Manifest holds another"),
+            io::Error::other("no Shard, or no Membership applied yet: no snapshot to build"),
+        ];
+        for e in &refused {
+            assert!(!storage_failed(e), "{e}");
+        }
+    }
 
     /// A refusal sends the client to the Primary Replica it names, so it never names the Replica
     /// refusing (RS3).

@@ -1581,7 +1581,7 @@ fn a_shard_whose_replicas_halt_at_an_entry_their_engines_refuse_answers_503_and_
     let written = runtime().block_on(replica.raft().client_write(crafted));
     assert!(written.is_err(), "{written:?}");
     until(Duration::from_secs(30), "halted", || {
-        replica.refused().is_some()
+        replica.halted().is_some()
     });
     let query = json!({ "text": { "query": "replicated" }, "top_k": 5 });
     for (k, node) in nodes.iter().enumerate() {

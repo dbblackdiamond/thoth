@@ -289,7 +289,7 @@ fn an_entry_that_fails_to_apply_stops_the_later_ones_on_every_replica_and_is_rep
             let why = stopped.unwrap().running_state.unwrap_err().to_string();
             assert!(why.contains("failed to apply"), "{why}");
             // Its Engine refused the entry itself: kept, for the Server to tell from a disk.
-            let refused = group.replica(id).refused().unwrap_or_default();
+            let refused = group.replica(id).halted().unwrap_or_default();
             assert!(refused.contains(&format!(".{bad_index}: ")), "{refused}");
             // Applied through the entry before the failed one, and not one past it.
             let at = group.shard(id).applied().unwrap().entry.unwrap();
@@ -410,7 +410,7 @@ fn each_refusal_an_engine_decides_from_an_entry_alone_is_refused_before_a_write_
         }
         group.write(primary, "after", "1").await.unwrap();
         for id in group.ids() {
-            assert!(group.replica(id).refused().is_none());
+            assert!(group.replica(id).halted().is_none());
         }
     });
 }

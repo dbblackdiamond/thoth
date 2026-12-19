@@ -739,7 +739,7 @@ impl Groups {
             .running_state
             .clone();
         let failed = matches!(state, Err(fatal) if fatal != openraft::errors::Fatal::Stopped);
-        failed && replica.refused().is_none()
+        failed && replica.halted().is_none()
     }
 
     /// Once a planned stop's hand-overs ended ([`Self::stop_all`]): the Primary Replicas held
@@ -916,9 +916,10 @@ pub(crate) fn not_primary(
 
 /// `replica`, of Shard `identity`, whose group stopped, for `why`: shut down, as its Node stops
 /// or its Collection is dropped here, it is unavailable, and the routing Node asks the next Data
-/// Replica; stopped by its storage (its Replication WAL or its Engine) or a panic, its Shard
-/// failed, which stops its Node as on a Shard of one copy (`Coordinator::failed`), and the
-/// group elects among the other Data Replicas.
+/// Replica, as when it halted other than on its storage (`Replica::halted`); stopped by its
+/// storage (its Replication WAL or its Engine) or a panic, its Shard failed, which stops its
+/// Node as on a Shard of one copy (`Coordinator::failed`), and the group elects among the other
+/// Data Replicas. A Replica behind its group's purge runs on, refusing: unavailable.
 pub(crate) fn stopped(replica: &Replica, identity: ShardIdentity, why: impl Display) -> ApiError {
     let state = replica
         .raft()
@@ -931,13 +932,14 @@ pub(crate) fn stopped(replica: &Replica, identity: ShardIdentity, why: impl Disp
             tracing::warn!(shard = %identity.label(), %why, "the Replication group stopped on this Replica");
             ApiError::ShardUnavailable
         }
-        // Halted by its Engine refusing a committed entry (RS2): the entry, not this Node's
-        // storage, is at fault, and every Replica of its release halts on it alike; stopping
-        // their Nodes would stop the cluster for one Shard (INVARIANTS RS2).
-        Err(_) if replica.refused().is_some() => {
-            let entry = replica.refused().unwrap_or_default();
+        // Halted, not by its storage (`Replica::halted`): an entry its Engine refuses (RS2), or a
+        // Shard snapshot a check refused (RS6). The entry, not this Node, is at fault, and every
+        // Replica of its release halts on it alike; stopping their Nodes would stop the cluster
+        // for one Shard (INVARIANTS RS2).
+        Err(_) if replica.halted().is_some() => {
+            let halted = replica.halted().unwrap_or_default();
             crate::host::shard_open_gauge(identity).set(0.0);
-            tracing::error!(shard = %identity.label(), entry, "the Replica halted at a committed entry its Engine refused: its Shard is unavailable here");
+            tracing::error!(shard = %identity.label(), halted, "the Replica halted, not on its storage: its Shard is unavailable here");
             ApiError::ShardUnavailable
         }
         Err(fatal) => ApiError::ShardFailed(format!("its Replication group stopped: {fatal}")),
