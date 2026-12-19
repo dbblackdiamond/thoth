@@ -527,11 +527,9 @@ fn a_write_with_no_answer_sent_again_through_another_node_returns_its_original_s
         // A later write, then the group's Primary Replica handed to another Data Replica.
         let (status, later) = put(&nodes[a], "replicated", 2, "later").await;
         assert_eq!(status, StatusCode::OK, "{later}");
-        let raft = replica_on(&nodes[p], identity).raft().clone();
-        raft.trigger()
-            .transfer_leader(nodes[a].id().as_u128())
-            .await
-            .unwrap();
+        let replica = replica_on(&nodes[p], identity);
+        let handed = replica.hand_over(nodes[a].id().as_u128(), Duration::from_secs(10));
+        assert_eq!(handed.await, Ok(()));
         // The hand-over crossed the Node transport, which openraft's default drops.
         let start = Instant::now();
         while primary_of(&nodes, identity) != Some(a) {
@@ -955,17 +953,7 @@ fn with_one_group_s_disk_held_a_node_still_applies_catalog_changes_and_serves_it
     });
     // Node 0 holds the Primary Replica of Collection `held`.
     let identity = held_c.identity(0);
-    let p = led(&nodes, identity);
-    if p != 0 {
-        let raft = replica_on(&nodes[p], identity).raft().clone();
-        let to = nodes[0].id().as_u128();
-        runtime()
-            .block_on(raft.trigger().transfer_leader(to))
-            .unwrap();
-    }
-    until(Duration::from_secs(60), "not handed over", || {
-        primary_of(&nodes, identity) == Some(0)
-    });
+    hand_to(&nodes, 0, identity);
     // Its disk there stops syncing: its Replication WAL's files and its Engine's, and writes
     // go on to it.
     let shard = (dirs[0].path().join("collections"))
@@ -1151,14 +1139,7 @@ fn a_node_moves_on_from_a_data_replica_whose_catalog_lags() {
         let to = (0..4)
             .find(|i| *i != p && replicas.contains(&nodes[*i].id()))
             .unwrap();
-        let raft = replica_on(&nodes[p], identity).raft().clone();
-        let id = nodes[to].id().as_u128();
-        runtime()
-            .block_on(raft.trigger().transfer_leader(id))
-            .unwrap();
-        until(Duration::from_secs(60), "not handed over", || {
-            primary_of(&nodes, identity) == Some(to)
-        });
+        hand_to(&nodes, to, identity);
     }
     // It answers every shard op as a Node whose Catalog does not place the Shard yet.
     let mut lagging = Vec::new();
@@ -1228,20 +1209,28 @@ fn readyz(node: &Node) -> (StatusCode, Value) {
 
 /// The Shard's Primary Replica's Node, of three holding a Collection of one Shard written
 /// `writes` times, is stopped, `damage` done to its Replication WAL directory, and restarted
-/// on `fs`: its Replica does not start, saying one of `causes`. The Node lists the Shard not
-/// open, is not ready and refuses calls; it neither stands for election nor initializes a
-/// group, though it initialized this one; the two others go on serving. The two others, the
-/// one restarted, its index among them and directories, and the Collection.
+/// on `fs`, each Node configured by `configure`: its Replica does not start, saying one of
+/// `causes`. The Node lists the Shard not open, is not ready and refuses calls; it neither
+/// stands for election nor initializes a group, though it initialized this one; the two others
+/// go on serving. The two others, the one restarted, its index among them and directories,
+/// and the Collection.
 fn refused_at_its_restart(
     writes: u64,
     damage: fn(&Path),
-    fs: Arc<dyn Fs>,
+    (fs, configure): (Arc<dyn Fs>, fn(&mut Config)),
     causes: &[&str],
 ) -> Refused {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let deadline = Duration::from_secs(30);
-    let mut nodes = cluster(&network, &dirs, deadline);
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| {
+            let mut config = node_config(d.path(), deadline);
+            configure(&mut config);
+            config
+        })
+        .collect();
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
     create(&nodes[0], &decl("replicated", 1, 3));
     let c = same(&nodes).collection(1, "replicated").unwrap().clone();
     // With no write, the Data Replica that initialized the group.
@@ -1280,7 +1269,7 @@ fn refused_at_its_restart(
             })
         });
     }
-    let back = up(fs, &node_config(dirs[k].path(), deadline), &network);
+    let back = up(fs, &configs[k], &network);
     until(Duration::from_secs(60), "the Shard is not listed", || {
         !back.coordinator.not_open().is_empty()
     });
@@ -1334,7 +1323,7 @@ struct Refused {
 fn a_replica_whose_replication_wal_was_removed_while_its_node_was_down_does_not_start() {
     let removed: fn(&Path) = |wal| std::fs::remove_dir_all(wal).unwrap();
     let cause = "its Replication WAL is missing";
-    refused_at_its_restart(0, removed, Arc::new(RealFs), &[cause]);
+    refused_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause]);
 }
 
 #[test]
@@ -1350,23 +1339,22 @@ fn a_replica_whose_replication_wal_lost_entries_its_engine_applied_does_not_star
         let len = std::fs::metadata(segment).unwrap().len();
         file.unwrap().set_len(len - 1).unwrap();
     };
-    // Refused by one of two checks, as the Engine's durable Replication checkpoint falls. Short
-    // of the entry torn, the Replica looks for the entries after it in its Replication WAL,
-    // which lacks one. Through it, openraft finds the WAL ending before the Applied position,
-    // takes that for a hole to purge, and first rebuilds a Replication checkpoint over it:
-    // Shard snapshots are not built. Once they are (thoth-ng-5eyq.8), the one rebuilt holds the
-    // entry lost, and whether such a Replica starts is that bead's to settle and pin here.
-    let causes = [
-        "no consistent Applied position, the Replica does not serve: the Replication WAL lacks entry",
-        "Shard snapshots are not built yet (thoth-ng-5eyq.8)",
-    ];
-    refused_at_its_restart(5, torn, Arc::new(RealFs), &causes);
+    // Its Engine's durable Replication checkpoint short of the entries written, as no Pack
+    // seals, so no manifest is published after the create's: the Replica looks for them in its
+    // Replication WAL, which lacks the last. One whose durable Replication checkpoint holds the
+    // entry lost is covered by it, and starts: openraft purges its Replication WAL through it,
+    // as through a Shard snapshot installed (RS6, thoth-ng-5eyq.8).
+    let unsealed: fn(&mut Config) = |c| c.engine.log.seal_age = Duration::from_secs(3600);
+    let cause = "no consistent Applied position, the Replica does not serve: the Replication \
+                 WAL lacks entry";
+    refused_at_its_restart(5, torn, (Arc::new(RealFs), unsealed), &[cause]);
 }
 
 #[test]
 fn a_replica_whose_replication_wal_does_not_open_does_not_start() {
     let fs = Arc::new(NoWal::default());
-    refused_at_its_restart(2, |_| (), fs.clone(), &["no Replication WAL here"]);
+    let on: (Arc<dyn Fs>, fn(&mut Config)) = (fs.clone(), |_| ());
+    refused_at_its_restart(2, |_| (), on, &["no Replication WAL here"]);
     assert!(fs.refused.load(Ordering::SeqCst) >= 1);
 }
 
@@ -1379,7 +1367,7 @@ fn a_replica_whose_replication_wal_does_not_open_does_not_start() {
 fn a_node_whose_replica_did_not_start_is_ready_again_once_its_collection_is_dropped() {
     let removed: fn(&Path) = |wal| std::fs::remove_dir_all(wal).unwrap();
     let cause = "its Replication WAL is missing";
-    let refused = refused_at_its_restart(0, removed, Arc::new(RealFs), &[cause]);
+    let refused = refused_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause]);
     let Refused {
         nodes,
         back,
