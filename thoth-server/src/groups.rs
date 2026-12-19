@@ -704,6 +704,9 @@ impl Groups {
         let leaving = lock(&self.leaving).take();
         if let (Some(running), Some(leaving)) = (self.running.get(), leaving) {
             // Each `leave` ends by its bound; this one stands for them all, should one not.
+            // shortcut: the last Node of a full shutdown, no Data Replica left to answer, waits
+            // out the hand-over bound, lifted once a shutdown of the whole cluster is known as
+            // one and skips the hand-overs (thoth-ng-5eyq.26)
             let bounded = async {
                 tokio::time::timeout(LEAVE_WITHIN + Duration::from_secs(1), leaving).await
             };
@@ -728,6 +731,10 @@ impl Groups {
     /// Whether this Node's Replica of Shard `identity` runs a group stopped by its storage or a
     /// panic ([`stopped`]): its Shard failed here.
     pub(crate) fn failed_here(&self, identity: ShardIdentity) -> bool {
+        // shortcut: only a request finds a Shard failed, so a Data Replica whose Replication WAL
+        // fails in the background is noticed by none and its Shard runs on two Data Replicas
+        // unseen, lifted once the Node watches each Replica's group and stops itself
+        // (thoth-ng-5eyq.26)
         let replica = match lock(&self.members).get(&identity) {
             Some(Member::Running(replica)) => Arc::clone(replica),
             _ => return false,
@@ -821,6 +828,9 @@ async fn leave(
     let voters = m.membership_config.membership().voter_ids();
     let mut others: Vec<NodeId> = voters.filter(|v| *v != m.id).collect();
     others.sort_by_key(|to| std::cmp::Reverse(matched(to)));
+    // shortcut: two Nodes stopping at once can hand the Primary Replica to a Node that is also
+    // leaving, lifted once a leaving Node tells the others, which then take no hand-over
+    // (thoth-ng-5eyq.26)
     for to in others {
         let within =
             HAND_OVER_WITHIN.min(by.saturating_duration_since(tokio::time::Instant::now()));
