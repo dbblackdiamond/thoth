@@ -138,7 +138,7 @@ impl Placement {
         if thoth_engine::log::importing(&*fs, root).map_err(log)? {
             (self
                 .engine
-                .abandon_import(Arc::clone(&fs), root, self.identity))
+                .abandon_import(Arc::clone(&fs), root, self.identity, 0))
             .map_err(log)?;
         }
         let clock = Arc::clone(&self.clock);
@@ -1011,7 +1011,7 @@ pub(crate) fn install(
     if opened != (Some(at), Some(head.through)) {
         drop(shard);
         (placement.engine)
-            .reject_import(Arc::clone(fs), root, placement.identity)
+            .reject_import(Arc::clone(fs), root, placement.identity, 0)
             .map_err(log)?;
         return Err(invalid(format!(
             "a Shard snapshot at {at:?}, Seq {}, whose import opened at {opened:?}",

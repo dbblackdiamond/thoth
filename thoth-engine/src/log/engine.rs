@@ -120,7 +120,8 @@ pub(crate) struct EngineInner {
     pub trainer: crate::vector::Trainer,
     /// Every Shard's ingest throttle shares its capacity estimate through it (ADR-0007).
     pub backlogged: Arc<super::throttle::Backlogged>,
-    open: Mutex<HashMap<ShardIdentity, Keyspaces>>,
+    /// By identity and Replica generation (0 but for a Shard snapshot's install).
+    open: Mutex<HashMap<(ShardIdentity, u64), Keyspaces>>,
     /// Identities whose keyspaces were removed, keyed by [`dropped_key`], each [`FOR_GOOD`],
     /// never claimed again, or [`RETIRED`], claimed again by an import only.
     dropped: Keyspace,
@@ -202,7 +203,14 @@ impl Engine {
         identity: ShardIdentity,
         clock: Arc<dyn Clock>,
     ) -> Result<Shard, LogError> {
-        Shard::open_in(Arc::clone(&self.inner), fs, root, identity, clock, false)
+        Shard::open_in(
+            Arc::clone(&self.inner),
+            fs,
+            root,
+            (identity, 0),
+            clock,
+            false,
+        )
     }
 
     /// [`Self::open_shard`] for a Shard with a Replication group: it takes Batches only as its
@@ -218,7 +226,39 @@ impl Engine {
         identity: ShardIdentity,
         clock: Arc<dyn Clock>,
     ) -> Result<Shard, LogError> {
-        Shard::open_in(Arc::clone(&self.inner), fs, root, identity, clock, true)
+        self.open_replica_generation(fs, root, (identity, 0), clock)
+    }
+
+    /// [`Self::open_replicated_shard`] of Replica generation `generation` of `identity`
+    /// (INVARIANTS.md RS7): its directory keyspaces are that generation's own, so two
+    /// generations of one Shard can be open at once, one installed beside the other. Generation
+    /// 0's keyspaces are those every Shard has, so a Shard that never switches generations keeps
+    /// them.
+    pub fn open_replica_generation(
+        &self,
+        fs: Arc<dyn Fs>,
+        root: &Path,
+        (identity, generation): (ShardIdentity, u64),
+        clock: Arc<dyn Clock>,
+    ) -> Result<Shard, LogError> {
+        let at = (identity, generation);
+        Shard::open_in(Arc::clone(&self.inner), fs, root, at, clock, true)
+    }
+
+    /// Removes Replica generation `generation` of `identity`'s keyspaces, which are not the
+    /// selected one's: an import into it that its Replica never selected, or the one its Replica
+    /// switched from. Its files are the caller's. Refused with [`LogError::AlreadyOpen`] while
+    /// that generation is open; marks nothing.
+    pub fn remove_generation(
+        &self,
+        identity: ShardIdentity,
+        generation: u64,
+    ) -> Result<(), LogError> {
+        let open = self.inner.lock_open();
+        if open.contains_key(&(identity, generation)) {
+            return Err(LogError::AlreadyOpen(identity));
+        }
+        self.inner.delete_generation(identity, generation)
     }
 
     /// `f` of every item, in their order, as one search: under one turn on
@@ -264,7 +304,7 @@ impl Engine {
     /// good stays. Refused with [`LogError::AlreadyOpen`] while the identity is open.
     pub fn unretire_shard(&self, identity: ShardIdentity) -> Result<(), LogError> {
         let open = self.inner.lock_open();
-        if open.contains_key(&identity) {
+        if open.keys().any(|(i, _)| *i == identity) {
             return Err(LogError::AlreadyOpen(identity));
         }
         if self.inner.retired(identity)? {
@@ -296,32 +336,49 @@ impl Engine {
         manifest: Manifest,
         through: u64,
     ) -> Result<ShardImport, LogError> {
-        ShardImport::begin(Arc::clone(&self.inner), fs, root, manifest, through)
+        self.import_generation(fs, root, manifest, through, 0)
     }
 
-    /// Clears what an import into `root` that did not finish left there ([`ShardImport`]): the
-    /// identity's keyspaces, every file under `root`, then the marker, so a Shard opens there
-    /// empty. Nothing if no import is marked there. Refused while the identity is open.
+    /// [`Self::import_shard`] into Replica generation `generation`, whose keyspaces are its own
+    /// ([`Self::open_replica_generation`]).
+    pub fn import_generation(
+        &self,
+        fs: Arc<dyn Fs>,
+        root: &Path,
+        manifest: Manifest,
+        through: u64,
+        generation: u64,
+    ) -> Result<ShardImport, LogError> {
+        let engine = Arc::clone(&self.inner);
+        ShardImport::begin(engine, fs, root, (manifest, through), generation)
+    }
+
+    /// Clears what an import into `root`, of Replica generation `generation` (0 but for a Shard
+    /// snapshot's), that did not finish left there ([`ShardImport`]): the generation's keyspaces,
+    /// every file under `root`, then the marker, so a Shard opens there empty. Nothing if no
+    /// import is marked there. Refused while the generation is open.
     pub fn abandon_import(
         &self,
         fs: Arc<dyn Fs>,
         root: &Path,
         identity: ShardIdentity,
+        generation: u64,
     ) -> Result<(), LogError> {
-        super::shard_copy::abandon(Arc::clone(&self.inner), fs, root, identity)
+        super::shard_copy::abandon(Arc::clone(&self.inner), fs, root, (identity, generation))
     }
 
     /// Undoes an import into `root` that finished, whose Shard its caller refuses once opened and
     /// closed again (a Shard snapshot that does not open at its Replication checkpoint): marked
     /// an import that did not finish, then abandoned ([`Self::abandon_import`]), so nothing of it
-    /// opens and a Shard opens there empty. Refused while the identity is open.
+    /// opens and a Shard opens there empty. Refused while the generation is open.
     pub fn reject_import(
         &self,
         fs: Arc<dyn Fs>,
         root: &Path,
         identity: ShardIdentity,
+        generation: u64,
     ) -> Result<(), LogError> {
-        super::shard_copy::reject(Arc::clone(&self.inner), fs, root, identity)
+        super::shard_copy::reject(Arc::clone(&self.inner), fs, root, (identity, generation))
     }
 }
 
@@ -476,9 +533,13 @@ fn resident_bytes() -> i64 {
 pub(crate) struct Slot {
     pub engine: Arc<EngineInner>,
     pub identity: ShardIdentity,
+    /// The Replica generation whose keyspaces these are.
+    pub generation: u64,
     pub keyspaces: Keyspaces,
     /// Leads the Shard's keys in the Engine's caches.
     pub cache_tag: u64,
+    /// Run once the identity is released, in order (`Shard::on_close`).
+    pub on_close: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Drop for Slot {
@@ -489,26 +550,60 @@ impl Drop for Slot {
         self.engine.caches.release(self.cache_tag);
         (self.engine.caches)
             .release_codebooks(self.identity.tenant_id, self.identity.collection_id);
-        self.engine.lock_open().remove(&self.identity);
+        (self.engine.lock_open()).remove(&(self.identity, self.generation));
         let _ = self.keyspaces.pk.rotate_memtable();
         let _ = self.keyspaces.ops.rotate_memtable();
         let _ = self.keyspaces.vis.rotate_memtable();
+        let hooks = std::mem::take(self.on_close.get_mut().unwrap_or_else(|p| p.into_inner()));
+        for hook in hooks {
+            hook();
+        }
+    }
+}
+
+/// `identity`'s keyspace of `directory` in Replica generation `generation`: generation 0's is
+/// [`ShardIdentity::keyspace_name`], every Shard's that never switched generations.
+fn keyspace_of(identity: ShardIdentity, generation: u64, directory: &str) -> String {
+    match generation {
+        0 => identity.keyspace_name(directory),
+        g => format!("{}.g{g}", identity.keyspace_name(directory)),
     }
 }
 
 impl EngineInner {
-    fn lock_open(&self) -> std::sync::MutexGuard<'_, HashMap<ShardIdentity, Keyspaces>> {
+    fn lock_open(&self) -> std::sync::MutexGuard<'_, HashMap<(ShardIdentity, u64), Keyspaces>> {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Removes `identity`'s keyspaces; those already gone are skipped.
+    /// Removes the keyspace `name` if it exists.
+    fn delete_keyspace(&self, name: &str) -> Result<(), LogError> {
+        if self.db.keyspace_exists(name) {
+            let handle = self.db.keyspace(name, KeyspaceCreateOptions::default)?;
+            self.db.delete_keyspace(handle)?;
+        }
+        Ok(())
+    }
+
+    /// Removes `identity`'s keyspaces, every Replica generation's; those already gone are
+    /// skipped.
     fn delete_keyspaces(&self, identity: ShardIdentity) -> Result<(), LogError> {
         for directory in ["ops", "pk", "vis"] {
             let name = identity.keyspace_name(directory);
-            if self.db.keyspace_exists(&name) {
-                let handle = self.db.keyspace(&name, KeyspaceCreateOptions::default)?;
-                self.db.delete_keyspace(handle)?;
+            let generation = format!("{name}.g");
+            for held in self.db.list_keyspace_names() {
+                if *held == *name || held.starts_with(&generation) {
+                    self.delete_keyspace(&held)?;
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Removes the keyspaces of `identity`'s Replica generation `generation`; those already gone
+    /// are skipped.
+    fn delete_generation(&self, identity: ShardIdentity, generation: u64) -> Result<(), LogError> {
+        for directory in ["ops", "pk", "vis"] {
+            self.delete_keyspace(&keyspace_of(identity, generation, directory))?;
         }
         Ok(())
     }
@@ -518,7 +613,7 @@ impl EngineInner {
     fn remove_keyspaces(&self, identity: ShardIdentity, mark: &[u8]) -> Result<(), LogError> {
         // Held throughout, so a `register` cannot claim the identity between check and removal.
         let open = self.lock_open();
-        if open.contains_key(&identity) {
+        if open.keys().any(|(i, _)| *i == identity) {
             return Err(LogError::AlreadyOpen(identity));
         }
         let key = dropped_key(identity);
@@ -549,15 +644,20 @@ impl EngineInner {
         Ok(())
     }
 
-    /// Creates or opens `identity`'s keyspaces and claims them for one Shard.
-    pub fn register(self: &Arc<Self>, identity: ShardIdentity) -> Result<Slot, LogError> {
-        self.claim(identity, false)
+    /// Creates or opens the keyspaces of `identity`'s Replica generation `generation` and claims
+    /// them for one Shard.
+    pub fn register(self: &Arc<Self>, at: (ShardIdentity, u64)) -> Result<Slot, LogError> {
+        self.claim(at, false)
     }
 
-    /// [`Self::register`], first removing `identity`'s keyspaces if `clear`: an import starts
-    /// over on what an interrupted one or a retired Replica left, in keyspaces created empty,
-    /// and claims a [`RETIRED`] identity, which nothing else claims.
-    pub fn claim(self: &Arc<Self>, identity: ShardIdentity, clear: bool) -> Result<Slot, LogError> {
+    /// [`Self::register`], first removing the generation's keyspaces if `clear`: an import
+    /// starts over on what an interrupted one or a retired Replica left, in keyspaces created
+    /// empty, and claims a [`RETIRED`] identity, which nothing else claims.
+    pub fn claim(
+        self: &Arc<Self>,
+        (identity, generation): (ShardIdentity, u64),
+        clear: bool,
+    ) -> Result<Slot, LogError> {
         // Taken before the keyspaces are opened: `remove_shard_keyspaces` holds it too, so an
         // open racing a drop either fails or claims the keyspaces before they can be removed.
         let mut open = self.lock_open();
@@ -565,11 +665,11 @@ impl EngineInner {
         if mark.is_some_and(|m| !(clear && *m == *RETIRED)) {
             return Err(LogError::Dropped(identity));
         }
-        if open.contains_key(&identity) {
+        if open.contains_key(&(identity, generation)) {
             return Err(LogError::AlreadyOpen(identity));
         }
         if clear {
-            self.delete_keyspaces(identity)?;
+            self.delete_generation(identity, generation)?;
         }
         let ops_memtable = self.config.memory.op_cache_bytes / 2;
         let pk_memtable = self.config.memory.memtable_bytes;
@@ -582,24 +682,23 @@ impl EngineInner {
                 .filter_block_partitioning_policy(PartitioningPolicy::all(true))
                 .index_block_partitioning_policy(PartitioningPolicy::all(true))
         };
+        let name = |directory| keyspace_of(identity, generation, directory);
         let keyspaces = Keyspaces {
-            ops: self.db.keyspace(&identity.keyspace_name("ops"), || {
+            ops: self.db.keyspace(&name("ops"), || {
                 KeyspaceCreateOptions::default().max_memtable_size(ops_memtable)
             })?,
-            pk: self
-                .db
-                .keyspace(&identity.keyspace_name("pk"), point_gets)?,
-            vis: self
-                .db
-                .keyspace(&identity.keyspace_name("vis"), point_gets)?,
+            pk: self.db.keyspace(&name("pk"), point_gets)?,
+            vis: self.db.keyspace(&name("vis"), point_gets)?,
         };
-        open.insert(identity, keyspaces.clone());
+        open.insert((identity, generation), keyspaces.clone());
         Ok(Slot {
             engine: Arc::clone(self),
             identity,
+            generation,
             keyspaces,
             // Relaxed: the tag need only be unique, which the read-modify-write guarantees.
             cache_tag: self.next_cache_tag.fetch_add(1, Ordering::Relaxed),
+            on_close: Mutex::default(),
         })
     }
 
@@ -813,8 +912,8 @@ mod tests {
         config.validate().unwrap();
         let engine = Engine::open(dir.path(), config).unwrap();
         let (big, small) = (
-            engine.inner.register(identity(1)).unwrap(),
-            engine.inner.register(identity(2)).unwrap(),
+            engine.inner.register((identity(1), 0)).unwrap(),
+            engine.inner.register((identity(2), 0)).unwrap(),
         );
         small.keyspaces.pk.insert("tail", [0u8; 256]).unwrap();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -883,7 +982,7 @@ mod tests {
         let engine = Engine::open(dir.path(), EngineConfig::default()).unwrap();
         let mut tags = std::collections::HashSet::new();
         for id in [1, 2, 1, 1, 2] {
-            let slot = engine.inner.register(identity(id)).unwrap();
+            let slot = engine.inner.register((identity(id), 0)).unwrap();
             assert!(tags.insert(slot.cache_tag), "tag {} reused", slot.cache_tag);
         }
     }
@@ -1026,7 +1125,7 @@ mod tests {
         config.validate().unwrap();
         let engine = Engine::open(&path, config).unwrap();
         let slots: Vec<_> = (1..=2)
-            .map(|id| engine.inner.register(identity(id)).unwrap())
+            .map(|id| engine.inner.register((identity(id), 0)).unwrap())
             .collect();
         for slot in &slots {
             slot.keyspaces.pk.insert("k", "v").unwrap();

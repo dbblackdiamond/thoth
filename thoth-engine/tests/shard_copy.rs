@@ -648,7 +648,9 @@ fn an_import_abandoned_leaves_a_directory_where_a_shard_opens_empty() {
     }
     drop(import);
     assert!(thoth_engine::log::importing(&*fs, &dst).unwrap());
-    engine.abandon_import(fs.clone(), &dst, IDENTITY).unwrap();
+    engine
+        .abandon_import(fs.clone(), &dst, IDENTITY, 0)
+        .unwrap();
     assert!(!thoth_engine::log::importing(&*fs, &dst).unwrap());
     assert_eq!(files_under(&dst), Vec::<std::path::PathBuf>::new());
     let opened = engine.open_shard(fs.clone(), &dst, IDENTITY, h.clock.clone());
@@ -657,7 +659,9 @@ fn an_import_abandoned_leaves_a_directory_where_a_shard_opens_empty() {
     assert_eq!(replica.op_id_record(b"op-7").unwrap(), None);
     append(&replica, "op-new", vec![put("k-new", b"v")]).unwrap();
     drop(replica);
-    engine.abandon_import(fs.clone(), &dst, IDENTITY).unwrap();
+    engine
+        .abandon_import(fs.clone(), &dst, IDENTITY, 0)
+        .unwrap();
     let replica = engine
         .open_shard(fs, &dst, IDENTITY, h.clock.clone())
         .unwrap();
@@ -684,12 +688,85 @@ fn an_import_rejected_once_finished_leaves_a_directory_where_a_shard_opens_empty
     let replica = open().unwrap();
     assert!(replica.get(b"k7").unwrap().is_some());
     drop(replica);
-    engine.reject_import(fs.clone(), &dst, IDENTITY).unwrap();
+    engine.reject_import(fs.clone(), &dst, IDENTITY, 0).unwrap();
     assert!(!thoth_engine::log::importing(&*fs, &dst).unwrap());
     assert_eq!(files_under(&dst), Vec::<std::path::PathBuf>::new());
     let replica = open().unwrap();
     assert_eq!(replica.get(b"k7").unwrap(), None);
     assert_eq!(replica.op_id_record(b"op-7").unwrap(), None);
+}
+
+/// Two Replica generations of one replicated Shard are open at once in one Engine, each on
+/// keyspaces of its own, generation 0's named as every Shard's (INVARIANTS RS7): a Shard snapshot
+/// installs beside the generation its Replica serves. A generation's close hook runs once its
+/// last handle went and removes it whole, the other untouched; a drop removes every
+/// generation's keyspaces.
+#[test]
+fn two_replica_generations_are_open_at_once_and_each_is_removed_apart() {
+    let h = harness();
+    let fs: Arc<dyn Fs> = Arc::new(thoth_engine::fs::RealFs);
+    let db = h.root.with_file_name("directories");
+    let engine = Engine::open(&db, h.config.clone()).unwrap();
+    let open = |root: &Path, g| {
+        engine.open_replica_generation(fs.clone(), root, (IDENTITY, g), h.clock.clone())
+    };
+    let src = open(&h.root, 0).unwrap();
+    let retention = 3_600_000;
+    let prepared = src.prepare_replicated(b"op-1".to_vec(), vec![put("k", b"v")], 1, retention);
+    let committed = thoth_engine::log::CommittedBatch {
+        entry: thoth_format::EntryId {
+            primary_term: 1,
+            index: 1,
+        },
+        proposed_at_ms: 1,
+        op_id_retention_ms: retention,
+        batch: prepared.unwrap().0,
+    };
+    block_on(src.apply_committed(committed)).unwrap();
+    src.publish(Default::default()).unwrap();
+    let export = src.export(MOVE).unwrap();
+    let m = export.manifest().clone();
+    let gen1 = h.root.join("gen-1");
+    // Refused before: the identity was open.
+    let mut import =
+        (engine.import_generation(fs.clone(), &gen1, m.clone(), export.through(), 1)).unwrap();
+    copy_files(&h.root, &m, &gen1);
+    for d in Directory::ALL {
+        import.load_directory(d, export.scan(d, None)).unwrap();
+    }
+    import
+        .finish(frames(&src, &export).into_iter().map(Ok))
+        .unwrap();
+    drop(export);
+    let copy = open(&gen1, 1).unwrap();
+    assert_eq!((src.generation(), copy.generation()), (0, 1));
+    assert_eq!(copy.get(b"k").unwrap(), src.get(b"k").unwrap());
+    assert!(matches!(open(&gen1, 1), Err(LogError::AlreadyOpen(_))));
+    assert!(matches!(
+        engine.remove_generation(IDENTITY, 1),
+        Err(LogError::AlreadyOpen(_))
+    ));
+    // Its close hook runs once it has released the identity: its generation is removed whole.
+    let (removed, e) = (Arc::new(Mutex::new(None)), engine.clone());
+    let r = Arc::clone(&removed);
+    copy.on_close(move || *r.lock().unwrap() = Some(e.remove_generation(IDENTITY, 1).is_ok()));
+    drop(copy);
+    assert_eq!(*removed.lock().unwrap(), Some(true));
+    assert!(src.get(b"k").unwrap().is_some(), "generation 0 untouched");
+    // Opened again where its keyspaces went, generation 1 holds nothing.
+    std::fs::remove_dir_all(&gen1).unwrap();
+    let empty = open(&gen1, 1).unwrap();
+    assert_eq!(empty.get(b"k").unwrap(), None);
+    drop(empty);
+    drop(src);
+    engine.remove_shard_keyspaces(IDENTITY).unwrap();
+    drop(engine);
+    let db = fjall::Database::builder(&db).open().unwrap();
+    let names: Vec<String> = (db.list_keyspace_names().iter())
+        .map(|n| n.to_string())
+        .collect();
+    let held = |name: &String| name.contains(".7.c011.3");
+    assert!(!names.iter().any(held), "{names:?}");
 }
 
 /// A Replica retired from an Engine (`Engine::retire_shard_keyspaces`) opens there again only

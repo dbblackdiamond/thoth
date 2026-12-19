@@ -1045,17 +1045,18 @@ impl Shard {
     }
 
     /// `replicated`: the Shard has a Replication group, and takes Batches only as its committed
-    /// entries ([`Shard::apply_committed`]).
+    /// entries ([`Shard::apply_committed`]). `generation`: its Replica generation, whose
+    /// keyspaces it opens (0 but for a Shard snapshot's install).
     fn open_in(
         engine: Arc<engine::EngineInner>,
         fs: Arc<dyn Fs>,
         root: &Path,
-        identity: ShardIdentity,
+        (identity, generation): (ShardIdentity, u64),
         clock: Arc<dyn Clock>,
         replicated: bool,
     ) -> Result<Self, LogError> {
         let config = engine.config.clone();
-        let slot = engine.register(identity)?;
+        let slot = engine.register((identity, generation))?;
         if shard_copy::importing(&*fs, root)? {
             return Err(LogError::Importing(root.to_owned()));
         }
@@ -1860,6 +1861,23 @@ impl Shard {
     /// Seq covered by the PK directory's durable runs (`pk_directory_seq`, ADR-0004).
     pub fn pk_directory_seq(&self) -> u64 {
         self.shared.pk.durable_seq()
+    }
+
+    /// Its Replica generation: 0 but for a Shard opened from a Shard snapshot's install.
+    pub fn generation(&self) -> u64 {
+        self._slot.generation
+    }
+
+    /// Runs `hook` once this Shard has closed and released its identity: its last handle dropped,
+    /// its writer and workers stopped, so its generation can be removed
+    /// ([`Engine::remove_generation`]). On the thread that drops it.
+    pub fn on_close(&self, hook: impl FnOnce() + Send + 'static) {
+        let mut hooks = self
+            ._slot
+            .on_close
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        hooks.push(Box::new(hook));
     }
 
     /// Drops this Shard's entries from the Engine's read caches, so the next reads verify the

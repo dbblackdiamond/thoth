@@ -68,14 +68,14 @@ pub(crate) fn abandon(
     engine: Arc<EngineInner>,
     fs: Arc<dyn Fs>,
     root: &Path,
-    identity: ShardIdentity,
+    at: (ShardIdentity, u64),
 ) -> Result<(), LogError> {
     let names = names(&*fs, root)?;
     if !names.iter().any(|n| n == IMPORTING) {
         return Ok(());
     }
     // Claimed with its keyspaces cleared, then let go for the open.
-    drop(engine.claim(identity, true)?);
+    drop(engine.claim(at, true)?);
     for name in names.iter().filter(|n| *n != IMPORTING) {
         remove_files(&*fs, &root.join(name))?;
     }
@@ -91,11 +91,11 @@ pub(crate) fn reject(
     engine: Arc<EngineInner>,
     fs: Arc<dyn Fs>,
     root: &Path,
-    identity: ShardIdentity,
+    at: (ShardIdentity, u64),
 ) -> Result<(), LogError> {
     drop(fs.create(&root.join(IMPORTING))?);
     fs.sync_dir(root)?;
-    abandon(engine, fs, root, identity)
+    abandon(engine, fs, root, at)
 }
 
 /// Removes `path`, a file, or every file under it, keeping the directories, which the next
@@ -247,14 +247,15 @@ pub struct ShardImport {
 
 impl ShardImport {
     /// Marks `root`, which must hold no Shard, an import that did not finish, or what the removal
-    /// of a Replica retired from `engine` left, and claims `manifest`'s Shard in `engine` with
-    /// empty keyspaces created with a Shard's options, lifting the retired mark.
+    /// of a Replica retired from `engine` left, and claims `manifest`'s Shard in `engine`, in
+    /// Replica generation `generation`, with empty keyspaces created with a Shard's options,
+    /// lifting the retired mark.
     pub(crate) fn begin(
         engine: Arc<EngineInner>,
         fs: Arc<dyn Fs>,
         root: &Path,
-        manifest: Manifest,
-        through: u64,
+        (manifest, through): (Manifest, u64),
+        generation: u64,
     ) -> Result<Self, LogError> {
         let refuse = |path: &Path, reason: String| LogError::Inconsistent {
             path: path.to_owned(),
@@ -283,7 +284,7 @@ impl ShardImport {
         }
         // An unfinished import's keyspaces are removed, and a retired Replica's; any others are
         // not this import's.
-        let slot = engine.claim(identity, marked || retired)?;
+        let slot = engine.claim((identity, generation), marked || retired)?;
         if !marked {
             for d in Directory::ALL {
                 let ks = slot.keyspaces.of(d);
