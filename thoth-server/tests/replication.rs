@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::vector::kmeans::Rng;
-use thoth_server::catalog::{Catalog, CodebookVersion, Collection};
+use thoth_server::catalog::{Catalog, CodebookVersion, Collection, CollectionState};
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator, Stop};
 use thoth_server::shard_ops::Clauses;
@@ -2814,6 +2814,73 @@ fn files_under(dir: &Path) -> u64 {
         };
     }
     files
+}
+
+/// The top-level variant of `request` if it is a Catalog message, as `"Append"` or `"Change"`.
+fn catalog_message(request: &[u8]) -> Option<String> {
+    let Ok(ciborium::Value::Map(message)) = ciborium::from_reader(request) else {
+        return None;
+    };
+    let name = message.first()?.0.as_text()?;
+    (name != "ShardGroup").then(|| name.to_owned())
+}
+
+/// A drop sent again through a Node whose Catalog has not applied the first yet, as a client
+/// sends it once the first went unanswered, is refused by the Catalog the Leader holds: it
+/// answers 404 as the name is no longer active, as on a Node that applied the first drop.
+#[test]
+fn a_drop_sent_again_through_a_node_yet_to_apply_the_first_answers_not_found() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // The first Node leads the Catalog, the others joined to it.
+    let nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    create(&nodes[0], &decl("dropped", 1, 3));
+    same(&nodes);
+    // The third Node hears no Catalog append until it proposes a change itself.
+    let held = Arc::new(AtomicBool::new(true));
+    let kept = Arc::clone(&held);
+    let third = wrap(&network, nodes[2].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let append = catalog_message(&request).as_deref() == Some("Append");
+            match append && kept.load(Ordering::SeqCst) {
+                true => Box::pin(std::future::pending()),
+                false => handler(request),
+            }
+        })
+    });
+    let released = Arc::clone(&held);
+    let first = wrap(&network, nodes[0].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if catalog_message(&request).as_deref() == Some("Change") {
+                released.store(false, Ordering::SeqCst);
+            }
+            handler(request)
+        })
+    });
+    drop_through(&nodes[0], "dropped");
+    let active = nodes[2]
+        .coordinator
+        .catalog()
+        .collection(1, "dropped")
+        .cloned();
+    assert_eq!(
+        active.map(|c| c.state),
+        Some(CollectionState::Active),
+        "the third Node applied the drop"
+    );
+    let path = format!("{COLLECTIONS}/dropped");
+    let (status, again) = runtime().block_on(call(&nodes[2].api, "DELETE", &path, ""));
+    assert_eq!(status, StatusCode::NOT_FOUND, "{again}");
+    assert!(
+        again.to_string().contains("no Collection `dropped`"),
+        "{again}"
+    );
+    restore(&network, nodes[2].id(), third);
+    restore(&network, nodes[0].id(), first);
+    until_gone(&nodes.iter().collect::<Vec<_>>());
+    for node in nodes {
+        stop(node);
+    }
 }
 
 #[test]

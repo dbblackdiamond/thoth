@@ -74,8 +74,15 @@ impl Coordinator {
             .filter(|c| c.state == CollectionState::Active)
             .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?
             .clone();
-        // The drop is committed by this write and cannot be cancelled from here on.
-        dropping.version = self.commit(Change::Drop(dropping.id))?;
+        // The drop is committed by this write and cannot be cancelled from here on. Refused, the
+        // Collection is no longer active in the Leader's Catalog: an earlier drop committed, which
+        // this Node has yet to apply, as when a client sends one again after it went unanswered.
+        dropping.version = match self.catalog.commit(Change::Drop(dropping.id)) {
+            Err(CatalogError::Refused(_)) => {
+                return Err(ApiError::NotFound(format!("no Collection `{name}`")))
+            }
+            committed => committed.map_err(super::catalog_error)?,
+        };
         dropping.state = CollectionState::Dropping;
         tracing::info!(collection = %dropping.name, collection_id = %dropping.id, version = dropping.version, "Collection dropping");
         Ok(dropping)

@@ -501,6 +501,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// The answer to a Catalog change that failed: unavailable without a quorum, internal else.
+fn catalog_error(e: CatalogError) -> ApiError {
+    match e {
+        CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
+        e => ApiError::Internal(format!("committing the catalog: {e}")),
+    }
+}
+
 impl CollectionDecl {
     fn validate(&self, max_shards: u32) -> Result<(), ApiError> {
         let refuse = |why: String| Err(ApiError::InvalidRequest(why));
@@ -1466,10 +1474,7 @@ impl Coordinator {
 
     /// Commits a Catalog change; returns the version it made.
     fn commit(&self, change: Change) -> Result<u64, ApiError> {
-        self.catalog.commit(change).map_err(|e| match e {
-            CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
-            e => ApiError::Internal(format!("committing the catalog: {e}")),
-        })
+        self.catalog.commit(change).map_err(catalog_error)
     }
 
     /// Commits a change to Collection `id`; returns the Collection as applied, with the field
