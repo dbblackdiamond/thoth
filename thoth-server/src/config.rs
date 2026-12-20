@@ -144,6 +144,11 @@ pub struct ServerConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub replication_retention: Option<(u64, u64)>,
+    /// Tests only: the bytes a chunk of a Shard snapshot carries, at least, where a chunk carries
+    /// 1 MiB, so a small Shard's snapshot crosses the Node transport in many.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub snapshot_chunk_bytes: Option<usize>,
 }
 
 /// `server.raise_cluster_level`.
@@ -197,6 +202,7 @@ impl Default for ServerConfig {
             shard_ops_through_transport: false,
             release: None,
             replication_retention: None,
+            snapshot_chunk_bytes: None,
         }
     }
 }

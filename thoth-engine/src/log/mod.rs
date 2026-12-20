@@ -2359,8 +2359,11 @@ impl Drop for Shard {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        for gauge in &self.shard_gauges {
-            gauge.set(0.0);
+        // Another Replica generation of the Shard open sets them now (INVARIANTS.md RS7).
+        if !self._slot.others_open() {
+            for gauge in &self.shard_gauges {
+                gauge.set(0.0);
+            }
         }
         // A Deriver may still hold the shared state: once this returns the Shard can be
         // reopened, so its old store must never publish or collect again.

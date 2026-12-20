@@ -254,15 +254,21 @@ pub struct Options {
     pub op_id_retention: Duration,
     /// The clock a proposed Batch's time is read from.
     pub clock: Arc<dyn Clock>,
-    /// What its Node does once the Replica serves a new Replica generation, if anything.
+    /// What its Node puts over each Replica generation the Replica installs, if anything.
     pub published: Option<Published>,
 }
 
-/// What a Replica's Node does once the Replica serves a new Replica generation, given its Shard:
-/// puts its own live handles over it (a Server's `ShardHost`), so none reads the generation
-/// switched from but a request that held it already (RS7). On a blocking thread, before the
-/// install is answered.
-pub type Published = Arc<dyn Fn(&Arc<Shard>) -> io::Result<()> + Send + Sync>;
+/// What a Replica's Node puts over each Replica generation its Replica imports, given its Shard:
+/// its own live handles (a Server's `ShardHost`), made at the transport before the generation is
+/// selected, so handles that cannot be made refuse the transfer, the generation served kept; and
+/// the [`Publish`] that puts them in place once the generation is selected, so none reads the
+/// generation switched from but a request that held it already (RS7). On a blocking thread.
+pub type Published = Arc<dyn Fn(&Arc<Shard>) -> io::Result<Publish> + Send + Sync>;
+
+/// Puts a Node's handles over a Replica generation in place of those over the generation
+/// switched from ([`Published`]): it cannot fail. Run on a blocking thread, before the install
+/// is answered.
+pub type Publish = Box<dyn FnOnce() + Send>;
 
 /// A write that the Shard's Replication group committed and its Primary Replica applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,7 +545,8 @@ impl Replica {
             io::Result::Ok((*opens, selected, kept, held))
         });
         let (opens, selected, kept, held) = opened.await?;
-        let generations = Arc::new(Generations::of(lock, opens, selected, &kept));
+        let generations = Generations::of((lock, opens), selected, &kept, blocking);
+        let generations = Arc::new(generations);
         if let Some(shard) = shard.or_else(|| held.map(Arc::new)) {
             snapshot::release_pins(&shard)?;
             snapshot::release_on_close(&shard, &placement, &generations);
@@ -549,6 +556,7 @@ impl Replica {
             placement: Arc::clone(&placement),
             generations,
             blocking,
+            published,
         };
         // Purged only through what a power cut reopens from (RS4, spec/recovery): without a
         // Shard, not at all.
@@ -561,7 +569,6 @@ impl Replica {
         let machine = StateMachine {
             shard: Arc::clone(&slot),
             target: target.clone(),
-            published,
             serving: Arc::clone(&serving),
             blocking,
             wal: wal.clone(),
@@ -999,10 +1006,8 @@ fn unrecoverable(why: String) -> io::Error {
 /// carries a Batch in the group's order (RS1, RS2), and where it keeps it.
 pub struct StateMachine {
     shard: Slot,
-    /// Where its Replica generations are kept, and which it runs.
+    /// Where its Replica generations are kept, which it runs, and what its Node puts over one.
     target: Target,
-    /// What its Node does once it serves a new generation.
-    published: Option<Published>,
     /// Set once openraft has started: it asks for the current snapshot twice as it starts, where
     /// none is captured.
     serving: Arc<AtomicBool>,
@@ -1645,19 +1650,19 @@ impl RaftStateMachine<Types> for StateMachine {
     }
 
     /// Installs a Shard snapshot received, which the receiving end imported into a new Replica
-    /// generation and opened at the snapshot's Replication checkpoint
-    /// ([`crate::snapshot::Receiver::finish`]), in place of the generation the Replica serves
-    /// (RS7): its durable selection record names the new generation, the Replica then serves
-    /// from it, and its Node puts its own handles over it ([`Published`]); the generation
-    /// switched from is removed once its last handle goes. The Replication WAL is then purged
-    /// through the snapshot's entry, the Shard's durable Replication checkpoint (RS6). Returns
-    /// only with the Shard served at the snapshot's entry and Membership, which openraft then
-    /// takes as applied. A record that does not write fails on a disk, which stops the Node: it
-    /// reopens on the generation its record names.
+    /// generation and opened at the snapshot's Replication checkpoint, its Node's handles over
+    /// it made ([`crate::snapshot::Receiver::finish`]), in place of the generation the Replica
+    /// serves (RS7): its durable selection record names the new generation, the Replica then
+    /// serves from it, and its Node's handles over it are put in place ([`Publish`]), which
+    /// cannot fail; the generation switched from is removed once its last handle goes. The
+    /// Replication WAL is then purged through the snapshot's entry, the Shard's durable
+    /// Replication checkpoint (RS6). Returns only with the Shard served at the snapshot's entry
+    /// and Membership, which openraft then takes as applied. A record that does not write fails
+    /// on a disk, which stops the Node: it reopens on the generation its record names.
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMetaOf<Types>,
-        snapshot: ShardSnapshot,
+        mut snapshot: ShardSnapshot,
     ) -> io::Result<()> {
         let failed = |e| self.snapshot_failed("installing a Shard snapshot", e);
         let shard = Arc::clone(snapshot.imported().map_err(failed)?);
@@ -1679,11 +1684,8 @@ impl RaftStateMachine<Types> for StateMachine {
             seq: checkpoint.seq,
         };
         let switched = self.shard.set(Arc::clone(&shard));
-        if let Some(published) = self.published.clone() {
-            let shard = Arc::clone(&shard);
-            on_disk(self.blocking, move || published(&shard))
-                .await
-                .map_err(failed)?;
+        if let Some(publish) = snapshot.publish() {
+            on_disk(self.blocking, publish).await;
         }
         let published = self.target.placement.fs.crash_point("install.published");
         published.map_err(|e| failed(io::Error::other(e)))?;

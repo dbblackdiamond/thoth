@@ -82,6 +82,29 @@ pub trait Fs: Send + Sync {
     fn crash_point(&self, _name: &str) -> Result<(), FsError> {
         Ok(())
     }
+    /// The bytes free to write on the filesystem holding `path`, or its nearest existing
+    /// ancestor ([`available_at`]). A wrapping filesystem passes it on.
+    fn available(&self, path: &Path) -> Result<u64, FsError> {
+        available_at(path)
+    }
+}
+
+/// The bytes free to an unprivileged writer on the filesystem holding `path`, or its nearest
+/// existing ancestor (`statvfs`).
+pub fn available_at(path: &Path) -> Result<u64, FsError> {
+    use std::os::unix::ffi::OsStrExt;
+    let at = path
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or(Path::new("/"));
+    let at = std::ffi::CString::new(at.as_os_str().as_bytes())
+        .map_err(|e| FsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+    // SAFETY: `at` is a NUL-terminated path and `stat` a `statvfs` the call fills.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(at.as_ptr(), &mut stat) } != 0 {
+        return Err(FsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
 pub trait FsFile: Send + Sync {

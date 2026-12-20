@@ -563,6 +563,10 @@ impl Fs for FaultFs {
         }
         Ok(())
     }
+
+    fn available(&self, path: &Path) -> Result<u64, FsError> {
+        self.inner.available(path)
+    }
 }
 
 struct FaultFile {

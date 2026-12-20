@@ -11,10 +11,11 @@ mod harness;
 use harness::*;
 use openraft::storage::RaftLogStorage;
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thoth_engine::fs::{Fs, RealFs};
+use thoth_engine::log::Shard;
 use thoth_replication::group::{self, NodeId};
 use thoth_replication::snapshot::{Receiver, PIN_HOLDER};
 
@@ -457,7 +458,10 @@ fn a_data_replica_cut_off_power_at_each_step_of_an_install_over_its_state_reopen
             assert!(selected.is_some(), "{step}");
             assert_eq!(held, BTreeSet::from_iter(selected), "{step}");
             assert_eq!(serving, selected, "{step}");
-            let durable = ["selection.dir_synced", "install.published"].contains(&step);
+            // Selected: its Applied position the snapshot's entry, past its Replication WAL's last
+            // where the cut came before the purge, which openraft takes.
+            let durable = ["selection.dir_synced", "install.published"].contains(&step)
+                || step == "generation.keyspaces_removed";
             if durable {
                 assert_eq!(selected, Some(1), "{step}");
             }
@@ -478,6 +482,118 @@ fn a_data_replica_cut_off_power_at_each_step_of_an_install_over_its_state_reopen
     }
 }
 
+/// A Data Replica cut off power inside an install's import, then again inside its reopen's
+/// removal of the generation imported (`Placement::clean`), its keyspaces gone and its files
+/// left: it reopens on generation 0 alone, and installs the Shard snapshot sent again (RS7).
+#[test]
+fn a_data_replica_cut_off_power_again_inside_its_reopen_s_removal_of_an_import_reopens_on_one_generation(
+) {
+    run(async {
+        let setup = Setup {
+            power: true,
+            ..Setup::paused(45)
+        };
+        let (mut g, d, q, acked) = behind_the_purge(setup).await;
+        g.net.plan_transfers([Transfer::Held(0)]);
+        g.start_member(d).await;
+        until_held(&g).await;
+        let power = Arc::clone(g.members[&d].power.as_ref().unwrap());
+        power.arm_crash_point("import.files_synced");
+        g.net.release();
+        while !power.crashed() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        g.arm_at_reopen(d, "generation.keyspaces_removed");
+        let reopened = g.power_cut(d, false).await;
+        assert!(
+            reopened.is_err(),
+            "its reopen's removal of the import not cut"
+        );
+        g.net.release();
+        g.power_cut(d, false).await.unwrap();
+        assert_eq!(g.generations(d), (Some(0), BTreeSet::from([0]), Some(0)));
+        until_serving(&g, d, 1).await;
+        g.wait_all_applied(q).await;
+        assert_eq!(g.generations(d), (Some(1), BTreeSet::from([1]), Some(1)));
+        assert_eq!(records(&g.shard(d)), records(&g.shard(q)));
+        assert_eq!(read(&g, d, &keys(&acked)), read(&g, q, &keys(&acked)));
+    });
+}
+
+/// A Replica cut off power at each step of its durable selection record's first write, at its
+/// first start, before its Raft starts: it voted for nothing yet, so it reopens as one that never
+/// ran here, its Replication WAL holding the segment made before the record, writes the record
+/// again, and its group forms and commits through it, on generation 0 (RS7).
+#[test]
+fn a_replica_cut_off_power_at_its_selection_record_s_first_write_starts_again_as_one_that_never_ran(
+) {
+    for (i, step) in FIRST_SELECTION_STEPS.into_iter().enumerate() {
+        run(async {
+            let setup = Setup {
+                power: true,
+                ..Setup::paused(50 + i as u64)
+            };
+            let net = Net::new(setup.seed);
+            let mut g = Group::open(setup, net, 0, None);
+            let power = Arc::clone(g.members[&1].power.as_ref().unwrap());
+            power.arm_crash_point(step);
+            assert!(g.try_start_member(1).await.is_err(), "{step} not reached");
+            g.power_cut(1, false).await.unwrap();
+            for id in [2, 3] {
+                g.start_member(id).await;
+            }
+            g.initialize().await;
+            let p = g.wait_primary(None).await;
+            let acked = write_all(&g, p, "first", 10).await;
+            g.wait_all_applied(1).await;
+            assert_eq!(
+                read(&g, 1, &keys(&acked)),
+                read(&g, p, &keys(&acked)),
+                "{step}"
+            );
+            assert_eq!(g.generations(1), (Some(0), BTreeSet::from([0]), Some(0)));
+        });
+    }
+}
+
+/// Data Replica `d`, started behind the purge, its transfers refused at the transport for `why`:
+/// two of them, while it serves the generation its selection record names, 0, alone, its Raft
+/// running; once `cleared` lifts the cause, the Shard snapshot sent again installs, and `d` ends
+/// on that generation alone, record for record with `q`, reading every write in `acked` alike.
+async fn refused_until_cleared(
+    g: &mut Group,
+    (d, q): (NodeId, NodeId),
+    acked: &[(String, (u64, u64))],
+    why: &str,
+    cleared: impl FnOnce(&Group),
+) {
+    g.start_member(d).await;
+    for _ in 0..600 {
+        if g.net.refused.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let refused = g.net.refused.lock().unwrap().clone();
+    assert!(refused.len() >= 2, "{refused:?}");
+    assert!(refused.iter().all(|r| r.contains(why)), "{refused:?}");
+    assert_eq!(g.generations(d), (Some(0), BTreeSet::from([0]), Some(0)));
+    assert!(g.metrics(d).running_state.is_ok(), "its Raft stopped");
+    cleared(g);
+    for _ in 0..1_200 {
+        if g.generations(d).2 > Some(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (selected, held, serving) = g.generations(d);
+    assert!(serving > Some(0), "{:?}", g.net.refused.lock().unwrap());
+    assert_eq!((selected, held), (serving, BTreeSet::from_iter(serving)));
+    g.wait_all_applied(q).await;
+    assert_eq!(records(&g.shard(d)), records(&g.shard(q)));
+    assert_eq!(read(g, d, &keys(acked)), read(g, q, &keys(acked)));
+}
+
 /// A Data Replica behind the purge whose disk has no room for a transfer's staged file, then one
 /// with no room for its import's files: each transfer is refused at the transport, again and
 /// again, while the Replica serves the generation its selection record names, 0, alone, its Raft
@@ -494,36 +610,83 @@ fn a_data_replica_out_of_space_to_stage_or_import_a_shard_snapshot_keeps_its_gen
         run(async {
             let (mut g, d, q, acked) = behind_the_purge(Setup::paused(seed)).await;
             *g.members[&d].engine_fs.full.lock().unwrap() = Some(full);
-            g.start_member(d).await;
-            for _ in 0..600 {
-                if g.net.refused.lock().unwrap().len() >= 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            let refused = g.net.refused.lock().unwrap().clone();
-            assert!(refused.len() >= 2, "{refused:?}");
-            assert!(
-                refused.iter().all(|r| r.contains("os error 28")),
-                "{refused:?}"
-            );
-            assert_eq!(g.generations(d), (Some(0), BTreeSet::from([0]), Some(0)));
-            assert!(g.metrics(d).running_state.is_ok(), "its Raft stopped");
-            *g.members[&d].engine_fs.full.lock().unwrap() = None;
-            for _ in 0..1_200 {
-                if g.generations(d).2 > Some(0) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            let (selected, held, serving) = g.generations(d);
-            assert!(serving > Some(0), "{:?}", g.net.refused.lock().unwrap());
-            assert_eq!((selected, held), (serving, BTreeSet::from_iter(serving)));
-            g.wait_all_applied(q).await;
-            assert_eq!(records(&g.shard(d)), records(&g.shard(q)));
-            assert_eq!(read(&g, d, &keys(&acked)), read(&g, q, &keys(&acked)));
+            let cleared = |g: &Group| *g.members[&d].engine_fs.full.lock().unwrap() = None;
+            refused_until_cleared(&mut g, (d, q), &acked, "os error 28", cleared).await;
         });
     }
+}
+
+/// A Data Replica behind the purge whose disk has too little free for a transfer to be staged,
+/// then too little for it to be imported, beside a margin: each transfer is refused at the
+/// transport before it writes there, so a near-full disk defers the install rather than fill,
+/// the Replica serving generation 0 alone, its Raft running; once there is room, it installs.
+#[test]
+fn a_data_replica_short_of_room_to_stage_or_import_a_shard_snapshot_refuses_it_before_writing_and_installs_once_there_is_room(
+) {
+    let staging: Full = |p| !p.ends_with("shard");
+    let import: Full = |p| p.ends_with("shard");
+    for (seed, at) in [(15, staging), (16, import)] {
+        run(async {
+            let (mut g, d, q, acked) = behind_the_purge(Setup::paused(seed)).await;
+            *g.members[&d].engine_fs.available.lock().unwrap() = Some((at, 1 << 20));
+            let room = |g: &Group| *g.members[&d].engine_fs.available.lock().unwrap() = None;
+            let why = "refused until there is room";
+            refused_until_cleared(&mut g, (d, q), &acked, why, room).await;
+        });
+    }
+}
+
+/// A Data Replica behind the purge whose Node cannot make its handles over the generation a
+/// Shard snapshot imported refuses the transfer at the transport, before the generation is
+/// selected: generation 0 alone, selected and served, its Raft running; once its Node can, the
+/// install selects the generation, and only then puts the handles in place, which cannot fail.
+#[test]
+fn a_data_replica_whose_node_cannot_make_its_handles_over_an_import_refuses_the_transfer_before_selecting_it(
+) {
+    run(async {
+        let refusing = Arc::new(AtomicBool::new(true));
+        let record: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
+        // Each handle made and put in place: its generation, and the one the record names then.
+        let made: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
+        let put: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
+        let selected = {
+            let record = Arc::clone(&record);
+            move || {
+                let record = record.lock().unwrap().clone().expect("the record's path");
+                let bytes = std::fs::read(record).unwrap();
+                u64::from_le_bytes(bytes[..8].try_into().unwrap())
+            }
+        };
+        let published: group::Published = {
+            let (refusing, made, put) =
+                (Arc::clone(&refusing), Arc::clone(&made), Arc::clone(&put));
+            Arc::new(
+                move |shard: &Arc<Shard>| -> std::io::Result<group::Publish> {
+                    if refusing.load(Ordering::SeqCst) {
+                        return Err(std::io::Error::other("no handles in this test"));
+                    }
+                    let generation = shard.generation();
+                    made.lock().unwrap().push((generation, selected()));
+                    let (put, selected) = (Arc::clone(&put), selected.clone());
+                    Ok(Box::new(move || {
+                        put.lock().unwrap().push((generation, selected()))
+                    }))
+                },
+            )
+        };
+        let setup = Setup {
+            published: Some(published),
+            ..Setup::paused(17)
+        };
+        let (mut g, d, q, acked) = behind_the_purge(setup).await;
+        *record.lock().unwrap() = Some(g.members[&d].root().join("replicas").join("shard"));
+        let cleared = |_: &Group| refusing.store(false, Ordering::SeqCst);
+        let why = "no handles in this test";
+        refused_until_cleared(&mut g, (d, q), &acked, why, cleared).await;
+        let generation = g.generations(d).2.unwrap();
+        assert_eq!(*made.lock().unwrap(), [(generation, 0)]);
+        assert_eq!(*put.lock().unwrap(), [(generation, generation)]);
+    });
 }
 
 /// A Data Replica stopped while 2,100 entries commit, past the 1,000 a retention of 1,000

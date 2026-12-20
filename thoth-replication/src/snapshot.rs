@@ -37,7 +37,7 @@
 //! directory, and serves from it. A generation not selected, the one switched from or an import
 //! never installed, is removed once its last handle goes (`Shard::on_close`), or as the Replica
 //! opens next.
-use crate::group::Types;
+use crate::group::{Publish, Published, Types};
 use openraft::type_config::alias::SnapshotMetaOf;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -143,6 +143,31 @@ fn remove_tree(fs: &dyn Fs, path: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// What a Node keeps free beside the bytes of a Shard snapshot it stages or imports, past an
+/// eighth of them.
+const ROOM_MARGIN: u64 = 64 << 20;
+
+/// Whether the filesystem holding `at` has room for `bytes` of a Shard snapshot, an eighth more
+/// and [`ROOM_MARGIN`]: refused otherwise, as a transfer refused, which openraft sends again, so
+/// a near-full disk defers the install rather than fill. The Engine's database is shared by
+/// every Shard of the Node and stops taking writes for good at a write it has no room for
+/// (fjall poisons it): what this leaves is a disk that fills meanwhile.
+fn room(fs: &dyn Fs, at: &Path, bytes: u64) -> io::Result<()> {
+    let need = bytes + bytes / 8 + ROOM_MARGIN;
+    let free = fs.available(at).map_err(io)?;
+    if free < need {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "{free} bytes free at {}, where a Shard snapshot of {bytes} bytes needs {need}: \
+                 refused until there is room",
+                at.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A selection record's bytes: the generation, u64 LE, then the CRC32C of those 8 bytes.
@@ -280,6 +305,8 @@ impl Placement {
             removed => removed.map_err(log)?,
         }
         let fs = &*self.fs;
+        // Its keyspaces gone, its files left: the next open removes them (`clean`).
+        fs.crash_point("generation.keyspaces_removed").map_err(io)?;
         if generation > 0 {
             remove_tree(fs, &self.root_of(generation))?;
         } else {
@@ -343,8 +370,8 @@ pub(crate) fn hold(lock: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
 
 /// A Replica's generations as it runs (RS7): the one its durable selection record names, one it
 /// is selecting, kept whatever its record's outcome until the Replica opens next, and the number
-/// the next import takes; and its Shard's lock ([`Placement::lock`]), with the count of opens
-/// it was opened at.
+/// the next import takes; its Shard's lock ([`Placement::lock`]), with the count of opens it was
+/// opened at; and whether every wait on a disk blocks the thread (`Syncer::blocking`).
 #[derive(Debug)]
 pub(crate) struct Generations {
     pub selected: AtomicU64,
@@ -352,11 +379,17 @@ pub(crate) struct Generations {
     pub next: AtomicU64,
     pub lock: Arc<Mutex<u64>>,
     pub opened: u64,
+    pub blocking: bool,
 }
 
 impl Generations {
     /// Of a Replica opened as the `opened`th, selecting `selected`, with `held` on disk.
-    pub fn of(lock: Arc<Mutex<u64>>, opened: u64, selected: u64, held: &BTreeSet<u64>) -> Self {
+    pub fn of(
+        (lock, opened): (Arc<Mutex<u64>>, u64),
+        selected: u64,
+        held: &BTreeSet<u64>,
+        blocking: bool,
+    ) -> Self {
         let last = held.last().copied().unwrap_or(0).max(selected);
         Self {
             selected: AtomicU64::new(selected),
@@ -364,6 +397,7 @@ impl Generations {
             next: AtomicU64::new(last + 1),
             lock,
             opened,
+            blocking,
         }
     }
 
@@ -375,7 +409,10 @@ impl Generations {
 
 /// Has `shard`, generation `generation` of `placement`, removed once it closes unless
 /// `generations` keeps it: the generation switched from, once its last reader, builder, transfer
-/// and database handle went, and an import never installed (RS7).
+/// and database handle went, and an import never installed (RS7). Off the runtime's threads,
+/// whichever drops its last handle: the removal waits for the Shard's lock, which an import holds
+/// throughout, and syncs directories. Not once the Replica opened again: its open removed it, or
+/// removes it at the next.
 pub(crate) fn release_on_close(
     shard: &Shard,
     placement: &Arc<Placement>,
@@ -387,13 +424,30 @@ pub(crate) fn release_on_close(
         if generations.kept(generation) {
             return;
         }
-        let _held = hold(&generations.lock);
-        // Not fatal: what is left is removed as the Replica opens next.
-        match placement.remove_generation(generation) {
-            Ok(_) => tracing::info!(generation, "Replica generation released"),
-            Err(error) => tracing::warn!(%error, generation, "Replica generation not released"),
-        }
+        off_runtime(generations.blocking, move || {
+            let opens = hold(&generations.lock);
+            if *opens != generations.opened {
+                return;
+            }
+            // Not fatal: what is left is removed as the Replica opens next.
+            match placement.remove_generation(generation) {
+                Ok(_) => tracing::info!(generation, "Replica generation released"),
+                Err(error) => {
+                    tracing::warn!(%error, generation, "Replica generation not released")
+                }
+            }
+        });
     });
+}
+
+/// Runs `f`, which waits on a disk, a lock or a thread, off the runtime's threads, whichever
+/// thread drops what holds it; inline off any runtime, or where every wait on a disk blocks the
+/// thread (`Syncer::blocking`), a seed's harness on one.
+fn off_runtime(blocking: bool, f: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if !blocking => drop(runtime.spawn_blocking(f)),
+        _ => f(),
+    }
 }
 
 /// One record of `kind` holding `payload`.
@@ -583,8 +637,9 @@ enum Inner {
     /// Captured on this Replica.
     Captured(Box<Captured>),
     /// Received whole and checked, imported into a Replica generation of its own and opened
-    /// there at its Replication checkpoint: what the state machine's install selects.
-    Imported(Arc<Shard>),
+    /// there at its Replication checkpoint, with its Node's handles over it made: what the state
+    /// machine's install selects.
+    Imported(Arc<Shard>, Prepared),
 }
 
 /// The entries of the Shard snapshots a Replica captured and has not dropped, by their pins'
@@ -630,11 +685,23 @@ impl Drop for Captured {
                 tracing::warn!(%error, holder, "Shard snapshot: its pin not released");
             }
         };
-        // It publishes a manifest and syncs it: off the runtime's threads, whichever task drops
-        // it, but where every wait on a disk blocks the thread, a seed's harness on one.
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) if !self.blocking => drop(runtime.spawn_blocking(release)),
-            _ => release(),
+        // It publishes a manifest and syncs it.
+        off_runtime(self.blocking, release);
+    }
+}
+
+/// A Node's handles over a Replica generation imported, made before it is selected, waiting to
+/// be put in place once it is ([`crate::group::Published`]); dropped off the runtime if never,
+/// as they stop threads of their own.
+struct Prepared {
+    publish: Option<Publish>,
+    blocking: bool,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if let Some(publish) = self.publish.take() {
+            off_runtime(self.blocking, move || drop(publish));
         }
     }
 }
@@ -751,10 +818,18 @@ impl ShardSnapshot {
     /// The Shard of a snapshot received and imported, open in its Replica generation.
     pub(crate) fn imported(&self) -> io::Result<&Arc<Shard>> {
         match &self.0 {
-            Inner::Imported(shard) => Ok(shard),
+            Inner::Imported(shard, _) => Ok(shard),
             _ => Err(io::Error::other(
                 "a Shard snapshot not received is not installed",
             )),
+        }
+    }
+
+    /// What puts its Node's handles over the generation imported in place, once.
+    pub(crate) fn publish(&mut self) -> Option<Publish> {
+        match &mut self.0 {
+            Inner::Imported(_, prepared) => prepared.publish.take(),
+            _ => None,
         }
     }
 }
@@ -903,20 +978,26 @@ pub struct Receiver {
     /// The Manifest's, once HEAD came.
     files: Option<Files>,
     /// The Replica it imports into, while it runs: a transfer holds no Engine.
-    target: Option<(
-        std::sync::Weak<Placement>,
-        std::sync::Weak<Generations>,
-        bool,
-    )>,
+    target: Option<WeakTarget>,
 }
 
-/// The Replica a transfer is imported into: where it keeps its generations, which it runs, and
-/// whether every wait on a disk blocks the thread (`Syncer::blocking`).
+/// A [`Target`] that keeps neither its Placement nor its generations alive.
+type WeakTarget = (
+    std::sync::Weak<Placement>,
+    std::sync::Weak<Generations>,
+    bool,
+    Option<Published>,
+);
+
+/// The Replica a transfer is imported into: where it keeps its generations, which it runs,
+/// whether every wait on a disk blocks the thread (`Syncer::blocking`), and what its Node puts
+/// over a generation it installs.
 #[derive(Clone)]
 pub(crate) struct Target {
     pub placement: Arc<Placement>,
     pub generations: Arc<Generations>,
     pub blocking: bool,
+    pub published: Option<Published>,
 }
 
 impl Receiver {
@@ -945,7 +1026,7 @@ impl Receiver {
     pub(crate) fn into_replica(mut self, target: &Target) -> Self {
         let (placement, generations) = (&target.placement, &target.generations);
         let weak = (Arc::downgrade(placement), Arc::downgrade(generations));
-        self.target = Some((weak.0, weak.1, target.blocking));
+        self.target = Some((weak.0, weak.1, target.blocking, target.published.clone()));
         self
     }
 
@@ -957,10 +1038,20 @@ impl Receiver {
     pub fn receive(&mut self, bytes: &[u8]) -> io::Result<()> {
         let (kind, payload) = parse(bytes)?;
         let first = self.count == 0;
+        // Staged here, then imported beside: twice what comes, before it comes.
+        let (fs, at) = (
+            &*self.staged.fs,
+            self.staged.path.parent().unwrap_or(Path::new("/")),
+        );
         match kind {
             _ if self.ended => return Err(invalid("a record past END")),
             HEAD if first => {
                 let (head, manifest) = check_head(payload)?;
+                room(
+                    fs,
+                    at,
+                    2 * manifest.packs.iter().map(|p| p.bytes).sum::<u64>(),
+                )?;
                 self.files = Some(Files::of(&manifest));
                 self.meta = Some(head.meta);
             }
@@ -968,6 +1059,7 @@ impl Receiver {
             DIRECTORY => {}
             FILE => {
                 let (len, rel) = file_of(payload)?;
+                room(fs, at, 2 * len)?;
                 self.files().begin(rel, len)?;
             }
             DATA => self.files().data(payload.len() as u64)?,
@@ -996,10 +1088,11 @@ impl Receiver {
     }
 
     /// The snapshot received, imported into a new Replica generation of the receiving Replica
-    /// and opened there at its Replication checkpoint ([`import`]), for openraft to install;
-    /// refused if the transfer stopped before END, or if the import fails, its disk full
-    /// among them: the generation is removed, and the Replica serves the one it served, with
-    /// openraft to send the snapshot again (RS7). The staged file goes either way.
+    /// and opened there at its Replication checkpoint ([`import`]), its Node's handles over it
+    /// made ([`Published`]), for openraft to install; refused if the transfer stopped before END,
+    /// if the import fails, its disk full among them, or if the handles cannot be made: the
+    /// generation is removed, and the Replica serves the one it served, with openraft to send
+    /// the snapshot again (RS7). The staged file goes either way.
     pub async fn finish(self) -> io::Result<(SnapshotMetaOf<Types>, ShardSnapshot)> {
         let Self {
             staged,
@@ -1010,13 +1103,14 @@ impl Receiver {
             target,
             ..
         } = self;
+        let bytes = file.len();
         drop(file);
         let (Some(meta), true) = (meta, ended) else {
             return Err(invalid(format!(
                 "the transfer stopped after {count} records, before END"
             )));
         };
-        let (placement, generations, blocking) =
+        let (placement, generations, blocking, published) =
             target.ok_or_else(|| io::Error::other("no Replica to import into"))?;
         let (placement, generations) = (placement.upgrade(), generations.upgrade());
         let (Some(placement), Some(generations)) = (placement, generations) else {
@@ -1026,22 +1120,33 @@ impl Receiver {
             placement,
             generations,
             blocking,
+            published,
         };
         let at = meta.clone();
         let imported = crate::group::on_disk(blocking, move || {
-            let generations = &target.generations;
+            let (generations, placement) = (&target.generations, &target.placement);
             let opens = hold(&generations.lock);
             let imported = match *opens == generations.opened {
-                true => import(&target, &*staged.fs, &staged.path, &at),
+                true => room(&*placement.fs, &placement.root, bytes)
+                    .and_then(|()| import(&target, &*staged.fs, &staged.path, &at)),
                 false => Err(io::Error::other("the receiving Replica started again")),
             };
             drop(opens);
             // Imported, or to be sent again: what was staged is not read again.
             drop(staged);
-            imported
+            let shard = imported?;
+            // Made before the generation is selected, so one not made refuses the transfer; the
+            // Shard dropped with it removes the generation (`release_on_close`).
+            let publish = match &target.published {
+                Some(made) => Some(made(&shard).inspect_err(|e| {
+                    tracing::warn!(error = %e, generation = shard.generation(), "Shard snapshot: its Node's handles over its import not made, the Replica serves the generation it served");
+                })?),
+                None => None,
+            };
+            io::Result::Ok((shard, Prepared { publish, blocking }))
         });
-        let shard = imported.await?;
-        Ok((meta, ShardSnapshot(Inner::Imported(shard))))
+        let (shard, prepared) = imported.await?;
+        Ok((meta, ShardSnapshot(Inner::Imported(shard, prepared))))
     }
 }
 
@@ -1401,5 +1506,56 @@ mod tests {
         };
         let refused = staged.next().unwrap_err().to_string();
         assert!(refused.contains("past the largest"), "{refused}");
+    }
+
+    /// A Replica generation whose last handle drops on a runtime's thread, while an import holds
+    /// its Shard's lock, is removed off that thread: the drop returns at once, and the
+    /// generation goes once the lock is released (RS7).
+    #[test]
+    fn a_generation_whose_last_handle_drops_on_the_runtime_is_removed_off_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = thoth_engine::config::EngineConfig::default();
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 2,
+            shard_id: 0,
+        };
+        let placement = Arc::new(Placement {
+            engine: Engine::open(&dir.path().join("directories"), config).unwrap(),
+            fs: Arc::new(thoth_engine::fs::RealFs),
+            root: dir.path().join("shard"),
+            identity,
+            clock: Arc::new(thoth_engine::clock::SystemClock),
+            staging: dir.path().join("snapshot.staged"),
+            record: dir.path().join("replicas").join("shard"),
+        });
+        let held = BTreeSet::from([0]);
+        let generations = Generations::of((placement.lock(), 0), 0, &held, false);
+        let generations = Arc::new(generations);
+        let shard = Arc::new(placement.open_empty(1).unwrap());
+        release_on_close(&shard, &placement, &generations);
+        assert!(placement.held().unwrap().contains(&1));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let importing = hold(&generations.lock);
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            drop(shard);
+            let _ = tx.send(());
+        });
+        let dropped = rx.recv_timeout(Duration::from_secs(5));
+        // Released before the check, or a runtime thread held on it would never stop.
+        drop(importing);
+        assert!(dropped.is_ok(), "the drop waited for the Shard's lock");
+        let removed = Instant::now();
+        while placement.held().unwrap().contains(&1) {
+            assert!(
+                removed.elapsed() < Duration::from_secs(10),
+                "generation 1 kept"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

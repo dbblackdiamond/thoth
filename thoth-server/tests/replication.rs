@@ -1661,14 +1661,13 @@ const DIMS: usize = 8;
 /// The lists of every Codebook: few, so that probing two leaves out some nearest neighbours.
 const LISTS: u32 = 8;
 
-/// [`node_config`], its Codebooks of [`LISTS`] lists, trained once the Shards hold 64 vectors,
-/// and looked at every fifth of a second.
 /// Node configurations over `dirs` whose groups snapshot every 16 entries and keep the 16
 /// before each, so a Data Replica down for a few dozen writes is behind the retained
-/// Replication WAL.
+/// Replication WAL; a Shard snapshot crosses the Node transport in chunks of 4 KiB, so many.
 fn retaining(configs: impl IntoIterator<Item = Config>) -> Vec<Config> {
     let configs = configs.into_iter().map(|mut config| {
         config.server.replication_retention = Some((16, 16));
+        config.server.snapshot_chunk_bytes = Some(4 << 10);
         config
     });
     configs.collect()
@@ -1724,6 +1723,7 @@ fn generation_on(node: &Node, identity: ShardIdentity) -> Option<u64> {
 #[test]
 fn a_data_replica_behind_the_retained_replication_wal_catches_up_through_a_shard_snapshot_over_the_node_transport(
 ) {
+    let telemetry = global_telemetry();
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let deadline = Duration::from_secs(30);
@@ -1764,7 +1764,7 @@ fn a_data_replica_behind_the_retained_replication_wal_catches_up_through_a_shard
     until(Duration::from_secs(120), "generation 1 served", || {
         generation_on(&nodes[d], identity) == Some(1)
     });
-    assert!(chunks.load(Ordering::SeqCst) >= 1);
+    assert!(chunks.load(Ordering::SeqCst) >= 3, "{chunks:?} chunks");
     let dir = dirs[d].path();
     let shard = dir
         .join("collections")
@@ -1777,6 +1777,9 @@ fn a_data_replica_behind_the_retained_replication_wal_catches_up_through_a_shard
     until(Duration::from_secs(60), "generation 0 released", || {
         !shard.join("CURRENT").exists() && !shard.join("docs").exists()
     });
+    // Its series left to the host over generation 1 by the host over generation 0's close.
+    let open = shard_open(telemetry, &c.id.to_string(), identity.shard_id);
+    assert_eq!(open, Some(1.0), "thoth_api_shard_open");
     // Hosted over generation 1: through it as the Primary Replica, every write.
     let primary = led(&nodes, identity);
     for i in 200..205 {
@@ -1818,6 +1821,194 @@ fn a_data_replica_behind_the_retained_replication_wal_catches_up_through_a_shard
     });
 }
 
+/// `request`, if it carries a chunk of a Shard snapshot, with `edit` applied to the chunk's
+/// fields.
+fn chunk_edited(
+    request: &[u8],
+    edit: impl FnOnce(&mut Vec<(ciborium::Value, ciborium::Value)>),
+) -> Option<Vec<u8>> {
+    use ciborium::Value;
+    let mut call: Value = ciborium::from_reader(request).ok()?;
+    let Value::Map(call_map) = &mut call else {
+        return None;
+    };
+    let (_, Value::Map(fields)) = call_map.first_mut()? else {
+        return None;
+    };
+    let message = fields
+        .iter_mut()
+        .find(|(k, _)| k.as_text() == Some("message"));
+    let (_, Value::Map(message)) = message? else {
+        return None;
+    };
+    let (name, Value::Map(chunk)) = message.first_mut()? else {
+        return None;
+    };
+    if name.as_text() != Some("SnapshotChunk") {
+        return None;
+    }
+    edit(chunk);
+    let mut out = Vec::new();
+    ciborium::into_writer(&call, &mut out).unwrap();
+    Some(out)
+}
+
+/// Field `key` of the chunk of a Shard snapshot `request` carries, an integer.
+fn chunk_field(request: &[u8], key: &str) -> Option<u64> {
+    let mut found = None;
+    chunk_edited(request, |chunk| {
+        let value = chunk.iter().find(|(k, _)| k.as_text() == Some(key));
+        found = value.and_then(|(_, v)| u64::try_from(v.as_integer()?).ok());
+    })?;
+    found
+}
+
+/// The chunk of a Shard snapshot `request` carries, field `key` set to `value`.
+fn chunk_with(request: &[u8], key: &str, value: ciborium::Value) -> Vec<u8> {
+    let set = |chunk: &mut Vec<(ciborium::Value, ciborium::Value)>| {
+        let field = chunk.iter_mut().find(|(k, _)| k.as_text() == Some(key));
+        field.expect("the field").1 = value;
+    };
+    chunk_edited(request, set).expect("a chunk")
+}
+
+/// `vote`, every term in it 0: behind any vote cast.
+fn behind(vote: &ciborium::Value) -> ciborium::Value {
+    use ciborium::Value;
+    match vote {
+        Value::Map(m) => Value::Map(
+            m.iter()
+                .map(|(k, v)| match k.as_text() {
+                    Some("term") => (k.clone(), Value::Integer(0.into())),
+                    _ => (k.clone(), behind(v)),
+                })
+                .collect(),
+        ),
+        v => v.clone(),
+    }
+}
+
+/// The refusal `answer`, a Node's answer to a group's message, says, if it is one.
+fn refusal(answer: &[u8]) -> Option<String> {
+    use ciborium::Value;
+    let Ok(Value::Map(answer)) = ciborium::from_reader::<Value, _>(answer) else {
+        return None;
+    };
+    match answer.first() {
+        Some((k, Value::Text(why))) if k.as_text() == Some("Err") => Some(why.clone()),
+        _ => None,
+    }
+}
+
+/// A Shard snapshot crossing the Node transport in many chunks to a Data Replica behind the
+/// retained Replication WAL, beside which chunks are injected: one sent again, one out of order,
+/// and a first one under a vote behind the Replica's are each refused, and the transfer goes on;
+/// another transfer's first chunk drops it, so its next chunk is refused; the Shard snapshot sent
+/// again installs, as Replica generation 1.
+#[test]
+fn chunks_of_a_shard_snapshot_sent_again_out_of_order_under_a_stale_vote_or_of_a_replaced_transfer_are_refused(
+) {
+    use ciborium::Value;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let configs = retaining(dirs.iter().map(|d| node_config(d.path(), deadline)));
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let identity = c.identity(0);
+    let write = |node: &Node, i: u64| {
+        let put = || put(node, "replicated", i, "");
+        let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+        assert_eq!(status, StatusCode::OK, "{written}");
+    };
+    for i in 0..10 {
+        write(&nodes[i as usize % 3], i);
+    }
+    let p = led(&nodes, identity);
+    let (d, to) = ((p + 1) % 3, nodes[(p + 2) % 3].id());
+    behind_the_purge(
+        &network,
+        &mut nodes,
+        (d, &configs[d], to),
+        identity,
+        10..200,
+        write,
+    );
+    // Each chunk injected, and the refusal it was answered, if any.
+    let answers = Arc::new(Mutex::new(Vec::<(&str, Option<String>)>::new()));
+    let seen = Arc::clone(&answers);
+    wrap(&network, nodes[d].id(), move |handler| {
+        let (first, step) = (Arc::new(Mutex::new(None)), Arc::new(AtomicU64::new(0)));
+        Arc::new(move |request: Vec<u8>| {
+            let (handler, seen) = (Arc::clone(&handler), Arc::clone(&seen));
+            let (first, step) = (Arc::clone(&first), Arc::clone(&step));
+            let ask = {
+                let handler = Arc::clone(&handler);
+                move |r: Vec<u8>| {
+                    let answer = handler(r);
+                    async move { refusal(&answer.await) }
+                }
+            };
+            Box::pin(async move {
+                match (chunk_field(&request, "n"), step.load(Ordering::SeqCst)) {
+                    (Some(0), 0) => *first.lock().unwrap() = Some(request.clone()),
+                    (Some(1), 0) => {
+                        step.store(1, Ordering::SeqCst);
+                        let answer = handler(request.clone()).await;
+                        let again = ask(request.clone()).await;
+                        let later = ask(chunk_with(&request, "n", Value::Integer(3.into()))).await;
+                        let chunk0: Vec<u8> = first.lock().unwrap().clone().unwrap();
+                        let mut vote = None;
+                        chunk_edited(&chunk0, |c| {
+                            vote = c
+                                .iter()
+                                .find(|(k, _)| k.as_text() == Some("vote"))
+                                .map(|(_, v)| behind(v))
+                        });
+                        let stale = ask(chunk_with(&chunk0, "vote", vote.unwrap())).await;
+                        let mut seen = seen.lock().unwrap();
+                        seen.extend([("sent again", again), ("out of order", later)]);
+                        seen.push(("under a stale vote", stale));
+                        return answer;
+                    }
+                    (Some(2), 1) => {
+                        step.store(2, Ordering::SeqCst);
+                        let chunk0: Vec<u8> = first.lock().unwrap().clone().unwrap();
+                        let other = chunk_field(&chunk0, "transfer").unwrap() ^ 1;
+                        let other = chunk_with(&chunk0, "transfer", Value::Integer(other.into()));
+                        let replacing = ask(other).await;
+                        let answer = handler(request).await;
+                        let replaced = refusal(&answer);
+                        let mut seen = seen.lock().unwrap();
+                        seen.extend([("replacing", replacing), ("replaced", replaced)]);
+                        return answer;
+                    }
+                    _ => {}
+                }
+                handler(request).await
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>>
+        })
+    });
+    network.heal();
+    until(Duration::from_secs(120), "generation 1 served", || {
+        generation_on(&nodes[d], identity) == Some(1)
+    });
+    let answers = answers.lock().unwrap().clone();
+    let refused = |what: &str, why: &str| {
+        let answer = answers.iter().find(|(w, _)| *w == what);
+        let said = answer.and_then(|(_, r)| r.as_deref());
+        assert!(said.is_some_and(|r| r.contains(why)), "{what}: {answers:?}");
+    };
+    refused("sent again", "not staged here");
+    refused("out of order", "not staged here");
+    refused("under a stale vote", "behind this Replica's");
+    assert!(answers.contains(&("replacing", None)), "{answers:?}");
+    refused("replaced", "not staged here");
+}
+
+/// [`node_config`], its Codebooks of [`LISTS`] lists, trained once the Shards hold 64 vectors,
+/// and looked at every fifth of a second.
 fn vector_config(dir: &Path, deadline: Duration) -> Config {
     let mut config = node_config(dir, deadline);
     let v = &mut config.engine.vector;

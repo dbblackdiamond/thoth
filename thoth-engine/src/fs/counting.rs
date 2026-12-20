@@ -194,6 +194,9 @@ impl Fs for CountingFs {
     fn crash_point(&self, name: &str) -> Result<(), FsError> {
         self.inner.crash_point(name)
     }
+    fn available(&self, path: &Path) -> Result<u64, FsError> {
+        self.inner.available(path)
+    }
 }
 
 struct CountingFile {

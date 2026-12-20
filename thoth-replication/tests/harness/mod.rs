@@ -27,7 +27,7 @@ use thoth_engine::log::{Engine, LogError, ReplicationCheckpoint, Shard, ShardIde
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
 use thoth_replication::group::{
-    self, Budget, NodeId, Options, Raft, Replica, Types, WriteError, Written,
+    self, Budget, NodeId, Options, Published, Raft, Replica, Types, WriteError, Written,
 };
 use thoth_replication::snapshot::{Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
@@ -107,6 +107,9 @@ pub struct DiskFs {
     /// While set, it has no room for a new file whose path this says: creating one fails as a
     /// full disk does (ENOSPC).
     pub full: Mutex<Option<Full>>,
+    /// While set, the bytes it says are free on the filesystem of a path this matches, whatever
+    /// is.
+    pub available: Mutex<Option<(Full, u64)>>,
     durable: bool,
 }
 
@@ -125,6 +128,7 @@ impl DiskFs {
             reads: Arc::default(),
             longest_read: Arc::default(),
             full: Mutex::default(),
+            available: Mutex::default(),
             durable,
         })
     }
@@ -165,6 +169,12 @@ impl Fs for DiskFs {
         match self.durable {
             true => RealFs.sync_dir(dir),
             false => Ok(()),
+        }
+    }
+    fn available(&self, path: &Path) -> Result<u64, FsError> {
+        match *self.available.lock().unwrap() {
+            Some((at, bytes)) if at(path) => Ok(bytes),
+            _ => RealFs.available(path),
         }
     }
 }
@@ -254,6 +264,9 @@ impl Fs for Split {
     fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
         self.of(dir).sync_dir(dir)
     }
+    fn available(&self, path: &Path) -> Result<u64, FsError> {
+        self.of(path).available(path)
+    }
 }
 
 /// tokio's clock, paused or not, from [`EPOCH_MS`] plus a skew that can be set at any time:
@@ -299,9 +312,10 @@ pub enum Link {
 
 /// Where a test cuts the power of a Data Replica installing a Shard snapshot over its state:
 /// while the transfer is staged; at each step of its import into a new Replica generation, which
-/// persists it; at each step of the selection record's write, which selects it; and once the
-/// Replica serves it and its Node put its handles over it, which publishes it (RS7).
-pub const INSTALL_STEPS: [&str; 9] = [
+/// persists it; at each step of the selection record's write, which selects it; once the Replica
+/// serves it and its Node put its handles over it, which publishes it; and inside the removal of
+/// the generation switched from, its keyspaces gone and its files left (RS7).
+pub const INSTALL_STEPS: [&str; 10] = [
     "staging",
     "import.marked",
     "import.directory_loaded",
@@ -311,6 +325,15 @@ pub const INSTALL_STEPS: [&str; 9] = [
     "selection.renamed",
     "selection.dir_synced",
     "install.published",
+    "generation.keyspaces_removed",
+];
+
+/// Where a test cuts the power of a Replica at its first start, at each step of its durable
+/// selection record's first write, its directory made up to its Node's, before its Raft starts.
+pub const FIRST_SELECTION_STEPS: [&str; 3] = [
+    "selection.synced",
+    "selection.renamed",
+    "selection.dir_synced",
 ];
 
 /// What becomes of the next Shard snapshot sent ([`Net::plan_transfers`]).
@@ -773,6 +796,9 @@ pub struct Member {
     pub wal: Option<LogStore<Types>>,
     /// Bumped at each start, so a restarted Replica draws from a seed of its own.
     starts: u64,
+    /// The crash point its power is cut at again as it reopens after its next power cut, if any
+    /// ([`Group::arm_at_reopen`]).
+    reopen_crash: Option<&'static str>,
 }
 
 impl Member {
@@ -795,6 +821,7 @@ impl Member {
             replica: None,
             wal: None,
             starts: 0,
+            reopen_crash: None,
         };
         if setup.power {
             member.power = Some(member.disk());
@@ -862,6 +889,8 @@ pub struct Setup {
     pub engine: EngineConfig,
     /// The size of a segment of each Replica's Replication WAL.
     pub segment_bytes: u64,
+    /// What each Replica's Node puts over a Replica generation its Replica installs.
+    pub published: Option<Published>,
 }
 
 impl Setup {
@@ -877,6 +906,7 @@ impl Setup {
             power: false,
             engine: engine_config(),
             segment_bytes: SEGMENT_BYTES,
+            published: None,
         }
     }
 
@@ -1087,7 +1117,7 @@ impl Group {
             budget: setup.budget,
             op_id_retention: member.retention,
             clock,
-            published: None,
+            published: setup.published.clone(),
         };
         member.starts += 1;
         let opened = Replica::open(id, shard, placement.clone(), wal.clone(), network, options);
@@ -1152,8 +1182,18 @@ impl Group {
             }
         }
         member.engine = Some(Engine::open(&directories, config).unwrap());
-        member.power = Some(member.disk());
+        let power = member.disk();
+        if let Some(at) = member.reopen_crash.take() {
+            power.arm_crash_point(at);
+        }
+        member.power = Some(power);
         self.try_start_member(id).await
+    }
+
+    /// Cuts Replica `id`'s power again at crash point `at` as it reopens after its next power
+    /// cut ([`Self::power_cut`]), which then fails.
+    pub fn arm_at_reopen(&mut self, id: NodeId, at: &'static str) {
+        self.members.get_mut(&id).unwrap().reopen_crash = Some(at);
     }
 
     /// Stops Replica `id`, and closes its Shard and Replication WAL.

@@ -32,7 +32,7 @@ use thoth_format::limits::{
     MAX_VECTOR_ROWS,
 };
 use thoth_format::RecordBody;
-use thoth_replication::group::Published;
+use thoth_replication::group::{Publish, Published};
 use thoth_replication::snapshot::Placement;
 use tokio::sync::watch;
 use tracing::Instrument;
@@ -465,18 +465,36 @@ pub(crate) fn bearer(authorization: Option<&[u8]>) -> Option<blake3::Hash> {
 /// Hosts `host` as Collection `id`'s, keeping for each Shard the host there over a later
 /// Replica generation than `host`'s: one its Replica installed meanwhile (INVARIANTS.md RS7).
 fn put_host(hosts: &Mutex<HashMap<Uuid, Arc<CollectionHost>>>, id: Uuid, mut host: CollectionHost) {
-    let mut hosts = lock(hosts);
-    if let Some(current) = hosts.get(&id) {
-        for s in &mut host.shards {
+    replace_host(hosts, id, |current| {
+        for s in host.shards.iter_mut() {
             let later = |c: &&Arc<ShardHost>| {
                 c.identity == s.identity && c.shard.generation() > s.shard.generation()
             };
-            if let Some(later) = current.shards.iter().find(later) {
+            if let Some(later) = current.and_then(|c| c.shards.iter().find(later)) {
+                s.superseded();
                 *s = Arc::clone(later);
             }
         }
-    }
-    hosts.insert(id, Arc::new(host));
+        Some(Arc::new(host))
+    });
+}
+
+/// Puts the host `make` makes from Collection `id`'s current one, if it makes one, in its place
+/// under `hosts`'s lock; the host replaced drops once the lock is released, as its last drop
+/// stops its Shards' workers, which may be building (`DerivedWorker`), and no request waits on
+/// that for a host.
+fn replace_host<H>(
+    hosts: &Mutex<HashMap<Uuid, H>>,
+    id: Uuid,
+    make: impl FnOnce(Option<&H>) -> Option<H>,
+) {
+    let mut held = lock(hosts);
+    let Some(host) = make(held.get(&id)) else {
+        return;
+    };
+    let replaced = held.insert(id, host);
+    drop(held);
+    drop(replaced);
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -642,7 +660,8 @@ impl Coordinator {
             &config.engine,
             Arc::clone(&not_open),
         );
-        let groups = Arc::new(groups.retaining(config.server.replication_retention));
+        let groups = groups.retaining(config.server.replication_retention);
+        let groups = Arc::new(groups.chunked(config.server.snapshot_chunk_bytes));
         let service = Arc::new(ShardService {
             hosts: Arc::clone(&hosts),
             engine: engine.clone(),
@@ -1383,35 +1402,39 @@ impl Coordinator {
     fn publisher(&self, id: Uuid, identity: ShardIdentity) -> Published {
         let (hosts, catalog) = (Arc::clone(&self.hosts), Arc::downgrade(&self.catalog));
         let config = self.engine_config.clone();
-        Arc::new(move |shard: &Arc<Shard>| {
+        Arc::new(move |shard: &Arc<Shard>| -> std::io::Result<Publish> {
             let stopped = || std::io::Error::other("the Node stopped");
             let catalog = catalog.upgrade().ok_or_else(stopped)?.snapshot();
             let Some(c) = catalog.collections.iter().find(|c| c.id == id) else {
-                return Ok(());
+                return Ok(Box::new(|| ()));
             };
             let ids = (c.declared_ids())
                 .ok_or_else(|| std::io::Error::other("a declared field without an id"))?;
             let schema = (&ids[..], c.definitions(&ids), &c.active[..]);
             let host = ShardHost::over(Arc::clone(shard), &config, (identity, true), schema);
             let host = Arc::new(host.map_err(std::io::Error::other)?);
-            let mut hosts = lock(&hosts);
-            // Dropped meanwhile: nothing to host.
-            let Some(current) = hosts.get(&id) else {
-                return Ok(());
-            };
-            let mut shards = current.shards.clone();
-            match shards.iter_mut().find(|s| s.identity == identity) {
-                Some(s) => *s = host,
-                None => shards.push(host),
-            }
-            let host = CollectionHost {
-                fields: Arc::clone(&current.fields),
-                codec: Arc::clone(&current.codec),
-                shards,
-            };
-            hosts.insert(id, Arc::new(host));
-            tracing::info!(shard = %identity.label(), generation = shard.generation(), "the Shard is hosted over the Replica generation its Replica installed");
-            Ok(())
+            let (hosts, generation) = (Arc::clone(&hosts), shard.generation());
+            Ok(Box::new(move || {
+                // Dropped meanwhile: nothing to host.
+                replace_host(&hosts, id, |current| {
+                    let current = current?;
+                    let mut shards = current.shards.clone();
+                    host.host();
+                    match shards.iter_mut().find(|s| s.identity == identity) {
+                        Some(s) => {
+                            s.superseded();
+                            *s = host;
+                        }
+                        None => shards.push(host),
+                    }
+                    Some(Arc::new(CollectionHost {
+                        fields: Arc::clone(&current.fields),
+                        codec: Arc::clone(&current.codec),
+                        shards,
+                    }))
+                });
+                tracing::info!(shard = %identity.label(), generation, "the Shard is hosted over the Replica generation its Replica installed");
+            }))
         })
     }
 
@@ -1871,5 +1894,41 @@ impl Coordinator {
             }
         };
         document?.ok_or_else(|| ApiError::NotFound(format!("no document `{pk}`")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A host that records, as it drops, whether the hosts' lock was free then.
+    struct Host {
+        hosts: std::sync::Weak<Mutex<HashMap<Uuid, Host>>>,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            if let Some(hosts) = self.hosts.upgrade() {
+                let free = hosts.try_lock().is_ok();
+                self.dropped_unlocked.store(free, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The host a new one replaces drops once the hosts' lock is released: its last drop stops
+    /// its Shards' workers, which may be building, and no request waits on that for a host.
+    #[test]
+    fn a_host_replaced_drops_once_the_hosts_lock_is_released() {
+        let hosts = Arc::new(Mutex::new(HashMap::new()));
+        let (id, unlocked) = (Uuid::from_u128(1), Arc::new(AtomicBool::new(false)));
+        let host = || Host {
+            hosts: Arc::downgrade(&hosts),
+            dropped_unlocked: Arc::clone(&unlocked),
+        };
+        replace_host(&hosts, id, |_| Some(host()));
+        replace_host(&hosts, id, |current| current.map(|_| host()));
+        assert!(unlocked.load(Ordering::SeqCst));
     }
 }

@@ -552,6 +552,17 @@ pub(crate) struct Slot {
     pub on_close: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
+impl Slot {
+    /// Whether another Replica generation of its identity is open in its Engine.
+    pub fn others_open(&self) -> bool {
+        let open = self.engine.lock_open();
+        let other = |&(identity, generation): &(ShardIdentity, u64)| {
+            identity == self.identity && generation != self.generation
+        };
+        open.keys().any(other)
+    }
+}
+
 impl Drop for Slot {
     /// The budgets count only open Shards, so a closing Shard's memtables are rotated to flush:
     /// otherwise they would stay resident, uncounted. Errors leave them to fjall's own limits.
@@ -1050,6 +1061,37 @@ mod tests {
             op_cache() >= memtable_heap(&full) + active,
             "the active one and the one flushed but kept"
         );
+    }
+
+    /// A Replica generation of a Shard that closes while a later one is open leaves the Shard's
+    /// gauges, which that one sets now, as they are; the last to close zeroes them
+    /// (INVARIANTS.md RS7).
+    #[test]
+    fn a_replica_generation_closed_beside_a_later_one_leaves_the_shard_s_gauges_to_it() {
+        use crate::telemetry::Telemetry;
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = Telemetry::new();
+        let engine = telemetry
+            .in_scope(|| Engine::open(&dir.path().join("dirs"), EngineConfig::default()))
+            .unwrap();
+        let clock = Arc::new(crate::clock::ManualClock::new(1_700_000_000_000));
+        let open = |generation: u64, root: &str| {
+            let (fs, root) = (Arc::new(crate::fs::RealFs), dir.path().join(root));
+            let at = (identity(1), generation);
+            let opened = || engine.open_replica_generation(fs, &root, at, clock.clone());
+            telemetry.in_scope(opened).unwrap()
+        };
+        let (switched_from, installed) = (open(0, "s"), open(1, "s/gen-1"));
+        let label = identity(1).label();
+        let segments = || {
+            let snapshot = telemetry.snapshot();
+            snapshot.gauge("thoth_segments", &[("shard", &label)])
+        };
+        telemetry.in_scope(|| crate::derived::shard_gauges(&identity(1))[2].set(3.0));
+        telemetry.in_scope(|| drop(switched_from));
+        assert_eq!(segments(), Some(3.0));
+        telemetry.in_scope(|| drop(installed));
+        assert_eq!(segments(), Some(0.0));
     }
 
     #[test]

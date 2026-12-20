@@ -4,6 +4,7 @@ use crate::catalog::FieldDecl;
 use crate::codec::Codec;
 use crate::coordinator::SHARD_OPEN;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thoth_engine::clock::SystemClock;
 use thoth_engine::config::EngineConfig;
@@ -32,6 +33,9 @@ pub struct ShardHost {
     /// Its `thoth_api_shard_open` series: 1 while hosted and serving, 0 from a failure or the
     /// close on.
     open: metrics::Gauge,
+    /// Whether the series is its own: from its open, or once put in place over a Replica
+    /// generation installed, until a host over a later one takes its place (INVARIANTS.md RS7).
+    hosting: AtomicBool,
 }
 
 /// The `thoth_api_shard_open` series of the Shard `identity`.
@@ -121,11 +125,14 @@ impl ShardHost {
             }
             Err(e) => return Err(e.to_string()),
         };
-        Self::over(shard, config, (identity, replicated), schema)
+        let host = Self::over(shard, config, (identity, replicated), schema)?;
+        host.host();
+        Ok(host)
     }
 
     /// [`Self::open`], over `shard`, open already: a replicated Shard's Replica generation that a
-    /// Shard snapshot installed (INVARIANTS.md RS7).
+    /// Shard snapshot imported (INVARIANTS.md RS7). Not in place, its series untouched, until
+    /// [`Self::host`].
     pub fn over(
         shard: Arc<Shard>,
         config: &EngineConfig,
@@ -147,8 +154,6 @@ impl ShardHost {
         }
         let deriver = Deriver::new(&shard, shard.index_build_pool(), builders, config.clone())
             .map_err(|e| e.to_string())?;
-        let open = shard_open_gauge(identity);
-        open.set(1.0);
         Ok(Self {
             _worker: DerivedWorker::start(deriver, config),
             identity,
@@ -156,8 +161,21 @@ impl ShardHost {
             replicated,
             searcher,
             vectors: Mutex::new(vectors),
-            open,
+            open: shard_open_gauge(identity),
+            hosting: AtomicBool::new(false),
         })
+    }
+
+    /// Put in place: its Shard's host from now, its series 1.
+    pub(crate) fn host(&self) {
+        self.hosting.store(true, Ordering::SeqCst);
+        self.open.set(1.0);
+    }
+
+    /// A host over a later Replica generation of its Shard took its place: its close leaves the
+    /// series to that one.
+    pub(crate) fn superseded(&self) {
+        self.hosting.store(false, Ordering::SeqCst);
     }
 
     /// The Shard failed, or its Schema is not in line with the catalog: it no longer serves.
@@ -215,7 +233,9 @@ fn open_vectors(
 impl Drop for ShardHost {
     /// Closed: by a drop, or as the Server stops.
     fn drop(&mut self) {
-        self.open.set(0.0);
+        if self.hosting.load(Ordering::SeqCst) {
+            self.open.set(0.0);
+        }
     }
 }
 
