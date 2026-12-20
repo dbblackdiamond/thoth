@@ -179,6 +179,23 @@ impl Step {
                 | Step::Lossy { .. }
         )
     }
+
+    /// Its kind, as the steps fired are counted.
+    fn kind(&self) -> &'static str {
+        match self {
+            Step::Partition(..) => "partition",
+            Step::OneWay(..) => "one-way cut",
+            Step::CutOff(_) => "Node cut off",
+            Step::CutOffPrimary(_) => "Primary Replica cut off",
+            Step::VotersApart => "voters apart",
+            Step::Lossy { .. } => "messages lost and delayed",
+            Step::Down(Down::Crash, _) => "crash",
+            Step::Down(Down::PowerCut, _) => "power cut",
+            Step::Down(Down::Planned, _) => "planned stop",
+            Step::Stall(_) => "Engine stall",
+            Step::Recreate(_) => "drop and create again",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -610,6 +627,9 @@ struct Sim {
     recreating: Mutex<()>,
     /// The steps under way.
     active: AtomicU64,
+    /// Each kind of step: how many began, and how many did what they name (a step that finds
+    /// no Primary Replica, or its Node down, does nothing).
+    fired: Mutex<BTreeMap<&'static str, (u64, u64)>>,
     losses: Mutex<Vec<Loss>>,
     violations: Mutex<Vec<String>>,
     reported: Mutex<HashSet<String>>,
@@ -656,6 +676,16 @@ impl Sim {
         self.aborted.load(Ordering::SeqCst)
     }
 
+    /// A step of `kind` began (`fired` false) or did what it names (true).
+    fn count(&self, kind: &'static str, fired: bool) {
+        let mut counts = lock(&self.fired);
+        let (began, did) = counts.entry(kind).or_default();
+        match fired {
+            false => *began += 1,
+            true => *did += 1,
+        }
+    }
+
     fn label(&self, coll: usize, epoch: u32, at: usize) -> String {
         format!("{}.{epoch} Shard {}", NAMES[coll], at + 1)
     }
@@ -692,7 +722,7 @@ impl Sim {
         *n += 1;
         if *n == 1 {
             self.network
-                .cut(&self.slots[from].addr, &self.slots[to].addr);
+                .cut_one_way(&self.slots[from].addr, &self.slots[to].addr);
         }
     }
 
@@ -715,7 +745,7 @@ impl Sim {
         if *n == 0 {
             cuts.remove(&(from, to));
             self.network
-                .uncut(&self.slots[from].addr, &self.slots[to].addr);
+                .uncut_one_way(&self.slots[from].addr, &self.slots[to].addr);
         }
     }
 
@@ -1361,6 +1391,7 @@ impl Sim {
                 .flat_map(|o| both(n, o))
                 .collect()
         };
+        let kind = step.kind();
         let cuts = match *step {
             Step::Partition(a, b) => both(a, b),
             Step::OneWay(from, to) => vec![(from, to)],
@@ -1370,6 +1401,7 @@ impl Sim {
             }
             Step::CutOffPrimary(s) => {
                 let (coll, epoch, at, identity) = self.shard(s);
+                // Not waited for: the executor runs this step and keeps the plan's times.
                 match self.primary(identity) {
                     Some((term, n)) => {
                         let label = self.label(coll, epoch, at);
@@ -1415,10 +1447,14 @@ impl Sim {
                     max_delay: ms(max_delay_ms),
                 };
                 self.network.set_faults(faults);
+                self.count(kind, true);
                 Vec::new()
             }
             _ => unreachable!("not a network step"),
         };
+        if !cuts.is_empty() {
+            self.count(kind, true);
+        }
         for (from, to) in &cuts {
             self.add_cut(*from, *to);
         }
@@ -1461,6 +1497,7 @@ impl Sim {
             std::thread::sleep(ms(20));
         }
         self.line(format!("step {i}: n{n} goes down ({down:?})"));
+        self.count(Step::Down(down, target).kind(), true);
         let cause = match down {
             Down::Crash => "crashed",
             Down::PowerCut => "power cut",
@@ -1489,6 +1526,9 @@ impl Sim {
             return;
         };
         let Some(holds) = (lock(&self.slots[n].up).as_ref()).map(|u| Arc::clone(&u.holds)) else {
+            self.line(format!(
+                "step {i}: {label}'s Primary Replica's n{n} is down: no stall"
+            ));
             return;
         };
         let shard_id = {
@@ -1499,6 +1539,7 @@ impl Sim {
             .join(Uuid::from_u128(identity.collection_id).to_string())
             .join(format!("shard-{shard_id}"));
         self.line(format!("step {i}: {label}'s Engine on n{n} stalls"));
+        self.count(Step::Stall(s).kind(), true);
         holds.hold(dir.clone(), dir.join("wal"));
         while Instant::now() < until && !self.aborted() {
             std::thread::sleep(ms(20));
@@ -1595,6 +1636,7 @@ impl Sim {
         let epoch = held[coll].epoch;
         drop(held);
         self.line(format!("step {i}: {name}.{epoch} created ({id})"));
+        self.count(Step::Recreate(coll).kind(), true);
     }
 
     /// A Catalog call through any Node up, again while refused for want of a quorum or a
@@ -1824,6 +1866,7 @@ fn set_up(seed: u64) -> Arc<Sim> {
         names: Mutex::default(),
         recreating: Mutex::new(()),
         active: AtomicU64::new(0),
+        fired: Mutex::default(),
         losses: Mutex::default(),
         violations: Mutex::default(),
         reported: Mutex::default(),
@@ -1877,6 +1920,7 @@ fn execute(sim: &Arc<Sim>, plan: &[Planned]) -> Vec<JoinHandle<()>> {
         let until = t0 + p.at + p.hold;
         let s = Arc::clone(sim);
         sim.active.fetch_add(1, Ordering::SeqCst);
+        sim.count(p.step.kind(), false);
         match p.step.clone() {
             step if step.network() => {
                 undo.insert(i, sim.begin(i, &step));
@@ -1946,6 +1990,8 @@ struct Report {
     /// Each loss of a Primary Replica: its cause, whether no other step was under way, and
     /// how long writes and gets took to be answered again (`None`: the probe gave up).
     losses: Vec<(&'static str, bool, Option<Duration>, Option<Duration>)>,
+    /// Each kind of step: how many began, and how many did what they name.
+    fired: BTreeMap<&'static str, (u64, u64)>,
 }
 
 fn run_seed(seed: u64, steps: usize) -> Report {
@@ -2284,6 +2330,11 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
             loss.read
         );
     }
+    let fired = lock(&sim.fired).clone();
+    text += &format!(
+        "  steps that did what they name, of those begun: {}\n",
+        fired_text(&fired)
+    );
     let failed = !violations.is_empty();
     let mut log = String::from("step log:\n");
     for line in lock(&sim.lines).iter() {
@@ -2364,7 +2415,16 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
         log,
         failed,
         losses,
+        fired,
     }
+}
+
+/// `kind did/began, ...`.
+fn fired_text(fired: &BTreeMap<&'static str, (u64, u64)>) -> String {
+    let counts: Vec<String> = (fired.iter())
+        .map(|(kind, (began, did))| format!("{kind} {did}/{began}"))
+        .collect();
+    counts.join(", ")
 }
 
 /// Each line the Nodes logged, with when: at WARN and above, or as `THOTH_CLUSTER_SIM_LOG` sets
@@ -2462,12 +2522,14 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
                         log: String::new(),
                         failed: true,
                         losses: Vec::new(),
+                        fired: BTreeMap::new(),
                     },
                     None => Report {
                         text: format!("seed {seed}: the run did not end within {SEED_WITHIN:?}\nreplay the plan: THOTH_CLUSTER_SIM_SEED={seed} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n"),
                         log: String::new(),
                         failed: true,
                         losses: Vec::new(),
+                        fired: BTreeMap::new(),
                     },
                 };
                 let file = format!("{}\n{}", report.text, report.log);
@@ -2492,7 +2554,12 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
     );
     type Times = (Vec<Duration>, Vec<Duration>, usize);
     let mut by_cause: BTreeMap<(&str, bool), Times> = BTreeMap::new();
+    let mut fired: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
     for (_, report) in &results {
+        for (kind, (began, did)) in &report.fired {
+            let (b, d) = fired.entry(kind).or_default();
+            (*b, *d) = (*b + began, *d + did);
+        }
         for (cause, alone, wrote, read) in &report.losses {
             let (w, r, lost) = by_cause.entry((cause, *alone)).or_default();
             w.extend(wrote);
@@ -2500,6 +2567,10 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
             *lost += 1;
         }
     }
+    summary += &format!(
+        "  steps that did what they name, of those begun: {}\n",
+        fired_text(&fired)
+    );
     for ((cause, alone), (wrote, read, lost)) in by_cause {
         let alone = if alone { "alone" } else { "with other steps" };
         summary += &format!(

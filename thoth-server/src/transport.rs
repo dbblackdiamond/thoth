@@ -131,17 +131,17 @@ impl InMemoryNetwork {
         self.state().cut.insert((a.to_owned(), b.to_owned()));
     }
 
-    /// Messages from `from` to `to` are lost until [`Self::uncut`] or [`Self::heal`]; those
+    /// Messages from `from` to `to` are lost until [`Self::uncut_one_way`] or [`Self::heal`]; those
     /// from `to` to `from` still arrive, so a call from `to` reaches `from` and its answer is
     /// lost.
-    pub fn cut(&self, from: &str, to: &str) {
+    pub fn cut_one_way(&self, from: &str, to: &str) {
         self.state()
             .one_way
             .insert((from.to_owned(), to.to_owned()));
     }
 
-    /// Ends [`Self::cut`] from `from` to `to`.
-    pub fn uncut(&self, from: &str, to: &str) {
+    /// Ends [`Self::cut_one_way`] from `from` to `to`.
+    pub fn uncut_one_way(&self, from: &str, to: &str) {
         self.state()
             .one_way
             .remove(&(from.to_owned(), to.to_owned()));
@@ -358,13 +358,13 @@ mod tests {
             assert_eq!(b.call("a", vec![3]).await, Ok(vec![3]));
             assert_eq!(a.call("c", vec![4]).await, unreachable("c"));
             // One way: a's requests to b are lost; b's reach a, and a's answers are lost.
-            network.cut("a", "b");
+            network.cut_one_way("a", "b");
             assert_eq!(a.call("b", vec![5]).await, unreachable("b"));
             let unanswered = Err(CallError::Unanswered("a".to_owned()));
             assert_eq!(b.call("a", vec![6]).await, unanswered);
-            network.uncut("a", "b");
+            network.uncut_one_way("a", "b");
             assert_eq!(a.call("b", vec![7]).await, Ok(vec![7]));
-            network.cut("b", "a");
+            network.cut_one_way("b", "a");
             network.heal();
             assert_eq!(b.call("a", vec![8]).await, Ok(vec![8]));
         });
