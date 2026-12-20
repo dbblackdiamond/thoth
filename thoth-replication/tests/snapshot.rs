@@ -394,21 +394,31 @@ async fn behind_the_purge(mut setup: Setup) -> (Group, NodeId, NodeId, Vec<(Stri
     (g, d, q, acked)
 }
 
-/// Where [`a_data_replica_cut_off_power_at_each_step_of_an_install_over_its_state_reopens_on_one_generation`]
-/// cuts the power: while the transfer is staged; at each step of its import into a new Replica
-/// generation, which persists it; at each step of the selection record's write, which selects
-/// it; and once the Replica serves it and its Node put its handles over it, which publishes it.
-const INSTALL_STEPS: [&str; 9] = [
-    "staging",
-    "import.marked",
-    "import.directory_loaded",
-    "import.files_synced",
-    "import.unmarked",
-    "selection.synced",
-    "selection.renamed",
-    "selection.dir_synced",
-    "install.published",
-];
+/// A Data Replica that installed a Shard snapshot over its state serves Replica generation 1,
+/// and as the Primary Replica sends a Shard snapshot from it, read from that generation's own
+/// directory: a Search-only Replica added behind its purge installs it and reads alike.
+#[test]
+fn a_replica_serving_a_later_generation_sends_a_shard_snapshot_from_it() {
+    run(async {
+        let (mut g, d, q, acked) = behind_the_purge(Setup::paused(14)).await;
+        g.start_member(d).await;
+        until_serving(&g, d, 1).await;
+        g.transfer(q, d).await;
+        let more = write_all(&g, d, "more", 20).await;
+        g.wait_all_applied(d).await;
+        // Its active log sealed into a Pack, a file of generation 1's that the snapshot names.
+        g.maintain(d, Duration::from_secs(2 * 86_400));
+        assert!(!g.shard(d).search_view().manifest().packs.is_empty());
+        let last = g.metrics(d).last_log_index.unwrap();
+        g.purge(last).await;
+        g.add_search_only(d, 4).await;
+        g.wait_all_applied(d).await;
+        assert_eq!(g.generations(4), (Some(1), BTreeSet::from([1]), Some(1)));
+        assert_eq!(records(&g.shard(4)), records(&g.shard(d)));
+        let all: Vec<_> = acked.iter().chain(&more).cloned().collect();
+        assert_eq!(read(&g, 4, &keys(&all)), read(&g, d, &keys(&all)));
+    });
+}
 
 /// A Data Replica behind the purge, cut off power at each step of an install over its state
 /// ([`INSTALL_STEPS`]), reopens on exactly one Replica generation, the one its selection record
@@ -917,6 +927,77 @@ fn incompressible(pk: &str, len: usize, seed: u64) -> thoth_format::RecordBody {
         payload_encoding: thoth_format::PayloadEncoding::Cbor,
         payload: thoth_format::encode_payload(&[(0, ciborium::Value::Bytes(bytes.collect()))]),
     })
+}
+
+/// A Data Replica holding a Shard of 100 MB, stopped while 20 MB more commit and its group purges
+/// past it, installs a Shard snapshot over its state: the bytes of the files its Node holds
+/// (`files_under`: its Shard's directories, every Replica generation's, its Replication WAL and
+/// what a transfer staged, not its Engine's database) before the transfer, at a power cut inside
+/// the import once its files are synced, at their most during the install that follows, once it
+/// is answered, and once the generation switched from is gone: `cargo test --release -p
+/// thoth-replication --test snapshot -- --ignored --nocapture measure`.
+#[test]
+#[ignore = "a measure, not a check"]
+fn measure_the_disk_an_install_over_a_data_replica_s_state_holds() {
+    const BATCH: usize = 1 << 20;
+    run(async {
+        let mut setup = Setup {
+            power: true,
+            ..Setup::paused(41)
+        };
+        setup.config = purging(16, 16);
+        setup.engine.log.seal_age = Duration::from_secs(86_400);
+        let mut g = Group::start(setup).await;
+        let p = g.wait_primary(None).await;
+        let write = |g: &Group, from: usize, to: usize| {
+            let primary = Arc::clone(g.members[&p].replica.as_ref().unwrap());
+            async move {
+                for i in from..to {
+                    let put = incompressible(&format!("pk-big-{i}"), BATCH, i as u64);
+                    let op = format!("big-{i}").into();
+                    primary.write(op, vec![put]).await.unwrap();
+                }
+            }
+        };
+        write(&g, 0, 100).await;
+        g.wait_all_applied(p).await;
+        let others: Vec<NodeId> = (g.ids().into_iter()).filter(|&id| id != p).collect();
+        let (d, q) = (others[0], others[1]);
+        g.stop_member(d).await;
+        write(&g, 100, 120).await;
+        g.transfer(p, q).await;
+        let root = g.members[&d].root().to_owned();
+        let before = files_under(&root);
+        g.net.plan_transfers([Transfer::Held(0)]);
+        g.start_member(d).await;
+        until_held(&g).await;
+        let power = Arc::clone(g.members[&d].power.as_ref().unwrap());
+        power.arm_crash_point("import.files_synced");
+        g.net.release();
+        while !power.crashed() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let at_the_cut = files_under(&root);
+        g.power_cut(d, false).await.unwrap();
+        let reopened = files_under(&root);
+        until_serving(&g, d, 1).await;
+        g.wait_all_applied(q).await;
+        let [_, peak, answered] = g.net.timed.lock().unwrap()[0].disk;
+        let mb = |b: u64| b as f64 / 1e6;
+        println!(
+            "an install over a Data Replica's state, its Node's files: {:.0} MB before (generation \
+             0, 100 MB written, and its Replication WAL); {:.0} MB at a power cut inside the \
+             import, its files synced (generation 0, the transfer staged, generation 1 imported); \
+             {:.0} MB reopened (generation 0 alone); {:.0} MB at most during the install that \
+             followed; {:.0} MB once answered; {:.0} MB settled (generation 1 alone)",
+            mb(before),
+            mb(at_the_cut),
+            mb(reopened),
+            mb(peak),
+            mb(answered),
+            mb(files_under(&root))
+        );
+    });
 }
 
 /// A Shard of at least 1 GB, every Replica's Replication WAL purged, sends a Search-only Replica

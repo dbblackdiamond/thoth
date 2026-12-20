@@ -350,7 +350,7 @@ A Shard's export together with the Applied position it covers, from which a Repl
 _Avoid_: Snapshot (alone: a Snapshot cut is a Delete job's), backup, base copy
 
 **Replica generation**:
-One whole state of a Replica on its Node. Installing a Shard snapshot stages a new one beside the current one and switches to it once it is durable; until then the current one stays recoverable.
+One whole state of a Replica on its Node. Installing a Shard snapshot stages a new one beside the current one and switches to it once it is durable; until then the current one stays recoverable. The Node's durable selection record, kept outside the Shard directory, names the one the Replica serves.
 _Avoid_: Generation (alone: Index and Visibility generations are a Manifest's), version
 
 **Shard incarnation**:

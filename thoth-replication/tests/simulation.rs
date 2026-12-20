@@ -21,7 +21,10 @@
 //! Replicas join the group mid-run, each on a Node of its own with its directories empty
 //! ([`Sim::add_search_only`]): after a purge it is sent a Shard snapshot, whose first transfer
 //! may be damaged, cut short, held while the receiving or the sending Replica loses power, or
-//! held while hundreds of writes commit; before any, it applies every entry from the first.
+//! held while hundreds of writes commit; before any, it applies every entry from the first. A
+//! Data Replica stopped while its group commits past a purge is started again behind it, and
+//! installs a Shard snapshot over its state as a new Replica generation, its power cut at a step
+//! of the install one time in two ([`Sim::install_over_state`]).
 //!
 //! The checks, at each settle (links healed, every Replica caught up) and at the end, against a
 //! model that decides each committed entry from the committed history alone, as RS1 says every
@@ -58,7 +61,9 @@
 //!   is never Primary Replica; the Data Replicas are the three the group started with (RS6);
 //! - no Replica's Replication WAL is purged past its durable Replication checkpoint, nor any
 //!   Replica left behind its group's purge (RS5), and no Shard snapshot's retention pin outlives
-//!   its transfer, nor a Replica's power cut (RS6).
+//!   its transfer, nor a Replica's power cut (RS6);
+//! - every Replica holds one Replica generation, the one its durable selection record names,
+//!   and serves it (RS7), also right after a power cut inside an install.
 //!
 //! A write refused as none of the simulation's may be fails the run at the next settle, a get so
 //! refused at the end of the step it was answered in, naming the refusal.
@@ -87,7 +92,7 @@ mod harness;
 use futures_util::future::join_all;
 use harness::*;
 use openraft::storage::RaftLogStorage;
-use openraft::{EntryPayload, Instant as _, RaftLogReader};
+use openraft::{EntryPayload, Instant as _, RaftLogReader, RaftMetrics};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -95,7 +100,9 @@ use std::time::Duration;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::{EntryId, LogRecord, RecordBody};
-use thoth_replication::group::{self, Budget, GetError, NodeId, Proposal, Replica, WriteError};
+use thoth_replication::group::{
+    self, Budget, GetError, NodeId, Proposal, Replica, Types, WriteError,
+};
 use thoth_replication::snapshot::PIN_HOLDER;
 
 /// How long a client waits for a write's answer before it gives up.
@@ -640,7 +647,10 @@ impl Sim {
                 self.log(format!("time passes: {secs} s"));
                 tokio::time::sleep(Duration::from_secs(secs)).await;
             }
-            92 => self.purge().await,
+            92 => match self.draw(2) {
+                0 => self.purge().await,
+                _ => self.install_over_state().await,
+            },
             93 => self.add_search_only().await,
             94..=96 => self.maintain().await,
             _ => self.retry_around_an_election().await,
@@ -1205,7 +1215,9 @@ impl Sim {
         });
         let states = states.collect::<Vec<_>>().join("; ");
         let agree = self.agree().err().unwrap_or_default();
-        panic!("not settled within 120 s, links up: {states}. {agree}");
+        let refused = self.group.net.refused.lock().unwrap();
+        let refused = &refused[refused.len().saturating_sub(3)..];
+        panic!("not settled within 120 s, links up: {states}. {agree} Last transfers refused: {refused:?}");
     }
 
     /// Whether every two Replicas' Canonical logs hold the same Batch at each entry both hold a
@@ -1337,10 +1349,11 @@ impl Sim {
     }
 
     /// Purges every Replica's Replication WAL through the committed history's last entry, all
-    /// caught up, so none is sent a Shard snapshot over its state (thoth-ng-5eyq.9): each builds
-    /// a snapshot, which publishes its live Replication checkpoint, and openraft purges through
-    /// it (RS5). The committed history is kept first: its entries are read from no WAL again.
-    /// Beside the purges openraft makes on its own ([`BUILD_EVERY`], [`KEEP`]).
+    /// caught up, so none is sent a Shard snapshot over its state, as in
+    /// [`Self::install_over_state`]: each builds a snapshot, which publishes its live Replication
+    /// checkpoint, and openraft purges through it (RS5). The committed history is kept first: its
+    /// entries are read from no WAL again. Beside the purges openraft makes on its own
+    /// ([`BUILD_EVERY`], [`KEEP`]).
     async fn purge(&mut self) {
         self.log("purge: links healed, no message lost or delayed".to_owned());
         self.group.net.heal();
@@ -1358,6 +1371,122 @@ impl Sim {
         let mut wal = self.group.members[&id].wal.clone().unwrap();
         let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
         purged.map(|p| p.index)
+    }
+
+    /// Stops a Data Replica, all caught up, while 50 to 150 writes commit through the Primary
+    /// Replica; the third Data Replica builds a snapshot and purges its Replication WAL through
+    /// their last, and the Primary Replica's role passes to it (openraft's Primary Replica purges
+    /// nothing a Data Replica it replicates to may still be sent). Started again, the Data Replica
+    /// stopped is behind the purge: it is sent a Shard snapshot, which it installs over its state
+    /// as a new Replica generation (RS7). One time in two its power is cut at a step of the
+    /// install drawn from [`INSTALL_STEPS`]: it reopens on the one generation its selection
+    /// record names, and is sent a Shard snapshot again if that is the one switched from. It
+    /// catches up and reads alike by the next settle, which checks RS7 again.
+    async fn install_over_state(&mut self) {
+        self.log("install over state: links healed, no message lost or delayed".to_owned());
+        self.group.net.heal();
+        self.group.net.faults(0, Duration::ZERO);
+        self.drain().await;
+        let (primary, _) = self.caught_up().await;
+        let others: Vec<_> = (1..=3).filter(|&id| id != primary).collect();
+        let behind = self.pick(&others);
+        let next = others.into_iter().find(|&id| id != behind).unwrap();
+        let n = 50 + self.draw(101);
+        self.log(format!(
+            "install over state: Replica {behind} stopped, {n} writes through {primary}"
+        ));
+        self.group.stop_member(behind).await;
+        let ops: Vec<_> = (0..n).map(|k| format!("is-{}-{k}", self.step)).collect();
+        self.ops.extend(ops.iter().cloned());
+        for wave in ops.chunks(self.group.setup.budget.entries as usize) {
+            let wave = wave
+                .iter()
+                .map(|op| self.write(primary, op.clone(), "v".into()));
+            join_all(wave.collect::<Vec<_>>()).await;
+        }
+        let (primary, last) = self.caught_up().await;
+        // The committed history is kept first: its entries are read from no WAL again.
+        let history = self.history(primary, last).await;
+        self.keep(history);
+        let raft = self.group.replica(next).raft().clone();
+        let built = |m: &RaftMetrics<Types>| m.snapshot.is_some_and(|s| s.index >= last);
+        for tries in 0.. {
+            raft.trigger().snapshot().await.unwrap();
+            let wait = raft.wait(Some(Duration::from_secs(1)));
+            if wait.metrics(built, "a snapshot").await.is_ok() {
+                break;
+            }
+            assert!(tries < 60, "Replica {next} built no snapshot within 60 s");
+        }
+        raft.trigger().purge_log(last).await.unwrap();
+        let purged = |m: &RaftMetrics<Types>| m.purged.is_some_and(|p| p.index >= last);
+        let wait = raft.wait(Some(Duration::from_secs(60)));
+        wait.metrics(purged, "a purge").await.unwrap();
+        if primary != next {
+            self.group.transfer(primary, next).await;
+        }
+        let step = match self.draw(2) {
+            0 => None,
+            _ => Some(self.pick(&INSTALL_STEPS)),
+        };
+        let held = match step {
+            Some("staging") => self.draw(3) as usize,
+            _ => 0,
+        };
+        self.log(format!(
+            "install over state: Replica {behind} started again behind {next}'s purge through \
+             entry {last}, its power cut at {step:?}"
+        ));
+        if step.is_some() {
+            self.group.net.plan_transfers([Transfer::Held(held)]);
+        }
+        self.group.start_member(behind).await;
+        let Some(step) = step else {
+            return;
+        };
+        let mut holding = false;
+        for _ in 0..30_000 {
+            holding = (self.group.net.holding).load(std::sync::atomic::Ordering::SeqCst);
+            if holding {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if !holding {
+            self.group.net.clear_transfers();
+            return self.log("install over state: no transfer begun within 30 s".to_owned());
+        }
+        if step != "staging" {
+            let power = Arc::clone(self.group.members[&behind].power.as_ref().unwrap());
+            power.arm_crash_point(step);
+            self.group.net.release();
+            for _ in 0..30_000 {
+                if power.crashed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // Not reached: cut anyway, which drops the disk the crash point is armed on.
+            let reached = match power.crashed() {
+                true => "reached",
+                false => "not reached within 30 s",
+            };
+            self.log(format!("install over state: {step} {reached}"));
+        }
+        self.power_cut(behind, Lost::Nothing).await;
+        self.group.net.release();
+        self.check_generations(behind);
+    }
+
+    /// RS7: Replica `id` holds exactly one Replica generation, the one its durable selection
+    /// record names, and serves it.
+    fn check_generations(&self, id: NodeId) {
+        let (selected, held, serving) = self.group.generations(id);
+        assert!(
+            serving.is_some() && selected == serving && held == BTreeSet::from_iter(serving),
+            "Replica {id} serves generation {serving:?}, its selection record names \
+             {selected:?}, and its Node holds {held:?}"
+        );
     }
 
     /// Adds a Search-only Replica on a Node of its own, its directories empty, through the
@@ -1497,6 +1626,9 @@ impl Sim {
                 "Replica {id}'s Replication WAL is purged through {purged:?}, past its durable \
                  Replication checkpoint's entry {durable:?}"
             );
+        }
+        for &id in &ids {
+            self.check_generations(id);
         }
         let metrics = self.group.metrics(primary);
         let voters = metrics.membership_config.membership().voter_ids();

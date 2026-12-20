@@ -236,7 +236,8 @@ pub enum LogError {
     NotReplicated(ShardIdentity),
     /// A Shard with a Replication group whose Replication checkpoint and Canonical log do not
     /// establish one applied prefix: it does not serve, and names why; it never guesses a
-    /// position (RS4). A Shard snapshot installed over it will recover it (thoth-ng-5eyq.9).
+    /// position (RS4). Its Replica does not start, so no Shard snapshot reaches it: it rejoins
+    /// under a new Replica generation once its group can take it back (thoth-ng-5eyq.26).
     #[error("{path}: no consistent Applied position, the Replica does not serve: {reason}")]
     NoAppliedPosition { path: PathBuf, reason: String },
 }

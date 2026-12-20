@@ -297,6 +297,22 @@ pub enum Link {
     Slow(Duration),
 }
 
+/// Where a test cuts the power of a Data Replica installing a Shard snapshot over its state:
+/// while the transfer is staged; at each step of its import into a new Replica generation, which
+/// persists it; at each step of the selection record's write, which selects it; and once the
+/// Replica serves it and its Node put its handles over it, which publishes it (RS7).
+pub const INSTALL_STEPS: [&str; 9] = [
+    "staging",
+    "import.marked",
+    "import.directory_loaded",
+    "import.files_synced",
+    "import.unmarked",
+    "selection.synced",
+    "selection.renamed",
+    "selection.dir_synced",
+    "install.published",
+];
+
 /// What becomes of the next Shard snapshot sent ([`Net::plan_transfers`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {

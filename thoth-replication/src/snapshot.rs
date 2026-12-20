@@ -671,12 +671,14 @@ impl ShardSnapshot {
                 return Err(log(e));
             }
         };
+        // Its files are its Replica generation's (RS7).
+        let root = placement.root_of(shard.generation());
         let mut captured = Captured {
             shard,
             holder,
             export,
             fs: Arc::clone(&placement.fs),
-            root: placement.root.clone(),
+            root,
             head: Vec::new(),
             transfers: Arc::clone(transfers),
             blocking,
