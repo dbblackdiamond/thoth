@@ -82,6 +82,8 @@ struct State {
     nodes: HashMap<String, (Option<blake3::Hash>, Handler)>,
     /// Pairs of Nodes that do not reach each other, either way.
     cut: HashSet<(String, String)>,
+    /// Pairs `(from, to)` whose messages from `from` to `to` are lost, the other way not.
+    one_way: HashSet<(String, String)>,
     /// Tests only: how long a call over a new connection waits for its answer.
     wait: Option<Duration>,
 }
@@ -93,6 +95,7 @@ impl InMemoryNetwork {
             faults,
             nodes: HashMap::new(),
             cut: HashSet::new(),
+            one_way: HashSet::new(),
             wait: None,
         })))
     }
@@ -128,9 +131,27 @@ impl InMemoryNetwork {
         self.state().cut.insert((a.to_owned(), b.to_owned()));
     }
 
+    /// Messages from `from` to `to` are lost until [`Self::uncut`] or [`Self::heal`]; those
+    /// from `to` to `from` still arrive, so a call from `to` reaches `from` and its answer is
+    /// lost.
+    pub fn cut(&self, from: &str, to: &str) {
+        self.state()
+            .one_way
+            .insert((from.to_owned(), to.to_owned()));
+    }
+
+    /// Ends [`Self::cut`] from `from` to `to`.
+    pub fn uncut(&self, from: &str, to: &str) {
+        self.state()
+            .one_way
+            .remove(&(from.to_owned(), to.to_owned()));
+    }
+
     /// Every partition ends.
     pub fn heal(&self) {
-        self.state().cut.clear();
+        let mut s = self.state();
+        s.cut.clear();
+        s.one_way.clear();
     }
 
     /// Tests only: a call over a new connection ([`Transport::call_fresh`]) waits `wait` for its
@@ -167,7 +188,8 @@ impl InMemoryNetwork {
         let nanos = u64::try_from(s.faults.max_delay.as_nanos()).unwrap_or(u64::MAX);
         let delay = Duration::from_nanos(s.rng.below(nanos.saturating_add(1)));
         let (a, b) = (from.to_owned(), to.to_owned());
-        let cut = s.cut.contains(&(a.clone(), b.clone())) || s.cut.contains(&(b, a));
+        let one_way = s.one_way.contains(&(a.clone(), b.clone()));
+        let cut = one_way || s.cut.contains(&(a.clone(), b.clone())) || s.cut.contains(&(b, a));
         (!lost && !cut).then_some(delay)
     }
 }
@@ -335,6 +357,16 @@ mod tests {
             network.heal();
             assert_eq!(b.call("a", vec![3]).await, Ok(vec![3]));
             assert_eq!(a.call("c", vec![4]).await, unreachable("c"));
+            // One way: a's requests to b are lost; b's reach a, and a's answers are lost.
+            network.cut("a", "b");
+            assert_eq!(a.call("b", vec![5]).await, unreachable("b"));
+            let unanswered = Err(CallError::Unanswered("a".to_owned()));
+            assert_eq!(b.call("a", vec![6]).await, unanswered);
+            network.uncut("a", "b");
+            assert_eq!(a.call("b", vec![7]).await, Ok(vec![7]));
+            network.cut("b", "a");
+            network.heal();
+            assert_eq!(b.call("a", vec![8]).await, Ok(vec![8]));
         });
     }
 

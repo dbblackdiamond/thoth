@@ -1,0 +1,2418 @@
+//! The cluster simulation (thoth-ng-5eyq.13), the judge of the replication prototype: four Nodes
+//! in one process on one in-memory network, each over its own data directory through a
+//! `FaultFs`, hold two Collections of two Shards of three Data Replicas each, with Canonical
+//! compaction on. Clients write, delete and get through random Nodes; a write with no answer is
+//! sent once more through another Node under its Op id. Meanwhile steps drawn from a seed cut
+//! the network both ways and one way, cut off a Node, a Shard's Primary Replica or the Catalog's
+//! voters from each other, lose and delay messages, crash a Node, cut its power or stop it as
+//! planned and start it again 1 to 10 s later, stall a Primary Replica's Engine writer, and drop
+//! a Collection and create it again. Each check is a violation the run reports, not a panic in a
+//! thread, and the run fails with the seed, a replay line and its step log.
+//!
+//! **What repeats from a seed.** The plan: each step's kind, its Nodes or Shards (a Node by its
+//! index, or "the Primary Replica of Shard s", resolved as the step runs), when it begins and how
+//! long it holds; each client's draws of operation, Collection, key and Node; the in-memory
+//! network's draw of whether each message is lost and how long it is held, in the order messages
+//! are sent. Nothing else does: Nodes run on real threads in real time (their runtimes, their
+//! Engines' writers, openraft's timers), so which Replica is a Shard's Primary Replica when a
+//! step names one, which requests are in flight when a Node goes down, the order messages are
+//! sent in (and so each one's fate), and what each Engine and Replication WAL had synced when a
+//! power cut comes all vary from run to run (thoth-ng-5eyq.5's comment: replaying a run needs
+//! paused time on one thread, which a Server does not run on). So a seed replays the plan, not
+//! the run, and the step log is written to diagnose a failure without a replay: what each step
+//! resolved to and when it ran, each Shard's Primary Replica as it changes, each Node's stops and
+//! starts and how long they took, and, for a failure, every operation on each key it names.
+//!
+//! **What a get may read.** Per incarnation of a Collection (each create of its name) and key,
+//! once the incarnation ends (before its drop, or once the run is over, with the faults healed),
+//! every write is resolved: sent again under its Op id until answered, it answers the Shard and
+//! Seq it committed at, an acknowledged write the ones it was acknowledged with (a write with no
+//! answer may or may not have happened, and sending it again decides). The gets are checked
+//! against the writes so resolved. A get answered with a document must read a write committed at
+//! the Seq it names, sent before the get was answered, with the very fields it put; a get
+//! answered 404 must be explained by a committed delete sent before it was answered, or by the
+//! key never written. Either must read at or past every write acknowledged before the get was
+//! sent, and at or past what the same client last read of the key (a client's reads never go
+//! back): a 404 counts as read at the earliest Seq that explains it. No two writes commit at one
+//! Shard and Seq.
+mod common;
+
+use axum::http::StatusCode;
+use axum::Router;
+use common::*;
+use openraft::async_runtime::WatchReceiver;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile};
+use thoth_engine::log::metric_names::COMPACTION_RUNS;
+use thoth_engine::log::ShardIdentity;
+use thoth_engine::vector::kmeans::Rng;
+use thoth_server::catalog::Collection;
+use thoth_server::config::Config;
+use thoth_server::coordinator::{Coordinator, Stop};
+use thoth_server::transport::{Faults, InMemoryNetwork};
+use uuid::Uuid;
+
+const NODES: usize = 4;
+/// The Collections the clients write to, each of [`SHARDS`] Shards of three Data Replicas.
+const NAMES: [&str; 2] = ["alpha", "beta"];
+const SHARDS: usize = 2;
+const SHARD_COUNT: usize = NAMES.len() * SHARDS;
+/// Each Collection's keys `k0` to `k7`: few, so writes to one key race.
+const KEYS: u64 = 8;
+const CLIENTS: usize = 5;
+const CLUSTER_KEY: &str = "cluster-key-for-tests";
+/// Each Node's request deadline.
+const DEADLINE: Duration = Duration::from_secs(10);
+/// A request unanswered this long after it was sent, its deadline and a loaded machine's margin
+/// past, is a violation.
+const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+/// A planned stop's close: the hand-overs' bound (`LEAVE_WITHIN` and its second) and a margin.
+const CLOSE_WITHIN: Duration = Duration::from_secs(20);
+/// A Node's Coordinator let go of and dropped, once it is stopped, crashed or its power cut.
+const STOP_WITHIN: Duration = Duration::from_secs(60);
+/// A Node's start.
+const OPEN_WITHIN: Duration = Duration::from_secs(60);
+/// A Catalog change (a drop, a create) through any Node, retried while refused for want of a
+/// quorum or of a Primary Replica.
+const CATALOG_WITHIN: Duration = Duration::from_secs(120);
+/// Each Shard's Replicas agreeing once the faults are healed.
+const SETTLE_WITHIN: Duration = Duration::from_secs(120);
+/// A Replica's Engine at an entry its Replica's openraft does not report committed this long
+/// after: past the lag of openraft's metrics behind its state machine.
+const COMMIT_LAG: Duration = Duration::from_secs(2);
+/// A whole seed's run, on a loaded machine.
+const SEED_WITHIN: Duration = Duration::from_secs(30 * 60);
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A distinct seed for stream `k` of `seed`.
+fn stream(seed: u64, k: u64) -> u64 {
+    seed ^ (k + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// Runs `f` on a thread of its own and waits for it at most `within`: its value, or `None` if it
+/// did not return in time (the thread is left to run).
+fn within<T: Send + 'static>(
+    within: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(within).ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The plan.
+
+/// How a step takes a Node down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Down {
+    /// Its process killed: what it wrote stays, synced or not.
+    Crash,
+    /// Its power cut: its disk goes back to what it synced.
+    PowerCut,
+    /// SIGTERM: it hands its Primary Replicas over and closes.
+    Planned,
+}
+
+/// A Node a step names: by index, or as the Node of a Shard's Primary Replica when it runs.
+#[derive(Debug, Clone, Copy)]
+enum Target {
+    Node(usize),
+    PrimaryOf(usize),
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    /// The two Nodes do not hear each other.
+    Partition(usize, usize),
+    /// The first Node's messages to the second are lost; the other way they arrive.
+    OneWay(usize, usize),
+    /// The Node hears no other, nor they it.
+    CutOff(usize),
+    /// The Node of Shard s's Primary Replica is cut off.
+    CutOffPrimary(usize),
+    /// The Catalog's voters do not hear each other.
+    VotersApart,
+    /// Every message is lost at this rate, and held up to this long.
+    Lossy {
+        drop_permille: u64,
+        max_delay_ms: u64,
+    },
+    Down(Down, Target),
+    /// The syncs of the Engine of Shard s's Primary Replica wait, its Replication WAL's not.
+    Stall(usize),
+    /// The Collection is dropped and created again.
+    Recreate(usize),
+}
+
+impl Step {
+    /// Whether the executor ends it at its hold; the others run on a thread of their own.
+    fn network(&self) -> bool {
+        matches!(
+            self,
+            Step::Partition(..)
+                | Step::OneWay(..)
+                | Step::CutOff(_)
+                | Step::CutOffPrimary(_)
+                | Step::VotersApart
+                | Step::Lossy { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Planned {
+    /// From the start of the steps.
+    at: Duration,
+    hold: Duration,
+    step: Step,
+}
+
+/// The steps of `seed`: one every 200 to 800 ms, some slots left quiet. At most one Node is down
+/// at a time, at most two network cuts hold at once, and one message loss, one cut of the
+/// voters and one recreate of each Collection at a time.
+fn plan(seed: u64, steps: usize) -> Vec<Planned> {
+    let mut rng = Rng::new(seed);
+    let zero = Duration::ZERO;
+    let (mut at, mut down_free, mut lossy_free, mut voters_free) = (zero, zero, zero, zero);
+    let mut recreate_free = [zero; NAMES.len()];
+    let mut cuts: Vec<Duration> = Vec::new();
+    let mut plan = Vec::new();
+    while plan.len() < steps {
+        at += ms(200 + rng.below(600));
+        let hold = ms(1_000 + rng.below(7_000));
+        let down_hold = ms(1_000 + rng.below(9_000));
+        let a = rng.below(NODES as u64) as usize;
+        let b = (a + 1 + rng.below(NODES as u64 - 1) as usize) % NODES;
+        let shard = rng.below(SHARD_COUNT as u64) as usize;
+        let target = match rng.below(10) < 6 {
+            true => Target::PrimaryOf(shard),
+            false => Target::Node(a),
+        };
+        let c = rng.below(NAMES.len() as u64) as usize;
+        let (drop_permille, max_delay_ms) = (10 + rng.below(190), 5 + rng.below(195));
+        cuts.retain(|end| *end > at);
+        let cut_free = cuts.len() < 2;
+        let kind = rng.below(100);
+        let (step, hold) = match kind {
+            0..10 if cut_free => (Step::Partition(a, b), hold),
+            10..20 if cut_free => (Step::OneWay(a, b), hold),
+            20..28 if cut_free => (Step::CutOff(a), hold),
+            28..38 if cut_free => (Step::CutOffPrimary(shard), hold),
+            38..43 if cut_free && at >= voters_free => {
+                voters_free = at + hold;
+                (Step::VotersApart, hold)
+            }
+            43..51 if at >= lossy_free => {
+                lossy_free = at + hold;
+                let lossy = Step::Lossy {
+                    drop_permille,
+                    max_delay_ms,
+                };
+                (lossy, hold)
+            }
+            51..75 if at >= down_free => {
+                // Its restart, and its Replicas catching up, before the next.
+                down_free = at + down_hold + Duration::from_secs(5);
+                let down = [Down::Crash, Down::PowerCut, Down::Planned][(kind - 51) as usize / 8];
+                (Step::Down(down, target), down_hold)
+            }
+            75..85 => (Step::Stall(shard), down_hold),
+            85..90 if at >= recreate_free[c] => {
+                recreate_free[c] = at + Duration::from_secs(30);
+                (Step::Recreate(c), zero)
+            }
+            _ => continue,
+        };
+        if matches!(
+            step,
+            Step::Partition(..)
+                | Step::OneWay(..)
+                | Step::CutOff(_)
+                | Step::CutOffPrimary(_)
+                | Step::VotersApart
+        ) {
+            cuts.push(at + hold);
+        }
+        plan.push(Planned { at, hold, step });
+    }
+    plan
+}
+
+// ---------------------------------------------------------------------------------------------
+// A disk whose syncs a step holds.
+
+/// The directories whose syncs wait, each but for one directory under it.
+#[derive(Default)]
+struct Holds {
+    held: Mutex<Vec<(PathBuf, PathBuf)>>,
+    released: Condvar,
+}
+
+impl Holds {
+    /// The syncs of files and directories under `dir` wait, but those under `except`.
+    fn hold(&self, dir: PathBuf, except: PathBuf) {
+        lock(&self.held).push((dir, except));
+    }
+
+    fn release(&self, dir: &Path) {
+        lock(&self.held).retain(|(d, _)| d != dir);
+        self.released.notify_all();
+    }
+
+    fn release_all(&self) {
+        lock(&self.held).clear();
+        self.released.notify_all();
+    }
+
+    fn wait(&self, path: &Path) {
+        let held = |h: &Vec<(PathBuf, PathBuf)>| {
+            (h.iter()).any(|(dir, except)| path.starts_with(dir) && !path.starts_with(except))
+        };
+        let mut h = lock(&self.held);
+        while held(&h) {
+            h = self.released.wait(h).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+/// A Node's disk: its `FaultFs`, whose syncs under a held directory wait first.
+struct HoldFs {
+    inner: Arc<dyn Fs>,
+    holds: Arc<Holds>,
+}
+
+struct HoldFile {
+    file: Box<dyn FsFile>,
+    path: PathBuf,
+    holds: Arc<Holds>,
+}
+
+impl HoldFs {
+    fn file(&self, path: &Path, file: Box<dyn FsFile>) -> Box<dyn FsFile> {
+        let (path, holds) = (path.to_owned(), Arc::clone(&self.holds));
+        Box::new(HoldFile { file, path, holds })
+    }
+}
+
+impl Fs for HoldFs {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(self.file(path, self.inner.create(path)?))
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(self.file(path, self.inner.open(path)?))
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        Ok(self.file(path, self.inner.open_append(path)?))
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        self.inner.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        self.inner.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        self.holds.wait(dir);
+        self.inner.sync_dir(dir)
+    }
+    fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        self.inner.crash_point(name)
+    }
+}
+
+impl FsFile for HoldFile {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.file.append(buf)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.file.read_at(offset, buf)
+    }
+    fn will_need(&self, offset: u64, len: u64) {
+        self.file.will_need(offset, len)
+    }
+    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.file.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), FsError> {
+        self.holds.wait(&self.path);
+        self.file.sync_data()
+    }
+    fn sync_all(&self) -> Result<(), FsError> {
+        self.holds.wait(&self.path);
+        self.file.sync_all()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Nodes.
+
+/// A running Node.
+struct Up {
+    coordinator: Arc<Coordinator>,
+    api: Router,
+    fault: Arc<FaultFs>,
+    holds: Arc<Holds>,
+    /// Set once the Node goes down: a client's call through it ends then, unanswered.
+    gone: tokio::sync::watch::Sender<bool>,
+    start: u32,
+}
+
+/// One of the four Nodes, up or down.
+struct Slot {
+    addr: String,
+    up: Mutex<Option<Up>>,
+    starts: AtomicU64,
+}
+
+impl Slot {
+    fn is_up(&self) -> bool {
+        lock(&self.up).is_some()
+    }
+
+    fn coordinator(&self) -> Option<(Arc<Coordinator>, u32)> {
+        (lock(&self.up).as_ref()).map(|u| (Arc::clone(&u.coordinator), u.start))
+    }
+
+    /// Its API and the signal it goes down by.
+    fn client(&self) -> Option<(Router, tokio::sync::watch::Receiver<bool>)> {
+        (lock(&self.up).as_ref()).map(|u| (u.api.clone(), u.gone.subscribe()))
+    }
+}
+
+/// The configuration of Node `dir`: Packs seal and compact within moments.
+fn node_config(dir: &Path) -> Config {
+    let mut config = config(dir);
+    config.server.request_deadline = DEADLINE;
+    config.server.max_collections_per_tenant = 3;
+    config.engine.log.seal_age = ms(100);
+    config.engine.log.maintenance_interval = ms(50);
+    config.engine.compaction.interval = ms(500);
+    config.engine.compaction.small_pack_count_trigger = 4;
+    config.engine.compaction.dead_fraction_trigger = 0.3;
+    config.server.cluster_key_file = dir.join("cluster.key");
+    std::fs::write(&config.server.cluster_key_file, CLUSTER_KEY).unwrap();
+    config.validate().unwrap();
+    config
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the clients did.
+
+#[derive(Debug, Clone, PartialEq)]
+enum Outcome {
+    Acked {
+        shard: u32,
+        seq: u64,
+    },
+    /// Refused before it was written: never written.
+    NotTaken(String),
+    /// No answer, or one that does not say: it may or may not have been written.
+    Unknown(String),
+}
+
+#[derive(Debug, Clone)]
+struct Attempt {
+    node: usize,
+    sent: Duration,
+    answered: Duration,
+    outcome: Outcome,
+}
+
+#[derive(Debug, Clone)]
+struct Write {
+    client: usize,
+    coll: usize,
+    epoch: u32,
+    key: String,
+    op_id: String,
+    /// What a put stores; `None` for a delete.
+    fields: Option<Value>,
+    attempts: Vec<Attempt>,
+    /// The Shard and Seq it committed at, once resolved; `None` if it did not.
+    committed: Option<(u32, u64)>,
+}
+
+impl Write {
+    fn sent(&self) -> Duration {
+        self.attempts[0].sent
+    }
+
+    /// The Shard and Seq it was acknowledged with, and when.
+    fn acked(&self) -> Option<(u32, u64, Duration)> {
+        self.attempts.iter().find_map(|a| match a.outcome {
+            Outcome::Acked { shard, seq } => Some((shard, seq, a.answered)),
+            _ => None,
+        })
+    }
+
+    fn taken(&self) -> bool {
+        (self.attempts.iter()).any(|a| !matches!(a.outcome, Outcome::NotTaken(_)))
+    }
+
+    fn describe(&self) -> String {
+        let what = match &self.fields {
+            Some(_) => "put",
+            None => "delete",
+        };
+        let attempts: Vec<String> = (self.attempts.iter())
+            .map(|a| {
+                let (s, r) = (a.sent.as_secs_f64(), a.answered.as_secs_f64());
+                format!("n{} {s:.3}s-{r:.3}s {:?}", a.node, a.outcome)
+            })
+            .collect();
+        format!(
+            "{what} of {}.{} {} as {} by client {} [{}] committed {:?}",
+            NAMES[self.coll],
+            self.epoch,
+            self.key,
+            self.op_id,
+            self.client,
+            attempts.join("; "),
+            self.committed
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Read {
+    Doc { shard: u32, seq: u64, fields: Value },
+    Absent,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct Get {
+    client: usize,
+    coll: usize,
+    epoch: u32,
+    key: String,
+    node: usize,
+    sent: Duration,
+    answered: Duration,
+    read: Read,
+}
+
+impl Get {
+    fn describe(&self) -> String {
+        let (s, r) = (self.sent.as_secs_f64(), self.answered.as_secs_f64());
+        let read = match &self.read {
+            Read::Doc { shard, seq, fields } => {
+                format!("Shard {shard} Seq {seq} title {}", fields["title"])
+            }
+            other => format!("{other:?}"),
+        };
+        format!(
+            "get of {}.{} {} by client {} through n{} {s:.3}s-{r:.3}s: {read}",
+            NAMES[self.coll], self.epoch, self.key, self.client, self.node
+        )
+    }
+}
+
+#[derive(Default)]
+struct History {
+    writes: Vec<Write>,
+    gets: Vec<Get>,
+}
+
+/// A Collection's incarnation the clients write to.
+struct Held {
+    epoch: u32,
+    collection: Arc<Collection>,
+    paused: bool,
+    in_flight: usize,
+}
+
+/// A Shard's Primary Replica lost, and how long writes and gets took to be answered again.
+struct Loss {
+    cause: &'static str,
+    /// Whether no other step was under way.
+    alone: bool,
+    shard: String,
+    at: Duration,
+    wrote: Option<Duration>,
+    read: Option<Duration>,
+}
+
+/// What the run saw of each Shard's Primary Replicas.
+#[derive(Default)]
+struct Primaries {
+    /// Each Shard and term: the Nodes whose Replica led in it.
+    by_term: HashMap<(ShardIdentity, u64), BTreeSet<usize>>,
+    /// Each Shard's Primary Replica in the latest term seen.
+    current: HashMap<ShardIdentity, (u64, usize)>,
+    /// Each running Replica: the entry its Engine held at its start, and an entry it applied
+    /// past what its openraft reported committed, since when.
+    applied: HashMap<usize, (Option<Entry>, Suspect)>,
+}
+
+/// An entry of a Replication group: its term and index.
+type Entry = (u64, u64);
+
+/// An entry an Engine applied that its Replica did not report committed, since when.
+type Suspect = Option<(Entry, Instant)>;
+
+// ---------------------------------------------------------------------------------------------
+// The run.
+
+struct Sim {
+    seed: u64,
+    start: Instant,
+    lines: Mutex<Vec<String>>,
+    network: Arc<InMemoryNetwork>,
+    dirs: Vec<tempfile::TempDir>,
+    configs: Vec<Config>,
+    disks: Vec<Arc<dyn Fs>>,
+    slots: Vec<Slot>,
+    /// How many steps cut each direction between two Nodes.
+    cuts: Mutex<HashMap<(usize, usize), u32>>,
+    held: Mutex<Vec<Held>>,
+    drained: Condvar,
+    history: Mutex<History>,
+    primaries: Mutex<Primaries>,
+    /// Each Shard's label.
+    names: Mutex<HashMap<ShardIdentity, String>>,
+    /// Held by a step dropping and creating a Collection again: one at a time, so writes
+    /// resolved before a drop are sent to their own incarnation, and one Collection at least
+    /// takes the clients' operations meanwhile.
+    recreating: Mutex<()>,
+    /// The steps under way.
+    active: AtomicU64,
+    losses: Mutex<Vec<Loss>>,
+    violations: Mutex<Vec<String>>,
+    reported: Mutex<HashSet<String>>,
+    /// The clients and probes stop.
+    stop: AtomicBool,
+    /// The sampler stops.
+    done: AtomicBool,
+    /// A bound was passed that the run cannot go on from.
+    aborted: AtomicBool,
+    probes: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Sim {
+    fn at(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn line(&self, text: impl AsRef<str>) {
+        let at = self.at().as_secs_f64();
+        lock(&self.lines).push(format!("{at:>8.3}s {}", text.as_ref()));
+    }
+
+    fn violation(&self, text: impl Into<String>) {
+        let text = text.into();
+        self.line(format!("VIOLATION: {text}"));
+        lock(&self.violations).push(text);
+    }
+
+    /// A violation reported once for its `key`.
+    fn violation_once(&self, key: String, text: impl Into<String>) {
+        if lock(&self.reported).insert(key) {
+            self.violation(text);
+        }
+    }
+
+    /// A violation the run cannot go on from: it stops scheduling steps and reports.
+    fn fatal(&self, text: impl Into<String>) {
+        self.violation(text);
+        self.aborted.store(true, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
+    }
+
+    fn label(&self, coll: usize, epoch: u32, at: usize) -> String {
+        format!("{}.{epoch} Shard {}", NAMES[coll], at + 1)
+    }
+
+    /// Shard `identity`'s label, as [`Self::label`] names it.
+    fn name(&self, identity: ShardIdentity) -> String {
+        let named = lock(&self.names).get(&identity).cloned();
+        named.unwrap_or_else(|| identity.label())
+    }
+
+    /// Names the Shards of incarnation `epoch` of Collection `coll`.
+    fn named(&self, coll: usize, epoch: u32, collection: &Collection) {
+        let mut names = lock(&self.names);
+        for at in 0..SHARDS {
+            names.insert(collection.identity(at), self.label(coll, epoch, at));
+        }
+    }
+
+    /// Shard `s`'s incarnation now: its Collection index, epoch, position and identity.
+    fn shard(&self, s: usize) -> (usize, u32, usize, ShardIdentity) {
+        let (coll, at) = (s / SHARDS, s % SHARDS);
+        let held = lock(&self.held);
+        (
+            coll,
+            held[coll].epoch,
+            at,
+            held[coll].collection.identity(at),
+        )
+    }
+
+    fn add_cut(&self, from: usize, to: usize) {
+        let mut cuts = lock(&self.cuts);
+        let n = cuts.entry((from, to)).or_default();
+        *n += 1;
+        if *n == 1 {
+            self.network
+                .cut(&self.slots[from].addr, &self.slots[to].addr);
+        }
+    }
+
+    fn remove_cut(&self, from: usize, to: usize) {
+        let mut cuts = lock(&self.cuts);
+        // None once the run's end healed every cut.
+        let Some(n) = cuts.get_mut(&(from, to)) else {
+            return;
+        };
+        *n -= 1;
+        if *n == 0 {
+            cuts.remove(&(from, to));
+            self.network
+                .uncut(&self.slots[from].addr, &self.slots[to].addr);
+        }
+    }
+
+    /// The first Node up from `from` on, but `not`.
+    fn up_from(&self, from: usize, not: Option<usize>) -> Option<usize> {
+        (0..NODES)
+            .map(|k| (from + k) % NODES)
+            .find(|&n| Some(n) != not && self.slots[n].is_up())
+    }
+
+    /// The Node of Shard `identity`'s Primary Replica, as last seen, if it is up.
+    fn primary(&self, identity: ShardIdentity) -> Option<(u64, usize)> {
+        let current = lock(&self.primaries).current.get(&identity).copied();
+        current.filter(|(_, n)| self.slots[*n].is_up())
+    }
+
+    // --- clients ------------------------------------------------------------------------------
+
+    /// An operation on the Collection `pick` (or the next one) begins, unless both are paused:
+    /// its index, epoch and Collection.
+    fn begin_op(&self, pick: usize, only: bool) -> Option<(usize, u32, Arc<Collection>)> {
+        let mut held = lock(&self.held);
+        let tries = if only { 1 } else { held.len() };
+        for k in 0..tries {
+            let c = (pick + k) % held.len();
+            if !held[c].paused {
+                held[c].in_flight += 1;
+                return Some((c, held[c].epoch, Arc::clone(&held[c].collection)));
+            }
+        }
+        None
+    }
+
+    fn end_op(&self, coll: usize) {
+        lock(&self.held)[coll].in_flight -= 1;
+        self.drained.notify_all();
+    }
+
+    /// One request through Node `node`, which ends unanswered if the Node goes down meanwhile
+    /// or no answer comes within [`ANSWER_WITHIN`] (a violation).
+    fn call(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        node: usize,
+        (method, path, headers, body): (&str, &str, &[(&str, &str)], &str),
+    ) -> Result<(StatusCode, Value), String> {
+        let Some((api, mut gone)) = self.slots[node].client() else {
+            return Err("its Node is down".into());
+        };
+        let sent = self.at();
+        let answer = rt.block_on(async {
+            tokio::select! {
+                (status, _, answer) = send_once_as(&api, Some(MANAGEMENT_KEY), method, path, headers, body) => Ok((status, answer)),
+                _ = gone.wait_for(|g| *g) => Err("its Node went down".to_owned()),
+                _ = tokio::time::sleep(ANSWER_WITHIN) => Err("unanswered".to_owned()),
+            }
+        });
+        if answer.as_ref().is_err_and(|e| e == "unanswered") {
+            let at = sent.as_secs_f64();
+            self.violation(format!(
+                "{method} {path} through n{node}, sent at {at:.3}s, was not answered within {ANSWER_WITHIN:?}"
+            ));
+        }
+        answer
+    }
+
+    /// One attempt of a write through `node`.
+    fn attempt(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        node: usize,
+        path: &str,
+        op_id: &str,
+        fields: &Option<Value>,
+    ) -> Attempt {
+        let sent = self.at();
+        let headers = [("Op-Id", op_id)];
+        let call = match fields {
+            Some(fields) => {
+                let body = json!({ "fields": fields }).to_string();
+                self.call(rt, node, ("PUT", path, &headers, &body))
+            }
+            None => self.call(rt, node, ("DELETE", path, &headers, "")),
+        };
+        let outcome = match call {
+            Ok((StatusCode::OK, written)) => Outcome::Acked {
+                shard: written["shard"].as_u64().unwrap() as u32,
+                seq: written["seq"].as_u64().unwrap(),
+            },
+            Ok((StatusCode::NOT_FOUND, refused)) => {
+                Outcome::NotTaken(refused["error"]["message"].to_string())
+            }
+            Ok((
+                status @ (StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS),
+                answer,
+            )) => Outcome::Unknown(format!("{status} {}", answer["error"]["code"])),
+            Ok((status, answer)) => {
+                self.violation(format!(
+                    "a write of {path} under Op id {op_id} through n{node} answered {status}: {answer}"
+                ));
+                match status.is_client_error() {
+                    true => Outcome::NotTaken(format!("{status}")),
+                    false => Outcome::Unknown(format!("{status}")),
+                }
+            }
+            Err(why) => Outcome::Unknown(why),
+        };
+        Attempt {
+            node,
+            sent,
+            answered: self.at(),
+            outcome,
+        }
+    }
+
+    /// A write of `key`, and, unanswered, once more through `second` under its Op id. Its
+    /// outcome.
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        client: usize,
+        (coll, epoch): (usize, u32),
+        key: &str,
+        op_id: String,
+        fields: Option<Value>,
+        (first, second): (usize, usize),
+    ) -> Option<(u32, u64, Duration)> {
+        let path = format!("{COLLECTIONS}/{}/documents/{key}", NAMES[coll]);
+        let mut attempts = vec![self.attempt(rt, first, &path, &op_id, &fields)];
+        if matches!(attempts[0].outcome, Outcome::Unknown(_)) {
+            let second = self.up_from(second, Some(first)).unwrap_or(second);
+            attempts.push(self.attempt(rt, second, &path, &op_id, &fields));
+        }
+        let write = Write {
+            client,
+            coll,
+            epoch,
+            key: key.to_owned(),
+            op_id,
+            fields,
+            attempts,
+            committed: None,
+        };
+        let acks: BTreeSet<(u32, u64)> = (write.attempts.iter())
+            .filter_map(|a| match a.outcome {
+                Outcome::Acked { shard, seq } => Some((shard, seq)),
+                _ => None,
+            })
+            .collect();
+        if acks.len() > 1 {
+            self.violation(format!(
+                "one Op id acknowledged at two Seqs: {}",
+                write.describe()
+            ));
+        }
+        let acked = write.acked();
+        lock(&self.history).writes.push(write);
+        acked
+    }
+
+    /// A get of `key` through `node`: what it read.
+    fn get(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        client: usize,
+        (coll, epoch): (usize, u32),
+        key: &str,
+        node: usize,
+    ) -> Read {
+        let path = format!("{COLLECTIONS}/{}/documents/{key}", NAMES[coll]);
+        let sent = self.at();
+        let read = match self.call(rt, node, ("GET", &path, &[], "")) {
+            Ok((StatusCode::OK, got)) => Read::Doc {
+                shard: got["shard"].as_u64().unwrap() as u32,
+                seq: got["seq"].as_u64().unwrap(),
+                fields: got["fields"].clone(),
+            },
+            Ok((StatusCode::NOT_FOUND, refused)) => {
+                let message = refused["error"]["message"].as_str().unwrap_or_default();
+                match message.starts_with("no document") {
+                    true => Read::Absent,
+                    false => Read::Failed(message.to_owned()),
+                }
+            }
+            Ok((
+                status @ (StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS),
+                answer,
+            )) => Read::Failed(format!("{status} {}", answer["error"]["code"])),
+            Ok((status, answer)) => {
+                self.violation(format!(
+                    "a get of {path} through n{node} answered {status}: {answer}"
+                ));
+                Read::Failed(format!("{status}"))
+            }
+            Err(why) => Read::Failed(why),
+        };
+        let get = Get {
+            client,
+            coll,
+            epoch,
+            key: key.to_owned(),
+            node,
+            sent,
+            answered: self.at(),
+            read: read.clone(),
+        };
+        lock(&self.history).gets.push(get);
+        read
+    }
+
+    /// Client `me`: puts, deletes and gets through random Nodes until the run stops. Each turn
+    /// draws all it may use first, so its draws repeat from the seed whatever the answers.
+    fn client(self: &Arc<Self>, me: usize) {
+        let mut rng = Rng::new(stream(self.seed, 100 + me as u64));
+        let rt = runtime();
+        let mut n = 0;
+        while !self.stop.load(Ordering::SeqCst) {
+            let (op, key) = (rng.below(100), format!("k{}", rng.below(KEYS)));
+            let (node, second) = (rng.below(NODES as u64), rng.below(NODES as u64));
+            let (pick, think) = (rng.below(NAMES.len() as u64), rng.below(10));
+            n += 1;
+            let Some((coll, epoch, _)) = self.begin_op(pick as usize, false) else {
+                std::thread::sleep(ms(50));
+                continue;
+            };
+            let Some(node) = self.up_from(node as usize, None) else {
+                self.end_op(coll);
+                std::thread::sleep(ms(50));
+                continue;
+            };
+            let op_id = format!("c{me}-{n}");
+            let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                0..45 => {
+                    let fields = json!({ "title": format!("v {op_id}"), "year": n });
+                    let at = (coll, epoch);
+                    let nodes = (node, second as usize);
+                    self.write(&rt, me, at, &key, op_id, Some(fields), nodes);
+                }
+                45..60 => {
+                    let nodes = (node, second as usize);
+                    self.write(&rt, me, (coll, epoch), &key, op_id, None, nodes);
+                }
+                _ => {
+                    self.get(&rt, me, (coll, epoch), &key, node);
+                }
+            }));
+            self.end_op(coll);
+            if let Err(panic) = turn {
+                let why = panicked(panic);
+                self.violation(format!("client {me}'s turn {n} panicked: {why}"));
+            }
+            std::thread::sleep(ms(think));
+        }
+    }
+
+    // --- the sampler --------------------------------------------------------------------------
+
+    /// Every 25 ms until the run is done: the Primary Replica each running Replica says it is,
+    /// in which term; each Engine's applied entry against what its openraft committed; and why
+    /// a Node up stops, if it does.
+    fn sample(self: &Arc<Self>) {
+        while !self.done.load(Ordering::SeqCst) {
+            for n in 0..NODES {
+                let Some((coordinator, start)) = self.slots[n].coordinator() else {
+                    continue;
+                };
+                // A Node the run takes down stops as planned, or fails once its power is cut:
+                // only a Node still up and of the same start counts.
+                let stopping = coordinator
+                    .stopping()
+                    .filter(|why| *why != Stop::Terminated);
+                let same = || self.slots[n].coordinator().is_some_and(|(_, s)| s == start);
+                if let Some(why) = stopping.filter(|_| same()) {
+                    let not_open = coordinator.not_open();
+                    self.violation_once(
+                        format!("stops {n} {start}"),
+                        format!("n{n} (start {start}) stops: {why:?}; not open: {not_open:?}"),
+                    );
+                }
+                for (identity, replica) in coordinator.groups().running_replicas() {
+                    let applied = (replica.shard())
+                        .and_then(|s| s.replication_checkpoint()?.entry)
+                        .map(|e| (e.primary_term, e.index));
+                    let m = replica.raft().metrics().borrow_watched().clone();
+                    if m.current_leader == Some(m.id) {
+                        self.saw_primary(identity, m.current_term, n);
+                    }
+                    let key = Arc::as_ptr(&replica) as usize;
+                    self.applied(key, (identity, n), applied, &m);
+                }
+            }
+            std::thread::sleep(ms(25));
+        }
+    }
+
+    fn saw_primary(&self, identity: ShardIdentity, term: u64, n: usize) {
+        let mut p = lock(&self.primaries);
+        let leaders = p.by_term.entry((identity, term)).or_default();
+        if leaders.insert(n) && leaders.len() > 1 {
+            let nodes: Vec<String> = leaders.iter().map(|n| format!("n{n}")).collect();
+            let text = format!(
+                "two Primary Replicas of {} in term {term}: {}",
+                self.name(identity),
+                nodes.join(", ")
+            );
+            drop(p);
+            self.violation(text);
+            p = lock(&self.primaries);
+        }
+        if p.current
+            .get(&identity)
+            .is_none_or(|(t, at)| term > *t || (term == *t && n != *at))
+        {
+            p.current.insert(identity, (term, n));
+            drop(p);
+            self.line(format!(
+                "{}: Primary Replica n{n} in term {term}",
+                self.name(identity)
+            ));
+        }
+    }
+
+    /// The Engine of Replica `key` (of Shard `identity` on Node `n`) applied through entry
+    /// `applied` (term, index); `m` is its openraft's metrics, read after. Past the entry its
+    /// Engine held at the Replica's start, an entry an Engine applied is committed, the very
+    /// entry where its Replica reports the one it committed last: openraft's metrics lagging its
+    /// state machine pass, an entry not so past [`COMMIT_LAG`] does not.
+    fn applied(
+        &self,
+        key: usize,
+        (identity, n): (ShardIdentity, usize),
+        applied: Option<(u64, u64)>,
+        m: &openraft::RaftMetrics<thoth_replication::group::Types>,
+    ) {
+        let committed = m.local_committed.map(|l| (l.leader_id.term, l.index));
+        let held = |(term, index): (u64, u64)| {
+            committed.is_some_and(|(t, c)| c > index || (c, t) == (index, term))
+        };
+        let mut p = lock(&self.primaries);
+        let (first, suspect) = p.applied.entry(key).or_insert((applied, None));
+        let past = applied.filter(|a| first.is_none_or(|f| a.1 > f.1));
+        match (past, *suspect) {
+            (Some(a), None) if !held(a) => *suspect = Some((a, Instant::now())),
+            (_, Some((a, _))) if held(a) => *suspect = None,
+            (_, Some(((term, index), since))) if since.elapsed() > COMMIT_LAG => {
+                *suspect = None;
+                drop(p);
+                self.violation(format!(
+                    "the Engine of {}'s Replica on n{n} applied entry {index} of term {term}, which its Replica does not report committed {COMMIT_LAG:?} later (committed: {committed:?}, as term and index)",
+                    self.name(identity)
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // --- Nodes down and up --------------------------------------------------------------------
+
+    /// Takes Node `n` down by `down`: false if a bound was passed (the run is aborted).
+    fn take_down(&self, n: usize, down: Down) -> bool {
+        let Some(up) = lock(&self.slots[n].up).take() else {
+            return true;
+        };
+        let Up {
+            coordinator,
+            api,
+            fault,
+            holds,
+            gone,
+            start,
+        } = up;
+        let began = Instant::now();
+        if down == Down::Planned {
+            coordinator.stop(Stop::Terminated);
+            let closing = Arc::clone(&coordinator);
+            if within(CLOSE_WITHIN, move || closing.close()).is_none() {
+                self.fatal(format!(
+                    "n{n}'s planned stop did not close within {CLOSE_WITHIN:?}"
+                ));
+                return false;
+            }
+            let handed = coordinator.groups().handed_over();
+            let took = began.elapsed();
+            self.line(format!(
+                "n{n} closed in {took:?}: Primary Replicas held and handed over {handed:?}"
+            ));
+        }
+        self.network.stop(&self.slots[n].addr);
+        for o in (0..NODES).filter(|o| *o != n) {
+            self.add_cut(n, o);
+            self.add_cut(o, n);
+        }
+        let _ = gone.send(true);
+        holds.release_all();
+        if down == Down::PowerCut && within(STOP_WITHIN, move || drop(fault.recover())).is_none() {
+            self.fatal(format!(
+                "n{n}'s disk did not settle within {STOP_WITHIN:?} of its power cut"
+            ));
+            return false;
+        }
+        drop(api);
+        let mut coordinator = coordinator;
+        let held = Instant::now();
+        let stopped = loop {
+            match Arc::try_unwrap(coordinator) {
+                Ok(stopped) => break stopped,
+                Err(still) => coordinator = still,
+            }
+            if held.elapsed() > STOP_WITHIN {
+                self.fatal(format!(
+                    "n{n} (start {start}) was not stopped within {STOP_WITHIN:?} of its {down:?}: its Coordinator is still held"
+                ));
+                return false;
+            }
+            std::thread::sleep(ms(10));
+        };
+        if within(STOP_WITHIN, move || drop(stopped)).is_none() {
+            self.fatal(format!(
+                "n{n}'s Coordinator did not drop within {STOP_WITHIN:?} of its {down:?}"
+            ));
+            return false;
+        }
+        let took = began.elapsed();
+        self.line(format!("n{n} down ({down:?}) in {took:?}"));
+        true
+    }
+
+    /// Starts Node `n` again on what its disk holds: false if it does not start.
+    fn bring_up(&self, n: usize) -> bool {
+        if self.slots[n].is_up() {
+            return true;
+        }
+        for o in (0..NODES).filter(|o| *o != n) {
+            self.remove_cut(n, o);
+            self.remove_cut(o, n);
+        }
+        let began = Instant::now();
+        let fault = Arc::new(FaultFs::new(Arc::clone(&self.disks[n])));
+        let holds = Arc::new(Holds::default());
+        let fs: Arc<dyn Fs> = Arc::new(HoldFs {
+            inner: Arc::clone(&fault) as Arc<dyn Fs>,
+            holds: Arc::clone(&holds),
+        });
+        let (config, network) = (self.configs[n].clone(), Arc::clone(&self.network));
+        let opened = within(OPEN_WITHIN, move || {
+            Coordinator::open_on(fs, &config, network).map_err(|e| e.to_string())
+        });
+        let coordinator = match opened {
+            None => {
+                self.fatal(format!("n{n} did not start within {OPEN_WITHIN:?}"));
+                return false;
+            }
+            Some(Err(why)) => {
+                self.fatal(format!("n{n} does not start again: {why}"));
+                return false;
+            }
+            Some(Ok(coordinator)) => coordinator,
+        };
+        let start = self.slots[n].starts.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+        let up = Up {
+            api: thoth_server::http::router(Arc::clone(&coordinator)),
+            coordinator,
+            fault,
+            holds,
+            gone: tokio::sync::watch::channel(false).0,
+            start,
+        };
+        *lock(&self.slots[n].up) = Some(up);
+        self.line(format!("n{n} up (start {start}) in {:?}", began.elapsed()));
+        true
+    }
+
+    /// The Shards whose Primary Replica is on Node `n` are lost for `cause`: a probe of each
+    /// times how long writes and gets take to be answered again.
+    fn lost(self: &Arc<Self>, n: usize, cause: &'static str) {
+        for s in 0..SHARD_COUNT {
+            let (coll, epoch, at, identity) = self.shard(s);
+            if self.primary(identity).map(|(_, p)| p) != Some(n) {
+                continue;
+            }
+            let label = self.label(coll, epoch, at);
+            let k = {
+                let mut losses = lock(&self.losses);
+                losses.push(Loss {
+                    cause,
+                    alone: self.active.load(Ordering::SeqCst) <= 1,
+                    shard: label.clone(),
+                    at: self.at(),
+                    wrote: None,
+                    read: None,
+                });
+                losses.len() - 1
+            };
+            self.line(format!(
+                "{label}'s Primary Replica on n{n} lost ({cause}): probe {k}"
+            ));
+            let sim = Arc::clone(self);
+            let probe = std::thread::spawn(move || sim.probe(k, (coll, epoch, at), n));
+            lock(&self.probes).push(probe);
+        }
+    }
+
+    /// Probe `k`: a write, then a get, of a key of Shard `at` of incarnation `epoch` of
+    /// Collection `coll`, through any Node but `lost`, until each is answered.
+    fn probe(self: &Arc<Self>, k: usize, (coll, epoch, at): (usize, u32, usize), lost: usize) {
+        let mut rng = Rng::new(stream(self.seed, 1_000 + k as u64));
+        let rt = runtime();
+        let client = 1_000 + k;
+        let since = lock(&self.losses)[k].at;
+        let mut key = None;
+        let (mut wrote, mut n) = (false, 0);
+        while !self.stop.load(Ordering::SeqCst) {
+            let Some((c, e, collection)) = self.begin_op(coll, true) else {
+                break;
+            };
+            if e != epoch || c != coll {
+                self.end_op(c);
+                break;
+            }
+            let key = key.get_or_insert_with(|| {
+                let on = |i: &u64| collection.shard_of(format!("p{i}").as_bytes()) == at;
+                format!("p{}", (0..).find(on).unwrap())
+            });
+            let from = rng.below(NODES as u64) as usize;
+            let Some(node) = self.up_from(from, Some(lost)) else {
+                self.end_op(coll);
+                std::thread::sleep(ms(20));
+                continue;
+            };
+            n += 1;
+            let answered = if !wrote {
+                let fields = json!({ "title": format!("probe {k}-{n}"), "year": n });
+                let op_id = format!("probe{k}-{n}");
+                let second = rng.below(NODES as u64) as usize;
+                let acked = self.write(
+                    &rt,
+                    client,
+                    (coll, epoch),
+                    key,
+                    op_id,
+                    Some(fields),
+                    (node, second),
+                );
+                acked.map(|(_, _, at)| at)
+            } else {
+                let read = self.get(&rt, client, (coll, epoch), key, node);
+                (!matches!(read, Read::Failed(_))).then(|| self.at())
+            };
+            self.end_op(coll);
+            if let Some(answered) = answered {
+                let took = answered.saturating_sub(since);
+                let mut losses = lock(&self.losses);
+                match wrote {
+                    false => losses[k].wrote = Some(took),
+                    true => {
+                        losses[k].read = Some(took);
+                        break;
+                    }
+                }
+                wrote = true;
+            }
+            std::thread::sleep(ms(20));
+        }
+    }
+
+    // --- steps --------------------------------------------------------------------------------
+
+    /// A network step begins: the cuts it made, to undo at its end.
+    fn begin(self: &Arc<Self>, i: usize, step: &Step) -> Vec<(usize, usize)> {
+        let both = |a: usize, b: usize| vec![(a, b), (b, a)];
+        let off = |n: usize| -> Vec<(usize, usize)> {
+            (0..NODES)
+                .filter(|o| *o != n)
+                .flat_map(|o| both(n, o))
+                .collect()
+        };
+        let cuts = match *step {
+            Step::Partition(a, b) => both(a, b),
+            Step::OneWay(from, to) => vec![(from, to)],
+            Step::CutOff(n) => {
+                self.lost(n, "cut off");
+                off(n)
+            }
+            Step::CutOffPrimary(s) => {
+                let (coll, epoch, at, identity) = self.shard(s);
+                match self.primary(identity) {
+                    Some((term, n)) => {
+                        let label = self.label(coll, epoch, at);
+                        self.line(format!(
+                            "step {i}: {label}'s Primary Replica is n{n} (term {term})"
+                        ));
+                        self.lost(n, "cut off");
+                        off(n)
+                    }
+                    None => {
+                        self.line(format!("step {i}: no Primary Replica known, nothing cut"));
+                        Vec::new()
+                    }
+                }
+            }
+            Step::VotersApart => {
+                let catalog = (0..NODES).find_map(|n| self.slots[n].coordinator());
+                let voters: Vec<usize> = match catalog {
+                    Some((c, _)) => (c.catalog().nodes.iter())
+                        .filter(|(_, r)| r.voter)
+                        .filter_map(|(id, _)| {
+                            let addr = id.to_string();
+                            self.slots.iter().position(|s| s.addr == addr)
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.line(format!("step {i}: the voters are {voters:?}"));
+                let mut cuts = Vec::new();
+                for (k, a) in voters.iter().enumerate() {
+                    for b in &voters[k + 1..] {
+                        cuts.extend(both(*a, *b));
+                    }
+                }
+                cuts
+            }
+            Step::Lossy {
+                drop_permille,
+                max_delay_ms,
+            } => {
+                let faults = Faults {
+                    drop: drop_permille as f64 / 1_000.0,
+                    max_delay: ms(max_delay_ms),
+                };
+                self.network.set_faults(faults);
+                Vec::new()
+            }
+            _ => unreachable!("not a network step"),
+        };
+        for (from, to) in &cuts {
+            self.add_cut(*from, *to);
+        }
+        cuts
+    }
+
+    fn end(&self, step: &Step, cuts: Vec<(usize, usize)>) {
+        for (from, to) in cuts {
+            self.remove_cut(from, to);
+        }
+        if matches!(step, Step::Lossy { .. }) {
+            self.network.set_faults(Faults::default());
+        }
+    }
+
+    /// Step `i`, `down` of `target`, held `hold`, its Node started again at `until`.
+    fn down_step(self: &Arc<Self>, i: usize, down: Down, target: Target, until: Instant) {
+        let n = match target {
+            Target::Node(n) => n,
+            Target::PrimaryOf(s) => {
+                let (coll, epoch, at, identity) = self.shard(s);
+                match self.primary(identity) {
+                    Some((_, n)) => n,
+                    None => {
+                        let label = self.label(coll, epoch, at);
+                        self.line(format!(
+                            "step {i}: {label} has no Primary Replica known: nothing taken down"
+                        ));
+                        return;
+                    }
+                }
+            }
+        };
+        let began = Instant::now();
+        while !self.slots[n].is_up() {
+            if self.aborted() || began.elapsed() > OPEN_WITHIN {
+                self.line(format!("step {i}: n{n} is still down: nothing taken down"));
+                return;
+            }
+            std::thread::sleep(ms(20));
+        }
+        self.line(format!("step {i}: n{n} goes down ({down:?})"));
+        let cause = match down {
+            Down::Crash => "crashed",
+            Down::PowerCut => "power cut",
+            Down::Planned => "planned stop",
+        };
+        self.lost(n, cause);
+        if !self.take_down(n, down) {
+            return;
+        }
+        while Instant::now() < until && !self.aborted() {
+            std::thread::sleep(ms(20));
+        }
+        if !self.aborted() {
+            self.bring_up(n);
+        }
+    }
+
+    /// Step `i`: the Engine of Shard `s`'s Primary Replica stalls until `until`.
+    fn stall_step(self: &Arc<Self>, i: usize, s: usize, until: Instant) {
+        let (coll, epoch, at, identity) = self.shard(s);
+        let label = self.label(coll, epoch, at);
+        let Some((_, n)) = self.primary(identity) else {
+            self.line(format!(
+                "step {i}: {label} has no Primary Replica known: no stall"
+            ));
+            return;
+        };
+        let Some(holds) = (lock(&self.slots[n].up).as_ref()).map(|u| Arc::clone(&u.holds)) else {
+            return;
+        };
+        let shard_id = {
+            let held = lock(&self.held);
+            held[coll].collection.shards[at].shard_id
+        };
+        let dir = (self.dirs[n].path().join("collections"))
+            .join(Uuid::from_u128(identity.collection_id).to_string())
+            .join(format!("shard-{shard_id}"));
+        self.line(format!("step {i}: {label}'s Engine on n{n} stalls"));
+        holds.hold(dir.clone(), dir.join("wal"));
+        while Instant::now() < until && !self.aborted() {
+            std::thread::sleep(ms(20));
+        }
+        holds.release(&dir);
+        self.line(format!("step {i}: {label}'s Engine on n{n} goes on"));
+    }
+
+    /// Step `i`: Collection `coll` is dropped and created again. Its clients pause, its writes
+    /// are resolved, then it is dropped, gone from every Node up, and created again as a new
+    /// incarnation.
+    fn recreate_step(self: &Arc<Self>, i: usize, coll: usize) {
+        let name = NAMES[coll];
+        let _alone = match self.recreating.try_lock() {
+            Ok(alone) => alone,
+            Err(_) => {
+                self.line(format!(
+                    "step {i}: a Collection is being created again: this step waits"
+                ));
+                lock(&self.recreating)
+            }
+        };
+        let epoch = {
+            let mut held = lock(&self.held);
+            held[coll].paused = true;
+            let began = Instant::now();
+            while held[coll].in_flight > 0 {
+                if began.elapsed() > ANSWER_WITHIN * 2 {
+                    drop(held);
+                    self.fatal(format!(
+                        "step {i}: the operations on {name} did not end within {:?}",
+                        ANSWER_WITHIN * 2
+                    ));
+                    return;
+                }
+                held = (self.drained.wait_timeout(held, ms(100)).unwrap()).0;
+            }
+            held[coll].epoch
+        };
+        self.line(format!(
+            "step {i}: {name}.{epoch} paused; its writes being resolved"
+        ));
+        if !self.resolve(coll, epoch) {
+            return;
+        }
+        let old = lock(&self.held)[coll].collection.id;
+        let path = format!("{COLLECTIONS}/{name}");
+        let dropped = self.catalog_call(i, ("DELETE", &path, ""), |s, a| {
+            s == StatusCode::ACCEPTED
+                || (s == StatusCode::NOT_FOUND && a.to_string().contains("no Collection"))
+        });
+        if dropped.is_none() {
+            return;
+        }
+        self.line(format!("step {i}: {name}.{epoch} dropping"));
+        let began = Instant::now();
+        loop {
+            let holds = (0..NODES)
+                .filter_map(|n| self.slots[n].coordinator())
+                .any(|(c, _)| (c.catalog().collections.iter()).any(|held| held.id == old));
+            if !holds {
+                break;
+            }
+            if began.elapsed() > CATALOG_WITHIN {
+                self.fatal(format!(
+                    "step {i}: {name}.{epoch} was not dropped within {CATALOG_WITHIN:?}"
+                ));
+                return;
+            }
+            std::thread::sleep(ms(50));
+        }
+        let decl = decl(name).to_string();
+        let created = self.catalog_call(i, ("POST", COLLECTIONS, &decl), |s, _| {
+            s == StatusCode::CREATED
+        });
+        let Some((_, created)) = created else {
+            return;
+        };
+        let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+        let collection = (0..NODES)
+            .filter_map(|n| self.slots[n].coordinator())
+            .find_map(|(c, _)| c.catalog().collections.iter().find(|h| h.id == id).cloned());
+        let Some(collection) = collection else {
+            self.fatal(format!(
+                "step {i}: {name} created as {id}, which no Node up holds"
+            ));
+            return;
+        };
+        self.named(coll, lock(&self.held)[coll].epoch + 1, &collection);
+        let mut held = lock(&self.held);
+        held[coll].epoch += 1;
+        held[coll].collection = Arc::new(collection);
+        held[coll].paused = false;
+        let epoch = held[coll].epoch;
+        drop(held);
+        self.line(format!("step {i}: {name}.{epoch} created ({id})"));
+    }
+
+    /// A Catalog call through any Node up, again while refused for want of a quorum or a
+    /// Primary Replica, until `done` says it was answered; past [`CATALOG_WITHIN`] the run is
+    /// aborted.
+    fn catalog_call(
+        &self,
+        i: usize,
+        (method, path, body): (&str, &str, &str),
+        done: impl Fn(StatusCode, &Value) -> bool,
+    ) -> Option<(StatusCode, Value)> {
+        let rt = runtime();
+        let began = Instant::now();
+        let (mut k, mut last) = (0, String::new());
+        loop {
+            k += 1;
+            if let Some(n) = self.up_from(k % NODES, None) {
+                if let Ok((status, answer)) = self.call(&rt, n, (method, path, &[], body)) {
+                    if done(status, &answer) {
+                        return Some((status, answer));
+                    }
+                    // Each change of answer is logged, not each answer.
+                    let why = format!("{status} {}", answer["error"]["message"]);
+                    if why != last {
+                        self.line(format!("step {i}: {method} {path} through n{n}: {why}"));
+                        last = why;
+                    }
+                    let retryable = [
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        StatusCode::CONFLICT,
+                        StatusCode::NOT_FOUND,
+                    ];
+                    if !retryable.contains(&status) {
+                        self.fatal(format!(
+                            "step {i}: {method} {path} through n{n} answered {status}: {answer}"
+                        ));
+                        return None;
+                    }
+                }
+            }
+            if began.elapsed() > CATALOG_WITHIN || self.aborted() {
+                self.fatal(format!(
+                    "step {i}: {method} {path} was not answered within {CATALOG_WITHIN:?}"
+                ));
+                return None;
+            }
+            std::thread::sleep(ms(100));
+        }
+    }
+
+    /// Resolves every write of incarnation `epoch` of Collection `coll` that may have been
+    /// taken: each is sent again under its Op id until answered, which is the Shard and Seq it
+    /// committed at, or commits it now. An acknowledged one must answer what it was
+    /// acknowledged with. False if one was not answered in time (the run is aborted).
+    fn resolve(self: &Arc<Self>, coll: usize, epoch: u32) -> bool {
+        let todo: Vec<usize> = (lock(&self.history).writes.iter().enumerate())
+            .filter(|(_, w)| w.coll == coll && w.epoch == epoch && w.taken())
+            .map(|(k, _)| k)
+            .collect();
+        let chunks: Vec<Vec<usize>> = (0..4)
+            .map(|t| todo.iter().copied().skip(t).step_by(4).collect())
+            .collect();
+        let workers: Vec<JoinHandle<bool>> = (chunks.into_iter().enumerate())
+            .map(|(t, chunk)| {
+                let sim = Arc::clone(self);
+                std::thread::spawn(move || {
+                    let rt = runtime();
+                    chunk.into_iter().all(|k| sim.resolve_one(&rt, k, t))
+                })
+            })
+            .collect();
+        let resolved: Vec<bool> = (workers.into_iter())
+            .map(|w| {
+                w.join().unwrap_or_else(|p| {
+                    self.fatal(format!("a write's resolution panicked: {}", panicked(p)));
+                    false
+                })
+            })
+            .collect();
+        resolved.into_iter().all(|r| r)
+    }
+
+    fn resolve_one(&self, rt: &tokio::runtime::Runtime, k: usize, t: usize) -> bool {
+        let w = lock(&self.history).writes[k].clone();
+        let path = format!("{COLLECTIONS}/{}/documents/{}", NAMES[w.coll], w.key);
+        let began = Instant::now();
+        let mut n = t;
+        loop {
+            n += 1;
+            if let Some(node) = self.up_from(n % NODES, None) {
+                let attempt = self.attempt(rt, node, &path, &w.op_id, &w.fields);
+                match attempt.outcome {
+                    Outcome::Acked { shard, seq } => {
+                        if let Some((s, q, _)) = w.acked() {
+                            if (s, q) != (shard, seq) {
+                                self.violation(format!(
+                                    "an acknowledged write sent again under its Op id answers Shard {shard} Seq {seq}: {}",
+                                    w.describe()
+                                ));
+                            }
+                        }
+                        lock(&self.history).writes[k].committed = Some((shard, seq));
+                        return true;
+                    }
+                    Outcome::NotTaken(why) if !why.contains("no Collection") => {
+                        self.violation(format!(
+                            "a write sent again under its Op id is refused ({why}): {}",
+                            w.describe()
+                        ));
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if began.elapsed() > CATALOG_WITHIN || self.aborted() {
+                self.fatal(format!(
+                    "a write sent again under its Op id was not answered within {CATALOG_WITHIN:?}: {}",
+                    w.describe()
+                ));
+                return false;
+            }
+            std::thread::sleep(ms(100));
+        }
+    }
+}
+
+/// A Collection of the clients: two Shards of three Data Replicas.
+fn decl(name: &str) -> Value {
+    json!({
+        "name": name,
+        "shards": SHARDS,
+        "data_replicas": 3,
+        "fields": { "title": { "text": {} }, "year": { "filter": true } }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Setting up, running and checking a seed.
+
+/// Four Nodes joined into one cluster, each over its own directory through a `FaultFs`, and the
+/// two Collections created.
+fn set_up(seed: u64) -> Arc<Sim> {
+    let network = InMemoryNetwork::new(seed, Faults::default());
+    let dirs: Vec<tempfile::TempDir> = (0..NODES).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = dirs.iter().map(|d| node_config(d.path())).collect();
+    let disks: Vec<Arc<dyn Fs>> = (0..NODES).map(|_| unsynced_fs()).collect();
+    let mut ups = Vec::new();
+    for n in 0..NODES {
+        let fault = Arc::new(FaultFs::new(Arc::clone(&disks[n])));
+        let holds = Arc::new(Holds::default());
+        let fs: Arc<dyn Fs> = Arc::new(HoldFs {
+            inner: Arc::clone(&fault) as Arc<dyn Fs>,
+            holds: Arc::clone(&holds),
+        });
+        let coordinator = Coordinator::open_on(fs, &configs[n], Arc::clone(&network)).unwrap();
+        ups.push(Up {
+            api: thoth_server::http::router(Arc::clone(&coordinator)),
+            coordinator,
+            fault,
+            holds,
+            gone: tokio::sync::watch::channel(false).0,
+            start: 0,
+        });
+    }
+    let first = ups[0].coordinator.node_id().to_string();
+    for up in &ups[1..] {
+        runtime()
+            .block_on(up.coordinator.join(first.clone()))
+            .unwrap();
+    }
+    let began = Instant::now();
+    while ups
+        .iter()
+        .any(|u| u.coordinator.catalog() != ups[0].coordinator.catalog())
+    {
+        assert!(began.elapsed() < CATALOG_WITHIN, "the Nodes do not join");
+        std::thread::sleep(ms(10));
+    }
+    let mut held = Vec::new();
+    for name in NAMES {
+        let began = Instant::now();
+        loop {
+            let body = decl(name).to_string();
+            let created = runtime().block_on(call(&ups[0].api, "POST", COLLECTIONS, &body));
+            match created {
+                (StatusCode::CREATED, _) => break,
+                (StatusCode::SERVICE_UNAVAILABLE, _) if began.elapsed() < CATALOG_WITHIN => {}
+                other => panic!("{name} is not created: {other:?}"),
+            }
+        }
+        let collection = ups[0]
+            .coordinator
+            .catalog()
+            .collection(1, name)
+            .unwrap()
+            .clone();
+        held.push(Held {
+            epoch: 0,
+            collection: Arc::new(collection),
+            paused: false,
+            in_flight: 0,
+        });
+    }
+    let slots = (ups.into_iter())
+        .map(|up| Slot {
+            addr: up.coordinator.node_id().to_string(),
+            up: Mutex::new(Some(up)),
+            starts: AtomicU64::new(0),
+        })
+        .collect();
+    let sim = Arc::new(Sim {
+        seed,
+        start: Instant::now(),
+        lines: Mutex::default(),
+        network,
+        dirs,
+        configs,
+        disks,
+        slots,
+        cuts: Mutex::default(),
+        held: Mutex::new(held),
+        drained: Condvar::new(),
+        history: Mutex::default(),
+        primaries: Mutex::default(),
+        names: Mutex::default(),
+        recreating: Mutex::new(()),
+        active: AtomicU64::new(0),
+        losses: Mutex::default(),
+        violations: Mutex::default(),
+        reported: Mutex::default(),
+        stop: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
+        probes: Mutex::default(),
+    });
+    for (coll, held) in lock(&sim.held).iter().enumerate() {
+        sim.named(coll, held.epoch, &held.collection);
+    }
+    sim
+}
+
+/// Runs `plan` on `sim`: each step at its time, a network step undone at its hold's end; the
+/// others on threads of their own, returned.
+fn execute(sim: &Arc<Sim>, plan: &[Planned]) -> Vec<JoinHandle<()>> {
+    let mut events: Vec<(Duration, bool, usize)> = Vec::new();
+    for (i, p) in plan.iter().enumerate() {
+        events.push((p.at, true, i));
+        if p.step.network() {
+            events.push((p.at + p.hold, false, i));
+        }
+    }
+    // At one time, an end before a begin.
+    events.sort_by_key(|(at, begin, i)| (*at, *begin, *i));
+    let t0 = Instant::now();
+    let mut undo: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut workers = Vec::new();
+    for (at, begin, i) in events {
+        while t0.elapsed() < at && !sim.aborted() {
+            std::thread::sleep(ms(5));
+        }
+        if sim.aborted() {
+            break;
+        }
+        let p = &plan[i];
+        let late = t0.elapsed().saturating_sub(at);
+        if !begin {
+            sim.line(format!("step {i} ends: {:?}", p.step));
+            sim.end(&p.step, undo.remove(&i).unwrap_or_default());
+            sim.active.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        sim.line(format!(
+            "step {i} (planned at {:.3}s, {late:?} late, holds {:?}): {:?}",
+            at.as_secs_f64(),
+            p.hold,
+            p.step
+        ));
+        let until = t0 + p.at + p.hold;
+        let s = Arc::clone(sim);
+        sim.active.fetch_add(1, Ordering::SeqCst);
+        match p.step.clone() {
+            step if step.network() => {
+                undo.insert(i, sim.begin(i, &step));
+            }
+            Step::Down(down, target) => {
+                workers.push(worker(s, move |s| s.down_step(i, down, target, until)));
+            }
+            Step::Stall(shard) => {
+                workers.push(worker(s, move |s| s.stall_step(i, shard, until)));
+            }
+            Step::Recreate(coll) => {
+                workers.push(worker(s, move |s| s.recreate_step(i, coll)));
+            }
+            _ => unreachable!(),
+        }
+    }
+    for (i, cuts) in undo {
+        sim.end(&plan[i].step, cuts);
+    }
+    workers
+}
+
+/// A step's thread, running `run`; the step counts as under way until it returns.
+fn worker(sim: Arc<Sim>, run: impl FnOnce(&Arc<Sim>) + Send + 'static) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        run(&sim);
+        sim.active.fetch_sub(1, Ordering::SeqCst);
+    })
+}
+
+/// What a thread's panic says.
+fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
+    (panic.downcast_ref::<String>().cloned())
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// Joins `handle` within `bound`: why not, if it did not end in time or panicked.
+fn join_within<T>(handle: JoinHandle<T>, bound: Duration) -> Result<T, String> {
+    let began = Instant::now();
+    while !handle.is_finished() {
+        if began.elapsed() > bound {
+            return Err(format!("did not end within {bound:?}"));
+        }
+        std::thread::sleep(ms(10));
+    }
+    handle
+        .join()
+        .map_err(|p| format!("panicked: {}", panicked(p)))
+}
+
+/// What a seed's run came to.
+struct Report {
+    text: String,
+    /// The step log and every operation, for the file.
+    log: String,
+    failed: bool,
+    /// Each loss of a Primary Replica: its cause, whether no other step was under way, and
+    /// how long writes and gets took to be answered again (`None`: the probe gave up).
+    losses: Vec<(&'static str, bool, Option<Duration>, Option<Duration>)>,
+}
+
+fn run_seed(seed: u64, steps: usize) -> Report {
+    let compactions = || global_telemetry().snapshot().counter(COMPACTION_RUNS, &[]);
+    let compacted = compactions().unwrap_or(0);
+    let sim = set_up(seed);
+    let plan = plan(seed, steps);
+    sim.line(format!("seed {seed}: {} steps planned", plan.len()));
+    for (i, p) in plan.iter().enumerate() {
+        sim.line(format!(
+            "  plan {i}: at {:.3}s hold {:?}: {:?}",
+            p.at.as_secs_f64(),
+            p.hold,
+            p.step
+        ));
+    }
+    let sampler = {
+        let s = Arc::clone(&sim);
+        std::thread::spawn(move || s.sample())
+    };
+    let clients: Vec<JoinHandle<()>> = (0..CLIENTS)
+        .map(|me| {
+            let s = Arc::clone(&sim);
+            std::thread::spawn(move || s.client(me))
+        })
+        .collect();
+    let workers = execute(&sim, &plan);
+    for worker in workers {
+        if let Err(why) = join_within(worker, OPEN_WITHIN + CATALOG_WITHIN * 2) {
+            sim.fatal(format!("a step's thread {why}"));
+        }
+    }
+    sim.line("the steps are over: the clients stop");
+    sim.stop.store(true, Ordering::SeqCst);
+    for (me, client) in clients.into_iter().enumerate() {
+        if let Err(why) = join_within(client, ANSWER_WITHIN * 2 + Duration::from_secs(10)) {
+            sim.fatal(format!("client {me}'s last turn {why}"));
+        }
+    }
+    let probes = std::mem::take(&mut *lock(&sim.probes));
+    for probe in probes {
+        if let Err(why) = join_within(probe, ANSWER_WITHIN * 2 + Duration::from_secs(10)) {
+            sim.fatal(format!("a probe's last turn {why}"));
+        }
+    }
+    if !sim.aborted() {
+        finish(&sim);
+    }
+    sim.done.store(true, Ordering::SeqCst);
+    if let Err(why) = join_within(sampler, Duration::from_secs(10)) {
+        sim.violation(format!("the sampler {why}"));
+    }
+    let compacted = compactions().unwrap_or(0).saturating_sub(compacted);
+    report(&sim, compacted)
+}
+
+/// Heals the cluster, starts every Node, resolves the writes of each Collection's last
+/// incarnation and checks every Shard's Replicas, then every get.
+fn finish(sim: &Arc<Sim>) {
+    sim.network.heal();
+    lock(&sim.cuts).clear();
+    sim.network.set_faults(Faults::default());
+    for n in 0..NODES {
+        if let Some(up) = lock(&sim.slots[n].up).as_ref() {
+            up.holds.release_all();
+        }
+        if !sim.slots[n].is_up() && !sim.bring_up(n) {
+            return;
+        }
+    }
+    sim.line("healed, every Node up: the last incarnations' writes resolved");
+    for coll in 0..NAMES.len() {
+        let epoch = lock(&sim.held)[coll].epoch;
+        if !sim.resolve(coll, epoch) {
+            return;
+        }
+    }
+    sim.line("resolved: each Shard's Replicas checked");
+    check_replicas(sim);
+    check_gets(sim);
+}
+
+/// Each Shard's Replicas, once settled, hold one applied log id and one membership, the same
+/// document under every key, each write's Op id at the Seq it committed at, and what the writes
+/// committed last.
+fn check_replicas(sim: &Arc<Sim>) {
+    for n in 0..NODES {
+        if let Some((c, start)) = sim.slots[n].coordinator() {
+            let not_open = c.not_open();
+            if !not_open.is_empty() {
+                sim.violation(format!(
+                    "n{n} (start {start}) has Shards not open: {not_open:?}"
+                ));
+            }
+        }
+    }
+    let held: Vec<(usize, u32, Arc<Collection>)> = (lock(&sim.held).iter().enumerate())
+        .map(|(c, h)| (c, h.epoch, Arc::clone(&h.collection)))
+        .collect();
+    let history = lock(&sim.history).writes.clone();
+    for (coll, epoch, collection) in held {
+        for at in 0..SHARDS {
+            let identity = collection.identity(at);
+            let label = sim.label(coll, epoch, at);
+            let replicas = || -> Vec<(usize, Arc<thoth_replication::group::Replica>)> {
+                (0..NODES)
+                    .filter_map(|n| {
+                        let (c, _) = sim.slots[n].coordinator()?;
+                        let running = c.groups().running_replicas();
+                        let (_, r) = running.into_iter().find(|(i, _)| *i == identity)?;
+                        Some((n, r))
+                    })
+                    .collect()
+            };
+            let state = |r: &thoth_replication::group::Replica| {
+                let m = r.raft().metrics().borrow_watched().clone();
+                (m.last_applied, format!("{:?}", m.membership_config))
+            };
+            let began = Instant::now();
+            let settled = loop {
+                let rs = replicas();
+                let states: Vec<_> = rs.iter().map(|(_, r)| state(r)).collect();
+                if rs.len() == 3 && states.iter().all(|s| *s == states[0]) {
+                    break Some(rs);
+                }
+                if began.elapsed() > SETTLE_WITHIN {
+                    let seen: Vec<String> = (rs.iter().zip(&states))
+                        .map(|((n, _), (applied, _))| format!("n{n} applied {applied:?}"))
+                        .collect();
+                    sim.violation(format!(
+                        "{label}'s Replicas do not settle within {SETTLE_WITHIN:?}: {}",
+                        seen.join(", ")
+                    ));
+                    break None;
+                }
+                std::thread::sleep(ms(50));
+            };
+            let Some(replicas) = settled else {
+                continue;
+            };
+            let writes: Vec<&Write> = (history.iter())
+                .filter(|w| w.coll == coll && w.epoch == epoch)
+                .filter(|w| collection.shard_of(w.key.as_bytes()) == at)
+                .collect();
+            let keys: BTreeSet<&str> = writes.iter().map(|w| w.key.as_str()).collect();
+            let shard_id = collection.shards[at].shard_id;
+            for key in keys {
+                let last = (writes.iter())
+                    .filter(|w| w.key == key)
+                    .filter_map(|w| Some((w.committed?, w)))
+                    .max_by_key(|((_, seq), _)| *seq);
+                let expected = last.and_then(|((_, seq), w)| w.fields.as_ref().map(|_| seq));
+                let mut held = Vec::new();
+                for (n, r) in &replicas {
+                    let shard = r.shard().expect("a Data Replica holds its Shard");
+                    match shard.get(key.as_bytes()) {
+                        Ok(revision) => held.push((
+                            *n,
+                            revision.as_ref().map(|r| r.doc_key.put_seq),
+                            revision.map(|r| r.payload),
+                        )),
+                        Err(e) => sim.violation(format!("{label} on n{n}: a get of {key}: {e}")),
+                    }
+                }
+                if held
+                    .iter()
+                    .any(|(_, s, p)| (s, p) != (&held[0].1, &held[0].2))
+                {
+                    let seqs: Vec<String> = (held.iter())
+                        .map(|(n, s, _)| format!("n{n} {s:?}"))
+                        .collect();
+                    sim.violation(format!(
+                        "{label}'s Replicas read {key} unlike: {}",
+                        seqs.join(", ")
+                    ));
+                }
+                if held.iter().any(|(_, s, _)| *s != expected) {
+                    let seqs: Vec<String> = (held.iter())
+                        .map(|(n, s, _)| format!("n{n} {s:?}"))
+                        .collect();
+                    sim.violation(format!(
+                        "{label}'s Replicas hold {key} at {}, the writes committed {expected:?} last",
+                        seqs.join(", ")
+                    ));
+                }
+            }
+            for w in &writes {
+                for (n, r) in &replicas {
+                    let shard = r.shard().expect("a Data Replica holds its Shard");
+                    let record = shard.op_id_record(w.op_id.as_bytes());
+                    let held = record.map(|r| r.map(|(ack, _)| (shard_id, ack.first_seq + 1)));
+                    match (held, w.committed) {
+                        (Ok(held), committed) if held == committed => {}
+                        (held, _) => sim.violation(format!(
+                            "{label}'s Replica on n{n} holds Op id {} at {held:?}: {}",
+                            w.op_id,
+                            w.describe()
+                        )),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every get read what the writes allow (the module's documentation).
+fn check_gets(sim: &Arc<Sim>) {
+    let history = lock(&sim.history);
+    // Each incarnation's key: its committed writes by Seq.
+    type Key = (usize, u32, String);
+    let mut committed: HashMap<Key, BTreeMap<u64, &Write>> = HashMap::new();
+    let mut at_seq: HashMap<(usize, u32, u32, u64), &Write> = HashMap::new();
+    for w in &history.writes {
+        let Some((shard, seq)) = w.committed else {
+            continue;
+        };
+        if let Some(other) = at_seq.insert((w.coll, w.epoch, shard, seq), w) {
+            sim.violation(format!(
+                "two writes committed at Shard {shard} Seq {seq}: {} and {}",
+                other.describe(),
+                w.describe()
+            ));
+        }
+        let key = (w.coll, w.epoch, w.key.clone());
+        committed.entry(key).or_default().insert(seq, w);
+    }
+    let mut last_read: HashMap<(usize, Key), u64> = HashMap::new();
+    for g in &history.gets {
+        if matches!(g.read, Read::Failed(_)) {
+            continue;
+        }
+        let key = (g.coll, g.epoch, g.key.clone());
+        let writes = committed.get(&key);
+        let all = || writes.into_iter().flat_map(|w| w.values());
+        // Every write acknowledged before the get was sent.
+        let acked = (all())
+            .filter(|w| w.acked().is_some_and(|(_, _, at)| at < g.sent))
+            .filter_map(|w| w.committed.map(|(_, seq)| seq))
+            .max()
+            .unwrap_or(0);
+        let before = last_read
+            .get(&(g.client, key.clone()))
+            .copied()
+            .unwrap_or(0);
+        let floor = acked.max(before);
+        let read = match &g.read {
+            Read::Doc { seq, fields, .. } => {
+                match writes.and_then(|w| w.get(seq)) {
+                    None => Err(format!("no write committed at Seq {seq}")),
+                    Some(w) if w.fields.as_ref() != Some(fields) => {
+                        Err(format!("other fields than {} put", w.describe()))
+                    }
+                    Some(w) if w.sent() > g.answered => {
+                        Err(format!("{} before it was sent", w.describe()))
+                    }
+                    Some(_) if *seq < floor => Err(format!(
+                        "Seq {seq}, behind Seq {floor} (acknowledged before it was sent: {acked}; read before by its client: {before})"
+                    )),
+                    Some(_) => Ok(*seq),
+                }
+            }
+            // Read as of the earliest Seq at or past `floor` where the key holds nothing: `floor`
+            // itself if nothing was written by it or a delete was written there, else the first
+            // delete past it sent before the get was answered. The earliest, so that the
+            // client's next read is held to no more than this one showed.
+            Read::Absent => {
+                let at_floor = writes.and_then(|w| w.get(&floor));
+                let delete = (all())
+                    .filter(|w| w.fields.is_none() && w.sent() < g.answered)
+                    .filter_map(|w| w.committed.map(|(_, seq)| seq))
+                    .find(|seq| *seq > floor);
+                match (at_floor, delete) {
+                    (None, _) if floor == 0 => Ok(0),
+                    (Some(w), _) if w.fields.is_none() => Ok(floor),
+                    (_, Some(seq)) => Ok(seq),
+                    _ => Err(format!(
+                        "nothing, with no delete committed at or past Seq {floor} (acknowledged before it was sent: {acked}; read before by its client: {before})"
+                    )),
+                }
+            }
+            Read::Failed(_) => unreachable!(),
+        };
+        match read {
+            Ok(seq) => {
+                last_read.insert((g.client, key), seq);
+            }
+            Err(why) => sim.violation(format!(
+                "a get of {}.{} {} read {why}: {}",
+                NAMES[g.coll],
+                g.epoch,
+                g.key,
+                g.describe()
+            )),
+        }
+    }
+}
+
+/// The run's report: its summary, and for a failure its violations, step log and the history
+/// of each key a violation names.
+fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
+    let violations = lock(&sim.violations).clone();
+    let history = lock(&sim.history);
+    let losses = lock(&sim.losses);
+    let (writes, gets) = (history.writes.len(), history.gets.len());
+    let acked = history
+        .writes
+        .iter()
+        .filter(|w| w.acked().is_some())
+        .count();
+    let read = (history.gets.iter())
+        .filter(|g| !matches!(g.read, Read::Failed(_)))
+        .count();
+    let mut text = format!(
+        "seed {}: {writes} writes ({acked} acknowledged), {gets} gets ({read} answered), {} Primary Replicas lost, {compacted} compaction runs, {} violations\n",
+        sim.seed,
+        losses.len(),
+        violations.len()
+    );
+    for loss in losses.iter() {
+        let alone = if loss.alone {
+            "alone"
+        } else {
+            "with other steps"
+        };
+        text += &format!(
+            "  {} lost at {:.3}s ({}, {alone}): writes again after {:?}, gets after {:?}\n",
+            loss.shard,
+            loss.at.as_secs_f64(),
+            loss.cause,
+            loss.wrote,
+            loss.read
+        );
+    }
+    let failed = !violations.is_empty();
+    let mut log = String::from("step log:\n");
+    for line in lock(&sim.lines).iter() {
+        log += &format!("  {line}\n");
+    }
+    log +=
+        "what the Nodes logged while it ran (with other seeds' lines when seeds run alongside):\n";
+    let end = Instant::now();
+    for (at, line) in lock(&LOGGED).iter() {
+        if *at >= sim.start && *at <= end {
+            let at = at.duration_since(sim.start).as_secs_f64();
+            log += &format!("  {at:>8.3}s {line}\n");
+        }
+    }
+    log += "every operation, in the order they were sent:\n";
+    let mut ops: Vec<(Duration, String)> = Vec::new();
+    ops.extend(history.writes.iter().map(|w| (w.sent(), w.describe())));
+    ops.extend(history.gets.iter().map(|g| (g.sent, g.describe())));
+    ops.sort_by_key(|(at, _)| *at);
+    for (_, op) in ops {
+        log += &format!("  {op}\n");
+    }
+    if failed {
+        text += &format!(
+            "replay the plan: THOTH_CLUSTER_SIM_SEED={} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n",
+            sim.seed
+        );
+        text += "violations:\n";
+        for v in &violations {
+            text += &format!("  {v}\n");
+        }
+        text += "step log:\n";
+        for line in lock(&sim.lines).iter() {
+            text += &format!("  {line}\n");
+        }
+        // Each key a violation names: every operation on it, in the order they were sent.
+        for (coll, name) in NAMES.iter().enumerate() {
+            for key in (0..KEYS)
+                .map(|k| format!("k{k}"))
+                .chain((0..20).map(|k| format!("p{k}")))
+            {
+                let named = format!("{name}.");
+                if !violations
+                    .iter()
+                    .any(|v| v.contains(&named) && v.contains(&format!(" {key} ")))
+                {
+                    continue;
+                }
+                text += &format!("history of {name} {key}:\n");
+                let mut ops: Vec<(Duration, String)> = Vec::new();
+                for w in history
+                    .writes
+                    .iter()
+                    .filter(|w| w.coll == coll && w.key == key)
+                {
+                    ops.push((w.sent(), w.describe()));
+                }
+                for g in history
+                    .gets
+                    .iter()
+                    .filter(|g| g.coll == coll && g.key == key)
+                {
+                    ops.push((g.sent, g.describe()));
+                }
+                ops.sort_by_key(|(at, _)| *at);
+                for (_, op) in ops {
+                    text += &format!("  {op}\n");
+                }
+            }
+        }
+    }
+    let losses = losses
+        .iter()
+        .map(|l| (l.cause, l.alone, l.wrote, l.read))
+        .collect();
+    Report {
+        text,
+        log,
+        failed,
+        losses,
+    }
+}
+
+/// Each line the Nodes logged, with when: at WARN and above, or as `THOTH_CLUSTER_SIM_LOG` sets
+/// (the Server's `THOTH_LOG` directives).
+static LOGGED: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
+
+/// Writes each line logged into [`LOGGED`].
+struct Logged;
+
+impl std::io::Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let line = String::from_utf8_lossy(buf).trim_end().to_owned();
+        lock(&LOGGED).push((Instant::now(), line));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Logs what the Nodes log into [`LOGGED`].
+fn log_to_memory() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let directives =
+        std::env::var("THOTH_CLUSTER_SIM_LOG").unwrap_or_else(|_| "warn,openraft=error".into());
+    let filter = thoth_server::log_filter(Some(&directives)).unwrap();
+    let lines = (tracing_subscriber::fmt::layer())
+        .with_ansi(false)
+        .with_writer(|| Logged);
+    let _ = tracing_subscriber::registry()
+        .with(lines)
+        .with(filter)
+        .try_init();
+}
+
+fn env(name: &str) -> Option<u64> {
+    std::env::var(name).ok().map(|v| v.parse().unwrap())
+}
+
+/// Min, median and max of `times`, or "none".
+fn spread(mut times: Vec<Duration>) -> String {
+    times.sort();
+    match times.len() {
+        0 => "none".into(),
+        n => format!(
+            "min {:?}, median {:?}, max {:?} ({n})",
+            times[0],
+            times[n / 2],
+            times[n - 1]
+        ),
+    }
+}
+
+/// The cluster simulation over `THOTH_CLUSTER_SIM_SEEDS` seeds (1 by default, the short run of
+/// the Server suite) from `THOTH_CLUSTER_SIM_FIRST_SEED` (1), or the one seed
+/// `THOTH_CLUSTER_SIM_SEED`, each of `THOTH_CLUSTER_SIM_STEPS` steps (40), on
+/// `THOTH_CLUSTER_SIM_THREADS` threads (1): the long run is
+/// `THOTH_CLUSTER_SIM_SEEDS=100 THOTH_CLUSTER_SIM_THREADS=4 cargo test -p thoth-server --test cluster_simulation -- --nocapture`.
+#[test]
+fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_stale() {
+    let seeds: Vec<u64> = match env("THOTH_CLUSTER_SIM_SEED") {
+        Some(seed) => vec![seed],
+        None => {
+            let first = env("THOTH_CLUSTER_SIM_FIRST_SEED").unwrap_or(1);
+            (first..first + env("THOTH_CLUSTER_SIM_SEEDS").unwrap_or(1)).collect()
+        }
+    };
+    let steps = env("THOTH_CLUSTER_SIM_STEPS").unwrap_or(40) as usize;
+    let threads = env("THOTH_CLUSTER_SIM_THREADS").unwrap_or(1).max(1) as usize;
+    log_to_memory();
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cluster-simulation");
+    std::fs::create_dir_all(&out).unwrap();
+    let began = Instant::now();
+    let queue = Arc::new(Mutex::new(seeds.clone()));
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let runners: Vec<JoinHandle<()>> = (0..threads)
+        .map(|_| {
+            let (queue, results, out) = (Arc::clone(&queue), Arc::clone(&results), out.clone());
+            std::thread::spawn(move || loop {
+                let Some(seed) = lock(&queue).pop() else {
+                    return;
+                };
+                let run = within(SEED_WITHIN, move || {
+                    std::panic::catch_unwind(|| run_seed(seed, steps))
+                });
+                let report = match run {
+                    Some(Ok(report)) => report,
+                    Some(Err(panic)) => Report {
+                        text: format!(
+                            "seed {seed}: the run panicked: {}\nreplay the plan: THOTH_CLUSTER_SIM_SEED={seed} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n",
+                            panicked(panic)
+                        ),
+                        log: String::new(),
+                        failed: true,
+                        losses: Vec::new(),
+                    },
+                    None => Report {
+                        text: format!("seed {seed}: the run did not end within {SEED_WITHIN:?}\nreplay the plan: THOTH_CLUSTER_SIM_SEED={seed} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n"),
+                        log: String::new(),
+                        failed: true,
+                        losses: Vec::new(),
+                    },
+                };
+                let file = format!("{}\n{}", report.text, report.log);
+                std::fs::write(out.join(format!("seed-{seed}.log")), file).unwrap();
+                eprintln!("{}", report.text.lines().next().unwrap_or_default());
+                lock(&results).push((seed, report));
+            })
+        })
+        .collect();
+    for runner in runners {
+        runner.join().unwrap();
+    }
+    let results = std::mem::take(&mut *lock(&results));
+    let failed: Vec<&(u64, Report)> = results.iter().filter(|(_, r)| r.failed).collect();
+    let mut summary = format!(
+        "{} seeds in {:?}: {} failed {:?}; logs in {}\n",
+        results.len(),
+        began.elapsed(),
+        failed.len(),
+        failed.iter().map(|(s, _)| s).collect::<Vec<_>>(),
+        out.display()
+    );
+    type Times = (Vec<Duration>, Vec<Duration>, usize);
+    let mut by_cause: BTreeMap<(&str, bool), Times> = BTreeMap::new();
+    for (_, report) in &results {
+        for (cause, alone, wrote, read) in &report.losses {
+            let (w, r, lost) = by_cause.entry((cause, *alone)).or_default();
+            w.extend(wrote);
+            r.extend(read);
+            *lost += 1;
+        }
+    }
+    for ((cause, alone), (wrote, read, lost)) in by_cause {
+        let alone = if alone { "alone" } else { "with other steps" };
+        summary += &format!(
+            "  {lost} Primary Replicas lost ({cause}, {alone}): writes again after {}; gets after {}\n",
+            spread(wrote),
+            spread(read)
+        );
+    }
+    eprintln!("{summary}");
+    if let Some((_, report)) = failed.first() {
+        panic!("{}\n{summary}", report.text);
+    }
+}
