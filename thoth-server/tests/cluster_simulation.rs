@@ -1086,9 +1086,13 @@ impl Sim {
 
     // --- the sampler --------------------------------------------------------------------------
 
-    /// Every 25 ms until the run is done: the Primary Replica each running Replica says it is,
+    /// Every 25 ms until the run is done: the Primary Replica each running Replica's vote names,
     /// in which term; each Engine's applied entry against what its openraft committed; and why
     /// a Node up stops, if it does.
+    ///
+    /// shortcut: the votes are sampled every 25 ms, so a Primary Replica whose term ends within
+    /// one sample on every Replica that took its vote goes unseen; a hook on each vote a Replica
+    /// saves would see each (thoth-ng-5eyq.26).
     fn sample(self: &Arc<Self>) {
         while !self.done.load(Ordering::SeqCst) {
             for n in 0..NODES {
@@ -1113,8 +1117,19 @@ impl Sim {
                         .and_then(|s| s.replication_checkpoint()?.entry)
                         .map(|e| (e.primary_term, e.index));
                     let m = replica.raft().metrics().borrow_watched().clone();
-                    if m.current_leader == Some(m.id) {
-                        self.saw_primary(identity, m.current_term, n);
+                    // A vote committed names its term's Primary Replica: its own once elected,
+                    // and the one a Data Replica took entries from (it takes the vote with
+                    // them), until a later term. Each Replica that took it shows it.
+                    if m.vote.committed {
+                        let (term, leader) = (m.vote.leader_id.term, m.vote.leader_id.voted_for);
+                        let addr = Uuid::from_u128(leader).to_string();
+                        match self.slots.iter().position(|s| s.addr == addr) {
+                            Some(at) => self.saw_primary(identity, term, at),
+                            None => self.violation_once(
+                                format!("vote {addr}"),
+                                format!("a Replica on n{n} took a vote for {addr}, no Node of the cluster"),
+                            ),
+                        }
                     }
                     let key = Arc::as_ptr(&replica) as usize;
                     self.applied(key, (identity, n), applied, &m);
