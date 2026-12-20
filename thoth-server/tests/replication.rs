@@ -25,6 +25,7 @@ use thoth_server::coordinator::{ApiError, Coordinator, Stop};
 use thoth_server::shard_ops::Clauses;
 use thoth_server::shard_service::{ShardClient, ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
@@ -1899,6 +1900,94 @@ fn a_data_replica_behind_the_retained_replication_wal_catches_up_through_a_shard
             StatusCode::OK
         );
     });
+}
+
+/// A Data Replica behind the retained Replication WAL is sent a Shard snapshot, whose end, the
+/// import and install, takes long: meanwhile its group commits past the retained Replication WAL
+/// several times over. The Primary Replica purges nothing past the snapshot until the transfer
+/// ends (RS5), so the Replica, once it installs it, catches up from the Replication WAL on that
+/// one Replica generation, never behind the purge again and sent another (the cluster
+/// simulation found Replicas sent one every time the group committed past the retention, the
+/// purge held only while the snapshot's chunks were read).
+#[test]
+fn a_shard_snapshot_holds_its_primary_replica_s_purge_until_its_transfer_ends() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let configs = retaining(dirs.iter().map(|d| node_config(d.path(), deadline)));
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let identity = c.identity(0);
+    let write = |node: &Node, i: u64| {
+        let put = || put(node, "replicated", i, "");
+        let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+        assert_eq!(status, StatusCode::OK, "{written}");
+    };
+    for i in 0..10 {
+        write(&nodes[i as usize % 3], i);
+    }
+    let p = led(&nodes, identity);
+    let (d, to) = ((p + 1) % 3, nodes[(p + 2) % 3].id());
+    behind_the_purge(
+        &network,
+        &mut nodes,
+        (d, &configs[d], to),
+        identity,
+        10..200,
+        write,
+    );
+    // Its end held until the group committed 80 more entries, five times what it retains.
+    let (ended, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Semaphore::new(0)),
+    );
+    let (came, held) = (Arc::clone(&ended), Arc::clone(&release));
+    wrap(&network, nodes[d].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let (handler, came, held) =
+                (Arc::clone(&handler), Arc::clone(&came), Arc::clone(&held));
+            Box::pin(async move {
+                if group_message(&request).as_deref() == Some("SnapshotEnd") {
+                    came.store(true, Ordering::SeqCst);
+                    drop(held.acquire().await);
+                }
+                handler(request).await
+            })
+        })
+    });
+    network.heal();
+    until(
+        Duration::from_secs(120),
+        "the Shard snapshot's end sent",
+        || ended.load(Ordering::SeqCst),
+    );
+    let primary = led(&nodes, identity);
+    for i in 200..280 {
+        write(&nodes[primary], i);
+    }
+    let committed = replica_on(&nodes[primary], identity)
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .local_committed
+        .map(|l| l.index);
+    release.add_permits(1 << 20);
+    until(
+        Duration::from_secs(120),
+        "a Shard snapshot installed",
+        || generation_on(&nodes[d], identity).is_some_and(|g| g >= 1),
+    );
+    until(Duration::from_secs(60), "caught up", || {
+        let replica = replica_on(&nodes[d], identity);
+        let applied = replica.raft().metrics().borrow_watched().last_applied;
+        applied.map(|l| l.index) >= committed
+    });
+    assert_eq!(
+        generation_on(&nodes[d], identity),
+        Some(1),
+        "caught up through another Shard snapshot, not the Replication WAL"
+    );
 }
 
 /// `request`, if it carries a chunk of a Shard snapshot, with `edit` applied to the chunk's

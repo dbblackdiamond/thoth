@@ -315,10 +315,16 @@ impl RaftNetworkV2<Types> for ToReplica {
         let send = async {
             let transfer = seed();
             // Read off the runtime, a chunk waiting at most: the reader stops once the transfer
-            // is given up, and lets go of the snapshot, and of its retention pin.
+            // is given up. The snapshot, its retention pin and its hold on this Replica's purge
+            // with it (RS5), is let go of once the transfer ends, its end answered, or is given
+            // up: let go of once read, the purge passed it while the receiver imported and
+            // installed it, which left that Replica behind the purge again, and sent another.
             let (tx, mut chunks) = tokio::sync::mpsc::channel(1);
             let (snapshot, chunk_bytes) = (snapshot.snapshot, self.chunk_bytes);
-            tokio::task::spawn_blocking(move || read_chunks(&snapshot, &tx, chunk_bytes));
+            let _held = tokio::task::spawn_blocking(move || {
+                read_chunks(&snapshot, &tx, chunk_bytes);
+                snapshot
+            });
             let mut n = 0;
             while let Some(records) = chunks.recv().await {
                 let at = |e: &dyn Display| format!("chunk {n}: {e}");
