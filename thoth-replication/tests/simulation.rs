@@ -933,7 +933,9 @@ impl Sim {
             return self.log("election retry: no other Primary Replica applied it in 15 s".into());
         };
         // Its commit time as the committed history decides it, not as a Replica's Canonical log
-        // holds it, whose compaction may have dropped it at a time no seed repeats.
+        // holds it, whose compaction may have dropped it at a time no seed repeats; kept first
+        // from the others, as `new` may have installed a Shard snapshot past it.
+        self.observe().await;
         let history = self.history(new, entry.index).await;
         let committed_at = Model::of(&history).ops[op.as_bytes()].3;
         let retention = self.group.members[&new].retention.as_millis() as i64;
@@ -1316,11 +1318,14 @@ impl Sim {
         kept.chain(history).collect()
     }
 
-    /// Keeps the committed history as it grows, read from a running Replica whose Replication
-    /// WAL holds the entries it committed past what is kept: openraft purges every one on its
-    /// own, through [`KEEP`] entries before each snapshot it builds, more than a step commits.
+    /// Keeps the committed history as it grows, read from the running Replica whose Replication
+    /// WAL holds the most entries it committed past what is kept: openraft purges every one on
+    /// its own, through [`KEEP`] entries before each snapshot it builds, more than a step
+    /// commits; and a Data Replica that installs a Shard snapshot over its state purges through
+    /// the snapshot's entry, which can be past what is kept (RS7), so the others hold them.
     async fn observe(&mut self) {
         let from = self.history.len() as u64;
+        let mut most = None;
         for id in self.running() {
             let committed = self.group.metrics(id).local_committed.map(|l| l.index);
             let Some(last) = committed.filter(|&c| c >= from) else {
@@ -1328,11 +1333,13 @@ impl Sim {
             };
             let mut wal = self.group.members[&id].wal.clone().unwrap();
             let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
-            if purged.is_some_and(|p| p.index >= from) {
-                continue;
+            if purged.is_none_or(|p| p.index < from) && most.is_none_or(|(_, l)| last > l) {
+                most = Some((id, last));
             }
+        }
+        if let Some((id, last)) = most {
             let history = self.history(id, last).await;
-            return self.keep(history);
+            self.keep(history);
         }
     }
 
@@ -1603,7 +1610,9 @@ impl Sim {
                 "Replica {id} counts entries in flight, caught up"
             );
         }
-        // The committed history: what every Replica applied.
+        // The committed history: what every Replica applied; kept first from the others, as the
+        // Primary Replica may have installed a Shard snapshot past it.
+        self.observe().await;
         let history = self.history(primary, last).await;
         self.keep(history);
         // No Replication WAL purged past its durable Replication checkpoint (RS5), no Shard
