@@ -679,6 +679,13 @@ fn pre_vote_attempt(
     let p = led(nodes, identity);
     let before = term_on(&nodes[p], identity);
     let (d, o) = ((p + 1) % 3, (p + 2) % 3);
+    // Data Replica `d` follows the Primary Replica before it is cut off: one that never heard
+    // it, as when its group started late, holds no Membership yet, so never stands.
+    until(
+        Duration::from_secs(30),
+        "Data Replica `d` does not follow",
+        || term_on(&nodes[d], identity) == before || term_on(&nodes[p], identity) != before,
+    );
     let counter = || Arc::new(AtomicU64::new(0));
     // The Pre-Votes that reach the Primary Replica and the other Data Replica, those they grant,
     // and the votes that reach them: while no other Replica stands, each is `d`'s. A Replica
