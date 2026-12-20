@@ -604,15 +604,19 @@ impl Coordinator {
                     let catalog = self.catalog.snapshot();
                     let (c, at) = locate(&catalog, shard).ok_or(ApiError::ShardUnavailable)?;
                     let replicas = &c.shards[at].data_replicas;
-                    // Every Replica of the Shard refused lately: none to pass on to.
-                    if self.groups.avoided(shard, replicas).len() == replicas.len() {
-                        if request.allow_partial {
+                    // Every Replica of the Shard refused lately, none to pass on to, or the
+                    // bound passed while they refuse in turn.
+                    let every = self.groups.avoided(shard, replicas).len() == replicas.len();
+                    let now = Instant::now();
+                    match (every || now >= bound, request.allow_partial) {
+                        (false, _) => {}
+                        (true, true) => {
                             out.insert(at);
-                        } else {
-                            let now = Instant::now();
-                            if now >= bound {
-                                return Err(ineligible.unwrap_or(ApiError::ShardUnavailable));
-                            }
+                        }
+                        (true, false) if now >= bound => {
+                            return Err(ineligible.unwrap_or(ApiError::ShardUnavailable));
+                        }
+                        (true, false) => {
                             tokio::time::sleep_until((now + pause).min(bound).into()).await;
                             pause = (pause * 2).min(Duration::from_millis(500));
                         }

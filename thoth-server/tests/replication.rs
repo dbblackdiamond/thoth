@@ -1688,7 +1688,18 @@ fn a_search_that_finds_its_own_node_s_replica_failed_stops_its_node() {
 fn a_shard_whose_replicas_halt_at_an_entry_their_engines_refuse_answers_503_and_stops_no_node() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let nodes = cluster(&network, &dirs, Duration::from_secs(5));
+    // A Freshness bound short enough to wait out (RS8).
+    let bound = Duration::from_secs(2);
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| {
+            let mut config = node_config(d.path(), Duration::from_secs(5));
+            config.server.search_freshness_bound = bound;
+            config.server.search_probe_interval = Duration::from_millis(200);
+            config.validate().unwrap();
+            config
+        })
+        .collect();
+    let nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
     create(&nodes[0], &decl("halting", 1, 3));
     create(&nodes[0], &decl("serving", 1, 3));
     let c = same(&nodes).collection(1, "halting").unwrap().clone();
@@ -1711,9 +1722,15 @@ fn a_shard_whose_replicas_halt_at_an_entry_their_engines_refuse_answers_503_and_
     let replica = replica_on(&nodes[p], identity);
     let written = runtime().block_on(replica.raft().client_write(crafted));
     assert!(written.is_err(), "{written:?}");
-    // Every Replica halted: one that has not yet answers a search under its Freshness bound.
+    // Every Replica halted, or holding no Confirmation within the Freshness bound: one whose
+    // Primary Replica halted before telling it the entry committed never applies it, and answers
+    // a search under an older Confirmation until that expires (RS8).
     until(Duration::from_secs(30), "halted", || {
-        (nodes.iter()).all(|n| replica_on(n, identity).halted().is_some())
+        (nodes.iter()).all(|n| {
+            let replica = replica_on(n, identity);
+            let expired = replica.freshness().age().is_none_or(|a| a > bound);
+            replica.halted().is_some() || expired
+        })
     });
     let query = json!({ "text": { "query": "replicated" }, "top_k": 5 });
     for (k, node) in nodes.iter().enumerate() {
