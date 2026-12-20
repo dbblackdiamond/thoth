@@ -16,8 +16,9 @@
 //! its step log.
 //!
 //! **What repeats from a seed.** The plan: each step's kind, its Nodes or Shards (a Node by its
-//! index, or "the Primary Replica of Shard s", resolved as the step runs), when it begins and how
-//! long it holds; each client's draws of operation, Collection, key and Node; the in-memory
+//! index, or "the Primary Replica of Shard s", or "the first or second Data Replica of Shard s
+//! but its Primary Replica", resolved as the step runs), when it begins and how long it holds;
+//! each client's draws of operation, Collection, key and Node (a step's writes too); the in-memory
 //! network's draw of whether each message is lost and how long it is held, in the order messages
 //! are sent. Nothing else does: Nodes run on real threads in real time (their runtimes, their
 //! Engines' writers, openraft's timers), so which Replica is a Shard's Primary Replica when a
