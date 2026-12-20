@@ -46,7 +46,7 @@ fn commit_time(records: &[LogRecord], entry: EntryId) -> u64 {
 /// Each Replica's new Batches past entry `after`, which every Replica must hold alike.
 fn batches_past(group: &Group, after: u64) -> Vec<Vec<(u64, String, u64, u64)>> {
     let each = group.ids().into_iter().map(|id| {
-        let held = batches_of(&records(group.shard(id)));
+        let held = batches_of(&records(&group.shard(id)));
         held.into_iter().filter(|b| b.0 > after).collect()
     });
     each.collect()
@@ -59,7 +59,7 @@ fn reads_alike(group: &Group, ops: &[&str]) {
     let each = group
         .ids()
         .into_iter()
-        .map(|id| reads(group.shard(id), &keys));
+        .map(|id| reads(&group.shard(id), &keys));
     alike(&each.collect::<Vec<_>>())
 }
 
@@ -173,13 +173,13 @@ async fn retry_around_an_election(seed: u64, past_commit_ms: u64) -> (Written, W
     group.wait_all_applied(old).await;
     group.net.isolate(old, group.ids());
     let new = group.wait_primary(Some(old)).await;
-    let committed_at = commit_time(&records(group.shard(new)), first.entry);
+    let committed_at = commit_time(&records(&group.shard(new)), first.entry);
     group.set_now(new, committed_at + past_commit_ms);
     let again = group.write(new, "around", "v").await.unwrap();
     group.net.heal();
     group.wait_all_applied(new).await;
     let logs: Vec<_> = (group.ids().into_iter())
-        .map(|id| records(group.shard(id)))
+        .map(|id| records(&group.shard(id)))
         .collect();
     alike(&logs);
     (first, again)
@@ -231,7 +231,7 @@ fn a_longer_retention_after_a_shorter_one_expired_an_op_id_finds_it_expired_on_e
         let cut = [1, 2].into_iter().find(|&id| id != p).unwrap();
         let first = group.write(p, "op-1", "v").await.unwrap();
         group.wait_all_applied(p).await;
-        let t0 = commit_time(&records(group.shard(p)), first.entry);
+        let t0 = commit_time(&records(&group.shard(p)), first.entry);
         for id in group.ids() {
             group.shard(id).publish(Default::default()).unwrap();
         }
@@ -283,7 +283,7 @@ fn a_replica_installed_from_a_shard_snapshot_expires_op_ids_as_its_exporter_did(
         }
         let old = send(&group, p, "op-old").await;
         group.wait_all_applied(p).await;
-        let t0 = commit_time(&records(group.shard(p)), old.entry);
+        let t0 = commit_time(&records(&group.shard(p)), old.entry);
         group.set_now(p, t0 + 72 * MINUTE_MS);
         let live = send(&group, p, "op-live").await;
         group.wait_all_applied(p).await;

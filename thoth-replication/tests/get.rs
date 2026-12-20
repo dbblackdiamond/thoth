@@ -458,10 +458,9 @@ fn measure_get_latency_and_rate_beside_a_shard_of_one_copy() {
         }
         // Steady state: every Shard's log sealed into Packs through its last Seq (by age,
         // `log.seal_age`), so a get reads a Pack, not the active log.
-        let shards: Vec<&thoth_engine::log::Shard> = (group.ids().into_iter())
-            .map(|id| group.shard(id))
-            .chain([&*one])
-            .collect();
+        let held: Vec<_> = group.ids().into_iter().map(|id| group.shard(id)).collect();
+        let shards: Vec<&thoth_engine::log::Shard> =
+            held.iter().map(|s| &**s).chain([&*one]).collect();
         let sealed = |s: &thoth_engine::log::Shard| {
             s.packs()
                 .last()

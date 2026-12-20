@@ -48,7 +48,7 @@ fn a_primary_replica_losing_both_other_data_replicas_steps_down_and_answers_its_
         group.net.heal();
         group.write(new, "healed", "y").await.unwrap();
         group.wait_all_applied(new).await;
-        assert_eq!(records(group.shard(old)), records(group.shard(new)));
+        assert_eq!(records(&group.shard(old)), records(&group.shard(new)));
         let pk = b"pk-pending";
         assert!(group.shard(new).get(pk).unwrap().is_none());
     });

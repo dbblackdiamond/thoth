@@ -37,7 +37,7 @@ fn keys(ops: &[(String, (u64, u64))]) -> Vec<String> {
 
 /// What Replica `id` reads of `keys`.
 fn read(g: &Group, id: NodeId, keys: &[String]) -> Vec<Option<(Vec<u8>, u64)>> {
-    reads(g.shard(id), keys)
+    reads(&g.shard(id), keys)
 }
 
 /// `setup` with Engines that seal no Pack in a test's run, so a Replica's durable Replication
@@ -98,7 +98,7 @@ fn a_search_only_replica_added_behind_the_purge_installs_a_shard_snapshot_and_re
             1,
             "one Shard snapshot sent"
         );
-        assert_eq!(records(g.shard(4)), records(g.shard(p)));
+        assert_eq!(records(&g.shard(4)), records(&g.shard(p)));
         let all: Vec<_> = before.iter().chain(&after).cloned().collect();
         assert_eq!(read(&g, 4, &keys(&all)), read(&g, p, &keys(&all)));
         // The copy's durable Replication checkpoint is the snapshot's whole.
@@ -155,9 +155,14 @@ async fn until_held(g: &Group) {
     panic!("no transfer held within 120 s; refused: {refused:?}");
 }
 
-/// Whether Replica `id`'s Shard directory holds a committed Shard.
+/// Whether Replica `id`'s Shard directory holds a committed Shard, in any Replica generation.
 fn holds_a_shard(g: &Group, id: NodeId) -> bool {
-    g.members[&id].root().join("shard/CURRENT").exists()
+    let shard = g.members[&id].root().join("shard");
+    let generations = std::fs::read_dir(&shard)
+        .unwrap()
+        .map(|e| e.unwrap().path());
+    let mut dirs = generations.filter(|p| p.is_dir()).chain([shard]);
+    dirs.any(|dir| dir.join("CURRENT").exists())
 }
 
 /// A group whose every Replica's Replication WAL is purged through its last entry, after 20
@@ -210,7 +215,7 @@ fn a_transfer_damaged_or_cut_short_is_refused_and_nothing_is_served_from_it() {
         g.net.release();
         g.wait_all_applied(p).await;
         assert_eq!(g.net.sent.load(Ordering::SeqCst), 1);
-        assert_eq!(records(g.shard(4)), records(g.shard(p)));
+        assert_eq!(records(&g.shard(4)), records(&g.shard(p)));
         assert_eq!(read(&g, 4, &keys(&acked)), read(&g, p, &keys(&acked)));
     });
 }
@@ -243,10 +248,9 @@ fn a_transfer_held_while_2100_writes_commit_installs_once_and_its_replica_catche
         g.wait_all_applied(p).await;
         let sent = g.net.captured.lock().unwrap()[0].entry.map(|e| e.index);
         assert!(held <= sent, "purged through {held:?}, sending {sent:?}");
-        assert_eq!(g.replica(4).behind(), None);
         assert_eq!(g.net.tries.load(Ordering::SeqCst), 1, "one transfer");
         assert_eq!(g.net.sent.load(Ordering::SeqCst), 1);
-        assert_eq!(records(g.shard(4)), records(g.shard(p)));
+        assert_eq!(records(&g.shard(4)), records(&g.shard(p)));
         let all: Vec<_> = acked.iter().chain(&during).cloned().collect();
         assert_eq!(read(&g, 4, &keys(&all)), read(&g, p, &keys(&all)));
         // Once the transfer ended, the builds and the purge go on past its entry.
@@ -275,49 +279,96 @@ async fn handed_over_while_down(setup: Setup, n: usize) -> (Group, [NodeId; 3]) 
     (g, [p, d, q])
 }
 
+/// The keys of [`handed_over_while_down`]'s writes, `n` past the first 10.
+fn handed_over_keys(n: usize) -> Vec<String> {
+    let op = (0..10).map(|i| format!("pk-op-{i}"));
+    op.chain((0..n).map(|i| format!("pk-past-{i}"))).collect()
+}
+
+/// Waits until Replica `id` serves Replica generation `generation`.
+async fn until_serving(g: &Group, id: NodeId, generation: u64) {
+    for _ in 0..1_200 {
+        if g.generations(id).2 == Some(generation) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let refused = g.net.refused.lock().unwrap().clone();
+    panic!(
+        "Replica {id} serves {:?} after 120 s; refused: {refused:?}",
+        g.generations(id)
+    );
+}
+
 /// A Data Replica stopped while its group commits past the retention of the Replication WAL,
-/// then sent a Shard snapshot by a Primary Replica that purged as a Data Replica, refuses it
-/// before its Raft takes it, as it holds a Shard: it serves nothing and says why, its Raft runs
-/// on, and the group commits on through the two others (thoth-ng-5eyq.9 installs over its
-/// state).
+/// then sent a Shard snapshot by a Primary Replica that purged as a Data Replica, installs it
+/// over its state as a new Replica generation (RS7): its selection record names generation 1,
+/// it serves from it, and holds the others' Canonical log and reads alike. A reader that took
+/// generation 0 before the install reads it whole after, none of the snapshot mixed in; once
+/// that reader lets go, generation 0 is gone, its files and its keyspaces, and its Replication
+/// WAL, under its Shard directory, is kept. It reopens on generation 1, and writes go on.
 #[test]
-fn a_data_replica_behind_the_purge_refuses_a_shard_snapshot_serves_nothing_and_runs_on() {
+fn a_data_replica_behind_the_purge_installs_a_shard_snapshot_over_its_state_as_a_new_generation() {
     run(async {
         let mut setup = Setup::paused(10);
         setup.config = purging(16, 16);
-        let (g, [_, d, q]) = handed_over_while_down(setup, 100).await;
+        setup.engine.log.seal_age = Duration::from_secs(86_400);
+        let n = 100;
+        let mut g = Group::start(setup).await;
+        let p = g.wait_primary(None).await;
+        write_all(&g, p, "op", 10).await;
+        g.wait_all_applied(p).await;
+        let others: Vec<NodeId> = (g.ids().into_iter()).filter(|&id| id != p).collect();
+        let (d, q) = (others[0], others[1]);
+        g.stop_member(d).await;
+        write_all(&g, p, "past", n).await;
+        g.transfer(p, q).await;
+        g.net.plan_transfers([Transfer::Held(0)]);
+        g.start_member(d).await;
+        until_held(&g).await;
         assert!(g.metrics(q).purged.is_some_and(|l| l.index > 20));
-        let mut why = None;
-        for _ in 0..600 {
-            why = g.replica(d).behind();
-            if why.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let why = why.expect("Replica behind the purge within 60 s");
-        assert!(why.contains("behind its group's purge"), "{why}");
-        assert!(why.contains("thoth-ng-5eyq.9"), "{why}");
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        assert!(g.metrics(d).running_state.is_ok(), "{:?}", g.metrics(d));
-        assert_eq!(g.net.sent.load(Ordering::SeqCst), 0);
-        let refused = g.net.refused.lock().unwrap().clone();
-        let behind = |r: &String| r.contains("behind its group's purge");
-        assert!(
-            !refused.is_empty() && refused.iter().all(behind),
-            "{refused:?}"
+        assert_eq!(g.generations(d), (Some(0), BTreeSet::from([0]), Some(0)));
+        let keys = handed_over_keys(n);
+        // A reader of generation 0, as a search holds its Shard: the first 10 writes alone.
+        let reader = g.shard(d);
+        let before = reads(&reader, &keys);
+        assert!(before[..10].iter().all(Option::is_some));
+        assert!(before[10..].iter().all(Option::is_none));
+        g.net.release();
+        until_serving(&g, d, 1).await;
+        let root = g.members[&d].root().to_owned();
+        assert_eq!(g.generations(d), (Some(1), BTreeSet::from([0, 1]), Some(1)));
+        assert_eq!(
+            reads(&reader, &keys),
+            before,
+            "generation 0 read after the install"
         );
-        let get = g.replica(d).get(b"pk-shared", Duration::from_secs(1)).await;
-        assert!(
-            matches!(&get, Err(group::GetError::Stopped(w)) if behind(w)),
-            "{get:?}"
+        assert!(root.join("shard/CURRENT").exists() && root.join("shard/gen-1/CURRENT").exists());
+        drop(reader);
+        assert_eq!(g.generations(d), (Some(1), BTreeSet::from([1]), Some(1)));
+        assert!(!root.join("shard/CURRENT").exists(), "generation 0's files");
+        let segments = std::fs::read_dir(g.members[&d].wal_dir()).unwrap().count();
+        assert!(segments > 0, "its Replication WAL kept");
+        assert_eq!(g.net.sent.load(Ordering::SeqCst), 1);
+        let on = write_all(&g, q, "on", 5).await;
+        g.wait_all_applied(q).await;
+        assert_eq!(records(&g.shard(d)), records(&g.shard(q)));
+        let all: Vec<String> = keys.iter().cloned().chain(self::keys(&on)).collect();
+        assert_eq!(read(&g, d, &all), read(&g, q, &all));
+        let [disk_before, peak, after] = g.net.timed.lock().unwrap()[0].disk;
+        println!(
+            "an install over a Data Replica's state: its Node held {disk_before} bytes before, \
+             {peak} at most, {after} once the install was answered (generation 0 held by a \
+             reader), {} once let go",
+            bytes_under(&root)
         );
-        let write = g.write(d, "through-d", "v").await;
-        assert!(
-            matches!(&write, Err(group::WriteError::Stopped(w)) if behind(w)),
-            "{write:?}"
-        );
-        write_all(&g, q, "on", 5).await;
+        // Reopened, it follows its selection record.
+        g.stop_member(d).await;
+        g.start_member(d).await;
+        assert_eq!(g.generations(d), (Some(1), BTreeSet::from([1]), Some(1)));
+        write_all(&g, q, "reopened", 5).await;
+        g.wait_all_applied(q).await;
+        assert_eq!(records(&g.shard(d)), records(&g.shard(q)));
     });
 }
 
@@ -338,8 +389,8 @@ fn a_data_replica_down_for_2100_entries_catches_up_from_the_replication_wal() {
             0,
             "a Shard snapshot sent"
         );
-        assert_eq!(g.replica(d).behind(), None);
-        assert_eq!(records(g.shard(d)), records(g.shard(q)));
+        assert_eq!(g.generations(d), (Some(0), BTreeSet::from([0]), Some(0)));
+        assert_eq!(records(&g.shard(d)), records(&g.shard(q)));
     });
 }
 
@@ -356,7 +407,8 @@ fn parts(r: &[u8]) -> (u8, &[u8]) {
     (r[8], &r[9..])
 }
 
-/// Feeds `records` to a Receiver staging in a directory of its own; why it refused one.
+/// Feeds `records` to a Receiver staging in a directory of its own; why it refused one. END,
+/// taken, says the transfer came whole: what is left is the import (`Receiver::finish`).
 fn refused(records: &[Vec<u8>]) -> Option<String> {
     let dir = tempfile::tempdir().unwrap();
     let fs: Arc<dyn Fs> = Arc::new(RealFs);
@@ -366,7 +418,7 @@ fn refused(records: &[Vec<u8>]) -> Option<String> {
             return Some(e.to_string());
         }
     }
-    receiver.finish().err().map(|e| e.to_string())
+    None
 }
 
 /// A transfer whose records are each whole and checksummed but whose head or files are not the
@@ -502,7 +554,7 @@ fn compaction_keeps_a_shard_snapshot_s_files_until_its_pin_goes_with_it() {
         let raft = g.replica(p).raft();
         let snapshot = raft.get_snapshot().await.unwrap().unwrap();
         assert_eq!(snapshot_pins(&g, p).len(), 1);
-        compact_all(g.shard(p), &g.setup.engine);
+        compact_all(&g.shard(p), &g.setup.engine);
         g.shard(p).gc().unwrap();
         assert_eq!(g.shard(p).packs().len(), 1, "the two Packs merged");
         assert_eq!(packs(&g), 3, "the merged Packs' files kept");
@@ -510,10 +562,10 @@ fn compaction_keeps_a_shard_snapshot_s_files_until_its_pin_goes_with_it() {
         let staged = dir.path().join("staged");
         let fs: Arc<dyn Fs> = Arc::new(RealFs);
         let mut receiver = Receiver::create(Arc::clone(&fs), &staged).unwrap();
+        // Taken whole, END last.
         for record in snapshot.snapshot.records().unwrap() {
             receiver.receive(&record.unwrap()).unwrap();
         }
-        receiver.finish().unwrap();
         drop(snapshot);
         assert_eq!(snapshot_pins(&g, p), Vec::<String>::new());
         g.shard(p).publish(Default::default()).unwrap();
@@ -559,7 +611,7 @@ fn a_sender_or_receiver_cut_off_power_mid_transfer_leaves_no_pin_and_a_directory
         g.net.release();
         let next = g.wait_primary(None).await;
         g.wait_all_applied(next).await;
-        assert_eq!(records(g.shard(4)), records(g.shard(next)));
+        assert_eq!(records(&g.shard(4)), records(&g.shard(next)));
         for id in [1, 2, 3] {
             assert_eq!(
                 snapshot_pins(&g, id),
@@ -579,7 +631,7 @@ fn a_sender_or_receiver_cut_off_power_mid_transfer_leaves_no_pin_and_a_directory
         while !power.crashed() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let root = g.members[&5].root().join("shard");
+        let root = g.members[&5].root().join("shard/gen-1");
         assert!(thoth_engine::log::importing(&*power.recover(), &root).unwrap());
         g.power_cut(5, false).await.unwrap();
         assert!(
@@ -587,7 +639,7 @@ fn a_sender_or_receiver_cut_off_power_mid_transfer_leaves_no_pin_and_a_directory
             "a Shard from an import cut short"
         );
         g.wait_all_applied(next).await;
-        assert_eq!(records(g.shard(5)), records(g.shard(next)));
+        assert_eq!(records(&g.shard(5)), records(&g.shard(next)));
         assert_eq!(read(&g, 5, &keys(&acked)), read(&g, next, &keys(&acked)));
     });
 }
@@ -619,7 +671,7 @@ fn a_replica_installed_from_a_shard_snapshot_reopens_at_its_cut_with_its_wal_pur
         assert_eq!(reopened.cut, Some(cut));
         let after = write_all(&g, p, "after", 5).await;
         g.wait_all_applied(p).await;
-        assert_eq!(records(g.shard(4)), records(g.shard(p)));
+        assert_eq!(records(&g.shard(4)), records(&g.shard(p)));
         let all: Vec<_> = acked.iter().chain(&after).cloned().collect();
         assert_eq!(read(&g, 4, &keys(&all)), read(&g, p, &keys(&all)));
     });
@@ -658,7 +710,7 @@ fn the_replication_wal_stays_bounded_under_continuous_writes_however_rarely_the_
                      Replication checkpoint's entry {durable:?}"
                 );
                 most_entries = most_entries.max(last - purged.unwrap_or(0));
-                let wal_dir = g.members[&id].root().join("wal");
+                let wal_dir = g.members[&id].wal_dir();
                 most_segments = most_segments.max(std::fs::read_dir(wal_dir).unwrap().count());
             }
         }
@@ -695,16 +747,6 @@ fn the_replication_wal_stays_bounded_under_continuous_writes_however_rarely_the_
         let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
         assert_eq!(purged.map(|p| p.index), durable.map(|e| e.index));
     });
-}
-
-/// The bytes of the files under `dir`.
-fn bytes_under(dir: &std::path::Path) -> u64 {
-    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
-    let each = entries.map(|e| match e.file_type().unwrap().is_dir() {
-        true => bytes_under(&e.path()),
-        false => e.metadata().unwrap().len(),
-    });
-    each.sum()
 }
 
 /// p50, p99 and max of `times`, in ms, and their count.

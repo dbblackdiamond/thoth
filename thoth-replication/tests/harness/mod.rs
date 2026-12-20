@@ -300,23 +300,41 @@ pub enum Transfer {
 }
 
 /// A Shard snapshot sent whole: the bytes of its records; its capture on the sender, the one the
-/// transfer sent; the time from its first record read to its last staged on the receiver; and
-/// its installation there, until the receiver answered.
+/// transfer sent; the time from its first record read to its last staged on the receiver, and
+/// imported there; and its installation there, until the receiver answered. And the bytes under
+/// the receiver's Node's directory before the transfer, at their most (the import done, its
+/// staged file not yet removed) and once the install was answered.
 #[derive(Debug, Clone, Copy)]
 pub struct Timed {
     pub bytes: u64,
     pub capture: Duration,
     pub transfer: Duration,
     pub install: Duration,
+    pub disk: [u64; 3],
 }
 
 /// A running Replica as the network reaches it: its Raft, the Replica that takes a Shard
-/// snapshot sent to it, and which start of its Node's it is.
+/// snapshot sent to it, which start of its Node's it is, and its Node's directory.
 #[derive(Clone)]
 pub struct Target {
     pub raft: Raft,
     pub replica: Weak<Replica>,
     pub start: u64,
+    pub root: PathBuf,
+}
+
+/// The bytes of the files under `dir`, none if it is gone.
+pub fn bytes_under(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let each = entries
+        .flatten()
+        .map(|e| match e.file_type().map(|t| t.is_dir()) {
+            Ok(true) => bytes_under(&e.path()),
+            _ => e.metadata().map_or(0, |m| m.len()),
+        });
+    each.sum()
 }
 
 /// Every Replica of every group of a test, reached by group and id; the links between them,
@@ -569,6 +587,7 @@ impl Conn {
             .ok_or_else(|| unreachable("not running"))?;
         let mut receiver = replica.receive_snapshot().map_err(unreachable)?;
         drop(replica);
+        let before = bytes_under(&target.root);
         let capture = snapshot.snapshot.capture_time().expect("captured here");
         let records = snapshot.snapshot.records().map_err(unreachable)?;
         for (i, record) in records.enumerate() {
@@ -591,7 +610,9 @@ impl Conn {
             // Other tasks go on meanwhile: writes, heartbeats.
             tokio::task::yield_now().await;
         }
-        let (meta, data) = receiver.finish().map_err(unreachable)?;
+        let staged = bytes_under(&target.root).saturating_sub(before);
+        let (meta, data) = receiver.finish().await.map_err(unreachable)?;
+        let peak = bytes_under(&target.root) + staged;
         let transfer = started.elapsed();
         let captured = snapshot.snapshot.checkpoint().expect("captured");
         // A Replica started again meanwhile lost the connection, and what it staged with it.
@@ -616,6 +637,7 @@ impl Conn {
             capture,
             transfer,
             install,
+            disk: [before, peak, bytes_under(&target.root)],
         };
         self.net.timed.lock().unwrap().push(timed);
         Ok(answer)
@@ -756,7 +778,7 @@ impl Member {
     }
 
     /// Where its Shard is kept, as its Replica sees it.
-    fn placement(&self, identity: ShardIdentity, clock: Arc<dyn Clock>) -> Placement {
+    pub fn placement(&self, identity: ShardIdentity, clock: Arc<dyn Clock>) -> Placement {
         Placement {
             engine: self.engine.clone().expect("an open Engine"),
             fs: self.fs(),
@@ -764,18 +786,26 @@ impl Member {
             identity,
             clock,
             staging: self.root.join("snapshot.staged"),
+            record: self.root.join("replicas").join("shard"),
         }
     }
 
-    /// Where its Node keeps its files: `shard`, `wal` and `directories`.
+    /// Where its Node keeps its files: `shard`, `wal`, `directories`, and `replicas`, its
+    /// Replica's durable selection record.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Its Replication WAL's directory: under its Shard directory, as a Server keeps it, so no
+    /// Replica generation's removal touches it.
+    pub fn wal_dir(&self) -> PathBuf {
+        self.root.join("shard").join("wal")
     }
 
     /// Its two disks as one that loses power, both counted still.
     fn disk(&self) -> Arc<FaultFs> {
         let split = Split {
-            wal: self.root.join("wal"),
+            wal: self.wal_dir(),
             wal_fs: Arc::clone(&self.wal_fs),
             engine_fs: Arc::clone(&self.engine_fs),
         };
@@ -912,19 +942,22 @@ impl Group {
         self.members.keys().copied().collect()
     }
 
+    /// Opens Replica `id`'s Shard, in the Replica generation its selection record names.
     fn open_shard(&mut self, id: NodeId) -> Result<(), LogError> {
         let identity = identity(self.group);
         let clock = self.clock(id);
         let member = self.members.get_mut(&id).unwrap();
-        let fs = member.fs();
-        let root = member.root.join("shard");
         // A Search-only Replica's Shard, once a snapshot was installed in its directory or its
         // first entry applied there, is opened by its Replica (`Placement::open_if_held`).
         if member.search_only {
             return Ok(());
         }
+        let placement = member.placement(identity, clock.clone());
+        let generation = placement.selected().map_err(|e| LogError::Fs(e.into()))?;
+        let generation = generation.unwrap_or(0);
+        let (fs, root) = (member.fs(), placement.root_of(generation));
         let engine = member.engine.as_ref().expect("an open Engine");
-        let shard = engine.open_replicated_shard(fs, &root, identity, clock)?;
+        let shard = engine.open_replica_generation(fs, &root, (identity, generation), clock)?;
         member.shard = Some(Arc::new(shard));
         Ok(())
     }
@@ -973,7 +1006,7 @@ impl Group {
         // The writer runs its maintenance, the sweep among it, after serving each request.
         shard.settle_seals().unwrap();
         shard.settle_seals().unwrap();
-        compact_all(shard, &self.setup.engine);
+        compact_all(&shard, &self.setup.engine);
     }
 
     /// Closes Replica `id`'s Engine and opens it again, as its Node's process restarted. The
@@ -981,7 +1014,8 @@ impl Group {
     pub fn reopen_engine(&mut self, id: NodeId) {
         let config = self.setup.engine.clone();
         let member = self.members.get_mut(&id).unwrap();
-        assert!(member.shard.is_none(), "Replica {id} is stopped first");
+        assert!(member.replica.is_none(), "Replica {id} is stopped first");
+        member.shard = None;
         drop(member.engine.take());
         let engine = Engine::open(&member.root.join("directories"), config).unwrap();
         member.engine = Some(engine);
@@ -1000,13 +1034,14 @@ impl Group {
         }
         let (setup, group, clock) = (&self.setup, self.group, self.clock(id));
         let member = self.members.get_mut(&id).unwrap();
-        let shard = member.shard.clone();
+        // The Replica holds it from here: an install puts another in its place.
+        let shard = member.shard.take();
         let placement = member.placement(identity(group), clock.clone());
         let wal_fs: Arc<dyn Fs> = match &member.power {
             Some(power) => power.clone(),
             None => member.wal_fs.clone(),
         };
-        let wal_dir = member.root.join("wal");
+        let wal_dir = member.wal_dir();
         let wal = LogStore::open(wal_fs, &wal_dir, &setup.syncer, setup.segment_bytes).unwrap();
         let network = Factory {
             net: Arc::clone(&self.net),
@@ -1019,22 +1054,18 @@ impl Group {
             budget: setup.budget,
             op_id_retention: member.retention,
             clock,
+            published: None,
         };
         member.starts += 1;
         let opened = Replica::open(id, shard, placement.clone(), wal.clone(), network, options);
-        let replica = match opened.await {
-            Ok(replica) => replica,
-            Err(e) => {
-                member.shard = None;
-                return Err(e.to_string());
-            }
-        };
+        let replica = opened.await.map_err(|e| e.to_string())?;
         member.wal = Some(wal);
         let replica = Arc::new(replica);
         let target = Target {
             raft: replica.raft().clone(),
             replica: Arc::downgrade(&replica),
             start: member.starts,
+            root: member.root.clone(),
         };
         self.net.register(group, id, target);
         member.replica = Some(replica);
@@ -1097,7 +1128,7 @@ impl Group {
         self.net.unregister(self.group, id);
         let member = self.members.get_mut(&id).unwrap();
         let replica = member.replica.take().unwrap();
-        let shard = member.shard.take().or_else(|| replica.shard().cloned());
+        let shard = replica.shard();
         member.wal = None;
         replica.shutdown().await;
         drop(replica);
@@ -1172,9 +1203,20 @@ impl Group {
         self.members[&id].replica.as_deref().expect("running")
     }
 
-    /// Replica `id`'s Shard, which it must hold.
-    pub fn shard(&self, id: NodeId) -> &Shard {
+    /// Replica `id`'s Shard, which it must hold: its selected Replica generation's.
+    pub fn shard(&self, id: NodeId) -> Arc<Shard> {
         self.replica(id).shard().expect("a Shard")
+    }
+
+    /// Replica `id`'s Replica generations (RS7): the one its durable selection record names,
+    /// those its Node holds, on disk or in its Engine's keyspaces, and the one it serves, if it
+    /// runs and holds a Shard.
+    pub fn generations(&self, id: NodeId) -> (Option<u64>, BTreeSet<u64>, Option<u64>) {
+        let member = &self.members[&id];
+        let placement = member.placement(identity(self.group), self.clock(id));
+        let serving = (member.replica.as_ref()).and_then(|r| r.shard().map(|s| s.generation()));
+        let held = placement.held().unwrap();
+        (placement.selected().unwrap(), held, serving)
     }
 
     pub fn metrics(&self, id: NodeId) -> RaftMetrics<Types> {

@@ -25,14 +25,22 @@
 //! Shard directory ([`Receiver`]): a record damaged, past [`MAX_RECORD`] or out of place, a head
 //! whose last Seq is not its Replication checkpoint's, a file the Manifest does not name, one of
 //! another length than its record or the Manifest says, one missing, or a transfer that stops
-//! before END is refused there, and openraft sends the snapshot again. The state machine then
-//! installs the staged snapshot into its empty Shard directory (`Engine::import_shard`): until
-//! the import finishes, the directory holds a marker that refuses an open, so nothing is served
-//! from a snapshot installed in part.
+//! before END is refused there, and openraft sends the snapshot again.
+//!
+//! Once END came, the receiving end imports the staged snapshot into a new Replica generation
+//! beside the one its Replica serves (`Engine::import_generation`, under `gen-<g>` of the Shard
+//! directory, on keyspaces of its own), opens it and checks it is at the snapshot's Replication
+//! checkpoint: all of it before openraft is handed the snapshot, so a failure there, its disk
+//! full among them, is a transfer refused, which openraft sends again, and the generation the
+//! Replica serves is untouched (INVARIANTS.md RS7). The state machine's install then only
+//! selects the new generation in the Replica's durable selection record, outside the Shard
+//! directory, and serves from it. A generation not selected, the one switched from or an import
+//! never installed, is removed once its last handle goes (`Shard::on_close`), or as the Replica
+//! opens next.
 use crate::group::Types;
 use openraft::type_config::alias::SnapshotMetaOf;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,19 +92,24 @@ fn log(e: LogError) -> io::Error {
     io::Error::other(e)
 }
 
-/// Where a Replica keeps its Shard in its Node, and what opens it there: a Shard snapshot is
-/// installed into it, and a Replica without a Shard yet opens one there.
+/// Where a Replica keeps its Shard in its Node, and what opens it there: each Replica generation
+/// of it, the record of which one is selected, and where a Shard snapshot is staged.
 #[derive(Clone)]
 pub struct Placement {
     pub engine: Engine,
     pub fs: Arc<dyn Fs>,
-    /// The Shard directory.
+    /// The Shard directory: Replica generation 0's, and under it each later one's, `gen-<g>`.
+    /// Its Replication WAL, if it lies here, is `wal`, which no generation's removal touches.
     pub root: PathBuf,
     pub identity: ShardIdentity,
     /// The clock the Shard reads.
     pub clock: Arc<dyn Clock>,
     /// The file a Shard snapshot received is staged in, outside `root`.
     pub staging: PathBuf,
+    /// The Replica's durable selection record, outside `root`, so it outlives the Shard
+    /// directory: the generation its Replica serves, written before its Raft first starts, so
+    /// one that finds it ran here (RS7).
+    pub record: PathBuf,
 }
 
 /// Whether `path` is gone, or is removed now.
@@ -107,46 +120,280 @@ fn remove_if_there(fs: &dyn Fs, path: &Path) -> io::Result<()> {
     }
 }
 
+/// The names in `dir`; none if it is not there.
+fn names(fs: &dyn Fs, dir: &Path) -> io::Result<Vec<String>> {
+    match fs.list(dir) {
+        Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        listed => listed.map_err(io),
+    }
+}
+
+/// Removes `path`, a file or a directory and everything under it, each directory synced once
+/// emptied, then removed: `Fs` removes files only, so the directories go outside it, once
+/// nothing under them can come back.
+fn remove_tree(fs: &dyn Fs, path: &Path) -> io::Result<()> {
+    if !path.is_dir() {
+        return remove_if_there(fs, path);
+    }
+    for name in names(fs, path)? {
+        remove_tree(fs, &path.join(name))?;
+    }
+    fs.sync_dir(path).map_err(io)?;
+    match std::fs::remove_dir(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A selection record's bytes: the generation, u64 LE, then the CRC32C of those 8 bytes.
+const RECORD_BYTES: usize = 12;
+
 impl Placement {
-    /// Its Shard, opened with a Replication group, if its directory holds one committed: not an
-    /// import that did not finish there. `None` otherwise, for a Replica that holds no Shard.
-    pub fn open_if_held(&self) -> io::Result<Option<Shard>> {
-        let (fs, root) = (Arc::clone(&self.fs), &self.root);
-        let names = match fs.list(root) {
-            Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            listed => listed.map_err(io)?,
+    /// The directory of Replica generation `generation`.
+    pub fn root_of(&self, generation: u64) -> PathBuf {
+        match generation {
+            0 => self.root.clone(),
+            g => self.root.join(format!("gen-{g}")),
+        }
+    }
+
+    /// The generation the durable selection record names; `None` where there is none: the
+    /// Replica never started here. A record that does not read is refused, naming it.
+    pub fn selected(&self) -> io::Result<Option<u64>> {
+        let file = match self.fs.open(&self.record) {
+            Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            file => file.map_err(io)?,
         };
-        let committed = names.iter().any(|n| n == "CURRENT");
-        if !committed || thoth_engine::log::importing(&*fs, root).map_err(log)? {
+        let mut bytes = vec![0; file.len() as usize];
+        file.read_at(0, &mut bytes).map_err(io)?;
+        let damaged = || invalid(format!("{}: damaged", self.record.display()));
+        let (body, crc) = (bytes.split_at_checked(8)).ok_or_else(damaged)?;
+        if bytes.len() != RECORD_BYTES || crc != crc32c::crc32c(body).to_le_bytes() {
+            return Err(damaged());
+        }
+        Ok(Some(u64::from_le_bytes(body.try_into().expect("8 bytes"))))
+    }
+
+    /// Selects generation `generation`, durably: the record written whole beside, synced,
+    /// renamed over the last one, its directory synced, and its directories up to two above, made
+    /// at the first selection. A power cut leaves the last record or this one.
+    pub(crate) fn select(&self, generation: u64) -> io::Result<()> {
+        let fs = &*self.fs;
+        let dir = self.record.parent().expect("a record in a directory");
+        fs.create_dir_all(dir).map_err(io)?;
+        let tmp = self.record.with_extension("tmp");
+        remove_if_there(fs, &tmp)?;
+        let body = generation.to_le_bytes();
+        let mut file = fs.create(&tmp).map_err(io)?;
+        file.append(&body).map_err(io)?;
+        file.append(&crc32c::crc32c(&body).to_le_bytes())
+            .map_err(io)?;
+        file.sync_data().map_err(io)?;
+        drop(file);
+        fs.crash_point("selection.synced").map_err(io)?;
+        fs.rename(&tmp, &self.record).map_err(io)?;
+        fs.crash_point("selection.renamed").map_err(io)?;
+        for dir in dir.ancestors().take(3) {
+            fs.sync_dir(dir).map_err(io)?;
+        }
+        fs.crash_point("selection.dir_synced").map_err(io)
+    }
+
+    /// Why its Replica must not start here, if its durable selection record says it ran here
+    /// while its Replication WAL at `wal` holds no segment: lost, the Shard directory with it or
+    /// not, while the Node was down, and with it what the Replica voted and acknowledged. Such a
+    /// Replica never votes or initializes a group again from nothing (RS7). Run before the
+    /// Replication WAL opens, which starts an empty one.
+    pub fn lost(&self, wal: &Path) -> io::Result<Option<String>> {
+        let Some(selected) = self.selected()? else {
+            return Ok(None);
+        };
+        if names(&*self.fs, wal)?
+            .iter()
+            .any(|n| n.ends_with(".segment"))
+        {
             return Ok(None);
         }
-        let clock = Arc::clone(&self.clock);
-        let shard = (self.engine).open_replicated_shard(fs, root, self.identity, clock);
+        Ok(Some(format!(
+            "its Replication WAL is missing ({}), where its selection record ({}) says its \
+             Replica ran here, serving Replica generation {selected}: it does not start, as it \
+             may have voted or acknowledged entries it no longer holds",
+            wal.display(),
+            self.record.display()
+        )))
+    }
+
+    /// The selected generation's Shard, opened with a Replication group, if its directory holds
+    /// one committed: not an import that did not finish there. `None` otherwise, for a Replica
+    /// that holds no Shard.
+    pub fn open_if_held(&self) -> io::Result<Option<Shard>> {
+        let generation = self.selected()?.unwrap_or(0);
+        let (fs, root) = (Arc::clone(&self.fs), self.root_of(generation));
+        let committed = names(&*fs, &root)?.iter().any(|n| n == "CURRENT");
+        if !committed || thoth_engine::log::importing(&*fs, &root).map_err(log)? {
+            return Ok(None);
+        }
+        let (at, clock) = ((self.identity, generation), Arc::clone(&self.clock));
+        let shard = (self.engine).open_replica_generation(fs, &root, at, clock);
         shard.map(Some).map_err(log)
     }
 
-    /// Removes what a transfer left staged: one cut short, or the Replica stopped in it.
-    pub(crate) fn clear_staging(&self) -> io::Result<()> {
-        remove_if_there(&*self.fs, &self.staging)
+    /// A file of its own to stage a transfer in, beside `staging`: transfers to one Replica do
+    /// not share one.
+    pub(crate) fn staged(&self) -> PathBuf {
+        static TRANSFERS: AtomicU64 = AtomicU64::new(0);
+        let n = TRANSFERS.fetch_add(1, Ordering::Relaxed);
+        let mut name = self.staging.clone().into_os_string();
+        name.push(format!(".{n}"));
+        name.into()
     }
 
-    /// Opens a Shard with a Replication group, empty, where none is: what a transfer staged and
-    /// an import that did not finish there are cleared first.
-    pub(crate) fn open_empty(&self) -> io::Result<Shard> {
-        self.clear_staging()?;
-        let (fs, root) = (Arc::clone(&self.fs), &self.root);
-        if thoth_engine::log::importing(&*fs, root).map_err(log)? {
-            (self
-                .engine
-                .abandon_import(Arc::clone(&fs), root, self.identity, 0))
-            .map_err(log)?;
+    /// Removes what transfers left staged: one cut short, or the Replica stopped in it.
+    pub(crate) fn clear_staging(&self) -> io::Result<()> {
+        let fs = &*self.fs;
+        let (Some(dir), Some(name)) = (self.staging.parent(), self.staging.file_name()) else {
+            return Ok(());
+        };
+        let name = name.to_string_lossy();
+        let dotted = format!("{name}.");
+        for n in names(fs, dir)? {
+            if *n == *name || n.starts_with(&dotted) {
+                remove_if_there(fs, &dir.join(n))?;
+            }
         }
-        let clock = Arc::clone(&self.clock);
-        (self
-            .engine
-            .open_replicated_shard(fs, root, self.identity, clock))
-        .map_err(log)
+        Ok(())
     }
+
+    /// Opens generation `generation`'s Shard with a Replication group, empty, where none is.
+    pub(crate) fn open_empty(&self, generation: u64) -> io::Result<Shard> {
+        let (fs, root) = (Arc::clone(&self.fs), self.root_of(generation));
+        let (at, clock) = ((self.identity, generation), Arc::clone(&self.clock));
+        (self.engine.open_replica_generation(fs, &root, at, clock)).map_err(log)
+    }
+
+    /// Removes generation `generation`, which is not the selected one: its keyspaces, then its
+    /// files, generation 0's every name in the Shard directory but `wal` and the later
+    /// generations'. `false`, removing nothing, while it is open.
+    pub(crate) fn remove_generation(&self, generation: u64) -> io::Result<bool> {
+        match self.engine.remove_generation(self.identity, generation) {
+            Err(LogError::AlreadyOpen(_)) => return Ok(false),
+            removed => removed.map_err(log)?,
+        }
+        let fs = &*self.fs;
+        if generation > 0 {
+            remove_tree(fs, &self.root_of(generation))?;
+        } else {
+            let names = names(fs, &self.root)?;
+            for name in names
+                .iter()
+                .filter(|n| *n != "wal" && !n.starts_with("gen-"))
+            {
+                remove_tree(fs, &self.root.join(name))?;
+            }
+        }
+        if self.root.is_dir() {
+            fs.sync_dir(&self.root).map_err(io)?;
+        }
+        Ok(true)
+    }
+
+    /// The generations held here, by their directories and the Engine's keyspaces.
+    pub fn held(&self) -> io::Result<BTreeSet<u64>> {
+        let mut held: BTreeSet<u64> = self.engine.generations(self.identity).into_iter().collect();
+        for name in names(&*self.fs, &self.root)? {
+            match name.strip_prefix("gen-").and_then(|g| g.parse().ok()) {
+                Some(g) => held.insert(g),
+                None => name != "wal" && held.insert(0),
+            };
+        }
+        Ok(held)
+    }
+
+    /// Removes every generation held here but `selected`, but those open, which go as they
+    /// close: what a power cut or a stop left of an import never selected, or of the
+    /// generation switched from. The generations still held.
+    pub(crate) fn clean(&self, selected: u64) -> io::Result<BTreeSet<u64>> {
+        for generation in self.held()?.into_iter().filter(|g| *g != selected) {
+            self.remove_generation(generation)?;
+        }
+        self.held()
+    }
+
+    /// Its Shard's lock in this process, which every Placement of it shares: a Replica's open,
+    /// an import into a generation of it and a generation's removal each hold it in turn. It
+    /// counts the Replica's opens, so an import runs only for the Replica opened last.
+    pub(crate) fn lock(&self) -> Arc<Mutex<u64>> {
+        type Locks = BTreeMap<PathBuf, std::sync::Weak<Mutex<u64>>>;
+        static LOCKS: Mutex<Locks> = Mutex::new(BTreeMap::new());
+        let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&self.record).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::default();
+        locks.insert(self.record.clone(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+/// Holds `lock`.
+pub(crate) fn hold(lock: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A Replica's generations as it runs (RS7): the one its durable selection record names, one it
+/// is selecting, kept whatever its record's outcome until the Replica opens next, and the number
+/// the next import takes; and its Shard's lock ([`Placement::lock`]), with the count of opens
+/// it was opened at.
+#[derive(Debug)]
+pub(crate) struct Generations {
+    pub selected: AtomicU64,
+    pub selecting: AtomicU64,
+    pub next: AtomicU64,
+    pub lock: Arc<Mutex<u64>>,
+    pub opened: u64,
+}
+
+impl Generations {
+    /// Of a Replica opened as the `opened`th, selecting `selected`, with `held` on disk.
+    pub fn of(lock: Arc<Mutex<u64>>, opened: u64, selected: u64, held: &BTreeSet<u64>) -> Self {
+        let last = held.last().copied().unwrap_or(0).max(selected);
+        Self {
+            selected: AtomicU64::new(selected),
+            selecting: AtomicU64::new(selected),
+            next: AtomicU64::new(last + 1),
+            lock,
+            opened,
+        }
+    }
+
+    fn kept(&self, generation: u64) -> bool {
+        let at = |a: &AtomicU64| a.load(Ordering::SeqCst) == generation;
+        at(&self.selected) || at(&self.selecting)
+    }
+}
+
+/// Has `shard`, generation `generation` of `placement`, removed once it closes unless
+/// `generations` keeps it: the generation switched from, once its last reader, builder, transfer
+/// and database handle went, and an import never installed (RS7).
+pub(crate) fn release_on_close(
+    shard: &Shard,
+    placement: &Arc<Placement>,
+    generations: &Arc<Generations>,
+) {
+    let generation = shard.generation();
+    let (placement, generations) = (Arc::clone(placement), Arc::clone(generations));
+    shard.on_close(move || {
+        if generations.kept(generation) {
+            return;
+        }
+        let _held = hold(&generations.lock);
+        // Not fatal: what is left is removed as the Replica opens next.
+        match placement.remove_generation(generation) {
+            Ok(_) => tracing::info!(generation, "Replica generation released"),
+            Err(error) => tracing::warn!(%error, generation, "Replica generation not released"),
+        }
+    });
 }
 
 /// One record of `kind` holding `payload`.
@@ -335,8 +582,9 @@ enum Inner {
     Built,
     /// Captured on this Replica.
     Captured(Box<Captured>),
-    /// Received whole and checked, staged in a file.
-    Received { fs: Arc<dyn Fs>, path: PathBuf },
+    /// Received whole and checked, imported into a Replica generation of its own and opened
+    /// there at its Replication checkpoint: what the state machine's install selects.
+    Imported(Arc<Shard>),
 }
 
 /// The entries of the Shard snapshots a Replica captured and has not dropped, by their pins'
@@ -498,10 +746,10 @@ impl ShardSnapshot {
         }
     }
 
-    /// Where a snapshot received is staged.
-    pub(crate) fn staged(&self) -> io::Result<(Arc<dyn Fs>, PathBuf)> {
+    /// The Shard of a snapshot received and imported, open in its Replica generation.
+    pub(crate) fn imported(&self) -> io::Result<&Arc<Shard>> {
         match &self.0 {
-            Inner::Received { fs, path } => Ok((Arc::clone(fs), path.clone())),
+            Inner::Imported(shard) => Ok(shard),
             _ => Err(io::Error::other(
                 "a Shard snapshot not received is not installed",
             )),
@@ -639,26 +887,35 @@ impl Iterator for Records<'_> {
 }
 
 /// The receiving end of a transfer: it checks each record as it comes and stages it in a file,
-/// and gives the snapshot to install once END came ([`Self::finish`]).
+/// then imports it into a new Replica generation once END came ([`Self::finish`]).
 ///
-/// shortcut: the whole snapshot is staged before it is installed, so the receiver's disk holds
-/// the Shard's bytes twice meanwhile; stream the records into the import once transfers cross
-/// Nodes on the Node transport (thoth-ng-5eyq.10).
+/// shortcut: the whole snapshot is staged before it is imported, so the receiver's disk holds
+/// the Shard's bytes twice meanwhile, beside the generation its Replica serves; stream the
+/// records into the import once Search-only Replicas copy Shard snapshots (thoth-ng-5eyq.10).
 pub struct Receiver {
-    fs: Arc<dyn Fs>,
-    path: PathBuf,
+    staged: StagedFile,
     file: Box<dyn FsFile>,
     meta: Option<SnapshotMetaOf<Types>>,
     count: u64,
     ended: bool,
     /// The Manifest's, once HEAD came.
     files: Option<Files>,
-    /// Whether the receiving Replica takes a snapshot of HEAD's meta.
-    admit: Option<Admit>,
+    /// The Replica it imports into, while it runs: a transfer holds no Engine.
+    target: Option<(
+        std::sync::Weak<Placement>,
+        std::sync::Weak<Generations>,
+        bool,
+    )>,
 }
 
-/// Whether a Replica takes a Shard snapshot of a meta: refused with why.
-pub(crate) type Admit = Box<dyn Fn(&SnapshotMetaOf<Types>) -> io::Result<()> + Send + Sync>;
+/// The Replica a transfer is imported into: where it keeps its generations, which it runs, and
+/// whether every wait on a disk blocks the thread (`Syncer::blocking`).
+#[derive(Clone)]
+pub(crate) struct Target {
+    pub placement: Arc<Placement>,
+    pub generations: Arc<Generations>,
+    pub blocking: bool,
+}
 
 impl Receiver {
     /// Stages a transfer at `path`, in place of any earlier one.
@@ -669,28 +926,32 @@ impl Receiver {
         }
         let file = fs.create(path).map_err(io)?;
         Ok(Self {
-            fs,
-            path: path.to_owned(),
+            staged: StagedFile {
+                fs,
+                path: path.to_owned(),
+            },
             file,
             meta: None,
             count: 0,
             ended: false,
             files: None,
-            admit: None,
+            target: None,
         })
     }
 
-    /// Refuses a transfer at its HEAD unless `admit` takes its meta.
-    pub(crate) fn admitting(mut self, admit: Admit) -> Self {
-        self.admit = Some(admit);
+    /// Imports into `target` once whole, if it still runs then.
+    pub(crate) fn into_replica(mut self, target: &Target) -> Self {
+        let (placement, generations) = (&target.placement, &target.generations);
+        let weak = (Arc::downgrade(placement), Arc::downgrade(generations));
+        self.target = Some((weak.0, weak.1, target.blocking));
         self
     }
 
     /// Takes the transfer's next record, sent whole. Refused if it is damaged, past
-    /// [`MAX_RECORD`] or out of place: HEAD first and once, checked ([`check_head`]) and admitted
-    /// by the receiving Replica, then each file the Manifest names once and whole, at the length
-    /// its record and the Manifest say, every one before the frames, and END last, counting those
-    /// before it.
+    /// [`MAX_RECORD`] or out of place: HEAD first and once, checked ([`check_head`]), then each
+    /// file the Manifest names once and whole, at the length its record and the Manifest say,
+    /// every one before the frames, and END last, counting those before it. A staging disk
+    /// that runs out refuses it too.
     pub fn receive(&mut self, bytes: &[u8]) -> io::Result<()> {
         let (kind, payload) = parse(bytes)?;
         let first = self.count == 0;
@@ -698,9 +959,6 @@ impl Receiver {
             _ if self.ended => return Err(invalid("a record past END")),
             HEAD if first => {
                 let (head, manifest) = check_head(payload)?;
-                if let Some(admit) = &self.admit {
-                    admit(&head.meta)?;
-                }
                 self.files = Some(Files::of(&manifest));
                 self.meta = Some(head.meta);
             }
@@ -735,26 +993,65 @@ impl Receiver {
         self.files.as_mut().expect("HEAD came first")
     }
 
-    /// The snapshot received, staged, to install; refused if the transfer stopped before END, or
-    /// if the receiving Replica no longer takes it: it may have started applying entries
-    /// meanwhile.
-    pub fn finish(self) -> io::Result<(SnapshotMetaOf<Types>, ShardSnapshot)> {
-        if let (Some(admit), Some(meta)) = (&self.admit, &self.meta) {
-            admit(meta)?;
-        }
-        match (self.meta, self.ended) {
-            (Some(meta), true) => Ok((
-                meta,
-                ShardSnapshot(Inner::Received {
-                    fs: self.fs,
-                    path: self.path,
-                }),
-            )),
-            _ => Err(invalid(format!(
-                "the transfer stopped after {} records, before END",
-                self.count
-            ))),
-        }
+    /// The snapshot received, imported into a new Replica generation of the receiving Replica
+    /// and opened there at its Replication checkpoint ([`import`]), for openraft to install;
+    /// refused if the transfer stopped before END, or if the import fails, its disk full
+    /// among them: the generation is removed, and the Replica serves the one it served, with
+    /// openraft to send the snapshot again (RS7). The staged file goes either way.
+    pub async fn finish(self) -> io::Result<(SnapshotMetaOf<Types>, ShardSnapshot)> {
+        let Self {
+            staged,
+            file,
+            meta,
+            count,
+            ended,
+            target,
+            ..
+        } = self;
+        drop(file);
+        let (Some(meta), true) = (meta, ended) else {
+            return Err(invalid(format!(
+                "the transfer stopped after {count} records, before END"
+            )));
+        };
+        let (placement, generations, blocking) =
+            target.ok_or_else(|| io::Error::other("no Replica to import into"))?;
+        let (placement, generations) = (placement.upgrade(), generations.upgrade());
+        let (Some(placement), Some(generations)) = (placement, generations) else {
+            return Err(io::Error::other("the receiving Replica stopped"));
+        };
+        let target = Target {
+            placement,
+            generations,
+            blocking,
+        };
+        let at = meta.clone();
+        let imported = crate::group::on_disk(blocking, move || {
+            let generations = &target.generations;
+            let opens = hold(&generations.lock);
+            let imported = match *opens == generations.opened {
+                true => import(&target, &*staged.fs, &staged.path, &at),
+                false => Err(io::Error::other("the receiving Replica started again")),
+            };
+            drop(opens);
+            // Imported, or to be sent again: what was staged is not read again.
+            drop(staged);
+            imported
+        });
+        let shard = imported.await?;
+        Ok((meta, ShardSnapshot(Inner::Imported(shard))))
+    }
+}
+
+/// The file a transfer is staged in, removed once the transfer is imported, refused or dropped.
+struct StagedFile {
+    fs: Arc<dyn Fs>,
+    path: PathBuf,
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = remove_if_there(&*self.fs, &self.path);
     }
 }
 
@@ -925,16 +1222,43 @@ fn frames(staged: &mut Staged) -> impl Iterator<Item = Result<LogRecord, LogErro
     })
 }
 
-/// Installs the Shard snapshot staged at `path` into `placement`'s Shard directory, which must
-/// hold no Shard, as the snapshot `meta` describes, and opens it: the Manifest's Replication
-/// checkpoint, at `meta`'s entry, is its durable one, so a reopen starts there and expires Op
-/// ids as the Replica that captured it did (RS4, RS6). The staged records are checked again as
-/// they were received, and the Shard opened must be at that checkpoint, its Applied position
-/// its entry with nothing to recover: anything amiss refuses it, the directory keeping the
-/// import's marker, or cleared once the import finished (`Engine::reject_import`), so nothing
-/// opens from it.
-pub(crate) fn install(
+/// Imports the Shard snapshot staged at `path`, as `meta` describes it, into a new Replica
+/// generation of `target` beside the one it serves, and opens it there, its removal once it
+/// closes unselected arranged ([`release_on_close`]). Anything that fails removes the
+/// generation (RS7).
+fn import(
+    target: &Target,
+    staged_fs: &dyn Fs,
+    path: &Path,
+    meta: &SnapshotMetaOf<Types>,
+) -> io::Result<Arc<Shard>> {
+    let (placement, generations) = (&target.placement, &target.generations);
+    let generation = generations.next.fetch_add(1, Ordering::SeqCst);
+    match import_into(placement, generation, staged_fs, path, meta) {
+        Ok(shard) => {
+            let shard = Arc::new(shard);
+            release_on_close(&shard, placement, generations);
+            Ok(shard)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, generation, "Shard snapshot: its import is refused, the Replica serves the generation it served");
+            if let Err(error) = placement.remove_generation(generation) {
+                tracing::warn!(%error, generation, "Shard snapshot: a refused import not removed");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Imports the Shard snapshot staged at `path` into generation `generation` of `placement`, its
+/// directory and keyspaces its own, as the snapshot `meta` describes, and opens it: the
+/// Manifest's Replication checkpoint, at `meta`'s entry, is its durable one, so a reopen starts
+/// there and expires Op ids as the Replica that captured it did (RS4, RS6). The staged records
+/// are checked again as they were received, and the Shard opened must be at that checkpoint, its
+/// Applied position its entry with nothing to recover: anything amiss refuses it.
+fn import_into(
     placement: &Placement,
+    generation: u64,
     staged_fs: &dyn Fs,
     path: &Path,
     meta: &SnapshotMetaOf<Types>,
@@ -967,9 +1291,9 @@ pub(crate) fn install(
     // Checked by `check_head`: the checkpoint's entry is the meta's, its Seq the log's last.
     let entry = meta.last_log_id.map(|l| crate::group::entry_id(&l));
     let mut files = Files::of(&manifest);
-    let (fs, root) = (&placement.fs, &placement.root);
+    let (fs, root) = (&placement.fs, &placement.root_of(generation));
     let mut import = (placement.engine)
-        .import_shard(Arc::clone(fs), root, manifest, head.through)
+        .import_generation(Arc::clone(fs), root, manifest, head.through, generation)
         .map_err(log)?;
     for (i, &directory) in Directory::ALL.iter().enumerate() {
         import
@@ -995,9 +1319,12 @@ pub(crate) fn install(
     }
     files.all()?;
     import.finish(frames(&mut staged)).map_err(log)?;
-    let clock = Arc::clone(&placement.clock);
+    let (at, clock) = (
+        (placement.identity, generation),
+        Arc::clone(&placement.clock),
+    );
     let shard = (placement.engine)
-        .open_replicated_shard(Arc::clone(fs), root, placement.identity, clock)
+        .open_replica_generation(Arc::clone(fs), root, at, clock)
         .map_err(log)?;
     let at = Reopened {
         cut: entry,
@@ -1009,10 +1336,6 @@ pub(crate) fn install(
         shard.replication_checkpoint().map(|c| c.seq),
     );
     if opened != (Some(at), Some(head.through)) {
-        drop(shard);
-        (placement.engine)
-            .reject_import(Arc::clone(fs), root, placement.identity, 0)
-            .map_err(log)?;
         return Err(invalid(format!(
             "a Shard snapshot at {at:?}, Seq {}, whose import opened at {opened:?}",
             head.through

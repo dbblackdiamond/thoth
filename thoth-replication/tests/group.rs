@@ -48,7 +48,7 @@ fn an_acknowledged_write_is_on_every_replica_at_the_same_seqs() {
             "{conflict:?}"
         );
         group.wait_all_applied(primary).await;
-        let logs: Vec<_> = (1..=3).map(|id| records(group.shard(id))).collect();
+        let logs: Vec<_> = (1..=3).map(|id| records(&group.shard(id))).collect();
         assert!(!logs[0].is_empty());
         assert_eq!(logs[0], logs[1]);
         assert_eq!(logs[0], logs[2]);
@@ -59,7 +59,7 @@ fn an_acknowledged_write_is_on_every_replica_at_the_same_seqs() {
         );
         let mut keys: Vec<String> = (0..15).map(|i| format!("pk-op-{i}")).collect();
         keys.push("pk-shared".to_owned());
-        let reads: Vec<_> = (1..=3).map(|id| reads(group.shard(id), &keys)).collect();
+        let reads: Vec<_> = (1..=3).map(|id| reads(&group.shard(id), &keys)).collect();
         assert_eq!(reads[0], reads[1]);
         assert_eq!(reads[0], reads[2]);
         let starts = logs[0]
@@ -106,12 +106,12 @@ fn with_one_data_replica_cut_off_writes_go_on_and_it_catches_up_from_the_wal_whe
             let written = group.write(primary, &format!("w{i}"), "x").await;
             assert!(written.is_ok(), "{written:?}");
         }
-        let behind = records(group.shard(cut));
+        let behind = records(&group.shard(cut));
         assert!(batch_of(&behind, "w0").is_none());
         group.net.heal();
         let primary = group.wait_primary(None).await;
         group.wait_all_applied(primary).await;
-        assert_eq!(records(group.shard(cut)), records(group.shard(primary)));
+        assert_eq!(records(&group.shard(cut)), records(&group.shard(primary)));
         // From the Replication WAL: no Shard snapshot exists to catch up from.
         assert_eq!(group.metrics(primary).snapshot, None);
     });
@@ -138,7 +138,7 @@ fn a_data_replica_cut_off_past_its_election_timeout_rejoins_without_deposing_the
         group.write(primary, "after", "x").await.unwrap();
         group.wait_all_applied(primary).await;
         assert_eq!(group.metrics(cut).current_term, term);
-        assert_eq!(records(group.shard(cut)), records(group.shard(primary)));
+        assert_eq!(records(&group.shard(cut)), records(&group.shard(primary)));
     });
 }
 
@@ -166,7 +166,7 @@ fn a_replica_catching_up_on_three_hundred_entries_in_one_apply_applies_them_all(
             }
             group.net.heal();
             group.wait_all_applied(primary).await;
-            assert_eq!(records(group.shard(cut)), records(group.shard(primary)));
+            assert_eq!(records(&group.shard(cut)), records(&group.shard(primary)));
         })
     });
 }
@@ -191,7 +191,7 @@ fn an_old_primary_replica_cut_off_acknowledges_none_of_its_pending_writes_and_it
             let m = group.metrics(old);
             assert_eq!(m.last_log_index, Some(committed + 3));
             assert_eq!(m.local_committed.map(|c| c.index), Some(committed));
-            assert!(batch_of(&records(group.shard(old)), "lost-0").is_none());
+            assert!(batch_of(&records(&group.shard(old)), "lost-0").is_none());
             group.net.heal();
             new
         };
@@ -204,8 +204,8 @@ fn an_old_primary_replica_cut_off_acknowledges_none_of_its_pending_writes_and_it
         }
         assert_ne!(new, old);
         group.wait_all_applied(new).await;
-        let log = records(group.shard(old));
-        assert_eq!(log, records(group.shard(new)));
+        let log = records(&group.shard(old));
+        assert_eq!(log, records(&group.shard(new)));
         for i in 0..3 {
             assert!(batch_of(&log, &format!("lost-{i}")).is_none());
             let pk = format!("pk-lost-{i}");
@@ -215,7 +215,7 @@ fn an_old_primary_replica_cut_off_acknowledges_none_of_its_pending_writes_and_it
         // decide this write with other content an OpIdConflict, and write no Batch.
         group.write(new, "lost-0", "other").await.unwrap();
         group.wait_all_applied(new).await;
-        assert_eq!(records(group.shard(old)), records(group.shard(new)));
+        assert_eq!(records(&group.shard(old)), records(&group.shard(new)));
     });
 }
 
@@ -246,13 +246,13 @@ fn a_write_whose_answer_was_lost_returns_its_original_seq_range_through_the_new_
         };
         let retried = group.write(new, "lost-answer", "v").await.unwrap();
         group.wait_applied(new, index).await;
-        let original = batch_of(&records(group.shard(new)), "lost-answer").unwrap();
+        let original = batch_of(&records(&group.shard(new)), "lost-answer").unwrap();
         assert!(retried.appended.deduped);
         let ack = retried.appended.ack;
         assert_eq!((ack.first_seq, ack.last_seq), original);
         group.net.heal();
         group.wait_all_applied(new).await;
-        assert_eq!(records(group.shard(old)), records(group.shard(new)));
+        assert_eq!(records(&group.shard(old)), records(&group.shard(new)));
     });
 }
 
@@ -282,7 +282,7 @@ fn an_entry_that_fails_to_apply_stops_the_later_ones_on_every_replica_and_is_rep
         assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
         assert!(bad.is_err(), "{bad:?}");
         assert!(later.is_err(), "{later:?}");
-        let log = records(group.shard(primary));
+        let log = records(&group.shard(primary));
         for id in 1..=3 {
             let wait = group.replica(id).raft().wait(Some(Duration::from_secs(60)));
             let stopped = wait.metrics(|m| m.running_state.is_err(), "stopped").await;
@@ -294,7 +294,7 @@ fn an_entry_that_fails_to_apply_stops_the_later_ones_on_every_replica_and_is_rep
             // Applied through the entry before the failed one, and not one past it.
             let at = group.shard(id).applied().unwrap().entry.unwrap();
             assert_eq!(at.index, bad_index - 1);
-            assert_eq!(records(group.shard(id)), log);
+            assert_eq!(records(&group.shard(id)), log);
             assert_eq!(group.replica(id).applying(), (0, 0));
         }
         assert!(batch_of(&log, "b").is_some() && batch_of(&log, "later").is_none());
@@ -483,7 +483,7 @@ fn a_replica_restarted_after_duplicates_past_its_last_batch_matches_one_that_nev
         // Reopened at its last Batch, not past the entries without one.
         let reopened = group.shard(3).applied().unwrap();
         let at = reopened.entry.unwrap();
-        let log = records(group.shard(3));
+        let log = records(&group.shard(3));
         assert!(at.index < last.index, "{at:?} {last:?}");
         assert_eq!(entries(&log).last(), Some(&(at.primary_term, at.index)));
         assert_eq!(reopened.seq, batch_of(&log, "x").unwrap().1);
@@ -492,9 +492,9 @@ fn a_replica_restarted_after_duplicates_past_its_last_batch_matches_one_that_nev
         group.write(1, "y", "1").await.unwrap();
         assert!(group.write(1, "x", "1").await.unwrap().appended.deduped);
         group.wait_all_applied(1).await;
-        let restarted = records(group.shard(3));
-        assert_eq!(restarted, records(group.shard(1)));
-        assert_eq!(restarted, records(group.shard(2)));
+        let restarted = records(&group.shard(3));
+        assert_eq!(restarted, records(&group.shard(1)));
+        assert_eq!(restarted, records(&group.shard(2)));
         let commit_of_y = restarted.iter().rev().find_map(|r| match &r.body {
             RecordBody::BatchCommit(c) => Some(c.committed_at_ms),
             _ => None,
@@ -573,10 +573,10 @@ fn past_the_ingest_budget_a_write_is_refused_and_a_stalled_engine_holds_no_more_
         tokio::time::sleep(Duration::from_millis(500)).await;
         let (entries, bytes) = group.replica(slow).applying();
         assert!(entries == 4 && bytes <= budget.bytes, "{entries} {bytes}");
-        assert!(batch_of(&records(group.shard(slow)), "w39").is_none());
+        assert!(batch_of(&records(&group.shard(slow)), "w39").is_none());
         drop(stalled);
         group.wait_all_applied(primary).await;
-        assert_eq!(records(group.shard(slow)), records(group.shard(primary)));
+        assert_eq!(records(&group.shard(slow)), records(&group.shard(primary)));
     });
 }
 
@@ -612,7 +612,7 @@ fn a_write_given_up_by_its_caller_holds_its_budget_until_its_entry_is_answered()
         group.net.heal();
         group.wait_all_applied(primary).await;
         group.write(primary, "after", "x").await.unwrap();
-        assert!(batch_of(&records(group.shard(primary)), "given-up-3").is_some());
+        assert!(batch_of(&records(&group.shard(primary)), "given-up-3").is_some());
     });
 }
 
@@ -670,7 +670,7 @@ fn a_replica_restarted_keeps_its_membership_from_far_back_and_a_change_past_its_
         let raft = group.replica(primary).raft();
         raft.add_learner(9, EmptyNode {}, false).await.unwrap();
         group.wait_all_applied(primary).await;
-        let last_batch = *entries(&records(group.shard(restarted))).last().unwrap();
+        let last_batch = *entries(&records(&group.shard(restarted))).last().unwrap();
         let change = membership(&group, primary).log_id().unwrap();
         assert!(change.index > last_batch.1);
         // Its Engine took the change: its Replication checkpoint holds it.
@@ -681,8 +681,8 @@ fn a_replica_restarted_keeps_its_membership_from_far_back_and_a_change_past_its_
         same(&group, restarted, primary).await;
         group.write(primary, "after", "x").await.unwrap();
         group.wait_all_applied(primary).await;
-        let log = records(group.shard(primary));
-        assert_eq!(records(group.shard(restarted)), log);
+        let log = records(&group.shard(primary));
+        assert_eq!(records(&group.shard(restarted)), log);
     });
 }
 
@@ -752,7 +752,7 @@ fn a_replica_applies_an_entry_only_once_its_own_replication_wal_holds_it_durably
         assert_eq!(group.shard(slow).applied(), applied);
         drop(stalled);
         group.wait_applied(slow, index).await;
-        assert_eq!(records(group.shard(slow)), records(group.shard(primary)));
+        assert_eq!(records(&group.shard(slow)), records(&group.shard(primary)));
     });
 }
 

@@ -45,6 +45,12 @@ fn fifty_groups_in_one_process_add_no_thread_per_group() {
             group.wait_all_applied(primary).await;
         }
         let after = threads();
-        assert_eq!(after, before, "{} threads for 150 Replicas", after - before);
+        // Each open writes its Replica's selection record on the runtime's blocking pool, one
+        // open at a time here: one thread for every group.
+        assert!(
+            after <= before + 1,
+            "{} threads for 150 Replicas",
+            after - before
+        );
     });
 }

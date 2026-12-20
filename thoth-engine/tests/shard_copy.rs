@@ -648,9 +648,7 @@ fn an_import_abandoned_leaves_a_directory_where_a_shard_opens_empty() {
     }
     drop(import);
     assert!(thoth_engine::log::importing(&*fs, &dst).unwrap());
-    engine
-        .abandon_import(fs.clone(), &dst, IDENTITY, 0)
-        .unwrap();
+    engine.abandon_import(fs.clone(), &dst, IDENTITY).unwrap();
     assert!(!thoth_engine::log::importing(&*fs, &dst).unwrap());
     assert_eq!(files_under(&dst), Vec::<std::path::PathBuf>::new());
     let opened = engine.open_shard(fs.clone(), &dst, IDENTITY, h.clock.clone());
@@ -659,9 +657,7 @@ fn an_import_abandoned_leaves_a_directory_where_a_shard_opens_empty() {
     assert_eq!(replica.op_id_record(b"op-7").unwrap(), None);
     append(&replica, "op-new", vec![put("k-new", b"v")]).unwrap();
     drop(replica);
-    engine
-        .abandon_import(fs.clone(), &dst, IDENTITY, 0)
-        .unwrap();
+    engine.abandon_import(fs.clone(), &dst, IDENTITY).unwrap();
     let replica = engine
         .open_shard(fs, &dst, IDENTITY, h.clock.clone())
         .unwrap();
@@ -688,7 +684,7 @@ fn an_import_rejected_once_finished_leaves_a_directory_where_a_shard_opens_empty
     let replica = open().unwrap();
     assert!(replica.get(b"k7").unwrap().is_some());
     drop(replica);
-    engine.reject_import(fs.clone(), &dst, IDENTITY, 0).unwrap();
+    engine.reject_import(fs.clone(), &dst, IDENTITY).unwrap();
     assert!(!thoth_engine::log::importing(&*fs, &dst).unwrap());
     assert_eq!(files_under(&dst), Vec::<std::path::PathBuf>::new());
     let replica = open().unwrap();

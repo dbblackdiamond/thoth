@@ -1194,13 +1194,13 @@ impl Sim {
         let states = ids.iter().map(|&id| {
             let m = self.group.metrics(id);
             format!(
-                "Replica {id}: {:?} term {} primary {:?} last {:?} applied {:?} behind {:?}",
+                "Replica {id}: {:?} term {} primary {:?} last {:?} applied {:?} generations {:?}",
                 m.state,
                 m.current_term,
                 m.current_leader,
                 m.last_log_index,
                 m.last_applied,
-                self.group.replica(id).behind()
+                self.group.generations(id)
             )
         });
         let states = states.collect::<Vec<_>>().join("; ");
@@ -1214,7 +1214,7 @@ impl Sim {
     fn agree(&self) -> Result<(), String> {
         let ids = self.running();
         let logs: Vec<_> = (ids.iter())
-            .map(|&id| records(self.group.shard(id)))
+            .map(|&id| records(&self.group.shard(id)))
             .collect();
         let held: Vec<BTreeMap<EntryId, Batch>> = (logs.iter())
             .map(|log| batches(log).into_iter().map(|b| (b.0, b)).collect())
@@ -1473,10 +1473,6 @@ impl Sim {
                 (0, 0),
                 "Replica {id} counts entries in flight, caught up"
             );
-            // A Shard snapshot in transfer holds its sender's purge, and the retention a
-            // Replica a catch-up leaves behind (RS5).
-            let behind = self.group.replica(id).behind();
-            assert_eq!(behind, None, "Replica {id} is behind the purge");
         }
         // The committed history: what every Replica applied.
         let history = self.history(primary, last).await;
@@ -1519,7 +1515,7 @@ impl Sim {
         // dropped, and nothing else.
         let latest: BTreeSet<u64> = model.latest.values().map(|l| l.1).collect();
         for &id in &ids {
-            let held = batches(&records(self.group.shard(id)));
+            let held = batches(&records(&self.group.shard(id)));
             // Read after the records: no compaction before them dropped a Batch past it.
             let durable = self.group.shard(id).durable_checkpoint();
             let through = durable.and_then(|c| c.op_ids_expired_through_ms);

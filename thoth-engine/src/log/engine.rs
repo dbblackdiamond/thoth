@@ -261,6 +261,19 @@ impl Engine {
         self.inner.delete_generation(identity, generation)
     }
 
+    /// The Replica generations of `identity` whose keyspaces this Engine holds, open or not.
+    pub fn generations(&self, identity: ShardIdentity) -> Vec<u64> {
+        let name = identity.keyspace_name("ops");
+        let named = |held: &str| match held.strip_prefix(&name)? {
+            "" => Some(0),
+            rest => rest.strip_prefix(".g")?.parse().ok(),
+        };
+        let names = self.inner.db.list_keyspace_names();
+        let mut held: Vec<u64> = names.iter().filter_map(|n| named(n)).collect();
+        held.sort_unstable();
+        held
+    }
+
     /// `f` of every item, in their order, as one search: under one turn on
     /// `cpu.max_searching_cores`, on this thread and as many rerank readers as are free. The
     /// searches `f` runs (one per Shard of a Collection) take no turn of their own, so a search
@@ -353,32 +366,29 @@ impl Engine {
         ShardImport::begin(engine, fs, root, (manifest, through), generation)
     }
 
-    /// Clears what an import into `root`, of Replica generation `generation` (0 but for a Shard
-    /// snapshot's), that did not finish left there ([`ShardImport`]): the generation's keyspaces,
-    /// every file under `root`, then the marker, so a Shard opens there empty. Nothing if no
-    /// import is marked there. Refused while the generation is open.
+    /// Clears what an import into `root` that did not finish left there ([`ShardImport`]): the
+    /// identity's keyspaces, every file under `root`, then the marker, so a Shard opens there
+    /// empty. Nothing if no import is marked there. Refused while the identity is open.
     pub fn abandon_import(
         &self,
         fs: Arc<dyn Fs>,
         root: &Path,
         identity: ShardIdentity,
-        generation: u64,
     ) -> Result<(), LogError> {
-        super::shard_copy::abandon(Arc::clone(&self.inner), fs, root, (identity, generation))
+        super::shard_copy::abandon(Arc::clone(&self.inner), fs, root, (identity, 0))
     }
 
     /// Undoes an import into `root` that finished, whose Shard its caller refuses once opened and
     /// closed again (a Shard snapshot that does not open at its Replication checkpoint): marked
     /// an import that did not finish, then abandoned ([`Self::abandon_import`]), so nothing of it
-    /// opens and a Shard opens there empty. Refused while the generation is open.
+    /// opens and a Shard opens there empty. Refused while the identity is open.
     pub fn reject_import(
         &self,
         fs: Arc<dyn Fs>,
         root: &Path,
         identity: ShardIdentity,
-        generation: u64,
     ) -> Result<(), LogError> {
-        super::shard_copy::reject(Arc::clone(&self.inner), fs, root, (identity, generation))
+        super::shard_copy::reject(Arc::clone(&self.inner), fs, root, (identity, 0))
     }
 }
 

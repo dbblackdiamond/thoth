@@ -52,17 +52,17 @@ async fn check(group: &Group, acked: &BTreeMap<String, (u64, u64)>) {
     // An entry of the new Primary term commits what came before it.
     group.write(primary, "last", "x").await.unwrap();
     group.wait_all_applied(primary).await;
-    let log = records(group.shard(primary));
+    let log = records(&group.shard(primary));
     for (op, seqs) in acked {
         assert_eq!(batch_of(&log, op), [*seqs], "{op}: once, at its Seqs");
     }
     let keys: Vec<String> = (acked.keys().map(|op| format!("pk-{op}"))).collect();
     let membership = group.metrics(primary).membership_config;
     for id in group.ids() {
-        assert_eq!(records(group.shard(id)), log, "Replica {id}'s log");
+        assert_eq!(records(&group.shard(id)), log, "Replica {id}'s log");
         assert_eq!(
-            reads(group.shard(id), &keys),
-            reads(group.shard(primary), &keys)
+            reads(&group.shard(id), &keys),
+            reads(&group.shard(primary), &keys)
         );
         let wait = group.replica(id).raft().wait(Some(Duration::from_secs(10)));
         let same = wait.metrics(|m| m.membership_config == membership, "Membership");
@@ -259,7 +259,7 @@ fn a_data_replica_cut_off_power_with_a_membership_change_before_a_batch_unsynced
         assert!(served.is_ok(), "{served:?}");
         let primary = group.wait_primary(None).await;
         group.wait_all_applied(primary).await;
-        assert_eq!(records(group.shard(slow)), records(group.shard(primary)));
+        assert_eq!(records(&group.shard(slow)), records(&group.shard(primary)));
         let membership = group.metrics(primary).membership_config;
         let wait = group
             .replica(slow)
@@ -326,7 +326,7 @@ fn the_replication_wal_is_purged_no_further_than_the_durable_checkpoint() {
         assert_eq!(purged(&group).await, Some(last));
         write(&group, primary, "w7").await;
         group.wait_all_applied(primary).await;
-        assert_eq!(records(group.shard(data)), records(group.shard(primary)));
+        assert_eq!(records(&group.shard(data)), records(&group.shard(primary)));
     });
 }
 
@@ -369,7 +369,7 @@ fn a_reopen_reads_the_entries_past_its_cut_one_at_a_time() {
         );
         group.write(primary, "after", "v").await.unwrap();
         group.wait_all_applied(primary).await;
-        assert_eq!(records(group.shard(data)), records(group.shard(primary)));
+        assert_eq!(records(&group.shard(data)), records(&group.shard(primary)));
     });
 }
 
@@ -394,7 +394,7 @@ fn a_replica_whose_replication_wal_lost_its_tail_does_not_serve_and_names_the_en
         group.wait_all_applied(primary).await;
         group.stop_member(data).await;
         // The last record, the last write's entry, torn.
-        let dir = group.members[&data].root().join("wal");
+        let dir = group.members[&data].wal_dir();
         let mut segments: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -444,7 +444,7 @@ fn a_replica_whose_replication_wal_is_purged_past_its_cut_does_not_serve_even_re
         group.stop_member(data).await;
         let member = &group.members[&data];
         let fs: Arc<dyn thoth_engine::fs::Fs> = member.wal_fs.clone();
-        let dir = member.root().join("wal");
+        let dir = member.wal_dir();
         let mut wal: LogStore<Types> =
             LogStore::open(fs, &dir, &group.setup.syncer, SEGMENT_BYTES).unwrap();
         wal.purge(last).await.unwrap();
