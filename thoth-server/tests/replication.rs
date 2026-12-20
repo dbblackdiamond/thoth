@@ -383,6 +383,26 @@ fn replica_on(node: &Node, identity: ShardIdentity) -> Arc<thoth_replication::gr
     }
 }
 
+/// Waits until every Replica of Shard `identity` on `nodes` covers all it applied in its
+/// Segments and Visibility generation: a search any of them answers then finds each write it
+/// applied, where before one may answer under a Confirmation of before the write, within the
+/// Freshness bound (RS8).
+fn indexed_everywhere(nodes: &[Node], identity: ShardIdentity) {
+    until(Duration::from_secs(60), "not indexed everywhere", || {
+        nodes.iter().all(|n| {
+            let shard = replica_on(n, identity)
+                .shard()
+                .expect("a Data Replica holds its Shard");
+            let applied = shard.applied().map_or(0, |a| a.seq);
+            let view = shard.search_view();
+            let m = view.manifest();
+            m.segment_coverage()
+                .min(m.derived_checkpoints.visibility_seq)
+                >= applied
+        })
+    });
+}
+
 /// The Raft term of `node`'s Replica of Shard `identity`, and the Primary Replica it knows.
 fn term_on(node: &Node, identity: ShardIdentity) -> (u64, Option<Uuid>) {
     let replica = replica_on(node, identity);
@@ -1622,6 +1642,7 @@ fn a_search_finds_a_replica_s_group_failed(through: usize) {
     until(Duration::from_secs(60), "not searchable", || {
         hits(&nodes[0]) == Some(1)
     });
+    indexed_everywhere(&nodes, identity);
     hand_to(&nodes, 2, identity);
     let shard = (dirs[2].path().join("collections"))
         .join(c.id.to_string())
@@ -1774,6 +1795,7 @@ fn a_search_through_any_node_waits_out_an_election_as_writes_and_gets_do() {
             .map(Vec::len)
             == Some(1)
     });
+    indexed_everywhere(&nodes, identity);
     // The Primary Replica's Node stops: through each other Node, a search waits for the next
     // to be elected, within the request deadline.
     let killed = nodes.remove(led(&nodes, identity));
