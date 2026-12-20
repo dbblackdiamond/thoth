@@ -176,4 +176,4 @@ The branch adds 41 `shortcut:` markers: 28 in product code and 13 in tests.
 
 ## Decision
 
-Pending the owner's word: go on to stage 3, change the design first, or stop.
+**Go on to stage 3** (owner, 2026-12-20): the design stays as it is. .10 (Search-only Replicas) and .11 (freshness) start next, in parallel. .10 carries .29's rule: hand the Primary Replica over before a Data Replica is removed. .12, .14 and .15 follow.
