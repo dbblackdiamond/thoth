@@ -550,6 +550,8 @@ struct Get {
     node: usize,
     sent: Duration,
     answered: Duration,
+    /// When it was answered, from the start of the run by the wall clock.
+    answered_wall: Duration,
     read: Read,
 }
 
@@ -1008,6 +1010,7 @@ impl Sim {
             node,
             sent,
             answered: self.at(),
+            answered_wall: ms(wall_ms().saturating_sub(self.wall)),
             read: read.clone(),
         };
         lock(&self.history).gets.push(get);
@@ -2280,6 +2283,22 @@ fn compare_incarnation(sim: &Arc<Sim>, coll: usize, epoch: u32, collection: &Col
 /// Every get read what the writes allow (the module's documentation).
 fn check_gets(sim: &Arc<Sim>) {
     let history = lock(&sim.history);
+    for violation in judge_gets(&history) {
+        sim.violation(violation);
+    }
+}
+
+/// What `history`'s gets read that its writes do not allow. A write counts as committed before
+/// a get was answered by its commit time, as its Op id record holds it: a write that committed
+/// only when its incarnation's writes were resolved, sent again under its Op id, explains no
+/// get. Without its record (its Replicas never settled, a violation already), by when it was
+/// sent.
+fn judge_gets(history: &History) -> Vec<String> {
+    let mut violations = Vec::new();
+    let committed_by = |w: &Write, g: &Get| match w.committed_at {
+        Some(at) => at <= g.answered_wall,
+        None => w.sent() <= g.answered,
+    };
     // Each incarnation's key: its committed writes by Seq.
     type Key = (usize, u32, String);
     let mut committed: HashMap<Key, BTreeMap<u64, &Write>> = HashMap::new();
@@ -2289,7 +2308,7 @@ fn check_gets(sim: &Arc<Sim>) {
             continue;
         };
         if let Some(other) = at_seq.insert((w.coll, w.epoch, shard, seq), w) {
-            sim.violation(format!(
+            violations.push(format!(
                 "two writes committed at Shard {shard} Seq {seq}: {} and {}",
                 other.describe(),
                 w.describe()
@@ -2324,8 +2343,8 @@ fn check_gets(sim: &Arc<Sim>) {
                     Some(w) if w.fields.as_ref() != Some(fields) => {
                         Err(format!("other fields than {} put", w.describe()))
                     }
-                    Some(w) if w.sent() > g.answered => {
-                        Err(format!("{} before it was sent", w.describe()))
+                    Some(w) if !committed_by(w, g) => {
+                        Err(format!("{}, committed after it was answered", w.describe()))
                     }
                     Some(_) if *seq < floor => Err(format!(
                         "Seq {seq}, behind Seq {floor} (acknowledged before it was sent: {acked}; read before by its client: {before})"
@@ -2335,12 +2354,12 @@ fn check_gets(sim: &Arc<Sim>) {
             }
             // Read as of the earliest Seq at or past `floor` where the key holds nothing: `floor`
             // itself if nothing was written by it or a delete was written there, else the first
-            // delete past it sent before the get was answered. The earliest, so that the
+            // delete past it committed before the get was answered. The earliest, so that the
             // client's next read is held to no more than this one showed.
             Read::Absent => {
                 let at_floor = writes.and_then(|w| w.get(&floor));
                 let delete = (all())
-                    .filter(|w| w.fields.is_none() && w.sent() < g.answered)
+                    .filter(|w| w.fields.is_none() && committed_by(w, g))
                     .filter_map(|w| w.committed.map(|(_, seq)| seq))
                     .find(|seq| *seq > floor);
                 match (at_floor, delete) {
@@ -2358,7 +2377,7 @@ fn check_gets(sim: &Arc<Sim>) {
             Ok(seq) => {
                 last_read.insert((g.client, key), seq);
             }
-            Err(why) => sim.violation(format!(
+            Err(why) => violations.push(format!(
                 "a get of {}.{} {} read {why}: {}",
                 NAMES[g.coll],
                 g.epoch,
@@ -2367,6 +2386,7 @@ fn check_gets(sim: &Arc<Sim>) {
             )),
         }
     }
+    violations
 }
 
 /// The run's report: its summary, and for a failure its violations, step log and the history
@@ -2558,6 +2578,62 @@ fn spread(mut times: Vec<Duration>) -> String {
             times[n - 1]
         ),
     }
+}
+
+/// The checker's own test: a put acknowledged at Seq 5, then a delete with no answer, then a get
+/// answered 404. The delete explains the 404 if it committed before the get was answered, not
+/// if it committed only when its incarnation's writes were resolved, sent again under its Op id.
+#[test]
+fn a_404_is_explained_only_by_a_delete_committed_before_it_was_answered() {
+    let s = Duration::from_secs;
+    let write = |op_id: &str, fields: Option<Value>, outcome, seq, committed_at| Write {
+        client: 0,
+        coll: 0,
+        epoch: 0,
+        key: "k0".into(),
+        op_id: op_id.into(),
+        fields,
+        attempts: vec![Attempt {
+            node: 0,
+            sent: s(seq),
+            answered: s(seq) + ms(100),
+            outcome,
+        }],
+        committed: Some((1, seq)),
+        committed_at: Some(committed_at),
+    };
+    let put = write(
+        "put",
+        Some(json!({ "title": "t" })),
+        Outcome::Acked { shard: 1, seq: 5 },
+        5,
+        s(5),
+    );
+    let get = Get {
+        client: 1,
+        coll: 0,
+        epoch: 0,
+        key: "k0".into(),
+        node: 0,
+        sent: s(30),
+        answered: s(30) + ms(50),
+        answered_wall: s(30) + ms(50),
+        read: Read::Absent,
+    };
+    let judged = |delete_committed_at| {
+        let unanswered = Outcome::Unknown("unanswered".into());
+        let delete = write("delete", None, unanswered, 20, delete_committed_at);
+        judge_gets(&History {
+            writes: vec![put.clone(), delete],
+            gets: vec![get.clone()],
+        })
+    };
+    assert!(judged(s(21)).is_empty(), "{:?}", judged(s(21)));
+    let late = judged(s(60));
+    assert!(
+        late.len() == 1 && late[0].contains("nothing, with no delete"),
+        "{late:?}"
+    );
 }
 
 /// The cluster simulation over `THOTH_CLUSTER_SIM_SEEDS` seeds (1 by default, the short run of
