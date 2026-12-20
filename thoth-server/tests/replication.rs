@@ -1326,6 +1326,33 @@ fn a_replica_whose_replication_wal_was_removed_while_its_node_was_down_does_not_
     refused_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause]);
 }
 
+/// The Shard directory of a Replica that ran, its Replication WAL inside it, removed whole while
+/// its Node was down, nothing written: the Replica's selection record, outside the Shard
+/// directory, says it ran here, so it does not start, casts no vote and initializes no group,
+/// though it initialized this one, while the group goes on (INVARIANTS.md RS7).
+#[test]
+fn a_replica_whose_shard_directory_was_removed_while_its_node_was_down_does_not_start() {
+    let removed: fn(&Path) = |wal| std::fs::remove_dir_all(wal.parent().unwrap()).unwrap();
+    let cause = "its selection record";
+    let refused = refused_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause]);
+    let shard = refused.dirs[refused.k].path().join("collections");
+    let shard = shard.join(refused.c.id.to_string()).join("shard-1");
+    assert!(!shard.exists(), "a Shard directory made again for it");
+}
+
+/// A Replica's Replication WAL left without a segment while its Node was down, nothing written
+/// or applied: it does not start either, as its selection record says it ran here.
+#[test]
+fn a_replica_whose_replication_wal_was_emptied_while_its_node_was_down_does_not_start() {
+    let emptied: fn(&Path) = |wal| {
+        for segment in std::fs::read_dir(wal).unwrap() {
+            std::fs::remove_file(segment.unwrap().path()).unwrap();
+        }
+    };
+    let cause = "its selection record";
+    refused_at_its_restart(0, emptied, (Arc::new(RealFs), |_| ()), &[cause]);
+}
+
 #[test]
 fn a_replica_whose_replication_wal_lost_entries_its_engine_applied_does_not_start() {
     // The last record, the last write's entry, torn.
@@ -1636,6 +1663,161 @@ const LISTS: u32 = 8;
 
 /// [`node_config`], its Codebooks of [`LISTS`] lists, trained once the Shards hold 64 vectors,
 /// and looked at every fifth of a second.
+/// Node configurations over `dirs` whose groups snapshot every 16 entries and keep the 16
+/// before each, so a Data Replica down for a few dozen writes is behind the retained
+/// Replication WAL.
+fn retaining(configs: impl IntoIterator<Item = Config>) -> Vec<Config> {
+    let configs = configs.into_iter().map(|mut config| {
+        config.server.replication_retention = Some((16, 16));
+        config
+    });
+    configs.collect()
+}
+
+/// Node `n` stopped as a process killed, while `nodes`, the others, commit `writes` through
+/// their Shard's group; the role of Primary Replica then handed to Node `to`, not the Primary
+/// Replica meanwhile, once it purged its Replication WAL past the entries Node `n` holds
+/// (openraft's Primary Replica purges nothing a Data Replica it replicates to may still be
+/// sent); Node `n` then restarted on `config`, still partitioned from the others, for the
+/// caller to heal. Node `n`'s Replica is behind the retained Replication WAL.
+fn behind_the_purge(
+    network: &Arc<InMemoryNetwork>,
+    nodes: &mut Vec<Node>,
+    (n, config, to): (usize, &Config, Uuid),
+    identity: ShardIdentity,
+    writes: std::ops::Range<u64>,
+    write: impl Fn(&Node, u64),
+) {
+    let down = nodes.remove(n);
+    network.stop(&down.id().to_string());
+    for node in nodes.iter() {
+        network.partition(&down.id().to_string(), &node.id().to_string());
+    }
+    stop(down);
+    for i in writes {
+        write(&nodes[i as usize % 2], i);
+    }
+    let q = nodes.iter().position(|node| node.id() == to).unwrap();
+    let purged = |node: &Node| {
+        let replica = replica_on(node, identity);
+        let purged = replica.raft().metrics().borrow_watched().purged;
+        purged.map_or(0, |l| l.index)
+    };
+    until(Duration::from_secs(60), "a Data Replica purged", || {
+        purged(&nodes[q]) > 40
+    });
+    hand_to(nodes, q, identity);
+    nodes.insert(n, up(Arc::new(RealFs), config, network));
+}
+
+/// The Replica generation `node`'s Replica of Shard `identity` serves, once it runs.
+fn generation_on(node: &Node, identity: ShardIdentity) -> Option<u64> {
+    replica_on(node, identity).shard().map(|s| s.generation())
+}
+
+/// A Data Replica's Node down while its group commits past the retained Replication WAL, the
+/// role of Primary Replica then handed to a Data Replica that purged meanwhile: restarted, its
+/// Replica is sent a Shard snapshot over the Node transport, in chunks, and installs it over
+/// its state as Replica generation 1, which its selection record names; its Node hosts the
+/// generation, and the one switched from is gone. Through it as the Primary Replica, every
+/// write reads back and a search finds them all; restarted again, it opens on generation 1.
+#[test]
+fn a_data_replica_behind_the_retained_replication_wal_catches_up_through_a_shard_snapshot_over_the_node_transport(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let configs = retaining(dirs.iter().map(|d| node_config(d.path(), deadline)));
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let identity = c.identity(0);
+    let write = |node: &Node, i: u64| {
+        let put = || put(node, "replicated", i, "");
+        let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+        assert_eq!(status, StatusCode::OK, "{written}");
+    };
+    for i in 0..10 {
+        write(&nodes[i as usize % 3], i);
+    }
+    let p = led(&nodes, identity);
+    let (d, to) = ((p + 1) % 3, nodes[(p + 2) % 3].id());
+    let chunks = Arc::new(AtomicU64::new(0));
+    behind_the_purge(
+        &network,
+        &mut nodes,
+        (d, &configs[d], to),
+        identity,
+        10..200,
+        write,
+    );
+    let counted = Arc::clone(&chunks);
+    wrap(&network, nodes[d].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if group_message(&request).as_deref() == Some("SnapshotChunk") {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            handler(request)
+        })
+    });
+    network.heal();
+    until(Duration::from_secs(120), "generation 1 served", || {
+        generation_on(&nodes[d], identity) == Some(1)
+    });
+    assert!(chunks.load(Ordering::SeqCst) >= 1);
+    let dir = dirs[d].path();
+    let shard = dir
+        .join("collections")
+        .join(c.id.to_string())
+        .join("shard-1");
+    let record = dir.join("replicas").join(c.id.to_string()).join("shard-1");
+    assert!(record.exists(), "its selection record");
+    assert!(shard.join("gen-1/CURRENT").exists());
+    assert!(shard.join("wal").exists(), "its Replication WAL kept");
+    until(Duration::from_secs(60), "generation 0 released", || {
+        !shard.join("CURRENT").exists() && !shard.join("docs").exists()
+    });
+    // Hosted over generation 1: through it as the Primary Replica, every write.
+    let primary = led(&nodes, identity);
+    for i in 200..205 {
+        write(&nodes[primary], i);
+    }
+    hand_to(&nodes, d, identity);
+    runtime().block_on(async {
+        for i in 0..205 {
+            let (status, got) = get(&nodes[d], "replicated", i).await;
+            assert_eq!(
+                (status, &got["fields"]),
+                (StatusCode::OK, &doc(i)["fields"])
+            );
+        }
+    });
+    let query = json!({ "text": { "query": "replicated" }, "top_k": 500 });
+    let hits = || {
+        let (status, found) = search(&nodes[d], "replicated", &query);
+        status == StatusCode::OK && found["hits"].as_array().is_some_and(|h| h.len() == 205)
+    };
+    until(Duration::from_secs(60), "a search finds every write", hits);
+    // Restarted, it opens on generation 1.
+    let again = nodes.remove(d);
+    network.stop(&again.id().to_string());
+    stop(again);
+    nodes.insert(d, up(Arc::new(RealFs), &configs[d], &network));
+    until(Duration::from_secs(60), "generation 1 reopened", || {
+        generation_on(&nodes[d], identity) == Some(1)
+    });
+    let primary = led(&nodes, identity);
+    write(&nodes[primary], 205);
+    hand_to(&nodes, d, identity);
+    runtime().block_on(async {
+        let get = || get(&nodes[d], "replicated", 205);
+        assert_eq!(
+            until_ok(Duration::from_secs(60), get).await.0,
+            StatusCode::OK
+        );
+    });
+}
+
 fn vector_config(dir: &Path, deadline: Duration) -> Config {
     let mut config = node_config(dir, deadline);
     let v = &mut config.engine.vector;
@@ -2048,31 +2230,7 @@ fn a_replica_without_the_codebook_version_named_refuses_a_vector_search_saying_s
     });
     let query = &documents[0]["vectors"]["embedding"];
     // Its round of a vector search, asked directly, is refused, saying why.
-    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
-    let client = ShardClient::new(network.keyed(key).transport("test"), &ids[b].to_string());
-    let field = c.field_ids.as_ref().unwrap()["embedding"];
-    let values: Vec<f32> = (query.as_array().unwrap().iter())
-        .map(|x| x.as_f64().unwrap() as f32)
-        .collect();
-    let clauses = Clauses {
-        text: None,
-        vector: Some((field, values, None)),
-        filter: None,
-        rescore: None,
-        top_k: 10,
-        active: Some(c.active_ids()),
-    };
-    let searched_once = client.search(vec![identity], vec![0], clauses, true);
-    match runtime()
-        .block_on(searched_once)
-        .map(|mut lists| lists.pop())
-    {
-        Ok(Some(Err(ApiError::NotEligible { shard, from, why }))) => {
-            assert_eq!((shard, from), (identity, ids[b]));
-            assert!(why.contains("no Codebook") && why.contains("v1"), "{why}");
-        }
-        other => panic!("{other:?}"),
-    }
+    refused_for_no_codebook(&network, ids[b], &c, query);
     // A text search through `n` is answered.
     let text = json!({ "text": { "query": "alpha" }, "top_k": 10 });
     until(Duration::from_secs(60), "no text hits", || {
@@ -2101,6 +2259,105 @@ fn a_replica_without_the_codebook_version_named_refuses_a_vector_search_saying_s
     });
     assert_eq!(held(&nodes[b], &c), [1]);
     assert_eq!(primary_of(&nodes, identity), Some(b));
+}
+
+/// Node `node`'s round of a vector search of `c`'s Shard 1 for `query`, asked directly, is
+/// refused as not eligible, the Replica holding no Codebook while the Catalog names v1.
+fn refused_for_no_codebook(
+    network: &Arc<InMemoryNetwork>,
+    node: Uuid,
+    c: &Collection,
+    query: &Value,
+) {
+    let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+    let client = ShardClient::new(network.keyed(key).transport("test"), &node.to_string());
+    let field = c.field_ids.as_ref().unwrap()["embedding"];
+    let values: Vec<f32> = (query.as_array().unwrap().iter())
+        .map(|x| x.as_f64().unwrap() as f32)
+        .collect();
+    let clauses = Clauses {
+        text: None,
+        vector: Some((field, values, None)),
+        filter: None,
+        rescore: None,
+        top_k: 10,
+        active: Some(c.active_ids()),
+    };
+    let identity = c.identity(0);
+    let searched_once = client.search(vec![identity], vec![0], clauses, true);
+    match runtime()
+        .block_on(searched_once)
+        .map(|mut lists| lists.pop())
+    {
+        Ok(Some(Err(ApiError::NotEligible { shard, from, why }))) => {
+            assert_eq!((shard, from), (identity, node));
+            assert!(why.contains("no Codebook") && why.contains("v1"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A Data Replica down while its Collection's first Codebook version is named and its group
+/// commits past the retained Replication WAL, caught up through a Shard snapshot from a Data
+/// Replica that could not copy the version yet, holds none in the Replica generation it
+/// installed: as its Shard's Primary Replica it refuses a vector search's round, saying so, until
+/// its Node copies the version and installs it on that generation, and then answers the search
+/// (replication design section 9, "Codebooks"; thoth-ng-5eyq.19, moved here).
+#[test]
+fn a_data_replica_caught_up_through_a_shard_snapshot_installs_the_codebook_version_named_before_it_is_eligible(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(10);
+    let configs = retaining(dirs.iter().map(|d| vector_config(d.path(), deadline)));
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &vectors_decl(1));
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "vectors").unwrap().clone();
+    let (identity, trainer) = (c.identity(0), catalog.trainer(&c).unwrap());
+    // The trainer leads; `d` and `q` do not train, and no Node serves another a Codebook file.
+    let t = nodes.iter().position(|n| n.id() == trainer).unwrap();
+    let (d, q) = ((t + 1) % 3, (t + 2) % 3);
+    lead_on(&nodes, identity, t);
+    let (held_back, _) = hold_files(&network, &nodes);
+    let to = nodes[q].id();
+    let documents = vector_documents(180, 17);
+    let write = |node: &Node, i: u64| {
+        let i = i as usize;
+        write_documents(node, &documents[2 * i..2 * i + 2]);
+    };
+    behind_the_purge(
+        &network,
+        &mut nodes,
+        (d, &configs[d], to),
+        identity,
+        0..90,
+        write,
+    );
+    network.heal();
+    let (_, c, named) = named(&nodes);
+    assert_eq!(named.version, 1);
+    until(Duration::from_secs(120), "generation 1 served", || {
+        generation_on(&nodes[d], identity) == Some(1)
+    });
+    // Its Node hosts generation 1, which holds no Codebook: the Shard snapshot's source held none.
+    lead_on(&nodes, identity, d);
+    until(Duration::from_secs(60), "hosted over generation 1", || {
+        let replicas = nodes[d].coordinator.replicas(c.id);
+        replicas.iter().all(|r| r.shard.generation() == 1)
+    });
+    assert_eq!(held(&nodes[d], &c), [0]);
+    let query = &documents[0]["vectors"]["embedding"];
+    refused_for_no_codebook(&network, nodes[d].id(), &c, query);
+    // Served the file, its Node installs the version on generation 1, which answers.
+    held_back.store(false, Ordering::SeqCst);
+    let vector = vector_search(query, false);
+    until(Duration::from_secs(60), "never answered", || {
+        search(&nodes[d], "vectors", &vector).0 == StatusCode::OK
+    });
+    assert_eq!(held(&nodes[d], &c), [1]);
+    assert_eq!(generation_on(&nodes[d], identity), Some(1));
+    assert_eq!(primary_of(&nodes, identity), Some(d));
 }
 
 /// thoth-ng-5eyq.19: a search with `allow_partial` leaves out a Shard whose Replica is not

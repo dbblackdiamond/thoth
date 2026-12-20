@@ -619,10 +619,10 @@ impl Network for ShardOps {
         };
         // Each replicated Shard's Raft messages, to the Replica they name here.
         let coordinator = Arc::clone(&self.coordinator);
-        let find = move |shard, to| {
+        let find = move || {
             let coordinator = coordinator.get().and_then(Weak::upgrade);
             let coordinator = coordinator.ok_or("the Node is starting or stopped")?;
-            coordinator.groups.raft(shard, to)
+            Ok(Arc::clone(&coordinator.groups))
         };
         let rest = crate::groups::handler(find, rest);
         self.network

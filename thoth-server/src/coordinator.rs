@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
-use thoth_engine::log::{Ack, Engine, LogError, Revision, RESERVED_OP_ID_PREFIX};
+use thoth_engine::log::{
+    Ack, Engine, LogError, Revision, Shard, ShardIdentity, RESERVED_OP_ID_PREFIX,
+};
 use thoth_engine::schema::IndexState;
 use thoth_engine::search::IndexDefinition;
 use thoth_format::limits::{
@@ -30,6 +32,8 @@ use thoth_format::limits::{
     MAX_VECTOR_ROWS,
 };
 use thoth_format::RecordBody;
+use thoth_replication::group::Published;
+use thoth_replication::snapshot::Placement;
 use tokio::sync::watch;
 use tracing::Instrument;
 use uuid::Uuid;
@@ -458,6 +462,23 @@ pub(crate) fn bearer(authorization: Option<&[u8]>) -> Option<blake3::Hash> {
         .map(|(_, key)| blake3::hash(key.trim().as_bytes()))
 }
 
+/// Hosts `host` as Collection `id`'s, keeping for each Shard the host there over a later
+/// Replica generation than `host`'s: one its Replica installed meanwhile (INVARIANTS.md RS7).
+fn put_host(hosts: &Mutex<HashMap<Uuid, Arc<CollectionHost>>>, id: Uuid, mut host: CollectionHost) {
+    let mut hosts = lock(hosts);
+    if let Some(current) = hosts.get(&id) {
+        for s in &mut host.shards {
+            let later = |c: &&Arc<ShardHost>| {
+                c.identity == s.identity && c.shard.generation() > s.shard.generation()
+            };
+            if let Some(later) = current.shards.iter().find(later) {
+                *s = Arc::clone(later);
+            }
+        }
+    }
+    hosts.insert(id, Arc::new(host));
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -613,14 +634,15 @@ impl Coordinator {
         let searches_per_node = (config.server.searches_per_search_turn * turns) as usize;
         let hosts = Arc::<Mutex<_>>::default();
         let not_open = Arc::<Mutex<_>>::default();
-        let groups = Arc::new(Groups::new(
+        let groups = Groups::new(
             catalog.id(),
             Arc::clone(&fs),
             Arc::clone(&transport),
             Arc::downgrade(&catalog),
             &config.engine,
             Arc::clone(&not_open),
-        ));
+        );
+        let groups = Arc::new(groups.retaining(config.server.replication_retention));
         let service = Arc::new(ShardService {
             hosts: Arc::clone(&hosts),
             engine: engine.clone(),
@@ -1269,41 +1291,40 @@ impl Coordinator {
         let fields =
             fields.and_then(|fields| (self.local_dictionary(c, &fields)).map(|ids| (fields, ids)));
         let mut shards = hosted.map(|h| h.shards.clone()).unwrap_or_default();
+        let mut starts = Vec::new();
         for (at, range) in placed {
             let identity = c.identity(at);
+            let placement = self.placement(c.id, range.shard_id, identity);
             let opened = match &fields {
                 Err(cause) => Err(cause.clone()),
                 Ok((_, ids)) => self.make_way(c, range, identity).and_then(|()| {
-                    let root = self.shard_root(c.id, range.shard_id);
-                    if range.replicated() {
-                        crate::groups::wal_dir(&*self.fs, &root)?;
-                    }
+                    // A replicated Shard opens in the Replica generation its selection record
+                    // names, unless its Replica lost what it voted (INVARIANTS.md RS7).
+                    let generation = match range.replicated() {
+                        false => 0,
+                        true => {
+                            crate::groups::wal_dir(&*self.fs, &placement)?;
+                            let selected = placement.selected();
+                            selected.map_err(|e| format!("its selection record: {e}"))?
+                        }
+                        .unwrap_or(0),
+                    };
                     ShardHost::open(
                         &self.engine,
                         &self.engine_config,
                         Arc::clone(&self.fs),
-                        &root,
-                        (identity, range.replicated()),
+                        &placement.root_of(generation),
+                        (identity, range.replicated(), generation),
                         (ids, c.definitions(ids), &c.active),
                     )
                 }),
             };
             match opened {
                 Ok(host) => {
-                    // Opens on the groups' runtime: the reconcile waits on no group.
                     if range.replicated() {
-                        let root = self.shard_root(c.id, range.shard_id);
-                        let (shard, wal) = (Arc::clone(&host.shard), root.join("wal"));
-                        let placement = thoth_replication::snapshot::Placement {
-                            engine: self.engine.clone(),
-                            fs: Arc::clone(&self.fs),
-                            staging: root.with_extension("snapshot.staged"),
-                            root,
-                            identity,
-                            clock: Arc::new(thoth_engine::clock::SystemClock),
-                        };
-                        let voters = &range.data_replicas;
-                        self.groups.start(identity, shard, placement, wal, voters);
+                        let (shard, wal) = (Arc::clone(&host.shard), placement.root.join("wal"));
+                        let voters = range.data_replicas.clone();
+                        starts.push((identity, shard, placement, wal, voters));
                     }
                     shards.push(Arc::new(host))
                 }
@@ -1326,8 +1347,72 @@ impl Coordinator {
                 codec,
                 shards,
             };
-            lock(&self.hosts).insert(c.id, Arc::new(host));
+            put_host(&self.hosts, c.id, host);
         }
+        // Started once hosted, so a Replica generation one installs finds its host to replace;
+        // each opens on the groups' runtime: the reconcile waits on no group.
+        for (identity, shard, placement, wal, voters) in starts {
+            let published = self.publisher(c.id, identity);
+            self.groups
+                .start(identity, shard, placement, wal, &voters, published);
+        }
+    }
+
+    /// Where this Node keeps its Replica of Shard `identity` of Collection `id`: its Shard
+    /// directory, and outside it, under `replicas`, the Replica's durable selection record,
+    /// which outlives the Shard directory (INVARIANTS.md RS7).
+    fn placement(&self, id: Uuid, shard: u32, identity: ShardIdentity) -> Placement {
+        let root = self.shard_root(id, shard);
+        let replicas = self.server.data_dir.join("replicas").join(id.to_string());
+        Placement {
+            engine: self.engine.clone(),
+            fs: Arc::clone(&self.fs),
+            staging: root.with_extension("snapshot.staged"),
+            record: replicas.join(format!("shard-{shard}")),
+            root,
+            identity,
+            clock: Arc::new(thoth_engine::clock::SystemClock),
+        }
+    }
+
+    /// What this Node does once its Replica of Shard `identity` of Collection `id` serves a new
+    /// Replica generation, a Shard snapshot installed: hosts it, over a host built as the Catalog
+    /// has the Collection then, in place of the host over the generation switched from
+    /// (INVARIANTS.md RS7). A search holding the old host reads it to its end; any later one
+    /// reads the new.
+    fn publisher(&self, id: Uuid, identity: ShardIdentity) -> Published {
+        let (hosts, catalog) = (Arc::clone(&self.hosts), Arc::downgrade(&self.catalog));
+        let config = self.engine_config.clone();
+        Arc::new(move |shard: &Arc<Shard>| {
+            let stopped = || std::io::Error::other("the Node stopped");
+            let catalog = catalog.upgrade().ok_or_else(stopped)?.snapshot();
+            let Some(c) = catalog.collections.iter().find(|c| c.id == id) else {
+                return Ok(());
+            };
+            let ids = (c.declared_ids())
+                .ok_or_else(|| std::io::Error::other("a declared field without an id"))?;
+            let schema = (&ids[..], c.definitions(&ids), &c.active[..]);
+            let host = ShardHost::over(Arc::clone(shard), &config, (identity, true), schema);
+            let host = Arc::new(host.map_err(std::io::Error::other)?);
+            let mut hosts = lock(&hosts);
+            // Dropped meanwhile: nothing to host.
+            let Some(current) = hosts.get(&id) else {
+                return Ok(());
+            };
+            let mut shards = current.shards.clone();
+            match shards.iter_mut().find(|s| s.identity == identity) {
+                Some(s) => *s = host,
+                None => shards.push(host),
+            }
+            let host = CollectionHost {
+                fields: Arc::clone(&current.fields),
+                codec: Arc::clone(&current.codec),
+                shards,
+            };
+            hosts.insert(id, Arc::new(host));
+            tracing::info!(shard = %identity.label(), generation = shard.generation(), "the Shard is hosted over the Replica generation its Replica installed");
+            Ok(())
+        })
     }
 
     /// Writes the local copy of `c`'s field dictionary from the catalog's and returns the ids of

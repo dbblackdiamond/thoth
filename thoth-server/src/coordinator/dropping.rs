@@ -213,7 +213,15 @@ impl Coordinator {
         };
         let deleted =
             remove_tree(&*self.fs, &collections.join(id.to_string())).and_then(|()| synced());
-        deleted.map_err(|e| format!("deleting its files: {e}"))
+        deleted.map_err(|e| format!("deleting its files: {e}"))?;
+        // Its Replicas' selection records last, so a drop cut short is still met as one.
+        let replicas = self.server.data_dir.join("replicas");
+        let deleted = remove_tree(&*self.fs, &replicas.join(id.to_string()));
+        let deleted = deleted.and_then(|()| match replicas.exists() {
+            true => self.fs.sync_dir(&replicas),
+            false => Ok(()),
+        });
+        deleted.map_err(|e| format!("deleting its Replicas' selection records: {e}"))
     }
 
     /// One look, on the Leader: reports the drop of each `dropping` Collection for each Node

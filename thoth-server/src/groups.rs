@@ -6,8 +6,10 @@
 //!
 //! The Node transport carries each group's Raft messages to the Replica they are for, by Shard
 //! and Node id: `append_entries`, `vote`, `pre_vote` (a Data Replica cut off past its election
-//! timeout asks first, so healed it rejoins without deposing the Primary Replica) and
-//! `transfer_leader` (a planned hand-over, and a step-down, cost no election timeout).
+//! timeout asks first, so healed it rejoins without deposing the Primary Replica),
+//! `transfer_leader` (a planned hand-over, and a step-down, cost no election timeout), and a
+//! Shard snapshot, in chunks, to a Data Replica behind the retained Replication WAL, which
+//! installs it over its state as a new Replica generation (INVARIANTS.md RS7).
 use crate::catalog::{Catalog, CatalogStore, Collection};
 use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
@@ -31,7 +33,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -40,10 +42,10 @@ use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Shard, ShardIdentity};
 use thoth_replication::group::{
-    self, Budget, GetError, HandOverError, NodeId, Options, Raft, Replica, Types, WriteError,
+    self, Budget, GetError, HandOverError, NodeId, Options, Published, Replica, Types, WriteError,
     QUORUM_LOST_AFTER,
 };
-use thoth_replication::snapshot::{Placement, ShardSnapshot};
+use thoth_replication::snapshot::{self, Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
 use uuid::Uuid;
 
@@ -70,7 +72,35 @@ pub(crate) enum GroupMessage {
     Vote(VoteRequest<Types>),
     PreVote(VoteRequest<Types>),
     TransferLeader(TransferLeaderRequest<Types>),
+    /// The `n`th chunk of Shard snapshot transfer `transfer`, the first starting it: whole
+    /// records, one after another, as a CBOR byte string.
+    SnapshotChunk {
+        transfer: u64,
+        n: u64,
+        records: ciborium::Value,
+    },
+    /// The end of transfer `transfer`, every chunk sent: the receiving Replica imports it and
+    /// its Raft installs it, under the sender's vote.
+    SnapshotEnd {
+        transfer: u64,
+        vote: VoteOf<Types>,
+    },
 }
+
+/// The records a chunk of a Shard snapshot transfer carries, at least: about a chunk of the
+/// snapshot's own files, so one chunk in memory on each side at a time.
+const SNAPSHOT_CHUNK_BYTES: usize = 1 << 20;
+
+/// How long a chunk of a Shard snapshot waits for its answer: staged on the receiver.
+const SNAPSHOT_CHUNK_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a Shard snapshot's end waits for its answer: its import, which reads and writes the
+/// whole Shard, then its install. openraft cancels it sooner if the transfer is no longer wanted.
+///
+/// shortcut: one bound for every Shard size, past which a large Shard's snapshot never installs;
+/// scale it with the snapshot's bytes, or answer the end at once and the install apart, once
+/// Shards that large are replicated (thoth-ng-5eyq.26).
+const SNAPSHOT_END_WITHIN: Duration = Duration::from_secs(600);
 
 fn cbor(message: &impl Serialize) -> Vec<u8> {
     let mut out = Vec::new();
@@ -78,12 +108,12 @@ fn cbor(message: &impl Serialize) -> Vec<u8> {
     out
 }
 
-/// What a Node serves: each group's Raft messages, answered by the Raft `find` gives for the
-/// Shard and Node they name (an error once it holds none: the caller takes the Replica to be
-/// unreachable), and every other request through `rest`.
+/// What a Node serves: each group's Raft messages, answered by the Replica of the Shard and
+/// Node they name among the groups `find` gives (an error once it holds none: the caller takes
+/// the Replica to be unreachable), and every other request through `rest`.
 pub(crate) fn handler<F>(find: F, rest: Handler) -> Handler
 where
-    F: Fn(ShardIdentity, NodeId) -> Result<Raft, String> + Send + Sync + 'static,
+    F: Fn() -> Result<Arc<Groups>, String> + Send + Sync + 'static,
 {
     let find = Arc::new(find);
     Arc::new(move |request: Vec<u8>| {
@@ -92,15 +122,17 @@ where
         else {
             return rest(request);
         };
-        let raft = find(shard, to);
+        let groups = find();
         Box::pin(async move {
             fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
                 cbor(&answer.map_err(|e| e.to_string()))
             }
-            let raft = match raft {
-                Ok(raft) => raft,
+            let found = groups.and_then(|g| Ok((g.running_replica(shard, to)?, g)));
+            let (replica, groups) = match found {
+                Ok(found) => found,
                 Err(why) => return answer::<()>(Err(why)),
             };
+            let raft = replica.raft();
             match message {
                 GroupMessage::Append(rpc) => answer(
                     (raft.append_entries(rpc).await)
@@ -109,9 +141,30 @@ where
                 GroupMessage::Vote(rpc) => answer(raft.vote(rpc).await),
                 GroupMessage::PreVote(rpc) => answer(raft.pre_vote(rpc).await),
                 GroupMessage::TransferLeader(rpc) => answer(raft.handle_transfer_leader(rpc).await),
+                GroupMessage::SnapshotChunk {
+                    transfer,
+                    n,
+                    records,
+                } => answer(
+                    groups
+                        .receive_chunk(shard, &replica, (transfer, n), records)
+                        .await,
+                ),
+                GroupMessage::SnapshotEnd { transfer, vote } => {
+                    answer(groups.install(shard, &replica, transfer, vote).await)
+                }
             }
         })
     })
+}
+
+/// A Shard snapshot in transfer to a Replica here: its number, the chunk it takes next, the
+/// Replica it is for, and what it staged so far, taken out while a chunk is staged.
+struct Incoming {
+    transfer: u64,
+    next: u64,
+    replica: Weak<Replica>,
+    receiver: Option<snapshot::Receiver>,
 }
 
 /// A Replica's side of its group's messages: it reaches the other Data Replicas at the cluster
@@ -152,6 +205,15 @@ impl ToReplica {
         message: GroupMessage,
         option: &RPCOption,
     ) -> Result<T, Unreachable<Types>> {
+        self.call_within(message, option.soft_ttl()).await
+    }
+
+    /// [`Self::call`], answered within `ttl`.
+    async fn call_within<T: DeserializeOwned>(
+        &self,
+        message: GroupMessage,
+        ttl: Duration,
+    ) -> Result<T, Unreachable<Types>> {
         let unreachable = |e: &dyn Display| Unreachable::from_string(e);
         let node = Uuid::from_u128(self.to);
         let address = (self.catalog.upgrade())
@@ -162,7 +224,6 @@ impl ToReplica {
             to: self.to,
             message,
         };
-        let ttl = option.soft_ttl();
         let answer = tokio::time::timeout(ttl, self.transport.call(&address, cbor(&call))).await;
         let late = |_| unreachable(&format!("no answer from `{address}` within {ttl:?}"));
         let answer = answer.map_err(late)?;
@@ -218,18 +279,85 @@ impl RaftNetworkV2<Types> for ToReplica {
             .await?)
     }
 
-    /// shortcut: no Shard snapshot crosses the Node transport, so a Data Replica further behind
-    /// than the Replication WAL's retention (`group::config`) does not catch up; carry it with
-    /// Search-only Replicas, which copy one (thoth-ng-5eyq.10).
+    /// Sends a Shard snapshot to a Data Replica behind the retained Replication WAL: its records
+    /// read off the runtime, in chunks of about [`SNAPSHOT_CHUNK_BYTES`], one in flight, each
+    /// staged on the receiver; then its end, which the receiver imports into a new Replica
+    /// generation and installs (INVARIANTS.md RS7). Unreachable at the first chunk or end not
+    /// answered, refused or late, and given up as soon as openraft no longer wants it: openraft
+    /// sends it again.
+    ///
+    /// shortcut: a Data Replica alone is sent one, as no Search-only Replica runs in a Server;
+    /// carry one to a Search-only Replica with the Replicas that copy one (thoth-ng-5eyq.10).
     async fn full_snapshot(
         &mut self,
-        _vote: VoteOf<Types>,
-        _snapshot: SnapshotOf<Types, ShardSnapshot>,
-        _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        vote: VoteOf<Types>,
+        snapshot: SnapshotOf<Types, ShardSnapshot>,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        let why = "no Shard snapshot crosses the Node transport yet";
-        Err(Unreachable::<Types>::from_string(why).into())
+        let send = async {
+            let transfer = seed();
+            // Read off the runtime, a chunk waiting at most: the reader stops once the transfer
+            // is given up, and lets go of the snapshot, and of its retention pin.
+            let (tx, mut chunks) = tokio::sync::mpsc::channel(1);
+            let snapshot = snapshot.snapshot;
+            tokio::task::spawn_blocking(move || read_chunks(&snapshot, &tx));
+            let mut n = 0;
+            while let Some(records) = chunks.recv().await {
+                let at = |e: &dyn Display| format!("chunk {n}: {e}");
+                let records = records.map_err(|e| at(&e))?;
+                let message = GroupMessage::SnapshotChunk {
+                    transfer,
+                    n,
+                    records: ciborium::Value::Bytes(records),
+                };
+                let () =
+                    (self.call_within(message, SNAPSHOT_CHUNK_WITHIN).await).map_err(|e| at(&e))?;
+                n += 1;
+            }
+            let message = GroupMessage::SnapshotEnd { transfer, vote };
+            let installed = self.call_within(message, SNAPSHOT_END_WITHIN).await;
+            installed.map_err(|e| format!("its end: {e}"))
+        };
+        let unreachable = |why: String| {
+            let why = format!(
+                "a Shard snapshot to Node {}: {why}",
+                Uuid::from_u128(self.to)
+            );
+            tracing::info!(shard = %self.shard.label(), why, "Shard snapshot not installed yet");
+            Unreachable::<Types>::from_string(why).into()
+        };
+        tokio::select! {
+            sent = send => sent.map_err(unreachable),
+            closed = cancel => Err(StreamingError::Closed(closed)),
+        }
+    }
+}
+
+/// Reads `snapshot`'s records into `chunks`, whole records, at least [`SNAPSHOT_CHUNK_BYTES`]
+/// of them a chunk but for the last, or the error that stopped them; stops once `chunks` is
+/// closed. Blocking: it reads the snapshot's files.
+fn read_chunks(
+    snapshot: &ShardSnapshot,
+    chunks: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+) {
+    let records = match snapshot.records() {
+        Ok(records) => records,
+        Err(e) => return drop(chunks.blocking_send(Err(e))),
+    };
+    let mut out = Vec::new();
+    for record in records {
+        match record {
+            Ok(record) => out.extend_from_slice(&record),
+            Err(e) => return drop(chunks.blocking_send(Err(e))),
+        }
+        let full = out.len() >= SNAPSHOT_CHUNK_BYTES;
+        if full && chunks.blocking_send(Ok(std::mem::take(&mut out))).is_err() {
+            return;
+        }
+    }
+    if !out.is_empty() {
+        let _ = chunks.blocking_send(Ok(out));
     }
 }
 
@@ -296,6 +424,11 @@ pub struct Groups {
     /// before it to end, so two Replicas never hold one Replication WAL. Kept while the Shard's
     /// Collection is active or a Replica of it is here ([`Self::prune`]).
     gates: Mutex<HashMap<ShardIdentity, Arc<tokio::sync::Mutex<()>>>>,
+    /// The Shard snapshot in transfer to each Replica here, one per Shard: a transfer's first
+    /// chunk drops the one before it, and its end takes it.
+    incoming: Mutex<HashMap<ShardIdentity, Incoming>>,
+    /// Each group's openraft configuration: `group::config`, or a test's.
+    raft: Arc<openraft::Config>,
     /// The Node each replicated Shard's next op goes to, and the Raft term it was heard at: its
     /// Primary Replica as last heard of.
     routes: Mutex<HashMap<ShardIdentity, (u64, Uuid)>>,
@@ -326,13 +459,26 @@ fn not_open(
     });
 }
 
-/// The Replication WAL directory of the replicated Shard whose directory is `root`, made, and
-/// made durable, before its Engine Shard first opens there (`docs`): so one whose Engine Shard
-/// opened before and whose Replication WAL is gone lost it, while the Node was down, and with
-/// it what its Replica voted and acknowledged. Such a Replica does not start, never voting or
-/// initializing a group again from nothing: refused, saying why.
-pub(crate) fn wal_dir(fs: &dyn Fs, root: &Path) -> Result<PathBuf, String> {
+/// The Replication WAL directory of the replicated Shard kept at `placement`, made, and made
+/// durable, before its Engine Shard first opens there (`docs`): so one whose Replica ran here,
+/// as its durable selection record outside the Shard directory says (`Placement::lost`), or
+/// whose Engine Shard opened before, and whose Replication WAL is gone or empty lost it, the
+/// Shard directory with it or not, while the Node was down, and with it what its Replica voted
+/// and acknowledged. Such a Replica does not start, never voting or initializing a group again
+/// from nothing: refused, saying why, and listed not open.
+///
+/// shortcut: such a Replica stays listed not open, and its Node not ready, until its Collection
+/// is dropped; rejoin it under a new Replica generation, sent a Shard snapshot, once its group can
+/// take it back as a new member (thoth-ng-5eyq.26). A Replica that ran before selection records
+/// were written has none, and is refused only by its `docs`: no migration on this prototype
+/// branch.
+pub(crate) fn wal_dir(fs: &dyn Fs, placement: &Placement) -> Result<PathBuf, String> {
+    let root = &placement.root;
     let wal = root.join("wal");
+    let lost = placement.lost(&wal);
+    if let Some(why) = lost.map_err(|e| format!("reading its selection record: {e}"))? {
+        return Err(why);
+    }
     let held = match fs.list(root) {
         Ok(names) => names,
         Err(thoth_engine::fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -340,9 +486,6 @@ pub(crate) fn wal_dir(fs: &dyn Fs, root: &Path) -> Result<PathBuf, String> {
         }
         Err(e) => return Err(format!("listing its Shard's directory: {e}")),
     };
-    // shortcut: a Shard directory lost whole, or a `wal/` emptied with nothing applied, starts
-    // its Replica empty, though it may have voted; a durable record that the Replica ran here
-    // refuses it, lifted by thoth-ng-5eyq.9's durable selection record.
     if held.iter().any(|n| n == "wal") {
         return Ok(wal);
     }
@@ -397,8 +540,23 @@ impl Groups {
             handed_over: OnceLock::new(),
             starts: AtomicU64::new(0),
             gates: Mutex::default(),
+            incoming: Mutex::default(),
+            raft: group::config(),
             routes: Mutex::default(),
         }
+    }
+
+    /// Its groups snapshot every `every` entries, the `keep` before each kept, where
+    /// `group::config` keeps 10,000: tests only, so a Replica falls behind the retained
+    /// Replication WAL in a few hundred writes.
+    pub(crate) fn retaining(mut self, retention: Option<(u64, u64)>) -> Self {
+        if let Some((every, keep)) = retention {
+            let mut config = (*self.raft).clone();
+            config.snapshot_policy = openraft::SnapshotPolicy::LogsSinceLast(every);
+            config.max_in_snapshot_log_to_keep = keep;
+            self.raft = Arc::new(config.validate().expect("a valid retention"));
+        }
+        self
     }
 
     /// This Node's id, its Replicas' id in their groups.
@@ -425,7 +583,8 @@ impl Groups {
 
     /// Starts this Node's Replica of the replicated Shard `identity`, open as `shard`, kept at
     /// `placement`, its Replication WAL in `wal`, in the group of the Data Replicas on `voters`,
-    /// unless it runs or is starting already. Returns at once: the Replica opens on the groups'
+    /// `published` called with each Replica generation it installs, unless it runs or is
+    /// starting already. Returns at once: the Replica opens on the groups'
     /// runtime, and the group is initialized there with `voters` if this Node is the one of them
     /// that [`initializes`] it and the Replica holds no group yet. A Replica that does not open
     /// is logged and listed among the Shards not open, so its Node is not ready and serves no
@@ -438,6 +597,7 @@ impl Groups {
         placement: Placement,
         wal: PathBuf,
         voters: &BTreeSet<Uuid>,
+        published: Published,
     ) {
         let start = self.starts.fetch_add(1, Ordering::Relaxed);
         {
@@ -470,11 +630,12 @@ impl Groups {
             catalog: self.catalog.clone(),
         };
         let options = Options {
-            raft: group::config(),
+            raft: Arc::clone(&self.raft),
             seed: seed(),
             budget: self.budget,
             op_id_retention: self.op_id_retention,
             clock: Arc::new(SystemClock),
+            published: Some(published),
         };
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
@@ -550,8 +711,8 @@ impl Groups {
         }
     }
 
-    /// The Raft of this Node's Replica of Shard `identity`, for a message to Node `to`.
-    pub(crate) fn raft(&self, identity: ShardIdentity, to: NodeId) -> Result<Raft, String> {
+    /// This Node's running Replica of Shard `identity`, for a message to Node `to`.
+    fn running_replica(&self, identity: ShardIdentity, to: NodeId) -> Result<Arc<Replica>, String> {
         if to != self.node.as_u128() {
             let to = Uuid::from_u128(to);
             return Err(format!(
@@ -560,13 +721,135 @@ impl Groups {
             ));
         }
         match lock(&self.members).get(&identity) {
-            Some(Member::Running(replica)) => Ok(replica.raft().clone()),
+            Some(Member::Running(replica)) => Ok(Arc::clone(replica)),
             _ => Err(format!(
                 "no Replica of Shard {} runs on Node {}",
                 identity.label(),
                 self.node
             )),
         }
+    }
+
+    /// Stages chunk `n` of Shard snapshot transfer `transfer` to `replica`, this Node's running
+    /// Replica of Shard `shard`, each record checked as it comes (`snapshot::Receiver`), off the
+    /// runtime. Chunk 0 starts the transfer, in place of any to the Shard before; any other must
+    /// be the next of the transfer staged, to this Replica: one started again meanwhile lost what
+    /// was staged for it. A chunk refused drops its transfer, for the sender to start again.
+    async fn receive_chunk(
+        &self,
+        shard: ShardIdentity,
+        replica: &Arc<Replica>,
+        (transfer, n): (u64, u64),
+        records: ciborium::Value,
+    ) -> Result<(), String> {
+        let ciborium::Value::Bytes(records) = records else {
+            return Err(format!("chunk {n} is not a byte string"));
+        };
+        // The transfer replaced, dropped off the runtime: its staged file is removed.
+        let (held, replaced) = {
+            let mut incoming = lock(&self.incoming);
+            if n == 0 {
+                (None, incoming.remove(&shard))
+            } else {
+                let same = |i: &Incoming| {
+                    (i.transfer, i.next) == (transfer, n)
+                        && std::ptr::eq(i.replica.as_ptr(), Arc::as_ptr(replica))
+                };
+                match incoming.get_mut(&shard).filter(|i| same(i)) {
+                    Some(i) => (
+                        Some(i.receiver.take().ok_or("a chunk staged meanwhile")?),
+                        None,
+                    ),
+                    None => {
+                        return Err(format!("chunk {n} of transfer {transfer}, not staged here"))
+                    }
+                }
+            }
+        };
+        let r = Arc::clone(replica);
+        let staged = tokio::task::spawn_blocking(move || {
+            drop(replaced);
+            let mut receiver = match held {
+                Some(receiver) => receiver,
+                None => r.receive_snapshot()?,
+            };
+            let mut rest = &records[..];
+            while !rest.is_empty() {
+                let len = rest
+                    .get(..4)
+                    .map(|l| u32::from_le_bytes(l.try_into().expect("4")));
+                let end = len.map(|l| 8 + l as usize).filter(|&end| end <= rest.len());
+                let end = end.ok_or_else(|| std::io::Error::other("a record cut short"))?;
+                receiver.receive(&rest[..end])?;
+                rest = &rest[end..];
+            }
+            std::io::Result::Ok(receiver)
+        });
+        let staged = staged.await.map_err(|e| e.to_string());
+        let mut incoming = lock(&self.incoming);
+        let receiver = match staged.and_then(|s| s.map_err(|e| e.to_string())) {
+            Ok(receiver) => receiver,
+            Err(why) => {
+                if incoming.get(&shard).is_some_and(|i| i.transfer == transfer) {
+                    incoming.remove(&shard);
+                }
+                return Err(format!("chunk {n}: {why}"));
+            }
+        };
+        match incoming.get_mut(&shard) {
+            Some(i) if i.transfer == transfer => (i.next, i.receiver) = (n + 1, Some(receiver)),
+            // Another transfer started meanwhile: this one is given up.
+            Some(_) => return Err(format!("transfer {transfer} replaced")),
+            None if n == 0 => {
+                let replica = Arc::downgrade(replica);
+                let receiver = Some(receiver);
+                let next = 1;
+                incoming.insert(
+                    shard,
+                    Incoming {
+                        transfer,
+                        next,
+                        replica,
+                        receiver,
+                    },
+                );
+            }
+            None => return Err(format!("transfer {transfer} dropped")),
+        }
+        Ok(())
+    }
+
+    /// Ends Shard snapshot transfer `transfer` to `replica`, this Node's running Replica of
+    /// Shard `shard`, every chunk staged: imported into a new Replica generation and checked
+    /// (`snapshot::Receiver::finish`), off the runtime, then installed by its Raft under `vote`,
+    /// which selects it (INVARIANTS.md RS7). A failed import, its disk full among them, refuses
+    /// the transfer, the generation the Replica serves untouched, for the sender to send it again.
+    async fn install(
+        &self,
+        shard: ShardIdentity,
+        replica: &Arc<Replica>,
+        transfer: u64,
+        vote: VoteOf<Types>,
+    ) -> Result<openraft::raft::SnapshotResponse<Types>, String> {
+        let receiver = {
+            let mut incoming = lock(&self.incoming);
+            let ours = |i: &Incoming| {
+                i.transfer == transfer && std::ptr::eq(i.replica.as_ptr(), Arc::as_ptr(replica))
+            };
+            match incoming.get(&shard).filter(|i| ours(i)) {
+                Some(_) => incoming.remove(&shard).and_then(|i| i.receiver),
+                None => None,
+            }
+        };
+        let receiver = receiver.ok_or_else(|| format!("transfer {transfer}, not staged here"))?;
+        let finished = receiver.finish().await;
+        let (meta, snapshot) = finished.map_err(|e| {
+            tracing::warn!(shard = %shard.label(), error = %e, "a Shard snapshot not imported: the Replica serves the Replica generation it served");
+            format!("its import: {e}")
+        })?;
+        let snapshot = SnapshotOf::<Types, ShardSnapshot> { meta, snapshot };
+        let installed = replica.raft().install_full_snapshot(vote, snapshot).await;
+        installed.map_err(|e| format!("its install: {e}"))
     }
 
     /// The Node the next op of replicated Shard `identity`, of the Data Replicas `replicas`,
@@ -648,7 +931,7 @@ impl Groups {
         let member = lock(&self.members).remove(&identity);
         let (replica, shard) = match member {
             Some(Member::Running(r)) => {
-                let shard = r.shard().map_or_else(Weak::new, Arc::downgrade);
+                let shard = r.shard().as_ref().map_or_else(Weak::new, Arc::downgrade);
                 (Some(Arc::clone(&r)), shard)
             }
             Some(Member::Starting(_, shard)) => (None, shard),
@@ -872,6 +1155,17 @@ pub(crate) async fn leading(
     }
 }
 
+/// Whether `host`, this Node's host of a replicated Shard, is over the Replica generation its
+/// Replica `replica` serves: refused otherwise, as unavailable here, for the routing Node to
+/// ask the next Data Replica, while this Node puts its host over a generation the Replica just
+/// installed (INVARIANTS.md RS7). A search that took the host before reads it whole.
+pub(crate) fn hosted(host: &ShardHost, replica: &Replica) -> Result<(), ApiError> {
+    match replica.shard() {
+        Some(shard) if Arc::ptr_eq(&shard, &host.shard) => Ok(()),
+        _ => Err(ApiError::ShardUnavailable),
+    }
+}
+
 /// Whether `shard`, Node `here`'s Replica of a replicated Shard of `c`, is eligible for a search
 /// of `clauses`: it holds the Codebook version `c` names for the vector definition the vector
 /// clause reads, the one before it, so a retrain does not stop vector searches while each Node
@@ -1003,23 +1297,60 @@ mod tests {
 
     /// A Replication WAL's directory is looked for through the Node's `Fs`, as every other file
     /// is: made on a Shard's first open, kept after, refused once gone beside the Engine's files,
-    /// and a Shard directory that does not list is refused, not taken for a new one.
+    /// and a Shard directory that does not list is refused, not taken for a new one. Once the
+    /// Replica's selection record says it ran here, a Replication WAL gone, or left without a
+    /// segment, is refused, the Shard directory gone with it or not (INVARIANTS.md RS7).
     #[test]
     fn a_replication_wal_directory_is_looked_for_through_the_node_s_fs() {
         use thoth_engine::fs::{FaultFs, OpKind, RealFs};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("collections/c/shard-1");
-        let fs = FaultFs::new(Arc::new(RealFs));
-        assert_eq!(wal_dir(&fs, &root), Ok(root.join("wal")));
-        assert_eq!(wal_dir(&fs, &root), Ok(root.join("wal")));
+        let fs = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        let engine = thoth_engine::log::Engine::open(&dir.path().join("directories"), {
+            EngineConfig::default()
+        })
+        .unwrap();
+        let placement = Placement {
+            engine,
+            fs: Arc::clone(&fs) as Arc<dyn Fs>,
+            root: root.clone(),
+            identity: ShardIdentity {
+                tenant_id: 1,
+                collection_id: 2,
+                shard_id: 1,
+            },
+            clock: Arc::new(SystemClock),
+            staging: root.with_extension("snapshot.staged"),
+            record: dir.path().join("replicas/c/shard-1"),
+        };
+        assert_eq!(wal_dir(&*fs, &placement), Ok(root.join("wal")));
+        assert_eq!(wal_dir(&*fs, &placement), Ok(root.join("wal")));
         std::fs::create_dir(root.join("docs")).unwrap();
         std::fs::remove_dir(root.join("wal")).unwrap();
-        let missing = wal_dir(&fs, &root).unwrap_err();
+        let missing = wal_dir(&*fs, &placement).unwrap_err();
         assert!(missing.contains("Replication WAL is missing"), "{missing}");
         std::fs::create_dir(root.join("wal")).unwrap();
         fs.fail_at(OpKind::List, fs.op_count(OpKind::List) + 1);
-        let unlisted = wal_dir(&fs, &root).unwrap_err();
+        let unlisted = wal_dir(&*fs, &placement).unwrap_err();
         assert!(unlisted.contains("listing"), "{unlisted}");
+        // The Replica ran here: its Replication WAL holds a segment.
+        let segment = root.join("wal").join(format!("{:020}.segment", 1));
+        std::fs::write(&segment, b"BEGIN").unwrap();
+        std::fs::create_dir_all(placement.record.parent().unwrap()).unwrap();
+        let body = 0u64.to_le_bytes();
+        let crc = crc32c::crc32c(&body).to_le_bytes();
+        std::fs::write(&placement.record, [&body[..], &crc].concat()).unwrap();
+        assert_eq!(wal_dir(&*fs, &placement), Ok(root.join("wal")));
+        std::fs::remove_file(&segment).unwrap();
+        let emptied = wal_dir(&*fs, &placement).unwrap_err();
+        assert!(emptied.contains("selection record"), "{emptied}");
+        std::fs::remove_dir_all(&root).unwrap();
+        let lost = wal_dir(&*fs, &placement).unwrap_err();
+        assert!(lost.contains("selection record"), "{lost}");
+        assert!(
+            !root.exists(),
+            "a Shard directory made for a Replica that lost it"
+        );
     }
 
     /// Each Shard's group is initialized by one of its Data Replicas, Shard by Shard in turn, and

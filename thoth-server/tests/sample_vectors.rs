@@ -33,7 +33,7 @@ fn a_shards_sample_is_at_most_what_one_training_draws() {
         &config,
         Arc::new(RealFs),
         &root,
-        (identity, false),
+        (identity, false, 0),
         (&[1], vec![definition], &[]),
     )
     .unwrap();

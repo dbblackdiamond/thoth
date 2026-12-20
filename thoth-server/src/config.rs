@@ -138,6 +138,12 @@ pub struct ServerConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub release: Option<String>,
+    /// Tests only, never read from the file: each Replication group snapshots every `.0`
+    /// entries and keeps the `.1` before each, where it keeps 10,000, so a Replica falls behind
+    /// the retained Replication WAL, and is sent a Shard snapshot, within a few hundred writes.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub replication_retention: Option<(u64, u64)>,
 }
 
 /// `server.raise_cluster_level`.
@@ -190,6 +196,7 @@ impl Default for ServerConfig {
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
             release: None,
+            replication_retention: None,
         }
     }
 }

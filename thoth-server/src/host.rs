@@ -91,20 +91,24 @@ impl ShardHost {
     /// Opens the Shard at `root` (an empty root creates it), brings its Schema into line with
     /// the declared `fields` and `definitions` and the `active` ones ([`align`]) and starts its
     /// derived worker. The error is the cause, for the readiness probe. A `replicated` Shard is
-    /// opened with a Replication group (`Engine::open_replicated_shard`), which the caller
-    /// starts (`crate::groups::Groups::start`).
+    /// opened with a Replication group, in Replica generation `generation`, the one its Replica's
+    /// selection record names (`Engine::open_replica_generation`, INVARIANTS.md RS7), which the
+    /// caller starts (`crate::groups::Groups::start`).
     pub fn open(
         engine: &Engine,
         config: &EngineConfig,
         fs: Arc<dyn Fs>,
         root: &Path,
-        (identity, replicated): (ShardIdentity, bool),
-        (fields, definitions, active): (&[u16], Vec<IndexDefinition>, &[IndexDefinition]),
+        (identity, replicated, generation): (ShardIdentity, bool, u64),
+        schema: (&[u16], Vec<IndexDefinition>, &[IndexDefinition]),
     ) -> Result<Self, String> {
         // A replicated Shard takes Batches only as its Replication group's committed entries.
         let opened = match replicated {
             false => engine.open_shard(fs, root, identity, Arc::new(SystemClock)),
-            true => engine.open_replicated_shard(fs, root, identity, Arc::new(SystemClock)),
+            true => {
+                let at = (identity, generation);
+                engine.open_replica_generation(fs, root, at, Arc::new(SystemClock))
+            }
         };
         let shard = match opened {
             Ok(shard) => Arc::new(shard),
@@ -117,6 +121,17 @@ impl ShardHost {
             }
             Err(e) => return Err(e.to_string()),
         };
+        Self::over(shard, config, (identity, replicated), schema)
+    }
+
+    /// [`Self::open`], over `shard`, open already: a replicated Shard's Replica generation that a
+    /// Shard snapshot installed (INVARIANTS.md RS7).
+    pub fn over(
+        shard: Arc<Shard>,
+        config: &EngineConfig,
+        (identity, replicated): (ShardIdentity, bool),
+        (fields, definitions, active): (&[u16], Vec<IndexDefinition>, &[IndexDefinition]),
+    ) -> Result<Self, String> {
         align(&shard, fields, &definitions, active)?;
         // A multi-vector definition has nothing to build: `align` registered it, and the
         // Searcher reads it from the Schema for a rescore.

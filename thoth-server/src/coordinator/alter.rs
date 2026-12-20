@@ -169,7 +169,7 @@ impl Coordinator {
                 codec: Arc::new(Codec::new(&c.fields, &ids)),
                 shards: host.shards.clone(),
             };
-            lock(&self.hosts).insert(c.id, Arc::new(host));
+            super::put_host(&self.hosts, c.id, host);
         }
     }
 }

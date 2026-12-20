@@ -753,6 +753,7 @@ impl ShardService {
         for (shard, _) in parts.iter().filter(|(s, _)| s.replicated) {
             let replica = self.groups.replica(shard.identity)?;
             groups::leading(&replica, shard.identity, self.groups.node()).await?;
+            groups::hosted(shard, &replica)?;
         }
         Ok(parts)
     }

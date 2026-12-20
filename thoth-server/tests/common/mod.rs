@@ -43,9 +43,13 @@ pub fn shard_open(telemetry: &Telemetry, collection: &str, shard_id: u32) -> Opt
 pub fn nothing_left(dir: &Path, id: uuid::Uuid, shards: u32, what: &str) {
     let files = dir.join("collections").join(id.to_string());
     assert!(!files.exists(), "{what}: {} is left", files.display());
+    // Its Replicas' selection records (INVARIANTS.md RS7).
+    let records = dir.join("replicas").join(id.to_string());
+    assert!(!records.exists(), "{what}: {} is left", records.display());
     let db = fjall::Database::builder(dir.join("directories"))
         .open()
         .unwrap();
+    let names = db.list_keyspace_names();
     for shard_id in 1..=shards {
         let identity = ShardIdentity {
             tenant_id: 1,
@@ -53,11 +57,11 @@ pub fn nothing_left(dir: &Path, id: uuid::Uuid, shards: u32, what: &str) {
             shard_id,
         };
         for directory in ["ops", "pk", "vis"] {
+            // Any Replica generation's: `{name}.g{generation}` past the first.
             let name = identity.keyspace_name(directory);
-            assert!(
-                !db.keyspace_exists(&name),
-                "{what}: keyspace {name} is left"
-            );
+            let generation = format!("{name}.g");
+            let left = (names.iter()).find(|n| ***n == *name || n.starts_with(&generation));
+            assert!(left.is_none(), "{what}: keyspace {left:?} is left");
         }
     }
 }

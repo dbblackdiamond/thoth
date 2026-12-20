@@ -738,7 +738,8 @@ impl Coordinator {
                     e @ ApiError::ShardFailed(_) => self.failed(c, at, e),
                     e => e,
                 })?;
-                let eligible = crate::groups::eligible(&shard, c, clauses, self.node_id());
+                let eligible = crate::groups::hosted(&shard, &replica)
+                    .and_then(|()| crate::groups::eligible(&shard, c, clauses, self.node_id()));
                 if kept(&mut partial.then_some(&mut missing), &[at], eligible)?.is_none() {
                     route[0].1.retain(|a| *a != at);
                     continue;
