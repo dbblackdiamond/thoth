@@ -7,7 +7,9 @@
 //! the request. The empty search (no clause, no filter) draws a random set from each Shard
 //! instead, from a seed the token keeps. Through the transport (`shard_service`), each round is
 //! one call to each Node naming the Shards it answers for, and the rounds after the clauses go by
-//! DocKey.
+//! DocKey. A replicated Shard is searched on any of its Replicas, held to its Freshness bound
+//! (replication design section 6; INVARIANTS.md RS8), and a page's token names the Replica that
+//! answered each, for the next page to go back to while it answers.
 use super::route::{answered_by, locate, Route};
 use super::{ApiError, Coordinator, Held, MAX_SEARCHES_IN_FLIGHT, SEARCHES_IN_FLIGHT};
 use crate::catalog::{Catalog, Collection};
@@ -135,49 +137,72 @@ pub struct SearchHit {
     pub score: f64,
 }
 
-/// What one Shard's part of a search covered (the engine's `Freshness`).
+/// What one Shard's part of a search covered (the engine's `Freshness`); for a replicated
+/// Shard, the Replica that answered and the age of the Confirmation it answered under
+/// (INVARIANTS.md RS8), its Seq applied as `committed_seq`.
 #[derive(Debug, Serialize)]
 pub struct ShardFreshness {
     pub shard: u32,
     pub indexed_seq: u64,
     pub committed_seq: u64,
     pub visibility_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replica: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation_age_ms: Option<u64>,
 }
 
 /// Where a page starts, for the request of `fingerprint`; `seed` is the empty search's;
-/// `coverage` the Shards its ranking left out ([`coverage`]), written only when some were.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// `coverage` the Shards its ranking left out ([`coverage`]), written only when some were or
+/// `copies` is; `copies` the Replica that answered each Shard, by position, for a replicated
+/// Shard: the low 64 bits of its Node's id, 0 for none, written only when one is replicated.
+/// Neither is in the fingerprint, so a token issued before them still pages.
+#[derive(Debug, Clone, PartialEq)]
 struct Token {
     fingerprint: u64,
     position: u32,
     seed: u64,
     coverage: u64,
+    copies: Vec<u64>,
 }
+
+/// The Shards' Replicas a token names at most: as many Shards as a Collection may hold, and more.
+const TOKEN_COPIES: usize = 1024;
 
 impl Token {
     fn encode(&self) -> String {
-        let token = format!(
+        let mut token = format!(
             "{:016x}{:08x}{:016x}",
             self.fingerprint, self.position, self.seed
         );
-        match self.coverage {
-            0 => token,
-            coverage => format!("{token}{coverage:016x}"),
+        if self.coverage != 0 || !self.copies.is_empty() {
+            token += &format!("{:016x}", self.coverage);
         }
+        for copy in &self.copies {
+            token += &format!("{copy:016x}");
+        }
+        token
     }
 
     fn decode(text: &str) -> Option<Self> {
-        if !matches!(text.len(), 40 | 56) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let copies = text.len().checked_sub(56).map(|n| (n / 16, n % 16));
+        let sized = text.len() == 40 || copies.is_some_and(|(n, r)| r == 0 && n <= TOKEN_COPIES);
+        if !sized || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
+        let at = |from: usize| u64::from_str_radix(&text[from..from + 16], 16).ok();
         Some(Self {
-            fingerprint: u64::from_str_radix(&text[..16], 16).ok()?,
+            fingerprint: at(0)?,
             position: u32::from_str_radix(&text[16..24], 16).ok()?,
-            seed: u64::from_str_radix(&text[24..40], 16).ok()?,
+            seed: at(24)?,
             coverage: match text.len() {
                 40 => 0,
-                _ => u64::from_str_radix(&text[40..], 16).ok()?,
+                _ => at(40)?,
             },
+            copies: (56..text.len())
+                .step_by(16)
+                .map(at)
+                .collect::<Option<_>>()?,
         })
     }
 }
@@ -199,21 +224,15 @@ fn coverage(missing: &BTreeSet<usize>) -> u64 {
 }
 
 /// `answer`, or, for a search with `allow_partial` (`out` set), none once `ats` are added to
-/// `out` when it says they did not answer: unavailable, failed, or a Replica not eligible for it.
+/// `out` when it says they did not answer: unavailable or failed. A replicated Shard's Replica
+/// not eligible for the search is passed over for another ([`Coordinator::search`]).
 fn kept<T>(
     out: &mut Option<&mut BTreeSet<usize>>,
     ats: &[usize],
     answer: Result<T, ApiError>,
 ) -> Result<Option<T>, ApiError> {
     match (answer, out) {
-        (
-            Err(
-                ApiError::ShardUnavailable
-                | ApiError::ShardFailed(_)
-                | ApiError::NotEligible { .. },
-            ),
-            Some(out),
-        ) => {
+        (Err(ApiError::ShardUnavailable | ApiError::ShardFailed(_)), Some(out)) => {
             out.extend(ats);
             Ok(None)
         }
@@ -227,7 +246,7 @@ type Search<'a> = (
     &'a Arc<Codec>,
     &'a SearchRequest,
     &'a Clauses,
-    Token,
+    &'a Token,
     (Instant, Instant),
 );
 
@@ -486,7 +505,12 @@ impl Coordinator {
 
     /// Searches a Collection: up to `top_k` hits, or the page of them the token names. Each
     /// round goes, per Shard, to a Node holding an in-sync Replica as this Node's Catalog places
-    /// it; refused on a stale route, the search runs again, whole, routed from the Catalog
+    /// it, or for a replicated Shard to one of its Replicas ([`Coordinator::search_route`]): one
+    /// that refuses the search, as not eligible for it or not fresh enough (INVARIANTS.md RS8),
+    /// or that is not reached, is passed over for another and the search runs again, at once
+    /// while another is left, else after a pause, until nine tenths of the request deadline, then
+    /// answering the last refusal; with `allow_partial`, a Shard none of whose Replicas answers
+    /// is left out instead. Refused on a stale route, the search runs again, whole, routed from the Catalog
     /// [`Coordinator::route_again`] gives, so it waits out a Node one Catalog change behind, as
     /// a Move's hand-over leaves one; held so for the ingest wait, it answers 503 (clustering
     /// design section 6.1). Every round's call to another Node is answered by nine tenths of the
@@ -531,6 +555,7 @@ impl Coordinator {
                 position: 0,
                 seed: Uuid::now_v7().as_u128() as u64,
                 coverage: 0,
+                copies: Vec::new(),
             },
             Some(text) => Token::decode(text)
                 .filter(|t| t.fingerprint == fingerprint && t.position as usize <= request.top_k)
@@ -552,64 +577,50 @@ impl Coordinator {
         if empty && clauses.rescore.is_some() {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
         }
-        let search = (&codec, &request, &clauses, token, (clauses_until, until));
-        let (mut found, mut held) = (self.rounds(&catalog, c, search).await, None);
-        // A replicated Shard's stale route is taken up as a write's is (`Coordinator::on_group`):
-        // the Primary Replica named asked at once, else the next Data Replica after a pause,
-        // until nine tenths of the request deadline, so a search waits out an election.
+        let search = (&codec, &request, &clauses, &token, (clauses_until, until));
+        // With `allow_partial`, the replicated Shards none of whose Replicas answered, left out.
+        let mut out = BTreeSet::new();
+        let (mut found, mut held) = (self.rounds(&catalog, c, search, &out).await, None);
         let bound = start + self.server.request_deadline * 9 / 10;
-        // shortcut: a Replica not eligible for the search is waited out to half the bound, and
-        // its refusal answered: only the Primary Replica serves a search, so the next Data
-        // Replica names it again and it is never routed around, until any Replica serves
-        // searches (thoth-ng-5eyq.11).
-        let ineligible_bound = start + (bound - start) / 2;
-        let (mut pause, mut hops) = (Duration::from_millis(10), 0);
-        // The refusal of a Replica not eligible for the search, while the last refusal is it.
+        let mut pause = Duration::from_millis(10);
+        // The last refusal saying why a Replica is not eligible: the answer once the bound passes.
         let mut ineligible = None;
         loop {
             let refused = match &found {
-                // A replicated Shard's Replica that is not its Primary Replica, not sure it is,
-                // or not reached ([`Coordinator::unrouted`]).
-                Err(ApiError::NotPrimaryReplica {
-                    shard,
-                    from,
-                    leader,
-                    term,
-                }) => {
-                    ineligible = None;
-                    Some((*shard, *from, *leader, *term))
-                }
-                // Or not eligible for the search: the next Data Replica is asked.
+                // A replicated Shard's Replica not reached, not running its group, or not over
+                // the Replica generation it serves ([`Coordinator::unrouted`]).
+                Err(ApiError::NotPrimaryReplica { shard, from, .. }) => Some((*shard, *from)),
+                // Or not eligible for the search, or not fresh enough.
                 Err(e @ ApiError::NotEligible { shard, from, .. }) => {
                     ineligible = Some(e.clone());
-                    Some((*shard, *from, None, 0))
+                    Some((*shard, *from))
                 }
                 _ => None,
             };
             let version = match (&found, refused) {
                 (Err(ApiError::Misrouted(version)), _) => *version,
-                (_, Some((shard, from, leader, term))) => {
+                (_, Some((shard, from))) => {
+                    self.groups.avoid(shard, from);
                     let catalog = self.catalog.snapshot();
-                    let named = locate(&catalog, shard).is_some_and(|(c, at)| {
-                        let replicas = &c.shards[at].data_replicas;
-                        self.groups.refused(shard, replicas, (from, term), leader);
-                        leader.is_some_and(|l| l != from && replicas.contains(&l))
-                    });
-                    if named && hops < 3 {
-                        hops += 1;
-                    } else {
-                        let now = Instant::now();
-                        let bound = ineligible.as_ref().map_or(bound, |_| ineligible_bound);
-                        if now >= bound {
-                            return Err(ineligible.unwrap_or(ApiError::ShardUnavailable));
+                    let (c, at) = locate(&catalog, shard).ok_or(ApiError::ShardUnavailable)?;
+                    let replicas = &c.shards[at].data_replicas;
+                    // Every Replica of the Shard refused lately: none to pass on to.
+                    if self.groups.avoided(shard, replicas).len() == replicas.len() {
+                        if request.allow_partial {
+                            out.insert(at);
+                        } else {
+                            let now = Instant::now();
+                            if now >= bound {
+                                return Err(ineligible.unwrap_or(ApiError::ShardUnavailable));
+                            }
+                            tokio::time::sleep_until((now + pause).min(bound).into()).await;
+                            pause = (pause * 2).min(Duration::from_millis(500));
                         }
-                        tokio::time::sleep_until((now + pause).min(bound).into()).await;
-                        (pause, hops) = ((pause * 2).min(Duration::from_millis(500)), 0);
                     }
                     let catalog = self.catalog.snapshot();
                     let (c, _) =
                         locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
-                    found = self.rounds(&catalog, c, search).await;
+                    found = self.rounds(&catalog, c, search, &out).await;
                     continue;
                 }
                 _ => break,
@@ -620,7 +631,7 @@ impl Coordinator {
                     e => e,
                 })?;
             let (c, _) = locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
-            found = self.rounds(&catalog, c, search).await;
+            found = self.rounds(&catalog, c, search, &out).await;
         }
         let found = found?;
         self.stats.record_search();
@@ -631,11 +642,11 @@ impl Coordinator {
     /// a replicated Shard among them whose Node was not reached, did not answer, holds no
     /// Replica that serves, or holds one whose group failed (which stops that Node, and the
     /// group elects among the others), a refusal naming no Primary Replica, so that the search
-    /// asks the next Data Replica ([`Groups::refused`]); every other Shard of `ats` that is replicated
-    /// is routed on too, so that one round's stale routes are all taken up at once. A search
-    /// that allows partial results leaves such Shards out instead.
+    /// asks another Replica ([`Groups::avoid`]); every other Shard of `ats` that is replicated
+    /// passes over that Node too, so that one round's lost Replicas are all passed over at once.
+    /// A search that allows partial results leaves such Shards out instead.
     ///
-    /// [`Groups::refused`]: crate::groups::Groups::refused
+    /// [`Groups::avoid`]: crate::groups::Groups::avoid
     fn unrouted(
         &self,
         c: &Collection,
@@ -652,9 +663,7 @@ impl Coordinator {
                 Some((first, others)),
             ) if !partial => {
                 for at in others {
-                    let replicas = &c.shards[*at].data_replicas;
-                    self.groups
-                        .refused(c.identity(*at), replicas, (from, 0), None);
+                    self.groups.avoid(c.identity(*at), from);
                 }
                 ApiError::NotPrimaryReplica {
                     shard: c.identity(*first),
@@ -679,6 +688,7 @@ impl Coordinator {
         catalog: &Catalog,
         c: &Collection,
         search: Search<'_>,
+        out: &BTreeSet<usize>,
     ) -> Result<SearchResults, ApiError> {
         let (codec, request, clauses, token, (clauses_until, until)) = search;
         let mut lost = BTreeSet::new();
@@ -688,7 +698,8 @@ impl Coordinator {
                 false => (until, until),
             };
             let search = (codec, request, clauses, token, bounds);
-            match self.rounds_without(catalog, c, search, &lost).await? {
+            let without = lost.union(out).copied().collect();
+            match self.rounds_without(catalog, c, search, &without).await? {
                 Ok(found) => return Ok(found),
                 Err(more) if Instant::now() < until => lost.extend(more),
                 Err(_) => return Err(ApiError::ShardUnavailable),
@@ -711,7 +722,8 @@ impl Coordinator {
         lost: &BTreeSet<usize>,
     ) -> Result<Result<SearchResults, BTreeSet<usize>>, ApiError> {
         let partial = request.allow_partial;
-        let (mut route, mut missing) = self.search_route(catalog, c, partial)?;
+        let named = (token.seed, &token.copies[..]);
+        let (mut route, mut missing, copies) = self.search_route(catalog, c, partial, named)?;
         for (_, ats) in &mut route {
             ats.retain(|at| !lost.contains(at));
         }
@@ -726,19 +738,20 @@ impl Coordinator {
         let (mut here, mut shards) = (vec![false; c.shards.len()], Vec::new());
         for at in ours {
             let shard = self.service.shard(c.identity(at))?;
-            // A replicated Shard is read here only through its Primary Replica, as its lease
-            // confirms it (thoth-ng-5eyq.28); through the transport, the shard service checks.
+            // A replicated Shard is read here through its Replica while it runs its group over
+            // the Shard hosted, held to its Freshness bound once its view is taken (below);
+            // through the transport, the shard service checks.
             if c.shards[at].replicated() && self.remote().is_none() {
                 let identity = c.identity(at);
                 let unrouted = |e| self.unrouted(c, (self.node_id(), &[at]), partial, e);
                 let replica = self.groups.replica(identity).map_err(unrouted)?;
-                let leading = crate::groups::leading(&replica, identity, self.node_id()).await;
-                // Its group failed here: this Node stops, as for a Shard of one copy.
-                leading.map_err(|e| match e {
-                    e @ ApiError::ShardFailed(_) => self.failed(c, at, e),
-                    e => e,
-                })?;
-                let eligible = crate::groups::hosted(&shard, &replica)
+                let eligible = crate::groups::running(&replica, identity)
+                    .map_err(|e| match e {
+                        // Its group failed here: this Node stops, as for a Shard of one copy.
+                        e @ ApiError::ShardFailed(_) => self.failed(c, at, e),
+                        e => unrouted(e),
+                    })
+                    .and_then(|()| crate::groups::hosted(&shard, &replica).map_err(unrouted))
                     .and_then(|()| crate::groups::eligible(&shard, c, clauses, self.node_id()));
                 if kept(&mut partial.then_some(&mut missing), &[at], eligible)?.is_none() {
                     route[0].1.retain(|a| *a != at);
@@ -767,11 +780,10 @@ impl Coordinator {
         let rounds = (route.iter()).map(|(node, ats)| async {
             let Some(client) = node.as_ref().or(self.remote()) else {
                 let seeds = empty.then(|| ats.iter().map(|at| seed(*at)).collect());
-                return self
-                    .clauses_here(shards.clone(), seeds, clauses.clone(), rerank)
-                    .await;
+                let here = self.clauses_here(shards.clone(), seeds, clauses.clone(), rerank);
+                return Ok((here.await?, Vec::new()));
             };
-            let lists = match empty {
+            let answered = match empty {
                 true => {
                     let shards = ats.iter().map(|at| (c.identity(*at), seed(*at))).collect();
                     let asked = client.search_random(shards, terms(ats), clauses.top_k);
@@ -783,16 +795,24 @@ impl Coordinator {
                     answered_by(clauses_until, (client, "Search"), asked).await
                 }
             };
-            Ok::<Searched, _>((lists?.into_iter()).map(|l| l.map(|l| (None, l))).collect())
+            let (lists, ages) = answered?;
+            let lists = (lists.into_iter()).map(|l| l.map(|l| (None, l))).collect();
+            Ok::<(Searched, Vec<Option<u64>>), _>((lists, ages))
         });
         // Each Shard's by its position, a Shard left out adding nothing.
         let n = c.shards.len();
         let mut views: Vec<Option<SearchView>> = (0..n).map(|_| None).collect();
         let mut lists = vec![unanswered(); n];
+        // Each replicated Shard's Confirmation age, in milliseconds.
+        let mut confirmed: Vec<Option<u64>> = vec![None; n];
         let mut left_out = partial.then_some(&mut missing);
         for ((node, ats), found) in route.iter().zip(join_all(rounds).await) {
+            // The Replica its replicated Shards went to, or the Node its address names.
+            let named = ats.iter().find_map(|at| copies[*at]);
             let from = node.as_ref().or(self.remote()).map(|n| n.node().parse());
-            let from = from.and_then(Result::ok).unwrap_or(self.node_id());
+            let from = named
+                .or(from.and_then(Result::ok))
+                .unwrap_or(self.node_id());
             let found = found.map_err(|e| {
                 // This Node's group found failed through the transport stops it, as the check
                 // above does without one.
@@ -804,11 +824,22 @@ impl Coordinator {
                     _ => self.unrouted(c, (from, ats), partial, e),
                 }
             });
-            let Some(found) = kept(&mut left_out, ats, found)? else {
+            let Some((found, ages)) = kept(&mut left_out, ats, found)? else {
                 continue;
             };
-            for (at, searched) in ats.iter().copied().zip(found) {
+            for (i, (at, searched)) in ats.iter().copied().zip(found).enumerate() {
+                confirmed[at] = ages.get(i).copied().flatten();
                 let searched = searched.map_err(|e| failed(at, e));
+                // This Node's Replica, held to its Freshness bound through the view taken.
+                let searched = match (node, self.remote()) {
+                    (None, None) if c.shards[at].replicated() => {
+                        searched.and_then(|(view, lists)| {
+                            confirmed[at] = Some(self.fresh_here(c.identity(at), &lists)?);
+                            Ok((view, lists))
+                        })
+                    }
+                    _ => searched,
+                };
                 if let Some(searched) = kept(&mut left_out, &[at], searched)? {
                     (views[at], lists[at]) = searched;
                 }
@@ -966,10 +997,20 @@ impl Coordinator {
                 })
             })
             .collect();
+        // The Replica that answered each replicated Shard, for the next page to go back to.
+        let answered = |at: usize| match missing.contains(&at) {
+            true => 0,
+            false => copies[at].map_or(0, |n| n.as_u128() as u64),
+        };
         let next = Token {
+            fingerprint: token.fingerprint,
             position: end as u32,
+            seed: token.seed,
             coverage,
-            ..token
+            copies: match (0..n).any(|at| answered(at) != 0) {
+                true => (0..n).map(answered).collect(),
+                false => Vec::new(),
+            },
         };
         Ok(Ok(SearchResults {
             hits,
@@ -978,11 +1019,13 @@ impl Coordinator {
             incomplete: lists.iter().any(|l| l.incomplete),
             freshness: (c.shards.iter().zip(&lists).enumerate())
                 .filter(|(at, _)| !missing.contains(at))
-                .map(|(_, (s, l))| ShardFreshness {
+                .map(|(at, (s, l))| ShardFreshness {
                     shard: s.shard_id,
                     indexed_seq: l.freshness.indexed_seq,
                     committed_seq: l.freshness.committed_seq,
                     visibility_seq: l.freshness.visibility_seq,
+                    replica: copies[at],
+                    confirmation_age_ms: confirmed[at],
                 })
                 .collect(),
             partial: partial.then_some(!missing.is_empty()),
@@ -991,6 +1034,15 @@ impl Coordinator {
                 shards_total: n,
             }),
         }))
+    }
+
+    /// Whether this Node's Replica of replicated Shard `identity` may answer a search through
+    /// a view covering what `lists` says ([`crate::groups::Groups::fresh`]): the age of its
+    /// Confirmation, in milliseconds.
+    fn fresh_here(&self, identity: ShardIdentity, lists: &ClauseLists) -> Result<u64, ApiError> {
+        let replica = self.groups.replica(identity)?;
+        let host = self.service.shard(identity)?;
+        self.groups.fresh(&replica, &host, &lists.freshness)
     }
 
     /// The clauses round on this Node's `shards`, a function call, as one search; each view is
@@ -1308,5 +1360,78 @@ mod tests {
             .collect();
         assert_eq!(pks.len(), 3);
         assert!(!pks.contains(&"doc-0".to_owned()), "{pks:?}");
+    }
+
+    /// thoth-ng-5eyq.11: a token naming no Replica encodes as before, 40 or 56 hex digits, and
+    /// one of before decodes naming none; one naming Replicas gives 16 digits to each Shard, and
+    /// no other length decodes.
+    #[test]
+    fn a_token_naming_no_replica_encodes_as_before_and_one_naming_replicas_round_trips() {
+        let token = |coverage, copies| Token {
+            fingerprint: 0x0123_4567_89ab_cdef,
+            position: 7,
+            seed: 0xfeed,
+            coverage,
+            copies,
+        };
+        let before = "0123456789abcdef00000007000000000000feed";
+        assert_eq!(token(0, Vec::new()).encode(), before);
+        assert_eq!(token(9, Vec::new()).encode(), format!("{before}{:016x}", 9));
+        for coverage in [0, 9] {
+            let t = token(coverage, Vec::new());
+            assert_eq!(Token::decode(&t.encode()), Some(t));
+            let t = token(coverage, vec![0, u64::MAX, 3]);
+            assert_eq!(t.encode().len(), 56 + 3 * 16);
+            assert_eq!(Token::decode(&t.encode()), Some(t));
+        }
+        let long = token(0, vec![1; TOKEN_COPIES + 1]).encode();
+        for refused in [
+            &before[..39],
+            &format!("{before}0"),
+            &format!("{before}{:017x}", 1),
+            &long,
+        ] {
+            assert_eq!(Token::decode(refused), None, "{}", refused.len());
+        }
+    }
+
+    /// thoth-ng-5eyq.11: a pagination token of before, written as the server wrote it before a
+    /// token could name Replicas, still pages a search of a Collection of one copy.
+    #[test]
+    fn a_pagination_token_of_before_still_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = open(dir.path());
+        let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
+        c.create("default", from(decl)).unwrap();
+        for i in 0..8 {
+            let (pk, document) = (format!("doc-{i}"), json!({ "fields": { "title": "note" } }));
+            rt.block_on(c.put_document(("default", "notes", &pk), None, from(document)))
+                .unwrap();
+        }
+        let whole: SearchRequest = from(json!({ "text": { "query": "note" }, "top_k": 8 }));
+        let search = |request: &SearchRequest| {
+            let found = rt.block_on(c.search(("default", "notes"), request.clone()));
+            found.unwrap()
+        };
+        let started = Instant::now();
+        while search(&whole).hits.len() < 8 {
+            assert!(started.elapsed() < Duration::from_secs(60), "indexing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pks = |found: &SearchResults| -> Vec<String> {
+            (found.hits.iter()).map(|h| h.document.pk.clone()).collect()
+        };
+        let ranked = pks(&search(&whole));
+        let mut paged = whole.clone();
+        paged.page_size = Some(3);
+        let first = search(&paged).pagination_token.unwrap();
+        assert_eq!(first.len(), 40, "{first}");
+        let fingerprint = fingerprint("notes", &paged);
+        paged.pagination_token = Some(format!("{fingerprint:016x}{:08x}{:016x}", 3, 42));
+        assert_eq!(pks(&search(&paged)), ranked[3..6]);
     }
 }

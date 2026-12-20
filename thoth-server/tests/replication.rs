@@ -600,11 +600,22 @@ fn through_a_cut_off_former_primary_replica_a_write_or_get_fails_retryably_or_is
         assert!(retryable.contains(&status), "{status} {refused}");
         let (status, refused) = call(&nodes[p].api, "PUT", &pk1, &changed(300)).await;
         assert!(retryable.contains(&status), "{status} {refused}");
-        // A search through it is refused too: it checks its lease, not what it last heard.
+        // A search through it is answered only under a Confirmation within the Freshness bound,
+        // by its own Replica, the only one it reaches (thoth-ng-5eyq.11; tests/freshness.rs).
         let query = json!({ "text": { "query": "replicated" }, "top_k": 5 }).to_string();
         let searched = format!("{COLLECTIONS}/replicated/search");
-        let (status, refused) = call(&nodes[p].api, "POST", &searched, &query).await;
-        assert!(retryable.contains(&status), "{status} {refused}");
+        let (status, found) = call(&nodes[p].api, "POST", &searched, &query).await;
+        let bound = thoth_server::config::ServerConfig::default().search_freshness_bound;
+        match status {
+            StatusCode::OK => {
+                let age = found["freshness"][0]["confirmation_age_ms"].as_u64();
+                assert!(
+                    age.is_some_and(|ms| ms <= bound.as_millis() as u64),
+                    "{found}"
+                );
+            }
+            status => assert!(retryable.contains(&status), "{status} {found}"),
+        }
         // Healed, it reads the new Primary Replica's write, not its own.
         network.heal();
         let read = || get(&nodes[p], "replicated", 1);
@@ -841,22 +852,16 @@ fn what_a_replicated_collection_does_not_serve_yet_is_refused_saying_so() {
             Err(ApiError::ResetRefused(why)) => says(&why, "a reset"),
             other => panic!("{other:?}"),
         }
-        // A search's round on a Data Replica that is not the Primary Replica, asked directly,
-        // and a Delete job's op on any.
+        // A search's round on a Data Replica that is not the Primary Replica, asked directly, is
+        // answered: any Replica serves searches (thoth-ng-5eyq.11). A Delete job's op on any is
+        // refused.
         let p = led(&nodes, identity);
         let other = &nodes[(p + 1) % 3];
         let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
         let transport = network.keyed(key).transport("test");
         let client = ShardClient::new(transport, &other.id().to_string());
-        match client
-            .fetch(vec![(identity, Vec::new())], vec![0], false)
-            .await
-        {
-            Err(ApiError::NotPrimaryReplica { from, leader, .. }) => {
-                assert_eq!((from, leader), (other.id(), Some(nodes[p].id())));
-            }
-            refused => panic!("{refused:?}"),
-        }
+        let fetched = client.fetch(vec![(identity, Vec::new())], vec![0], false);
+        assert!(matches!(fetched.await.as_deref(), Ok([Ok(_)])));
         let jobs = ShardRequest::DeleteJobs {
             shard: identity,
             primary_term: 0,
@@ -1585,9 +1590,11 @@ fn a_shard_whose_replica_s_disk_fails_stops_its_node_and_its_group_elects_among_
 }
 
 /// Node 2, of three, holds the Primary Replica of a Collection of one Shard, whose group fails
-/// there on its disk with no call that finds it; then a search through Node `through` finds
-/// it failed. Node 2 stops as a Node whose Shard of one copy failed does, and the others elect:
-/// the search, through Node 0, is answered by the Primary Replica they elect.
+/// there on its disk with no call that finds it; then a search's round on Node 2 finds it failed:
+/// through Node 2, a search it serves on its own Replica; through Node 0, a round sent to Node 2,
+/// as a Node routing a search there sends it (any Replica serves a search, so Node 0 serves its
+/// own: thoth-ng-5eyq.11). Node 2 stops as a Node whose Shard of one copy failed does, and the
+/// others elect: a search through Node 0 is answered.
 fn a_search_finds_a_replica_s_group_failed(through: usize) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1635,6 +1642,15 @@ fn a_search_finds_a_replica_s_group_failed(through: usize) {
             .is_err()
     });
     assert_eq!(nodes[2].coordinator.stopping(), None);
+    if through != 2 {
+        let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+        let transport = network
+            .keyed(key)
+            .transport(&nodes[through].id().to_string());
+        let client = ShardClient::new(transport, &nodes[2].id().to_string());
+        let round = runtime().block_on(client.search_random(vec![(identity, 1)], vec![0], 5));
+        assert!(matches!(round, Err(ApiError::ShardFailed(_))), "{round:?}");
+    }
     let (status, found) = search(&nodes[through], "failing", &query);
     eprintln!("the search through Node {through}: {status} {found}");
     assert_eq!(nodes[2].coordinator.stopping(), Some(Stop::ShardFailed));
@@ -1695,8 +1711,9 @@ fn a_shard_whose_replicas_halt_at_an_entry_their_engines_refuse_answers_503_and_
     let replica = replica_on(&nodes[p], identity);
     let written = runtime().block_on(replica.raft().client_write(crafted));
     assert!(written.is_err(), "{written:?}");
+    // Every Replica halted: one that has not yet answers a search under its Freshness bound.
     until(Duration::from_secs(30), "halted", || {
-        replica.halted().is_some()
+        (nodes.iter()).all(|n| replica_on(n, identity).halted().is_some())
     });
     let query = json!({ "text": { "query": "replicated" }, "top_k": 5 });
     for (k, node) in nodes.iter().enumerate() {
@@ -2572,9 +2589,8 @@ fn vector_search(values: &Value, partial: bool) -> Value {
 /// thoth-ng-5eyq.19: a Replica that opens after its Collection's Codebook version is named, and
 /// cannot copy its file yet, holds no Codebook: as the Primary Replica of its Shard it refuses a
 /// vector search's round, saying why, and serves a text search's; a vector search through a Node
-/// holding no Replica moves on to the next Data Replica, which names it again, until half of nine
-/// tenths of the request deadline, then answers 503 saying why. Once a Node serves the file it
-/// installs the version and answers the vector search.
+/// holding no Replica passes over it for another Data Replica, which answers (thoth-ng-5eyq.11).
+/// Once a Node serves the file it installs the version and answers the vector search itself.
 #[test]
 fn a_replica_without_the_codebook_version_named_refuses_a_vector_search_saying_so_until_it_installs_it(
 ) {
@@ -2615,26 +2631,22 @@ fn a_replica_without_the_codebook_version_named_refuses_a_vector_search_saying_s
     until(Duration::from_secs(60), "no text hits", || {
         hits(&nodes[n], &text).is_some_and(|h| !h.is_empty())
     });
-    // A vector search through `n` moves on to another Data Replica, and answers 503 saying why
-    // by half of nine tenths of the request deadline, 2.25 s.
+    // A vector search through `n` passes over `b` for another Data Replica, which answers.
     let vector = vector_search(query, false);
-    let (before, start) = (searched.load(Ordering::SeqCst), Instant::now());
-    let (status, refused) = search(&nodes[n], "vectors", &vector);
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
-    assert!(
-        start.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        start.elapsed()
-    );
-    let message = refused["error"]["message"].as_str().unwrap();
-    let says = message.contains("not eligible") && message.contains("no Codebook");
-    assert!(says, "{message}");
-    assert!(searched.load(Ordering::SeqCst) > before, "never moved on");
+    for _ in 0..5 {
+        let before = searched.load(Ordering::SeqCst);
+        let (status, found) = search(&nodes[n], "vectors", &vector);
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_ne!(found["freshness"][0]["replica"], json!(ids[b]), "{found}");
+        assert!(searched.load(Ordering::SeqCst) > before, "no round sent");
+    }
     assert_eq!(held(&nodes[b], &c), [0]);
-    // Served the file, it installs the version and answers, the Primary Replica still.
+    // Served the file, it installs the version and answers a vector search through it, the
+    // Primary Replica still.
     held_back.store(false, Ordering::SeqCst);
     until(Duration::from_secs(60), "never answered", || {
-        search(&nodes[n], "vectors", &vector).0 == StatusCode::OK
+        let (status, found) = search(&nodes[b], "vectors", &vector);
+        status == StatusCode::OK && found["freshness"][0]["replica"] == json!(ids[b])
     });
     assert_eq!(held(&nodes[b], &c), [1]);
     assert_eq!(primary_of(&nodes, identity), Some(b));
@@ -2666,7 +2678,7 @@ fn refused_for_no_codebook(
     let searched_once = client.search(vec![identity], vec![0], clauses, true);
     match runtime()
         .block_on(searched_once)
-        .map(|mut lists| lists.pop())
+        .map(|(mut lists, _)| lists.pop())
     {
         Ok(Some(Err(ApiError::NotEligible { shard, from, why }))) => {
             assert_eq!((shard, from), (identity, node));
@@ -2728,23 +2740,25 @@ fn a_data_replica_caught_up_through_a_shard_snapshot_installs_the_codebook_versi
     assert_eq!(held(&nodes[d], &c), [0]);
     let query = &documents[0]["vectors"]["embedding"];
     refused_for_no_codebook(&network, nodes[d].id(), &c, query);
-    // Served the file, its Node installs the version on generation 1, which answers.
+    // Served the file, its Node installs the version on generation 1, which answers: through
+    // `d`, its own Replica, once eligible, where another answered before.
     held_back.store(false, Ordering::SeqCst);
     let vector = vector_search(query, false);
     until(Duration::from_secs(60), "never answered", || {
-        search(&nodes[d], "vectors", &vector).0 == StatusCode::OK
+        let (status, found) = search(&nodes[d], "vectors", &vector);
+        status == StatusCode::OK && found["freshness"][0]["replica"] == json!(nodes[d].id())
     });
     assert_eq!(held(&nodes[d], &c), [1]);
     assert_eq!(generation_on(&nodes[d], identity), Some(1));
     assert_eq!(primary_of(&nodes, identity), Some(d));
 }
 
-/// thoth-ng-5eyq.19: a search with `allow_partial` leaves out a Shard whose Replica is not
-/// eligible for it, as one whose clauses round is not read (RT2), and answers from the other;
-/// without it the search answers 503 saying why. Through the Node of that Replica, which reads
-/// it as its own round, and through another, whose round that Node refuses.
+/// thoth-ng-5eyq.19: a search, with `allow_partial` or without, passes over a Replica not
+/// eligible for it for another of its Shard's Replicas, and answers whole (thoth-ng-5eyq.11:
+/// before, only the Primary Replica served a search, and a partial one left the Shard out).
+/// Through the Node of that Replica, which reads it as its own round, and through another.
 #[test]
-fn a_partial_search_leaves_out_a_shard_whose_replica_is_not_eligible_for_it() {
+fn a_search_passes_over_a_replica_not_eligible_for_it_for_another_of_its_shard() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let deadline = Duration::from_secs(5);
@@ -2776,25 +2790,28 @@ fn a_partial_search_leaves_out_a_shard_whose_replica_is_not_eligible_for_it() {
     for through in [b, a] {
         let (status, found) = search(&nodes[through], "vectors", &vector_search(query, true));
         assert_eq!(status, StatusCode::OK, "{found}");
-        assert_eq!(found["partial"], json!(true), "{found}");
-        let coverage = json!({ "shards_answered": 1, "shards_total": 2 });
+        assert_eq!(found["partial"], json!(false), "{found}");
+        let coverage = json!({ "shards_answered": 2, "shards_total": 2 });
         assert_eq!(found["coverage"], coverage, "{found}");
-        let (status, refused) = search(&nodes[through], "vectors", &vector_search(query, false));
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
-        let message = refused["error"]["message"].as_str().unwrap();
-        assert!(message.contains("no Codebook"), "{message}");
+        assert_ne!(found["freshness"][0]["replica"], json!(ids[b]), "{found}");
+        let (status, found) = search(&nodes[through], "vectors", &vector_search(query, false));
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_ne!(found["freshness"][0]["replica"], json!(ids[b]), "{found}");
     }
     assert_eq!(
         primary_of(&nodes, c.identity(0)),
         Some(b),
         "moved meanwhile"
     );
-    // Served the file, `b` installs the version, and the search answers from both Shards.
+    // Served the file, `b` installs the version, and answers through it from its own Replica.
     held_back.store(false, Ordering::SeqCst);
     everywhere(&nodes, &c, &named);
-    let (status, found) = search(&nodes[b], "vectors", &vector_search(query, true));
-    assert_eq!(status, StatusCode::OK, "{found}");
-    assert_eq!(found["partial"], json!(false), "{found}");
+    until(Duration::from_secs(60), "never answered by b", || {
+        let (status, found) = search(&nodes[b], "vectors", &vector_search(query, true));
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["partial"], json!(false), "{found}");
+        found["freshness"][0]["replica"] == json!(ids[b])
+    });
 }
 
 /// thoth-ng-5eyq.19: a replicated Collection retrains its Codebook as it grows, and vector

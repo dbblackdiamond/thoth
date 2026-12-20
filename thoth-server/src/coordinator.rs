@@ -7,7 +7,7 @@ use crate::catalog::{
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
-use crate::groups::Groups;
+use crate::groups::{FreshnessRule, Groups};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
 use crate::shard_service::{ShardClient, ShardRequest, ShardService};
@@ -289,9 +289,10 @@ pub enum ApiError {
         term: u64,
     },
     /// A search's round on replicated Shard `shard` refused by Node `from`'s Replica, which is
-    /// not eligible for it, and says `why`: it does not hold the Codebook version the Catalog
-    /// names for the vector definition the search reads (replication design section 9,
-    /// "Codebooks"; thoth-ng-5eyq.19). The routing Node asks the next Data Replica.
+    /// not eligible for it, and says `why`: it holds no Confirmation recent enough that its view
+    /// covers (replication design section 6; INVARIANTS.md RS8), or it does not hold the Codebook
+    /// version the Catalog names for the vector definition the search reads (section 9,
+    /// "Codebooks"; thoth-ng-5eyq.19). The routing Node asks another Replica.
     ///
     /// shortcut: sent between Nodes, where a Node of an earlier release cannot read it; send it
     /// only at the cluster level of the release that adds it, as [`ApiError::NotPrimaryReplica`]
@@ -685,7 +686,8 @@ impl Coordinator {
             Arc::clone(&not_open),
         );
         let groups = groups.retaining(config.server.replication_retention);
-        let groups = Arc::new(groups.chunked(config.server.snapshot_chunk_bytes));
+        let groups = groups.chunked(config.server.snapshot_chunk_bytes);
+        let groups = Arc::new(groups.fresh_by(FreshnessRule::of(&config.server)));
         let service = Arc::new(ShardService {
             hosts: Arc::clone(&hosts),
             engine: engine.clone(),

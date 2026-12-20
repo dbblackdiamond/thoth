@@ -212,9 +212,15 @@ pub enum ShardResponse {
     Get {
         revision: Option<RevisionFrame>,
     },
-    /// To `Search` and `SearchRandom`.
+    /// To `Search` and `SearchRandom`; with each Shard's Confirmation age, in milliseconds, when
+    /// one is replicated (INVARIANTS.md RS8).
+    ///
+    /// shortcut: a Node of an earlier release reads no `confirmed`, and a search through it
+    /// reports no Confirmation age, as [`ApiError::NotEligible`] (thoth-ng-5eyq.26).
     Search {
         lists: Vec<Result<ClauseLists, ApiError>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        confirmed: Vec<Option<u64>>,
     },
     Rerank {
         hits: Vec<Result<Vec<(DocKey, f32)>, ApiError>>,
@@ -394,7 +400,7 @@ impl ShardResponse {
     /// the order the request named them ([`ShardRequest::named`]); none for an op of one Shard.
     pub fn refusals(&self) -> Vec<Option<&ApiError>> {
         match self {
-            Self::Search { lists } => lists.iter().map(|l| l.as_ref().err()).collect(),
+            Self::Search { lists, .. } => lists.iter().map(|l| l.as_ref().err()).collect(),
             Self::Rerank { hits } => hits.iter().map(|h| h.as_ref().err()).collect(),
             Self::Rescore { hits } => hits.iter().map(|h| h.as_ref().err()).collect(),
             Self::Fetch { revisions } => revisions.iter().map(|r| r.as_ref().err()).collect(),
@@ -742,9 +748,10 @@ impl ShardService {
         }
     }
 
-    /// [`Self::in_sync`], each replicated Shard's Replica here confirmed its Primary Replica
-    /// by its lease (thoth-ng-5eyq.28): a search reads no other copy of it yet.
-    async fn searchable<T>(
+    /// [`Self::in_sync`], each replicated Shard's Replica here running its group over the
+    /// Shard hosted: any Replica serves a search, held to its Freshness bound once its view is
+    /// taken ([`Self::fresh`]).
+    fn searchable<T>(
         &self,
         parts: Vec<(ShardIdentity, T)>,
         primary_terms: &[u64],
@@ -752,10 +759,37 @@ impl ShardService {
         let parts = self.in_sync(parts, primary_terms)?;
         for (shard, _) in parts.iter().filter(|(s, _)| s.replicated) {
             let replica = self.groups.replica(shard.identity)?;
-            groups::leading(&replica, shard.identity, self.groups.node()).await?;
+            groups::running(&replica, shard.identity)?;
             groups::hosted(shard, &replica)?;
         }
         Ok(parts)
+    }
+
+    /// Each of `shards`' clause lists `lists`, in order, refused where a replicated Shard's
+    /// Replica here may not answer through the view taken ([`Groups::fresh`]); and each
+    /// replicated Shard's Confirmation age, in milliseconds, none at all without one.
+    ///
+    /// [`Groups::fresh`]: crate::groups::Groups::fresh
+    fn fresh(
+        &self,
+        shards: &[Arc<ShardHost>],
+        lists: Vec<Result<ClauseLists, ApiError>>,
+    ) -> (Vec<Result<ClauseLists, ApiError>>, Vec<Option<u64>>) {
+        let mut ages = vec![None; shards.len()];
+        let lists = (shards.iter().zip(lists).enumerate())
+            .map(|(i, (shard, lists))| {
+                let lists = lists?;
+                if shard.replicated {
+                    let replica = self.groups.replica(shard.identity)?;
+                    ages[i] = Some(self.groups.fresh(&replica, shard, &lists.freshness)?);
+                }
+                Ok(lists)
+            })
+            .collect();
+        if ages.iter().all(Option::is_none) {
+            ages.clear();
+        }
+        (lists, ages)
     }
 
     /// The hosted Shards of `parts`, each where this Node holds an in-sync Replica of it at the
@@ -832,9 +866,10 @@ impl ShardService {
                 rerank,
             } => {
                 let shards = shards.into_iter().map(|s| (s, ())).collect();
-                let shards: Vec<_> = (self.searchable(shards, &primary_terms).await?.into_iter())
+                let shards: Vec<_> = (self.searchable(shards, &primary_terms)?.into_iter())
                     .map(|(s, ())| s)
                     .collect();
+                let hosts = shards.clone();
                 // A replicated Shard's Replica not eligible for a vector search refuses that
                 // Shard's round alone, so a partial search leaves only it out; its Collection not
                 // in this Node's Catalog, it is not served unchecked.
@@ -866,29 +901,30 @@ impl ShardService {
                 let lists = (refused.into_iter())
                     .map(|refused| refused.map_or_else(|| lists.next().expect("searched"), Err))
                     .collect();
-                A::Search { lists }
+                let (lists, confirmed) = self.fresh(&hosts, lists);
+                A::Search { lists, confirmed }
             }
             Q::SearchRandom {
                 shards,
                 primary_terms,
                 top_k,
             } => {
-                let shards = self.searchable(shards, &primary_terms).await?;
+                let shards = self.searchable(shards, &primary_terms)?;
+                let hosts: Vec<_> = shards.iter().map(|(s, _)| Arc::clone(s)).collect();
                 let lists = blocking(move || {
                     engine.search_each(shards, |(shard, seed)| {
                         shard_ops::search_random(shard, *seed, top_k).map(|(_, lists)| lists)
                     })
                 });
-                A::Search {
-                    lists: lists.await?,
-                }
+                let (lists, confirmed) = self.fresh(&hosts, lists.await?);
+                A::Search { lists, confirmed }
             }
             Q::Rerank {
                 clauses,
                 keys,
                 primary_terms,
             } => {
-                let parts = self.searchable(keys, &primary_terms).await?;
+                let parts = self.searchable(keys, &primary_terms)?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rerank_by_key(shard, clauses.clone(), keys.clone())
@@ -901,7 +937,7 @@ impl ShardService {
                 keys,
                 primary_terms,
             } => {
-                let parts = self.searchable(keys, &primary_terms).await?;
+                let parts = self.searchable(keys, &primary_terms)?;
                 let hits = blocking(move || {
                     engine.search_each(parts, |(shard, keys)| {
                         shard_ops::rescore_by_key(shard, clauses.clone(), keys.clone())
@@ -915,7 +951,7 @@ impl ShardService {
                 without_vectors,
             } => {
                 // Each Shard's part at once, as the Coordinator reads its own Shards'.
-                let reads: Vec<_> = (self.searchable(keys, &primary_terms).await?.into_iter())
+                let reads: Vec<_> = (self.searchable(keys, &primary_terms)?.into_iter())
                     .map(|(shard, keys)| {
                         tokio::task::spawn_blocking(move || {
                             let read = thoth_engine::fs::for_search(|| {
@@ -1034,6 +1070,10 @@ fn each<T>(asked: usize, outcomes: Vec<T>) -> Result<Vec<T>, ApiError> {
 }
 
 type Parts = Vec<(ShardIdentity, Vec<DocKey>)>;
+
+/// A search round's answer: each Shard's clause lists, and each replicated Shard's Confirmation
+/// age in milliseconds, none at all without one.
+pub type SearchAnswer = (Vec<Result<ClauseLists, ApiError>>, Vec<Option<u64>>);
 
 /// A shard op's call to another Node, logged at DEBUG when it ends, however it ends.
 struct Ended<'a> {
@@ -1239,13 +1279,15 @@ impl ShardClient {
         )
     }
 
+    /// Each Shard's clause lists, and each replicated Shard's Confirmation age in milliseconds,
+    /// none at all without one.
     pub async fn search(
         &self,
         shards: Vec<ShardIdentity>,
         primary_terms: Vec<u64>,
         clauses: Clauses,
         rerank: bool,
-    ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
+    ) -> Result<SearchAnswer, ApiError> {
         let asked = shards.len();
         let request = ShardRequest::Search {
             shards,
@@ -1254,7 +1296,7 @@ impl ShardClient {
             rerank,
         };
         match self.call(&request).await? {
-            ShardResponse::Search { lists } => each(asked, lists),
+            ShardResponse::Search { lists, confirmed } => Ok((each(asked, lists)?, confirmed)),
             _ => Err(unexpected()),
         }
     }
@@ -1264,7 +1306,7 @@ impl ShardClient {
         shards: Vec<(ShardIdentity, u64)>,
         primary_terms: Vec<u64>,
         top_k: usize,
-    ) -> Result<Vec<Result<ClauseLists, ApiError>>, ApiError> {
+    ) -> Result<SearchAnswer, ApiError> {
         let asked = shards.len();
         let request = ShardRequest::SearchRandom {
             shards,
@@ -1272,7 +1314,7 @@ impl ShardClient {
             top_k,
         };
         match self.call(&request).await? {
-            ShardResponse::Search { lists } => each(asked, lists),
+            ShardResponse::Search { lists, confirmed } => Ok((each(asked, lists)?, confirmed)),
             _ => Err(unexpected()),
         }
     }
@@ -1590,6 +1632,11 @@ mod tests {
             },
             ShardResponse::Search {
                 lists: vec![Ok(lists()), Err(ApiError::IndexNotReady("building".into()))],
+                confirmed: Vec::new(),
+            },
+            ShardResponse::Search {
+                lists: vec![Ok(lists()), Ok(lists())],
+                confirmed: vec![Some(250), None],
             },
             ShardResponse::Rerank {
                 hits: vec![Ok(vec![(key(1), 0.25)]), Err(failed.clone())],
@@ -1714,6 +1761,7 @@ mod tests {
         let failed = ApiError::ShardFailed("the log's sync failed".into());
         let answer = ShardResponse::Search {
             lists: vec![Ok(lists()), Err(failed.clone())],
+            confirmed: Vec::new(),
         };
         assert_eq!(answer.refusals(), [None, Some(&failed)]);
     }

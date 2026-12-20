@@ -951,8 +951,10 @@ components:
           type: array
           description: >
             What each Shard's part covered, for each Shard that answered: Seqs through
-            `indexed_seq` of the `committed_seq` committed; kills through `visibility_seq` are
-            excluded.
+            `indexed_seq` of the `committed_seq` committed (applied, on a Shard of several Data
+            Replicas); kills through `visibility_seq` are excluded. On a Shard of several Data
+            Replicas, `replica` is the Node whose Replica answered and `confirmation_age_ms` the
+            age of the Confirmation it answered under, within the Freshness bound.
           items:
             type: object
             required: [shard, indexed_seq, committed_seq, visibility_seq]
@@ -965,6 +967,11 @@ components:
               committed_seq:
                 type: integer
               visibility_seq:
+                type: integer
+              replica:
+                type: string
+                format: uuid
+              confirmation_age_ms:
                 type: integer
     SearchHit:
       type: object

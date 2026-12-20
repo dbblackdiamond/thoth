@@ -29,6 +29,9 @@
 //!   searches_per_search_turn: 4
 //!   move_stall_timeout: 10m
 //!   move_bytes_per_second: 64Mi  # 0: unpaced
+//!   search_freshness_bound: 30s   # a replicated Shard's Replica answers a search only under a
+//!   search_probe_interval: 1s     # Confirmation asked for within the bound, less the margin
+//!   search_clock_margin: 100ms
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -120,6 +123,25 @@ pub struct ServerConfig {
     /// both Nodes go (clustering design section 8).
     #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
     pub move_bytes_per_second: u64,
+    /// A Replica of a replicated Shard answers an unflagged search only under a Confirmation it
+    /// asked its Primary Replica for no longer ago than this, less `search_clock_margin`, on its
+    /// own clock (replication design section 6; INVARIANTS.md RS8). Longer than the probe
+    /// interval and the Replica's indexing lag (`engine.log.seal_age` and a Segment's build),
+    /// or no Replica answers a search of a Shard under writes.
+    #[serde(with = "humantime_serde")]
+    pub search_freshness_bound: Duration,
+    /// How often each Replica of a replicated Shard asks its Primary Replica for a Confirmation.
+    #[serde(with = "humantime_serde")]
+    pub search_probe_interval: Duration,
+    /// Taken off `search_freshness_bound`: how much the clock a Replica ages its Confirmations
+    /// on may run slow over the bound.
+    #[serde(with = "humantime_serde")]
+    pub search_clock_margin: Duration,
+    /// Tests only, never read from the file: the clock this Node ages its Confirmations on runs
+    /// this far ahead, so the Nodes of one process read clocks hours apart.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub freshness_clock_offset: Duration,
     /// Tests only, never read from the file: every Shard is searched as one on another Node
     /// would be, its rerank, rescore and fetch by DocKey, each on a new view of the Shard,
     /// rather than through the view of the clauses round (clustering design section 6.2).
@@ -198,6 +220,17 @@ impl Default for ServerConfig {
             searches_per_search_turn: 4,
             move_stall_timeout: Duration::from_secs(600),
             move_bytes_per_second: 64 << 20,
+            // shortcut: provisional default, the Engine's own freshness target
+            // (`search.freshness_target`), well past the indexing lag of the default seal age (5 s)
+            // and a probe interval; thoth-ng-5eyq.15 measures the cost
+            search_freshness_bound: Duration::from_secs(30),
+            // shortcut: provisional default, the Replication groups' heartbeat interval, so a probe
+            // or two lost leave a Replica well within the bound; thoth-ng-5eyq.15 measures the cost
+            search_probe_interval: Duration::from_secs(1),
+            // shortcut: provisional default, a clock slewed at NTP's most (0.05 %) loses 15 ms over
+            // the 30 s bound, rounded up; thoth-ng-5eyq.15 measures the cost
+            search_clock_margin: Duration::from_millis(100),
+            freshness_clock_offset: Duration::ZERO,
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
             release: None,
@@ -268,6 +301,19 @@ impl Config {
             return Err(invalid(
                 "server.move_stall_timeout",
                 "must be greater than zero",
+            ));
+        }
+        if s.search_probe_interval.is_zero() {
+            return Err(invalid(
+                "server.search_probe_interval",
+                "must be greater than zero",
+            ));
+        }
+        // Otherwise a Confirmation expires before the next is asked for.
+        if s.search_probe_interval + s.search_clock_margin >= s.search_freshness_bound {
+            return Err(invalid(
+                "server.search_freshness_bound",
+                "must be longer than server.search_probe_interval and server.search_clock_margin together",
             ));
         }
         if !valid_name(&s.tenant.name) {
@@ -355,6 +401,9 @@ mod tests {
         assert_eq!(c.server.max_searches_in_flight, 0);
         assert_eq!(c.server.searches_per_search_turn, 4);
         assert_eq!(c.server.raise_cluster_level, RaiseClusterLevel::Auto);
+        assert_eq!(c.server.search_freshness_bound, Duration::from_secs(30));
+        assert_eq!(c.server.search_probe_interval, Duration::from_secs(1));
+        assert_eq!(c.server.search_clock_margin, Duration::from_millis(100));
         assert_eq!(c.engine, EngineConfig::default());
     }
 
@@ -422,6 +471,10 @@ mod tests {
             "server:\n  data_dir: d\n  api_address: :8080\n",
             "server:\n  data_dir: d\n  raise_cluster_level: never\n",
             "server:\n  data_dir: d\n  raise_cluster_level: Manual\n",
+            "server:\n  data_dir: d\n  search_probe_interval: 0s\n",
+            // A Confirmation would expire before the next is asked for.
+            "server:\n  data_dir: d\n  search_freshness_bound: 1s\n",
+            "server:\n  data_dir: d\n  search_freshness_bound: 2s\n  search_clock_margin: 1s\n",
         ] {
             assert!(Config::from_yaml(&format!("{bad}{KEYS}")).is_err(), "{bad}");
         }

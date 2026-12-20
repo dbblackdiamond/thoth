@@ -3672,7 +3672,7 @@ mod tests {
         let direct = network.keyed(key).transport("test");
         let direct = ShardClient::new(direct, &b.node_id().to_string());
         let round = direct.search(vec![identity], vec![term + 2], text_clauses("disk"), true);
-        let mut lists = rt.block_on(round).unwrap();
+        let (mut lists, _) = rt.block_on(round).unwrap();
         let text = lists.pop().unwrap().unwrap().text.unwrap();
         assert!(text.len() >= 14, "{text:?}");
         let notes = "/v1/tenants/default/collections/notes";

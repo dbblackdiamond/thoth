@@ -1127,6 +1127,7 @@ fn shard_responses() -> Vec<Result<ShardResponse, ApiError>> {
         ShardResponse::Get { revision: None },
         ShardResponse::Search {
             lists: vec![Ok(lists), Err(ApiError::IndexNotReady("building".into()))],
+            confirmed: Vec::new(),
         },
         ShardResponse::Rerank {
             hits: vec![Ok(vec![(key(1), 0.25)])],

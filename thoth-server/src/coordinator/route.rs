@@ -56,6 +56,10 @@ pub(crate) fn not_for_replicated(identity: ShardIdentity) -> ApiError {
 /// this Node.
 pub(super) type Route = Vec<(Option<ShardClient>, Vec<usize>)>;
 
+/// A search's [`Route`], the positions of the Shards it leaves out, and the Replica each
+/// replicated Shard's round goes to, by position ([`Coordinator::search_route`]).
+pub(super) type SearchRoute = (Route, BTreeSet<usize>, Vec<Option<Uuid>>);
+
 /// Where a shard op goes.
 pub(crate) enum To {
     /// This Node, which hosts the Shard: a function call.
@@ -155,21 +159,32 @@ impl Coordinator {
     /// The Nodes a search of `c` goes to, as `catalog` places its Shards, each with the positions
     /// of the Shards it answers for, in order: per Shard one Node holding an in-sync Replica, this
     /// Node first, otherwise the lowest Node id of its In-sync set (clustering design sections
-    /// 6.2 and 9.4). `None` is this Node, first when it answers for any. 503 for a Shard with no
-    /// in-sync Replica, or one on a Node the Catalog has no cluster address for, as a lost one;
-    /// with `partial`, such a Shard is left out instead, and returned by its position.
+    /// 6.2 and 9.4); for a replicated Shard, one of its Replicas, the In-sync set unread: the one
+    /// `named` names by its position, as a page's token does, else this Node's, else the one
+    /// `named`'s seed falls on ([`Groups::search_copy`]), returned by its position. `None` is this
+    /// Node, first when it answers for any. 503 for a Shard with no in-sync Replica, or one on a
+    /// Node the Catalog has no cluster address for, as a lost one; with `partial`, such a Shard
+    /// is left out instead, and returned by its position.
+    ///
+    /// [`Groups::search_copy`]: crate::groups::Groups::search_copy
     pub(super) fn search_route(
         &self,
         catalog: &Catalog,
         c: &Collection,
         partial: bool,
-    ) -> Result<(Route, BTreeSet<usize>), ApiError> {
+        (seed, named): (u64, &[u64]),
+    ) -> Result<SearchRoute, ApiError> {
         let here = self.node_id();
         let (mut nodes, mut missing) = (BTreeMap::<_, Vec<usize>>::new(), BTreeSet::new());
+        let mut copies = vec![None; c.shards.len()];
         for (at, s) in c.shards.iter().enumerate() {
-            // To its Primary Replica as last heard of, which checks it is (thoth-ng-5eyq.28).
             if s.replicated() {
-                let to = self.groups.route(c.identity(at), &s.data_replicas);
+                let replicas = &s.data_replicas;
+                let named = (named.get(at))
+                    .and_then(|n| replicas.iter().find(|r| r.as_u128() as u64 == *n).copied());
+                let turn = seed.wrapping_add(at as u64);
+                let to = (self.groups).search_copy(c.identity(at), replicas, named, turn);
+                copies[at] = Some(to);
                 nodes
                     .entry((to != here).then_some(to))
                     .or_default()
@@ -195,7 +210,7 @@ impl Coordinator {
                 Err(e) => return Err(e),
             }
         }
-        Ok((route, missing))
+        Ok((route, missing, copies))
     }
 
     /// The codec of `c`'s declared fields: its host's, or, on a Node holding none of its Shards,
@@ -775,12 +790,46 @@ mod tests {
             .clone();
         c.shards[1].in_sync = BTreeSet::from([Uuid::now_v7()]);
         c.shards[2].in_sync.clear();
-        let refused = node.search_route(&catalog, &c, false).err();
+        let refused = node.search_route(&catalog, &c, false, (0, &[])).err();
         assert_eq!(refused, Some(ApiError::ShardUnavailable));
-        let (route, missing) = node.search_route(&catalog, &c, true).unwrap();
+        let (route, missing, _) = node.search_route(&catalog, &c, true, (0, &[])).unwrap();
         assert_eq!(missing, BTreeSet::from([1, 2]));
         let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
         assert_eq!(route, [(true, &vec![0])]);
+    }
+
+    /// thoth-ng-5eyq.11: a search of a replicated Shard reads no In-sync set: it goes to one of
+    /// its Data Replicas, this Node's here, whether the In-sync set names another Node or none;
+    /// a token naming another Replica sends it there.
+    #[test]
+    fn a_search_of_a_replicated_shard_routes_among_its_data_replicas_reading_no_in_sync_set() {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path(), &network);
+        let decl = json!({ "name": "notes", "shards": 1, "fields": { "title": {} } });
+        let create = node.create_collection("default", serde_json::from_value(decl).unwrap());
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(create)
+            .unwrap();
+        let catalog = node.catalog();
+        let mut c = (catalog.collection(node.server.tenant.id, "notes"))
+            .unwrap()
+            .clone();
+        let (here, other) = (node.node_id(), Uuid::now_v7());
+        c.shards[0].data_replicas = BTreeSet::from([here, other, Uuid::now_v7()]);
+        for in_sync in [BTreeSet::from([Uuid::now_v7()]), BTreeSet::new()] {
+            c.shards[0].in_sync = in_sync;
+            let (route, missing, copies) =
+                node.search_route(&catalog, &c, false, (0, &[])).unwrap();
+            assert!(missing.is_empty());
+            let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
+            assert_eq!((route, copies), (vec![(true, &vec![0])], vec![Some(here)]));
+        }
+        // Named by a token, the other Replica: its Node has no address here, so it is lost.
+        let named = [other.as_u128() as u64];
+        let (_, missing, copies) = node.search_route(&catalog, &c, true, (0, &named)).unwrap();
+        assert_eq!((missing, copies), (BTreeSet::from([0]), vec![Some(other)]));
     }
 
     /// A Codebook of four lists, trained once the Shards hold 48 vectors; a filtered vector
