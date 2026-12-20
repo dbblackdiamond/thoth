@@ -1,8 +1,10 @@
-//! Shard snapshots (INVARIANTS.md RS5, RS6): a Search-only Replica added to a group whose
+//! Shard snapshots (INVARIANTS.md RS5, RS6, RS7): a Search-only Replica added to a group whose
 //! Replication WAL no longer holds its beginning installs one into its empty directory and reads
-//! alike with the Data Replicas; a transfer damaged or cut short installs nothing; a snapshot's
-//! retention pin keeps its files and goes with it; and the Replication WAL is purged only through
-//! the durable Replication checkpoint, which a snapshot build publishes, so it stays bounded.
+//! alike with the Data Replicas; a Data Replica behind the purge installs one over its state as a
+//! new Replica generation, through a power cut at any step or a full disk; a transfer damaged or
+//! cut short installs nothing; a snapshot's retention pin keeps its files and goes with it; and
+//! the Replication WAL is purged only through the durable Replication checkpoint, which a
+//! snapshot build publishes, so it stays bounded.
 mod common;
 mod harness;
 
@@ -360,7 +362,7 @@ fn a_data_replica_behind_the_purge_installs_a_shard_snapshot_over_its_state_as_a
             "an install over a Data Replica's state: its Node held {disk_before} bytes before, \
              {peak} at most, {after} once the install was answered (generation 0 held by a \
              reader), {} once let go",
-            bytes_under(&root)
+            files_under(&root)
         );
         // Reopened, it follows its selection record.
         g.stop_member(d).await;
@@ -370,6 +372,148 @@ fn a_data_replica_behind_the_purge_installs_a_shard_snapshot_over_its_state_as_a
         g.wait_all_applied(q).await;
         assert_eq!(records(&g.shard(d)), records(&g.shard(q)));
     });
+}
+
+/// A group of `setup`, a snapshot every 16 entries and the 16 before it kept, whose Data Replica
+/// `d` is stopped after 10 writes while 100 more commit, the Primary Replica's role then passing
+/// to `q`, which purged meanwhile as a Data Replica; `d` is left stopped, behind the purge. The
+/// group, `d`, `q` and every write acknowledged.
+async fn behind_the_purge(mut setup: Setup) -> (Group, NodeId, NodeId, Vec<(String, (u64, u64))>) {
+    setup.config = purging(16, 16);
+    setup.engine.log.seal_age = Duration::from_secs(86_400);
+    let mut g = Group::start(setup).await;
+    let p = g.wait_primary(None).await;
+    let mut acked = write_all(&g, p, "op", 10).await;
+    g.wait_all_applied(p).await;
+    let others: Vec<NodeId> = (g.ids().into_iter()).filter(|&id| id != p).collect();
+    let (d, q) = (others[0], others[1]);
+    g.stop_member(d).await;
+    acked.extend(write_all(&g, p, "past", 100).await);
+    g.transfer(p, q).await;
+    assert!(g.metrics(q).purged.is_some_and(|l| l.index > 20));
+    (g, d, q, acked)
+}
+
+/// Where [`a_data_replica_cut_off_power_at_each_step_of_an_install_over_its_state_reopens_on_one_generation`]
+/// cuts the power: while the transfer is staged; at each step of its import into a new Replica
+/// generation, which persists it; at each step of the selection record's write, which selects
+/// it; and once the Replica serves it and its Node put its handles over it, which publishes it.
+const INSTALL_STEPS: [&str; 9] = [
+    "staging",
+    "import.marked",
+    "import.directory_loaded",
+    "import.files_synced",
+    "import.unmarked",
+    "selection.synced",
+    "selection.renamed",
+    "selection.dir_synced",
+    "install.published",
+];
+
+/// A Data Replica behind the purge, cut off power at each step of an install over its state
+/// ([`INSTALL_STEPS`]), reopens on exactly one Replica generation, the one its selection record
+/// names, which it serves (RS7): generation 0 before the record is durable, which is then sent a
+/// Shard snapshot again, generation 1 after. Either way it ends on generation 1 alone, holding
+/// every acknowledged write, record for record with the Primary Replica, reading alike.
+#[test]
+fn a_data_replica_cut_off_power_at_each_step_of_an_install_over_its_state_reopens_on_one_generation(
+) {
+    for (i, step) in INSTALL_STEPS.into_iter().enumerate() {
+        run(async {
+            let setup = Setup {
+                power: true,
+                ..Setup::paused(30 + i as u64)
+            };
+            let (mut g, d, q, acked) = behind_the_purge(setup).await;
+            let held = if step == "staging" { 2 } else { 0 };
+            g.net.plan_transfers([Transfer::Held(held)]);
+            g.start_member(d).await;
+            until_held(&g).await;
+            let power = Arc::clone(g.members[&d].power.as_ref().unwrap());
+            let root = g.members[&d].root().to_owned();
+            if step != "staging" {
+                power.arm_crash_point(step);
+                g.net.release();
+                while !power.crashed() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            let at_the_cut = files_under(&root);
+            g.power_cut(d, false).await.unwrap();
+            // A transfer held goes on to a Replica started since, and is refused.
+            g.net.release();
+            let (selected, held, serving) = g.generations(d);
+            println!("cut at {step}: {at_the_cut} bytes of files, reopened on {serving:?}");
+            assert!(selected.is_some(), "{step}");
+            assert_eq!(held, BTreeSet::from_iter(selected), "{step}");
+            assert_eq!(serving, selected, "{step}");
+            let durable = ["selection.dir_synced", "install.published"].contains(&step);
+            if durable {
+                assert_eq!(selected, Some(1), "{step}");
+            }
+            until_serving(&g, d, 1).await;
+            g.wait_all_applied(q).await;
+            let (selected, held, serving) = g.generations(d);
+            assert_eq!(
+                (selected, held, serving),
+                (Some(1), BTreeSet::from([1]), Some(1))
+            );
+            assert_eq!(records(&g.shard(d)), records(&g.shard(q)), "{step}");
+            assert_eq!(
+                read(&g, d, &keys(&acked)),
+                read(&g, q, &keys(&acked)),
+                "{step}"
+            );
+        });
+    }
+}
+
+/// A Data Replica behind the purge whose disk has no room for a transfer's staged file, then one
+/// with no room for its import's files: each transfer is refused at the transport, again and
+/// again, while the Replica serves the generation its selection record names, 0, alone, its Raft
+/// running; once room returns, the Shard snapshot sent again installs.
+#[test]
+fn a_data_replica_out_of_space_to_stage_or_import_a_shard_snapshot_keeps_its_generation_and_installs_once_room_returns(
+) {
+    let staging: Full = |p| p.to_string_lossy().contains("snapshot.staged");
+    let import: Full = |p| {
+        let p = p.to_string_lossy();
+        p.contains("/gen-") && p.contains("/docs/")
+    };
+    for (seed, full) in [(12, staging), (13, import)] {
+        run(async {
+            let (mut g, d, q, acked) = behind_the_purge(Setup::paused(seed)).await;
+            *g.members[&d].engine_fs.full.lock().unwrap() = Some(full);
+            g.start_member(d).await;
+            for _ in 0..600 {
+                if g.net.refused.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let refused = g.net.refused.lock().unwrap().clone();
+            assert!(refused.len() >= 2, "{refused:?}");
+            assert!(
+                refused.iter().all(|r| r.contains("os error 28")),
+                "{refused:?}"
+            );
+            assert_eq!(g.generations(d), (Some(0), BTreeSet::from([0]), Some(0)));
+            assert!(g.metrics(d).running_state.is_ok(), "its Raft stopped");
+            *g.members[&d].engine_fs.full.lock().unwrap() = None;
+            for _ in 0..1_200 {
+                if g.generations(d).2 > Some(0) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let (selected, held, serving) = g.generations(d);
+            assert!(serving > Some(0), "{:?}", g.net.refused.lock().unwrap());
+            assert_eq!((selected, held), (serving, BTreeSet::from_iter(serving)));
+            g.wait_all_applied(q).await;
+            assert_eq!(records(&g.shard(d)), records(&g.shard(q)));
+            assert_eq!(read(&g, d, &keys(&acked)), read(&g, q, &keys(&acked)));
+        });
+    }
 }
 
 /// A Data Replica stopped while 2,100 entries commit, past the 1,000 a retention of 1,000

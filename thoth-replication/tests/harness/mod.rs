@@ -92,6 +92,9 @@ pub fn engine_config() -> EngineConfig {
     config
 }
 
+/// Which paths a full disk has no room for a new file at ([`DiskFs::full`]).
+pub type Full = fn(&Path) -> bool;
+
 /// The real filesystem, its file syncs counted and held while asked; made only if `durable`,
 /// for speed where no power is cut.
 pub struct DiskFs {
@@ -101,6 +104,9 @@ pub struct DiskFs {
     /// The bytes of the longest read of its files from past their first byte, so not a whole
     /// file's, until a test sets it back.
     pub longest_read: Arc<AtomicU64>,
+    /// While set, it has no room for a new file whose path this says: creating one fails as a
+    /// full disk does (ENOSPC).
+    pub full: Mutex<Option<Full>>,
     durable: bool,
 }
 
@@ -118,6 +124,7 @@ impl DiskFs {
             syncs: Arc::default(),
             reads: Arc::default(),
             longest_read: Arc::default(),
+            full: Mutex::default(),
             durable,
         })
     }
@@ -131,6 +138,9 @@ impl DiskFs {
 
 impl Fs for DiskFs {
     fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        if (*self.full.lock().unwrap()).is_some_and(|full| full(path)) {
+            return Err(FsError::Io(std::io::Error::from_raw_os_error(28)));
+        }
         Ok(self.wrap(RealFs.create(path)?))
     }
     fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
@@ -301,9 +311,9 @@ pub enum Transfer {
 
 /// A Shard snapshot sent whole: the bytes of its records; its capture on the sender, the one the
 /// transfer sent; the time from its first record read to its last staged on the receiver, and
-/// imported there; and its installation there, until the receiver answered. And the bytes under
-/// the receiver's Node's directory before the transfer, at their most (the import done, its
-/// staged file not yet removed) and once the install was answered.
+/// imported there; and its installation there, until the receiver answered. And the bytes of the
+/// files under the receiver's Node's directory ([`files_under`]) before the transfer, at their
+/// most (the import done, its staged file not yet removed) and once the install was answered.
 #[derive(Debug, Clone, Copy)]
 pub struct Timed {
     pub bytes: u64,
@@ -335,6 +345,13 @@ pub fn bytes_under(dir: &Path) -> u64 {
             _ => e.metadata().map_or(0, |m| m.len()),
         });
     each.sum()
+}
+
+/// The bytes of the files under a Node's directory `root` but its Engine's database
+/// (`directories`), whose journal it sizes ahead: its Shard's directories, every Replica
+/// generation's, its Replication WAL and what a transfer staged.
+pub fn files_under(root: &Path) -> u64 {
+    bytes_under(root) - bytes_under(&root.join("directories"))
 }
 
 /// Every Replica of every group of a test, reached by group and id; the links between them,
@@ -587,7 +604,7 @@ impl Conn {
             .ok_or_else(|| unreachable("not running"))?;
         let mut receiver = replica.receive_snapshot().map_err(unreachable)?;
         drop(replica);
-        let before = bytes_under(&target.root);
+        let before = files_under(&target.root);
         let capture = snapshot.snapshot.capture_time().expect("captured here");
         let records = snapshot.snapshot.records().map_err(unreachable)?;
         for (i, record) in records.enumerate() {
@@ -610,9 +627,9 @@ impl Conn {
             // Other tasks go on meanwhile: writes, heartbeats.
             tokio::task::yield_now().await;
         }
-        let staged = bytes_under(&target.root).saturating_sub(before);
+        let staged = files_under(&target.root).saturating_sub(before);
         let (meta, data) = receiver.finish().await.map_err(unreachable)?;
-        let peak = bytes_under(&target.root) + staged;
+        let peak = files_under(&target.root) + staged;
         let transfer = started.elapsed();
         let captured = snapshot.snapshot.checkpoint().expect("captured");
         // A Replica started again meanwhile lost the connection, and what it staged with it.
@@ -637,7 +654,7 @@ impl Conn {
             capture,
             transfer,
             install,
-            disk: [before, peak, bytes_under(&target.root)],
+            disk: [before, peak, files_under(&target.root)],
         };
         self.net.timed.lock().unwrap().push(timed);
         Ok(answer)

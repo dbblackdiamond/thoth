@@ -1685,6 +1685,8 @@ impl RaftStateMachine<Types> for StateMachine {
                 .await
                 .map_err(failed)?;
         }
+        let published = self.target.placement.fs.crash_point("install.published");
+        published.map_err(|e| failed(io::Error::other(e)))?;
         let from = switched.map(|s| s.generation());
         tracing::info!(generation, ?from, entry = ?meta.last_log_id, "Shard snapshot installed: the Replica serves a new Replica generation");
         // openraft asked for the purge through the snapshot first: held until now.
