@@ -615,9 +615,6 @@ struct Primaries {
     by_term: HashMap<(ShardIdentity, u64), BTreeSet<usize>>,
     /// Each Shard's Primary Replica in the latest term seen.
     current: HashMap<ShardIdentity, (u64, usize)>,
-    /// Each running Replica: the entry its Engine held at its start, and an entry it applied
-    /// past what its openraft reported committed, since when.
-    applied: HashMap<usize, (Option<Entry>, Suspect)>,
 }
 
 /// An entry of a Replication group: its term and index.
@@ -1087,8 +1084,7 @@ impl Sim {
     // --- the sampler --------------------------------------------------------------------------
 
     /// Every 25 ms until the run is done: the Primary Replica each running Replica's vote names,
-    /// in which term; each Engine's applied entry against what its openraft committed; and why
-    /// a Node up stops, if it does.
+    /// in which term, and why a Node up stops, if it does.
     ///
     /// shortcut: the votes are sampled every 25 ms, so a Primary Replica whose term ends within
     /// one sample on every Replica that took its vote goes unseen; a hook on each vote a Replica
@@ -1113,9 +1109,6 @@ impl Sim {
                     );
                 }
                 for (identity, replica) in coordinator.groups().running_replicas() {
-                    let applied = (replica.shard())
-                        .and_then(|s| s.replication_checkpoint()?.entry)
-                        .map(|e| (e.primary_term, e.index));
                     let m = replica.raft().metrics().borrow_watched().clone();
                     // A vote committed names its term's Primary Replica: its own once elected,
                     // and the one a Data Replica took entries from (it takes the vote with
@@ -1131,8 +1124,6 @@ impl Sim {
                             ),
                         }
                     }
-                    let key = Arc::as_ptr(&replica) as usize;
-                    self.applied(key, (identity, n), applied, &m);
                 }
             }
             std::thread::sleep(ms(25));
@@ -1166,37 +1157,79 @@ impl Sim {
         }
     }
 
-    /// The Engine of Replica `key` (of Shard `identity` on Node `n`) applied through entry
-    /// `applied` (term, index); `m` is its openraft's metrics, read after. Past the entry its
-    /// Engine held at the Replica's start, an entry an Engine applied is committed, the very
-    /// entry where its Replica reports the one it committed last: openraft's metrics lagging its
-    /// state machine pass, an entry not so past [`COMMIT_LAG`] does not.
-    fn applied(
-        &self,
-        key: usize,
-        (identity, n): (ShardIdentity, usize),
-        applied: Option<(u64, u64)>,
-        m: &openraft::RaftMetrics<thoth_replication::group::Types>,
-    ) {
-        let committed = m.local_committed.map(|l| (l.leader_id.term, l.index));
-        let held = |(term, index): (u64, u64)| {
-            committed.is_some_and(|(t, c)| c > index || (c, t) == (index, term))
-        };
-        let mut p = lock(&self.primaries);
-        let (first, suspect) = p.applied.entry(key).or_insert((applied, None));
-        let past = applied.filter(|a| first.is_none_or(|f| a.1 > f.1));
-        match (past, *suspect) {
-            (Some(a), None) if !held(a) => *suspect = Some((a, Instant::now())),
-            (_, Some((a, _))) if held(a) => *suspect = None,
-            (_, Some(((term, index), since))) if since.elapsed() > COMMIT_LAG => {
-                *suspect = None;
-                drop(p);
-                self.violation(format!(
-                    "the Engine of {}'s Replica on n{n} applied entry {index} of term {term}, which its Replica does not report committed {COMMIT_LAG:?} later (committed: {committed:?}, as term and index)",
-                    self.name(identity)
-                ));
+    /// Every 25 ms until the run is done, each running Replica's Engine: the entry it applied
+    /// last, from the Replica's start, is one its Replica committed, of the same term. The
+    /// Engine is read first: openraft commits an entry before it applies it, and takes the entry
+    /// applied as committed at its start, so the Replica holds it committed by the time it is
+    /// asked. An entry not committed [`COMMIT_LAG`] later was applied uncommitted; an entry whose
+    /// index the Replica committed at another term was applied in place of the entry committed.
+    /// An entry the Replica purged since passes.
+    fn sample_engines(self: &Arc<Self>) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        let rt = rt.expect("a runtime");
+        // Each Replica, by Node, start and Shard: the last entry its Engine held found
+        // committed, and an entry not yet found so, since when.
+        let mut checked: HashMap<(usize, u32, ShardIdentity), (Option<Entry>, Suspect)> =
+            HashMap::new();
+        while !self.done.load(Ordering::SeqCst) {
+            for n in 0..NODES {
+                let Some((coordinator, start)) = self.slots[n].coordinator() else {
+                    continue;
+                };
+                for (identity, replica) in coordinator.groups().running_replicas() {
+                    let applied = (replica.shard())
+                        .and_then(|s| s.replication_checkpoint()?.entry)
+                        .map(|e| (e.primary_term, e.index));
+                    let (found, suspect) = checked.entry((n, start, identity)).or_default();
+                    let fresh = applied.filter(|a| Some(*a) != *found);
+                    let entries: Vec<Entry> = (suspect.map(|(e, _)| e).into_iter())
+                        .chain(fresh.filter(|_| suspect.is_none()))
+                        .collect();
+                    let Some(&(_, index)) = entries.first() else {
+                        continue;
+                    };
+                    let state = replica.raft().with_raft_state(move |st| {
+                        let term = st.log_ids.get(index).map(|l| l.leader_id.term);
+                        (term, st.local_committed().map(|c| c.index))
+                    });
+                    // Its Replica stopped, or is busy: asked again at the next sample.
+                    let Ok(Ok((term, committed))) =
+                        rt.block_on(async { tokio::time::timeout(ms(500), state).await })
+                    else {
+                        continue;
+                    };
+                    let entry = entries[0];
+                    let what = format!(
+                        "the Engine of {}'s Replica on n{n} (start {start}) applied entry {index} of term {}",
+                        self.name(identity),
+                        entry.0
+                    );
+                    if committed.is_some_and(|c| c >= index) {
+                        *suspect = None;
+                        *found = Some(entry);
+                        if let Some(term) = term.filter(|t| *t != entry.0) {
+                            self.violation(format!(
+                                "{what}, where its Replica committed entry {index} of term {term}"
+                            ));
+                        }
+                        continue;
+                    }
+                    match *suspect {
+                        None => *suspect = Some((entry, Instant::now())),
+                        Some((_, since)) if since.elapsed() > COMMIT_LAG => {
+                            *suspect = None;
+                            *found = Some(entry);
+                            self.violation(format!(
+                                "{what}, which its Replica does not hold committed {COMMIT_LAG:?} later (committed through {committed:?})"
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
             }
-            _ => {}
+            std::thread::sleep(ms(25));
         }
     }
 
@@ -2091,6 +2124,10 @@ fn run_seed(seed: u64, steps: usize, running: &Mutex<Option<Arc<Sim>>>) -> Repor
         let s = Arc::clone(&sim);
         std::thread::spawn(move || s.sample())
     };
+    let engines = {
+        let s = Arc::clone(&sim);
+        std::thread::spawn(move || s.sample_engines())
+    };
     let clients: Vec<JoinHandle<()>> = (0..CLIENTS)
         .map(|me| {
             let s = Arc::clone(&sim);
@@ -2124,6 +2161,9 @@ fn run_seed(seed: u64, steps: usize, running: &Mutex<Option<Arc<Sim>>>) -> Repor
     sim.done.store(true, Ordering::SeqCst);
     if let Err(why) = join_within(sampler, Duration::from_secs(10)) {
         sim.violation(format!("the sampler {why}"));
+    }
+    if let Err(why) = join_within(engines, Duration::from_secs(10)) {
+        sim.violation(format!("the Engines' sampler {why}"));
     }
     let compacted = compactions().unwrap_or(0).saturating_sub(compacted);
     lock(running).take();
