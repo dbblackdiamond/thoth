@@ -594,3 +594,143 @@ fn a_replica_whose_indexing_is_held_answers_under_an_older_confirmation_its_view
     age_within(&found, bound);
     assert!(metric(identity, SEARCHES_REFUSED).1.unwrap_or(0) > refused);
 }
+
+/// Criterion 10 and the cost of a search on a replicated Shard, at the default bound, probe
+/// interval and clock margin: probe messages per second for an idle Shard and their latency at
+/// the Primary Replica's Node, then search latency on a Shard of three Data Replicas and on one
+/// of one copy, both answered on the Node searched, one at a time and 64 in flight.
+#[test]
+#[ignore = "a measurement, by hand: cargo test --release -p thoth-server --test freshness measure -- --ignored --nocapture"]
+fn measure_probes_and_search_latency() {
+    const DOCS: u64 = 1000;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let defaults = |_: usize, config: &mut Config| {
+        let d = thoth_server::config::ServerConfig::default();
+        config.server.search_freshness_bound = d.search_freshness_bound;
+        config.server.search_probe_interval = d.search_probe_interval;
+        config.server.search_clock_margin = d.search_clock_margin;
+        config.server.freshness_clock_offset = Duration::ZERO;
+        config.server.request_deadline = Duration::from_secs(30);
+    };
+    let (nodes, _, _) = three(&network, &dirs, (BOUND, 0), defaults);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    // Probes of the idle Shard, counted where they arrive, timed at the Primary Replica's Node.
+    let (probes, latencies) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    for id in &ids {
+        let (probes, latencies) = (Arc::clone(&probes), Arc::clone(&latencies));
+        wrap(&network, *id, move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                if !probe(&request) {
+                    return handler(request);
+                }
+                probes.fetch_add(1, Ordering::Relaxed);
+                let start = Instant::now();
+                let (answer, latencies) = (handler(request), Arc::clone(&latencies));
+                Box::pin(async move {
+                    let answer = answer.await;
+                    latencies.lock().unwrap().push(start.elapsed());
+                    answer
+                })
+            })
+        });
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let (at, over) = (probes.load(Ordering::Relaxed), Duration::from_secs(20));
+    std::thread::sleep(over);
+    let sent = (probes.load(Ordering::Relaxed) - at) as f64 / over.as_secs_f64();
+    let mut timed = latencies.lock().unwrap().clone();
+    timed.sort();
+    let at = |q: f64| timed[((timed.len() - 1) as f64 * q) as usize];
+    eprintln!(
+        "an idle Shard of 3 Data Replicas: {sent:.2} probe messages/s; probe latency at the Primary Replica's Node p50 {:?} p99 {:?} max {:?} ({} probes)",
+        at(0.5),
+        at(0.99),
+        at(1.0),
+        timed.len()
+    );
+    // A Collection of one copy beside it, searched through the Node holding it.
+    let decl = json!({ "name": "one", "shards": 1, "fields": { "title": { "text": {} } } });
+    let body = decl.to_string();
+    let (status, created) = runtime().block_on(call(&nodes[0].api, "POST", COLLECTIONS, &body));
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let one = until_some(|| {
+        let catalog = nodes[0].coordinator.catalog();
+        catalog.collection(1, "one")?.shards[0]
+            .in_sync
+            .first()
+            .copied()
+    });
+    let n = ids.iter().position(|id| *id == one).unwrap();
+    runtime().block_on(async {
+        for collection in ["fresh", "one"] {
+            for i in 0..DOCS {
+                let path = format!("{COLLECTIONS}/{collection}/documents/pk-{i}");
+                let body = doc(i).to_string();
+                let (status, written) = call(&nodes[i as usize % 3].api, "PUT", &path, &body).await;
+                assert_eq!(status, StatusCode::OK, "{written}");
+            }
+        }
+    });
+    let request = json!({ "text": { "query": "replicated search" }, "top_k": 10 }).to_string();
+    for collection in ["fresh", "one"] {
+        let path = format!("{COLLECTIONS}/{collection}/search");
+        until_some(|| {
+            let (status, found) = runtime().block_on(call(&nodes[n].api, "POST", &path, &request));
+            let f = &found["freshness"][0];
+            let complete = f["indexed_seq"] == f["committed_seq"];
+            (status == StatusCode::OK && complete && hits(&found) == 10).then_some(())
+        });
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (collection, in_flight, each) in [
+        ("fresh", 1, 500),
+        ("one", 1, 500),
+        ("fresh", 64, 20),
+        ("one", 64, 20),
+    ] {
+        let path = format!("{COLLECTIONS}/{collection}/search");
+        let started = Instant::now();
+        let tasks: Vec<_> = (0..in_flight)
+            .map(|_| {
+                let (api, path, request) = (nodes[n].api.clone(), path.clone(), request.clone());
+                rt.spawn(async move {
+                    let mut timed = Vec::new();
+                    for _ in 0..each {
+                        let start = Instant::now();
+                        let (status, found) = call(&api, "POST", &path, &request).await;
+                        assert_eq!(status, StatusCode::OK, "{found}");
+                        timed.push(start.elapsed());
+                    }
+                    timed
+                })
+            })
+            .collect();
+        let mut timed: Vec<Duration> = rt.block_on(async {
+            let mut all = Vec::new();
+            for task in tasks {
+                all.extend(task.await.unwrap());
+            }
+            all
+        });
+        let took = started.elapsed();
+        timed.sort();
+        let at = |q: f64| timed[((timed.len() - 1) as f64 * q) as usize];
+        let copies = match collection {
+            "one" => "one copy",
+            _ => "3 Data Replicas",
+        };
+        eprintln!(
+            "{collection} ({copies}), {in_flight} in flight: p50 {:?} p99 {:?}, {:.0} searches/s",
+            at(0.5),
+            at(0.99),
+            timed.len() as f64 / took.as_secs_f64()
+        );
+    }
+}
