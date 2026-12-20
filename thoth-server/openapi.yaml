@@ -622,7 +622,7 @@ components:
         search_replicas:
           type: integer
           description: >
-            The copies of each Shard, its Data Replicas included, at least `data_replicas`;
+            The Replicas of each Shard, its Data Replicas included, at least `data_replicas`;
             above it, each Shard's Replication group holds as many Search-only Replicas more,
             each on a Node of its own, which take its writes but never vote. At most the Nodes
             not draining; above a `data_replicas` of 1 refused. As many as `data_replicas` when
@@ -726,7 +726,7 @@ components:
         search_replicas:
           type: integer
           description: >
-            The copies of each Shard, its Data Replicas and its Search-only Replicas; absent
+            The Replicas of each Shard, its Data Replicas and its Search-only Replicas; absent
             when it holds no Search-only Replica.
         fields:
           type: object

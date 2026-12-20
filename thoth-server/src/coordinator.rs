@@ -408,6 +408,9 @@ pub struct Coordinator {
     /// The Shards whose Search-only Replica here is rebuilt or reclaimed by a thread of its own
     /// ([`Coordinator::search_only_upkeep`]).
     search_only: Mutex<HashSet<ShardIdentity>>,
+    /// Wakes the thread that looks at this Node's Search-only Replicas, once it runs
+    /// ([`Coordinator::search_only_upkeep`]).
+    search_only_wake: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     /// Wakes the Codebook thread, once it runs ([`Coordinator::follow`]).
     codebooks: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     /// The Moves to this Node whose thread runs here, by id ([`Coordinator::bootstraps`]).
@@ -721,6 +724,7 @@ impl Coordinator {
             changes: Mutex::default(),
             drops: Mutex::default(),
             search_only: Mutex::default(),
+            search_only_wake: Mutex::default(),
             codebooks: Mutex::default(),
             bootstraps: Mutex::default(),
             exports: Mutex::default(),

@@ -568,13 +568,15 @@ pub(crate) fn wal_dir(fs: &dyn Fs, placement: &Placement) -> Result<PathBuf, Str
 /// Whether the Replica kept at `placement` lost its state while its Node was down, as
 /// [`wal_dir`] refuses it for: its selection record says it ran here, or its Engine Shard opened
 /// here, and its Replication WAL is gone or empty. A Search-only Replica so is rebuilt under a
-/// new Replica incarnation (`coordinator::search_only`).
+/// new Replica incarnation (`coordinator::search_only`). One that lost its keyspaces too (its
+/// Node's store of them) leaves nothing that tells it from one never started: it starts empty
+/// under its old incarnation, and its Primary Replica, which lets a Search-only Replica's log
+/// revert ([`keep_membership`]), sends it its state again.
 ///
-/// shortcut: a Search-only Replica whose selection record is lost with its Shard directory
-/// leaves nothing that tells it from one never started, so it starts empty under its old
-/// incarnation, which its Primary Replica reads as a log reverting; ask its group whether its
-/// committed Membership holds the incarnation before such a Replica starts, with the hardening
-/// (thoth-ng-5eyq.26).
+/// shortcut: one whose selection record is lost with its Shard directory but whose keyspaces
+/// are kept is not told lost here, and its Shard refuses to open, as its keyspaces hold Seqs it
+/// acknowledged: it is listed not open and never runs; tell it lost from its keyspaces and
+/// rebuild it with thoth-ng-5eyq.26.
 pub(crate) fn lost_state(fs: &dyn Fs, placement: &Placement) -> bool {
     if matches!(placement.lost(&placement.root.join("wal")), Ok(Some(_))) {
         return true;
@@ -1310,9 +1312,50 @@ const BOOTSTRAP_PACE: Duration = Duration::from_secs(60);
 /// Primary Replica looks again.
 const MEMBERSHIP_WITHIN: Duration = Duration::from_secs(10);
 
-/// How long a Primary Replica waits for the Catalog to record the removal of a Search-only
-/// Replica it reported before it reports it again ([`keep_membership`]).
-const REPORT_AGAIN: Duration = Duration::from_secs(5);
+/// How long a step tried again after a failure waits the first time ([`Backoff`]).
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+
+/// The longest a step tried again after failures waits ([`Backoff`]).
+const RETRY_CAP: Duration = Duration::from_secs(15);
+
+/// The least time between two warnings of a step that keeps failing ([`Backoff`]).
+const WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// How a step tried until it succeeds waits after each failure: [`RETRY_FIRST`], then twice as
+/// long each time, up to [`RETRY_CAP`]; and which of its failures are worth a warning: the first,
+/// then one per [`WARN_EVERY`] at most. For the Search-only Replicas' membership changes
+/// ([`keep_membership`]) and their Nodes' rebuilds and reclaims (`coordinator::search_only`).
+#[derive(Default)]
+pub(crate) struct Backoff {
+    failures: u32,
+    retry_at: Option<Instant>,
+    warned: Option<Instant>,
+}
+
+impl Backoff {
+    /// Records a failure: whether to warn of it.
+    pub(crate) fn failed(&mut self) -> bool {
+        let now = Instant::now();
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(now + self.wait());
+        let warn = self.warned.is_none_or(|at| now - at >= WARN_EVERY);
+        if warn {
+            self.warned = Some(now);
+        }
+        warn
+    }
+
+    /// How long to wait after the failures recorded before the next try.
+    pub(crate) fn wait(&self) -> Duration {
+        let doublings = self.failures.saturating_sub(1).min(16);
+        RETRY_FIRST.saturating_mul(1 << doublings).min(RETRY_CAP)
+    }
+
+    /// Whether the wait after the last failure is over.
+    fn due(&self) -> bool {
+        self.retry_at.is_none_or(|at| Instant::now() >= at)
+    }
+}
 
 /// What a Primary Replica does next to bring its group's Membership to what its Catalog asks
 /// ([`membership_step`]).
@@ -1381,12 +1424,21 @@ fn membership_step(
 /// ([`membership_step`]): at each change of its metrics, and, while it leads, every half second
 /// for a Catalog change; a Replica that does not lead waits for its metrics alone. Each change
 /// runs on the groups' runtime and waits for its commit there, never on the reconcile or under
-/// the Coordinator's `changes`; a report to the Catalog commits off it. Runs until the group
+/// the Coordinator's `changes`; a report to the Catalog commits off it. A change that fails is
+/// tried again after a longer wait each time ([`Backoff`]). It lets each Search-only Replica's
+/// log revert, which a Data Replica's never may: one that restarts empty under the Replica
+/// incarnation it ran under (`lost_state`) is sent its state again, and its Primary Replica's
+/// Raft does not fail openraft's check of a follower's log reverting. Runs until the group
 /// stops; spawned beside each Replica.
+///
+/// shortcut: a Search-only Replica's log may revert only once this Replica, newly the Primary
+/// Replica, looked at its metrics; one that restarts empty within that half second still fails
+/// the check (a panic of this Raft in a debug build, a Replica that never catches up in a release
+/// one); let openraft allow it from the election on with the hardening (thoth-ng-5eyq.26).
 async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: Weak<CatalogStore>) {
     let mut metrics = raft.metrics();
     let mut added = None;
-    let mut reported: HashMap<Uuid, Instant> = HashMap::new();
+    let mut backoff = Backoff::default();
     loop {
         let changed = match added {
             Some(_) => tokio::time::timeout(Duration::from_millis(500), metrics.changed()).await,
@@ -1397,12 +1449,19 @@ async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: We
         }
         let m = metrics.borrow_watched().clone();
         if m.current_leader != Some(m.id) {
-            added = None;
+            (added, backoff) = (None, Backoff::default());
             continue;
+        }
+        // One-shot each, so allowed again at each look: none is spent but by a reversion.
+        for to in m.membership_config.membership().non_write_voter_ids() {
+            let _ = raft.trigger().allow_next_revert(&to, true).await;
         }
         let Some(store) = catalog.upgrade() else {
             return;
         };
+        if !backoff.due() {
+            continue;
+        }
         let since = *added.get_or_insert_with(Instant::now);
         let catalog = store.snapshot();
         let Some((c, at)) = crate::coordinator::locate(&catalog, identity) else {
@@ -1413,9 +1472,9 @@ async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: We
         };
         let placed = &c.shards[at].search_only_replicas;
         let step = membership_step(&m, placed, draining, since);
-        let shard = identity.label();
-        match step {
-            None => {}
+        let (shard, stepped) = (identity.label(), step.is_some());
+        let failed = match step {
+            None => None,
             Some(Step::Remove(out)) => {
                 let members = openraft::ChangeMembers::RemoveNodes(out.clone());
                 let changed = raft.change_membership(members, false);
@@ -1423,12 +1482,11 @@ async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: We
                     Ok(Ok(_)) => {
                         let out: Vec<Uuid> = out.into_iter().map(Uuid::from_u128).collect();
                         tracing::info!(%shard, ?out, "Search-only Replicas taken out of the Replication group");
+                        None
                     }
-                    Ok(Err(e)) => {
-                        tracing::warn!(%shard, error = %e, "Search-only Replicas not taken out yet")
-                    }
+                    Ok(Err(e)) => Some(format!("Search-only Replicas not taken out yet: {e}")),
                     Err(_) => {
-                        tracing::warn!(%shard, "Search-only Replicas not taken out yet: no commit in time")
+                        Some("Search-only Replicas not taken out yet: no commit in time".into())
                     }
                 }
             }
@@ -1439,39 +1497,38 @@ async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: We
                         added = Some(Instant::now());
                         let to = Uuid::from_u128(to);
                         tracing::info!(%shard, %to, "a Search-only Replica added to the Replication group");
+                        None
                     }
-                    Ok(Err(e)) => {
-                        tracing::warn!(%shard, error = %e, "a Search-only Replica not added yet")
-                    }
-                    Err(_) => {
-                        tracing::warn!(%shard, "a Search-only Replica not added yet: no commit in time")
-                    }
+                    Ok(Err(e)) => Some(format!("a Search-only Replica not added yet: {e}")),
+                    Err(_) => Some("a Search-only Replica not added yet: no commit in time".into()),
                 }
             }
             Some(Step::Report(node, replica)) => {
-                if (reported.get(&replica)).is_some_and(|at| at.elapsed() < REPORT_AGAIN) {
-                    continue;
-                }
-                reported.insert(replica, Instant::now());
                 let change = crate::catalog::Change::SearchOnlyRemoved {
                     id: Uuid::from_u128(identity.collection_id),
                     shard: identity.shard_id,
                     node,
                     replica,
                 };
+                // Returns once applied here, so the next look reads it.
                 let committed = tokio::task::spawn_blocking(move || store.commit(change)).await;
                 match committed {
                     Ok(Ok(_)) => {
-                        tracing::info!(%shard, %node, "a draining Node's Search-only Replica is out of its Replication group: the Catalog places it no more")
+                        tracing::info!(%shard, %node, "a draining Node's Search-only Replica is out of its Replication group: the Catalog places it no more");
+                        None
                     }
-                    Ok(Err(e)) => {
-                        tracing::warn!(%shard, %node, error = %e, "the removal of a draining Node's Search-only Replica is not recorded yet")
-                    }
-                    Err(e) => {
-                        tracing::warn!(%shard, error = %e, "the removal's report did not run")
-                    }
+                    Ok(Err(e)) => Some(format!("the removal of a draining Node's Search-only Replica is not recorded yet: {e}")),
+                    Err(e) => Some(format!("the removal's report did not run: {e}")),
                 }
             }
+        };
+        match failed {
+            None if stepped => backoff = Backoff::default(),
+            None => {}
+            Some(why) if backoff.failed() => {
+                tracing::warn!(%shard, why, "the Replication group's Membership is not brought to its Catalog's yet");
+            }
+            Some(_) => {}
         }
     }
 }
@@ -1637,6 +1694,29 @@ pub(crate) fn get_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step that keeps failing waits twice as long after each failure, up to [`RETRY_CAP`],
+    /// and is warned of at its first failure only, within [`WARN_EVERY`]; it is due again only
+    /// once its wait is over.
+    #[test]
+    fn a_step_that_keeps_failing_waits_longer_each_time_and_is_warned_of_once() {
+        let mut backoff = Backoff::default();
+        assert!(backoff.due());
+        let (mut waits, mut warned) = (Vec::new(), Vec::new());
+        for _ in 0..8 {
+            warned.push(backoff.failed());
+            waits.push(backoff.wait().as_millis());
+        }
+        assert_eq!(
+            waits,
+            [500, 1_000, 2_000, 4_000, 8_000, 15_000, 15_000, 15_000]
+        );
+        assert_eq!(
+            warned,
+            [true, false, false, false, false, false, false, false]
+        );
+        assert!(!backoff.due());
+    }
 
     /// The Primary Replica brings its group's Membership to the Search-only Replicas its Catalog
     /// places one change at a time, each once the one before committed: it takes out first what

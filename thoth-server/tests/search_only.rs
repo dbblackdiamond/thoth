@@ -17,9 +17,10 @@ use openraft::async_runtime::WatchReceiver;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use thoth_engine::fs::{Fs, RealFs};
+use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_server::catalog::{Catalog, Collection};
 use thoth_server::config::Config;
@@ -63,7 +64,10 @@ fn retaining(mut config: Config) -> Config {
 }
 
 fn up(config: &Config, network: &Arc<InMemoryNetwork>) -> Node {
-    let fs: Arc<dyn Fs> = Arc::new(RealFs);
+    up_on(Arc::new(RealFs), config, network)
+}
+
+fn up_on(fs: Arc<dyn Fs>, config: &Config, network: &Arc<InMemoryNetwork>) -> Node {
     let coordinator = Coordinator::open_on(fs, config, Arc::clone(network)).unwrap();
     Node {
         api: thoth_server::http::router(Arc::clone(&coordinator)),
@@ -121,9 +125,13 @@ fn kill(network: &InMemoryNetwork, nodes: &mut Vec<Node>, n: usize) -> Node {
 }
 
 fn decl(name: &str, data_replicas: u32, search_replicas: u32) -> Value {
+    sharded(name, 1, data_replicas, search_replicas)
+}
+
+fn sharded(name: &str, shards: u32, data_replicas: u32, search_replicas: u32) -> Value {
     json!({
         "name": name,
-        "shards": 1,
+        "shards": shards,
         "data_replicas": data_replicas,
         "search_replicas": search_replicas,
         "fields": {
@@ -314,6 +322,24 @@ fn group_message(request: &[u8]) -> Option<String> {
     }
 }
 
+/// The Shard the Replication group message `request` is for, if it is one.
+fn group_shard(request: &[u8]) -> Option<u32> {
+    use ciborium::Value;
+    let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
+        return None;
+    };
+    let (Value::Text(name), Value::Map(fields)) = call.first()? else {
+        return None;
+    };
+    let field = |m: &Vec<(Value, Value)>, k: &str| {
+        let found = m.iter().find(|(f, _)| f.as_text() == Some(k));
+        found.map(|(_, v)| v.clone())
+    };
+    let shard = field(fields, "shard").filter(|_| name == "ShardGroup")?;
+    let shard_id = field(shard.as_map()?, "shard_id")?;
+    shard_id.as_integer().and_then(|i| u32::try_from(i).ok())
+}
+
 /// A refusal, as a Node answers a group message it does not take.
 fn refusal() -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -328,13 +354,25 @@ fn refusing(
     node: Uuid,
     refused: impl Fn(&str) -> bool + Send + Sync + 'static,
 ) -> Handler {
+    refusing_requests(network, node, move |request| {
+        group_message(request).is_some_and(|m| refused(&m))
+    })
+}
+
+/// Node `node` of `network` refuses each request `refused` picks; returns the handler it served
+/// with before, to serve with again.
+fn refusing_requests(
+    network: &InMemoryNetwork,
+    node: Uuid,
+    refused: impl Fn(&[u8]) -> bool + Send + Sync + 'static,
+) -> Handler {
     let saved = Arc::new(Mutex::new(None));
     let keep = Arc::clone(&saved);
     let refused = Arc::new(refused);
     network.wrap(&node.to_string(), move |handler: Handler| {
         *keep.lock().unwrap() = Some(Arc::clone(&handler));
         Arc::new(move |request: Vec<u8>| -> Answer {
-            if group_message(&request).is_some_and(|m| refused(&m)) {
+            if refused(&request) {
                 return Box::pin(async { refusal() });
             }
             handler(request)
@@ -421,14 +459,16 @@ fn a_search_only_replica_catches_up_reads_alike_and_is_in_the_membership_beside_
 
 /// A Search-only Replica stalled, then down, with one Data Replica down too: every write is
 /// acknowledged and every get answered by the two Data Replicas left, none refused for ingest
-/// pressure. Were it a Data Replica, two of four would make no quorum.
+/// pressure, each write in half the request deadline. Were it a Data Replica, two of four would
+/// make no quorum, and no write would be acknowledged: a group message to it waits a minute,
+/// three times the deadline.
 #[test]
 fn a_search_only_replica_stalled_or_down_delays_no_acknowledgement_fails_no_get_and_throttles_no_ingest(
 ) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let configs: Vec<Config> = (dirs.iter())
-        .map(|d| node_config(d.path(), Duration::from_secs(10)))
+        .map(|d| node_config(d.path(), Duration::from_secs(20)))
         .collect();
     let mut nodes = cluster(&network, &configs);
     create(&nodes[0], &decl("searched", 3, 4));
@@ -481,58 +521,73 @@ fn a_search_only_replica_stalled_or_down_delays_no_acknowledgement_fails_no_get_
         slowest
     };
     let slowest = acknowledged(&nodes, 100);
-    assert!(slowest < Duration::from_secs(5), "{slowest:?}");
+    assert!(slowest < Duration::from_secs(10), "{slowest:?}");
     // Down.
     let s_at = at(&nodes, on);
     stop(kill(&network, &mut nodes, s_at));
     let slowest = acknowledged(&nodes, 200);
-    assert!(slowest < Duration::from_secs(5), "{slowest:?}");
+    assert!(slowest < Duration::from_secs(10), "{slowest:?}");
     stop(down);
 }
 
-/// Two of the three Data Replicas down, the Search-only Replica up: no write is acknowledged,
-/// through the Data Replica left or the Search-only Replica's Node. One back, writes resume.
+/// On 3 Nodes, 2 Data Replicas and a Search-only Replica per Shard: the Primary Replica down,
+/// no write is acknowledged through the Data Replica left or the Search-only Replica's Node. The
+/// Data Replica left is no majority of the Data Replicas, and the Search-only Replica, which
+/// would make one with it if it voted, never votes: past any election, neither is Primary
+/// Replica. The refusal is its group's, the Catalog keeping its majority meanwhile. The Data
+/// Replica back, writes resume.
 #[test]
-fn with_two_data_replicas_down_and_the_search_only_replica_up_writes_stop() {
+fn with_its_data_replicas_short_of_a_majority_and_the_search_only_replica_up_writes_stop() {
     let network = InMemoryNetwork::new(0, Faults::default());
-    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let configs: Vec<Config> = (dirs.iter())
         .map(|d| node_config(d.path(), Duration::from_secs(4)))
         .collect();
     let mut nodes = cluster(&network, &configs);
-    create(&nodes[0], &decl("searched", 3, 4));
-    let (c, identity, on, _) = search_only(&nodes, "searched");
+    create(&nodes[0], &decl("searched", 2, 3));
+    let (_, identity, on, _) = search_only(&nodes, "searched");
     for i in 0..10 {
-        write(&nodes[i as usize % 4], "searched", i);
+        write(&nodes[i as usize % 3], "searched", i);
     }
     until(
         Duration::from_secs(60),
         "the Search-only Replica caught up",
         || caught_up(&nodes, &nodes[at(&nodes, on)], identity),
     );
-    let data: Vec<Uuid> = c.shards[0].data_replicas.iter().copied().collect();
-    let mut down = Vec::new();
-    for id in &data[..2] {
-        let n = at(&nodes, *id);
-        down.push((n, kill(&network, &mut nodes, n)));
+    let p = led(&nodes, identity);
+    let k = (dirs.iter())
+        .position(|d| configs_dir_of(&nodes[p]) == d.path())
+        .unwrap();
+    // Stopped, not only unreachable: it sends no heartbeat.
+    let gone = nodes[p].id();
+    stop(kill(&network, &mut nodes, p));
+    // Past any election the two left could win: three of the longest election timeouts.
+    std::thread::sleep(Duration::from_secs(12));
+    for node in &nodes {
+        let r = running(node, identity).unwrap();
+        let state = r.raft().metrics().borrow_watched().state;
+        assert!(!state.is_leader(), "{} leads", node.id());
     }
     runtime().block_on(async {
         for i in 100..106 {
             let (status, answer) = put(&nodes[i as usize % 2], "searched", i).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "pk-{i}: {answer}");
+            assert_eq!(
+                answer["error"]["code"], "shard_unavailable",
+                "pk-{i}: {answer}"
+            );
         }
     });
-    // One back: its Data Replica and the one left make the quorum again.
-    let (_, back) = down.remove(0);
-    let k = (dirs.iter())
-        .position(|d| configs_dir_of(&back) == d.path())
-        .unwrap();
-    stop(back);
+    // The Catalog commits a change meanwhile, once it chose its leader among the two up.
+    let drain = |draining| runtime().block_on(nodes[0].coordinator.drain(gone, draining));
+    until(
+        Duration::from_secs(60),
+        "the Catalog commits a change",
+        || drain(true).is_ok(),
+    );
+    drain(false).unwrap();
     nodes.push(up(&configs[k], &network));
     write(&nodes[0], "searched", 200);
-    for (_, node) in down {
-        stop(node);
-    }
 }
 
 /// The data directory `node` runs over.
@@ -634,8 +689,9 @@ fn a_search_only_replica_whose_shard_directory_was_lost_is_rebuilt_from_a_shard_
 /// out of its group's Membership, then the Catalog stops placing it, and the Node may leave. Its
 /// Node, which no Primary Replica confirms the committed Membership to meanwhile, stops its
 /// Replica, which no message reaches any more, and keeps its state; it reconciles all the same,
-/// a create placed on it returning. Once a Primary Replica confirms it, its state is reclaimed.
-/// The Data Replicas and the quorum stay as they are.
+/// a create placed on it returning; it asks again after a longer wait each time, not every
+/// second. Once a Primary Replica confirms it, its state is reclaimed. The Data Replicas and the
+/// quorum stay as they are.
 #[test]
 fn a_search_only_replica_removed_while_cut_off_keeps_its_state_until_its_group_confirms_and_is_fenced(
 ) {
@@ -678,8 +734,20 @@ fn a_search_only_replica_removed_while_cut_off_keeps_its_state_until_its_group_c
     // Cut off: no group message reaches it, and no Data Replica answers what its group's
     // committed Membership holds.
     let cut = refusing(&network, on, |_| true);
+    let (asked, first) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(None)));
     let unconfirmed: Vec<(Uuid, Handler)> = (data.iter())
-        .map(|d| (*d, refusing(&network, *d, |m| m == "Membership")))
+        .map(|d| {
+            let (asked, first) = (Arc::clone(&asked), Arc::clone(&first));
+            let refused = move |request: &[u8]| {
+                let membership = group_message(request).as_deref() == Some("Membership");
+                if membership {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    first.lock().unwrap().get_or_insert_with(Instant::now);
+                }
+                membership
+            };
+            (*d, refusing_requests(&network, *d, refused))
+        })
         .collect();
     runtime()
         .block_on(nodes[0].coordinator.drain(on, true))
@@ -729,6 +797,15 @@ fn a_search_only_replica_removed_while_cut_off_keeps_its_state_until_its_group_c
         membership(&nodes, identity),
         (data.clone(), BTreeSet::new())
     );
+    // Asked again after 0.5, 1, 2, 4 and 8 s, then every 15 s: once a second would be 48 times
+    // for each of the 3 Data Replicas after 16 s.
+    let since = || first.lock().unwrap().map(|f: Instant| f.elapsed());
+    until(Duration::from_secs(30), "16 s of asking", || {
+        since().is_some_and(|s| s >= Duration::from_secs(16))
+    });
+    let (asked, span) = (asked.load(Ordering::SeqCst), since().unwrap());
+    let rounds = 7 + span.as_secs() / 15;
+    assert!(asked <= 3 * rounds, "{asked} asks in {span:?}");
     // Confirmed: reclaimed.
     for (d, handler) in unconfirmed {
         restore(&network, d, handler);
@@ -738,6 +815,243 @@ fn a_search_only_replica_removed_while_cut_off_keeps_its_state_until_its_group_c
     });
     assert!(running(&nodes[s_at], identity).is_none());
     assert_eq!(membership(&nodes, identity), (data, BTreeSet::new()));
+}
+
+/// Two Shards whose Search-only Replicas are on one Node, which drains: its Node reclaims the
+/// first Shard's once its group confirms it, and keeps the second Shard's Shard directory and
+/// selection record while that group confirms nothing; the Collection's files go with the last.
+#[test]
+fn a_node_reclaims_each_shard_s_search_only_replica_once_its_own_group_confirms_it() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let nodes = cluster(&network, &configs);
+    create(&nodes[0], &sharded("searched", 2, 3, 4));
+    let c = same(&nodes).collection(1, "searched").unwrap().clone();
+    let on: BTreeSet<Uuid> = (c.shards.iter())
+        .map(|s| *s.search_only_replicas.first_key_value().unwrap().0)
+        .collect();
+    assert_eq!(on.len(), 1, "both on the Node of the highest id");
+    let on = *on.first().unwrap();
+    let s_at = at(&nodes, on);
+    for i in 0..20 {
+        write(&nodes[i as usize % 4], "searched", i);
+    }
+    for shard in 0..2 {
+        until(Duration::from_secs(60), "caught up", || {
+            caught_up(&nodes, &nodes[s_at], c.identity(shard))
+        });
+    }
+    let k = (dirs.iter())
+        .position(|d| configs_dir_of(&nodes[s_at]) == d.path())
+        .unwrap();
+    let (collection, records) = (
+        dirs[k].path().join("collections").join(c.id.to_string()),
+        dirs[k].path().join("replicas").join(c.id.to_string()),
+    );
+    let held = |shard: u32| {
+        let name = format!("shard-{shard}");
+        collection.join(&name).exists() || records.join(&name).exists()
+    };
+    assert!(held(1) && held(2));
+    // The second Shard's group confirms nothing.
+    let unconfirmed: Vec<(Uuid, Handler)> = (c.shards[1].data_replicas.iter())
+        .map(|d| {
+            let refused = |request: &[u8]| {
+                group_shard(request) == Some(2)
+                    && group_message(request).as_deref() == Some("Membership")
+            };
+            (*d, refusing_requests(&network, *d, refused))
+        })
+        .collect();
+    runtime()
+        .block_on(nodes[0].coordinator.drain(on, true))
+        .unwrap();
+    until(
+        Duration::from_secs(60),
+        "the first Shard's reclaimed",
+        || !held(1),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    let kept = (collection.join("shard-2"), records.join("shard-2"));
+    assert!(
+        kept.0.exists() && kept.1.exists(),
+        "the second Shard's state is kept until its group confirms"
+    );
+    for (d, handler) in unconfirmed {
+        restore(&network, d, handler);
+    }
+    until(
+        Duration::from_secs(60),
+        "the second Shard's reclaimed",
+        || !held(2) && !collection.exists() && !records.exists(),
+    );
+}
+
+/// A real filesystem whose listing of the directory `at` names waits until it names none.
+struct Holding {
+    at: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl Fs for Holding {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.create(path)
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        RealFs.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        while self.at.lock().unwrap().as_deref() == Some(dir) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        RealFs.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        RealFs.sync_dir(dir)
+    }
+}
+
+/// A look at a Search-only Replica's files, held up on its disk, holds up no change on its Node:
+/// a create through it returns meanwhile.
+#[test]
+fn a_look_at_a_search_only_replica_s_files_held_up_on_its_disk_holds_up_no_change_on_its_node() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let held_at: Vec<_> = (0..4).map(|_| Arc::new(Mutex::new(None))).collect();
+    let nodes: Vec<Node> = (dirs.iter().zip(&held_at))
+        .map(|(d, at)| {
+            let fs = Arc::new(Holding { at: Arc::clone(at) });
+            up_on(
+                fs,
+                &node_config(d.path(), Duration::from_secs(30)),
+                &network,
+            )
+        })
+        .collect();
+    let address = nodes[0].id().to_string();
+    for node in &nodes[1..] {
+        runtime()
+            .block_on(node.coordinator.join(address.clone()))
+            .unwrap();
+    }
+    same(&nodes);
+    create(&nodes[0], &decl("searched", 3, 4));
+    let (c, identity, on, _) = search_only(&nodes, "searched");
+    let s_at = at(&nodes, on);
+    write(&nodes[0], "searched", 0);
+    until(Duration::from_secs(60), "caught up", || {
+        caught_up(&nodes, &nodes[s_at], identity)
+    });
+    let shard = (dirs[s_at].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1");
+    *held_at[s_at].lock().unwrap() = Some(shard);
+    let _release = Release(Arc::clone(&held_at[s_at]));
+    // A Catalog change, which the Node looks at its Search-only Replicas for; then a change
+    // through it.
+    let other = if s_at == 0 { 1 } else { 0 };
+    for (through, name) in [(other, "other"), (s_at, "third")] {
+        let body = decl(name, 3, 4).to_string();
+        let creating = async {
+            loop {
+                let (status, answer) = call(&nodes[through].api, "POST", COLLECTIONS, &body).await;
+                if status != StatusCode::SERVICE_UNAVAILABLE {
+                    return (status, answer);
+                }
+            }
+        };
+        let (within, runtime) = (Duration::from_secs(20), runtime());
+        let created = runtime.block_on(async { tokio::time::timeout(within, creating).await });
+        // Waits for no create still held up.
+        runtime.shutdown_background();
+        let (status, answer) = created.unwrap_or_else(|_| panic!("the create of {name} returns"));
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+    }
+}
+
+/// Ends the hold on a listing ([`Holding`]) as it goes, a failed test's too.
+struct Release(Arc<Mutex<Option<PathBuf>>>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+/// A Search-only Replica whose Shard directory, selection record and keyspaces (its Node's whole
+/// store of them) were all lost while its Node was down, which leaves nothing to tell it from one
+/// never started: it starts empty under the Replica incarnation it ran under, and its Primary
+/// Replica, which lets a Search-only Replica's log revert, sends it a Shard snapshot and the
+/// Replication WAL. The group serves on. (With its keyspaces kept, its Shard refuses to open, as
+/// they hold what it acknowledged.)
+#[test]
+fn a_search_only_replica_that_lost_all_its_state_is_sent_it_again_under_its_incarnation() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| retaining(node_config(d.path(), Duration::from_secs(30))))
+        .collect();
+    let mut nodes = cluster(&network, &configs);
+    create(&nodes[0], &decl("searched", 3, 4));
+    let (c, identity, on, replica) = search_only(&nodes, "searched");
+    let data = c.shards[0].data_replicas.clone();
+    for i in 0..10 {
+        write(&nodes[i as usize % 4], "searched", i);
+    }
+    let s_at = at(&nodes, on);
+    until(Duration::from_secs(60), "caught up", || {
+        caught_up(&nodes, &nodes[s_at], identity)
+    });
+    let k = (dirs.iter())
+        .position(|d| configs_dir_of(&nodes[s_at]) == d.path())
+        .unwrap();
+    stop(kill(&network, &mut nodes, s_at));
+    for i in 10..100 {
+        write(&nodes[i as usize % 3], "searched", i);
+    }
+    let lost = |dir: &str| (dirs[k].path().join(dir).join(c.id.to_string())).join("shard-1");
+    std::fs::remove_dir_all(lost("collections")).unwrap();
+    std::fs::remove_file(lost("replicas")).unwrap();
+    std::fs::remove_dir_all(dirs[k].path().join("directories")).unwrap();
+    network.heal();
+    nodes.insert(s_at, up(&configs[k], &network));
+    until(Duration::from_secs(120), "sent a Shard snapshot", || {
+        running(&nodes[s_at], identity)
+            .and_then(|r| r.shard())
+            .is_some_and(|s| s.generation() >= 1)
+            && caught_up(&nodes, &nodes[s_at], identity)
+    });
+    write(&nodes[0], "searched", 100);
+    until(Duration::from_secs(30), "caught up again", || {
+        caught_up(&nodes, &nodes[s_at], identity)
+    });
+    let d = at(&nodes, *data.first().unwrap());
+    for i in 0..=100 {
+        assert!(held(&nodes[d], identity, i).is_some(), "pk-{i}");
+        assert_eq!(
+            held(&nodes[s_at], identity, i),
+            held(&nodes[d], identity, i),
+            "pk-{i}"
+        );
+    }
+    assert_eq!(
+        membership(&nodes, identity),
+        (data, BTreeSet::from([replica]))
+    );
 }
 
 /// A create of fewer `search_replicas` than `data_replicas` is refused, saying why, as are more

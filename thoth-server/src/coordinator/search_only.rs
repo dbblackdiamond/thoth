@@ -1,17 +1,17 @@
 //! The Search-only Replicas of this Node (replication design section 9; thoth-ng-5eyq.10): each
 //! opens as the reconcile opens any Replica of a replicated Shard, under its Replica incarnation,
 //! and its group's Primary Replica adds it (`groups::keep_membership`). What waits here waits on
-//! a thread of its own, never on the reconcile or under `changes`: the rebuild of one whose state
-//! is lost, which waits on the Catalog's majority, and the reclaim of one the Catalog no longer
-//! places, which waits for its group's committed Membership to no longer hold it (INVARIANTS.md
-//! RS8).
+//! a thread of its own, never on the reconcile or under `changes`: the look at their files, the
+//! rebuild of one whose state is lost, which waits on the Catalog's majority, and the reclaim of
+//! one the Catalog no longer places, which waits for its group's committed Membership to no
+//! longer hold it (INVARIANTS.md RS8). A step that fails is tried again on the same thread, each
+//! time after a longer wait ([`Backoff`]).
 use super::dropping::remove_tree;
 use super::*;
 use crate::catalog::ShardRange;
+use crate::groups::Backoff;
+use std::sync::mpsc::sync_channel;
 use std::sync::Weak;
-
-/// How long a rebuild or a reclaim waits before it tries a step that failed again.
-const RETRY: Duration = Duration::from_secs(1);
 
 /// What a Node does for one of its Replicas of a replicated Shard ([`Coordinator::search_only`]).
 #[derive(Clone, Copy)]
@@ -34,12 +34,38 @@ impl Drop for Claim {
 }
 
 impl Coordinator {
-    /// One look, from the reconcile: starts, on a thread of its own, the rebuild of each
-    /// Search-only Replica placed here that lost its state ([`Self::rebuild`]), and the reclaim of
-    /// each Replica of an active replicated Shard no longer placed here whose state remains
-    /// ([`Self::reclaim`]): a Search-only Replica removed as its Node drains. One task at a time
-    /// per Shard, claimed in `search_only`.
+    /// From the reconcile, under `changes`: wakes the thread that looks at this Node's
+    /// Search-only Replicas ([`Self::look_at_search_only`]), started at the first call. Waits on
+    /// nothing: a look reads disks.
     pub(super) fn search_only_upkeep(self: &Arc<Self>) {
+        let mut wake = lock(&self.search_only_wake);
+        let wake = wake.get_or_insert_with(|| {
+            let (wake, woken) = sync_channel(1);
+            let this = Arc::downgrade(self);
+            // Ends once the Coordinator, which holds `wake`, is dropped.
+            let looks = move || {
+                while woken.recv().is_ok() {
+                    match this.upgrade().filter(|t| t.stopping().is_none()) {
+                        Some(this) => this.look_at_search_only(),
+                        None => return,
+                    }
+                }
+            };
+            let thread = std::thread::Builder::new().name("thoth-search-only".into());
+            thread
+                .spawn(looks)
+                .expect("a thread for the Search-only Replicas");
+            wake
+        });
+        let _ = wake.try_send(());
+    }
+
+    /// One look: starts, on a thread of its own, the rebuild of each Search-only Replica placed
+    /// here that lost its state ([`Self::rebuild`]), and the reclaim of each Replica of an active
+    /// replicated Shard no longer placed here whose state remains ([`Self::reclaim`]): a
+    /// Search-only Replica removed as its Node drains. One task at a time per Shard, claimed in
+    /// `search_only`.
+    fn look_at_search_only(self: &Arc<Self>) {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
         let active = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active);
         for c in active {
@@ -90,6 +116,7 @@ impl Coordinator {
     /// first: a cut after the removal finds no Replica to open under the incarnation lost, which
     /// its group holds entries for. One whose Shard is no longer placed here is left.
     fn rebuild(this: &Weak<Self>, identity: ShardIdentity) {
+        let mut backoff = Backoff::default();
         loop {
             let Some(this) = this.upgrade().filter(|t| t.stopping().is_none()) else {
                 return;
@@ -114,12 +141,15 @@ impl Coordinator {
                     break;
                 }
                 Err(e) => {
-                    tracing::warn!(collection = %c.name, collection_id = %c.id, shard, error = %e, "a Search-only Replica here lost its state, and its rebuild is not recorded yet");
+                    if backoff.failed() {
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, shard, error = %e, "a Search-only Replica here lost its state, and its rebuild is not recorded yet");
+                    }
                 }
             }
             drop(this);
-            std::thread::sleep(RETRY);
+            std::thread::sleep(backoff.wait());
         }
+        let mut backoff = Backoff::default();
         loop {
             let Some(this) = this.upgrade().filter(|t| t.stopping().is_none()) else {
                 return;
@@ -146,11 +176,13 @@ impl Coordinator {
                     return;
                 }
                 Err(cause) => {
-                    tracing::error!(collection = %c.name, collection_id = %c.id, shard = identity.shard_id, cause, "what a Search-only Replica here left of its lost state is not removed yet");
+                    if backoff.failed() {
+                        tracing::error!(collection = %c.name, collection_id = %c.id, shard = identity.shard_id, cause, "what a Search-only Replica here left of its lost state is not removed yet");
+                    }
                 }
             }
             drop(this);
-            std::thread::sleep(RETRY);
+            std::thread::sleep(backoff.wait());
         }
     }
 
@@ -183,13 +215,14 @@ impl Coordinator {
             drop(hosts);
             this.groups.stop(identity);
             for shard in leaving {
+                // Fails only as the Server stops, which ends this task too.
                 if let Err(cause) = this.close_shard(shard) {
                     tracing::warn!(shard = %identity.label(), cause, "a Replica no longer placed here did not close");
                     return;
                 }
             }
         }
-        let mut asked = 0u64;
+        let mut backoff = Backoff::default();
         loop {
             let Some(this) = this.upgrade().filter(|t| t.stopping().is_none()) else {
                 return;
@@ -216,15 +249,14 @@ impl Coordinator {
                     tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, "the state of a Replica no longer placed here, out of its group's committed Membership, is reclaimed");
                     return;
                 }
-                // Logged at the first try, then once a minute.
-                Err(why) if asked.is_multiple_of(60) => {
-                    tracing::warn!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, why, "the state of a Replica no longer placed here is kept until its group's committed Membership confirms it no longer holds it");
+                Err(why) => {
+                    if backoff.failed() {
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, why, "the state of a Replica no longer placed here is kept until its group's committed Membership confirms it no longer holds it");
+                    }
                 }
-                Err(_) => {}
             }
-            asked += 1;
             drop(this);
-            std::thread::sleep(RETRY);
+            std::thread::sleep(backoff.wait());
         }
     }
 
@@ -258,12 +290,16 @@ impl Coordinator {
     }
 
     /// Removes the files of `c` here, its field dictionary's local copy and its Replicas'
-    /// selection records, once none of its Shards is placed here.
+    /// selection records, once none of its Shards is placed here or holds state here: another
+    /// Shard's Replica no longer placed here may wait for its own group to confirm its reclaim.
     fn remove_collection_if_unplaced(&self, c: &Collection) {
-        if c.shards
-            .iter()
-            .any(|s| s.placement.contains(&self.node_id()))
-        {
+        let here = self.node_id();
+        let held = (c.shards.iter().enumerate()).any(|(at, s)| {
+            let identity = c.identity(at);
+            let placement = self.placement(c.id, s.shard_id, identity);
+            s.placement.contains(&here) || self.holds_state(c.id, identity, &placement)
+        });
+        if held {
             return;
         }
         let data = &self.server.data_dir;
