@@ -1168,7 +1168,8 @@ impl Sim {
     /// applied as committed at its start, so the Replica holds it committed by the time it is
     /// asked. An entry not committed [`COMMIT_LAG`] later was applied uncommitted; an entry whose
     /// index the Replica committed at another term was applied in place of the entry committed.
-    /// An entry the Replica purged since passes.
+    /// An entry the Replica purged since passes. A Replica that does not answer within 500 ms
+    /// (its Raft stopped, or busy) is judged by its metrics' committed index, its log unread.
     fn sample_engines(self: &Arc<Self>) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1199,11 +1200,15 @@ impl Sim {
                         let term = st.log_ids.get(index).map(|l| l.leader_id.term);
                         (term, st.local_committed().map(|c| c.index))
                     });
-                    // Its Replica stopped, or is busy: asked again at the next sample.
-                    let Ok(Ok((term, committed))) =
-                        rt.block_on(async { tokio::time::timeout(ms(500), state).await })
-                    else {
-                        continue;
+                    let asked = rt.block_on(async { tokio::time::timeout(ms(500), state).await });
+                    // Its Replica stopped, or is busy: what its metrics last said it committed,
+                    // its log unread.
+                    let (term, committed) = match asked {
+                        Ok(Ok(asked)) => asked,
+                        _ => {
+                            let m = replica.raft().metrics().borrow_watched().clone();
+                            (None, m.local_committed.map(|l| l.index))
+                        }
                     };
                     let entry = entries[0];
                     let what = format!(
