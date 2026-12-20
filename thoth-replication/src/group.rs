@@ -1425,8 +1425,13 @@ pub(crate) async fn on_disk<T: Send + 'static>(
     if blocking {
         return f();
     }
-    let ran = tokio::task::spawn_blocking(f).await;
-    ran.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    match tokio::task::spawn_blocking(f).await {
+        Ok(ran) => ran,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // Cancelled, `f` never run, only as the runtime shuts down: its tasks go with it, this one
+        // too, where it panicked as a Node stopped while a Replica waited on a disk.
+        Err(_) => std::future::pending().await,
+    }
 }
 
 /// What the Replication WAL gives a reopened Shard (`Shard::recovered`).
@@ -1778,5 +1783,22 @@ mod tests {
         assert_eq!(elsewhere(2, Some(2)), None);
         assert_eq!(elsewhere(2, Some(3)), Some(3));
         assert_eq!(elsewhere(2, None), None);
+    }
+
+    /// A wait on a disk that its runtime, shutting down, cancels goes with the runtime's other
+    /// tasks: it never panics, as it did as a Node stopped while a Replica waited on a disk.
+    #[test]
+    fn a_wait_on_a_disk_cancelled_as_its_runtime_shuts_down_does_not_panic() {
+        use std::future::Future;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("a runtime");
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let _entered = handle.enter();
+        let mut waiting = std::pin::pin!(super::on_disk(false, || ()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
     }
 }
