@@ -89,6 +89,13 @@ const SETTLE_WITHIN: Duration = Duration::from_secs(120);
 /// A Replica's Engine at an entry its Replica's openraft does not report committed this long
 /// after: past the lag of openraft's metrics behind its state machine.
 const COMMIT_LAG: Duration = Duration::from_secs(2);
+/// The least part of a run's writes acknowledged, and of its gets answered: the 100-seed run's
+/// least was some 75% of writes, 80% of gets.
+const MIN_ANSWERED: f64 = 0.5;
+/// The least part of a Shard's gets answered, once it took [`MIN_SHARD_GETS`]: the 100-seed
+/// run's least was 46% (6 of 13).
+const MIN_SHARD_ANSWERED: f64 = 0.2;
+const MIN_SHARD_GETS: usize = 10;
 /// A step naming a Shard's Primary Replica waits this long for one to be known.
 const PRIMARY_WITHIN: Duration = Duration::from_secs(5);
 /// A whole seed's run, on a loaded machine: its steps, two drops and creates at their bounds,
@@ -546,6 +553,8 @@ struct Get {
     client: usize,
     coll: usize,
     epoch: u32,
+    /// The position of its key's Shard.
+    shard: usize,
     key: String,
     node: usize,
     sent: Duration,
@@ -968,6 +977,8 @@ impl Sim {
         node: usize,
     ) -> Read {
         let path = format!("{COLLECTIONS}/{}/documents/{key}", NAMES[coll]);
+        // The caller's operation holds the incarnation: it is not dropped meanwhile.
+        let shard = lock(&self.held)[coll].collection.shard_of(key.as_bytes());
         let (sent, cut_off) = (self.at(), self.cut_off(node));
         let read = match self.call(rt, node, ("GET", &path, &[], "")) {
             Ok((StatusCode::OK, got)) => Read::Doc {
@@ -977,9 +988,16 @@ impl Sim {
             },
             Ok((StatusCode::NOT_FOUND, refused)) => {
                 let message = refused["error"]["message"].as_str().unwrap_or_default();
-                match message.starts_with("no document") {
-                    true => Read::Absent,
-                    false => Read::Failed(message.to_owned()),
+                if message.starts_with("no document") {
+                    Read::Absent
+                } else {
+                    // Only a Node yet to apply the incarnation's create may not know it.
+                    if !message.starts_with("no Collection") {
+                        self.violation(format!(
+                            "a get of {path} through n{node} answered 404: {message}"
+                        ));
+                    }
+                    Read::Failed(message.to_owned())
                 }
             }
             Ok((
@@ -1006,6 +1024,7 @@ impl Sim {
             client,
             coll,
             epoch,
+            shard,
             key: key.to_owned(),
             node,
             sent,
@@ -2019,6 +2038,8 @@ struct Report {
     losses: Vec<(&'static str, bool, Option<Duration>, Option<Duration>)>,
     /// Each kind of step: how many began, and how many did what they name.
     fired: BTreeMap<&'static str, (u64, u64)>,
+    /// The gets sent through a Node cut off, and how many it answered while still cut off.
+    cut_off: (u64, u64),
 }
 
 /// Seed `seed`'s run of `steps` steps; its Sim is in `running` while it runs, for the runner to
@@ -2104,6 +2125,49 @@ fn finish(sim: &Arc<Sim>) {
     sim.line("resolved: each Shard's Replicas checked");
     check_replicas(sim);
     check_gets(sim);
+    check_answered(sim);
+}
+
+/// Of the writes, at least [`MIN_ANSWERED`] acknowledged, and of the gets as many answered (200
+/// or 404), and of each Shard's (each Collection's Shard, over its incarnations) at least
+/// [`MIN_SHARD_ANSWERED`] once it took [`MIN_SHARD_GETS`]: a run whose clients' operations mostly
+/// fail tells little.
+fn check_answered(sim: &Arc<Sim>) {
+    let history = lock(&sim.history);
+    let part = |n: usize, of: usize| n as f64 / of.max(1) as f64;
+    let acked = history
+        .writes
+        .iter()
+        .filter(|w| w.acked().is_some())
+        .count();
+    let writes = history.writes.len();
+    let answered = |g: &&Get| !matches!(g.read, Read::Failed(_));
+    let read = history.gets.iter().filter(answered).count();
+    let gets = history.gets.len();
+    let mut few = Vec::new();
+    if part(acked, writes) < MIN_ANSWERED {
+        few.push(format!("{acked} of {writes} writes acknowledged"));
+    }
+    if part(read, gets) < MIN_ANSWERED {
+        few.push(format!("{read} of {gets} gets answered"));
+    }
+    for (coll, name) in NAMES.iter().enumerate() {
+        for at in 0..SHARDS {
+            let on = |g: &&Get| g.coll == coll && g.shard == at;
+            let gets = history.gets.iter().filter(on).count();
+            let read = history.gets.iter().filter(on).filter(answered).count();
+            if gets >= MIN_SHARD_GETS && part(read, gets) < MIN_SHARD_ANSWERED {
+                let shard = at + 1;
+                few.push(format!(
+                    "{read} of {gets} gets of {name}'s Shard {shard} answered"
+                ));
+            }
+        }
+    }
+    drop(history);
+    for few in few {
+        sim.violation(format!("too few operations answered: {few}"));
+    }
 }
 
 /// Every Node's Shards open, and each Collection's last incarnation compared
@@ -2516,6 +2580,7 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
         failed,
         losses,
         fired,
+        cut_off: (cut_off, cut_off_read),
     }
 }
 
@@ -2613,6 +2678,7 @@ fn a_404_is_explained_only_by_a_delete_committed_before_it_was_answered() {
         client: 1,
         coll: 0,
         epoch: 0,
+        shard: 0,
         key: "k0".into(),
         node: 0,
         sent: s(30),
@@ -2704,6 +2770,7 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
                         failed: true,
                         losses: Vec::new(),
                         fired: BTreeMap::new(),
+                        cut_off: (0, 0),
                     },
                     None => Report {
                         text: format!("seed {seed}: the run did not end within {SEED_WITHIN:?}, nor {ABORTED_WITHIN:?} after it was aborted\nreplay the plan: THOTH_CLUSTER_SIM_SEED={seed} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n"),
@@ -2711,6 +2778,7 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
                         failed: true,
                         losses: Vec::new(),
                         fired: BTreeMap::new(),
+                        cut_off: (0, 0),
                     },
                 };
                 let file = format!("{}\n{}", report.text, report.log);
@@ -2736,7 +2804,10 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
     type Times = (Vec<Duration>, Vec<Duration>, usize);
     let mut by_cause: BTreeMap<(&str, bool), Times> = BTreeMap::new();
     let mut fired: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+    let (mut cut_off, mut cut_off_read) = (0, 0);
     for (_, report) in &results {
+        cut_off += report.cut_off.0;
+        cut_off_read += report.cut_off.1;
         for (kind, (began, did)) in &report.fired {
             let (b, d) = fired.entry(kind).or_default();
             (*b, *d) = (*b + began, *d + did);
@@ -2752,6 +2823,13 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
         "  steps that did what they name, of those begun: {}\n",
         fired_text(&fired)
     );
+    // A Node cut off answers no get by design: its own Replica's Read barrier needs the others'
+    // answers (RT3), and a get it routes to another Node's Primary Replica does not reach it.
+    // Any it answers is checked as any other.
+    summary += &match cut_off_read {
+        0 => format!("  {cut_off} gets through a Node cut off, none answered while it was, as designed: its Read barrier, or its call to the Primary Replica, needs the other Nodes\n"),
+        read => format!("  {cut_off} gets through a Node cut off, {read} answered while it was, each checked as any other\n"),
+    };
     for ((cause, alone), (wrote, read, lost)) in by_cause {
         let alone = if alone { "alone" } else { "with other steps" };
         summary += &format!(
