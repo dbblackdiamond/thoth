@@ -129,6 +129,7 @@ const BEHIND_WITHIN: Duration = Duration::from_secs(60);
 const BEHIND_HOLD: Duration = Duration::from_secs(20);
 /// A Replica put behind the purge, brought back, installs a Shard snapshot within: logged, not
 /// a violation (a Replica that never catches up fails the end's comparison).
+// shortcut: counted, not a violation, while FaultFs serializes I/O; lift with thoth-ng-5eyq.42.
 const INSTALL_WITHIN: Duration = Duration::from_secs(60);
 /// The steps counted: of the Replicas a step put behind the purge, those that installed a Shard
 /// snapshot within [`INSTALL_WITHIN`].
@@ -1811,10 +1812,10 @@ impl Sim {
 
     /// Step `i`: of Shard `s`'s two Data Replicas not its Primary Replica, the `pick`th, on Node
     /// `d`, kept away by `away`, while the step writes to the Shard until the third Replica, not
-    /// the Primary Replica then, purged its Replication WAL past the last entry the Replica on
-    /// `d` held, within [`BEHIND_WITHIN`]; the role of Primary Replica then handed to that third
-    /// Replica, as openraft's Primary Replica purges nothing a Replica it replicates to may still
-    /// be sent; then Node `d` brought back. Its Replica is behind the retained Replication WAL
+    /// the Primary Replica then, purged its Replication WAL past the last entry any Replica held
+    /// once the one on `d` was away, within [`BEHIND_WITHIN`]; the role of Primary Replica then
+    /// handed to that third Replica, as openraft's Primary Replica purges nothing a Replica it
+    /// replicates to may still be sent; then Node `d` brought back. Its Replica is behind the retained Replication WAL
     /// (RS5): it is sent a Shard snapshot over the Node transport, which it installs as a new
     /// Replica generation (RS7), waited for within [`INSTALL_WITHIN`]. The step's writes are a
     /// client's, and checked as any other: through the install, none acknowledged is lost, and
@@ -1886,8 +1887,20 @@ impl Sim {
                         cuts.push(cut);
                     }
                 }
+                // A message sent before the cut lands within the longest delay a step draws.
+                std::thread::sleep(ms(250));
             }
         }
+        // What the Replica on `d` holds, past what it held as the step began: it took entries
+        // until it was away (a planned stop's take a second), none the others did not hold then.
+        let last = |n: usize| {
+            let r = self.replica_on(n, identity);
+            r.and_then(|r| r.raft().metrics().borrow_watched().last_log_index)
+        };
+        let held = [p, q].into_iter().filter_map(last).fold(held, u64::max);
+        self.line(format!(
+            "step {i}: n{d}'s Replica away, through entry {held} at most"
+        ));
         // Writes to the Shard until the Replica neither kept away nor the Primary Replica purged
         // past it.
         let rt = client_runtime();
