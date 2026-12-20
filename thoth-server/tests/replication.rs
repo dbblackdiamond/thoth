@@ -2928,6 +2928,20 @@ fn catalog_message(request: &[u8]) -> Option<String> {
     (name != "ShardGroup").then(|| name.to_owned())
 }
 
+/// The Node a Catalog change comes from, if `request` is one (`Message::Change`).
+fn change_from(request: &[u8]) -> Option<u128> {
+    let Ok(ciborium::Value::Map(message)) = ciborium::from_reader(request) else {
+        return None;
+    };
+    let (name, change) = message.first()?;
+    if name.as_text()? != "Change" {
+        return None;
+    }
+    let mut fields = change.as_map()?.iter();
+    let (_, from) = fields.find(|(field, _)| field.as_text() == Some("from"))?;
+    from.deserialized().ok()
+}
+
 /// A drop sent again through a Node whose Catalog has not applied the first yet, as a client
 /// sends it once the first went unanswered, is refused by the Catalog the Leader holds: it
 /// answers 404 as the name is no longer active, as on a Node that applied the first drop.
@@ -2951,10 +2965,12 @@ fn a_drop_sent_again_through_a_node_yet_to_apply_the_first_answers_not_found() {
             }
         })
     });
-    let released = Arc::clone(&held);
+    // Released by the third Node's change alone: the second Node reports its Shards dropped
+    // (`Change::Dropped`) as soon as it applied the drop, maybe before the drop's answer.
+    let (released, third_id) = (Arc::clone(&held), nodes[2].id().as_u128());
     let first = wrap(&network, nodes[0].id(), move |handler| {
         Arc::new(move |request: Vec<u8>| {
-            if catalog_message(&request).as_deref() == Some("Change") {
+            if change_from(&request) == Some(third_id) {
                 released.store(false, Ordering::SeqCst);
             }
             handler(request)
