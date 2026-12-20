@@ -1266,8 +1266,9 @@ impl Sim {
 
     /// Probe `k`: a write, then a get, of a key of Shard `at` of incarnation `epoch` of
     /// Collection `coll`, through any Node but `lost`, until each is answered. Once the write is
-    /// acknowledged, a get of the key through `lost` too while it is still cut off: a former
-    /// Primary Replica's get must read the write it did not see, or be refused.
+    /// acknowledged, a get of the key through `lost` too while it is still cut off, by a client
+    /// of its own on a thread of its own so as not to delay the probe's get: a former Primary
+    /// Replica's get must read the write it did not see, or be refused.
     fn probe(self: &Arc<Self>, k: usize, (coll, epoch, at): (usize, u32, usize), lost: usize) {
         let mut rng = Rng::new(stream(self.seed, 1_000 + k as u64));
         let rt = client_runtime();
@@ -1278,6 +1279,7 @@ impl Sim {
         };
         let mut key = None;
         let (mut wrote, mut n) = (false, 0);
+        let mut through_lost = None;
         while !self.stop.load(Ordering::SeqCst) {
             let Some((c, e, collection)) = self.begin_op(coll, true) else {
                 break;
@@ -1329,15 +1331,22 @@ impl Sim {
                 drop(losses);
                 wrote = true;
                 if cause == "cut off" && self.cut_off(lost) {
-                    if let Some((c, e, _)) = self.begin_op(coll, true) {
-                        if (c, e) == (coll, epoch) {
-                            self.get(&rt, client, (coll, epoch), key, lost);
+                    let (sim, key) = (Arc::clone(self), key.clone());
+                    through_lost = Some(std::thread::spawn(move || {
+                        if let Some((c, e, _)) = sim.begin_op(coll, true) {
+                            if (c, e) == (coll, epoch) {
+                                let rt = client_runtime();
+                                sim.get(&rt, 2_000 + k, (coll, epoch), &key, lost);
+                            }
+                            sim.end_op(c);
                         }
-                        self.end_op(c);
-                    }
+                    }));
                 }
             }
             std::thread::sleep(ms(20));
+        }
+        if let Some(get) = through_lost {
+            get.join().expect("a get through a Node cut off");
         }
     }
 
