@@ -1969,10 +1969,10 @@ fn seeded_runs_keep_every_acknowledged_write_and_every_replica_alike() {
 #[test]
 fn a_seed_run_twice_makes_the_same_schedule() {
     let limit = Duration::from_secs(600);
-    // Seed 11 draws every kind of step since the simulation purges at openraft's cadence
-    // (thoth-ng-5eyq.8).
-    let first = run_seed(11, 150, limit).unwrap_or_else(|e| panic!("{e}"));
-    let again = run_seed(11, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    // Seed 56 draws every kind of step since an install over a Replica's state can be cut inside
+    // the removal of the generation switched from (thoth-ng-5eyq.9).
+    let first = run_seed(56, 150, limit).unwrap_or_else(|e| panic!("{e}"));
+    let again = run_seed(56, 150, limit).unwrap_or_else(|e| panic!("{e}"));
     for kind in [
         "restart:",
         "power cut:",

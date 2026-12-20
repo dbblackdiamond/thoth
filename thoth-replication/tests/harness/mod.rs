@@ -1149,13 +1149,24 @@ impl Group {
 
     /// [`Self::power_cut`], losing `lost` of its Engine's directories.
     pub async fn power_cut_losing(&mut self, id: NodeId, lost: Lost) -> Result<(), String> {
-        let ops = identity(self.group).keyspace_name("ops");
+        let (ops, clock) = (identity(self.group).keyspace_name("ops"), self.clock(id));
         let member = &self.members[&id];
         member
             .power
             .as_ref()
             .expect("on a disk that loses power")
             .recover();
+        // The Operation directory of the Replica generation its selection record names (RS7),
+        // read as the power left it.
+        let placement = Placement {
+            fs: Arc::new(RealFs),
+            ..member.placement(identity(self.group), clock)
+        };
+        let ops = match placement.selected().unwrap().unwrap_or(0) {
+            0 => ops,
+            g => format!("{ops}.g{g}"),
+        };
+        drop(placement);
         if member.replica.is_some() {
             self.stop_member(id).await;
         }

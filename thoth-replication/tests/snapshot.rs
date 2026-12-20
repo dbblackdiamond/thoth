@@ -1282,3 +1282,38 @@ fn measure_a_shard_snapshot_of_a_gigabyte() {
         assert_eq!(read(&g, 4, &sample), read(&g, p, &sample));
     });
 }
+
+/// A Data Replica serving Replica generation 1, installed after an install cut off inside its
+/// import, that loses its directories, then its Operation directory twice: each loss empties
+/// generation 1's Operation directory, the one its selection record names, and it reopens on
+/// generation 1 alone, reading as its group does. Aborts in fjall's recovery with the harness
+/// creating generation 0's Operation keyspace in a Database of its own, which the reopen removes.
+#[test]
+fn a_data_replica_on_a_later_generation_losing_its_operation_directory_loses_that_generation_s() {
+    run(async {
+        let setup = Setup {
+            power: true,
+            ..Setup::paused(77)
+        };
+        let (mut g, d, q, acked) = behind_the_purge(setup).await;
+        g.net.plan_transfers([Transfer::Held(0)]);
+        g.start_member(d).await;
+        until_held(&g).await;
+        let power = Arc::clone(g.members[&d].power.as_ref().unwrap());
+        power.arm_crash_point("import.files_synced");
+        g.net.release();
+        while !power.crashed() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        g.power_cut(d, false).await.unwrap();
+        g.net.release();
+        until_serving(&g, d, 1).await;
+        g.power_cut_losing(d, Lost::Directories).await.unwrap();
+        for _ in 0..2 {
+            g.power_cut_losing(d, Lost::OperationEntries).await.unwrap();
+            assert_eq!(g.generations(d), (Some(1), BTreeSet::from([1]), Some(1)));
+        }
+        g.wait_all_applied(q).await;
+        assert_eq!(read(&g, d, &keys(&acked)), read(&g, q, &keys(&acked)));
+    });
+}
