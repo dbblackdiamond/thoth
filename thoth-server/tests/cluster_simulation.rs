@@ -86,8 +86,9 @@ const SETTLE_WITHIN: Duration = Duration::from_secs(120);
 /// A Replica's Engine at an entry its Replica's openraft does not report committed this long
 /// after: past the lag of openraft's metrics behind its state machine.
 const COMMIT_LAG: Duration = Duration::from_secs(2);
-/// A whole seed's run, on a loaded machine.
-const SEED_WITHIN: Duration = Duration::from_secs(30 * 60);
+/// A whole seed's run, on a loaded machine: its steps, two drops and creates at their bounds,
+/// and the end's settling and checks.
+const SEED_WITHIN: Duration = Duration::from_secs(15 * 60);
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -590,7 +591,7 @@ struct Sim {
     /// How many steps cut each direction between two Nodes.
     cuts: Mutex<HashMap<(usize, usize), u32>>,
     /// The gets sent through a Node cut off from every other, and how many it answered (200 or
-    /// 404), each checked as any other.
+    /// 404) while still cut off, each checked as any other.
     cut_off_gets: (AtomicU64, AtomicU64),
     held: Mutex<Vec<Held>>,
     drained: Condvar,
@@ -913,7 +914,7 @@ impl Sim {
         };
         if cut_off {
             self.cut_off_gets.0.fetch_add(1, Ordering::SeqCst);
-            if !matches!(read, Read::Failed(_)) {
+            if !matches!(read, Read::Failed(_)) && self.cut_off(node) {
                 self.cut_off_gets.1.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -2197,7 +2198,7 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
         cut_off.1.load(Ordering::SeqCst),
     );
     let mut text = format!(
-        "seed {}: {writes} writes ({acked} acknowledged), {gets} gets ({read} answered; {cut_off} through a Node cut off, {cut_off_read} of them answered), {} Primary Replicas lost, {compacted} compaction runs, {} violations\n",
+        "seed {}: {writes} writes ({acked} acknowledged), {gets} gets ({read} answered; {cut_off} through a Node cut off, {cut_off_read} answered while it was), {} Primary Replicas lost, {compacted} compaction runs, {} violations\n",
         sim.seed,
         losses.len(),
         violations.len()
