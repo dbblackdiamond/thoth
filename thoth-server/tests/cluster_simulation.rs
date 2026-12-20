@@ -1435,11 +1435,22 @@ impl Sim {
                 break;
             }
             // Paused or dropped: a loss during the drop of the incarnation.
+            let unanswered = || {
+                let (label, what) = (
+                    self.label(coll, epoch, at),
+                    if wrote { "get" } else { "write" },
+                );
+                self.line(format!(
+                    "probe {k} ends without its {what}: {label} is being dropped"
+                ));
+            };
             let Some((c, e, collection)) = self.begin_op(coll, true) else {
+                unanswered();
                 break;
             };
             if e != epoch || c != coll {
                 self.end_op(c);
+                unanswered();
                 break;
             }
             let key = key.get_or_insert_with(|| {
