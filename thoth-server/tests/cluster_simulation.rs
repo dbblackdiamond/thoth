@@ -1832,7 +1832,10 @@ impl Sim {
                     }
                 }
             }
-            if began.elapsed() > CATALOG_WITHIN || self.aborted() {
+            if self.aborted() {
+                return None;
+            }
+            if began.elapsed() > CATALOG_WITHIN {
                 self.fatal(format!(
                     "step {i}: {method} {path} was not answered within {CATALOG_WITHIN:?}"
                 ));
@@ -1906,7 +1909,10 @@ impl Sim {
                     _ => {}
                 }
             }
-            if began.elapsed() > CATALOG_WITHIN || self.aborted() {
+            if self.aborted() {
+                return false;
+            }
+            if began.elapsed() > CATALOG_WITHIN {
                 self.fatal(format!(
                     "a write sent again under its Op id was not answered within {CATALOG_WITHIN:?}: {}",
                     w.describe()
