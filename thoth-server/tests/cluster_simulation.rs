@@ -1413,10 +1413,31 @@ impl Sim {
             inner: Arc::clone(&fault) as Arc<dyn Fs>,
             holds: Arc::clone(&holds),
         });
-        let (config, network) = (self.configs[n].clone(), Arc::clone(&self.network));
-        let opened = within(OPEN_WITHIN, move || {
-            Coordinator::open_on(fs, &config, network).map_err(|e| e.to_string())
-        });
+        // shortcut: a crash drops the Node's Coordinator in this process, its threads ending on
+        // their own, and one may still hold the fjall Database, and its lock, when the Node starts
+        // again (a killed process's lock goes with it): an open refused so is tried again, until
+        // the Node has been down STOP_WITHIN, a Database held longer failing the run. Kill so once
+        // a Node runs in a process of its own (thoth-ng-5eyq.26).
+        let mut tries = 0;
+        let opened = loop {
+            tries += 1;
+            let (fs, config) = (Arc::clone(&fs), self.configs[n].clone());
+            let network = Arc::clone(&self.network);
+            let opened = within(OPEN_WITHIN, move || {
+                Coordinator::open_on(fs, &config, network).map_err(|e| e.to_string())
+            });
+            match opened {
+                Some(Err(why)) if why.ends_with("Locked") && began.elapsed() < STOP_WITHIN => {
+                    std::thread::sleep(ms(100));
+                }
+                opened => break opened,
+            }
+        };
+        if tries > 1 {
+            self.line(format!(
+                "n{n}'s Database was still held as it started: open tried {tries} times"
+            ));
+        }
         let coordinator = match opened {
             None => {
                 self.fatal(format!("n{n} did not start within {OPEN_WITHIN:?}"));
@@ -1676,8 +1697,15 @@ impl Sim {
         }
     }
 
-    /// Step `i`, `down` of `target`, held `hold`, its Node started again at `until`.
-    fn down_step(self: &Arc<Self>, i: usize, down: Down, target: Target, until: Instant) {
+    /// Step `i`, `down` of `target`, its Node started again at `until`, or `hold` after it went
+    /// down if the step began late (it waits for every other Node to be up).
+    fn down_step(
+        self: &Arc<Self>,
+        i: usize,
+        down: Down,
+        target: Target,
+        (until, hold): (Instant, Duration),
+    ) {
         let n = match target {
             Target::Node(n) => n,
             Target::PrimaryOf(s) => {
@@ -1712,6 +1740,7 @@ impl Sim {
             Down::Planned => "planned stop",
         };
         self.lost(n, cause);
+        let until = until.max(Instant::now() + hold);
         if !self.take_down(n, down) {
             return;
         }
@@ -2401,7 +2430,10 @@ fn execute(sim: &Arc<Sim>, plan: &[Planned]) -> Vec<JoinHandle<()>> {
                 undo.insert(i, sim.begin(i, &step));
             }
             Step::Down(down, target) => {
-                workers.push(worker(s, move |s| s.down_step(i, down, target, until)));
+                let hold = p.hold;
+                workers.push(worker(s, move |s| {
+                    s.down_step(i, down, target, (until, hold))
+                }));
             }
             Step::Stall(shard) => {
                 workers.push(worker(s, move |s| s.stall_step(i, shard, until)));
