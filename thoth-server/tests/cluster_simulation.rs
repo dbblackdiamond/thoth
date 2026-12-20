@@ -94,6 +94,8 @@ const PRIMARY_WITHIN: Duration = Duration::from_secs(5);
 /// A whole seed's run, on a loaded machine: its steps, two drops and creates at their bounds,
 /// and the end's settling and checks.
 const SEED_WITHIN: Duration = Duration::from_secs(15 * 60);
+/// A run aborted past its bound, its threads' own bounds at most.
+const ABORTED_WITHIN: Duration = Duration::from_secs(5 * 60);
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -1994,10 +1996,13 @@ struct Report {
     fired: BTreeMap<&'static str, (u64, u64)>,
 }
 
-fn run_seed(seed: u64, steps: usize) -> Report {
+/// Seed `seed`'s run of `steps` steps; its Sim is in `running` while it runs, for the runner to
+/// abort past its bound.
+fn run_seed(seed: u64, steps: usize, running: &Mutex<Option<Arc<Sim>>>) -> Report {
     let compactions = || global_telemetry().snapshot().counter(COMPACTION_RUNS, &[]);
     let compacted = compactions().unwrap_or(0);
     let sim = set_up(seed);
+    *lock(running) = Some(Arc::clone(&sim));
     let plan = plan(seed, steps);
     sim.line(format!("seed {seed}: {} steps planned", plan.len()));
     for (i, p) in plan.iter().enumerate() {
@@ -2045,6 +2050,7 @@ fn run_seed(seed: u64, steps: usize) -> Report {
         sim.violation(format!("the sampler {why}"));
     }
     let compacted = compactions().unwrap_or(0).saturating_sub(compacted);
+    lock(running).take();
     report(&sim, compacted)
 }
 
@@ -2509,9 +2515,34 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
                 let Some(seed) = lock(&queue).pop() else {
                     return;
                 };
-                let run = within(SEED_WITHIN, move || {
-                    std::panic::catch_unwind(|| run_seed(seed, steps))
-                });
+                let sim: Arc<Mutex<Option<Arc<Sim>>>> = Arc::default();
+                let run = {
+                    let sim = Arc::clone(&sim);
+                    std::thread::spawn(move || {
+                        let run = std::panic::AssertUnwindSafe(|| run_seed(seed, steps, &sim));
+                        std::panic::catch_unwind(run)
+                    })
+                };
+                let ended = |within: Duration| {
+                    let began = Instant::now();
+                    while !run.is_finished() && began.elapsed() < within {
+                        std::thread::sleep(ms(100));
+                    }
+                    run.is_finished()
+                };
+                // Past its bound, a run is aborted: its steps, clients and probes end, and its
+                // Nodes with them, so as not to slow the seeds after it.
+                let mut late = false;
+                if !ended(SEED_WITHIN) {
+                    late = true;
+                    if let Some(sim) = lock(&sim).as_ref() {
+                        sim.fatal(format!("the run did not end within {SEED_WITHIN:?}"));
+                    }
+                }
+                let run = match (late && !ended(ABORTED_WITHIN), run) {
+                    (false, run) => Some(run.join().expect("the run catches its panics")),
+                    (true, _) => None,
+                };
                 let report = match run {
                     Some(Ok(report)) => report,
                     Some(Err(panic)) => Report {
@@ -2525,7 +2556,7 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
                         fired: BTreeMap::new(),
                     },
                     None => Report {
-                        text: format!("seed {seed}: the run did not end within {SEED_WITHIN:?}\nreplay the plan: THOTH_CLUSTER_SIM_SEED={seed} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n"),
+                        text: format!("seed {seed}: the run did not end within {SEED_WITHIN:?}, nor {ABORTED_WITHIN:?} after it was aborted\nreplay the plan: THOTH_CLUSTER_SIM_SEED={seed} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n"),
                         log: String::new(),
                         failed: true,
                         losses: Vec::new(),
