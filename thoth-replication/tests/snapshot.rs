@@ -929,8 +929,8 @@ fn incompressible(pk: &str, len: usize, seed: u64) -> thoth_format::RecordBody {
     })
 }
 
-/// A Data Replica holding a Shard of 100 MB, stopped while 20 MB more commit and its group purges
-/// past it, installs a Shard snapshot over its state: the bytes of the files its Node holds
+/// A Data Replica holding a Shard of 100 MB, stopped while 100 small writes commit and its group
+/// purges past it, installs a Shard snapshot over its state: the bytes of the files its Node holds
 /// (`files_under`: its Shard's directories, every Replica generation's, its Replication WAL and
 /// what a transfer staged, not its Engine's database) before the transfer, at a power cut inside
 /// the import once its files are synced, at their most during the install that follows, once it
@@ -964,8 +964,9 @@ fn measure_the_disk_an_install_over_a_data_replica_s_state_holds() {
         let others: Vec<NodeId> = (g.ids().into_iter()).filter(|&id| id != p).collect();
         let (d, q) = (others[0], others[1]);
         g.stop_member(d).await;
-        write(&g, 100, 120).await;
+        write_all(&g, p, "past", 100).await;
         g.transfer(p, q).await;
+        assert!(g.metrics(q).purged.is_some_and(|l| l.index > 110));
         let root = g.members[&d].root().to_owned();
         let before = files_under(&root);
         g.net.plan_transfers([Transfer::Held(0)]);
