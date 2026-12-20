@@ -281,9 +281,10 @@ impl Fs for Split {
 /// group's. What repeats: every record, Seq, commit time and Op id outcome (RS1 decides those
 /// by logical time), every answer, and the simulation's step log, which shows a reopened
 /// Replica as such until it applies past where it was, its reopen checked against bounds
-/// instead (RS4). A clock the simulation moves would not change that; give the writer a tick
-/// the simulation drives once a power cut inside a Canonical log sync must repeat
-/// (thoth-ng-5eyq.13).
+/// instead (RS4). A clock the simulation moves would not change that. Power cut inside a
+/// Canonical log sync, a Replica is checked by the cluster simulation
+/// (`thoth-server/tests/cluster_simulation.rs`), not repeatably; give the writer a tick the
+/// simulation drives once such a cut must repeat from a seed (thoth-ng-5eyq.26).
 pub struct TokioClock {
     start: tokio::time::Instant,
     skew_ms: Arc<AtomicI64>,
@@ -1057,8 +1058,10 @@ impl Group {
     /// shortcut: it compacts right after a manifest publication, so the durable Replication
     /// checkpoint never lags the live one when it does and compaction at the live one's time
     /// passes the simulation (`compaction_drops_a_batch_only_once_the_durable_checkpoint_covers_
-    /// it_expired` catches it); compact with entries applied since the last publication once the
-    /// simulation drives the Engine's maintenance itself (thoth-ng-5eyq.13).
+    /// it_expired` catches it). The cluster simulation (`thoth-server/tests/cluster_simulation.rs`)
+    /// runs each Engine's own maintenance, which compacts with entries applied since the last
+    /// publication, not repeatably; compact so here once the simulation drives the Engine's
+    /// maintenance itself (thoth-ng-5eyq.26).
     pub fn maintain(&self, id: NodeId, by: Duration) {
         if !by.is_zero() {
             self.set_skew(id, self.skew(id) + by.as_millis() as i64);

@@ -81,8 +81,9 @@
 //! a missing durable wait goes unseen here too (the threaded tests
 //! `a_replica_applies_an_entry_only_once_its_own_replication_wal_holds_it_durably` and
 //! `a_data_replica_cut_off_power_with_a_membership_change_before_a_batch_unsynced_reopens_and_serves`
-//! catch it). Cut there once the Engine's writer runs on a tick the simulation drives
-//! (thoth-ng-5eyq.13).
+//! catch it). The cluster simulation (`thoth-server/tests/cluster_simulation.rs`) cuts power
+//! among the Engines' syncs as they come, not repeatably. Cut there once the Engine's writer runs
+//! on a tick the simulation drives (thoth-ng-5eyq.26).
 //!
 //! shortcut: a Shard here has no indexes (no Deriver runs): they are built from the Canonical log
 //! alone, which is checked; check them once searches join the simulation (thoth-ng-5eyq.14).

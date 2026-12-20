@@ -589,6 +589,9 @@ struct Sim {
     slots: Vec<Slot>,
     /// How many steps cut each direction between two Nodes.
     cuts: Mutex<HashMap<(usize, usize), u32>>,
+    /// The gets sent through a Node cut off from every other, and how many it answered (200 or
+    /// 404), each checked as any other.
+    cut_off_gets: (AtomicU64, AtomicU64),
     held: Mutex<Vec<Held>>,
     drained: Condvar,
     history: Mutex<History>,
@@ -685,6 +688,15 @@ impl Sim {
             self.network
                 .cut(&self.slots[from].addr, &self.slots[to].addr);
         }
+    }
+
+    /// Whether Node `n` is cut off both ways from every other.
+    fn cut_off(&self, n: usize) -> bool {
+        let cuts = lock(&self.cuts);
+        let cut = |a, b| cuts.get(&(a, b)).is_some_and(|k| *k > 0);
+        (0..NODES)
+            .filter(|o| *o != n)
+            .all(|o| cut(n, o) && cut(o, n))
     }
 
     fn remove_cut(&self, from: usize, to: usize) {
@@ -871,7 +883,7 @@ impl Sim {
         node: usize,
     ) -> Read {
         let path = format!("{COLLECTIONS}/{}/documents/{key}", NAMES[coll]);
-        let sent = self.at();
+        let (sent, cut_off) = (self.at(), self.cut_off(node));
         let read = match self.call(rt, node, ("GET", &path, &[], "")) {
             Ok((StatusCode::OK, got)) => Read::Doc {
                 shard: got["shard"].as_u64().unwrap() as u32,
@@ -899,6 +911,12 @@ impl Sim {
             }
             Err(why) => Read::Failed(why),
         };
+        if cut_off {
+            self.cut_off_gets.0.fetch_add(1, Ordering::SeqCst);
+            if !matches!(read, Read::Failed(_)) {
+                self.cut_off_gets.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         let get = Get {
             client,
             coll,
@@ -1097,6 +1115,12 @@ impl Sim {
         }
         let _ = gone.send(true);
         holds.release_all();
+        // shortcut: a crash lets the Node's Coordinator drop, its threads ending on their own,
+        // where a killed process's stop at once (`tests/processes.rs` kills Servers); and a power
+        // cut loses nothing of the fjall Database holding the Operation and PK directories, which
+        // writes past `Fs` (`thoth-replication/tests/expiry.rs` loses an Operation directory at
+        // a cut). Kill and cut so once a Node runs in a process of its own and the Engine's
+        // Database writes through `Fs` (thoth-ng-5eyq.26).
         if down == Down::PowerCut && within(STOP_WITHIN, move || drop(fault.recover())).is_none() {
             self.fatal(format!(
                 "n{n}'s disk did not settle within {STOP_WITHIN:?} of its power cut"
@@ -1734,6 +1758,7 @@ fn set_up(seed: u64) -> Arc<Sim> {
         disks,
         slots,
         cuts: Mutex::default(),
+        cut_off_gets: (AtomicU64::new(0), AtomicU64::new(0)),
         held: Mutex::new(held),
         drained: Condvar::new(),
         history: Mutex::default(),
@@ -2166,8 +2191,13 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
     let read = (history.gets.iter())
         .filter(|g| !matches!(g.read, Read::Failed(_)))
         .count();
+    let cut_off = &sim.cut_off_gets;
+    let (cut_off, cut_off_read) = (
+        cut_off.0.load(Ordering::SeqCst),
+        cut_off.1.load(Ordering::SeqCst),
+    );
     let mut text = format!(
-        "seed {}: {writes} writes ({acked} acknowledged), {gets} gets ({read} answered), {} Primary Replicas lost, {compacted} compaction runs, {} violations\n",
+        "seed {}: {writes} writes ({acked} acknowledged), {gets} gets ({read} answered; {cut_off} through a Node cut off, {cut_off_read} of them answered), {} Primary Replicas lost, {compacted} compaction runs, {} violations\n",
         sim.seed,
         losses.len(),
         violations.len()
