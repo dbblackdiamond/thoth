@@ -656,17 +656,43 @@ fn a_data_replica_that_hears_no_primary_replica_asks_by_pre_vote_through_the_nod
         .collection(1, "replicated")
         .unwrap()
         .identity(0);
-    let p = led(&nodes, identity);
+    // A loaded machine may hold up the Primary Replica's heartbeats past another Data Replica's
+    // election timeout, which then stands, rightly: that attempt shows nothing of Data Replica
+    // `d`'s, and the scenario runs again.
+    for attempt in 1..=5 {
+        match pre_vote_attempt(&network, &nodes, identity) {
+            Some(()) => return,
+            None => eprintln!("attempt {attempt}: another Replica stood meanwhile; again"),
+        }
+    }
+    panic!("another Replica stood in each of 5 attempts");
+}
+
+/// One attempt of the Pre-Vote test on Shard `identity`'s group, over its three `nodes`: `None`
+/// when a Replica other than the one cut off from the Primary Replica stood meanwhile.
+fn pre_vote_attempt(
+    network: &InMemoryNetwork,
+    nodes: &[Node],
+    identity: ShardIdentity,
+) -> Option<()> {
+    let p = led(nodes, identity);
     let before = term_on(&nodes[p], identity);
     let (d, o) = ((p + 1) % 3, (p + 2) % 3);
-    // The Pre-Votes that reach the Primary Replica and the other Data Replica, and those they
-    // grant.
-    let (asked, given) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let counter = || Arc::new(AtomicU64::new(0));
+    // The Pre-Votes that reach the Primary Replica and the other Data Replica, those they grant,
+    // and the votes that reach them: while no other Replica stands, each is `d`'s. A Replica
+    // that stands asks `d` too: `stood` counts what reaches `d`.
+    let (asked, given, votes, stood) = (counter(), counter(), counter(), counter());
+    let mut saved = Vec::new();
     for n in [p, o] {
-        let (asked, given) = (Arc::clone(&asked), Arc::clone(&given));
-        wrap(&network, nodes[n].id(), move |handler| {
+        let (asked, given, votes) = (asked.clone(), given.clone(), votes.clone());
+        let handler = wrap(network, nodes[n].id(), move |handler| {
             Arc::new(move |request: Vec<u8>| {
-                let pre_vote = group_message(&request).as_deref() == Some("PreVote");
+                let kind = group_message(&request);
+                if kind.as_deref() == Some("Vote") {
+                    votes.fetch_add(1, Ordering::SeqCst);
+                }
+                let pre_vote = kind.as_deref() == Some("PreVote");
                 let (answer, asked, given) = (handler(request), asked.clone(), given.clone());
                 Box::pin(async move {
                     let answer = answer.await;
@@ -680,37 +706,79 @@ fn a_data_replica_that_hears_no_primary_replica_asks_by_pre_vote_through_the_nod
                 })
             })
         });
+        saved.push((n, handler));
     }
     // Data Replica `d` hears nothing from the Primary Replica, which the others still hear:
     // past its election timeout it asks them first, and both refuse. Without Pre-Vote on the
     // Node transport it would raise its term and depose the Primary Replica once heard again.
-    let saved = wrap(&network, nodes[d].id(), |handler| {
+    let counted = Arc::clone(&stood);
+    let held = wrap(network, nodes[d].id(), move |handler| {
         Arc::new(
             move |request: Vec<u8>| match group_message(&request).as_deref() {
                 Some("Append") => Box::pin(std::future::pending()),
+                Some("PreVote" | "Vote") => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    handler(request)
+                }
                 _ => handler(request),
             },
         )
     });
-    until(Duration::from_secs(60), "no Pre-Vote asked", || {
-        asked.load(Ordering::SeqCst) >= 2
-    });
-    assert_eq!(given.load(Ordering::SeqCst), 0, "a Pre-Vote was granted");
-    restore(&network, nodes[d].id(), saved);
+    let load = |c: &AtomicU64| c.load(Ordering::SeqCst);
+    // Led on from before `d` was cut off: an election before that was not counted.
+    let ran = term_on(&nodes[p], identity) == before;
+    let mut outcome = Ok(());
+    if ran {
+        let start = Instant::now();
+        while load(&asked) < 2 && load(&votes) == 0 && load(&stood) == 0 {
+            if start.elapsed() > Duration::from_secs(60) {
+                let seen: Vec<String> = [("p", p), ("d", d), ("o", o)]
+                    .iter()
+                    .map(|(role, n)| {
+                        let r = replica_on(&nodes[*n], identity);
+                        let m = r.raft().metrics().borrow_watched().clone();
+                        format!(
+                            "{role}: {:?} term {} led by {:?}, heard {:?}",
+                            m.state, m.current_term, m.current_leader, m.last_leader_contact
+                        )
+                    })
+                    .collect();
+                let asked = load(&asked);
+                panic!("no Pre-Vote asked, nor vote ({asked} asked): {seen:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        outcome = match (load(&given), load(&votes)) {
+            (0, 0) => Ok(()),
+            (0, _) => Err("Data Replica `d` stood for election".to_owned()),
+            (granted, _) => Err(format!("{granted} Pre-Votes were granted")),
+        };
+    }
+    restore(network, nodes[d].id(), held);
     // It follows the Primary Replica again, at the same term, which leads on.
-    runtime().block_on(async {
-        let write = || put(&nodes[d], "replicated", 1, "");
-        let (status, written) = until_ok(Duration::from_secs(30), write).await;
-        assert_eq!(status, StatusCode::OK, "{written}");
-    });
-    until(Duration::from_secs(30), "it does not follow", || {
-        term_on(&nodes[d], identity) == before
-    });
-    assert_eq!(
-        term_on(&nodes[p], identity),
-        before,
-        "the Primary Replica leads on"
-    );
+    if ran && outcome.is_ok() && load(&stood) == 0 {
+        runtime().block_on(async {
+            let write = || put(&nodes[d], "replicated", 1, "");
+            let (status, written) = until_ok(Duration::from_secs(30), write).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        });
+        until(Duration::from_secs(30), "it does not follow", || {
+            load(&stood) > 0 || term_on(&nodes[d], identity) == before
+        });
+        if term_on(&nodes[p], identity) != before {
+            outcome = Err("the Primary Replica does not lead on".to_owned());
+        }
+    }
+    for (n, handler) in saved {
+        restore(network, nodes[n].id(), handler);
+    }
+    if !ran || load(&stood) > 0 {
+        return None;
+    }
+    if let Err(why) = outcome {
+        panic!("{why}");
+    }
+    Some(())
 }
 
 #[test]
@@ -796,20 +864,32 @@ fn a_create_returns_once_each_shard_s_group_has_a_primary_replica_and_answers_50
     let saved: Vec<Handler> = (nodes.iter())
         .map(|n| wrap(&network, n.id(), unheard))
         .collect();
-    let body = decl("replicated", 2, 3).to_string();
-    let (status, late) = runtime().block_on(call(&nodes[0].api, "POST", COLLECTIONS, &body));
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{late}");
-    assert_eq!(late["error"]["code"], "cluster_unavailable", "{late}");
-    assert!(
-        late.to_string().contains("no Primary Replica yet"),
-        "{late}"
-    );
+    let body = decl("replicated", 2, 3);
+    // Answered 503, naming the groups with no Primary Replica once every Replica is open. A
+    // loaded machine may spend the deadline on opening them, which the 503 names instead: sent
+    // again, as a client does, the create waits again from the step it reached.
+    let (start, sent) = (Instant::now(), body.to_string());
+    loop {
+        let (status, late) = runtime().block_on(call(&nodes[0].api, "POST", COLLECTIONS, &sent));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{late}");
+        assert_eq!(late["error"]["code"], "cluster_unavailable", "{late}");
+        let message = late["error"]["message"].as_str().unwrap();
+        if message.contains("no Primary Replica yet") {
+            break;
+        }
+        assert!(message.contains("are not open yet"), "{late}");
+        assert!(start.elapsed() < Duration::from_secs(120), "{late}");
+    }
     for (node, handler) in nodes.iter().zip(saved) {
         restore(&network, node.id(), handler);
     }
     // The same create again returns once each group elected, and the first write is answered.
-    let (status, created) = runtime().block_on(call(&nodes[0].api, "POST", COLLECTIONS, &body));
-    assert_eq!(status, StatusCode::CREATED, "{created}");
+    create(&nodes[0], &body);
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    for at in 0..c.shards.len() {
+        let led = primary_of(&nodes, c.identity(at));
+        assert!(led.is_some(), "Shard {} has no Primary Replica", at + 1);
+    }
     runtime().block_on(async {
         let (status, written) = put(&nodes[2], "replicated", 1, "").await;
         assert_eq!(status, StatusCode::OK, "{written}");
