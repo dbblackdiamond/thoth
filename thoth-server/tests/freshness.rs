@@ -569,7 +569,11 @@ fn a_replica_whose_indexing_is_held_answers_under_an_older_confirmation_its_view
     };
     let (nodes, _, identity) = three(&network, &dirs, (bound, 0), held);
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
-    answered_by(&nodes[2], ids[2], 0);
+    // Answered under a Confirmation young enough to stay within the bound past the write.
+    until_some(|| {
+        let found = answered_by(&nodes[2], ids[2], 0);
+        (age_within(&found, bound) < 1000).then_some(())
+    });
     let refused = metric(identity, SEARCHES_REFUSED).1.unwrap_or(0);
     let written = Instant::now();
     let (status, answer) = runtime().block_on(put(&nodes[0], 0));
@@ -578,11 +582,12 @@ fn a_replica_whose_indexing_is_held_answers_under_an_older_confirmation_its_view
     let (status, found) = search(&nodes[2], &query());
     assert!(written.elapsed() < bound / 2, "{:?}", written.elapsed());
     assert_eq!(status, StatusCode::OK, "{found}");
-    assert_eq!(
-        (replica_of(&found), hits(&found)),
-        (Some(ids[2]), 0),
-        "{found}"
-    );
+    if replica_of(&found) != Some(ids[2]) {
+        let refused = round(&network, &nodes[2], identity);
+        let age = replica_on(&nodes[2], identity).freshness().age();
+        panic!("{found}: Node 2's round {refused:?}, its youngest Confirmation {age:?} old");
+    }
+    assert_eq!(hits(&found), 0, "{found}");
     age_within(&found, bound);
     // Once that expires, it refuses, though it holds Confirmations younger than the bound.
     std::thread::sleep(bound.saturating_sub(written.elapsed()));
