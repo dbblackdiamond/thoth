@@ -369,8 +369,13 @@ impl Holds {
         lock(&self.held).push((dir, except));
     }
 
+    /// Ends one hold of `dir`: another step's stall of the same Engine holds on to its end.
     fn release(&self, dir: &Path) {
-        lock(&self.held).retain(|(d, _)| d != dir);
+        let mut held = lock(&self.held);
+        if let Some(at) = held.iter().position(|(d, _)| d == dir) {
+            held.remove(at);
+        }
+        drop(held);
         self.released.notify_all();
     }
 
@@ -1182,10 +1187,12 @@ impl Sim {
                     if let Some(g) = replica.shard().map(|s| s.generation()) {
                         let applied = m.last_applied.map_or(0, |l| l.index);
                         let seen = generations.entry((n, identity)).or_insert((g, applied));
+                        // One install, the generation skipping any an import took and never
+                        // installed; not the entry applied once it is seen, which can lag it.
                         if g > seen.0 {
-                            self.installs.fetch_add(g - seen.0, Ordering::SeqCst);
+                            self.installs.fetch_add(1, Ordering::SeqCst);
                             self.line(format!(
-                                "{}: n{n}'s Replica serves Replica generation {g}, applied through entry {applied}, where it served {} through entry {}: a Shard snapshot installed",
+                                "{}: n{n}'s Replica serves Replica generation {g}, where it served {} through entry {}: a Shard snapshot installed",
                                 self.name(identity),
                                 seen.0,
                                 seen.1
@@ -1786,6 +1793,12 @@ impl Sim {
         self.line(format!("step {i}: {label}'s Engine on n{n} goes on"));
     }
 
+    /// The index of the Node whose id is `id`, as its Replicas name it in their group.
+    fn node_index(&self, id: u128) -> Option<usize> {
+        let addr = Uuid::from_u128(id).to_string();
+        self.slots.iter().position(|s| s.addr == addr)
+    }
+
     /// Node `n`'s running Replica of Shard `identity`, if it is up and runs one.
     fn replica_on(&self, n: usize, identity: ShardIdentity) -> Option<Arc<Replica>> {
         let (coordinator, _) = self.slots[n].coordinator()?;
@@ -2009,6 +2022,26 @@ impl Sim {
                     "step {i}: n{d}'s Replica of {label} installed no Shard snapshot in {:?}: Replica generation {serves:?}, applied through {applied:?}",
                     since.elapsed()
                 ));
+                // What each Replica saw then, to tell a stuck transfer from a stuck group.
+                for n in 0..NODES {
+                    if let Some(r) = self.replica_on(n, identity) {
+                        let m = r.raft().metrics().borrow_watched().clone();
+                        self.line(format!(
+                            "step {i}:   n{n}: term {}, Primary Replica {:?}, last entry {:?}, applied {:?}, purged {:?}, snapshot {:?}, matching {:?}",
+                            m.current_term,
+                            m.current_leader.and_then(|l| self.node_index(l)),
+                            m.last_log_index,
+                            m.last_applied.map(|l| l.index),
+                            m.purged.map(|l| l.index),
+                            m.snapshot.map(|l| l.index),
+                            m.replication.as_ref().map(|r| {
+                                (r.iter())
+                                    .map(|(to, at)| (self.node_index(*to), at.map(|l| l.index)))
+                                    .collect::<Vec<_>>()
+                            }),
+                        ));
+                    }
+                }
                 return;
             }
             std::thread::sleep(ms(50));
