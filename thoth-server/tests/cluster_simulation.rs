@@ -96,6 +96,9 @@ const MIN_ANSWERED: f64 = 0.5;
 /// run's least was 46% (6 of 13).
 const MIN_SHARD_ANSWERED: f64 = 0.2;
 const MIN_SHARD_GETS: usize = 10;
+/// After a Primary Replica's loss, a write and then a get of its Shard answered within: twice the
+/// longest the 100-seed run took, 60 s, with other steps under way.
+const RESUME_WITHIN: Duration = Duration::from_secs(120);
 /// A step naming a Shard's Primary Replica waits this long for one to be known.
 const PRIMARY_WITHIN: Duration = Duration::from_secs(5);
 /// A whole seed's run, on a loaded machine: its steps, two drops and creates at their bounds,
@@ -1335,7 +1338,9 @@ impl Sim {
     }
 
     /// Probe `k`: a write, then a get, of a key of Shard `at` of incarnation `epoch` of
-    /// Collection `coll`, through any Node but `lost`, until each is answered. Once the write is
+    /// Collection `coll`, through any Node but `lost`, until each is answered, past the clients'
+    /// stop, unless the incarnation is dropped meanwhile. Either not answered within
+    /// [`RESUME_WITHIN`] of the loss is a violation. Once the write is
     /// acknowledged, a get of the key through `lost` too while it is still cut off, by a client
     /// of its own on a thread of its own so as not to delay the probe's get: a former Primary
     /// Replica's get must read the write it did not see, or be refused.
@@ -1350,7 +1355,15 @@ impl Sim {
         let mut key = None;
         let (mut wrote, mut n) = (false, 0);
         let mut through_lost = None;
-        while !self.stop.load(Ordering::SeqCst) {
+        while !self.aborted() {
+            if self.at().saturating_sub(since) > RESUME_WITHIN {
+                let what = if wrote { "a get" } else { "a write" };
+                let (label, at) = (self.label(coll, epoch, at), since.as_secs_f64());
+                self.violation(format!(
+                    "probe {k}: {what} of {label} not answered within {RESUME_WITHIN:?} of its Primary Replica's loss ({cause}) at {at:.3}s"
+                ));
+                break;
+            }
             let Some((c, e, collection)) = self.begin_op(coll, true) else {
                 break;
             };
@@ -2076,7 +2089,7 @@ fn run_seed(seed: u64, steps: usize, running: &Mutex<Option<Arc<Sim>>>) -> Repor
             sim.fatal(format!("a step's thread {why}"));
         }
     }
-    sim.line("the steps are over: the clients stop");
+    sim.line("the steps are over: the clients stop, the probes go on until answered");
     sim.stop.store(true, Ordering::SeqCst);
     for (me, client) in clients.into_iter().enumerate() {
         if let Err(why) = join_within(client, ANSWER_WITHIN * 2 + Duration::from_secs(10)) {
@@ -2085,7 +2098,8 @@ fn run_seed(seed: u64, steps: usize, running: &Mutex<Option<Arc<Sim>>>) -> Repor
     }
     let probes = std::mem::take(&mut *lock(&sim.probes));
     for probe in probes {
-        if let Err(why) = join_within(probe, ANSWER_WITHIN * 2 + Duration::from_secs(10)) {
+        let bound = RESUME_WITHIN + ANSWER_WITHIN * 2 + Duration::from_secs(10);
+        if let Err(why) = join_within(probe, bound) {
             sim.fatal(format!("a probe's last turn {why}"));
         }
     }
