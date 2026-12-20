@@ -125,7 +125,7 @@ const RETENTION: (u64, u64) = (16, 16);
 /// purged past it, for this long at most; the plan keeps other Nodes up, and the Collection
 /// standing, for [`BEHIND_HOLD`].
 const BEHIND_WITHIN: Duration = Duration::from_secs(60);
-const BEHIND_HOLD: Duration = Duration::from_secs(30);
+const BEHIND_HOLD: Duration = Duration::from_secs(20);
 /// A Replica put behind the purge, brought back, installs a Shard snapshot within: logged, not
 /// a violation (a Replica that never catches up fails the end's comparison).
 const INSTALL_WITHIN: Duration = Duration::from_secs(60);
@@ -322,7 +322,7 @@ fn plan(seed: u64, steps: usize) -> Vec<Planned> {
                 (Step::Recreate(c), zero)
             }
             // A Node kept away, as a Node down is, and its Collection left standing meanwhile.
-            90..94 if at >= down_free && at >= recreate_free[shard / SHARDS] => {
+            90..98 if at >= down_free && at >= recreate_free[shard / SHARDS] => {
                 (down_free, recreate_free[shard / SHARDS]) = (at + BEHIND_HOLD, at + BEHIND_HOLD);
                 let away = match rng.below(4) {
                     3 if cut_free => Away::CutOff,
