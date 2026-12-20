@@ -2358,7 +2358,9 @@ fn compare_incarnation(sim: &Arc<Sim>, coll: usize, epoch: u32, collection: &Col
             let settled = loop {
                 let rs = replicas();
                 let states: Vec<_> = rs.iter().map(|(_, _, r)| state(r)).collect();
-                if rs.len() == 3 && states.iter().all(|s| *s == states[0]) {
+                // A Replica opened without a Shard holds one once it installs or applies.
+                let held = rs.iter().all(|(_, _, r)| r.shard().is_some());
+                if rs.len() == 3 && held && states.iter().all(|s| *s == states[0]) {
                     break Some(rs);
                 }
                 if sim.aborted() {
@@ -2379,8 +2381,8 @@ fn compare_incarnation(sim: &Arc<Sim>, coll: usize, epoch: u32, collection: &Col
             let Some(replicas) = settled else {
                 break;
             };
-            let shards: Vec<(usize, &Arc<thoth_engine::log::Shard>)> = (replicas.iter())
-                .map(|(n, _, r)| (*n, r.shard().expect("a Data Replica holds its Shard")))
+            let shards: Vec<(usize, Arc<thoth_engine::log::Shard>)> = (replicas.iter())
+                .map(|(n, _, r)| (*n, r.shard().expect("a settled Replica holds its Shard")))
                 .collect();
             let (mut found, mut times_at) = (Vec::new(), Vec::new());
             // Every key any Replica's log names, and every key a client sent to the incarnation.
