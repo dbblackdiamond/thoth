@@ -101,6 +101,12 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+/// The wall clock, in ms since the Unix epoch, as `SystemClock` reads it.
+fn wall_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.expect("after the epoch").as_millis() as u64
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -479,6 +485,10 @@ struct Write {
     attempts: Vec<Attempt>,
     /// The Shard and Seq it committed at, once resolved; `None` if it did not.
     committed: Option<(u32, u64)>,
+    /// When it committed, from the start of the run by the wall clock, as its Op id record
+    /// says (the replicated time it was proposed at, or its previous entry's if later: never
+    /// after it was applied), once its incarnation's Replicas are compared.
+    committed_at: Option<Duration>,
 }
 
 impl Write {
@@ -517,8 +527,10 @@ impl Write {
             self.op_id,
             self.client,
             attempts.join("; "),
-            self.committed
-        )
+            self.committed,
+        ) + &(self.committed_at)
+            .map(|t| format!(" at {:.3}s", t.as_secs_f64()))
+            .unwrap_or_default()
     }
 }
 
@@ -606,6 +618,9 @@ type Suspect = Option<(Entry, Instant)>;
 struct Sim {
     seed: u64,
     start: Instant,
+    /// The wall clock at `start`, in ms since the Unix epoch: the clock the Primary Replicas
+    /// stamp proposals with.
+    wall: u64,
     lines: Mutex<Vec<String>>,
     network: Arc<InMemoryNetwork>,
     dirs: Vec<tempfile::TempDir>,
@@ -922,6 +937,7 @@ impl Sim {
             fields,
             attempts,
             committed: None,
+            committed_at: None,
         };
         let acks: BTreeSet<(u32, u64)> = (write.attempts.iter())
             .filter_map(|a| match a.outcome {
@@ -1587,7 +1603,12 @@ impl Sim {
         if !self.resolve(coll, epoch) {
             return;
         }
-        let old = lock(&self.held)[coll].collection.id;
+        let collection = Arc::clone(&lock(&self.held)[coll].collection);
+        self.line(format!(
+            "step {i}: {name}.{epoch}'s writes resolved: its Replicas compared"
+        ));
+        compare_incarnation(self, coll, epoch, &collection);
+        let old = collection.id;
         let path = format!("{COLLECTIONS}/{name}");
         let dropped = self.catalog_call(i, ("DELETE", &path, ""), |s, a| {
             s == StatusCode::ACCEPTED
@@ -1853,6 +1874,7 @@ fn set_up(seed: u64) -> Arc<Sim> {
     let sim = Arc::new(Sim {
         seed,
         start: Instant::now(),
+        wall: wall_ms(),
         lines: Mutex::default(),
         network,
         dirs,
@@ -2025,7 +2047,8 @@ fn run_seed(seed: u64, steps: usize, running: &Mutex<Option<Arc<Sim>>>) -> Repor
         .collect();
     let workers = execute(&sim, &plan);
     for worker in workers {
-        if let Err(why) = join_within(worker, OPEN_WITHIN + CATALOG_WITHIN * 2) {
+        let bound = OPEN_WITHIN + CATALOG_WITHIN * 3 + SETTLE_WITHIN;
+        if let Err(why) = join_within(worker, bound) {
             sim.fatal(format!("a step's thread {why}"));
         }
     }
@@ -2080,9 +2103,8 @@ fn finish(sim: &Arc<Sim>) {
     check_gets(sim);
 }
 
-/// Each Shard's Replicas, once settled, hold one applied log id and one membership, the same
-/// document under every key, each write's Op id at the Seq it committed at, and what the writes
-/// committed last.
+/// Every Node's Shards open, and each Collection's last incarnation compared
+/// ([`compare_incarnation`]).
 fn check_replicas(sim: &Arc<Sim>) {
     for n in 0..NODES {
         if let Some((c, start)) = sim.slots[n].coordinator() {
@@ -2097,107 +2119,159 @@ fn check_replicas(sim: &Arc<Sim>) {
     let held: Vec<(usize, u32, Arc<Collection>)> = (lock(&sim.held).iter().enumerate())
         .map(|(c, h)| (c, h.epoch, Arc::clone(&h.collection)))
         .collect();
-    let history = lock(&sim.history).writes.clone();
     for (coll, epoch, collection) in held {
-        for at in 0..SHARDS {
-            let identity = collection.identity(at);
-            let label = sim.label(coll, epoch, at);
-            let replicas = || -> Vec<(usize, Arc<thoth_replication::group::Replica>)> {
-                (0..NODES)
-                    .filter_map(|n| {
-                        let (c, _) = sim.slots[n].coordinator()?;
-                        let running = c.groups().running_replicas();
-                        let (_, r) = running.into_iter().find(|(i, _)| *i == identity)?;
-                        Some((n, r))
-                    })
-                    .collect()
-            };
-            let state = |r: &thoth_replication::group::Replica| {
-                let m = r.raft().metrics().borrow_watched().clone();
-                (m.last_applied, format!("{:?}", m.membership_config))
-            };
-            let began = Instant::now();
-            let settled = loop {
-                let rs = replicas();
-                let states: Vec<_> = rs.iter().map(|(_, r)| state(r)).collect();
-                if rs.len() == 3 && states.iter().all(|s| *s == states[0]) {
-                    break Some(rs);
+        compare_incarnation(sim, coll, epoch, &collection);
+    }
+}
+
+/// Incarnation `epoch` of Collection `coll`, its writes resolved: each Shard's Replicas, once
+/// settled, hold one applied log id and one membership; alike under every key any of them
+/// holds; under a key a client wrote to the Shard, what the writes committed last, and under any
+/// other key nothing; and each write's Op id record at the Shard and Seq it committed at, with
+/// one commit time, which the write takes as its own. Compared before each drop, and at the end
+/// for the incarnations left.
+fn compare_incarnation(sim: &Arc<Sim>, coll: usize, epoch: u32, collection: &Collection) {
+    let history = lock(&sim.history).writes.clone();
+    let incarnation: Vec<(usize, &Write)> = (history.iter().enumerate())
+        .filter(|(_, w)| w.coll == coll && w.epoch == epoch)
+        .collect();
+    for at in 0..SHARDS {
+        let identity = collection.identity(at);
+        let label = sim.label(coll, epoch, at);
+        let replicas = || -> Vec<(usize, Arc<thoth_replication::group::Replica>)> {
+            (0..NODES)
+                .filter_map(|n| {
+                    let (c, _) = sim.slots[n].coordinator()?;
+                    let running = c.groups().running_replicas();
+                    let (_, r) = running.into_iter().find(|(i, _)| *i == identity)?;
+                    Some((n, r))
+                })
+                .collect()
+        };
+        let state = |r: &thoth_replication::group::Replica| {
+            let m = r.raft().metrics().borrow_watched().clone();
+            (m.last_applied, format!("{:?}", m.membership_config))
+        };
+        let began = Instant::now();
+        let settled = loop {
+            let rs = replicas();
+            let states: Vec<_> = rs.iter().map(|(_, r)| state(r)).collect();
+            if rs.len() == 3 && states.iter().all(|s| *s == states[0]) {
+                break Some(rs);
+            }
+            if sim.aborted() {
+                break None;
+            }
+            if began.elapsed() > SETTLE_WITHIN {
+                let seen: Vec<String> = (rs.iter().zip(&states))
+                    .map(|((n, _), (applied, _))| format!("n{n} applied {applied:?}"))
+                    .collect();
+                sim.violation(format!(
+                    "{label}'s Replicas do not settle within {SETTLE_WITHIN:?}: {}",
+                    seen.join(", ")
+                ));
+                break None;
+            }
+            std::thread::sleep(ms(50));
+        };
+        let Some(replicas) = settled else {
+            continue;
+        };
+        let shards: Vec<(usize, &Arc<thoth_engine::log::Shard>)> = (replicas.iter())
+            .map(|(n, r)| (*n, r.shard().expect("a Data Replica holds its Shard")))
+            .collect();
+        // Every key any Replica's log names, and every key a client sent to the incarnation.
+        let mut keys: BTreeSet<Vec<u8>> = (incarnation.iter())
+            .map(|(_, w)| w.key.as_bytes().to_vec())
+            .collect();
+        for (n, shard) in &shards {
+            let named = shard.replay(0, |r| match &r.body {
+                thoth_format::RecordBody::Put(put) => {
+                    keys.insert(put.pk.clone());
                 }
-                if began.elapsed() > SETTLE_WITHIN {
-                    let seen: Vec<String> = (rs.iter().zip(&states))
-                        .map(|((n, _), (applied, _))| format!("n{n} applied {applied:?}"))
-                        .collect();
-                    sim.violation(format!(
-                        "{label}'s Replicas do not settle within {SETTLE_WITHIN:?}: {}",
-                        seen.join(", ")
-                    ));
-                    break None;
+                thoth_format::RecordBody::DeleteById { pk } => {
+                    keys.insert(pk.clone());
                 }
-                std::thread::sleep(ms(50));
-            };
-            let Some(replicas) = settled else {
-                continue;
-            };
-            let writes: Vec<&Write> = (history.iter())
-                .filter(|w| w.coll == coll && w.epoch == epoch)
-                .filter(|w| collection.shard_of(w.key.as_bytes()) == at)
-                .collect();
-            let keys: BTreeSet<&str> = writes.iter().map(|w| w.key.as_str()).collect();
-            let shard_id = collection.shards[at].shard_id;
-            for key in keys {
-                let last = (writes.iter())
-                    .filter(|w| w.key == key)
-                    .filter_map(|w| Some((w.committed?, w)))
-                    .max_by_key(|((_, seq), _)| *seq);
-                let expected = last.and_then(|((_, seq), w)| w.fields.as_ref().map(|_| seq));
-                let mut held = Vec::new();
-                for (n, r) in &replicas {
-                    let shard = r.shard().expect("a Data Replica holds its Shard");
-                    match shard.get(key.as_bytes()) {
-                        Ok(revision) => held.push((
-                            *n,
-                            revision.as_ref().map(|r| r.doc_key.put_seq),
-                            revision.map(|r| r.payload),
-                        )),
-                        Err(e) => sim.violation(format!("{label} on n{n}: a get of {key}: {e}")),
-                    }
-                }
-                if held
-                    .iter()
-                    .any(|(_, s, p)| (s, p) != (&held[0].1, &held[0].2))
-                {
-                    let seqs: Vec<String> = (held.iter())
-                        .map(|(n, s, _)| format!("n{n} {s:?}"))
-                        .collect();
-                    sim.violation(format!(
-                        "{label}'s Replicas read {key} unlike: {}",
-                        seqs.join(", ")
-                    ));
-                }
-                if held.iter().any(|(_, s, _)| *s != expected) {
-                    let seqs: Vec<String> = (held.iter())
-                        .map(|(n, s, _)| format!("n{n} {s:?}"))
-                        .collect();
-                    sim.violation(format!(
-                        "{label}'s Replicas hold {key} at {}, the writes committed {expected:?} last",
-                        seqs.join(", ")
-                    ));
+                _ => {}
+            });
+            if let Err(e) = named {
+                sim.violation(format!("{label} on n{n}: its log does not replay: {e}"));
+            }
+        }
+        let writes: Vec<(usize, &Write)> = (incarnation.iter().copied())
+            .filter(|(_, w)| collection.shard_of(w.key.as_bytes()) == at)
+            .collect();
+        for key in &keys {
+            let text = String::from_utf8_lossy(key);
+            let last = (writes.iter())
+                .filter(|(_, w)| w.key.as_bytes() == key.as_slice())
+                .filter_map(|(_, w)| Some((w.committed?, w)))
+                .max_by_key(|((_, seq), _)| *seq);
+            let expected = last.and_then(|((_, seq), w)| w.fields.as_ref().map(|_| seq));
+            let mut held = Vec::new();
+            for (n, shard) in &shards {
+                match shard.get(key) {
+                    Ok(revision) => held.push((
+                        *n,
+                        revision.as_ref().map(|r| r.doc_key.put_seq),
+                        revision.map(|r| r.payload),
+                    )),
+                    Err(e) => sim.violation(format!("{label} on n{n}: a get of {text}: {e}")),
                 }
             }
-            for w in &writes {
-                for (n, r) in &replicas {
-                    let shard = r.shard().expect("a Data Replica holds its Shard");
-                    let record = shard.op_id_record(w.op_id.as_bytes());
-                    let held = record.map(|r| r.map(|(ack, _)| (shard_id, ack.first_seq + 1)));
-                    match (held, w.committed) {
-                        (Ok(held), committed) if held == committed => {}
-                        (held, _) => sim.violation(format!(
-                            "{label}'s Replica on n{n} holds Op id {} at {held:?}: {}",
-                            w.op_id,
-                            w.describe()
-                        )),
+            let seqs = || -> String {
+                let seqs: Vec<String> = (held.iter())
+                    .map(|(n, s, _)| format!("n{n} {s:?}"))
+                    .collect();
+                seqs.join(", ")
+            };
+            if (held.iter()).any(|(_, s, p)| (s, p) != (&held[0].1, &held[0].2)) {
+                sim.violation(format!("{label}'s Replicas read {text} unlike: {}", seqs()));
+            }
+            if held.iter().any(|(_, s, _)| *s != expected) {
+                let wrote = writes
+                    .iter()
+                    .any(|(_, w)| w.key.as_bytes() == key.as_slice());
+                sim.violation(match wrote {
+                    true => format!(
+                        "{label}'s Replicas hold {text} at {}, the writes committed {expected:?} last",
+                        seqs()
+                    ),
+                    false => format!(
+                        "{label}'s Replicas hold {text}, which no client wrote to this Shard, at {}",
+                        seqs()
+                    ),
+                });
+            }
+        }
+        let shard_id = collection.shards[at].shard_id;
+        for (k, w) in &writes {
+            let mut times = BTreeSet::new();
+            for (n, shard) in &shards {
+                let record = shard.op_id_record(w.op_id.as_bytes());
+                let held = record.map(|r| r.map(|(ack, t)| ((shard_id, ack.first_seq + 1), t)));
+                match held {
+                    Ok(held) if held.map(|(at, _)| at) == w.committed => {
+                        times.extend(held.map(|(_, t)| t));
                     }
+                    held => sim.violation(format!(
+                        "{label}'s Replica on n{n} holds Op id {} at {held:?}: {}",
+                        w.op_id,
+                        w.describe()
+                    )),
                 }
+            }
+            match times.len() {
+                0 => {}
+                1 => {
+                    let t = times.into_iter().next().unwrap().saturating_sub(sim.wall);
+                    lock(&sim.history).writes[*k].committed_at = Some(ms(t));
+                }
+                _ => sim.violation(format!(
+                    "{label}'s Replicas hold Op id {} with commit times {times:?}: {}",
+                    w.op_id,
+                    w.describe()
+                )),
             }
         }
     }
