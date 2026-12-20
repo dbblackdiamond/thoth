@@ -5,8 +5,10 @@
 //! sent once more through another Node under its Op id. Meanwhile steps drawn from a seed cut
 //! the network both ways and one way, cut off a Node, a Shard's Primary Replica or the Catalog's
 //! voters from each other, lose and delay messages, crash a Node, cut its power or stop it as
-//! planned and start it again 1 to 10 s later, stall a Primary Replica's Engine writer, and drop
-//! a Collection and create it again. Each loss of a Primary Replica starts a probe: a write and
+//! planned and start it again 1 to 10 s later, stall a Primary Replica's Engine writer, drop a
+//! Collection and create it again, and keep a Data Replica away while its group commits past the
+//! retained Replication WAL (16 entries here), so it catches up through a Shard snapshot over the
+//! Node transport. Each loss of a Primary Replica starts a probe: a write and
 //! a get of a key of its Shard through the other Nodes, timed from the loss and each answered
 //! within 120 s of it, and for a Primary Replica cut off, a get through it once the write is
 //! acknowledged (a Node cut off answers no get, by design). Each check is a violation
@@ -60,6 +62,7 @@ use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile};
 use thoth_engine::log::metric_names::COMPACTION_RUNS;
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::vector::kmeans::Rng;
+use thoth_replication::group::Replica;
 use thoth_server::catalog::Collection;
 use thoth_server::config::Config;
 use thoth_server::coordinator::{Coordinator, Stop};
@@ -113,6 +116,22 @@ const PRIMARY_WITHIN: Duration = Duration::from_secs(5);
 const SEED_WITHIN: Duration = Duration::from_secs(15 * 60);
 /// A run aborted past its bound, its threads' own bounds at most.
 const ABORTED_WITHIN: Duration = Duration::from_secs(5 * 60);
+/// Each Replication group builds a snapshot every 16 entries and keeps the 16 before each, where
+/// a Server keeps 10,000 (`server.replication_retention`, for tests): a Data Replica kept away
+/// for a few dozen writes is behind the retained Replication WAL, one away for a Node's usual
+/// hold of 1 to 10 s, the clients writing a Shard about once a second, not.
+const RETENTION: (u64, u64) = (16, 16);
+/// A step putting a Data Replica behind the purge writes to its Shard until another Data Replica
+/// purged past it, for this long at most; the plan keeps other Nodes up, and the Collection
+/// standing, for [`BEHIND_HOLD`].
+const BEHIND_WITHIN: Duration = Duration::from_secs(60);
+const BEHIND_HOLD: Duration = Duration::from_secs(30);
+/// A Replica put behind the purge, brought back, installs a Shard snapshot within: logged, not
+/// a violation (a Replica that never catches up fails the end's comparison).
+const INSTALL_WITHIN: Duration = Duration::from_secs(60);
+/// The steps counted: of the Replicas a step put behind the purge, those that installed a Shard
+/// snapshot within [`INSTALL_WITHIN`].
+const INSTALLED: &str = "Shard snapshot installed, of Replicas behind the purge";
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -160,6 +179,14 @@ enum Down {
     Planned,
 }
 
+/// How a step keeps a Data Replica from its group.
+#[derive(Debug, Clone, Copy)]
+enum Away {
+    Down(Down),
+    /// Its Node hears no other, nor they it.
+    CutOff,
+}
+
 /// A Node a step names: by index, or as the Node of a Shard's Primary Replica when it runs.
 #[derive(Debug, Clone, Copy)]
 enum Target {
@@ -189,6 +216,13 @@ enum Step {
     Stall(usize),
     /// The Collection is dropped and created again.
     Recreate(usize),
+    /// Of Shard `shard`'s two Data Replicas not its Primary Replica, the `pick`th is kept away
+    /// while its group commits past the retained Replication WAL.
+    Behind {
+        shard: usize,
+        away: Away,
+        pick: usize,
+    },
 }
 
 impl Step {
@@ -219,6 +253,7 @@ impl Step {
             Step::Down(Down::Planned, _) => "planned stop",
             Step::Stall(_) => "Engine stall",
             Step::Recreate(_) => "drop and create again",
+            Step::Behind { .. } => "Data Replica behind the purge",
         }
     }
 }
@@ -232,8 +267,9 @@ struct Planned {
 }
 
 /// The steps of `seed`: one every 200 to 800 ms, some slots left quiet. At most one Node is down
-/// at a time, at most two network cuts hold at once, and one message loss, one cut of the
-/// voters and one recreate of each Collection at a time.
+/// (or kept away for a Data Replica to fall behind the purge) at a time, at most two network cuts
+/// hold at once, and one message loss, one cut of the voters and one recreate of each Collection
+/// at a time.
 fn plan(seed: u64, steps: usize) -> Vec<Planned> {
     let mut rng = Rng::new(seed);
     let zero = Duration::ZERO;
@@ -285,6 +321,16 @@ fn plan(seed: u64, steps: usize) -> Vec<Planned> {
                 recreate_free[c] = at + Duration::from_secs(30);
                 (Step::Recreate(c), zero)
             }
+            // A Node kept away, as a Node down is, and its Collection left standing meanwhile.
+            90..94 if at >= down_free && at >= recreate_free[shard / SHARDS] => {
+                (down_free, recreate_free[shard / SHARDS]) = (at + BEHIND_HOLD, at + BEHIND_HOLD);
+                let away = match rng.below(4) {
+                    3 if cut_free => Away::CutOff,
+                    k => Away::Down([Down::Crash, Down::PowerCut, Down::Planned][k as usize % 3]),
+                };
+                let pick = rng.below(2) as usize;
+                (Step::Behind { shard, away, pick }, BEHIND_HOLD)
+            }
             _ => continue,
         };
         if matches!(
@@ -294,6 +340,10 @@ fn plan(seed: u64, steps: usize) -> Vec<Planned> {
                 | Step::CutOff(_)
                 | Step::CutOffPrimary(_)
                 | Step::VotersApart
+                | Step::Behind {
+                    away: Away::CutOff,
+                    ..
+                }
         ) {
             cuts.push(at + hold);
         }
@@ -463,6 +513,7 @@ fn node_config(dir: &Path) -> Config {
     config.engine.compaction.dead_fraction_trigger = 0.3;
     config.server.cluster_key_file = dir.join("cluster.key");
     std::fs::write(&config.server.cluster_key_file, CLUSTER_KEY).unwrap();
+    config.server.replication_retention = Some(RETENTION);
     config.validate().unwrap();
     config
 }
@@ -670,6 +721,8 @@ struct Sim {
     /// no Primary Replica, or its Node down, does nothing).
     fired: Mutex<BTreeMap<&'static str, (u64, u64)>>,
     losses: Mutex<Vec<Loss>>,
+    /// The Shard snapshots the sampler saw installed, by any step.
+    installs: AtomicU64,
     violations: Mutex<Vec<String>>,
     reported: Mutex<HashSet<String>>,
     /// The clients and probes stop.
@@ -1101,6 +1154,10 @@ impl Sim {
     /// one sample on every Replica that took its vote goes unseen; a hook on each vote a Replica
     /// saves would see each (thoth-ng-5eyq.26).
     fn sample(self: &Arc<Self>) {
+        // The Replica generation each Replica was last seen to serve, by Node and Shard: a higher
+        // one is a Shard snapshot it installed over its state (RS7). One installed by a Replica
+        // that served none yet is not counted.
+        let mut generations: HashMap<(usize, ShardIdentity), u64> = HashMap::new();
         while !self.done.load(Ordering::SeqCst) {
             for n in 0..NODES {
                 let Some((coordinator, start)) = self.slots[n].coordinator() else {
@@ -1120,6 +1177,17 @@ impl Sim {
                     );
                 }
                 for (identity, replica) in coordinator.groups().running_replicas() {
+                    if let Some(g) = replica.shard().map(|s| s.generation()) {
+                        let seen = generations.entry((n, identity)).or_insert(g);
+                        if g > *seen {
+                            self.installs.fetch_add(g - *seen, Ordering::SeqCst);
+                            *seen = g;
+                            self.line(format!(
+                                "{}: n{n}'s Replica serves Replica generation {g}: a Shard snapshot installed",
+                                self.name(identity)
+                            ));
+                        }
+                    }
                     let m = replica.raft().metrics().borrow_watched().clone();
                     // A vote committed names its term's Primary Replica: its own once elected,
                     // and the one a Data Replica took entries from (it takes the vote with
@@ -1623,10 +1691,12 @@ impl Sim {
                 }
             }
         };
+        // One Node down at a time: one a step put behind the purge keeps away may outlast its
+        // plan.
         let began = Instant::now();
-        while !self.slots[n].is_up() {
+        while let Some(o) = (0..NODES).find(|o| !self.slots[*o].is_up()) {
             if self.aborted() || began.elapsed() > OPEN_WITHIN {
-                self.line(format!("step {i}: n{n} is still down: nothing taken down"));
+                self.line(format!("step {i}: n{o} is still down: nothing taken down"));
                 return;
             }
             std::thread::sleep(ms(20));
@@ -1681,6 +1751,235 @@ impl Sim {
         }
         holds.release(&dir);
         self.line(format!("step {i}: {label}'s Engine on n{n} goes on"));
+    }
+
+    /// Node `n`'s running Replica of Shard `identity`, if it is up and runs one.
+    fn replica_on(&self, n: usize, identity: ShardIdentity) -> Option<Arc<Replica>> {
+        let (coordinator, _) = self.slots[n].coordinator()?;
+        let running = coordinator.groups().running_replicas();
+        running
+            .into_iter()
+            .find(|(i, _)| *i == identity)
+            .map(|(_, r)| r)
+    }
+
+    /// Step `i`: of Shard `s`'s two Data Replicas not its Primary Replica, the `pick`th, on Node
+    /// `d`, kept away by `away`, while the step writes to the Shard until the third Replica, not
+    /// the Primary Replica then, purged its Replication WAL past the last entry the Replica on
+    /// `d` held, within [`BEHIND_WITHIN`]; the role of Primary Replica then handed to that third
+    /// Replica, as openraft's Primary Replica purges nothing a Replica it replicates to may still
+    /// be sent; then Node `d` brought back. Its Replica is behind the retained Replication WAL
+    /// (RS5): it is sent a Shard snapshot over the Node transport, which it installs as a new
+    /// Replica generation (RS7), waited for within [`INSTALL_WITHIN`]. The step's writes are a
+    /// client's, and checked as any other: through the install, none acknowledged is lost, and
+    /// the Replicas, their Op id records too, end alike.
+    fn behind_step(self: &Arc<Self>, i: usize, s: usize, away: Away, pick: usize) {
+        const HAND_WITHIN: Duration = Duration::from_secs(10);
+        let (coll, epoch, at, identity) = self.shard(s);
+        let label = self.label(coll, epoch, at);
+        let began = Instant::now();
+        while let Some(o) = (0..NODES).find(|o| !self.slots[*o].is_up()) {
+            if self.aborted() || began.elapsed() > OPEN_WITHIN {
+                self.line(format!(
+                    "step {i}: n{o} is still down: no Replica kept away"
+                ));
+                return;
+            }
+            std::thread::sleep(ms(20));
+        }
+        let Some((term, p)) = self.primary_within(identity) else {
+            self.line(format!(
+                "step {i}: {label} has no Primary Replica known: no Replica kept away"
+            ));
+            return;
+        };
+        let collection = Arc::clone(&lock(&self.held)[coll].collection);
+        let placement = &collection.shards[at].placement;
+        let three: Vec<usize> = (placement.iter())
+            .filter_map(|id| self.slots.iter().position(|s| s.addr == id.to_string()))
+            .collect();
+        let others: Vec<usize> = three.iter().copied().filter(|n| *n != p).collect();
+        let others: Option<[usize; 2]> = others.as_slice().try_into().ok();
+        let Some([a, b]) = others.filter(|_| collection.identity(at) == identity) else {
+            self.line(format!(
+                "step {i}: {label}'s Primary Replica n{p} is not one of 3 Data Replicas on {three:?}: no Replica kept away"
+            ));
+            return;
+        };
+        let (d, q) = if pick == 0 { (a, b) } else { (b, a) };
+        let Some((held, generation)) = self.replica_on(d, identity).map(|r| {
+            let last = r.raft().metrics().borrow_watched().last_log_index;
+            (last.unwrap_or(0), r.shard().map(|s| s.generation()))
+        }) else {
+            self.line(format!(
+                "step {i}: n{d} runs no Replica of {label}: no Replica kept away"
+            ));
+            return;
+        };
+        let cause = match away {
+            Away::Down(Down::Crash) => "crashed",
+            Away::Down(Down::PowerCut) => "power cut",
+            Away::Down(Down::Planned) => "planned stop",
+            Away::CutOff => "cut off",
+        };
+        self.line(format!(
+            "step {i}: n{d}'s Replica of {label}, through entry {held} at Replica generation {generation:?}, kept away ({cause}); n{p} its Primary Replica in term {term}, n{q} the other"
+        ));
+        self.lost(d, cause);
+        let mut cuts = Vec::new();
+        match away {
+            Away::Down(down) => {
+                if !self.take_down(d, down) {
+                    return;
+                }
+            }
+            Away::CutOff => {
+                for o in (0..NODES).filter(|o| *o != d) {
+                    for cut in [(d, o), (o, d)] {
+                        self.add_cut(cut.0, cut.1);
+                        cuts.push(cut);
+                    }
+                }
+            }
+        }
+        // Writes to the Shard until the Replica neither kept away nor the Primary Replica purged
+        // past it.
+        let rt = client_runtime();
+        let mut rng = Rng::new(stream(self.seed, 3_000 + i as u64));
+        let keys: Vec<String> = ((0..).map(|j| format!("b{j}")))
+            .filter(|k| collection.shard_of(k.as_bytes()) == at)
+            .take(4)
+            .collect();
+        let purged = |n: usize| {
+            let purged = (self.replica_on(n, identity))
+                .and_then(|r| r.raft().metrics().borrow_watched().purged);
+            purged.map_or(0, |l| l.index)
+        };
+        let (writing, mut n, mut behind) = (Instant::now(), 0, None);
+        while !self.aborted() && writing.elapsed() < BEHIND_WITHIN {
+            let primary = self.primary(identity).map(|(_, n)| n);
+            let third = (three.iter().copied()).find(|n| *n != d && Some(*n) != primary);
+            if let (Some(primary), Some(third)) = (primary, third) {
+                if purged(third) > held {
+                    behind = Some((third, primary));
+                    break;
+                }
+            }
+            let Some((c, e, _)) = self.begin_op(coll, true) else {
+                break;
+            };
+            if (c, e) != (coll, epoch) {
+                self.end_op(c);
+                break;
+            }
+            n += 1;
+            let from = rng.below(NODES as u64) as usize;
+            let second = rng.below(NODES as u64) as usize;
+            let Some(node) = self.up_from(from, Some(d)) else {
+                self.end_op(coll);
+                std::thread::sleep(ms(20));
+                continue;
+            };
+            let fields = json!({ "title": format!("behind {i}-{n}"), "year": n });
+            let (key, op_id) = (&keys[n % keys.len()], format!("behind{i}-{n}"));
+            self.write(
+                &rt,
+                3_000 + i,
+                (coll, epoch),
+                key,
+                op_id,
+                Some(fields),
+                (node, second),
+            );
+            self.end_op(coll);
+        }
+        let took = writing.elapsed();
+        let fell = match behind {
+            None => {
+                self.line(format!(
+                    "step {i}: no Replica of {label} purged past entry {held} after {n} writes in {took:?}"
+                ));
+                false
+            }
+            Some((third, primary)) => {
+                self.line(format!(
+                    "step {i}: n{third} purged {label}'s Replication WAL through entry {} after {n} writes in {took:?}; n{primary} the Primary Replica",
+                    purged(third)
+                ));
+                let handed = match (primary == third, self.replica_on(primary, identity)) {
+                    (true, _) => Ok(()),
+                    (false, None) => Err("its Node runs no Replica".to_owned()),
+                    (false, Some(r)) => {
+                        let to = Uuid::parse_str(&self.slots[third].addr).unwrap().as_u128();
+                        let bound = HAND_WITHIN + Duration::from_secs(5);
+                        let handing = rt.block_on(async {
+                            tokio::time::timeout(bound, r.hand_over(to, HAND_WITHIN)).await
+                        });
+                        match handing {
+                            Ok(handed) => handed.map_err(|e| format!("{e:?}")),
+                            Err(_) => Err(format!("unanswered within {bound:?}")),
+                        }
+                    }
+                };
+                match &handed {
+                    Ok(()) => self.line(format!(
+                        "step {i}: n{third} is {label}'s Primary Replica: n{d}'s Replica is behind the purge"
+                    )),
+                    Err(why) => self.line(format!(
+                        "step {i}: n{primary}'s hand-over of {label} to n{third} failed: {why}"
+                    )),
+                }
+                handed.is_ok()
+            }
+        };
+        match away {
+            Away::Down(_) => {
+                if self.aborted() || !self.bring_up(d) {
+                    return;
+                }
+            }
+            Away::CutOff => cuts.into_iter().for_each(|(f, t)| self.remove_cut(f, t)),
+        }
+        if !fell {
+            return;
+        }
+        self.count(
+            Step::Behind {
+                shard: s,
+                away,
+                pick,
+            }
+            .kind(),
+            true,
+        );
+        self.count(INSTALLED, false);
+        let since = Instant::now();
+        loop {
+            let now = self.replica_on(d, identity).map(|r| {
+                let applied = r.raft().metrics().borrow_watched().last_applied;
+                (r.shard().map(|s| s.generation()), applied.map(|l| l.index))
+            });
+            let (serves, applied) = now.unwrap_or_default();
+            if serves.is_some() && serves > generation {
+                self.line(format!(
+                    "step {i}: n{d}'s Replica of {label} installed a Shard snapshot in {:?}: Replica generation {serves:?}, applied through {applied:?}",
+                    since.elapsed()
+                ));
+                self.count(INSTALLED, true);
+                return;
+            }
+            if self.aborted()
+                || since.elapsed() > INSTALL_WITHIN
+                || lock(&self.held)[coll].epoch != epoch
+            {
+                self.line(format!(
+                    "step {i}: n{d}'s Replica of {label} installed no Shard snapshot in {:?}: Replica generation {serves:?}, applied through {applied:?}",
+                    since.elapsed()
+                ));
+                return;
+            }
+            std::thread::sleep(ms(50));
+        }
     }
 
     /// Step `i`: Collection `coll` is dropped and created again. Its clients pause, its writes
@@ -2040,6 +2339,7 @@ fn set_up(seed: u64) -> Arc<Sim> {
         active: AtomicU64::new(0),
         fired: Mutex::default(),
         losses: Mutex::default(),
+        installs: AtomicU64::new(0),
         violations: Mutex::default(),
         reported: Mutex::default(),
         stop: AtomicBool::new(false),
@@ -2106,6 +2406,9 @@ fn execute(sim: &Arc<Sim>, plan: &[Planned]) -> Vec<JoinHandle<()>> {
             Step::Recreate(coll) => {
                 workers.push(worker(s, move |s| s.recreate_step(i, coll)));
             }
+            Step::Behind { shard, away, pick } => {
+                workers.push(worker(s, move |s| s.behind_step(i, shard, away, pick)));
+            }
             _ => unreachable!(),
         }
     }
@@ -2166,6 +2469,8 @@ struct Report {
     fired: BTreeMap<&'static str, (u64, u64)>,
     /// The gets sent through a Node cut off, and how many it answered while still cut off.
     cut_off: (u64, u64),
+    /// The Shard snapshots installed.
+    installs: u64,
 }
 
 /// Seed `seed`'s run of `steps` steps; its Sim is in `running` while it runs, for the runner to
@@ -2630,8 +2935,9 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
         cut_off.0.load(Ordering::SeqCst),
         cut_off.1.load(Ordering::SeqCst),
     );
+    let installs = sim.installs.load(Ordering::SeqCst);
     let mut text = format!(
-        "seed {}: {writes} writes ({acked} acknowledged), {gets} gets ({read} answered; {cut_off} through a Node cut off, {cut_off_read} answered while it was), {} Primary Replicas lost, {compacted} compaction runs, {} violations\n",
+        "seed {}: {writes} writes ({acked} acknowledged), {gets} gets ({read} answered; {cut_off} through a Node cut off, {cut_off_read} answered while it was), {} Primary Replicas lost, {installs} Shard snapshots installed, {compacted} compaction runs, {} violations\n",
         sim.seed,
         losses.len(),
         violations.len()
@@ -2696,6 +3002,7 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
             for key in (0..KEYS)
                 .map(|k| format!("k{k}"))
                 .chain((0..20).map(|k| format!("p{k}")))
+                .chain((0..40).map(|k| format!("b{k}")))
             {
                 let named = format!("{name}.");
                 if !violations
@@ -2738,6 +3045,7 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
         losses,
         fired,
         cut_off: (cut_off, cut_off_read),
+        installs,
     }
 }
 
@@ -2929,6 +3237,7 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
                         losses: Vec::new(),
                         fired: BTreeMap::new(),
                         cut_off: (0, 0),
+                        installs: 0,
                     },
                     None => Report {
                         text: format!("seed {seed}: the run did not end within {SEED_WITHIN:?}, nor {ABORTED_WITHIN:?} after it was aborted\nreplay the plan: THOTH_CLUSTER_SIM_SEED={seed} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n"),
@@ -2937,6 +3246,7 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
                         losses: Vec::new(),
                         fired: BTreeMap::new(),
                         cut_off: (0, 0),
+                        installs: 0,
                     },
                 };
                 if let Some(after) = ended_after {
@@ -2965,8 +3275,9 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
     type Times = (Vec<Duration>, Vec<Duration>, usize);
     let mut by_cause: BTreeMap<(&str, bool), Times> = BTreeMap::new();
     let mut fired: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
-    let (mut cut_off, mut cut_off_read) = (0, 0);
+    let (mut cut_off, mut cut_off_read, mut installs) = (0, 0, 0);
     for (_, report) in &results {
+        installs += report.installs;
         cut_off += report.cut_off.0;
         cut_off_read += report.cut_off.1;
         for (kind, (began, did)) in &report.fired {
@@ -2981,7 +3292,7 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
         }
     }
     summary += &format!(
-        "  steps that did what they name, of those begun: {}\n",
+        "  steps that did what they name, of those begun: {}\n  {installs} Shard snapshots installed in all, by any step\n",
         fired_text(&fired)
     );
     // A Node cut off answers no get by design: its own Replica's Read barrier needs the others'
