@@ -731,6 +731,7 @@ impl Groups {
             budget: self.budget,
             op_id_retention: self.op_id_retention,
             clock: Arc::new(SystemClock),
+            freshness_clock: Arc::new(thoth_replication::freshness::BootClock),
             published: Some(published),
         };
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));

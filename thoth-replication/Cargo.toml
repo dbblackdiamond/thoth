@@ -20,6 +20,8 @@ serde.workspace = true
 ciborium.workspace = true
 crc32c.workspace = true
 tracing.workspace = true
+# The clock that counts suspended time, which ages a search's Confirmation (`freshness`).
+libc.workspace = true
 
 [dev-dependencies]
 # Paused time: openraft's storage suite sleeps a second after each purge.

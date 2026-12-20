@@ -22,6 +22,7 @@
 //! A Replica whose group's Replication WAL no longer holds what it lacks is sent a Shard snapshot
 //! ([`crate::snapshot`]), imported as it arrives into a new Replica generation beside the one it
 //! serves, which its state machine's install selects (INVARIANTS.md RS6, RS7).
+use crate::freshness::Freshness;
 use crate::snapshot::{self, Generations, Placement, ShardSnapshot, Target};
 use crate::wal::LogStore;
 use crate::Runtime;
@@ -254,6 +255,8 @@ pub struct Options {
     pub op_id_retention: Duration,
     /// The clock a proposed Batch's time is read from.
     pub clock: Arc<dyn Clock>,
+    /// The clock its Confirmations are aged on (`freshness::BootClock`, but in a test).
+    pub freshness_clock: Arc<dyn Clock>,
     /// What its Node puts over each Replica generation the Replica installs, if anything.
     pub published: Option<Published>,
 }
@@ -462,6 +465,8 @@ pub struct Replica {
     stepped_down: tokio::sync::watch::Sender<u64>,
     /// Where a Shard snapshot sent to it is imported.
     target: Target,
+    /// Its Confirmations since its start, for searches (design section 6).
+    freshness: Freshness,
 }
 
 /// How long a Primary Replica goes without an answer from a majority of its Data Replicas before
@@ -505,6 +510,7 @@ impl Replica {
             budget,
             op_id_retention,
             clock,
+            freshness_clock,
             published,
         } = options;
         let applying = Arc::<Applying>::default();
@@ -595,6 +601,7 @@ impl Replica {
             applying,
             stepped_down: tokio::sync::watch::Sender::new(0),
             target,
+            freshness: Freshness::new(freshness_clock),
         })
     }
 
@@ -715,6 +722,11 @@ impl Replica {
 
     pub fn raft(&self) -> &Raft {
         &self.raft
+    }
+
+    /// Its Confirmations, held since its start (design section 6; INVARIANTS.md RS8).
+    pub fn freshness(&self) -> &Freshness {
+        &self.freshness
     }
 
     /// Its Engine Shard, the selected Replica generation's; `None` until a Replica opened
@@ -865,8 +877,24 @@ impl Replica {
     /// `within`, or for as long as the caller waits.
     async fn barrier(&self, within: Option<Duration>) -> Result<(), GetError> {
         let deadline = within.map(|w| tokio::time::Instant::now() + w);
+        let linearizer = self.linearizer(deadline).await?;
+        let left = deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+        match linearizer.try_await_ready(&self.raft, left).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(GetError::Behind),
+            Err(e) => Err(GetError::Stopped(e.to_string())),
+        }
+    }
+
+    /// A Read barrier of this call's own, confirmed by a majority of the Data Replicas in a round
+    /// started after the call arrived ([`Self::get`]), by `deadline` if one is given.
+    async fn linearizer(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<openraft::raft::linearizable_read::Linearizer<Types>, GetError> {
         let mut option = LinearizerOption::from(ReadPolicy::ReadIndex);
-        if let Some(within) = within {
+        if let Some(deadline) = deadline {
+            let within = deadline.saturating_duration_since(tokio::time::Instant::now());
             option = option.with_wait_timeout(within);
         }
         let barrier = self.raft.get_read_linearizer(option);
@@ -874,22 +902,49 @@ impl Replica {
             Some(deadline) => tokio::time::timeout_at(deadline, barrier).await,
             None => Ok(barrier.await),
         };
-        let linearizer = match barrier {
-            Ok(Ok(linearizer)) => linearizer,
+        match barrier {
+            Ok(Ok(linearizer)) => Ok(linearizer),
             Ok(Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(f)))) => {
-                return Err(GetError::NotPrimaryReplica {
+                Err(GetError::NotPrimaryReplica {
                     leader: elsewhere(self.id, f.leader_id),
                 })
             }
             Ok(Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)))) | Err(_) => {
-                return Err(GetError::NoReadBarrier)
+                Err(GetError::NoReadBarrier)
             }
-            Ok(Err(RaftError::Fatal(e))) => return Err(GetError::Stopped(e.to_string())),
-        };
-        let left = deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
-        match linearizer.try_await_ready(&self.raft, left).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(_)) => Err(GetError::Behind),
+            Ok(Err(RaftError::Fatal(e))) => Err(GetError::Stopped(e.to_string())),
+        }
+    }
+
+    /// The Primary Replica's answer to a probe for a Confirmation (design section 6, step 2;
+    /// INVARIANTS.md RS8), from itself or another Replica: the read position of a Read barrier of
+    /// the probe's own, as a get takes it ([`Self::get`]), so a probe that arrives while a round
+    /// is in flight waits for the next, and the position is no earlier than every entry committed
+    /// when it arrived; answered only once this Replica knows the position committed, and with it
+    /// its Primary term's first entry, its no-op. No Engine is waited on: the Replica that asked
+    /// applies through the position itself before it maps it to a Seq. Refused as a get is, within
+    /// `within`.
+    pub async fn confirm(&self, within: Duration) -> Result<EntryId, GetError> {
+        let deadline = tokio::time::Instant::now() + within;
+        let linearizer = self.linearizer(Some(deadline)).await?;
+        let read = *linearizer.read_log_id().log_id();
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // Committed in its own log, the Primary Replica's included, through it or through an
+        // entry of a later term, which took its place.
+        let settled = |m: &RaftMetrics<Types>| m.local_committed.as_ref() >= Some(&read);
+        let wait = self.raft.wait(Some(left));
+        match wait
+            .metrics(settled, "a probe's read position committed")
+            .await
+        {
+            // An entry of its own term committed at or past it: its no-op too, which precedes.
+            Ok(m) if m.local_committed.map(|c| c.leader_id.term) == Some(read.leader_id.term) => {
+                Ok(entry_id(&read))
+            }
+            Ok(m) => Err(GetError::NotPrimaryReplica {
+                leader: elsewhere(self.id, m.current_leader),
+            }),
+            Err(openraft::metrics::WaitError::Timeout(..)) => Err(GetError::NoReadBarrier),
             Err(e) => Err(GetError::Stopped(e.to_string())),
         }
     }
@@ -967,7 +1022,8 @@ fn elsewhere(id: NodeId, leader: Option<NodeId>) -> Option<NodeId> {
     leader.filter(|&l| l != id)
 }
 
-pub(crate) fn entry_id(log_id: &LogId) -> EntryId {
+/// The Replication WAL position of `log_id`.
+pub fn entry_id(log_id: &LogId) -> EntryId {
     EntryId {
         primary_term: log_id.leader_id.term,
         index: log_id.index,

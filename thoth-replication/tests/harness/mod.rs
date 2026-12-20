@@ -309,6 +309,9 @@ pub enum Link {
     Deaf,
     /// Delivered, its answer held this long: it comes back late, whatever the link is by then.
     Slow(Duration),
+    /// An AppendEntries carrying entries is lost, as is its answer; the rest is delivered, a
+    /// heartbeat included: a Primary Replica's rounds succeed while nothing it appends commits.
+    NoEntries,
 }
 
 /// Where a test cuts the power of a Data Replica installing a Shard snapshot over its state:
@@ -608,7 +611,7 @@ impl Conn {
     /// An answer's way back, as the link is now.
     async fn answer(&self, option: &RPCOption) -> Result<(), Unreachable<Types>> {
         match self.net.link(self.from, self.to) {
-            Link::Up => {}
+            Link::Up | Link::NoEntries => {}
             Link::Slow(held) => tokio::time::sleep(held).await,
             Link::Cut | Link::Deaf => {
                 tokio::time::sleep(option.soft_ttl()).await;
@@ -710,6 +713,10 @@ impl RaftNetworkV2<Types> for Conn {
         option: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
         let (net, empty) = (Arc::clone(&self.net), rpc.entries.is_empty());
+        if !empty && self.net.link(self.from, self.to) == Link::NoEntries {
+            tokio::time::sleep(option.soft_ttl()).await;
+            return Err(unreachable("entries lost").into());
+        }
         let call = |r: Raft| async move {
             net.empty_appends
                 .fetch_add(u64::from(empty), Ordering::SeqCst);
@@ -1120,6 +1127,11 @@ impl Group {
             budget: setup.budget,
             op_id_retention: member.retention,
             clock,
+            // tokio's clock, unskewed: a Confirmation's age is never read against a wall clock.
+            freshness_clock: Arc::new(TokioClock {
+                start: self.start,
+                skew_ms: Arc::new(AtomicI64::new(0)),
+            }),
             published: setup.published.clone(),
         };
         member.starts += 1;

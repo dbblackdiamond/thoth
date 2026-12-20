@@ -1604,6 +1604,7 @@ dependencies = [
  "crc32c",
  "fjall",
  "futures-util",
+ "libc",
  "openraft",
  "openraft-rt",
  "openraft-rt-tokio",
