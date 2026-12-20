@@ -2817,18 +2817,19 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
                 };
                 // Past its bound, a run is aborted: its steps, clients and probes end, and its
                 // Nodes with them, so as not to slow the seeds after it.
-                let mut late = false;
+                let mut aborted = None;
                 if !ended(SEED_WITHIN) {
-                    late = true;
+                    aborted = Some(Instant::now());
                     if let Some(sim) = lock(&sim).as_ref() {
                         sim.fatal(format!("the run did not end within {SEED_WITHIN:?}"));
                     }
                 }
-                let run = match (late && !ended(ABORTED_WITHIN), run) {
+                let run = match (aborted.is_some() && !ended(ABORTED_WITHIN), run) {
                     (false, run) => Some(run.join().expect("the run catches its panics")),
                     (true, _) => None,
                 };
-                let report = match run {
+                let ended_after = aborted.filter(|_| run.is_some()).map(|at| at.elapsed());
+                let mut report = match run {
                     Some(Ok(report)) => report,
                     Some(Err(panic)) => Report {
                         text: format!(
@@ -2850,6 +2851,9 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
                         cut_off: (0, 0),
                     },
                 };
+                if let Some(after) = ended_after {
+                    report.text += &format!("its run ended {after:?} after it was aborted\n");
+                }
                 let file = format!("{}\n{}", report.text, report.log);
                 std::fs::write(out.join(format!("seed-{seed}.log")), file).unwrap();
                 eprintln!("{}", report.text.lines().next().unwrap_or_default());
