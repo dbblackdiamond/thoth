@@ -1154,10 +1154,10 @@ impl Sim {
     /// one sample on every Replica that took its vote goes unseen; a hook on each vote a Replica
     /// saves would see each (thoth-ng-5eyq.26).
     fn sample(self: &Arc<Self>) {
-        // The Replica generation each Replica was last seen to serve, by Node and Shard: a higher
-        // one is a Shard snapshot it installed over its state (RS7). One installed by a Replica
-        // that served none yet is not counted.
-        let mut generations: HashMap<(usize, ShardIdentity), u64> = HashMap::new();
+        // The Replica generation each Replica was last seen to serve, by Node and Shard, and the
+        // entry it had applied then: a higher one is a Shard snapshot it installed over its state
+        // (RS7). One installed by a Replica that served none yet is not counted.
+        let mut generations: HashMap<(usize, ShardIdentity), (u64, u64)> = HashMap::new();
         while !self.done.load(Ordering::SeqCst) {
             for n in 0..NODES {
                 let Some((coordinator, start)) = self.slots[n].coordinator() else {
@@ -1177,18 +1177,21 @@ impl Sim {
                     );
                 }
                 for (identity, replica) in coordinator.groups().running_replicas() {
+                    let m = replica.raft().metrics().borrow_watched().clone();
                     if let Some(g) = replica.shard().map(|s| s.generation()) {
-                        let seen = generations.entry((n, identity)).or_insert(g);
-                        if g > *seen {
-                            self.installs.fetch_add(g - *seen, Ordering::SeqCst);
-                            *seen = g;
+                        let applied = m.last_applied.map_or(0, |l| l.index);
+                        let seen = generations.entry((n, identity)).or_insert((g, applied));
+                        if g > seen.0 {
+                            self.installs.fetch_add(g - seen.0, Ordering::SeqCst);
                             self.line(format!(
-                                "{}: n{n}'s Replica serves Replica generation {g}: a Shard snapshot installed",
-                                self.name(identity)
+                                "{}: n{n}'s Replica serves Replica generation {g}, applied through entry {applied}, where it served {} through entry {}: a Shard snapshot installed",
+                                self.name(identity),
+                                seen.0,
+                                seen.1
                             ));
                         }
+                        *seen = (g, applied);
                     }
-                    let m = replica.raft().metrics().borrow_watched().clone();
                     // A vote committed names its term's Primary Replica: its own once elected,
                     // and the one a Data Replica took entries from (it takes the vote with
                     // them), until a later term. Each Replica that took it shows it.
@@ -3057,8 +3060,9 @@ fn fired_text(fired: &BTreeMap<&'static str, (u64, u64)>) -> String {
     counts.join(", ")
 }
 
-/// Each line the Nodes logged, with when: at WARN and above, or as `THOTH_CLUSTER_SIM_LOG` sets
-/// (the Server's `THOTH_LOG` directives).
+/// Each line the Nodes logged, with when: at WARN and above, the Shard snapshots sent and
+/// installed and the Replicas started at INFO, or as `THOTH_CLUSTER_SIM_LOG` sets (the Server's
+/// `THOTH_LOG` directives).
 static LOGGED: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
 
 /// Writes each line logged into [`LOGGED`].
@@ -3081,7 +3085,9 @@ fn log_to_memory() {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let directives =
-        std::env::var("THOTH_CLUSTER_SIM_LOG").unwrap_or_else(|_| "warn,openraft=error".into());
+        std::env::var("THOTH_CLUSTER_SIM_LOG").unwrap_or_else(|_| {
+        "warn,openraft=error,thoth_replication::snapshot=info,thoth_replication::group=info,thoth_server::groups=info".into()
+    });
     let filter = thoth_server::log_filter(Some(&directives)).unwrap();
     let lines = (tracing_subscriber::fmt::layer())
         .with_ansi(false)
