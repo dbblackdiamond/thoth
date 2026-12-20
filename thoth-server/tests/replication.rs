@@ -2776,11 +2776,25 @@ fn id_of(node: &Node, name: &str) -> Uuid {
     node.coordinator.catalog().collection(1, name).unwrap().id
 }
 
-/// Drops Collection `name` through `node`.
+/// Drops Collection `name` through `node`, as a client does: sent again after a 503 or 504
+/// (a Catalog Leader change discards the entry it was proposing) until it answers 202, or, once
+/// one was sent again, 404 for a Collection no longer active, the drop an earlier one committed.
 fn drop_through(node: &Node, name: &str) {
     let path = format!("{COLLECTIONS}/{name}");
-    let (status, dropping) = runtime().block_on(call(&node.api, "DELETE", &path, ""));
-    assert_eq!(status, StatusCode::ACCEPTED, "{dropping}");
+    let retryable = [StatusCode::SERVICE_UNAVAILABLE, StatusCode::GATEWAY_TIMEOUT];
+    let (start, mut again) = (Instant::now(), false);
+    loop {
+        let (status, dropping) = runtime().block_on(call(&node.api, "DELETE", &path, ""));
+        let committed = |m: &str| m.starts_with("no Collection");
+        let message = dropping["error"]["message"].as_str().unwrap_or_default();
+        if status == StatusCode::ACCEPTED || (again && committed(message)) {
+            return;
+        }
+        assert!(retryable.contains(&status), "{status} {dropping}");
+        assert!(start.elapsed() < Duration::from_secs(120), "{dropping}");
+        again = true;
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Waits until no Catalog of `nodes` holds a Collection.
