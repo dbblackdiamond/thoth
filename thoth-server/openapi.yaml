@@ -619,6 +619,14 @@ components:
             The copies of each Shard a Replication group keeps, each on its own Node, at most
             the Nodes not draining. Prototype: a Collection of more than 1 takes no vector
             field, and refuses alters, Moves, resets and Delete jobs. Fixed at the create.
+        search_replicas:
+          type: integer
+          description: >
+            The copies of each Shard, its Data Replicas included, at least `data_replicas`;
+            above it, each Shard's Replication group holds as many Search-only Replicas more,
+            each on a Node of its own, which take its writes but never vote. At most the Nodes
+            not draining; above a `data_replicas` of 1 refused. As many as `data_replicas` when
+            not given. Fixed at the create.
         fields:
           type: object
           additionalProperties:
@@ -715,6 +723,11 @@ components:
         data_replicas:
           type: integer
           description: The copies of each Shard its Replication group keeps; absent for 1.
+        search_replicas:
+          type: integer
+          description: >
+            The copies of each Shard, its Data Replicas and its Search-only Replicas; absent
+            when it holds no Search-only Replica.
         fields:
           type: object
           additionalProperties:

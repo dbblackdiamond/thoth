@@ -364,6 +364,7 @@ fn collection() -> Collection {
         )]),
         version: 38,
         data_replicas: 1,
+        search_replicas: None,
     }
 }
 
@@ -385,6 +386,7 @@ fn dropping() -> Collection {
         codebooks: BTreeMap::new(),
         version: 39,
         data_replicas: 1,
+        search_replicas: None,
     }
 }
 
@@ -536,6 +538,9 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::AllowMovesBetween { .. } => {}
         // In [`changes_0_0_3`].
         Change::RaiseLevel { .. } => {}
+        // shortcut: the replication prototype's changes are in no release's fixtures; they join
+        // the release that ships them, at its cluster level (thoth-ng-5eyq.26).
+        Change::SearchOnlyLost { .. } | Change::SearchOnlyRemoved { .. } => {}
     }
 }
 

@@ -638,6 +638,7 @@ fn create(name: &str) -> Change {
         codebooks: Default::default(),
         version: 0,
         data_replicas: 1,
+        search_replicas: None,
     };
     Change::Create {
         collection,
@@ -980,6 +981,7 @@ fn a_node_joins_a_cluster_converted_from_catalog_files_and_gets_its_collections(
             codebooks: Default::default(),
             version: i as u64,
             data_replicas: 1,
+            search_replicas: None,
         })
         .collect();
     let json = json!({ "version": 2, "collections": collections }).to_string();

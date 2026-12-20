@@ -29,7 +29,7 @@ use openraft::ReadPolicy;
 use openraft::{EmptyNode, LinearizerOption, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
@@ -86,6 +86,11 @@ pub(crate) enum GroupMessage {
         transfer: u64,
         vote: VoteOf<Types>,
     },
+    /// Asks a Data Replica for the ids of every Replica its group's committed Membership holds,
+    /// answered only once it confirmed it is the Primary Replica: for a Node whose Search-only
+    /// Replica the Catalog no longer places, before it reclaims its state
+    /// ([`Groups::out_of_membership`]).
+    Membership,
 }
 
 /// The records a chunk of a Shard snapshot transfer carries, at least: about a chunk of the
@@ -159,6 +164,15 @@ where
                 GroupMessage::SnapshotEnd { transfer, vote } => {
                     answer(groups.install(shard, &replica, transfer, vote).await)
                 }
+                GroupMessage::Membership => {
+                    let led = leading(&replica, shard, groups.node).await;
+                    let committed = |()| {
+                        let m = replica.raft().metrics().borrow_watched().clone();
+                        let held = m.committed_membership_config.membership().nodes();
+                        held.map(|(id, _)| *id).collect::<Vec<NodeId>>()
+                    };
+                    answer(led.map(committed).map_err(|e| format!("{e:?}")))
+                }
             }
         })
     })
@@ -227,10 +241,14 @@ impl ToReplica {
         ttl: Duration,
     ) -> Result<T, Unreachable<Types>> {
         let unreachable = |e: &dyn Display| Unreachable::from_string(e);
-        let node = Uuid::from_u128(self.to);
-        let address = (self.catalog.upgrade())
-            .and_then(|store| store.snapshot().nodes.get(&node)?.addr.cluster.clone())
-            .ok_or_else(|| unreachable(&format!("no cluster address for Node {node}")))?;
+        let address = (self.catalog.upgrade()).and_then(|store| {
+            let catalog = store.snapshot();
+            let node = node_of(&catalog, self.shard, self.to)?;
+            catalog.nodes.get(&node)?.addr.cluster.clone()
+        });
+        let to = Uuid::from_u128(self.to);
+        let address =
+            address.ok_or_else(|| unreachable(&format!("no cluster address for Replica {to}")))?;
         let call = GroupCall::ShardGroup {
             shard: self.shard,
             to: self.to,
@@ -386,6 +404,19 @@ fn read_chunks(
     }
 }
 
+/// The Node of the Replica whose id in Shard `shard`'s group is `id`: a Data Replica's id is its
+/// Node's, a Search-only Replica's its Replica incarnation, which `catalog` places on its Node.
+/// None for an incarnation `catalog` no longer places: rebuilt or removed since.
+fn node_of(catalog: &Catalog, shard: ShardIdentity, id: NodeId) -> Option<Uuid> {
+    let node = Uuid::from_u128(id);
+    if catalog.nodes.contains_key(&node) {
+        return Some(node);
+    }
+    let (c, at) = crate::coordinator::locate(catalog, shard)?;
+    let mut search_only = c.shards[at].search_only_replicas.iter();
+    search_only.find(|(_, r)| **r == node).map(|(n, _)| *n)
+}
+
 /// The Data Replica of `voters` that initializes Shard `identity`'s group, and so is its first
 /// Primary Replica: the others hold no group until it reaches them, and stand for no election.
 /// Shard by Shard in turn from one the Collection's id picks, so the first Primary Replicas of a
@@ -534,6 +565,18 @@ pub(crate) fn wal_dir(fs: &dyn Fs, placement: &Placement) -> Result<PathBuf, Str
     Ok(wal)
 }
 
+/// Whether the Replica kept at `placement` lost its state while its Node was down, as
+/// [`wal_dir`] refuses it for: its selection record says it ran here, or its Engine Shard opened
+/// here, and its Replication WAL is gone or empty. A Search-only Replica so is rebuilt under a
+/// new Replica incarnation (`coordinator::search_only`).
+pub(crate) fn lost_state(fs: &dyn Fs, placement: &Placement) -> bool {
+    if matches!(placement.lost(&placement.root.join("wal")), Ok(Some(_))) {
+        return true;
+    }
+    let held = fs.list(&placement.root).unwrap_or_default();
+    held.iter().any(|n| n == "docs") && !held.iter().any(|n| n == "wal")
+}
+
 /// How long a search's check that a Replica is its Shard's Primary Replica waits for a majority
 /// to confirm it once its lease has run out ([`leading`]).
 const LEADING_WAIT: Duration = Duration::from_secs(1);
@@ -617,18 +660,26 @@ impl Groups {
         Ok(self.running.get().expect("set above"))
     }
 
-    /// Starts this Node's Replica of the replicated Shard `identity`, open as `shard`, kept at
-    /// `placement`, its Replication WAL in `wal`, in the group of the Data Replicas on `voters`,
-    /// `published` called with each Replica generation it installs, unless it runs or is
-    /// starting already. Returns at once: the Replica opens on the groups'
+    /// Starts this Node's Replica of the replicated Shard `identity`, `id` in its group (this
+    /// Node's id for a Data Replica, its Replica incarnation for a Search-only Replica), open as
+    /// `shard`, kept at `placement`, its Replication WAL in `wal`, in the group of the Data
+    /// Replicas on `voters`, `published` called with each Replica generation it installs, unless
+    /// it runs or is starting already. Returns at once: the Replica opens on the groups'
     /// runtime, and the group is initialized there with `voters` if this Node is the one of them
-    /// that [`initializes`] it and the Replica holds no group yet. A Replica that does not open
-    /// is logged and listed among the Shards not open, so its Node is not ready and serves no
-    /// call until it is restarted, as for a Shard that did not open; it refuses its Shard's ops
-    /// from other Nodes, which ask the next Data Replica.
+    /// that [`initializes`] it and the Replica holds no group yet; a Search-only Replica never
+    /// initializes one, and waits for its Primary Replica to add it ([`keep_membership`]). A
+    /// Replica that does not open is logged and listed among the Shards not open, so its Node is
+    /// not ready and serves no call until it is restarted, as for a Shard that did not open; it
+    /// refuses its Shard's ops from other Nodes, which ask the next Data Replica.
+    ///
+    /// shortcut: a Search-only Replica that does not open is listed so too, where it could be
+    /// rebuilt as one whose state is lost is (`coordinator::search_only`); rebuild it so once a
+    /// Replica's open failures are told apart from its disk's (thoth-ng-5eyq.26).
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
         identity: ShardIdentity,
+        id: NodeId,
         shard: Arc<Shard>,
         placement: Placement,
         wal: PathBuf,
@@ -656,8 +707,8 @@ impl Groups {
                 return;
             }
         };
-        let id = self.node.as_u128();
-        let initialize = initializes(identity, voters) == Some(self.node);
+        let initialize =
+            id == self.node.as_u128() && initializes(identity, voters) == Some(self.node);
         let voters: BTreeSet<NodeId> = voters.iter().map(Uuid::as_u128).collect();
         let (fs, syncer) = (Arc::clone(&self.fs), running.syncer.clone());
         let network = Network {
@@ -676,6 +727,7 @@ impl Groups {
         };
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
+        let kept = self.catalog.clone();
         let open = async move {
             let opened = tokio::task::spawn_blocking(move || {
                 LogStore::open(fs, &wal, &syncer, SEGMENT_BYTES)
@@ -691,6 +743,7 @@ impl Groups {
                 initialized.map_err(|e| format!("initializing its group: {e}"))?;
             }
             tokio::spawn(replica.step_down(QUORUM_LOST_AFTER));
+            tokio::spawn(keep_membership(raft.clone(), identity, kept));
             Ok::<_, String>(replica)
         };
         running.runtime.spawn(async move {
@@ -748,19 +801,20 @@ impl Groups {
         }
     }
 
-    /// This Node's running Replica of Shard `identity`, for a message to Node `to`.
+    /// This Node's running Replica of Shard `identity`, for a message to the Replica `to`: its
+    /// id in the group, its Node's for a Data Replica, its Replica incarnation for a Search-only
+    /// Replica. A message for another Node, or for an incarnation this Node no longer runs, is
+    /// refused: such a Replica is fenced, and its Primary Replica takes it for unreachable.
     fn running_replica(&self, identity: ShardIdentity, to: NodeId) -> Result<Arc<Replica>, String> {
-        if to != self.node.as_u128() {
-            let to = Uuid::from_u128(to);
-            return Err(format!(
-                "this is Node {}, not Node {to}: a message for another Node",
-                self.node
-            ));
-        }
-        match lock(&self.members).get(&identity) {
-            Some(Member::Running(replica)) => Ok(Arc::clone(replica)),
+        let running = match lock(&self.members).get(&identity) {
+            Some(Member::Running(replica)) => Some(Arc::clone(replica)),
+            _ => None,
+        };
+        match running {
+            Some(replica) if replica.raft().metrics().borrow_watched().id == to => Ok(replica),
             _ => Err(format!(
-                "no Replica of Shard {} runs on Node {}",
+                "no Replica {} of Shard {} runs on Node {}",
+                Uuid::from_u128(to),
                 identity.label(),
                 self.node
             )),
@@ -977,6 +1031,45 @@ impl Groups {
                 || members.contains_key(identity)
                 || Arc::strong_count(gate) > 1
         });
+    }
+
+    /// Whether a Primary Replica of Shard `identity`, asked on each Node of `data_replicas` in
+    /// turn, confirms that its group's committed Membership holds no Replica but those of
+    /// `kept`: why not otherwise, as no Data Replica confirmed it, or one holds another. For a
+    /// Node whose Search-only Replica the Catalog no longer places, before it reclaims its state
+    /// (replication design section 9, "A copy removed while cut off"). Blocking, for a thread of
+    /// its own: it waits on other Nodes, never on the reconcile or under `changes`.
+    pub(crate) fn out_of_membership(
+        &self,
+        identity: ShardIdentity,
+        data_replicas: &BTreeSet<Uuid>,
+        kept: &BTreeSet<NodeId>,
+    ) -> Result<(), String> {
+        let running = self.running().map_err(|e| e.to_string())?;
+        running.runtime.block_on(async {
+            let mut why = Vec::new();
+            for node in data_replicas {
+                let to = ToReplica {
+                    shard: identity,
+                    to: node.as_u128(),
+                    transport: Arc::clone(&self.transport),
+                    catalog: self.catalog.clone(),
+                    chunk_bytes: self.chunk_bytes,
+                };
+                let asked = to.call_within::<Vec<NodeId>>(GroupMessage::Membership, LEADING_WAIT * 2);
+                match asked.await {
+                    Ok(held) => match (held.iter()).find(|id| !kept.contains(id)) {
+                        None => return Ok(()),
+                        Some(other) => why.push(format!(
+                            "the Primary Replica on Node {node} holds Replica {} in its group's committed Membership",
+                            Uuid::from_u128(*other)
+                        )),
+                    },
+                    Err(e) => why.push(format!("Node {node}: {e}")),
+                }
+            }
+            Err(why.join("; "))
+        })
     }
 
     /// The gate of Shard `identity`'s opens and stops ([`Self::gates`]).
@@ -1200,6 +1293,179 @@ async fn leave(
     Some(false)
 }
 
+/// How long a Primary Replica waits for the Search-only Replica it added last to take the entry
+/// that added it, from a Shard snapshot and the Replication WAL, before it adds the next all the
+/// same ([`keep_membership`]): one bootstrap at a time, so adding several costs the group one
+/// transfer at a time (replication design section 9, "Backpressure"), and one that does not come
+/// up holds the others back no longer than this.
+const BOOTSTRAP_PACE: Duration = Duration::from_secs(60);
+
+/// How long a membership change [`keep_membership`] proposes waits for its commit before the
+/// Primary Replica looks again.
+const MEMBERSHIP_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a Primary Replica waits for the Catalog to record the removal of a Search-only
+/// Replica it reported before it reports it again ([`keep_membership`]).
+const REPORT_AGAIN: Duration = Duration::from_secs(5);
+
+/// What a Primary Replica does next to bring its group's Membership to what its Catalog asks
+/// ([`membership_step`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// Takes these Search-only Replicas out of the Membership.
+    Remove(BTreeSet<NodeId>),
+    /// Reports to the Catalog that the Search-only Replica of this incarnation, on this
+    /// draining Node, is out of the committed Membership (`Change::SearchOnlyRemoved`).
+    Report(Uuid, Uuid),
+    /// Adds this Search-only Replica (`Raft::add_learner`).
+    Add(NodeId),
+}
+
+/// The next change a Primary Replica whose openraft metrics are `m` makes to bring its group's
+/// Membership to the Search-only Replicas its Catalog places, `placed` (by Node, each with its
+/// Replica incarnation), the Nodes `draining` draining, one at a time, the one before committed (replication design section 9, "Intent in the Catalog,
+/// membership in the group"): first it takes out each Search-only Replica the Catalog does not
+/// place, a draining Node's, or one of an incarnation no longer placed, rebuilt since; then it
+/// reports each draining Node's taken out, for the Catalog to stop placing it; then it adds the
+/// first one placed and missing, once each it holds took the entry that added the last, or
+/// [`BOOTSTRAP_PACE`] after `added`, when it added the last or became the Primary Replica. A
+/// Data Replica is never taken out or added: the Data Replicas and the quorum stay as they are
+/// (thoth-ng-5eyq.29 holds for a change that takes the Primary Replica out, which this never
+/// makes).
+fn membership_step(
+    m: &openraft::RaftMetrics<Types>,
+    placed: &BTreeMap<Uuid, Uuid>,
+    draining: impl Fn(&Uuid) -> bool,
+    added: Instant,
+) -> Option<Step> {
+    let stored = &m.membership_config;
+    if stored.log_id() != m.committed_membership_config.log_id() {
+        return None;
+    }
+    let wanted: BTreeSet<NodeId> = (placed.iter())
+        .filter(|(n, _)| !draining(n))
+        .map(|(_, r)| r.as_u128())
+        .collect();
+    let learners: BTreeSet<NodeId> = stored.membership().non_write_voter_ids().collect();
+    let stale: BTreeSet<NodeId> = learners.difference(&wanted).copied().collect();
+    if !stale.is_empty() {
+        return Some(Step::Remove(stale));
+    }
+    let mut gone = placed
+        .iter()
+        .filter(|(n, r)| draining(n) && !learners.contains(&r.as_u128()));
+    if let Some((node, replica)) = gone.next() {
+        return Some(Step::Report(*node, *replica));
+    }
+    let missing = *wanted.difference(&learners).next()?;
+    let entry = stored.log_id().as_ref().map(|l| l.index);
+    let matched = |to: &NodeId| {
+        let replication = m.replication.as_ref();
+        replication.and_then(|r| r.get(to).cloned().flatten().map(|l| l.index))
+    };
+    let bootstrapping = learners.iter().any(|l| matched(l) < entry);
+    if bootstrapping && added.elapsed() < BOOTSTRAP_PACE {
+        return None;
+    }
+    Some(Step::Add(missing))
+}
+
+/// Brings the Membership of Shard `identity`'s group, whose Raft is `raft`, to the Search-only
+/// Replicas its Node's Catalog `catalog` places, while this Replica is the Primary Replica
+/// ([`membership_step`]): at each change of its metrics, and every half second for a Catalog
+/// change. Each change runs on the groups' runtime and waits for its commit there, never on
+/// the reconcile or under the Coordinator's `changes`; a report to the Catalog commits off it.
+/// Runs until the group stops; spawned beside each Replica.
+async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: Weak<CatalogStore>) {
+    let mut metrics = raft.metrics();
+    let mut added = None;
+    let mut reported: HashMap<Uuid, Instant> = HashMap::new();
+    loop {
+        let changed = tokio::time::timeout(Duration::from_millis(500), metrics.changed()).await;
+        if let Ok(Err(_)) = changed {
+            return;
+        }
+        let m = metrics.borrow_watched().clone();
+        if m.current_leader != Some(m.id) {
+            added = None;
+            continue;
+        }
+        let Some(store) = catalog.upgrade() else {
+            return;
+        };
+        let since = *added.get_or_insert_with(Instant::now);
+        let catalog = store.snapshot();
+        let Some((c, at)) = crate::coordinator::locate(&catalog, identity) else {
+            continue;
+        };
+        let draining = |n: &Uuid| {
+            (catalog.nodes.get(n)).is_some_and(|r| r.state == crate::catalog::NodeState::Draining)
+        };
+        let placed = &c.shards[at].search_only_replicas;
+        let step = membership_step(&m, placed, draining, since);
+        let shard = identity.label();
+        match step {
+            None => {}
+            Some(Step::Remove(out)) => {
+                let members = openraft::ChangeMembers::RemoveNodes(out.clone());
+                let changed = raft.change_membership(members, false);
+                match tokio::time::timeout(MEMBERSHIP_WITHIN, changed).await {
+                    Ok(Ok(_)) => {
+                        let out: Vec<Uuid> = out.into_iter().map(Uuid::from_u128).collect();
+                        tracing::info!(%shard, ?out, "Search-only Replicas taken out of the Replication group");
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(%shard, error = %e, "Search-only Replicas not taken out yet")
+                    }
+                    Err(_) => {
+                        tracing::warn!(%shard, "Search-only Replicas not taken out yet: no commit in time")
+                    }
+                }
+            }
+            Some(Step::Add(to)) => {
+                let changed = raft.add_learner(to, EmptyNode {}, false);
+                match tokio::time::timeout(MEMBERSHIP_WITHIN, changed).await {
+                    Ok(Ok(_)) => {
+                        added = Some(Instant::now());
+                        let to = Uuid::from_u128(to);
+                        tracing::info!(%shard, %to, "a Search-only Replica added to the Replication group");
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(%shard, error = %e, "a Search-only Replica not added yet")
+                    }
+                    Err(_) => {
+                        tracing::warn!(%shard, "a Search-only Replica not added yet: no commit in time")
+                    }
+                }
+            }
+            Some(Step::Report(node, replica)) => {
+                if (reported.get(&replica)).is_some_and(|at| at.elapsed() < REPORT_AGAIN) {
+                    continue;
+                }
+                reported.insert(replica, Instant::now());
+                let change = crate::catalog::Change::SearchOnlyRemoved {
+                    id: Uuid::from_u128(identity.collection_id),
+                    shard: identity.shard_id,
+                    node,
+                    replica,
+                };
+                let committed = tokio::task::spawn_blocking(move || store.commit(change)).await;
+                match committed {
+                    Ok(Ok(_)) => {
+                        tracing::info!(%shard, %node, "a draining Node's Search-only Replica is out of its Replication group: the Catalog places it no more")
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(%shard, %node, error = %e, "the removal of a draining Node's Search-only Replica is not recorded yet")
+                    }
+                    Err(e) => {
+                        tracing::warn!(%shard, error = %e, "the removal's report did not run")
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Whether `replica`, Node `here`'s Replica of Shard `identity`, is its Primary Replica, as its
 /// leader lease says, never as openraft's metrics do (thoth-ng-5eyq.28): a lease run out is
 /// confirmed by a majority within [`LEADING_WAIT`]. Refused otherwise, naming the Primary
@@ -1361,6 +1627,71 @@ pub(crate) fn get_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Primary Replica brings its group's Membership to the Search-only Replicas its Catalog
+    /// places one change at a time, each once the one before committed: it takes out first what
+    /// the Catalog does not place (an incarnation rebuilt since, a draining Node's), then reports
+    /// a draining Node's taken out, then adds the next missing, once each it holds took the entry
+    /// that added the last, or [`BOOTSTRAP_PACE`] after it added the last. It never names a Data
+    /// Replica.
+    #[test]
+    fn the_primary_replica_adds_takes_out_and_reports_search_only_replicas_one_at_a_time() {
+        use openraft::type_config::alias::LogIdOf;
+        use openraft::{Membership, StoredMembership};
+        let at = |i: u64| Some(LogIdOf::<Types>::new_term_index(1, i));
+        let metrics =
+            |learners: &[u128], (stored, committed): (u64, u64), matched: &[(u128, u64)]| {
+                let mut m = openraft::RaftMetrics::<Types>::new_initial(1);
+                let nodes: BTreeMap<NodeId, EmptyNode> = ([1, 2, 3].iter().chain(learners))
+                    .map(|n| (*n, EmptyNode {}))
+                    .collect();
+                let membership = Membership::new(vec![BTreeSet::from([1, 2, 3])], nodes).unwrap();
+                let held = |i| Arc::new(StoredMembership::new(at(i), membership.clone()));
+                m.membership_config = held(stored);
+                m.committed_membership_config = held(committed);
+                m.current_leader = Some(1);
+                let replicated = (matched.iter()).map(|(n, i)| (*n, at(*i)));
+                m.replication = Some(replicated.collect());
+                m
+            };
+        let n = Uuid::from_u128;
+        let placed = BTreeMap::from([(n(4), n(40)), (n(5), n(50))]);
+        let none = |_: &Uuid| false;
+        let (now, long_ago) = (Instant::now(), Instant::now() - BOOTSTRAP_PACE);
+        // None held: the first placed is added.
+        let step = |m, draining: &dyn Fn(&Uuid) -> bool, added| {
+            membership_step(&m, &placed, draining, added)
+        };
+        assert_eq!(
+            step(metrics(&[], (1, 1), &[]), &none, now),
+            Some(Step::Add(40))
+        );
+        // Its add not committed yet: nothing.
+        assert_eq!(step(metrics(&[40], (2, 1), &[]), &none, now), None);
+        // Committed, its Replica not at that entry yet: the next waits, up to the pace.
+        let bootstrapping = metrics(&[40], (2, 2), &[(2, 2), (3, 2), (40, 1)]);
+        assert_eq!(step(bootstrapping.clone(), &none, now), None);
+        assert_eq!(step(bootstrapping, &none, long_ago), Some(Step::Add(50)));
+        let caught_up = metrics(&[40], (2, 2), &[(2, 2), (40, 2)]);
+        assert_eq!(step(caught_up, &none, now), Some(Step::Add(50)));
+        // Each held: nothing.
+        assert_eq!(step(metrics(&[40, 50], (3, 3), &[]), &none, now), None);
+        // An incarnation rebuilt since, and a draining Node's, are taken out together.
+        let rebuilt = BTreeMap::from([(n(4), n(41)), (n(5), n(50))]);
+        let draining = |node: &Uuid| *node == n(5);
+        let m = metrics(&[40, 50], (3, 3), &[]);
+        let out = membership_step(&m, &rebuilt, draining, now);
+        assert_eq!(out, Some(Step::Remove(BTreeSet::from([40, 50]))));
+        // Taken out: the draining Node's is reported, then the rebuilt one added.
+        let m = metrics(&[], (4, 4), &[]);
+        let out = membership_step(&m, &rebuilt, draining, now);
+        assert_eq!(out, Some(Step::Report(n(5), n(50))));
+        let only = BTreeMap::from([(n(4), n(41))]);
+        assert_eq!(
+            membership_step(&m, &only, draining, now),
+            Some(Step::Add(41))
+        );
+    }
 
     /// A Replication WAL's directory is looked for through the Node's `Fs`, as every other file
     /// is: made on a Shard's first open, kept after, refused once gone beside the Engine's files,

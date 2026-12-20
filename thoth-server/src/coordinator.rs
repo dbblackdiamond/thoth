@@ -14,7 +14,7 @@ use crate::shard_service::{ShardClient, ShardRequest, ShardService};
 use crate::stats::ApiStats;
 use crate::transport::{Faults, InMemoryNetwork};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -50,6 +50,7 @@ mod moves;
 mod reset;
 mod route;
 mod search;
+mod search_only;
 pub use aborts::Promotion;
 pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
@@ -102,6 +103,11 @@ pub struct CollectionDecl {
     /// many on distinct Nodes (thoth-ng-5eyq.6).
     #[serde(default = "one")]
     pub data_replicas: u32,
+    /// The Replicas of each Shard, its Data Replicas included: above them, each Shard's
+    /// Replication group holds Search-only Replicas on as many other Nodes (thoth-ng-5eyq.10).
+    /// As many as its Data Replicas when not given.
+    #[serde(default)]
+    pub search_replicas: Option<u32>,
 }
 
 fn one() -> u32 {
@@ -121,6 +127,10 @@ pub struct CollectionInfo {
     /// Not written for 1, so a Collection of one Replica per Shard reads as before.
     #[serde(skip_serializing_if = "is_one")]
     pub data_replicas: u32,
+    /// Not written when the Shards hold no Search-only Replica, so such a Collection reads as
+    /// before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_replicas: Option<u32>,
 }
 
 fn is_one(n: &u32) -> bool {
@@ -395,6 +405,9 @@ pub struct Coordinator {
     /// The `dropping` Collections whose drop task started on this Node since its start: each
     /// runs once per start ([`Coordinator::drops`]).
     drops: Mutex<BTreeSet<Uuid>>,
+    /// The Shards whose Search-only Replica here is rebuilt or reclaimed by a thread of its own
+    /// ([`Coordinator::search_only_upkeep`]).
+    search_only: Mutex<HashSet<ShardIdentity>>,
     /// Wakes the Codebook thread, once it runs ([`Coordinator::follow`]).
     codebooks: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     /// The Moves to this Node whose thread runs here, by id ([`Coordinator::bootstraps`]).
@@ -707,6 +720,7 @@ impl Coordinator {
             not_open,
             changes: Mutex::default(),
             drops: Mutex::default(),
+            search_only: Mutex::default(),
             codebooks: Mutex::default(),
             bootstraps: Mutex::default(),
             exports: Mutex::default(),
@@ -821,6 +835,7 @@ impl Coordinator {
                                 task.expect("a thread for the drop task");
                             }
                             this.remove_dropped_replicated();
+                            this.search_only_upkeep();
                             this.run_moves();
                         }
                         change.is_some()
@@ -1288,8 +1303,15 @@ impl Coordinator {
         let open = |s: &ShardRange| {
             (hosted.iter().flat_map(|h| &h.shards)).any(|h| h.identity.shard_id == s.shard_id)
         };
+        // A Search-only Replica here that lost its state is rebuilt, under a new Replica
+        // incarnation, not opened (`coordinator::search_only`).
+        let lost = |at: usize, s: &ShardRange| {
+            let placement = || self.placement(c.id, s.shard_id, c.identity(at));
+            s.search_only_replicas.contains_key(&self.node_id())
+                && crate::groups::lost_state(&*self.fs, &placement())
+        };
         let placed: Vec<_> = (c.shards.iter().enumerate())
-            .filter(|(_, s)| s.hosted_on(self.node_id()) && !open(s))
+            .filter(|(at, s)| s.hosted_on(self.node_id()) && !open(s) && !lost(*at, s))
             .collect();
         if placed.is_empty() {
             return;
@@ -1351,7 +1373,10 @@ impl Coordinator {
                     if range.replicated() {
                         let (shard, wal) = (Arc::clone(&host.shard), placement.root.join("wal"));
                         let voters = range.data_replicas.clone();
-                        starts.push((identity, shard, placement, wal, voters));
+                        // A Search-only Replica's id in its group is its Replica incarnation.
+                        let here = self.node_id();
+                        let id = range.search_only_replicas.get(&here).unwrap_or(&here);
+                        starts.push((identity, id.as_u128(), shard, placement, wal, voters));
                     }
                     shards.push(Arc::new(host))
                 }
@@ -1378,10 +1403,10 @@ impl Coordinator {
         }
         // Started once hosted, so a Replica generation one installs finds its host to replace;
         // each opens on the groups' runtime: the reconcile waits on no group.
-        for (identity, shard, placement, wal, voters) in starts {
+        for (identity, id, shard, placement, wal, voters) in starts {
             let published = self.publisher(c.id, identity);
             self.groups
-                .start(identity, shard, placement, wal, &voters, published);
+                .start(identity, id, shard, placement, wal, &voters, published);
         }
     }
 
@@ -1537,6 +1562,7 @@ impl Coordinator {
             version: c.version,
             fields: c.fields.iter().map(field).collect(),
             data_replicas: c.data_replicas,
+            search_replicas: c.search_replicas,
         })
     }
 
@@ -1626,6 +1652,10 @@ impl Coordinator {
         if let Some(why) = catalog.refuses_data_replicas(decl.data_replicas) {
             return Err(ApiError::InvalidRequest(why));
         }
+        let search_replicas = decl.search_replicas;
+        if let Some(why) = catalog.refuses_search_replicas(decl.data_replicas, search_replicas) {
+            return Err(ApiError::InvalidRequest(why));
+        }
         let id = Uuid::now_v7();
         let collection = Collection {
             tenant_id,
@@ -1642,6 +1672,7 @@ impl Coordinator {
             codebooks: Default::default(),
             version: 0,
             data_replicas: decl.data_replicas,
+            search_replicas: search_replicas.filter(|s| *s != decl.data_replicas),
         };
         let change = Change::Create {
             collection,
@@ -1677,9 +1708,12 @@ impl Coordinator {
             if existing.state == CollectionState::Dropping {
                 return Err(ApiError::CollectionDropping(decl.name.clone()));
             }
+            let search = |given: Option<u32>, data: u32| given.unwrap_or(data);
             let same = existing.shards.len() == decl.shards as usize
                 && existing.fields == decl.fields
-                && existing.data_replicas == decl.data_replicas;
+                && existing.data_replicas == decl.data_replicas
+                && search(existing.search_replicas, existing.data_replicas)
+                    == search(decl.search_replicas, decl.data_replicas);
             return match same {
                 true => Ok(Some(existing.clone())),
                 false => Err(ApiError::CollectionExists(decl.name.clone())),

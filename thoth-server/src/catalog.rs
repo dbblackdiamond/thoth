@@ -313,6 +313,29 @@ pub enum Change {
     /// as it starts its cluster, at version 0, makes no version either: a new Server's Catalog
     /// stays at version 0.
     RaiseLevel { level: Level },
+    /// The Node `node` lost the state of its Search-only Replica `replica` of Shard `shard` of
+    /// the active Collection `id`: the Replica is placed there anew, under the Replica
+    /// incarnation this change gives it ([`incarnation`]), and rebuilt from its Replication
+    /// group, whose Primary Replica takes the incarnation lost out of its Membership. Refused
+    /// unless the Shard places a Search-only Replica on that Node under `replica`.
+    SearchOnlyLost {
+        id: Uuid,
+        shard: u32,
+        node: Uuid,
+        replica: Uuid,
+    },
+    /// The Primary Replica of Shard `shard` of the active Collection `id` took the Search-only
+    /// Replica `replica` of the draining Node `node` out of its Replication group's Membership,
+    /// and the change committed: the Replica leaves the Shard's Placement, and its Node
+    /// reclaims its state once its group's committed Membership no longer holds it either
+    /// (replication design section 9, "Intent in the Catalog, membership in the group").
+    /// Refused unless the Node is draining and the Shard places that Replica there.
+    SearchOnlyRemoved {
+        id: Uuid,
+        shard: u32,
+        node: Uuid,
+        replica: Uuid,
+    },
 }
 
 /// openraft logs a change by it.
@@ -362,6 +385,24 @@ impl Display for Change {
                 write!(f, "Moves allowed between releases {a} and {b}")
             }
             Change::RaiseLevel { level } => write!(f, "cluster level {level}"),
+            Change::SearchOnlyLost {
+                id,
+                shard,
+                node,
+                replica,
+            } => write!(
+                f,
+                "{id} Shard {shard}'s Search-only Replica {replica} lost on {node}"
+            ),
+            Change::SearchOnlyRemoved {
+                id,
+                shard,
+                node,
+                replica,
+            } => write!(
+                f,
+                "{id} Shard {shard}'s Search-only Replica {replica} removed from {node}"
+            ),
         }
     }
 }
@@ -415,6 +456,16 @@ pub struct Collection {
     /// that adds it ([`Catalog::at_least`]) once the hardening bead names it (thoth-ng-5eyq.26).
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub data_replicas: u32,
+    /// The Replicas of each of its Shards, set at its create when above its Data Replicas: its
+    /// Data Replicas and, on as many other Nodes, Search-only Replicas
+    /// ([`ShardRange::search_only_replicas`]). Not written when it has none, so a Collection
+    /// without them encodes as before.
+    ///
+    /// shortcut: a Node of an earlier release reads such a create as one without Search-only
+    /// Replicas; propose one only at the cluster level of the release that adds it
+    /// ([`Catalog::at_least`]) once the hardening bead names it (thoth-ng-5eyq.26).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_replicas: Option<u32>,
 }
 
 fn one() -> u32 {
@@ -482,6 +533,27 @@ pub struct ShardRange {
     /// the Catalog never names (replication design section 2).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub data_replicas: BTreeSet<Uuid>,
+    /// The Search-only Replicas its Replication group is to hold, beside its Data Replicas: by
+    /// Node, each with its Replica incarnation, its id in the group, which this Catalog gives it
+    /// as it places it, and anew once its state there is lost ([`Change::SearchOnlyLost`]).
+    /// Their Nodes are in its Placement too. The group's Primary Replica brings its Membership
+    /// to them (replication design section 9, "Intent in the Catalog, membership in the
+    /// group"). Empty without any, and not written.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub search_only_replicas: BTreeMap<Uuid, Uuid>,
+}
+
+/// The Replica incarnation of a Search-only Replica of Shard `shard` of Collection `id` that
+/// the change making Catalog version `version` places on Node `node`: alike on every Node
+/// applying it, and never another Replica's id in the group, as each version makes one change.
+pub fn incarnation(id: Uuid, shard: u32, node: Uuid, version: u64) -> Uuid {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(id.as_bytes());
+    hasher.update(&shard.to_le_bytes());
+    hasher.update(node.as_bytes());
+    hasher.update(&version.to_le_bytes());
+    let hash = hasher.finalize();
+    Uuid::from_bytes(hash.as_bytes()[..16].try_into().expect("16 bytes"))
 }
 
 /// A Move of a Shard from one Node to another, as the Catalog lists it (clustering design
@@ -752,6 +824,12 @@ impl Catalog {
                 if let Some(why) = self.refuses_data_replicas(c.data_replicas) {
                     return Err(why);
                 }
+                if let Some(why) = self.refuses_search_replicas(c.data_replicas, c.search_replicas)
+                {
+                    return Err(why);
+                }
+                // As many as its Data Replicas is none beside them: written as before.
+                c.search_replicas = c.search_replicas.filter(|s| *s != c.data_replicas);
                 self.place(&mut c);
                 c.version = version;
                 self.collections.push(c);
@@ -813,6 +891,7 @@ impl Catalog {
                     s.in_sync.remove(&node);
                     s.primary_replica = s.primary_replica.filter(|p| *p != node);
                     s.data_replicas.remove(&node);
+                    s.search_only_replicas.remove(&node);
                 }
                 c.version = version;
                 self.take_out_dropped();
@@ -1055,6 +1134,34 @@ impl Catalog {
                     return Ok(0);
                 }
             }
+            Change::SearchOnlyLost {
+                id,
+                shard,
+                node,
+                replica,
+            } => {
+                let c = self.find(id, CollectionState::Active)?;
+                let s = search_only(c, shard, node, replica)?;
+                (s.search_only_replicas).insert(node, incarnation(id, shard, node, version));
+                c.version = version;
+            }
+            Change::SearchOnlyRemoved {
+                id,
+                shard,
+                node,
+                replica,
+            } => {
+                if (self.nodes.get(&node)).is_none_or(|n| n.state != NodeState::Draining) {
+                    return Err(format!(
+                        "Node {node} is not draining: its Search-only Replica stays"
+                    ));
+                }
+                let c = self.find(id, CollectionState::Active)?;
+                let s = search_only(c, shard, node, replica)?;
+                s.search_only_replicas.remove(&node);
+                s.placement.remove(&node);
+                c.version = version;
+            }
         }
         self.version = version;
         Ok(version)
@@ -1206,17 +1313,21 @@ impl Catalog {
                 *n += 1;
             }
         }
+        // The first of the fewest, in id order, of the Nodes a Shard is not on yet.
+        let mut take = |placed: &BTreeSet<Uuid>| {
+            let fewest = (held.iter_mut())
+                .filter(|(id, _)| !placed.contains(*id))
+                .min_by_key(|(_, n)| **n);
+            fewest.map(|(&id, n)| {
+                *n += 1;
+                id
+            })
+        };
+        let version = self.version + 1;
         for shard in &mut c.shards {
             let mut placed = BTreeSet::new();
             while placed.len() < c.data_replicas.max(1) as usize {
-                // The first of the fewest, in id order, of the Nodes it is not on yet.
-                let fewest = (held.iter_mut())
-                    .filter(|(id, _)| !placed.contains(*id))
-                    .min_by_key(|(_, n)| **n);
-                let Some((&id, n)) = fewest else {
-                    break;
-                };
-                *n += 1;
+                let Some(id) = take(&placed) else { break };
                 placed.insert(id);
             }
             match (c.data_replicas, placed.first()) {
@@ -1226,6 +1337,16 @@ impl Catalog {
                     shard.placement.clone_from(&placed);
                     shard.data_replicas = placed;
                 }
+            }
+            // Its Search-only Replicas, by the same rule, on Nodes its Data Replicas are not on.
+            let search = c.search_replicas.unwrap_or(0) as usize;
+            while shard.placement.len() < search {
+                let Some(node) = take(&shard.placement) else {
+                    break;
+                };
+                shard.placement.insert(node);
+                let replica = incarnation(c.id, shard.shard_id, node, version);
+                shard.search_only_replicas.insert(node, replica);
             }
         }
     }
@@ -1283,13 +1404,14 @@ impl Catalog {
                 "Node {node} is not draining: mark it draining first"
             ));
         }
-        let (mut held, mut replicated) = (Vec::new(), Vec::new());
+        let (mut held, mut replicated, mut search_only) = (Vec::new(), Vec::new(), Vec::new());
         let shards = (self.collections.iter()).flat_map(|c| c.shards.iter().map(move |s| (c, s)));
         for (c, s) in shards.filter(|(_, s)| s.placement.contains(&node)) {
             let shard = format!("`{}` ({}) Shard {}", c.name, c.id, s.shard_id);
-            match s.replicated() {
-                true => replicated.push(shard),
-                false => held.push(shard),
+            match (s.replicated(), s.search_only_replicas.contains_key(&node)) {
+                (true, true) => search_only.push(shard),
+                (true, false) => replicated.push(shard),
+                (false, _) => held.push(shard),
             }
         }
         // shortcut: a Data Replica does not move off a Node yet, as a Move of a replicated
@@ -1299,6 +1421,13 @@ impl Catalog {
             return Err(format!(
                 "Node {node} holds Data Replicas of the replicated Shards {}, which do not move off a Node yet: drop their Collections first",
                 replicated.join(", ")
+            ));
+        }
+        // Each group's Primary Replica takes it out of its Membership, and reports it.
+        if !search_only.is_empty() {
+            return Err(format!(
+                "Node {node} holds Search-only Replicas of the replicated Shards {}, which their Replication groups take out as it drains: try again once they have",
+                search_only.join(", ")
             ));
         }
         match held.is_empty() {
@@ -1330,6 +1459,37 @@ impl Catalog {
         (self.collections.iter_mut())
             .find(|c| c.id == id && c.state == state)
             .ok_or_else(|| format!("no Collection {id} in the state {state:?}"))
+    }
+
+    /// Why a create of `search_replicas` Replicas per Shard beside `data_replicas` Data Replicas
+    /// is refused, if it is: fewer than its Data Replicas, as each is one of them, or more than
+    /// the Nodes not draining, as two of one Shard never share a Node.
+    ///
+    /// shortcut: a Shard of one Data Replica runs no Replication group, so takes no Search-only
+    /// Replica; start one from its local copy (replication design section 9, "From one local
+    /// copy to a group") at stage 4 (thoth-ng-5eyq.26).
+    pub fn refuses_search_replicas(
+        &self,
+        data_replicas: u32,
+        search_replicas: Option<u32>,
+    ) -> Option<String> {
+        let active = (self.nodes.values())
+            .filter(|n| n.state == NodeState::Active)
+            .count();
+        match search_replicas? {
+            s if s < data_replicas => Some(format!(
+                "`search_replicas` is {s}, below `data_replicas`, {data_replicas}: each Data Replica is one of a Shard's Replicas"
+            )),
+            s if s == data_replicas => None,
+            _ if data_replicas == 1 => Some(
+                "`search_replicas` above a `data_replicas` of 1 asks for Search-only Replicas, which a Shard of one Data Replica does not take yet: it runs no Replication group"
+                    .into(),
+            ),
+            s if s as usize > active => Some(format!(
+                "`search_replicas` is {s}, more than the {active} Nodes of the cluster not draining: two Replicas of a Shard never share a Node"
+            )),
+            _ => None,
+        }
     }
 
     /// How many Nodes vote: the largest odd number the voter count and the Nodes allow
@@ -1398,8 +1558,27 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
             moving: None,
             reset: None,
             data_replicas: BTreeSet::new(),
+            search_only_replicas: BTreeMap::new(),
         })
         .collect()
+}
+
+/// Shard `shard` of `c`, which places a Search-only Replica on Node `node` under the Replica
+/// incarnation `replica`, for a change to it; refused otherwise.
+fn search_only(
+    c: &mut Collection,
+    shard: u32,
+    node: Uuid,
+    replica: Uuid,
+) -> Result<&mut ShardRange, String> {
+    let s = (c.shards.iter_mut()).find(|s| s.shard_id == shard);
+    let s = s.ok_or_else(|| format!("Collection {} has no Shard {shard}", c.id))?;
+    match s.search_only_replicas.get(&node) {
+        Some(held) if *held == replica => Ok(s),
+        held => Err(format!(
+            "Shard {shard} places no Search-only Replica {replica} on Node {node}, but {held:?}"
+        )),
+    }
 }
 
 /// What a Collection whose Shards run Replication groups refuses ([`Collection::refuses`]).
@@ -2400,6 +2579,7 @@ mod tests {
             codebooks: Default::default(),
             version: 0,
             data_replicas: 1,
+            search_replicas: None,
         }
     }
 
@@ -2488,6 +2668,7 @@ mod tests {
             codebooks: Default::default(),
             version: 1,
             data_replicas: 1,
+            search_replicas: None,
         };
         let keys = ["", "a", "doc-1", "doc-2", "é", "another key", "k7", "k8"];
         let at = |shards| -> Vec<usize> {
@@ -3153,6 +3334,187 @@ mod tests {
             why.contains("`three`") && !why.contains("move them off"),
             "{why}"
         );
+    }
+
+    #[test]
+    fn search_only_replicas_are_placed_beside_the_data_replicas_and_recorded_with_their_incarnations(
+    ) {
+        let ids: Vec<Uuid> = (1..=5).map(Uuid::from_u128).collect();
+        let node = |state| NodeRecord {
+            addr: NodeAddr::default(),
+            state,
+            voter: false,
+            joined: 0,
+        };
+        let mut nodes: BTreeMap<Uuid, NodeRecord> = ids
+            .iter()
+            .map(|id| (*id, node(NodeState::Active)))
+            .collect();
+        nodes.insert(ids[4], node(NodeState::Draining));
+        let catalog = Catalog {
+            nodes,
+            ..Default::default()
+        };
+        let with = |name: &str, shards, data_replicas, search_replicas| Change::Create {
+            collection: Collection {
+                shards: shard_ranges(shards),
+                data_replicas,
+                search_replicas,
+                ..collection(name)
+            },
+            max_collections: 9,
+        };
+        let changes = [
+            with("searched", 2, 3, Some(4)),
+            with("same", 1, 3, Some(3)),
+            with("below", 1, 3, Some(2)),
+            with("alone", 1, 1, Some(2)),
+            with("over", 1, 3, Some(5)),
+        ];
+        let (mut one, mut other) = (catalog.clone(), catalog);
+        let outcomes: Vec<_> = (changes.iter())
+            .map(|change| one.apply(change.clone()).map(|_| ()))
+            .collect();
+        for change in changes {
+            let _ = other.apply(change);
+        }
+        assert_eq!(one, other, "every Node places and refuses alike");
+        assert!(outcomes[0].is_ok() && outcomes[1].is_ok(), "{outcomes:?}");
+        let refused = |i: usize| outcomes[i].as_ref().unwrap_err().clone();
+        assert!(
+            refused(2).contains("below `data_replicas`"),
+            "{}",
+            refused(2)
+        );
+        assert!(
+            refused(3).contains("a `data_replicas` of 1"),
+            "{}",
+            refused(3)
+        );
+        assert!(
+            refused(4).contains("more than the 4 Nodes"),
+            "{}",
+            refused(4)
+        );
+        // Each Shard's Search-only Replica is on the one Node not draining its Data Replicas
+        // are not on, beside them in its Placement, under an incarnation of its own.
+        let c = one.collection(1, "searched").unwrap().clone();
+        assert_eq!(c.search_replicas, Some(4));
+        let mut incarnations = BTreeSet::new();
+        for s in &c.shards {
+            assert_eq!(s.data_replicas.len(), 3);
+            assert_eq!(s.search_only_replicas.len(), 1);
+            let (node, replica) = s.search_only_replicas.first_key_value().unwrap();
+            assert!(!s.data_replicas.contains(node) && *node != ids[4], "{s:?}");
+            let all: BTreeSet<Uuid> = (s.data_replicas.iter().chain([node])).copied().collect();
+            assert_eq!(s.placement, all);
+            assert!(!ids.contains(replica), "an incarnation is no Node's id");
+            incarnations.insert(*replica);
+        }
+        assert_eq!(incarnations.len(), 2, "one incarnation per Replica");
+        // As many as its Data Replicas: no Search-only Replica, and written as before.
+        let same = one.collection(1, "same").unwrap();
+        assert_eq!(same.search_replicas, None);
+        assert!(same.shards[0].search_only_replicas.is_empty());
+        let names = |name: &str| {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(one.collection(1, name).unwrap(), &mut bytes).unwrap();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            (
+                text.contains("search_replicas"),
+                text.contains("search_only_replicas"),
+            )
+        };
+        assert_eq!(names("same"), (false, false));
+        assert_eq!(names("searched"), (true, true));
+        // A Node holding a Search-only Replica drains once its group took it out.
+        let s = &c.shards[0];
+        let (&on, &replica) = s.search_only_replicas.first_key_value().unwrap();
+        let removed = |replica| Change::SearchOnlyRemoved {
+            id: c.id,
+            shard: s.shard_id,
+            node: on,
+            replica,
+        };
+        let refused = one.apply(removed(replica)).unwrap_err();
+        assert!(refused.contains("not draining"), "{refused}");
+        one.nodes.get_mut(&on).unwrap().state = NodeState::Draining;
+        let why = one.removable(on).unwrap_err();
+        assert!(why.contains("Search-only Replicas"), "{why}");
+        let refused = one.apply(removed(ids[0])).unwrap_err();
+        assert!(
+            refused.contains("places no Search-only Replica"),
+            "{refused}"
+        );
+        let at = one.apply(removed(replica)).unwrap();
+        let after = one.collection(1, "searched").unwrap();
+        assert_eq!(after.version, at, "its Nodes reconcile it");
+        assert!(after.shards[0].search_only_replicas.is_empty());
+        assert_eq!(after.shards[0].placement, s.data_replicas);
+        assert_eq!(
+            after.shards[0].data_replicas, s.data_replicas,
+            "the quorum stays"
+        );
+    }
+
+    #[test]
+    fn a_search_only_replica_whose_state_is_lost_is_placed_anew_under_a_new_incarnation() {
+        let ids: Vec<Uuid> = (1..=4).map(Uuid::from_u128).collect();
+        let nodes = (ids.iter())
+            .map(|id| {
+                let record = NodeRecord {
+                    addr: NodeAddr::default(),
+                    state: NodeState::Active,
+                    voter: false,
+                    joined: 0,
+                };
+                (*id, record)
+            })
+            .collect();
+        let mut catalog = Catalog {
+            nodes,
+            ..Default::default()
+        };
+        let c = Collection {
+            shards: shard_ranges(1),
+            data_replicas: 3,
+            search_replicas: Some(4),
+            ..collection("a")
+        };
+        catalog.apply(creating(c.clone())).unwrap();
+        let s = catalog.collections[0].shards[0].clone();
+        let (&on, &replica) = s.search_only_replicas.first_key_value().unwrap();
+        let lost = |replica| Change::SearchOnlyLost {
+            id: c.id,
+            shard: s.shard_id,
+            node: on,
+            replica,
+        };
+        let refused = catalog.apply(lost(Uuid::from_u128(9))).unwrap_err();
+        assert!(
+            refused.contains("places no Search-only Replica"),
+            "{refused}"
+        );
+        let at = catalog.apply(lost(replica)).unwrap();
+        let after = &catalog.collections[0];
+        assert_eq!(after.version, at, "its Nodes reconcile it");
+        let anew = after.shards[0].search_only_replicas[&on];
+        assert_ne!(anew, replica);
+        assert_eq!(anew, incarnation(c.id, s.shard_id, on, at));
+        assert_eq!(
+            (&after.shards[0].placement, &after.shards[0].data_replicas),
+            (&s.placement, &s.data_replicas),
+            "only its incarnation changes"
+        );
+        // The incarnation lost is not taken again.
+        assert!(catalog.apply(lost(replica)).is_err());
+        // A drop done on its Node takes its Search-only Replica out of the record too.
+        catalog.collections[0].state = CollectionState::Dropping;
+        catalog
+            .apply(Change::Dropped { id: c.id, node: on })
+            .unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.search_only_replicas.is_empty() && !s.placement.contains(&on));
     }
 
     #[test]

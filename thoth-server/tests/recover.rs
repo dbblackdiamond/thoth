@@ -613,6 +613,7 @@ fn change(name: &str) -> Change {
         codebooks: Default::default(),
         version: 0,
         data_replicas: 1,
+        search_replicas: None,
     };
     Change::Create {
         collection,

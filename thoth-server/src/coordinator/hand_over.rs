@@ -376,8 +376,10 @@ impl Coordinator {
     pub(super) fn retire(&self, c: &Collection) {
         let here = self.node_id();
         let moving = lock(&self.bootstraps);
+        // A replicated Shard's Replica no longer placed here, a Search-only Replica removed, goes
+        // only once its group's Membership no longer holds it (`coordinator::search_only`).
         let gone: Vec<u32> = (c.shards.iter())
-            .filter(|s| !s.placement.contains(&here))
+            .filter(|s| !s.placement.contains(&here) && !s.replicated())
             .map(|s| s.shard_id)
             .filter(|s| !(moving.values()).any(|r| r.collection == c.id && r.shard == *s))
             .collect();

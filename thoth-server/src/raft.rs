@@ -1907,6 +1907,7 @@ mod tests {
             codebooks: Default::default(),
             version: 0,
             data_replicas: 1,
+            search_replicas: None,
         }
     }
 
@@ -2049,6 +2050,7 @@ mod tests {
                     codebooks: Default::default(),
                     version: 0,
                     data_replicas: 1,
+                    search_replicas: None,
                 },
                 max_collections: u32::MAX,
             }),
