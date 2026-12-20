@@ -356,3 +356,7 @@ _Avoid_: Generation (alone: Index and Visibility generations are a Manifest's), 
 **Shard incarnation**:
 A number per Shard that rises each time an operator starts its Replication group anew from one surviving Replica, or from none, accepting the loss. A Replica refuses whatever is sent under a lower one.
 _Avoid_: Epoch, generation, Primary term (that rises at each election)
+
+**Replica incarnation**:
+The identity a Search-only Replica has in its Replication group, which the Catalog gives it as it places it, and gives it anew when its state on its Node is lost. Its group's Primary Replica takes the incarnation lost out of the Membership and adds the new one, which starts empty; nothing sent to the one lost reaches the new one. A Data Replica's identity in its group is its Node's.
+_Avoid_: Replica id, learner id, Shard incarnation (that is the whole group's)

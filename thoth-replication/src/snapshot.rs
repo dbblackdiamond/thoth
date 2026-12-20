@@ -540,8 +540,8 @@ fn check_head(payload: &[u8]) -> io::Result<(Head, Manifest)> {
 /// shortcut: the Manifest records the length of a Pack's log alone, and the CRC of a Codebook
 /// alone, which the Engine checks as it loads one; every other file is taken at the length its
 /// FILE record says, each record's CRC32C checked, as a Move's bootstrap takes them (MV1).
-/// Record each file's length and CRC in the Manifest once Shard snapshots cross Nodes on the
-/// Node transport (thoth-ng-5eyq.10).
+/// Record each file's length and CRC in the Manifest, a change to its encoding in
+/// `thoth-format` with its compatibility fixtures, with the hardening (thoth-ng-5eyq.26).
 struct Files {
     /// Those not come yet, with the length the Manifest records, if it does.
     left: BTreeMap<String, Option<u64>>,
@@ -968,7 +968,8 @@ impl Iterator for Records<'_> {
 ///
 /// shortcut: the whole snapshot is staged before it is imported, so the receiver's disk holds
 /// the Shard's bytes twice meanwhile, beside the generation its Replica serves; stream the
-/// records into the import once Search-only Replicas copy Shard snapshots (thoth-ng-5eyq.10).
+/// records into the import, which takes a whole staged file (`Engine::import_generation`), with
+/// the hardening (thoth-ng-5eyq.26).
 pub struct Receiver {
     staged: StagedFile,
     file: Box<dyn FsFile>,

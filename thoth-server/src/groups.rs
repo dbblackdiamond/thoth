@@ -8,8 +8,10 @@
 //! and Node id: `append_entries`, `vote`, `pre_vote` (a Data Replica cut off past its election
 //! timeout asks first, so healed it rejoins without deposing the Primary Replica),
 //! `transfer_leader` (a planned hand-over, and a step-down, cost no election timeout), and a
-//! Shard snapshot, in chunks, to a Data Replica behind the retained Replication WAL, which
-//! installs it over its state as a new Replica generation (INVARIANTS.md RS7).
+//! Shard snapshot, in chunks, to a Replica behind the retained Replication WAL, which installs
+//! it over its state as a new Replica generation (INVARIANTS.md RS7). A Search-only Replica
+//! runs here too, under its Replica incarnation, which the Primary Replica adds to its group
+//! and takes out as the Catalog asks (INVARIANTS.md RS8).
 use crate::catalog::{Catalog, CatalogStore, Collection};
 use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
@@ -309,15 +311,13 @@ impl RaftNetworkV2<Types> for ToReplica {
             .await?)
     }
 
-    /// Sends a Shard snapshot to a Data Replica behind the retained Replication WAL: its records
-    /// read off the runtime, in chunks of about [`SNAPSHOT_CHUNK_BYTES`], one in flight, each
-    /// staged on the receiver; then its end, which the receiver imports into a new Replica
-    /// generation and installs (INVARIANTS.md RS7). Unreachable at the first chunk or end not
-    /// answered, refused or late, and given up as soon as openraft no longer wants it: openraft
-    /// sends it again.
-    ///
-    /// shortcut: a Data Replica alone is sent one, as no Search-only Replica runs in a Server;
-    /// carry one to a Search-only Replica with the Replicas that copy one (thoth-ng-5eyq.10).
+    /// Sends a Shard snapshot to a Replica behind the retained Replication WAL, a Data Replica
+    /// or a Search-only Replica its Primary Replica just added, at its Replica incarnation's
+    /// Node (INVARIANTS.md RS8): its records read off the runtime, in chunks of about
+    /// [`SNAPSHOT_CHUNK_BYTES`], one in flight, each staged on the receiver; then its end, which
+    /// the receiver imports into a new Replica generation and installs (INVARIANTS.md RS7).
+    /// Unreachable at the first chunk or end not answered, refused or late, and given up as
+    /// soon as openraft no longer wants it: openraft sends it again.
     ///
     /// shortcut: a transfer its receiver refuses at its import, short of room or failing a
     /// check, is sent whole again after openraft's backoff of the moment, however often it was
@@ -569,6 +569,12 @@ pub(crate) fn wal_dir(fs: &dyn Fs, placement: &Placement) -> Result<PathBuf, Str
 /// [`wal_dir`] refuses it for: its selection record says it ran here, or its Engine Shard opened
 /// here, and its Replication WAL is gone or empty. A Search-only Replica so is rebuilt under a
 /// new Replica incarnation (`coordinator::search_only`).
+///
+/// shortcut: a Search-only Replica whose selection record is lost with its Shard directory
+/// leaves nothing that tells it from one never started, so it starts empty under its old
+/// incarnation, which its Primary Replica reads as a log reverting; ask its group whether its
+/// committed Membership holds the incarnation before such a Replica starts, with the hardening
+/// (thoth-ng-5eyq.26).
 pub(crate) fn lost_state(fs: &dyn Fs, placement: &Placement) -> bool {
     if matches!(placement.lost(&placement.root.join("wal")), Ok(Some(_))) {
         return true;

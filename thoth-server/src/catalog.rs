@@ -1158,6 +1158,9 @@ impl Catalog {
                 }
                 let c = self.find(id, CollectionState::Active)?;
                 let s = search_only(c, shard, node, replica)?;
+                // shortcut: removed, not placed on another Node, so the Shard holds fewer
+                // Replicas than its `search_replicas` until it is created again; place one
+                // anew with the membership changes of stage 4 (thoth-ng-5eyq.26).
                 s.search_only_replicas.remove(&node);
                 s.placement.remove(&node);
                 c.version = version;
