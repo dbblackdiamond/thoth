@@ -104,6 +104,8 @@ const MIN_SHARD_GETS: usize = 10;
 /// After a Primary Replica's loss, a write and then a get of its Shard answered within: twice the
 /// longest the 100-seed run took, 60 s, with other steps under way.
 const RESUME_WITHIN: Duration = Duration::from_secs(120);
+/// A probe ends within: its bound, and its last request's.
+const PROBE_WITHIN: Duration = Duration::from_secs(120 + 20 * 2 + 10);
 /// A step naming a Shard's Primary Replica waits this long for one to be known.
 const PRIMARY_WITHIN: Duration = Duration::from_secs(5);
 /// A whole seed's run, on a loaded machine: its steps, two drops and creates at their bounds,
@@ -608,9 +610,13 @@ struct Loss {
     /// Whether no other step was under way.
     alone: bool,
     shard: String,
+    /// The Collection and incarnation of its Shard.
+    of: (usize, u32),
     at: Duration,
     wrote: Option<Duration>,
     read: Option<Duration>,
+    /// Its probe ended.
+    ended: bool,
 }
 
 /// What the run saw of each Shard's Primary Replicas.
@@ -1380,9 +1386,11 @@ impl Sim {
                     cause,
                     alone: self.active.load(Ordering::SeqCst) <= 1,
                     shard: label.clone(),
+                    of: (coll, epoch),
                     at: self.at(),
                     wrote: None,
                     read: None,
+                    ended: false,
                 });
                 losses.len() - 1
             };
@@ -1390,15 +1398,19 @@ impl Sim {
                 "{label}'s Primary Replica on n{n} lost ({cause}): probe {k}"
             ));
             let sim = Arc::clone(self);
-            let probe = std::thread::spawn(move || sim.probe(k, (coll, epoch, at), n));
+            let probe = std::thread::spawn(move || {
+                sim.probe(k, (coll, epoch, at), n);
+                lock(&sim.losses)[k].ended = true;
+            });
             lock(&self.probes).push(probe);
         }
     }
 
     /// Probe `k`: a write, then a get, of a key of Shard `at` of incarnation `epoch` of
     /// Collection `coll`, through any Node but `lost`, until each is answered, past the clients'
-    /// stop, unless the incarnation is dropped meanwhile. Either not answered within
-    /// [`RESUME_WITHIN`] of the loss is a violation. Once the write is
+    /// stop. Either not answered within [`RESUME_WITHIN`] of the loss is a violation. A drop of
+    /// the incarnation waits for its probes before it pauses it, so only a probe of a loss
+    /// during the drop itself ends without its answers, its Shard about to go. Once the write is
     /// acknowledged, a get of the key through `lost` too while it is still cut off, by a client
     /// of its own on a thread of its own so as not to delay the probe's get: a former Primary
     /// Replica's get must read the write it did not see, or be refused.
@@ -1422,6 +1434,7 @@ impl Sim {
                 ));
                 break;
             }
+            // Paused or dropped: a loss during the drop of the incarnation.
             let Some((c, e, collection)) = self.begin_op(coll, true) else {
                 break;
             };
@@ -1673,6 +1686,31 @@ impl Sim {
                 lock(&self.recreating)
             }
         };
+        // The incarnation's probes first, each bounded: none is cut short by the pause.
+        let epoch = lock(&self.held)[coll].epoch;
+        let probes = || -> Vec<usize> {
+            let losses = lock(&self.losses);
+            (losses.iter().enumerate())
+                .filter(|(_, l)| l.of == (coll, epoch) && !l.ended)
+                .map(|(k, _)| k)
+                .collect()
+        };
+        let live = probes();
+        if !live.is_empty() {
+            self.line(format!(
+                "step {i}: {name}.{epoch} waits for its probes {live:?} before its pause"
+            ));
+            let began = Instant::now();
+            while probes().iter().any(|k| live.contains(k)) {
+                if began.elapsed() > PROBE_WITHIN {
+                    self.fatal(format!(
+                        "step {i}: the probes of {name}.{epoch} did not end within {PROBE_WITHIN:?}"
+                    ));
+                    return;
+                }
+                std::thread::sleep(ms(100));
+            }
+        }
         let epoch = {
             let mut held = lock(&self.held);
             held[coll].paused = true;
@@ -2146,7 +2184,7 @@ fn run_seed(seed: u64, steps: usize, running: &Mutex<Option<Arc<Sim>>>) -> Repor
         .collect();
     let workers = execute(&sim, &plan);
     for worker in workers {
-        let bound = OPEN_WITHIN + CATALOG_WITHIN * 3 + SETTLE_WITHIN;
+        let bound = PROBE_WITHIN + OPEN_WITHIN + CATALOG_WITHIN * 3 + SETTLE_WITHIN;
         if let Err(why) = join_within(worker, bound) {
             sim.fatal(format!("a step's thread {why}"));
         }
@@ -2160,8 +2198,7 @@ fn run_seed(seed: u64, steps: usize, running: &Mutex<Option<Arc<Sim>>>) -> Repor
     }
     let probes = std::mem::take(&mut *lock(&sim.probes));
     for probe in probes {
-        let bound = RESUME_WITHIN + ANSWER_WITHIN * 2 + Duration::from_secs(10);
-        if let Err(why) = join_within(probe, bound) {
+        if let Err(why) = join_within(probe, PROBE_WITHIN) {
             sim.fatal(format!("a probe's last turn {why}"));
         }
     }
