@@ -6,8 +6,11 @@
 //! the network both ways and one way, cut off a Node, a Shard's Primary Replica or the Catalog's
 //! voters from each other, lose and delay messages, crash a Node, cut its power or stop it as
 //! planned and start it again 1 to 10 s later, stall a Primary Replica's Engine writer, and drop
-//! a Collection and create it again. Each check is a violation the run reports, not a panic in a
-//! thread, and the run fails with the seed, a replay line and its step log.
+//! a Collection and create it again. Each loss of a Primary Replica starts a probe: a write and
+//! a get of a key of its Shard through the other Nodes, timed from the loss, and for a Primary
+//! Replica cut off, a get through it once the write is acknowledged. Each check is a violation
+//! the run reports, not a panic in a thread, and the run fails with the seed, a replay line and
+//! its step log.
 //!
 //! **What repeats from a seed.** The plan: each step's kind, its Nodes or Shards (a Node by its
 //! index, or "the Primary Replica of Shard s", resolved as the step runs), when it begins and how
@@ -86,6 +89,8 @@ const SETTLE_WITHIN: Duration = Duration::from_secs(120);
 /// A Replica's Engine at an entry its Replica's openraft does not report committed this long
 /// after: past the lag of openraft's metrics behind its state machine.
 const COMMIT_LAG: Duration = Duration::from_secs(2);
+/// A step naming a Shard's Primary Replica waits this long for one to be known.
+const PRIMARY_WITHIN: Duration = Duration::from_secs(5);
 /// A whole seed's run, on a loaded machine: its steps, two drops and creates at their bounds,
 /// and the end's settling and checks.
 const SEED_WITHIN: Duration = Duration::from_secs(15 * 60);
@@ -727,6 +732,19 @@ impl Sim {
         current.filter(|(_, n)| self.slots[*n].is_up())
     }
 
+    /// Shard `identity`'s Primary Replica once one is known, within [`PRIMARY_WITHIN`]: a step
+    /// that names it waits out an election.
+    fn primary_within(&self, identity: ShardIdentity) -> Option<(u64, usize)> {
+        let began = Instant::now();
+        loop {
+            let known = self.primary(identity);
+            if known.is_some() || began.elapsed() > PRIMARY_WITHIN || self.aborted() {
+                return known;
+            }
+            std::thread::sleep(ms(50));
+        }
+    }
+
     // --- clients ------------------------------------------------------------------------------
 
     /// An operation on the Collection `pick` (or the next one) begins, unless both are paused:
@@ -750,7 +768,8 @@ impl Sim {
     }
 
     /// One request through Node `node`, which ends unanswered if the Node goes down meanwhile
-    /// or no answer comes within [`ANSWER_WITHIN`] (a violation).
+    /// or no answer comes within [`ANSWER_WITHIN`] (a violation). The request runs on a worker
+    /// of `rt` ([`client_runtime`]), so a handler that blocks its thread is bounded too.
     fn call(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -761,13 +780,28 @@ impl Sim {
             return Err("its Node is down".into());
         };
         let sent = self.at();
+        let (m, p, b) = (method.to_owned(), path.to_owned(), body.to_owned());
+        let h: Vec<(String, String)> = (headers.iter())
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let send = rt.spawn(async move {
+            let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            send_once_as(&api, Some(MANAGEMENT_KEY), &m, &p, &h, &b).await
+        });
+        // Not answered, the request is dropped, and the Node's handle with it.
+        let abort = send.abort_handle();
         let answer = rt.block_on(async {
             tokio::select! {
-                (status, _, answer) = send_once_as(&api, Some(MANAGEMENT_KEY), method, path, headers, body) => Ok((status, answer)),
+                sent = send => match sent {
+                    Ok((status, _, answer)) => Ok((status, answer)),
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(e) => Err(e.to_string()),
+                },
                 _ = gone.wait_for(|g| *g) => Err("its Node went down".to_owned()),
                 _ = tokio::time::sleep(ANSWER_WITHIN) => Err("unanswered".to_owned()),
             }
         });
+        abort.abort();
         if answer.as_ref().is_err_and(|e| e == "unanswered") {
             let at = sent.as_secs_f64();
             self.violation(format!(
@@ -936,7 +970,7 @@ impl Sim {
     /// draws all it may use first, so its draws repeat from the seed whatever the answers.
     fn client(self: &Arc<Self>, me: usize) {
         let mut rng = Rng::new(stream(self.seed, 100 + me as u64));
-        let rt = runtime();
+        let rt = client_runtime();
         let mut n = 0;
         while !self.stop.load(Ordering::SeqCst) {
             let (op, key) = (rng.below(100), format!("k{}", rng.below(KEYS)));
@@ -1231,12 +1265,17 @@ impl Sim {
     }
 
     /// Probe `k`: a write, then a get, of a key of Shard `at` of incarnation `epoch` of
-    /// Collection `coll`, through any Node but `lost`, until each is answered.
+    /// Collection `coll`, through any Node but `lost`, until each is answered. Once the write is
+    /// acknowledged, a get of the key through `lost` too while it is still cut off: a former
+    /// Primary Replica's get must read the write it did not see, or be refused.
     fn probe(self: &Arc<Self>, k: usize, (coll, epoch, at): (usize, u32, usize), lost: usize) {
         let mut rng = Rng::new(stream(self.seed, 1_000 + k as u64));
-        let rt = runtime();
+        let rt = client_runtime();
         let client = 1_000 + k;
-        let since = lock(&self.losses)[k].at;
+        let (since, cause) = {
+            let losses = lock(&self.losses);
+            (losses[k].at, losses[k].cause)
+        };
         let mut key = None;
         let (mut wrote, mut n) = (false, 0);
         while !self.stop.load(Ordering::SeqCst) {
@@ -1287,7 +1326,16 @@ impl Sim {
                         break;
                     }
                 }
+                drop(losses);
                 wrote = true;
+                if cause == "cut off" && self.cut_off(lost) {
+                    if let Some((c, e, _)) = self.begin_op(coll, true) {
+                        if (c, e) == (coll, epoch) {
+                            self.get(&rt, client, (coll, epoch), key, lost);
+                        }
+                        self.end_op(c);
+                    }
+                }
             }
             std::thread::sleep(ms(20));
         }
@@ -1383,7 +1431,7 @@ impl Sim {
             Target::Node(n) => n,
             Target::PrimaryOf(s) => {
                 let (coll, epoch, at, identity) = self.shard(s);
-                match self.primary(identity) {
+                match self.primary_within(identity) {
                     Some((_, n)) => n,
                     None => {
                         let label = self.label(coll, epoch, at);
@@ -1425,7 +1473,7 @@ impl Sim {
     fn stall_step(self: &Arc<Self>, i: usize, s: usize, until: Instant) {
         let (coll, epoch, at, identity) = self.shard(s);
         let label = self.label(coll, epoch, at);
-        let Some((_, n)) = self.primary(identity) else {
+        let Some((_, n)) = self.primary_within(identity) else {
             self.line(format!(
                 "step {i}: {label} has no Primary Replica known: no stall"
             ));
@@ -1549,7 +1597,7 @@ impl Sim {
         (method, path, body): (&str, &str, &str),
         done: impl Fn(StatusCode, &Value) -> bool,
     ) -> Option<(StatusCode, Value)> {
-        let rt = runtime();
+        let rt = client_runtime();
         let began = Instant::now();
         let (mut k, mut last) = (0, String::new());
         loop {
@@ -1605,7 +1653,7 @@ impl Sim {
             .map(|(t, chunk)| {
                 let sim = Arc::clone(self);
                 std::thread::spawn(move || {
-                    let rt = runtime();
+                    let rt = client_runtime();
                     chunk.into_iter().all(|k| sim.resolve_one(&rt, k, t))
                 })
             })
@@ -1840,6 +1888,15 @@ fn execute(sim: &Arc<Sim>, plan: &[Planned]) -> Vec<JoinHandle<()>> {
         sim.end(&plan[i].step, cuts);
     }
     workers
+}
+
+/// A runtime for a client's requests: each runs on its worker ([`Sim::call`]).
+fn client_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 /// A step's thread, running `run`; the step counts as under way until it returns.
