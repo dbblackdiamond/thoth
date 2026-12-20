@@ -7,8 +7,9 @@
 //! voters from each other, lose and delay messages, crash a Node, cut its power or stop it as
 //! planned and start it again 1 to 10 s later, stall a Primary Replica's Engine writer, and drop
 //! a Collection and create it again. Each loss of a Primary Replica starts a probe: a write and
-//! a get of a key of its Shard through the other Nodes, timed from the loss, and for a Primary
-//! Replica cut off, a get through it once the write is acknowledged. Each check is a violation
+//! a get of a key of its Shard through the other Nodes, timed from the loss and each answered
+//! within 120 s of it, and for a Primary Replica cut off, a get through it once the write is
+//! acknowledged (a Node cut off answers no get, by design). Each check is a violation
 //! the run reports, not a panic in a thread, and the run fails with the seed, a replay line and
 //! its step log.
 //!
@@ -30,14 +31,18 @@
 //! once the incarnation ends (before its drop, or once the run is over, with the faults healed),
 //! every write is resolved: sent again under its Op id until answered, it answers the Shard and
 //! Seq it committed at, an acknowledged write the ones it was acknowledged with (a write with no
-//! answer may or may not have happened, and sending it again decides). The gets are checked
-//! against the writes so resolved. A get answered with a document must read a write committed at
-//! the Seq it names, sent before the get was answered, with the very fields it put; a get
-//! answered 404 must be explained by a committed delete sent before it was answered, or by the
-//! key never written. Either must read at or past every write acknowledged before the get was
-//! sent, and at or past what the same client last read of the key (a client's reads never go
-//! back): a 404 counts as read at the earliest Seq that explains it. No two writes commit at one
-//! Shard and Seq.
+//! answer may or may not have happened, and sending it again decides). Then its Replicas are
+//! compared, over every key any of them holds, and each write takes its commit time from its Op
+//! id record. The gets are checked against the writes so resolved. A get answered with a
+//! document must read a write committed at the Seq it names, committed before the get was
+//! answered, with the very fields it put; a get answered 404 must be explained by a delete
+//! committed before it was answered, or by the key never written: a write that commits only
+//! when it is sent again to resolve it explains no get. Either must read at or past every write
+//! acknowledged before the get was sent, and at or past what the same client last read of the
+//! key (a client's reads never go back): a 404 counts as read at the earliest Seq that explains
+//! it. No two writes commit at one Shard and Seq. A get answered 404 for any other reason than
+//! no document or (on a Node yet to apply a create) no Collection fails the run, and so does a
+//! run with less than half its writes acknowledged or its gets answered.
 mod common;
 
 use axum::http::StatusCode;
