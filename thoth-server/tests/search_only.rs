@@ -245,9 +245,9 @@ fn membership(nodes: &[Node], identity: ShardIdentity) -> (BTreeSet<Uuid>, BTree
         .borrow_watched()
         .clone();
     let held = m.committed_membership_config.membership();
-    let voters = held.voter_ids().map(Uuid::from_u128).collect();
+    let data = held.voter_ids().map(Uuid::from_u128).collect();
     let others = held.non_write_voter_ids().map(Uuid::from_u128).collect();
-    (voters, others)
+    (data, others)
 }
 
 /// Shard `identity`'s Replica on `node` applied all its Primary Replica among `nodes` applied.
@@ -391,9 +391,9 @@ fn a_search_only_replica_catches_up_reads_alike_and_is_in_the_membership_beside_
         "the Search-only Replica caught up",
         || caught_up(&nodes, &nodes[s_at], identity),
     );
-    let (voters, others) = membership(&nodes, identity);
+    let (data_replicas, others) = membership(&nodes, identity);
     assert_eq!(
-        (voters, others),
+        (data_replicas, others),
         (s.data_replicas.clone(), BTreeSet::from([replica]))
     );
     let data = at(&nodes, *s.data_replicas.first().unwrap());
@@ -835,13 +835,15 @@ fn write_acknowledgement_latency_during_a_search_only_replica_s_bootstrap() {
             at(1.0)
         )
     };
-    let mut i = 3000;
-    let baseline: Vec<Duration> = (0..300)
-        .map(|_| {
-            i += 1;
-            put(&nodes[q], i)
-        })
-        .collect();
+    let i = std::cell::Cell::new(3000);
+    let next = || {
+        i.set(i.get() + 1);
+        put(&nodes[q], i.get())
+    };
+    let window = |n: usize| -> Vec<Duration> { (0..n).map(|_| next()).collect() };
+    // The new Primary Replica warmed up first, then the window without a bootstrap.
+    window(200);
+    let baseline = window(300);
     restore(&network, on, cut);
     let s_at = at(&nodes, on);
     let started = Instant::now();
@@ -851,11 +853,11 @@ fn write_acknowledgement_latency_during_a_search_only_replica_s_bootstrap() {
         .is_some_and(|s| s.generation() >= 1)
         && caught_up(&nodes, &nodes[s_at], identity))
     {
-        i += 1;
-        during.push(put(&nodes[q], i));
+        during.push(next());
         assert!(started.elapsed() < Duration::from_secs(300), "no bootstrap");
     }
     let bootstrap = started.elapsed();
+    let after = window(300);
     println!(
         "write acknowledgement, Search-only Replica cut off: {}",
         summary(baseline)
@@ -863,5 +865,9 @@ fn write_acknowledgement_latency_during_a_search_only_replica_s_bootstrap() {
     println!(
         "write acknowledgement, during its bootstrap ({bootstrap:?}): {}",
         summary(during)
+    );
+    println!(
+        "write acknowledgement, once it caught up: {}",
+        summary(after)
     );
 }

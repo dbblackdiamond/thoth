@@ -1352,24 +1352,24 @@ fn membership_step(
         .filter(|(n, _)| !draining(n))
         .map(|(_, r)| r.as_u128())
         .collect();
-    let learners: BTreeSet<NodeId> = stored.membership().non_write_voter_ids().collect();
-    let stale: BTreeSet<NodeId> = learners.difference(&wanted).copied().collect();
+    let held: BTreeSet<NodeId> = stored.membership().non_write_voter_ids().collect();
+    let stale: BTreeSet<NodeId> = held.difference(&wanted).copied().collect();
     if !stale.is_empty() {
         return Some(Step::Remove(stale));
     }
     let mut gone = placed
         .iter()
-        .filter(|(n, r)| draining(n) && !learners.contains(&r.as_u128()));
+        .filter(|(n, r)| draining(n) && !held.contains(&r.as_u128()));
     if let Some((node, replica)) = gone.next() {
         return Some(Step::Report(*node, *replica));
     }
-    let missing = *wanted.difference(&learners).next()?;
+    let missing = *wanted.difference(&held).next()?;
     let entry = stored.log_id().as_ref().map(|l| l.index);
     let matched = |to: &NodeId| {
         let replication = m.replication.as_ref();
         replication.and_then(|r| r.get(to).cloned().flatten().map(|l| l.index))
     };
-    let bootstrapping = learners.iter().any(|l| matched(l) < entry);
+    let bootstrapping = held.iter().any(|r| matched(r) < entry);
     if bootstrapping && added.elapsed() < BOOTSTRAP_PACE {
         return None;
     }
@@ -1378,16 +1378,20 @@ fn membership_step(
 
 /// Brings the Membership of Shard `identity`'s group, whose Raft is `raft`, to the Search-only
 /// Replicas its Node's Catalog `catalog` places, while this Replica is the Primary Replica
-/// ([`membership_step`]): at each change of its metrics, and every half second for a Catalog
-/// change. Each change runs on the groups' runtime and waits for its commit there, never on
-/// the reconcile or under the Coordinator's `changes`; a report to the Catalog commits off it.
-/// Runs until the group stops; spawned beside each Replica.
+/// ([`membership_step`]): at each change of its metrics, and, while it leads, every half second
+/// for a Catalog change; a Replica that does not lead waits for its metrics alone. Each change
+/// runs on the groups' runtime and waits for its commit there, never on the reconcile or under
+/// the Coordinator's `changes`; a report to the Catalog commits off it. Runs until the group
+/// stops; spawned beside each Replica.
 async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: Weak<CatalogStore>) {
     let mut metrics = raft.metrics();
     let mut added = None;
     let mut reported: HashMap<Uuid, Instant> = HashMap::new();
     loop {
-        let changed = tokio::time::timeout(Duration::from_millis(500), metrics.changed()).await;
+        let changed = match added {
+            Some(_) => tokio::time::timeout(Duration::from_millis(500), metrics.changed()).await,
+            None => Ok(metrics.changed().await),
+        };
         if let Ok(Err(_)) = changed {
             return;
         }
@@ -1646,9 +1650,9 @@ mod tests {
         use openraft::{Membership, StoredMembership};
         let at = |i: u64| Some(LogIdOf::<Types>::new_term_index(1, i));
         let metrics =
-            |learners: &[u128], (stored, committed): (u64, u64), matched: &[(u128, u64)]| {
+            |search_only: &[u128], (stored, committed): (u64, u64), matched: &[(u128, u64)]| {
                 let mut m = openraft::RaftMetrics::<Types>::new_initial(1);
-                let nodes: BTreeMap<NodeId, EmptyNode> = ([1, 2, 3].iter().chain(learners))
+                let nodes: BTreeMap<NodeId, EmptyNode> = ([1, 2, 3].iter().chain(search_only))
                     .map(|n| (*n, EmptyNode {}))
                     .collect();
                 let membership = Membership::new(vec![BTreeSet::from([1, 2, 3])], nodes).unwrap();
