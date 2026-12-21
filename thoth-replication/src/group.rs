@@ -724,7 +724,7 @@ impl Replica {
         &self.raft
     }
 
-    /// Its Confirmations, held since its start (design section 6; INVARIANTS.md RS8).
+    /// Its Confirmations, held since its start (design section 6; INVARIANTS.md RS9).
     pub fn freshness(&self) -> &Freshness {
         &self.freshness
     }
@@ -919,7 +919,7 @@ impl Replica {
     }
 
     /// The Primary Replica's answer to a probe for a Confirmation (design section 6, step 2;
-    /// INVARIANTS.md RS8), from itself or another Replica: the read position of a Read barrier of
+    /// INVARIANTS.md RS9), from itself or another Replica: the read position of a Read barrier of
     /// the probe's own, confirmed as a get's is ([`Self::get`]) by a majority's answers to a round
     /// sent after the probe arrived, so a probe that arrives while a round is in flight waits for
     /// the next, and the position, `max(no-op, commit)`, is no earlier than every entry committed

@@ -1,5 +1,5 @@
 //! Searches on any Replica of a replicated Shard, held to the Freshness bound (thoth-ng-5eyq.11;
-//! replication design section 6; INVARIANTS.md RS8): Nodes in one process, on one in-memory
+//! replication design section 6; INVARIANTS.md RS9): Nodes in one process, on one in-memory
 //! network, each over its own data directory, the clock each ages its Confirmations on hours
 //! apart from the others'. Search-only Replicas are bead thoth-ng-5eyq.10's: these tests hold
 //! Data Replicas to the rule, the Primary Replica among them.

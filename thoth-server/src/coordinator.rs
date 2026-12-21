@@ -290,7 +290,7 @@ pub enum ApiError {
     },
     /// A search's round on replicated Shard `shard` refused by Node `from`'s Replica, which is
     /// not eligible for it, and says `why`: it holds no Confirmation recent enough that its view
-    /// covers (replication design section 6; INVARIANTS.md RS8), or it does not hold the Codebook
+    /// covers (replication design section 6; INVARIANTS.md RS9), or it does not hold the Codebook
     /// version the Catalog names for the vector definition the search reads (section 9,
     /// "Codebooks"; thoth-ng-5eyq.19). The routing Node asks another Replica.
     ///

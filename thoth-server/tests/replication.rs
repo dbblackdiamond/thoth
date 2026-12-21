@@ -386,7 +386,7 @@ fn replica_on(node: &Node, identity: ShardIdentity) -> Arc<thoth_replication::gr
 /// Waits until every Replica of Shard `identity` on `nodes` covers all it applied in its
 /// Segments and Visibility generation: a search any of them answers then finds each write it
 /// applied, where before one may answer under a Confirmation of before the write, within the
-/// Freshness bound (RS8).
+/// Freshness bound (RS9).
 fn indexed_everywhere(nodes: &[Node], identity: ShardIdentity) {
     until(Duration::from_secs(60), "not indexed everywhere", || {
         nodes.iter().all(|n| {
@@ -1709,7 +1709,7 @@ fn a_search_that_finds_its_own_node_s_replica_failed_stops_its_node() {
 fn a_shard_whose_replicas_halt_at_an_entry_their_engines_refuse_answers_503_and_stops_no_node() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    // A Freshness bound short enough to wait out (RS8).
+    // A Freshness bound short enough to wait out (RS9).
     let bound = Duration::from_secs(2);
     let configs: Vec<Config> = (dirs.iter())
         .map(|d| {
@@ -1745,7 +1745,7 @@ fn a_shard_whose_replicas_halt_at_an_entry_their_engines_refuse_answers_503_and_
     assert!(written.is_err(), "{written:?}");
     // Every Replica halted, or holding no Confirmation within the Freshness bound: one whose
     // Primary Replica halted before telling it the entry committed never applies it, and answers
-    // a search under an older Confirmation until that expires (RS8).
+    // a search under an older Confirmation until that expires (RS9).
     until(Duration::from_secs(30), "halted", || {
         (nodes.iter()).all(|n| {
             let replica = replica_on(n, identity);

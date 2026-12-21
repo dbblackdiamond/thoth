@@ -15,7 +15,7 @@
 //!
 //! Each Replica asks its Primary Replica for a Confirmation at an interval, a probe of its own
 //! over the same transport ([`probe`]), and answers an unflagged search only under one recent
-//! enough that its view covers ([`Groups::fresh`]; design section 6, INVARIANTS.md RS8). A search
+//! enough that its view covers ([`Groups::fresh`]; design section 6, INVARIANTS.md RS9). A search
 //! of a replicated Shard goes to any of its Replicas ([`Groups::search_copy`]).
 use crate::catalog::{Catalog, CatalogStore, Collection};
 use crate::config::ServerConfig;
@@ -559,7 +559,7 @@ pub struct Groups {
 type Avoided = (ShardIdentity, Uuid, Option<u16>);
 
 /// What a search of a replicated Shard is held to, as its Node's configuration sets it (design
-/// section 6; INVARIANTS.md RS8): the Freshness bound, the probe interval and the clock margin,
+/// section 6; INVARIANTS.md RS9): the Freshness bound, the probe interval and the clock margin,
 /// and the clock Confirmations are aged on.
 #[derive(Clone)]
 pub(crate) struct FreshnessRule {
@@ -602,7 +602,7 @@ pub const COMMITTED_APPLIED_LAG: &str = "thoth_replication_committed_applied_ent
 pub const APPLIED_INDEXED_LAG: &str = "thoth_replication_applied_indexed_seqs";
 /// The Seqs a Replica applied that its Visibility generation does not cover yet, by Shard.
 pub const APPLIED_VISIBLE_LAG: &str = "thoth_replication_applied_visible_seqs";
-/// The searches a Replica refused as not fresh enough (INVARIANTS.md RS8), by Shard.
+/// The searches a Replica refused as not fresh enough (INVARIANTS.md RS9), by Shard.
 pub const SEARCHES_REFUSED: &str = "thoth_replication_searches_refused_total";
 
 fn labels(identity: ShardIdentity) -> [(&'static str, String); 2] {
@@ -1332,7 +1332,7 @@ impl Groups {
 
     /// Whether `replica`, this Node's Replica of a replicated Shard, hosted as `host`, may answer
     /// an unflagged search through a view covering `view` (design section 6, step 4;
-    /// INVARIANTS.md RS8): under a Confirmation asked for within the Freshness bound less the
+    /// INVARIANTS.md RS9): under a Confirmation asked for within the Freshness bound less the
     /// clock margin, on its own clock, of its Replica generation, whose position it has applied
     /// through, mapped then to a Seq that both the view's Segments and its Visibility generation
     /// cover. The Confirmation's age in milliseconds, or refused as not eligible, saying why, and

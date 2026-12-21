@@ -8,7 +8,7 @@
 //! instead, from a seed the token keeps. Through the transport (`shard_service`), each round is
 //! one call to each Node naming the Shards it answers for, and the rounds after the clauses go by
 //! DocKey. A replicated Shard is searched on any of its Replicas, held to its Freshness bound
-//! (replication design section 6; INVARIANTS.md RS8), and a page's token names the Replica that
+//! (replication design section 6; INVARIANTS.md RS9), and a page's token names the Replica that
 //! answered each, for the next page to go back to while it answers.
 use super::route::{answered_by, locate, Route};
 use super::{ApiError, Coordinator, Held, MAX_SEARCHES_IN_FLIGHT, SEARCHES_IN_FLIGHT};
@@ -139,7 +139,7 @@ pub struct SearchHit {
 
 /// What one Shard's part of a search covered (the engine's `Freshness`); for a replicated
 /// Shard, the Replica that answered and the age of the Confirmation it answered under
-/// (INVARIANTS.md RS8), its Seq applied as `committed_seq`.
+/// (INVARIANTS.md RS9), its Seq applied as `committed_seq`.
 #[derive(Debug, Serialize)]
 pub struct ShardFreshness {
     pub shard: u32,
@@ -506,7 +506,7 @@ impl Coordinator {
     /// Searches a Collection: up to `top_k` hits, or the page of them the token names. Each
     /// round goes, per Shard, to a Node holding an in-sync Replica as this Node's Catalog places
     /// it, or for a replicated Shard to one of its Replicas ([`Coordinator::search_route`]): one
-    /// that refuses the search, as not eligible for it or not fresh enough (INVARIANTS.md RS8),
+    /// that refuses the search, as not eligible for it or not fresh enough (INVARIANTS.md RS9),
     /// or that is not reached, is passed over for another and the search runs again, at once
     /// while another is left, else after a pause, until nine tenths of the request deadline, then
     /// answering the last refusal; with `allow_partial`, a Shard none of whose Replicas answers

@@ -1,5 +1,5 @@
 //! Bounded freshness for searches (replication design section 6, "How to establish and check the
-//! bound"; INVARIANTS.md RS8; checked first in `spec/freshness`). Each Replica asks its Shard's
+//! bound"; INVARIANTS.md RS9; checked first in `spec/freshness`). Each Replica asks its Shard's
 //! Primary Replica for a Confirmation at an interval (a probe), noting the asking on its own
 //! clock, one that counts suspended time ([`BootClock`]). The Primary Replica answers with a read
 //! position from a Read barrier of the probe's own (`Replica::confirm`). The Replica keeps a few

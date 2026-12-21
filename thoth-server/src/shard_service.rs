@@ -213,7 +213,7 @@ pub enum ShardResponse {
         revision: Option<RevisionFrame>,
     },
     /// To `Search` and `SearchRandom`; with each Shard's Confirmation age, in milliseconds, when
-    /// one is replicated (INVARIANTS.md RS8).
+    /// one is replicated (INVARIANTS.md RS9).
     ///
     /// shortcut: a Node of an earlier release reads no `confirmed`, and a search through it
     /// reports no Confirmation age, as [`ApiError::NotEligible`] (thoth-ng-5eyq.26).

@@ -125,7 +125,7 @@ pub struct ServerConfig {
     pub move_bytes_per_second: u64,
     /// A Replica of a replicated Shard answers an unflagged search only under a Confirmation it
     /// asked its Primary Replica for no longer ago than this, less `search_clock_margin`, on its
-    /// own clock (replication design section 6; INVARIANTS.md RS8). Longer than the probe
+    /// own clock (replication design section 6; INVARIANTS.md RS9). Longer than the probe
     /// interval and the Replica's indexing lag (`engine.log.seal_age` and a Segment's build),
     /// or no Replica answers a search of a Shard under writes.
     #[serde(with = "humantime_serde")]

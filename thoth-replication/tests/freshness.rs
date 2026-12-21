@@ -1,5 +1,5 @@
 //! A Primary Replica's answer to a probe for a Confirmation (thoth-ng-5eyq.11, INVARIANTS.md
-//! RS8, `spec/freshness`): a Read barrier of the probe's own, from a round sent after it arrived
+//! RS9, `spec/freshness`): a Read barrier of the probe's own, from a round sent after it arrived
 //! (the next heartbeat, none sent for it), answered once its Primary term's no-op committed in its
 //! own log, with a read position at or past its commit when the probe arrived. Three Replicas in
 //! one process, on one thread in paused time.
