@@ -2,7 +2,9 @@
 //! replication design section 6; INVARIANTS.md RS9): Nodes in one process, on one in-memory
 //! network, each over its own data directory, the clock each ages its Confirmations on hours
 //! apart from the others'. Data Replicas, the Primary Replica among them, and Search-only
-//! Replicas are held to the one rule.
+//! Replicas are held to the one rule. And a search once no Replica of a Shard may answer within
+//! the bound, as a majority is lost (thoth-ng-5eyq.12; INVARIANTS.md RS10): 503 by default, the
+//! Shard left out with `allow_partial`, answered stale and flagged `failover` with `allow_stale`.
 mod common;
 
 use axum::http::StatusCode;

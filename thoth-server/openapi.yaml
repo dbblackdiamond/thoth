@@ -916,7 +916,8 @@ components:
             the Shard out), as when a majority of its Data Replicas is lost: the answer lists
             the Shard in `failover`. A Replica that may answer fresh is asked first, and answers
             unflagged; the search falls back to a stale answer for a Shard only once each of its
-            Replicas refused it as not fresh, at once, not at the request deadline. A stale
+            Replicas refused it as not fresh or was not reached, at once, not at the request
+            deadline. A stale
             answer still comes from the right Shard and Replica generation, the active Schema
             and Codebooks, and one published view of the Replica's own, its committed writes
             only: only freshness is waived. A Shard none of whose Replicas is reached adds

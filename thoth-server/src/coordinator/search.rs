@@ -655,6 +655,9 @@ impl Coordinator {
                         }
                         // None fresh: with `allow_stale`, asked again at once, stale, the Replicas
                         // in the order a search goes to them, each preferring to answer fresh.
+                        // shortcut: the first stale Replica the route gives answers, however far
+                        // behind another; prefer the one whose view covers most once Replicas
+                        // send readiness hints (thoth-ng-5eyq.15)
                         None if request.allow_stale && avoided.len() == replicas.len() => {
                             stale.insert(at, BTreeSet::new());
                             false
