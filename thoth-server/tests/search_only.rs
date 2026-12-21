@@ -581,7 +581,7 @@ fn with_its_data_replicas_short_of_a_majority_and_the_search_only_replica_up_wri
             );
         }
     });
-    // The Catalog commits a change meanwhile, once it chose its leader among the two up.
+    // The Catalog commits a change meanwhile, once it chose its Catalog Leader among the two up.
     let drain = |draining| runtime().block_on(nodes[0].coordinator.drain(gone, draining));
     until(
         Duration::from_secs(60),

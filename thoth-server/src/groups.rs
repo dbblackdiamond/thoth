@@ -1428,7 +1428,7 @@ fn membership_step(
 /// tried again after a longer wait each time ([`Backoff`]). It lets each Search-only Replica's
 /// log revert, which a Data Replica's never may: one that restarts empty under the Replica
 /// incarnation it ran under (`lost_state`) is sent its state again, and its Primary Replica's
-/// Raft does not fail openraft's check of a follower's log reverting. Runs until the group
+/// Raft does not fail openraft's check of a Replica's log reverting. Runs until the group
 /// stops; spawned beside each Replica.
 ///
 /// shortcut: a Search-only Replica's log may revert only once this Replica, newly the Primary
