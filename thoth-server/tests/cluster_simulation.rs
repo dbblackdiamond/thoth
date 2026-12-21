@@ -127,12 +127,15 @@ const RETENTION: (u64, u64) = (16, 16);
 /// standing, for [`BEHIND_HOLD`].
 const BEHIND_WITHIN: Duration = Duration::from_secs(60);
 const BEHIND_HOLD: Duration = Duration::from_secs(20);
-/// A Replica put behind the purge, brought back, installs a Shard snapshot within: logged, not
-/// a violation (a Replica that never catches up fails the end's comparison).
-// shortcut: counted, not a violation, while FaultFs serializes I/O; lift with thoth-ng-5eyq.42.
+/// A Replica put behind the purge, brought back, installs a Shard snapshot within this long of
+/// no other step under way and every Node up, or it is a violation.
 const INSTALL_WITHIN: Duration = Duration::from_secs(60);
+/// A Replica put behind the purge that has not installed a Shard snapshot this long after it
+/// was brought back, other steps under way all along, is logged, not a violation (one that never
+/// catches up fails the end's comparison).
+const INSTALL_UNDECIDED: Duration = Duration::from_secs(300);
 /// The steps counted: of the Replicas a step put behind the purge, those that installed a Shard
-/// snapshot within [`INSTALL_WITHIN`].
+/// snapshot.
 const INSTALLED: &str = "Shard snapshot installed, of Replicas behind the purge";
 
 fn ms(n: u64) -> Duration {
@@ -2017,6 +2020,8 @@ impl Sim {
         );
         self.count(INSTALLED, false);
         let since = Instant::now();
+        // Since when no other step is under way and every Node is up.
+        let mut quiet: Option<Instant> = None;
         loop {
             let now = self.replica_on(d, identity).map(|r| {
                 let applied = r.raft().metrics().borrow_watched().last_applied;
@@ -2031,8 +2036,20 @@ impl Sim {
                 self.count(INSTALLED, true);
                 return;
             }
-            if self.aborted()
-                || since.elapsed() > INSTALL_WITHIN
+            // This step is under way itself.
+            let alone = self.active.load(Ordering::SeqCst) <= 1;
+            quiet = (alone && self.slots.iter().all(Slot::is_up))
+                .then(|| quiet.unwrap_or_else(Instant::now));
+            let late = quiet.is_some_and(|q| q.elapsed() > INSTALL_WITHIN);
+            if late {
+                self.violation(format!(
+                    "step {i}: n{d}'s Replica of {label} installed no Shard snapshot within {INSTALL_WITHIN:?} of no other step under way and every Node up, {:?} after it was brought back: Replica generation {serves:?}, applied through {applied:?}",
+                    since.elapsed()
+                ));
+            }
+            if late
+                || self.aborted()
+                || since.elapsed() > INSTALL_UNDECIDED
                 || lock(&self.held)[coll].epoch != epoch
             {
                 self.line(format!(
