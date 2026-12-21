@@ -203,7 +203,8 @@ impl Freshness {
     /// bound less the clock margin), on this Replica's clock, of that generation, whose position
     /// the Shard has applied through, mapped then to the Seq of the prefix applied, and which
     /// `covered` reaches. The youngest such Confirmation's age, or why none qualifies.
-    /// Confirmations past `within` are dropped; those of another generation are kept, for a
+    /// Confirmations past `within` qualify nothing but are kept, up to [`HELD`], for the age a
+    /// stale answer reports ([`Self::covered_age`]); those of another generation are kept, for a
     /// search through that generation's view, as one still holding the generation an install
     /// replaced must not drop the new one's.
     pub fn check(
@@ -216,11 +217,9 @@ impl Freshness {
         let now = self.clock.now_ms();
         let within = within.as_millis() as u64;
         let mut inner = lock(&self.inner);
-        inner
-            .held
-            .retain(|c| now.saturating_sub(c.asked_ms) <= within);
         map(&mut inner, applied, generation);
-        let of = || inner.held.iter().filter(|c| c.generation == generation);
+        let live = |c: &&Confirmation| now.saturating_sub(c.asked_ms) <= within;
+        let of = || (inner.held.iter()).filter(|c| c.generation == generation && live(c));
         if let Some(c) = of().rev().find(|c| c.seq.is_some_and(|s| s <= covered)) {
             return Ok(Duration::from_millis(now.saturating_sub(c.asked_ms)));
         }
@@ -232,6 +231,26 @@ impl Freshness {
             },
             (None, None) => Stale::None,
         })
+    }
+
+    /// The age of the youngest Confirmation of Replica generation `generation` that a view
+    /// covering Seq `covered` covers, the Shard applied through `applied`, however old: what a
+    /// search answered stale reports (INVARIANTS.md RS10), as the answer holds every write the
+    /// Primary Replica had committed when it was asked. `None` when the view covers none held:
+    /// none answered since this Replica's start or of that generation, none applied through, or
+    /// the view short of each one's Seq.
+    pub fn covered_age(
+        &self,
+        applied: Option<AppliedPosition>,
+        generation: u64,
+        covered: u64,
+    ) -> Option<Duration> {
+        let now = self.clock.now_ms();
+        let mut inner = lock(&self.inner);
+        map(&mut inner, applied, generation);
+        let c = (inner.held.iter().rev())
+            .find(|c| c.generation == generation && c.seq.is_some_and(|s| s <= covered))?;
+        Some(Duration::from_millis(now.saturating_sub(c.asked_ms)))
     }
 
     /// Maps each Confirmation of Replica generation `generation` whose position the Shard has
@@ -431,6 +450,32 @@ mod tests {
         let margin = Duration::from_millis(sent / 1_000);
         let refused = freshness.check(applied(6, 51), 0, 50, BOUND - margin);
         assert_eq!(refused, Err(Stale::None));
+    }
+
+    /// thoth-ng-5eyq.12: past the bound a view qualifies nothing, and the age a stale answer
+    /// reports is that of the youngest Confirmation the view covers, however old: not of a
+    /// younger one ahead of the view, nor of another Replica generation; none before any is
+    /// answered. It fails with expired Confirmations dropped by a check, as before.
+    #[test]
+    fn a_stale_answer_reports_the_youngest_confirmation_its_view_covers_however_old() {
+        let (clock, freshness) = at(0);
+        assert_eq!(freshness.covered_age(applied(5, 50), 0, 50), None);
+        let first = freshness.ask();
+        assert!(freshness.answered(first, entry(5), 0));
+        freshness.map(applied(5, 50), 0);
+        clock.advance(Duration::from_secs(3));
+        let second = freshness.ask();
+        assert!(freshness.answered(second, entry(9), 0));
+        freshness.map(applied(9, 90), 0);
+        clock.advance(BOUND + Duration::from_secs(1));
+        assert_eq!(freshness.check(applied(9, 90), 0, 90, BOUND), Err(Stale::None));
+        // Through a view covering Seq 90, the second; through one short of it, the first.
+        let after_check = freshness.covered_age(applied(9, 90), 0, 90);
+        assert_eq!(after_check, Some(BOUND + Duration::from_secs(1)));
+        let short = freshness.covered_age(applied(9, 90), 0, 89);
+        assert_eq!(short, Some(BOUND + Duration::from_secs(4)));
+        assert_eq!(freshness.covered_age(applied(9, 90), 0, 49), None);
+        assert_eq!(freshness.covered_age(applied(9, 90), 1, 90), None);
     }
 
     /// The suspended-time clock moves forward, in milliseconds.
