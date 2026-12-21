@@ -800,8 +800,8 @@ fn measure_probes_and_search_latency() {
     };
     let (nodes, _, _) = three(&network, &dirs, (BOUND, 0), defaults);
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
-    // The idle Shard's probes and Replication heartbeats (its only AppendEntries, those a probe's
-    // Read barrier sends among them), each answered, counted where they arrive; the probes timed
+    // The idle Shard's probes and Replication heartbeats (its only AppendEntries, any a probe's
+    // Read barrier forces among them), each answered, counted where they arrive; the probes timed
     // at the Primary Replica's Node.
     let (probes, heartbeats, latencies) = (
         Arc::new(AtomicU64::new(0)),
