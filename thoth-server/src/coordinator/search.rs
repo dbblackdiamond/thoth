@@ -671,7 +671,9 @@ impl Coordinator {
                             out.insert(at);
                         }
                         (true, false) if now >= bound => {
-                            // Saying why if a Replica of this Shard refused as not eligible.
+                            // Saying why, with `Retry-After`, only if a Replica of this Shard
+                            // refused as not eligible (thoth-ng-5eyq.12: before, the last such
+                            // refusal of any Shard, maybe one answered since, stale or not).
                             let why = ineligible.filter(|e| {
                                 matches!(e, ApiError::NotEligible { shard: s, .. } if *s == shard)
                             });
