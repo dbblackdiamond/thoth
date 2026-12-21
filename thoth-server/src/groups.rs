@@ -548,11 +548,15 @@ pub struct Groups {
     /// The Replicas a search round refused lately, by Shard and Node and the vector field the
     /// search read, if any, and until when the next searches go to another
     /// ([`Self::search_copy`]).
-    search_avoided: Mutex<HashMap<(ShardIdentity, Uuid, Option<u16>), Instant>>,
+    search_avoided: Mutex<HashMap<Avoided, Instant>>,
     /// The probes served here in flight, by Shard and the number of the Replica asking
     /// ([`Probing`]).
     probing: Mutex<HashSet<(ShardIdentity, u64)>>,
 }
+
+/// A Replica a search round refused ([`Groups::avoid`]): its Shard, its Node, and the vector field
+/// the search read, if any.
+type Avoided = (ShardIdentity, Uuid, Option<u16>);
 
 /// What a search of a replicated Shard is held to, as its Node's configuration sets it (design
 /// section 6; INVARIANTS.md RS8): the Freshness bound, the probe interval and the clock margin,

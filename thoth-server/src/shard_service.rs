@@ -891,9 +891,7 @@ impl ShardService {
                         if let Err(e) = self.holds_confirmation(shard) {
                             return Some(e);
                         }
-                        if clauses.vector.is_none() {
-                            return None;
-                        }
+                        clauses.vector.as_ref()?;
                         let catalog = self.catalog.upgrade().map(|store| store.snapshot());
                         let c = (catalog.as_deref())
                             .and_then(|c| crate::coordinator::locate(c, shard.identity));
