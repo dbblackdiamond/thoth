@@ -604,7 +604,7 @@ impl Coordinator {
                     self.groups.avoid(shard, from, cause);
                     let catalog = self.catalog.snapshot();
                     let (c, at) = locate(&catalog, shard).ok_or(ApiError::ShardUnavailable)?;
-                    let replicas = &c.shards[at].data_replicas;
+                    let replicas = &c.shards[at].replicas();
                     // Every Replica of the Shard refused lately for a search like this one, none
                     // to pass on to, or the bound passed while they refuse in turn.
                     let avoided = self.groups.avoided(shard, replicas, vector);

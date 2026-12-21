@@ -6,8 +6,8 @@
 //! snapshot and the Replication WAL; one whose Node drains is taken out of the group, then out
 //! of the Catalog, and its Node reclaims its state only once its group's committed Membership no
 //! longer holds it. Nodes in one process, on one in-memory network, each over its own data
-//! directory. Serving searches from a Search-only Replica is thoth-ng-5eyq.11's: none is routed
-//! to one here.
+//! directory. A Search-only Replica serves searches under the Freshness bound as every Replica
+//! does (thoth-ng-5eyq.11, `tests/freshness.rs`).
 mod common;
 
 use axum::http::StatusCode;
@@ -291,7 +291,7 @@ fn held(node: &Node, identity: ShardIdentity, i: u64) -> Option<(Vec<u8>, Vec<u8
     revision.map(|r| (r.pk, r.payload))
 }
 
-/// Every search through each of `nodes` answers all `n` writes, from the Data Replicas.
+/// Every search through each of `nodes` answers all `n` writes, from any Replica, once it does.
 fn searches_find(nodes: &[Node], collection: &str, n: usize) {
     for node in nodes {
         let found = || {
@@ -390,7 +390,7 @@ fn restore(network: &InMemoryNetwork, node: Uuid, handler: Handler) {
 /// the Search-only Replica beside the Data Replicas, under its Replica incarnation, and the
 /// Collection reports it. Its group's Primary Replica adds it to the committed Membership, not
 /// among the Data Replicas, which alone vote; it catches up and holds every write alike with
-/// them. Every search through every Node finds every write, none of it routed to it.
+/// them. Every search through every Node finds every write.
 #[test]
 fn a_search_only_replica_catches_up_reads_alike_and_is_in_the_membership_beside_the_data_replicas()
 {

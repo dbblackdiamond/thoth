@@ -1,8 +1,8 @@
 //! Searches on any Replica of a replicated Shard, held to the Freshness bound (thoth-ng-5eyq.11;
 //! replication design section 6; INVARIANTS.md RS9): Nodes in one process, on one in-memory
 //! network, each over its own data directory, the clock each ages its Confirmations on hours
-//! apart from the others'. Search-only Replicas are bead thoth-ng-5eyq.10's: these tests hold
-//! Data Replicas to the rule, the Primary Replica among them.
+//! apart from the others'. Data Replicas, the Primary Replica among them, and Search-only
+//! Replicas are held to the one rule.
 mod common;
 
 use axum::http::StatusCode;
@@ -75,9 +75,11 @@ fn up(config: &Config, network: &Arc<InMemoryNetwork>) -> Node {
     }
 }
 
-/// Three Nodes over `dirs`, Node `i` configured by [`node_config`] then `tune(i, ..)`, joined
-/// to Node 0; then a Collection `fresh` of one Shard on all three, its Primary Replica on Node
-/// 0, and `docs` documents written: the Nodes, their configurations and the Shard's identity.
+/// A Node over each of `dirs`, three or four, Node `i` configured by [`node_config`] then
+/// `tune(i, ..)`, joined to Node 0; then a Collection `fresh` of one Shard on all of them, its
+/// Primary Replica on Node 0, and `docs` documents written: the Nodes, their configurations and
+/// the Shard's identity. A fourth Node holds a Search-only Replica beside the 3 Data Replicas,
+/// and comes last.
 fn three(
     network: &Arc<InMemoryNetwork>,
     dirs: &[tempfile::TempDir],
@@ -85,14 +87,14 @@ fn three(
     tune: impl Fn(usize, &mut Config),
 ) -> (Vec<Node>, Vec<Config>, ShardIdentity) {
     global_telemetry();
-    let configs: Vec<Config> = (dirs.iter().enumerate())
+    let mut configs: Vec<Config> = (dirs.iter().enumerate())
         .map(|(i, d)| {
             let mut config = node_config(d.path(), i, bound);
             tune(i, &mut config);
             config
         })
         .collect();
-    let nodes: Vec<Node> = configs.iter().map(|c| up(c, network)).collect();
+    let mut nodes: Vec<Node> = configs.iter().map(|c| up(c, network)).collect();
     for node in &nodes[1..] {
         runtime()
             .block_on(node.coordinator.join(nodes[0].id().to_string()))
@@ -100,19 +102,29 @@ fn three(
     }
     let fields = json!({ "title": { "text": {} } });
     let identity = create(&nodes, "fresh", fields);
+    if let Some(s) = search_only_at(&nodes, "fresh") {
+        let last = nodes.len() - 1;
+        nodes.swap(s, last);
+        configs.swap(s, last);
+        hand_to(&nodes, 0, identity);
+    }
     runtime().block_on(async {
         for i in 0..docs {
-            let (status, written) = put(&nodes[i as usize % 3], i).await;
+            let (status, written) = put(&nodes[i as usize % nodes.len()], i).await;
             assert_eq!(status, StatusCode::OK, "{written}");
         }
     });
     (nodes, configs, identity)
 }
 
-/// A Collection `name` of one Shard with `fields`, on all three `nodes`, its Primary Replica on
-/// Node 0: its Shard's identity.
+/// A Collection `name` of one Shard with `fields`, on all `nodes`, 3 Data Replicas and a
+/// Search-only Replica on a fourth Node, if any, its Primary Replica on Node 0, or on Node 1
+/// where Node 0 holds the Search-only Replica: its Shard's identity.
 fn create(nodes: &[Node], name: &str, fields: Value) -> ShardIdentity {
-    let decl = json!({ "name": name, "shards": 1, "data_replicas": 3, "fields": fields });
+    let replicas = nodes.len();
+    let decl = json!({
+        "name": name, "shards": 1, "data_replicas": 3, "search_replicas": replicas, "fields": fields
+    });
     let start = Instant::now();
     loop {
         let body = decl.to_string();
@@ -127,8 +139,23 @@ fn create(nodes: &[Node], name: &str, fields: Value) -> ShardIdentity {
         let catalog = nodes[2].coordinator.catalog();
         Some(catalog.collection(1, name)?.identity(0))
     });
-    hand_to(nodes, 0, identity);
+    hand_to(
+        nodes,
+        usize::from(search_only_at(nodes, name) == Some(0)),
+        identity,
+    );
     identity
+}
+
+/// The position among `nodes` of the Node of Collection `name`'s Search-only Replica, if any.
+fn search_only_at(nodes: &[Node], name: &str) -> Option<usize> {
+    let catalog = until_some(|| {
+        let catalog = nodes[0].coordinator.catalog();
+        catalog.collection(1, name).is_some().then_some(catalog)
+    });
+    let shard = &catalog.collection(1, name)?.shards[0];
+    let (on, _) = shard.search_only_replicas.first_key_value()?;
+    nodes.iter().position(|n| n.id() == *on)
 }
 
 /// Stops `node`, its Coordinator dropped once nothing else holds it.
@@ -407,7 +434,7 @@ fn every_data_replica_answers_searches_under_a_confirmation_of_its_own_whatever_
     answered_by(&nodes[1], ids[1], 20);
 }
 
-/// Criterion 2, of Data Replicas (a Search-only Replica's is thoth-ng-5eyq.10's): the Primary
+/// Criterion 2, of Data Replicas (with a Search-only Replica, the test after the next): the Primary
 /// Replica cut off alone while the other two Data Replicas elect and acknowledge writes answers
 /// no search sent through its Node later than the Freshness bound after the cut, by the test's
 /// clock, each search's send time recorded; healed, it answers again.
@@ -464,6 +491,229 @@ fn a_primary_replica_cut_off_alone_answers_no_search_sent_later_than_the_bound_a
     assert!(sent.iter().any(|(at, _)| *at > BOUND));
     network.heal();
     answered_by(&nodes[0], ids[0], 25);
+}
+
+/// Criterion 1 with a Search-only Replica: on 4 Nodes, 3 Data Replicas and 4 Replicas per
+/// Shard, the Primary Replica, the other Data Replicas and the Search-only Replica alike answer
+/// searches through their Nodes, each under a Confirmation of its own; a later page through
+/// another Node goes to the Search-only Replica its token names.
+#[test]
+fn every_replica_a_search_only_replica_among_them_answers_searches_under_a_confirmation_of_its_own()
+{
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, _) = three(&network, &dirs, (BOUND, 20), |_, _| {});
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    assert_eq!(search_only_at(&nodes, "fresh"), Some(3));
+    for (n, node) in nodes.iter().enumerate() {
+        let found = answered_by(node, ids[n], 20);
+        let age = age_within(&found, BOUND);
+        eprintln!("Node {n}'s Replica answered under a Confirmation {age} ms old");
+    }
+    let mut request = query();
+    request["page_size"] = json!(5);
+    let first = until_some(|| {
+        let (status, found) = search(&nodes[3], &request);
+        (status == StatusCode::OK && replica_of(&found) == Some(ids[3])).then_some(found)
+    });
+    request["pagination_token"] = first["pagination_token"].clone();
+    let (status, second) = search(&nodes[1], &request);
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(replica_of(&second), Some(ids[3]), "{second}");
+    assert_eq!(hits(&second), 5, "{second}");
+}
+
+/// Criterion 2 with a Search-only Replica: the Primary Replica and the Search-only Replica cut
+/// off together while the other two Data Replicas elect and acknowledge writes. Neither answers
+/// a search sent through its Node later than the Freshness bound after the cut, by the test's
+/// clock, each search's send time recorded, though the old Primary Replica's heartbeats still
+/// reach the Search-only Replica past it; healed, both answer again.
+#[test]
+fn a_search_only_replica_cut_off_with_its_primary_replica_answers_no_search_sent_later_than_the_bound(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, identity) = three(&network, &dirs, (BOUND, 20), |_, _| {});
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    // Each answered under a Confirmation young enough to answer searches for seconds after it.
+    for n in [3, 0] {
+        until_some(|| {
+            let found = answered_by(&nodes[n], ids[n], 20);
+            (age_within(&found, BOUND) < 2_500).then_some(())
+        });
+    }
+    // When each Replication group message reaching the Search-only Replica's Node arrives: past
+    // the cut, only the old Primary Replica's.
+    let appends = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&appends);
+    let _ = wrap(&network, ids[3], move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if group_message(&request).as_deref() == Some("Append") {
+                seen.lock().unwrap().push(Instant::now());
+            }
+            handler(request)
+        })
+    });
+    let cut = Instant::now();
+    for off in [ids[0], ids[3]] {
+        for other in [ids[1], ids[2]] {
+            network.partition(&off.to_string(), &other.to_string());
+        }
+    }
+    // Through each Node on a thread of its own: a search refused by every Replica it reaches
+    // waits out its deadline for the two it does not.
+    let sent = std::thread::scope(|s| {
+        let searches = [0, 3].map(|n| {
+            let (nodes, ids) = (&nodes, &ids);
+            s.spawn(move || {
+                let mut sent = Vec::new();
+                while cut.elapsed() < BOUND * 2 {
+                    let at = cut.elapsed();
+                    let (status, found) = search(&nodes[n], &query());
+                    let by = replica_of(&found).and_then(|by| ids.iter().position(|i| *i == by));
+                    sent.push((n, at, status, by));
+                    match status {
+                        StatusCode::OK => {
+                            assert!(at < BOUND, "sent {at:?} after the cut: {found}");
+                            assert!(by == Some(0) || by == Some(3), "{found}");
+                            age_within(&found, BOUND);
+                        }
+                        StatusCode::SERVICE_UNAVAILABLE => {}
+                        status => panic!("{status} {found}"),
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                sent
+            })
+        });
+        runtime().block_on(async {
+            for i in 20..25 {
+                let (status, written) = until_ok(|| put(&nodes[1], i)).await;
+                assert_eq!(status, StatusCode::OK, "{written}");
+            }
+        });
+        let elected = (replica_on(&nodes[1], identity).raft().metrics())
+            .borrow_watched()
+            .clone();
+        assert_ne!(elected.current_leader, Some(ids[0].as_u128()));
+        searches.map(|s| s.join().unwrap()).concat()
+    });
+    for n in [0, 3] {
+        let through = sent.iter().filter(|(m, ..)| *m == n);
+        let ok = through.clone().filter(|(.., s, _)| *s == StatusCode::OK);
+        let last = ok.clone().map(|(_, at, ..)| *at).max();
+        let after: Vec<_> = (through.filter(|(_, at, ..)| *at > BOUND))
+            .map(|(_, at, s, _)| (*at, *s))
+            .collect();
+        eprintln!(
+            "through Node {n}: {} answered, the last sent {last:?} after the cut; sent past the bound: {after:?}",
+            ok.count()
+        );
+    }
+    for n in [0, 3] {
+        let answered = |(m, at, status, by): &(usize, Duration, StatusCode, Option<usize>)| {
+            *m == n && *at < BOUND && *status == StatusCode::OK && *by == Some(n)
+        };
+        assert!(
+            sent.iter().any(answered),
+            "Node {n}'s Replica never answered"
+        );
+        assert!(sent.iter().any(|(m, at, _, _)| *m == n && *at > BOUND));
+    }
+    let late = (appends.lock().unwrap().iter())
+        .filter(|at| at.saturating_duration_since(cut) > BOUND)
+        .count();
+    eprintln!("group messages from the old Primary Replica past the bound: {late}");
+    assert!(late > 0, "the old Primary Replica's heartbeats stopped");
+    network.heal();
+    answered_by(&nodes[3], ids[3], 25);
+    answered_by(&nodes[0], ids[0], 25);
+}
+
+/// thoth-ng-5eyq.10's criterion 5: a Search-only Replica rebuilt from a Shard snapshot answers
+/// no search until a Confirmation covers its view. Running empty under its new Replica
+/// incarnation, its Shard snapshot held back, it holds Confirmations it has not applied through
+/// and refuses every search round, while every search through its Node is answered whole by
+/// another Replica. Sent its Shard snapshot, it answers.
+#[test]
+fn a_search_only_replica_rebuilt_from_a_shard_snapshot_answers_no_search_until_a_confirmation_covers_its_view(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    // Each Replica builds a Replication checkpoint every 16 entries and keeps 16 behind it, so
+    // one rebuilt after 40 writes more is sent a Shard snapshot.
+    let retaining = |_: usize, config: &mut Config| {
+        config.server.replication_retention = Some((16, 16));
+        config.server.snapshot_chunk_bytes = Some(4 << 10);
+    };
+    let (mut nodes, configs, identity) = three(&network, &dirs, (BOUND, 10), retaining);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let incarnation = |nodes: &[Node]| {
+        let catalog = nodes[0].coordinator.catalog();
+        let shard = &catalog.collection(1, "fresh").unwrap().shards[0];
+        shard.search_only_replicas[&ids[3]]
+    };
+    let before = incarnation(&nodes);
+    answered_by(&nodes[3], ids[3], 10);
+    stop(&network, nodes.pop().unwrap());
+    runtime().block_on(async {
+        for i in 10..50 {
+            let (status, written) = until_ok(|| put(&nodes[i as usize % 3], i)).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    // Each Replica left answers whole from now on: its view never shrinks.
+    for (n, node) in nodes.iter().enumerate() {
+        answered_by(node, ids[n], 50);
+    }
+    let collection = Uuid::from_u128(identity.collection_id).to_string();
+    let shard = (configs[3]
+        .server
+        .data_dir
+        .join("collections")
+        .join(collection))
+    .join(format!("shard-{}", identity.shard_id));
+    std::fs::remove_dir_all(&shard).unwrap();
+    // Back, its Shard snapshot refused until the hold below ends.
+    nodes.push(up(&configs[3], &network));
+    let saved = wrap(&network, ids[3], |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if group_message(&request).as_deref() != Some("SnapshotChunk") {
+                return handler(request);
+            }
+            let mut refused = Vec::new();
+            ciborium::into_writer(&Err::<(), _>("held by the test"), &mut refused).unwrap();
+            Box::pin(std::future::ready(refused))
+        })
+    });
+    let running = |node: &Node| {
+        let running = node.coordinator.groups().running_replicas();
+        running
+            .into_iter()
+            .find(|(i, _)| *i == identity)
+            .map(|(_, r)| r)
+    };
+    let replica = until_some(|| {
+        let anew = incarnation(&nodes);
+        let r = running(&nodes[3])?;
+        let id = r.raft().metrics().borrow_watched().id;
+        (anew != before && id == anew.as_u128() && r.freshness().age().is_some()).then_some(r)
+    });
+    let (held, mut unapplied) = (Instant::now(), 0);
+    while held.elapsed() < Duration::from_secs(3) {
+        let refused = round(&network, &nodes[3], identity);
+        assert!(stale(&refused, ""), "{refused:?}");
+        unapplied += usize::from(stale(&refused, "not applied through"));
+        let (status, found) = search(&nodes[3], &query());
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_ne!(replica_of(&found), Some(ids[3]), "{found}");
+        assert_eq!(hits(&found), 50, "{found}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(unapplied > 0);
+    restore(&network, ids[3], saved);
+    answered_by(&nodes[3], ids[3], 50);
+    assert!(replica.shard().is_some_and(|s| s.generation() >= 1));
 }
 
 /// `call` again until it answers 200, for at most 30 seconds: its last answer.

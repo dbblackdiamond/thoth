@@ -617,6 +617,17 @@ impl ShardRange {
         !self.data_replicas.is_empty()
     }
 
+    /// The Nodes of every Replica of its Replication group, its Data Replicas' and its
+    /// Search-only Replicas': those a search may go to (INVARIANTS.md RS9).
+    pub fn replicas(&self) -> BTreeSet<Uuid> {
+        let search_only = self.search_only_replicas.keys().copied();
+        self.data_replicas
+            .iter()
+            .copied()
+            .chain(search_only)
+            .collect()
+    }
+
     /// The Nodes that train its Collection's Codebooks through it, in turn ([`Catalog::trainer`],
     /// [`Catalog::stand_in`]): its Primary Replica's; a replicated Shard's Data Replicas', lowest
     /// Node id first, as the Catalog names no Primary Replica for it, so every Node applying a

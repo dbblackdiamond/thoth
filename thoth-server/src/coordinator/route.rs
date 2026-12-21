@@ -34,10 +34,12 @@ pub(crate) fn fenced(shard: &ShardHost, primary_term: u64) -> bool {
 
 /// Whether Node `node` holds an in-sync Replica of Shard `s` as its Catalog places it, which a
 /// search may read; a Node alone in its Catalog too ([`holds_primary`]). For a replicated Shard,
-/// whether it holds a Data Replica, which a search reads once it confirms it is the Primary
-/// Replica (`ShardService::searchable`).
+/// whether it holds any of its Replicas, a Data Replica or a Search-only Replica, which a search
+/// reads under its Freshness bound (`ShardService::searchable`, INVARIANTS.md RS9).
 pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
-    s.in_sync.contains(&node) || s.data_replicas.contains(&node)
+    s.in_sync.contains(&node)
+        || s.data_replicas.contains(&node)
+        || s.search_only_replicas.contains_key(&node)
 }
 
 /// The refusal of an op served by the Primary Replica the Catalog names, for the replicated
@@ -181,7 +183,7 @@ impl Coordinator {
         let mut copies = vec![None; c.shards.len()];
         for (at, s) in c.shards.iter().enumerate() {
             if s.replicated() {
-                let replicas = &s.data_replicas;
+                let replicas = &s.replicas();
                 let named = (named.get(at))
                     .and_then(|n| replicas.iter().find(|r| r.as_u128() as u64 == *n).copied());
                 let turn = seed.wrapping_add(at as u64);

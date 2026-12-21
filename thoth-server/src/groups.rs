@@ -1984,7 +1984,7 @@ pub(crate) fn hosted(host: &ShardHost, replica: &Replica) -> Result<(), ApiError
 /// opened, or was installed, after the Catalog named a version holds none until its Node
 /// installs it (`coordinator::codebooks`), and one that lost its Codebook holds none either
 /// (replication design section 9, "Codebooks"). Refused otherwise, saying so, for the routing
-/// Node to ask the next Data Replica, or a partial search to leave the Shard out (RT2). `c` is
+/// Node to ask the next Replica, or a partial search to leave the Shard out (RT2). `c` is
 /// as Node `here`'s Catalog has it, which may lag the routing Node's, as RT2 tolerates.
 pub(crate) fn eligible(
     shard: &ShardHost,
