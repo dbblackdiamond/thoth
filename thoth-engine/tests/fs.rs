@@ -321,10 +321,10 @@ struct Did {
 
 /// Threads each create, rename, append, read and sync in a directory of their own, open and read
 /// one file none of them made, and create in a directory they share while another thread syncs
-/// it, until the power is cut mid-flight: namespace operations run in parallel but for those of
-/// one directory (thoth-ng-5eyq.42), and the cut keeps exactly what each thread synced, and in
-/// the shared directory every entry created before a sync of it began, none created after the
-/// last one returned.
+/// it, until the power is cut mid-flight: namespace operations run in parallel, a directory's sync
+/// waiting only for those in that directory (thoth-ng-5eyq.42), and the cut keeps exactly what
+/// each thread synced, and in the shared directory every entry created before a sync of it began,
+/// none created after the last one returned.
 #[test]
 fn concurrent_operations_in_and_across_directories_keep_exactly_what_was_synced() {
     const THREADS: usize = 4;
