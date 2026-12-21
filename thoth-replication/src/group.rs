@@ -877,7 +877,8 @@ impl Replica {
     /// `within`, or for as long as the caller waits.
     async fn barrier(&self, within: Option<Duration>) -> Result<(), GetError> {
         let deadline = within.map(|w| tokio::time::Instant::now() + w);
-        let linearizer = self.linearizer(deadline).await?;
+        let option = LinearizerOption::from(ReadPolicy::ReadIndex);
+        let linearizer = self.linearizer(deadline, option).await?;
         let left = deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
         match linearizer.try_await_ready(&self.raft, left).await {
             Ok(Ok(_)) => Ok(()),
@@ -887,12 +888,13 @@ impl Replica {
     }
 
     /// A Read barrier of this call's own, confirmed by a majority of the Data Replicas in a round
-    /// started after the call arrived ([`Self::get`]), by `deadline` if one is given.
+    /// started after the call arrived ([`Self::get`]), by `deadline` if one is given, as `option`
+    /// asks for that round.
     async fn linearizer(
         &self,
         deadline: Option<tokio::time::Instant>,
+        mut option: LinearizerOption,
     ) -> Result<openraft::raft::linearizable_read::Linearizer<Types>, GetError> {
-        let mut option = LinearizerOption::from(ReadPolicy::ReadIndex);
         if let Some(deadline) = deadline {
             let within = deadline.saturating_duration_since(tokio::time::Instant::now());
             option = option.with_wait_timeout(within);
@@ -918,15 +920,24 @@ impl Replica {
 
     /// The Primary Replica's answer to a probe for a Confirmation (design section 6, step 2;
     /// INVARIANTS.md RS8), from itself or another Replica: the read position of a Read barrier of
-    /// the probe's own, as a get takes it ([`Self::get`]), so a probe that arrives while a round
-    /// is in flight waits for the next, and the position is no earlier than every entry committed
-    /// when it arrived; answered only once this Replica knows the position committed, and with it
-    /// its Primary term's first entry, its no-op. No Engine is waited on: the Replica that asked
-    /// applies through the position itself before it maps it to a Seq. Refused as a get is, within
+    /// the probe's own, confirmed as a get's is ([`Self::get`]) by a majority's answers to a round
+    /// sent after the probe arrived, so a probe that arrives while a round is in flight waits for
+    /// the next, and the position, `max(no-op, commit)`, is no earlier than every entry committed
+    /// when it arrived. Unlike a get's, the round is no heartbeat sent for it: the probe rides the
+    /// next the Primary Replica sends anyway, at its heartbeat interval, or an append, so a probe
+    /// adds no Replication message. Answered only once this Replica knows the
+    /// position committed (`spec/freshness`, `probe_before_noop`): a get waits for its Replica to
+    /// apply through the read position, the no-op included, so it never reads before the no-op
+    /// commits; a probe waits for no apply, so without this wait the Primary Replica would give
+    /// out a position not committed yet. No Engine is waited on: the Replica that asked applies
+    /// through the position itself before it maps it to a Seq. Refused as a get is, within
     /// `within`.
     pub async fn confirm(&self, within: Duration) -> Result<EntryId, GetError> {
         let deadline = tokio::time::Instant::now() + within;
-        let linearizer = self.linearizer(Some(deadline)).await?;
+        // A round sent after the probe arrived (no acknowledgement of before reused), but none
+        // sent for it.
+        let option = LinearizerOption::new(Some(Duration::ZERO), false);
+        let linearizer = self.linearizer(Some(deadline), option).await?;
         let read = *linearizer.read_log_id().log_id();
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         // Committed in its own log, the Primary Replica's included, through it or through an

@@ -1,8 +1,8 @@
 //! A Primary Replica's answer to a probe for a Confirmation (thoth-ng-5eyq.11, INVARIANTS.md
-//! RS8, `spec/freshness`): a Read barrier of the probe's own, from a round started after it
-//! arrived, answered once its Primary term's no-op committed in its own log, with a read position
-//! at or past its commit when the probe arrived. Three Replicas in one process, on one thread in
-//! paused time.
+//! RS8, `spec/freshness`): a Read barrier of the probe's own, from a round sent after it arrived
+//! (the next heartbeat, none sent for it), answered once its Primary term's no-op committed in its
+//! own log, with a read position at or past its commit when the probe arrived. Three Replicas in
+//! one process, on one thread in paused time.
 mod common;
 mod harness;
 
@@ -57,8 +57,8 @@ fn a_probe_reads_at_or_past_the_primary_replica_s_commit_when_it_arrived() {
 
 /// A probe that arrives while a round is in flight is not answered by that round, whose
 /// acknowledgements may predate it, but by one sent after it arrived (`spec/freshness`,
-/// `probe_shares_round`): with every round's answers held 1.5 s, a probe sent 0.5 s into
-/// another's round is answered no sooner than 1.5 s after it was sent.
+/// `probe_shares_round`): with every heartbeat's answers held 1.5 s, a probe sent 0.5 s into a
+/// heartbeat's round is answered no sooner than 1.5 s after it was sent, by a later heartbeat.
 #[test]
 fn a_probe_arriving_while_a_round_is_in_flight_waits_for_the_next_round() {
     run(async {
@@ -66,9 +66,6 @@ fn a_probe_arriving_while_a_round_is_in_flight_waits_for_the_next_round() {
         let a = group.wait_primary(None).await;
         group.write(a, "k", "1").await.unwrap();
         group.wait_all_applied(a).await;
-        // No round but the probes' own from here.
-        group.replica(a).raft().runtime_config().heartbeat(false);
-        tokio::time::sleep(Duration::from_millis(100)).await;
         const HELD: Duration = Duration::from_millis(1_500);
         for o in others(&group, a) {
             group.net.set(a, o, Link::Slow(HELD));
@@ -118,7 +115,7 @@ fn a_primary_replica_answers_a_probe_only_once_its_no_op_committed() {
             .metrics()
             .borrow_watched()
             .current_term;
-        // A round of its own does succeed: heartbeats reach the other Data Replicas.
+        // Its rounds do succeed: heartbeats reach the other Data Replicas.
         let rounds = group.net.empty_appends();
         let refused = group.replica(b).confirm(WITHIN).await;
         assert!(group.net.empty_appends() > rounds, "no round was sent");

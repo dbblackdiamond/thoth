@@ -21,6 +21,9 @@ use thoth_format::EntryId;
 /// counts the time asleep. Not `std::time::Instant`, which reads `CLOCK_MONOTONIC` on Linux and
 /// `CLOCK_UPTIME_RAW` on macOS, neither of which does.
 ///
+/// shortcut: on other Unix targets it reads `CLOCK_MONOTONIC` too, which may not count the time
+/// suspended there; pick each target's clock once Thoth runs on one (thoth-ng-5eyq.26).
+///
 /// Its [`Clock::now_ms`] counts from the boot, not the Unix epoch: only ages are read from it,
 /// and never against another Node's.
 #[derive(Debug, Default, Clone, Copy)]
@@ -126,12 +129,14 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 }
 
 /// [`Freshness::map`].
-fn map(inner: &mut Inner, applied: Option<AppliedPosition>) {
+fn map(inner: &mut Inner, applied: Option<AppliedPosition>, generation: u64) {
     let Some((entry, seq)) = applied.and_then(|a| Some((a.entry?, a.seq))) else {
         return;
     };
     // Applied through its position: the Seq of that prefix, never of an earlier one.
-    let through = |c: &&mut Confirmation| c.seq.is_none() && entry >= c.position;
+    let through = |c: &&mut Confirmation| {
+        c.generation == generation && c.seq.is_none() && entry >= c.position
+    };
     for c in inner.held.iter_mut().filter(through) {
         c.seq = Some(seq);
     }
@@ -198,7 +203,9 @@ impl Freshness {
     /// bound less the clock margin), on this Replica's clock, of that generation, whose position
     /// the Shard has applied through, mapped then to the Seq of the prefix applied, and which
     /// `covered` reaches. The youngest such Confirmation's age, or why none qualifies.
-    /// Confirmations past `within` or of another generation are dropped.
+    /// Confirmations past `within` are dropped; those of another generation are kept, for a
+    /// search through that generation's view, as one still holding the generation an install
+    /// replaced must not drop the new one's.
     pub fn check(
         &self,
         applied: Option<AppliedPosition>,
@@ -211,14 +218,14 @@ impl Freshness {
         let mut inner = lock(&self.inner);
         inner
             .held
-            .retain(|c| c.generation == generation && now.saturating_sub(c.asked_ms) <= within);
-        map(&mut inner, applied);
-        let youngest = (inner.held.iter().rev()).find(|c| c.seq.is_some_and(|s| s <= covered));
-        if let Some(c) = youngest {
+            .retain(|c| now.saturating_sub(c.asked_ms) <= within);
+        map(&mut inner, applied, generation);
+        let of = || inner.held.iter().filter(|c| c.generation == generation);
+        if let Some(c) = of().rev().find(|c| c.seq.is_some_and(|s| s <= covered)) {
             return Ok(Duration::from_millis(now.saturating_sub(c.asked_ms)));
         }
-        let needed = inner.held.iter().filter_map(|c| c.seq).min();
-        Err(match (needed, inner.held.front()) {
+        let needed = of().filter_map(|c| c.seq).min();
+        Err(match (needed, of().next()) {
             (Some(needed), _) => Stale::Ahead { needed, covered },
             (None, Some(c)) => Stale::Unapplied {
                 position: c.position,
@@ -227,11 +234,12 @@ impl Freshness {
         })
     }
 
-    /// Maps each Confirmation whose position the Shard has applied through, as `applied` says,
-    /// to that prefix's Seq, if not mapped yet: called as soon as the Replica applied through a
-    /// new one, so it maps to a Seq little past its position's, which a view covers sooner.
-    pub fn map(&self, applied: Option<AppliedPosition>) {
-        map(&mut lock(&self.inner), applied);
+    /// Maps each Confirmation of Replica generation `generation` whose position the Shard has
+    /// applied through, as that generation's `applied` says, to that prefix's Seq, if not mapped
+    /// yet: called as soon as the Replica applied through a new one, so it maps to a Seq little
+    /// past its position's, which a view covers sooner.
+    pub fn map(&self, applied: Option<AppliedPosition>, generation: u64) {
+        map(&mut lock(&self.inner), applied, generation);
     }
 
     /// The age of the youngest Confirmation held, whether it qualifies or not: what the metrics
@@ -382,9 +390,11 @@ mod tests {
         );
     }
 
-    /// A Replica generation installed since a Confirmation drops it.
+    /// A Confirmation qualifies only a view of the Replica generation it was answered under; a
+    /// check through another generation's view, as a search still holding the generation an
+    /// install replaced makes, neither maps it by that generation's Seqs nor drops it.
     #[test]
-    fn a_replica_generation_installed_drops_every_confirmation() {
+    fn a_confirmation_qualifies_only_the_views_of_its_own_replica_generation() {
         let (_, freshness) = at(0);
         let id = freshness.ask();
         assert!(freshness.answered(id, entry(5), 0));
@@ -392,10 +402,12 @@ mod tests {
             freshness.check(applied(5, 50), 1, 50, BOUND),
             Err(Stale::None)
         );
-        assert_eq!(
-            freshness.check(applied(5, 50), 0, 50, BOUND),
-            Err(Stale::None)
-        );
+        // Generation 1 installed and probed; a search still through generation 0's view, its
+        // Shard applied further.
+        let id = freshness.ask();
+        assert!(freshness.answered(id, entry(5), 1));
+        assert!(freshness.check(applied(9, 90), 0, 90, BOUND).is_ok());
+        assert!(freshness.check(applied(5, 50), 1, 50, BOUND).is_ok());
     }
 
     /// A Replica whose clock runs slow measures a Confirmation younger than it is: a search sent
@@ -410,7 +422,7 @@ mod tests {
         // a write it acknowledges right after, at Seq 51, is in none of it.
         let id = freshness.ask();
         assert!(freshness.answered(id, entry(5), 0));
-        freshness.map(applied(5, 50));
+        freshness.map(applied(5, 50), 0);
         // A search sent 1 ms past the bound after that write, on a view through Seq 50.
         let sent = BOUND.as_millis() as u64 + 1;
         slow(sent);

@@ -765,6 +765,15 @@ impl ShardService {
         Ok(parts)
     }
 
+    /// Whether this Node's Replica of `shard`, replicated, holds a Confirmation within the bound
+    /// at all ([`Groups::holds_confirmation`]): checked before a search's round.
+    ///
+    /// [`Groups::holds_confirmation`]: crate::groups::Groups::holds_confirmation
+    fn holds_confirmation(&self, shard: &ShardHost) -> Result<(), ApiError> {
+        let replica = self.groups.replica(shard.identity)?;
+        self.groups.holds_confirmation(&replica, shard)
+    }
+
     /// Each of `shards`' clause lists `lists`, in order, refused where a replicated Shard's
     /// Replica here may not answer through the view taken ([`Groups::fresh`]); and each
     /// replicated Shard's Confirmation age, in milliseconds, none at all without one.
@@ -870,12 +879,19 @@ impl ShardService {
                     .map(|(s, ())| s)
                     .collect();
                 let hosts = shards.clone();
-                // A replicated Shard's Replica not eligible for a vector search refuses that
-                // Shard's round alone, so a partial search leaves only it out; its Collection not
-                // in this Node's Catalog, it is not served unchecked.
+                // A replicated Shard's Replica that holds no Confirmation within the bound, or is
+                // not eligible for a vector search, refuses that Shard's round alone, before its
+                // work, so a partial search leaves only it out; its Collection not in this Node's
+                // Catalog, it is not served unchecked.
                 let refused: Vec<Option<ApiError>> = (shards.iter())
                     .map(|shard| {
-                        if !shard.replicated || clauses.vector.is_none() {
+                        if !shard.replicated {
+                            return None;
+                        }
+                        if let Err(e) = self.holds_confirmation(shard) {
+                            return Some(e);
+                        }
+                        if clauses.vector.is_none() {
                             return None;
                         }
                         let catalog = self.catalog.upgrade().map(|store| store.snapshot());
@@ -911,12 +927,26 @@ impl ShardService {
             } => {
                 let shards = self.searchable(shards, &primary_terms)?;
                 let hosts: Vec<_> = shards.iter().map(|(s, _)| Arc::clone(s)).collect();
+                let refused: Vec<Option<ApiError>> = (hosts.iter())
+                    .map(|shard| match shard.replicated {
+                        true => self.holds_confirmation(shard).err(),
+                        false => None,
+                    })
+                    .collect();
+                let shards: Vec<_> = (shards.into_iter().zip(&refused))
+                    .filter(|(_, refused)| refused.is_none())
+                    .map(|(s, _)| s)
+                    .collect();
                 let lists = blocking(move || {
                     engine.search_each(shards, |(shard, seed)| {
                         shard_ops::search_random(shard, *seed, top_k).map(|(_, lists)| lists)
                     })
                 });
-                let (lists, confirmed) = self.fresh(&hosts, lists.await?);
+                let mut lists = lists.await?.into_iter();
+                let lists = (refused.into_iter())
+                    .map(|refused| refused.map_or_else(|| lists.next().expect("searched"), Err))
+                    .collect();
+                let (lists, confirmed) = self.fresh(&hosts, lists);
                 A::Search { lists, confirmed }
             }
             Q::Rerank {

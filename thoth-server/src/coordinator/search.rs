@@ -585,28 +585,30 @@ impl Coordinator {
         let mut pause = Duration::from_millis(10);
         // The last refusal saying why a Replica is not eligible: the answer once the bound passes.
         let mut ineligible = None;
+        let vector = clauses.vector.as_ref().map(|(field, ..)| *field);
         loop {
             let refused = match &found {
                 // A replicated Shard's Replica not reached, not running its group, or not over
-                // the Replica generation it serves ([`Coordinator::unrouted`]).
-                Err(ApiError::NotPrimaryReplica { shard, from, .. }) => Some((*shard, *from)),
-                // Or not eligible for the search, or not fresh enough.
+                // the Replica generation it serves ([`Coordinator::unrouted`]): for any search.
+                Err(ApiError::NotPrimaryReplica { shard, from, .. }) => Some((*shard, *from, None)),
+                // Or not eligible for this search, or not fresh enough: for those like it.
                 Err(e @ ApiError::NotEligible { shard, from, .. }) => {
                     ineligible = Some(e.clone());
-                    Some((*shard, *from))
+                    Some((*shard, *from, vector))
                 }
                 _ => None,
             };
             let version = match (&found, refused) {
                 (Err(ApiError::Misrouted(version)), _) => *version,
-                (_, Some((shard, from))) => {
-                    self.groups.avoid(shard, from);
+                (_, Some((shard, from, cause))) => {
+                    self.groups.avoid(shard, from, cause);
                     let catalog = self.catalog.snapshot();
                     let (c, at) = locate(&catalog, shard).ok_or(ApiError::ShardUnavailable)?;
                     let replicas = &c.shards[at].data_replicas;
-                    // Every Replica of the Shard refused lately, none to pass on to, or the
-                    // bound passed while they refuse in turn.
-                    let every = self.groups.avoided(shard, replicas).len() == replicas.len();
+                    // Every Replica of the Shard refused lately for a search like this one, none
+                    // to pass on to, or the bound passed while they refuse in turn.
+                    let avoided = self.groups.avoided(shard, replicas, vector);
+                    let every = avoided.len() == replicas.len();
                     let now = Instant::now();
                     match (every || now >= bound, request.allow_partial) {
                         (false, _) => {}
@@ -667,7 +669,7 @@ impl Coordinator {
                 Some((first, others)),
             ) if !partial => {
                 for at in others {
-                    self.groups.avoid(c.identity(*at), from);
+                    self.groups.avoid(c.identity(*at), from, None);
                 }
                 ApiError::NotPrimaryReplica {
                     shard: c.identity(*first),
@@ -727,7 +729,9 @@ impl Coordinator {
     ) -> Result<Result<SearchResults, BTreeSet<usize>>, ApiError> {
         let partial = request.allow_partial;
         let named = (token.seed, &token.copies[..]);
-        let (mut route, mut missing, copies) = self.search_route(catalog, c, partial, named)?;
+        let vector = clauses.vector.as_ref().map(|(field, ..)| *field);
+        let (mut route, mut missing, copies) =
+            self.search_route(catalog, c, partial, named, vector)?;
         for (_, ats) in &mut route {
             ats.retain(|at| !lost.contains(at));
         }
@@ -756,6 +760,8 @@ impl Coordinator {
                         e => unrouted(e),
                     })
                     .and_then(|()| crate::groups::hosted(&shard, &replica).map_err(unrouted))
+                    // Before its round: no Confirmation within the bound, it does no work.
+                    .and_then(|()| self.groups.holds_confirmation(&replica, &shard))
                     .and_then(|()| crate::groups::eligible(&shard, c, clauses, self.node_id()));
                 if kept(&mut partial.then_some(&mut missing), &[at], eligible)?.is_none() {
                     route[0].1.retain(|a| *a != at);

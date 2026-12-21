@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::RealFs;
 use thoth_engine::log::ShardIdentity;
+use thoth_engine::search::metric_names::CLAUSES;
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator};
 use thoth_server::groups::{
@@ -27,8 +28,10 @@ use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
-/// The Freshness bound of these tests' Nodes, short for a test to wait it out.
-const BOUND: Duration = Duration::from_secs(2);
+/// The Freshness bound of these tests' Nodes, short for a test to wait it out, and long beside
+/// what a Replica's youngest Confirmation reaches before the next arrives: about two heartbeat
+/// intervals, 2 s, as a probe rides the next heartbeat.
+const BOUND: Duration = Duration::from_secs(5);
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const CLOCK_MARGIN: Duration = Duration::from_millis(50);
 /// How far apart the clocks of two Nodes in turn run.
@@ -95,8 +98,21 @@ fn three(
             .block_on(node.coordinator.join(nodes[0].id().to_string()))
             .unwrap();
     }
-    let decl = json!({ "name": "fresh", "shards": 1, "data_replicas": 3,
-        "fields": { "title": { "text": {} } } });
+    let fields = json!({ "title": { "text": {} } });
+    let identity = create(&nodes, "fresh", fields);
+    runtime().block_on(async {
+        for i in 0..docs {
+            let (status, written) = put(&nodes[i as usize % 3], i).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    (nodes, configs, identity)
+}
+
+/// A Collection `name` of one Shard with `fields`, on all three `nodes`, its Primary Replica on
+/// Node 0: its Shard's identity.
+fn create(nodes: &[Node], name: &str, fields: Value) -> ShardIdentity {
+    let decl = json!({ "name": name, "shards": 1, "data_replicas": 3, "fields": fields });
     let start = Instant::now();
     loop {
         let body = decl.to_string();
@@ -109,16 +125,25 @@ fn three(
     }
     let identity = until_some(|| {
         let catalog = nodes[2].coordinator.catalog();
-        Some(catalog.collection(1, "fresh")?.identity(0))
+        Some(catalog.collection(1, name)?.identity(0))
     });
-    hand_to(&nodes, 0, identity);
-    runtime().block_on(async {
-        for i in 0..docs {
-            let (status, written) = put(&nodes[i as usize % 3], i).await;
-            assert_eq!(status, StatusCode::OK, "{written}");
+    hand_to(nodes, 0, identity);
+    identity
+}
+
+/// Stops `node`, its Coordinator dropped once nothing else holds it.
+fn stop(network: &InMemoryNetwork, node: Node) {
+    network.stop(&node.id().to_string());
+    drop(node.api);
+    let mut coordinator = node.coordinator;
+    let coordinator = loop {
+        match Arc::try_unwrap(coordinator) {
+            Ok(stopped) => break stopped,
+            Err(held) => coordinator = held,
         }
-    });
-    (nodes, configs, identity)
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(coordinator);
 }
 
 /// `find` again until it finds something, for at most a minute.
@@ -246,22 +271,28 @@ fn stale(refused: &Result<Option<u64>, ApiError>, why: &str) -> bool {
     }
 }
 
-/// Whether `request`, sent to a Node, is a Replica's probe for a Confirmation.
-fn probe(request: &[u8]) -> bool {
+/// The kind of a Replication group's message `request` carries, sent to a Node, if it is one:
+/// `Append` (heartbeats among them), `Probe`, ...
+fn group_message(request: &[u8]) -> Option<String> {
     use ciborium::Value;
     let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
-        return false;
+        return None;
     };
-    let Some((Value::Text(name), Value::Map(fields))) = call.first() else {
-        return false;
+    let (Value::Text(name), Value::Map(fields)) = call.first()? else {
+        return None;
     };
     let message = fields.iter().find(|(k, _)| k.as_text() == Some("message"));
     match (name.as_str(), message) {
         ("ShardGroup", Some((_, Value::Map(message)))) => {
-            message.first().and_then(|(k, _)| k.as_text()) == Some("Probe")
+            message.first()?.0.as_text().map(str::to_owned)
         }
-        _ => false,
+        _ => None,
     }
+}
+
+/// Whether `request`, sent to a Node, is a Replica's probe for a Confirmation.
+fn probe(request: &[u8]) -> bool {
+    group_message(request).as_deref() == Some("Probe")
 }
 
 /// Node `node` serves with what `wrap` makes of its handler; returns the handler it served with
@@ -386,7 +417,11 @@ fn a_primary_replica_cut_off_alone_answers_no_search_sent_later_than_the_bound_a
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let (nodes, _, identity) = three(&network, &dirs, (BOUND, 20), |_, _| {});
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
-    answered_by(&nodes[0], ids[0], 20);
+    // Answered under a Confirmation young enough to answer searches for seconds after the cut.
+    until_some(|| {
+        let found = answered_by(&nodes[0], ids[0], 20);
+        (age_within(&found, BOUND) < 2_500).then_some(())
+    });
     let cut = Instant::now();
     for other in &ids[1..] {
         network.partition(&ids[0].to_string(), &other.to_string());
@@ -394,7 +429,7 @@ fn a_primary_replica_cut_off_alone_answers_no_search_sent_later_than_the_bound_a
     let sent = std::thread::scope(|s| {
         let searches = s.spawn(|| {
             let mut sent = Vec::new();
-            while cut.elapsed() < BOUND * 3 {
+            while cut.elapsed() < BOUND * 2 {
                 let at = cut.elapsed();
                 let (status, found) = search(&nodes[0], &query());
                 sent.push((at, status));
@@ -455,13 +490,15 @@ where
 fn a_confirmation_answered_later_than_the_bound_qualifies_nothing_and_a_get_rests_on_none() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, _, identity) = three(&network, &dirs, (BOUND, 20), |_, _| {});
+    // A bound short enough for a probe's answer to arrive past it, by half a second, within the
+    // 2.5 s a probe waits for its answer, and longer than a probe's round, the next heartbeat.
+    let bound = Duration::from_millis(1_500);
+    let (nodes, _, identity) = three(&network, &dirs, (bound, 20), |_, _| {});
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     answered_by(&nodes[1], ids[1], 20);
-    assert!(round(&network, &nodes[1], identity).is_ok());
-    // The Primary Replica's Node answers each probe past the bound, within the 2.5 s a probe
-    // waits for its answer.
-    let late = BOUND + Duration::from_millis(200);
+    until_some(|| round(&network, &nodes[1], identity).ok());
+    // The Primary Replica's Node answers each probe 2 s after it arrived, its round taken.
+    let late = Duration::from_secs(2);
     let answered = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&answered);
     let saved = wrap(&network, ids[0], move |handler| {
@@ -471,8 +508,9 @@ fn a_confirmation_answered_later_than_the_bound_qualifies_nothing_and_a_get_rest
             }
             let (answer, counted) = (handler(request), Arc::clone(&counted));
             Box::pin(async move {
-                tokio::time::sleep(late).await;
+                let arrived = tokio::time::Instant::now();
                 let answer = answer.await;
+                tokio::time::sleep_until(arrived + late).await;
                 counted.fetch_add(1, Ordering::SeqCst);
                 answer
             })
@@ -481,7 +519,7 @@ fn a_confirmation_answered_later_than_the_bound_qualifies_nothing_and_a_get_rest
     let held = Instant::now();
     let replica = replica_on(&nodes[1], identity);
     while held.elapsed() < late * 4 {
-        if held.elapsed() > BOUND {
+        if held.elapsed() > bound {
             let refused = round(&network, &nodes[1], identity);
             assert!(stale(&refused, "no Confirmation"), "{refused:?}");
             // A late answer is as old as its probe: never younger than the delay. A check drops
@@ -521,18 +559,7 @@ fn a_restarted_replica_answers_no_search_until_a_new_probe_succeeds() {
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     answered_by(&nodes[2], ids[2], 20);
     let saved = refuse_probes(&network, ids[0]);
-    let stopped = nodes.pop().unwrap();
-    network.stop(&ids[2].to_string());
-    drop(stopped.api);
-    let mut coordinator = stopped.coordinator;
-    let coordinator = loop {
-        match Arc::try_unwrap(coordinator) {
-            Ok(stopped) => break stopped,
-            Err(held) => coordinator = held,
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    drop(coordinator);
+    stop(&network, nodes.pop().unwrap());
     nodes.push(up(&configs[2], &network));
     let replica = replica_on(&nodes[2], identity);
     let restarted = Instant::now();
@@ -550,21 +577,41 @@ fn a_restarted_replica_answers_no_search_until_a_new_probe_succeeds() {
     assert!(replica.freshness().age().is_some());
 }
 
-/// Criterion 5: Node 2's indexing held, its Replica, once Seqs are written past what its
-/// Segments cover, answers under an older Confirmation its view covers, until that expires;
-/// its younger ones, ahead of its view, qualify nothing, so it then refuses and a search
-/// through its Node is answered by another Replica.
+/// Criterion 5, indexing held: Node 2 never seals a Pack, so its Segments cover nothing written.
 #[test]
 fn a_replica_whose_indexing_is_held_answers_under_an_older_confirmation_its_view_covers_until_it_expires(
 ) {
+    held_view(
+        |config| config.engine.log.seal_age = Duration::from_secs(3600),
+        false,
+    );
+}
+
+/// Criterion 5, Visibility held: Node 2 runs no visibility worker, so its Visibility generation
+/// covers nothing written, while its Segments come to cover all of it.
+#[test]
+fn a_replica_whose_visibility_is_held_answers_under_an_older_confirmation_its_view_covers_until_it_expires(
+) {
+    held_view(
+        |config| config.engine.visibility.interval = Duration::ZERO,
+        true,
+    );
+}
+
+/// Criterion 5: Node 2's view held by `hold`, its Replica, once a Seq is written past what that
+/// view covers, answers under an older Confirmation its view covers, until that expires; its
+/// younger ones, ahead of its view, qualify nothing, so it then refuses and a search through its
+/// Node is answered by another Replica. With `indexed`, its Segments are seen to cover the write
+/// meanwhile, its Visibility generation alone held.
+fn held_view(hold: impl Fn(&mut Config), indexed: bool) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    // Node 2 never seals a Pack, so its Segments cover nothing; a longer bound, for the
-    // searches between the write and the expiry.
-    let bound = Duration::from_secs(4);
+    // A long bound, so that the write and the search after it fit well within it, however
+    // loaded the machine.
+    let bound = Duration::from_secs(10);
     let held = |i: usize, config: &mut Config| {
         if i == 2 {
-            config.engine.log.seal_age = Duration::from_secs(3600);
+            hold(config);
         }
     };
     let (nodes, _, identity) = three(&network, &dirs, (bound, 0), held);
@@ -572,7 +619,7 @@ fn a_replica_whose_indexing_is_held_answers_under_an_older_confirmation_its_view
     // Answered under a Confirmation young enough to stay within the bound past the write.
     until_some(|| {
         let found = answered_by(&nodes[2], ids[2], 0);
-        (age_within(&found, bound) < 1000).then_some(())
+        (age_within(&found, bound) < 3_000).then_some(())
     });
     let refused = metric(identity, SEARCHES_REFUSED).1.unwrap_or(0);
     let written = Instant::now();
@@ -580,24 +627,157 @@ fn a_replica_whose_indexing_is_held_answers_under_an_older_confirmation_its_view
     assert_eq!(status, StatusCode::OK, "{answer}");
     // Under a Confirmation asked for before the write, which maps to a Seq its view covers.
     let (status, found) = search(&nodes[2], &query());
-    assert!(written.elapsed() < bound / 2, "{:?}", written.elapsed());
     assert_eq!(status, StatusCode::OK, "{found}");
     if replica_of(&found) != Some(ids[2]) {
         let refused = round(&network, &nodes[2], identity);
         let age = replica_on(&nodes[2], identity).freshness().age();
-        panic!("{found}: Node 2's round {refused:?}, its youngest Confirmation {age:?} old");
+        let since = written.elapsed();
+        panic!("{found}: Node 2's round {refused:?}, its youngest Confirmation {age:?} old, {since:?} after the write");
     }
     assert_eq!(hits(&found), 0, "{found}");
     age_within(&found, bound);
+    let replica = replica_on(&nodes[2], identity);
+    if indexed {
+        let shard = replica.shard().expect("its Shard");
+        let applied = until_some(|| shard.applied().map(|a| a.seq).filter(|s| *s > 0));
+        let view = || shard.pin().manifest().clone();
+        until_some(|| (view().segment_coverage() >= applied).then_some(()));
+        let visible = view().derived_checkpoints.visibility_seq;
+        assert!(
+            visible < applied,
+            "Visibility not held: {visible} of {applied}"
+        );
+    }
     // Once that expires, it refuses, though it holds Confirmations younger than the bound.
     std::thread::sleep(bound.saturating_sub(written.elapsed()));
-    let held = replica_on(&nodes[2], identity);
     let refused_now = round(&network, &nodes[2], identity);
     assert!(stale(&refused_now, "short of Seq"), "{refused_now:?}");
-    assert!(held.freshness().age().is_some_and(|a| a < bound));
+    assert!(replica.freshness().age().is_some_and(|a| a < bound));
     let found = answered_by(&nodes[2], ids[0], 1);
     age_within(&found, bound);
     assert!(metric(identity, SEARCHES_REFUSED).1.unwrap_or(0) > refused);
+}
+
+/// A Replica that holds no Confirmation within the bound refuses a search before its round,
+/// doing none of its work, through the transport and on the routing Node alike: of a vector
+/// search's page whose token names Node 2's Replica, sent through Node 1, while neither holds a
+/// Confirmation, the Primary Replica's round alone runs the vector clause. (The only vector
+/// searches of this process's tests.)
+#[test]
+fn a_replica_holding_no_confirmation_refuses_a_search_before_its_round() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, _) = three(&network, &dirs, (BOUND, 0), |_, _| {});
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let fields = json!({ "embedding": { "vector": { "dims": 2, "metric": "l2" } } });
+    let identity = create(&nodes, "vectors", fields);
+    runtime().block_on(async {
+        for i in 0..10 {
+            let path = format!("{COLLECTIONS}/vectors/documents/v-{i}");
+            let body = json!({ "vectors": { "embedding": [1.0, i as f64] } }).to_string();
+            let (status, written) = call(&nodes[0].api, "PUT", &path, &body).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    let search = |node: &Node, request: &Value| {
+        let path = format!("{COLLECTIONS}/vectors/search");
+        runtime().block_on(call(&node.api, "POST", &path, &request.to_string()))
+    };
+    let mut request = json!({ "vector": { "field": "embedding", "values": [1.0, 0.0] },
+        "top_k": 10, "page_size": 5 });
+    let first = until_some(|| {
+        let (status, found) = search(&nodes[2], &request);
+        let by_2 = status == StatusCode::OK && replica_of(&found) == Some(ids[2]);
+        (by_2 && hits(&found) == 5).then_some(found)
+    });
+    let saved = refuse_probes(&network, ids[0]);
+    for node in &nodes[1..] {
+        until_some(|| stale(&round(&network, node, identity), "no Confirmation").then_some(()));
+    }
+    let vector_clauses = || {
+        let snapshot = global_telemetry().snapshot();
+        snapshot
+            .counter(CLAUSES, &[("clause", "vector")])
+            .unwrap_or(0)
+    };
+    let before = vector_clauses();
+    request["pagination_token"] = first["pagination_token"].clone();
+    let (status, second) = search(&nodes[1], &request);
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(replica_of(&second), Some(ids[0]), "{second}");
+    assert_eq!(hits(&second), 5, "{second}");
+    assert_eq!(vector_clauses() - before, 1, "vector clauses run");
+    restore(&network, ids[0], saved);
+}
+
+/// The variant of a probe's answer `answer`: `Confirmed` or `Refused`, or what refused it.
+fn probe_answer(answer: &[u8]) -> String {
+    use ciborium::Value;
+    let decoded = ciborium::from_reader::<Value, _>(answer).expect("an answer");
+    let ok = decoded
+        .as_map()
+        .and_then(|m| m.first())
+        .filter(|(k, _)| k.as_text() == Some("Ok"));
+    match ok.and_then(|(_, v)| v.as_map()?.first()?.0.as_text()) {
+        Some(variant) => variant.to_owned(),
+        None => format!("{decoded:?}"),
+    }
+}
+
+/// The Primary Replica serves one probe in flight per Replica asking and Shard: the same probe
+/// sent twice at once, the second is refused while the first waits for its round, so a Replica
+/// holds at most one pending read at the Primary Replica. And once every Replica stops, the
+/// metrics of their freshness read none held and no lag, not the last values set.
+#[test]
+fn a_primary_replica_serves_one_probe_in_flight_per_replica_and_metrics_reset_once_replicas_stop() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, identity) = three(&network, &dirs, (BOUND, 0), |_, _| {});
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&answers);
+    let saved = wrap(&network, ids[0], move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if !probe(&request) {
+                return handler(request);
+            }
+            let (first, again) = (handler(request.clone()), handler(request));
+            let kept = Arc::clone(&kept);
+            Box::pin(async move {
+                let (first, again) = tokio::join!(first, again);
+                let pair = (probe_answer(&first), probe_answer(&again));
+                kept.lock().unwrap().push(pair);
+                first
+            })
+        })
+    });
+    let pairs = until_some(|| {
+        let answers = answers.lock().unwrap();
+        (answers.len() >= 6).then(|| answers.clone())
+    });
+    restore(&network, ids[0], saved);
+    assert!(
+        pairs.iter().all(|(_, again)| again == "Refused"),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.iter().any(|(first, _)| first == "Confirmed"),
+        "{pairs:?}"
+    );
+    // The metrics every Replica of the Shard set, held, once all three stop.
+    until_some(|| (metric(identity, CONFIRMATION_AGE).0? <= BOUND.as_secs_f64()).then_some(()));
+    for node in nodes {
+        stop(&network, node);
+    }
+    until_some(|| {
+        let lags = [
+            COMMITTED_APPLIED_LAG,
+            APPLIED_INDEXED_LAG,
+            APPLIED_VISIBLE_LAG,
+        ];
+        let none = lags.iter().all(|lag| metric(identity, lag).0 == Some(0.0));
+        (none && metric(identity, CONFIRMATION_AGE).0 == Some(f64::INFINITY)).then_some(())
+    });
 }
 
 /// Criterion 10 and the cost of a search on a replicated Shard, at the default bound, probe
@@ -620,17 +800,26 @@ fn measure_probes_and_search_latency() {
     };
     let (nodes, _, _) = three(&network, &dirs, (BOUND, 0), defaults);
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
-    // Probes of the idle Shard, counted where they arrive, timed at the Primary Replica's Node.
-    let (probes, latencies) = (
+    // The idle Shard's probes and Replication heartbeats (its only AppendEntries, those a probe's
+    // Read barrier sends among them), each answered, counted where they arrive; the probes timed
+    // at the Primary Replica's Node.
+    let (probes, heartbeats, latencies) = (
+        Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),
         Arc::new(Mutex::new(Vec::new())),
     );
     for id in &ids {
         let (probes, latencies) = (Arc::clone(&probes), Arc::clone(&latencies));
+        let heartbeats = Arc::clone(&heartbeats);
         wrap(&network, *id, move |handler| {
             Arc::new(move |request: Vec<u8>| {
-                if !probe(&request) {
-                    return handler(request);
+                match group_message(&request).as_deref() {
+                    Some("Probe") => {}
+                    Some("Append") => {
+                        heartbeats.fetch_add(1, Ordering::Relaxed);
+                        return handler(request);
+                    }
+                    _ => return handler(request),
                 }
                 probes.fetch_add(1, Ordering::Relaxed);
                 let start = Instant::now();
@@ -644,14 +833,22 @@ fn measure_probes_and_search_latency() {
         });
     }
     std::thread::sleep(Duration::from_secs(3));
-    let (at, over) = (probes.load(Ordering::Relaxed), Duration::from_secs(20));
+    let over = Duration::from_secs(20);
+    let counts = || {
+        let count = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        (count(&probes), count(&heartbeats))
+    };
+    let (probed, beat) = counts();
+    latencies.lock().unwrap().clear();
     std::thread::sleep(over);
-    let sent = (probes.load(Ordering::Relaxed) - at) as f64 / over.as_secs_f64();
+    let rate = |n: u64| n as f64 / over.as_secs_f64();
+    let (sent, heard) = (rate(counts().0 - probed), rate(counts().1 - beat));
     let mut timed = latencies.lock().unwrap().clone();
     timed.sort();
     let at = |q: f64| timed[((timed.len() - 1) as f64 * q) as usize];
     eprintln!(
-        "an idle Shard of 3 Data Replicas: {sent:.2} probe messages/s; probe latency at the Primary Replica's Node p50 {:?} p99 {:?} max {:?} ({} probes)",
+        "an idle Shard of 3 Data Replicas: {sent:.2} probes/s and {heard:.2} heartbeats/s, each answered: {:.2} messages/s; probe latency at the Primary Replica's Node p50 {:?} p99 {:?} max {:?} ({} probes)",
+        sent + heard,
         at(0.5),
         at(0.99),
         at(1.0),

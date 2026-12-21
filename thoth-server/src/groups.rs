@@ -37,7 +37,7 @@ use openraft::ReadPolicy;
 use openraft::{EmptyNode, LinearizerOption, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
@@ -50,7 +50,7 @@ use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Shard, ShardIdentity};
 use thoth_format::EntryId;
-use thoth_replication::freshness::{BootClock, ProbeId};
+use thoth_replication::freshness::{BootClock, ProbeId, Stale};
 use thoth_replication::group::{
     self, Budget, GetError, HandOverError, NodeId, Options, Published, Replica, Types, WriteError,
     QUORUM_LOST_AFTER,
@@ -113,8 +113,9 @@ pub(crate) enum GroupMessage {
 pub(crate) enum ProbeAnswer {
     /// The probe's id, echoed, and the read position: an entry's Primary term and index.
     Confirmed { id: ProbeId, term: u64, index: u64 },
-    /// Not the Primary Replica, naming the one it knows, if any; or no Read barrier in time.
-    Refused { leader: Option<NodeId> },
+    /// Not the Primary Replica, naming the one it knows, if any; or no Read barrier in time; or
+    /// a probe of the same Replica still in flight here.
+    Refused { primary: Option<NodeId> },
 }
 
 /// `replica`'s answer to probe `id` (`Replica::confirm`).
@@ -125,8 +126,8 @@ async fn confirmed(replica: &Replica, id: ProbeId) -> ProbeAnswer {
             term: at.primary_term,
             index: at.index,
         },
-        Err(GetError::NotPrimaryReplica { leader }) => ProbeAnswer::Refused { leader },
-        Err(_) => ProbeAnswer::Refused { leader: None },
+        Err(GetError::NotPrimaryReplica { leader }) => ProbeAnswer::Refused { primary: leader },
+        Err(_) => ProbeAnswer::Refused { primary: None },
     }
 }
 
@@ -211,6 +212,12 @@ where
                     answer(led.map(committed).map_err(|e| format!("{e:?}")))
                 }
                 GroupMessage::Probe { id } => {
+                    // One probe in flight here per Replica asking (its start's number) and Shard:
+                    // a later one is refused, as each Replica waits for its probe's answer before
+                    // the next, so the Primary Replica holds a bounded number of pending reads.
+                    let Some(_probing) = Probing::of(&groups, (shard, id.start)) else {
+                        return answer(Ok::<_, String>(ProbeAnswer::Refused { primary: None }));
+                    };
                     answer(Ok::<_, String>(confirmed(&replica, id).await))
                 }
             }
@@ -538,9 +545,13 @@ pub struct Groups {
     routes: Mutex<HashMap<ShardIdentity, (u64, Uuid)>>,
     /// What a search of a replicated Shard is held to ([`Self::fresh`]).
     freshness: FreshnessRule,
-    /// The Replicas a search round refused lately, by Shard and Node, and until when the next
-    /// searches go to another ([`Self::search_copy`]).
-    search_avoided: Mutex<HashMap<(ShardIdentity, Uuid), Instant>>,
+    /// The Replicas a search round refused lately, by Shard and Node and the vector field the
+    /// search read, if any, and until when the next searches go to another
+    /// ([`Self::search_copy`]).
+    search_avoided: Mutex<HashMap<(ShardIdentity, Uuid, Option<u16>), Instant>>,
+    /// The probes served here in flight, by Shard and the number of the Replica asking
+    /// ([`Probing`]).
+    probing: Mutex<HashSet<(ShardIdentity, u64)>>,
 }
 
 /// What a search of a replicated Shard is held to, as its Node's configuration sets it (design
@@ -608,17 +619,22 @@ const PROBE_WITHIN: Duration = GET_WITHIN;
 /// Replicas searched lately, or once per Node pair for all their Shards, once thoth-ng-5eyq.15
 /// measures the cost
 async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
-    let labels = labels(network.shard);
-    let age = metrics::gauge!(CONFIRMATION_AGE, &labels);
-    let committed_applied = metrics::gauge!(COMMITTED_APPLIED_LAG, &labels);
-    let applied_indexed = metrics::gauge!(APPLIED_INDEXED_LAG, &labels);
-    let applied_visible = metrics::gauge!(APPLIED_VISIBLE_LAG, &labels);
-    let mut every = tokio::time::interval(rule.interval);
+    let gauges = Gauges::of(network.shard);
+    let Gauges {
+        age,
+        committed_applied,
+        applied_indexed,
+        applied_visible,
+    } = &gauges;
+    // The first probe at a moment drawn within the interval, so that the Replicas of a Node
+    // that starts do not all probe at once.
+    let first = rule.interval.mul_f64((seed() % 1_000) as f64 / 1_000.0);
+    let mut every = tokio::time::interval_at(tokio::time::Instant::now() + first, rule.interval);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
         // Held only across its own Read barrier: a Replica stopped lets go of its Shard.
-        let (id, generation, leader, own) = {
+        let (id, generation, primary, own) = {
             let Some(replica) = replica.upgrade() else {
                 return;
             };
@@ -634,15 +650,15 @@ async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
                 m.id,
             )
         };
-        let position = match leader {
-            Some(leader) if leader == own => match replica.upgrade() {
+        let position = match primary {
+            Some(primary) if primary == own => match replica.upgrade() {
                 Some(replica) => replica.confirm(PROBE_WITHIN).await.ok(),
                 None => return,
             },
-            Some(leader) => {
+            Some(primary) => {
                 let asked = GroupMessage::Probe { id };
                 let within = PROBE_WITHIN + Duration::from_millis(500);
-                match network.to(leader).call_within(asked, within).await {
+                match network.to(primary).call_within(asked, within).await {
                     Ok(ProbeAnswer::Confirmed {
                         id: echoed,
                         term,
@@ -675,7 +691,7 @@ async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
             continue;
         };
         let applied = shard.applied();
-        replica.freshness().map(applied);
+        replica.freshness().map(applied, shard.generation());
         let committed =
             (replica.raft().metrics().borrow_watched().local_committed).map_or(0, |c| c.index);
         let (applied_index, applied_seq) = applied
@@ -689,6 +705,59 @@ async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
         committed_applied.set(committed.saturating_sub(applied_index) as f64);
         applied_indexed.set(applied_seq.saturating_sub(indexed) as f64);
         applied_visible.set(applied_seq.saturating_sub(visible) as f64);
+    }
+}
+
+/// The metrics of a Replica's freshness, set by its probe task, and reset when that ends, as its
+/// Replica stopped: no Confirmation held (`+Inf`), and no lag.
+struct Gauges {
+    age: metrics::Gauge,
+    committed_applied: metrics::Gauge,
+    applied_indexed: metrics::Gauge,
+    applied_visible: metrics::Gauge,
+}
+
+impl Gauges {
+    fn of(identity: ShardIdentity) -> Self {
+        let labels = labels(identity);
+        Self {
+            age: metrics::gauge!(CONFIRMATION_AGE, &labels),
+            committed_applied: metrics::gauge!(COMMITTED_APPLIED_LAG, &labels),
+            applied_indexed: metrics::gauge!(APPLIED_INDEXED_LAG, &labels),
+            applied_visible: metrics::gauge!(APPLIED_VISIBLE_LAG, &labels),
+        }
+    }
+}
+
+impl Drop for Gauges {
+    fn drop(&mut self) {
+        self.age.set(f64::INFINITY);
+        for lag in [
+            &self.committed_applied,
+            &self.applied_indexed,
+            &self.applied_visible,
+        ] {
+            lag.set(0.0);
+        }
+    }
+}
+
+/// A probe served here for the Replica numbered `.1` of Shard `.0` ([`GroupMessage::Probe`]),
+/// until it is answered or its caller gives it up.
+struct Probing<'a>(&'a Groups, (ShardIdentity, u64));
+
+impl<'a> Probing<'a> {
+    /// The one probe in flight here for `of`, unless one is already.
+    fn of(groups: &'a Groups, of: (ShardIdentity, u64)) -> Option<Self> {
+        // Made only once the lock is let go, and only if inserted: dropped, it locks again.
+        let inserted = lock(&groups.probing).insert(of);
+        inserted.then(|| Self(groups, of))
+    }
+}
+
+impl Drop for Probing<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.probing).remove(&self.1);
     }
 }
 
@@ -824,6 +893,7 @@ impl Groups {
             routes: Mutex::default(),
             freshness: FreshnessRule::of(&ServerConfig::default()),
             search_avoided: Mutex::default(),
+            probing: Mutex::default(),
         }
     }
 
@@ -1199,8 +1269,9 @@ impl Groups {
 
     /// The Node a search round of replicated Shard `identity` goes to, of its Replicas `replicas`
     /// (design section 6): `named`, the one a pagination token names, else this Node's, else
-    /// the one `turn` falls on, so that searches spread over them; one refused lately
-    /// ([`Self::avoid`]) is passed over while another is not. Reads no In-sync set.
+    /// the one `turn` falls on, so that searches spread over them; one refused lately for a
+    /// search like this one, which reads vector field `vector` if any ([`Self::avoid`]), is
+    /// passed over while another is not. Reads no In-sync set.
     ///
     /// shortcut: a Replica is known not to answer only once it refused a search; send each
     /// Replica's readiness to the Nodes that route to it, as hints, once thoth-ng-5eyq.15
@@ -1211,8 +1282,9 @@ impl Groups {
         replicas: &BTreeSet<Uuid>,
         named: Option<Uuid>,
         turn: u64,
+        vector: Option<u16>,
     ) -> Uuid {
-        let avoided = self.avoided(identity, replicas);
+        let avoided = self.avoided(identity, replicas, vector);
         let open: Vec<Uuid> = match replicas.len() == avoided.len() {
             true => replicas.iter().copied().collect(),
             false => replicas.difference(&avoided).copied().collect(),
@@ -1226,26 +1298,32 @@ impl Groups {
             .unwrap_or(self.node)
     }
 
-    /// Of replicated Shard `identity`'s Replicas `replicas`, those a search round refused lately.
+    /// Of replicated Shard `identity`'s Replicas `replicas`, those refused lately for a search
+    /// reading vector field `vector`, if any ([`Self::avoid`]).
     pub(crate) fn avoided(
         &self,
         identity: ShardIdentity,
         replicas: &BTreeSet<Uuid>,
+        vector: Option<u16>,
     ) -> BTreeSet<Uuid> {
         let now = Instant::now();
         let mut avoided = lock(&self.search_avoided);
         avoided.retain(|_, until| *until > now);
+        let refused = |n: Uuid, read| avoided.contains_key(&(identity, n, read));
         (replicas.iter().copied())
-            .filter(|n| avoided.contains_key(&(identity, *n)))
+            .filter(|n| refused(*n, None) || (vector.is_some() && refused(*n, vector)))
             .collect()
     }
 
     /// Node `from`'s Replica of replicated Shard `identity` refused a search round, or was not
     /// reached: the next searches go to another for a probe interval, the soonest it may hold
-    /// a new Confirmation.
-    pub(crate) fn avoid(&self, identity: ShardIdentity, from: Uuid) {
+    /// a new Confirmation. Scoped to the refusal's cause: every search, `vector` `None`, for a
+    /// Replica not reached or not serving; else only the searches reading vector field
+    /// `vector`, if any, as the one refused: a Replica that holds no Codebook for that field
+    /// still answers the others.
+    pub(crate) fn avoid(&self, identity: ShardIdentity, from: Uuid, vector: Option<u16>) {
         let until = Instant::now() + self.freshness.interval;
-        lock(&self.search_avoided).insert((identity, from), until);
+        lock(&self.search_avoided).insert((identity, from, vector), until);
     }
 
     /// Whether `replica`, this Node's Replica of a replicated Shard, hosted as `host`, may answer
@@ -1261,23 +1339,47 @@ impl Groups {
         host: &ShardHost,
         view: &thoth_engine::search::Freshness,
     ) -> Result<u64, ApiError> {
-        let rule = &self.freshness;
         let covered = view.indexed_seq.min(view.visibility_seq);
+        let age = self.check(replica, host, covered);
+        age.map(|a| a.as_millis() as u64)
+            .map_err(|why| self.not_fresh(host, why))
+    }
+
+    /// Whether `replica`, as [`Self::fresh`] has it, holds a Confirmation within the bound at
+    /// all, of its Replica generation: checked before its search's round, so that a Replica that
+    /// holds none (restarted, or cut off from its Primary Replica) refuses without the work of a
+    /// round, a vector rerank among it. What its view covers is checked after ([`Self::fresh`]).
+    pub(crate) fn holds_confirmation(
+        &self,
+        replica: &Replica,
+        host: &ShardHost,
+    ) -> Result<(), ApiError> {
+        match self.check(replica, host, u64::MAX) {
+            Err(why @ Stale::None) => Err(self.not_fresh(host, why)),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::fresh`] for a view covering Seq `covered`.
+    fn check(&self, replica: &Replica, host: &ShardHost, covered: u64) -> Result<Duration, Stale> {
+        let rule = &self.freshness;
         let within = rule.bound.saturating_sub(rule.margin);
         let shard = &host.shard;
-        let checked =
-            (replica.freshness()).check(shard.applied(), shard.generation(), covered, within);
-        checked.map(|age| age.as_millis() as u64).map_err(|why| {
-            metrics::counter!(SEARCHES_REFUSED, &labels(host.identity)).increment(1);
-            ApiError::NotEligible {
-                shard: host.identity,
-                from: self.node,
-                why: format!(
-                    "it may not answer within the Freshness bound of {:?}: {why}",
-                    rule.bound
-                ),
-            }
-        })
+        (replica.freshness()).check(shard.applied(), shard.generation(), covered, within)
+    }
+
+    /// A search refused by this Node's Replica of `host`'s Shard as not fresh enough, for `why`:
+    /// counted, for the routing Node to ask another Replica.
+    fn not_fresh(&self, host: &ShardHost, why: Stale) -> ApiError {
+        metrics::counter!(SEARCHES_REFUSED, &labels(host.identity)).increment(1);
+        ApiError::NotEligible {
+            shard: host.identity,
+            from: self.node,
+            why: format!(
+                "it may not answer within the Freshness bound of {:?}: {why}",
+                self.freshness.bound
+            ),
+        }
     }
 
     /// Node `from` refused an op of replicated Shard `identity` at Raft term `term`, naming
@@ -2165,6 +2267,51 @@ mod tests {
         assert_eq!(initializes(shard(7, 1), &BTreeSet::new()), None);
         let seeds: BTreeSet<u64> = (0..100).map(|_| seed()).collect();
         assert_eq!(seeds.len(), 100);
+    }
+
+    /// A Replica refused for a search reading a vector field is passed over by the searches
+    /// reading that field only, as one that holds no Codebook of it answers the others; one not
+    /// reached or not serving, by every search.
+    #[test]
+    fn a_search_refused_for_a_vector_field_steers_only_the_searches_reading_it() {
+        let n = Uuid::from_u128;
+        let network = crate::transport::InMemoryNetwork::new(1, Default::default());
+        let groups = Groups::new(
+            n(2),
+            Arc::new(thoth_engine::fs::RealFs),
+            network.transport("2"),
+            Weak::new(),
+            &EngineConfig::default(),
+            Arc::default(),
+        );
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 7,
+            shard_id: 0,
+        };
+        let replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        groups.avoid(identity, n(2), Some(4));
+        assert_eq!(groups.avoided(identity, &replicas, None), BTreeSet::new());
+        assert_eq!(
+            groups.avoided(identity, &replicas, Some(5)),
+            BTreeSet::new()
+        );
+        let field_4 = groups.avoided(identity, &replicas, Some(4));
+        assert_eq!(field_4, BTreeSet::from([n(2)]));
+        assert_eq!(groups.search_copy(identity, &replicas, None, 0, None), n(2));
+        assert_ne!(
+            groups.search_copy(identity, &replicas, None, 0, Some(4)),
+            n(2)
+        );
+        groups.avoid(identity, n(3), None);
+        assert_eq!(
+            groups.avoided(identity, &replicas, None),
+            BTreeSet::from([n(3)])
+        );
+        assert_eq!(
+            groups.avoided(identity, &replicas, Some(4)),
+            BTreeSet::from([n(2), n(3)])
+        );
     }
 
     /// A replicated Shard's op goes to the Primary Replica last named, else this Node's own
