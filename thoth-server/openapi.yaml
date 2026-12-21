@@ -917,14 +917,14 @@ components:
             the Shard in `failover`. A Replica that may answer fresh is asked first, and answers
             unflagged; the search falls back to a stale answer for a Shard only once each of its
             Replicas refused it as not fresh or was not reached, at once, not at the request
-            deadline. A stale
-            answer still comes from the right Shard and Replica generation, the active Schema
-            and Codebooks, and one published view of the Replica's own, its committed writes
-            only: only freshness is waived. A Shard none of whose Replicas is reached adds
+            deadline. A stale answer still comes from the right Shard and Replica generation,
+            the active Schema and Codebooks, and one published view of the Replica's own, its
+            committed writes only, never from a Replica that applied none, as one awaiting its
+            Shard snapshot: only freshness is waived. A Shard none of whose Replicas is reached adds
             nothing, stale or not. A page's token names the Replica that answered each Shard,
             stale or not, and the next page goes back to it, unflagged if it may answer fresh by
             then; as any parameter, `allow_stale` is sent again with the token. No effect on a
-            Shard of one copy. A get is never answered stale. Set per request.
+            Shard without a Replication group. A get is never answered stale. Set per request.
     Filter:
       type: object
       description: >

@@ -289,7 +289,7 @@ _Avoid_: Relocation, migration, rebalance (that is a policy that triggers Moves)
 
 **Hand-over**:
 The step of a Move at which its source stops serving the Shard's writes and gets, for good, ships the destination the tail of its log, and one Catalog change makes the destination the Primary Replica under the next Primary term. It is the only step of a Move at which the Shard's writes wait: one that meets it waits briefly at the Coordinator that routed it, or is refused with `Retry-After`.
-_Avoid_: Handoff, cutover, switchover, failover (that replaces a lost Primary Replica)
+_Avoid_: Handoff, cutover, switchover, failover (that replaces a lost Primary Replica; a search answer's `failover` member lists its Stale answers)
 
 **Abort** (of a Move):
 One Catalog change that abandons a Move before its hand-over, made by an operator's cancel or by the Leader once the destination makes no progress for the stall timeout, never at the catch-up while the source is down, the destination's copy maybe the Shard's only one: the destination leaves the Placement and removes what it copied, and the source is the Primary Replica again, under a Primary term above any the hand-over may have taken. A Move handed over is not aborted: it only finishes.
@@ -340,6 +340,10 @@ _Avoid_: Heartbeat (it renews nothing), lease, probe (that is the asking)
 **Freshness bound**:
 The age past which a Confirmation no longer lets a Replica answer an unflagged search. Not `search.freshness_target`, which bounds a Replica's Indexing lag.
 _Avoid_: Staleness limit, lease duration, freshness (alone)
+
+**Stale answer**:
+A Shard's part of a search answered by a Replica that may not answer it within the Freshness bound, from its own committed view, because the search asked `allow_stale` and none of the Shard's Replicas could answer it fresh. The answer lists the Shard in its `failover` member, a name of the API only: no Primary Replica is replaced, and the word means nothing else here.
+_Avoid_: Failover (outside the API's `failover` member: replacing a lost Primary Replica is an election, or a Hand-over), dirty read, degraded read
 
 **Replication checkpoint**:
 A Replica's durable record, published with its Manifest, of how far it has applied its Shard's history: its Applied position, the Membership, the Shard incarnation, and the time and rules that make every Replica apply an entry alike.
