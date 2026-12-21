@@ -1,4 +1,5 @@
 //! The filesystem seam: RealFs semantics, and every fault FaultFs can inject.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -303,6 +304,140 @@ fn concurrent_operations_never_land_after_the_power_cut() {
             "thread {i}"
         );
     }
+}
+
+/// What one thread of the test below did, as it saw it.
+#[derive(Default)]
+struct Did {
+    /// Appended to its log, and of that synced.
+    written: Vec<u8>,
+    synced: usize,
+    /// Its directory's entries now, and as of its last directory sync.
+    names: BTreeSet<String>,
+    durable_names: BTreeSet<String>,
+    /// Its creates in the shared directory: when each began and returned.
+    creates: Vec<(usize, usize, String)>,
+}
+
+/// Threads each create, rename, append, read and sync in a directory of their own, open and read
+/// one file none of them made, and create in a directory they share while another thread syncs
+/// it, until the power is cut mid-flight: namespace operations run in parallel but for those of
+/// one directory (thoth-ng-5eyq.42), and the cut keeps exactly what each thread synced, and in
+/// the shared directory every entry created before a sync of it began, none created after the
+/// last one returned.
+#[test]
+fn concurrent_operations_in_and_across_directories_keep_exactly_what_was_synced() {
+    const THREADS: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shared = root.join("shared");
+    let mut pre = RealFs.create(&root.join("pre")).unwrap();
+    pre.append(b"on disk before the FaultFs").unwrap();
+    let fault = FaultFs::new(Arc::new(RealFs));
+    fault.create_dir_all(&shared).unwrap();
+    let clock = AtomicUsize::new(0);
+    let tick = || clock.fetch_add(1, Ordering::SeqCst);
+    let progress: Vec<AtomicUsize> = (0..THREADS).map(|_| AtomicUsize::new(0)).collect();
+    let crashed = |e: FsError| match e {
+        FsError::Crashed => {}
+        e => panic!("{e}"),
+    };
+    let (did, shared_syncs, recovered) = std::thread::scope(|s| {
+        let (fault, shared, tick) = (&fault, &shared, &tick);
+        let syncer = s.spawn(move || {
+            let mut synced = Vec::new();
+            loop {
+                let began = tick();
+                match fault.sync_dir(shared) {
+                    Ok(()) => synced.push((began, tick())),
+                    Err(e) => {
+                        crashed(e);
+                        return synced;
+                    }
+                }
+            }
+        });
+        let workers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let progress = &progress[t];
+                s.spawn(move || {
+                    let mut did = Did::default();
+                    let own = root.join(format!("t{t}"));
+                    let run = |did: &mut Did| -> Result<(), FsError> {
+                        fault.create_dir_all(&own)?;
+                        let mut log = fault.create(&own.join("log"))?;
+                        did.names.insert("log".to_owned());
+                        let pre = fault.open(&root.join("pre"))?;
+                        for i in 0.. {
+                            let bytes = [t as u8, i as u8].repeat(1 + i % 7);
+                            log.append(&bytes)?;
+                            did.written.extend_from_slice(&bytes);
+                            let mut read = vec![0; 26];
+                            pre.read_at(0, &mut read)?;
+                            assert_eq!(read, b"on disk before the FaultFs");
+                            let name = format!("n{i}");
+                            fault.create(&own.join(&name))?;
+                            did.names.insert(name.clone());
+                            if i % 3 == 0 {
+                                fault.rename(&own.join(&name), &own.join(format!("m{i}")))?;
+                                did.names.remove(&name);
+                                did.names.insert(format!("m{i}"));
+                            }
+                            let name = format!("t{t}-{i}");
+                            let began = tick();
+                            fault.create(&shared.join(&name))?;
+                            did.creates.push((began, tick(), name));
+                            if i % 4 == 3 {
+                                log.sync_data()?;
+                                did.synced = did.written.len();
+                                fault.sync_dir(&own)?;
+                                did.durable_names = did.names.clone();
+                            }
+                            progress.store(i + 1, Ordering::SeqCst);
+                        }
+                        unreachable!()
+                    };
+                    if let Err(e) = run(&mut did) {
+                        crashed(e);
+                    }
+                    did
+                })
+            })
+            .collect();
+        // Cut the power mid-flight, once every thread has synced a few times.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while progress.iter().any(|p| p.load(Ordering::SeqCst) < 12) {
+            assert!(std::time::Instant::now() < deadline, "no progress");
+            std::thread::yield_now();
+        }
+        let recovered = fault.recover();
+        let did: Vec<Did> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        (did, syncer.join().unwrap(), recovered)
+    });
+    assert!(!shared_syncs.is_empty(), "the shared directory was synced");
+    let present: BTreeSet<String> = recovered.list(&shared).unwrap().into_iter().collect();
+    for (t, did) in did.iter().enumerate() {
+        let own = root.join(format!("t{t}"));
+        assert_eq!(
+            read_all(&*recovered, &own.join("log")),
+            did.written[..did.synced],
+            "thread {t}'s log keeps what it synced"
+        );
+        let names: BTreeSet<String> = recovered.list(&own).unwrap().into_iter().collect();
+        assert_eq!(names, did.durable_names, "thread {t}'s directory");
+        for (began, returned, name) in &did.creates {
+            if shared_syncs.iter().any(|(b, _)| b > returned) {
+                assert!(present.contains(name), "{name} was synced");
+            }
+            if shared_syncs.iter().all(|(_, r)| r < began) {
+                assert!(!present.contains(name), "{name} was never synced");
+            }
+        }
+    }
+    assert_eq!(
+        read_all(&*recovered, &root.join("pre")),
+        b"on disk before the FaultFs"
+    );
 }
 
 #[test]

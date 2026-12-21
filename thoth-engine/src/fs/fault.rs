@@ -1,7 +1,7 @@
 use super::{Fs, FsError, FsFile, OpKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 /// Wraps any [`Fs`] and injects faults by operation count or at named crash points, while
 /// tracking what a power cut would leave on disk.
@@ -23,10 +23,17 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 /// committed some (a rename can be durable while an earlier create is not).
 ///
 /// **Concurrency.** Every operation holds the read side of an I/O lock across its real I/O, so
-/// operations run in parallel; fault state sits behind a short-held mutex. An operation that
-/// completes after the power cut records its volatile effect but returns [`FsError::Crashed`] and
-/// makes nothing durable. [`FaultFs::recover`] takes the write side, so it rewrites the disk only
-/// once no operation is in flight. Operations racing on the same path are not supported.
+/// operations run in parallel; [`FaultFs::recover`] takes the write side, so it rewrites the disk
+/// only once no operation is in flight. Fault state and the model sit behind a mutex held for
+/// bookkeeping only, never across real I/O (thoth-ng-5eyq.42). A namespace operation claims the
+/// paths it names alone, from its fault check through its real op to its model update, so the
+/// model sees the operations on a path in the disk's order. One that changes entries (create,
+/// rename, remove) also claims their directories, shared with other such operations, which
+/// commute; a `sync_dir` claims its directory alone for its model update, so it sees each of
+/// them whole or not at all, as when one lock serialized every operation. An operation that
+/// completes after the power cut records its volatile effect but returns [`FsError::Crashed`]
+/// and makes nothing durable, but a namespace operation counted before the cut completes as
+/// before it, as it did under one lock. Operations racing on the same path are not supported.
 ///
 /// shortcut: directories count as durable as soon as `create_dir_all` returns; model their
 /// entries like files if a protocol ever depends on syncing a new directory's parent.
@@ -39,6 +46,42 @@ pub struct FaultFs {
 struct Shared {
     state: Mutex<State>,
     io: RwLock<()>,
+    /// The paths and directories operations under way claimed: how many share each, or
+    /// [`ALONE`].
+    claims: Mutex<HashMap<PathBuf, usize>>,
+    released: Condvar,
+}
+
+const ALONE: usize = usize::MAX;
+
+/// What [`Shared::claim`] claimed, released on drop.
+struct Claim<'a> {
+    shared: &'a Shared,
+    dirs: Vec<PathBuf>,
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut claims = self.shared.claims();
+        for dir in &self.dirs {
+            let sharing = claims.get_mut(dir).expect("claimed");
+            *sharing -= 1;
+            if *sharing == 0 {
+                claims.remove(dir);
+            }
+        }
+        for path in &self.paths {
+            claims.remove(path);
+        }
+        drop(claims);
+        self.shared.released.notify_all();
+    }
+}
+
+/// The directory whose entry `path` is.
+fn parent(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
 }
 
 impl Shared {
@@ -53,6 +96,35 @@ impl Shared {
         self.io
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn claims(&self) -> MutexGuard<'_, HashMap<PathBuf, usize>> {
+        self.claims
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Waits until `dirs` can be claimed shared and `paths` alone, then claims them all at once,
+    /// so two operations' claims cannot deadlock.
+    fn claim(&self, dirs: &[&Path], paths: &[&Path]) -> Claim<'_> {
+        let mut claims = self.claims();
+        while dirs.iter().any(|dir| claims.get(*dir) == Some(&ALONE))
+            || paths.iter().any(|path| claims.contains_key(*path))
+        {
+            claims = (self.released.wait(claims)).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        for dir in dirs {
+            *claims.entry(dir.to_path_buf()).or_default() += 1;
+        }
+        for path in paths {
+            claims.insert(path.to_path_buf(), ALONE);
+        }
+        let owned = |p: &[&Path]| p.iter().map(|p| p.to_path_buf()).collect();
+        Claim {
+            shared: self,
+            dirs: owned(dirs),
+            paths: owned(paths),
+        }
     }
 
     /// Counts the op and returns its fault, if any; the caller holds `io()` across the op.
@@ -414,15 +486,17 @@ impl FaultFs {
     }
 
     /// Brings a path this fs has never seen into the model, as durable, if it exists on disk.
-    fn import(&self, model: &mut Model, path: &Path) -> Result<(), FsError> {
-        if model.knows(path) {
+    /// The caller claims `path`, so no other operation of this fs adds it meanwhile (a `sync_dir`
+    /// moves only entries the model knows) while its file is read without the state lock.
+    fn import(&self, path: &Path) -> Result<(), FsError> {
+        if self.shared.state().model.knows(path) {
             return Ok(());
         }
         match self.inner.open(path) {
             Ok(f) => {
                 let mut content = vec![0; f.len() as usize];
                 f.read_at(0, &mut content)?;
-                model.add(path, content, true);
+                self.shared.state().model.add(path, content, true);
                 Ok(())
             }
             Err(e) if is_not_found(&e) => Ok(()),
@@ -430,33 +504,35 @@ impl FaultFs {
         }
     }
 
-    /// Runs a namespace operation with its fault check, real op and model update under one state
-    /// lock, so the model and the disk see namespace changes in the same order. These ops are
-    /// fast; the slow ones (syncs) release the state lock during their I/O.
+    /// Runs a namespace operation with `dirs` claimed shared and `paths` alone, from its fault
+    /// check through its real op to its model update. Counted, it completes even if the power is
+    /// cut meanwhile, as if it ran before the cut: the cut could not interrupt it under one lock
+    /// either, and [`FaultFs::recover`] waits for it.
     fn namespace_op<T>(
         &self,
         op: OpKind,
-        run: impl FnOnce(&mut State) -> Result<T, FsError>,
+        dirs: &[&Path],
+        paths: &[&Path],
+        run: impl FnOnce() -> Result<T, FsError>,
     ) -> Result<T, FsError> {
         let _io = self.shared.io();
-        let mut state = self.shared.state();
-        state.before(op)?;
-        run(&mut state)
+        let _claim = self.shared.claim(dirs, paths);
+        self.shared.before(op)?;
+        run()
     }
 
+    /// Claims `path` alone but not its directory: an open changes no entry, and the one its
+    /// import adds is durable already, as a `sync_dir` would leave it.
     fn open_with(
         &self,
         op: OpKind,
         path: &Path,
         open: impl FnOnce(&Path) -> Result<Box<dyn FsFile>, FsError>,
     ) -> Result<Box<dyn FsFile>, FsError> {
-        self.namespace_op(op, |state| {
-            self.import(&mut state.model, path)?;
+        self.namespace_op(op, &[], &[path], || {
+            self.import(path)?;
             let file = open(path)?;
-            let ino = *state
-                .model
-                .volatile
-                .get(path)
+            let ino = *(self.shared.state().model.volatile.get(path))
                 .expect("an openable path was imported");
             Ok(self.wrap(file, ino))
         })
@@ -473,11 +549,13 @@ impl FaultFs {
 
 impl Fs for FaultFs {
     fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        self.namespace_op(OpKind::Create, |state| {
-            self.import(&mut state.model, path)?;
+        self.namespace_op(OpKind::Create, &[parent(path)], &[path], || {
+            self.import(path)?;
             let file = self.inner.create(path)?;
+            let mut state = self.shared.state();
             let ino = state.model.add(path, Vec::new(), false);
             state.model.pending.push(NsOp::Link(path.to_owned(), ino));
+            drop(state);
             Ok(self.wrap(file, ino))
         })
     }
@@ -491,13 +569,15 @@ impl Fs for FaultFs {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
-        self.namespace_op(OpKind::Rename, |state| {
-            self.import(&mut state.model, from)?;
-            self.import(&mut state.model, to)?;
+        let dirs = [parent(from), parent(to)];
+        self.namespace_op(OpKind::Rename, &dirs, &[from, to], || {
+            self.import(from)?;
+            self.import(to)?;
             self.inner.rename(from, to)?;
-            if let Some(ino) = state.model.volatile.remove(from) {
-                state.model.volatile.insert(to.to_owned(), ino);
-                state.model.pending.push(NsOp::Rename {
+            let model = &mut self.shared.state().model;
+            if let Some(ino) = model.volatile.remove(from) {
+                model.volatile.insert(to.to_owned(), ino);
+                model.pending.push(NsOp::Rename {
                     from: from.to_owned(),
                     to: to.to_owned(),
                     ino,
@@ -508,27 +588,34 @@ impl Fs for FaultFs {
     }
 
     fn remove(&self, path: &Path) -> Result<(), FsError> {
-        self.namespace_op(OpKind::Remove, |state| {
-            self.import(&mut state.model, path)?;
+        self.namespace_op(OpKind::Remove, &[parent(path)], &[path], || {
+            self.import(path)?;
             self.inner.remove(path)?;
-            state.model.volatile.remove(path);
-            state.model.pending.push(NsOp::Unlink(path.to_owned()));
+            let model = &mut self.shared.state().model;
+            model.volatile.remove(path);
+            model.pending.push(NsOp::Unlink(path.to_owned()));
             Ok(())
         })
     }
 
+    /// Claims nothing: it reads no model, and what it saw is used through operations that claim.
     fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
-        self.namespace_op(OpKind::List, |_| self.inner.list(dir))
+        self.namespace_op(OpKind::List, &[], &[], || self.inner.list(dir))
     }
 
+    /// Claims nothing: directories are not in the model (see the shortcut above).
     fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
-        self.namespace_op(OpKind::CreateDirAll, |_| self.inner.create_dir_all(path))
+        self.namespace_op(OpKind::CreateDirAll, &[], &[], || {
+            self.inner.create_dir_all(path)
+        })
     }
 
     fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
         let _io = self.shared.io();
         self.shared.before(OpKind::SyncDir)?;
         self.inner.sync_dir(dir)?;
+        // Each create, rename and remove in `dir` lands in the model whole before this, or after.
+        let _dir = self.shared.claim(&[], &[dir]);
         let mut state = self.shared.state();
         state.finish(())?;
         state.model.sync_dir(dir);
