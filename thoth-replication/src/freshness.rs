@@ -468,7 +468,10 @@ mod tests {
         assert!(freshness.answered(second, entry(9), 0));
         freshness.map(applied(9, 90), 0);
         clock.advance(BOUND + Duration::from_secs(1));
-        assert_eq!(freshness.check(applied(9, 90), 0, 90, BOUND), Err(Stale::None));
+        assert_eq!(
+            freshness.check(applied(9, 90), 0, 90, BOUND),
+            Err(Stale::None)
+        );
         // Through a view covering Seq 90, the second; through one short of it, the first.
         let after_check = freshness.covered_age(applied(9, 90), 0, 90);
         assert_eq!(after_check, Some(BOUND + Duration::from_secs(1)));
