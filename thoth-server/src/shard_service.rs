@@ -879,27 +879,22 @@ impl ShardService {
                     .map(|(s, ())| s)
                     .collect();
                 let hosts = shards.clone();
-                // A replicated Shard's Replica that holds no Confirmation within the bound, or is
-                // not eligible for a vector search, refuses that Shard's round alone, before its
+                // A replicated Shard's Replica not eligible for a vector search, or that holds no
+                // Confirmation within the bound, refuses that Shard's round alone, before its
                 // work, so a partial search leaves only it out; its Collection not in this Node's
                 // Catalog, it is not served unchecked.
-                let refused: Vec<Option<ApiError>> = (shards.iter())
-                    .map(|shard| {
-                        if !shard.replicated {
-                            return None;
-                        }
-                        if let Err(e) = self.holds_confirmation(shard) {
-                            return Some(e);
-                        }
-                        clauses.vector.as_ref()?;
+                let eligible = |shard: &ShardHost| {
+                    if clauses.vector.is_some() {
                         let catalog = self.catalog.upgrade().map(|store| store.snapshot());
                         let c = (catalog.as_deref())
                             .and_then(|c| crate::coordinator::locate(c, shard.identity));
-                        let Some((c, _)) = c else {
-                            return Some(ApiError::ShardUnavailable);
-                        };
-                        groups::eligible(shard, c, &clauses, self.groups.node()).err()
-                    })
+                        let (c, _) = c.ok_or(ApiError::ShardUnavailable)?;
+                        groups::eligible(shard, c, &clauses, self.groups.node())?;
+                    }
+                    self.holds_confirmation(shard)
+                };
+                let refused: Vec<Option<ApiError>> = (shards.iter())
+                    .map(|shard| shard.replicated.then(|| eligible(shard).err()).flatten())
                     .collect();
                 let shards: Vec<_> = (shards.into_iter().zip(&refused))
                     .filter(|(_, refused)| refused.is_none())

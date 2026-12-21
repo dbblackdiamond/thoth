@@ -760,9 +760,9 @@ impl Coordinator {
                         e => unrouted(e),
                     })
                     .and_then(|()| crate::groups::hosted(&shard, &replica).map_err(unrouted))
+                    .and_then(|()| crate::groups::eligible(&shard, c, clauses, self.node_id()))
                     // Before its round: no Confirmation within the bound, it does no work.
-                    .and_then(|()| self.groups.holds_confirmation(&replica, &shard))
-                    .and_then(|()| crate::groups::eligible(&shard, c, clauses, self.node_id()));
+                    .and_then(|()| self.groups.holds_confirmation(&replica, &shard));
                 if kept(&mut partial.then_some(&mut missing), &[at], eligible)?.is_none() {
                     route[0].1.retain(|a| *a != at);
                     continue;
