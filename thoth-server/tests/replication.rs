@@ -680,11 +680,23 @@ fn pre_vote_attempt(
     let before = term_on(&nodes[p], identity);
     let (d, o) = ((p + 1) % 3, (p + 2) % 3);
     // Data Replica `d` follows the Primary Replica before it is cut off: one that never heard
-    // it, as when its group started late, holds no Membership yet, so never stands.
+    // it, as when its group started late, or heard it but not yet the entry of its Membership,
+    // is not a Data Replica in its own Membership yet, so never stands.
+    let in_its_membership = |n: &Node| {
+        let state = replica_on(n, identity)
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .state;
+        state.is_follower()
+    };
     until(
         Duration::from_secs(30),
         "Data Replica `d` does not follow",
-        || term_on(&nodes[d], identity) == before || term_on(&nodes[p], identity) != before,
+        || {
+            (term_on(&nodes[d], identity) == before && in_its_membership(&nodes[d]))
+                || term_on(&nodes[p], identity) != before
+        },
     );
     let counter = || Arc::new(AtomicU64::new(0));
     // The Pre-Votes that reach the Primary Replica and the other Data Replica, those they grant,

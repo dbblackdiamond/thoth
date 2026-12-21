@@ -423,18 +423,21 @@ fn a_search_only_replica_catches_up_reads_alike_and_is_in_the_membership_beside_
     for i in 0..30 {
         write(&nodes[i as usize % 4], "searched", i);
     }
-    let s_at = at(&nodes, on);
+    let (s_at, data) = (
+        at(&nodes, on),
+        at(&nodes, *s.data_replicas.first().unwrap()),
+    );
+    // The Data Replica too: one outside the majority that acknowledged may apply later.
     until(
         Duration::from_secs(60),
-        "the Search-only Replica caught up",
-        || caught_up(&nodes, &nodes[s_at], identity),
+        "the Search-only Replica and a Data Replica caught up",
+        || caught_up(&nodes, &nodes[s_at], identity) && caught_up(&nodes, &nodes[data], identity),
     );
     let (data_replicas, others) = membership(&nodes, identity);
     assert_eq!(
         (data_replicas, others),
         (s.data_replicas.clone(), BTreeSet::from([replica]))
     );
-    let data = at(&nodes, *s.data_replicas.first().unwrap());
     for i in 0..30 {
         let (search_only, data_replica) = (
             held(&nodes[s_at], identity, i),
@@ -673,6 +676,10 @@ fn a_search_only_replica_whose_shard_directory_was_lost_is_rebuilt_from_a_shard_
     };
     assert_eq!(readyz.0, StatusCode::OK, "{}", readyz.1);
     let d = at(&nodes, *data.first().unwrap());
+    // One outside the majority that acknowledged may apply later.
+    until(Duration::from_secs(30), "a Data Replica caught up", || {
+        caught_up(&nodes, &nodes[d], identity)
+    });
     for i in 0..100 {
         assert!(held(&nodes[d], identity, i).is_some(), "pk-{i}");
         assert_eq!(
@@ -1040,6 +1047,10 @@ fn a_search_only_replica_that_lost_all_its_state_is_sent_it_again_under_its_inca
         caught_up(&nodes, &nodes[s_at], identity)
     });
     let d = at(&nodes, *data.first().unwrap());
+    // One outside the majority that acknowledged may apply later.
+    until(Duration::from_secs(30), "a Data Replica caught up", || {
+        caught_up(&nodes, &nodes[d], identity)
+    });
     for i in 0..=100 {
         assert!(held(&nodes[d], identity, i).is_some(), "pk-{i}");
         assert_eq!(
