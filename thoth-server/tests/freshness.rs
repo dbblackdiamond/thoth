@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use thoth_engine::fs::RealFs;
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::search::metric_names::CLAUSES;
+use thoth_server::catalog::Collection;
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator};
 use thoth_server::groups::{
@@ -125,16 +126,7 @@ fn create(nodes: &[Node], name: &str, fields: Value) -> ShardIdentity {
     let decl = json!({
         "name": name, "shards": 1, "data_replicas": 3, "search_replicas": replicas, "fields": fields
     });
-    let start = Instant::now();
-    loop {
-        let body = decl.to_string();
-        let (status, answer) = runtime().block_on(call(&nodes[0].api, "POST", COLLECTIONS, &body));
-        if status == StatusCode::CREATED {
-            break;
-        }
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
-        assert!(start.elapsed() < Duration::from_secs(120), "{answer}");
-    }
+    created(nodes, &decl);
     let identity = until_some(|| {
         let catalog = nodes[2].coordinator.catalog();
         Some(catalog.collection(1, name)?.identity(0))
@@ -145,6 +137,20 @@ fn create(nodes: &[Node], name: &str, fields: Value) -> ShardIdentity {
         identity,
     );
     identity
+}
+
+/// `decl`, a create, through Node 0 until it answers 201, as a client does after a 503.
+fn created(nodes: &[Node], decl: &Value) {
+    let start = Instant::now();
+    loop {
+        let body = decl.to_string();
+        let (status, answer) = runtime().block_on(call(&nodes[0].api, "POST", COLLECTIONS, &body));
+        if status == StatusCode::CREATED {
+            return;
+        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert!(start.elapsed() < Duration::from_secs(120), "{answer}");
+    }
 }
 
 /// The position among `nodes` of the Node of Collection `name`'s Search-only Replica, if any.
@@ -196,15 +202,16 @@ fn replica_on(node: &Node, identity: ShardIdentity) -> Arc<thoth_replication::gr
     })
 }
 
-/// Makes `nodes[k]` the Primary Replica of Shard `identity`.
+/// Makes `nodes[k]` the Primary Replica of Shard `identity`, of which the others of `nodes` may
+/// hold no Replica.
 fn hand_to(nodes: &[Node], k: usize, identity: ShardIdentity) {
     let leads = |n: &Node| {
-        let m = replica_on(n, identity)
-            .raft()
-            .metrics()
-            .borrow_watched()
-            .clone();
-        m.current_leader == Some(m.id)
+        let running = n.coordinator.groups().running_replicas();
+        let replica = running.into_iter().find(|(i, _)| *i == identity);
+        replica.is_some_and(|(_, r)| {
+            let m = r.raft().metrics().borrow_watched().clone();
+            m.current_leader == Some(m.id)
+        })
     };
     let p = until_some(|| nodes.iter().position(leads));
     if p != k {
@@ -279,12 +286,24 @@ fn round(
     to: &Node,
     identity: ShardIdentity,
 ) -> Result<Option<u64>, ApiError> {
+    round_as(network, to, identity, false).map(|(age, _)| age)
+}
+
+/// [`round`], answered stale, flagged `failover`, if `stale` allows it and the Replica may not
+/// answer fresh: its age and whether it answered stale.
+fn round_as(
+    network: &Arc<InMemoryNetwork>,
+    to: &Node,
+    identity: ShardIdentity,
+    stale: bool,
+) -> Result<(Option<u64>, bool), ApiError> {
     let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
     let client = ShardClient::new(network.keyed(key).transport("test"), &to.id().to_string());
-    let asked = client.search_random(vec![(identity, 1)], vec![0], 5);
-    let (mut lists, ages) = runtime().block_on(asked)?;
+    let asked = client.search_random(vec![(identity, 1)], vec![0], 5, vec![stale]);
+    let (mut lists, ages, failover) = runtime().block_on(asked)?;
     lists.pop().expect("one Shard's")?;
-    Ok(ages.first().copied().flatten())
+    let failover = failover.first().copied().unwrap_or(false);
+    Ok((ages.first().copied().flatten(), failover))
 }
 
 /// Whether `refused` is a refusal of a Replica that may not answer within the Freshness bound,
@@ -1218,4 +1237,400 @@ fn measure_probes_and_search_latency() {
             timed.len() as f64 / took.as_secs_f64()
         );
     }
+}
+
+/// The search [`query`] with each of `options` set: `allow_stale`, `allow_partial`.
+fn asking(options: &[&str]) -> Value {
+    let mut request = query();
+    for option in options {
+        request[*option] = json!(true);
+    }
+    request
+}
+
+/// `request`, a search through `node`, refused retryably: 503 `shard_unavailable`, within the
+/// request deadline (4 s); with `Retry-After`, saying why, if `refused` (when given), a Replica
+/// of the Shard that fails it having refused as not fresh, where a Shard none of whose Replicas
+/// is reached says nothing more (RT2).
+fn refused_retryably(node: &Node, request: &Value, refused: Option<bool>) {
+    let path = format!("{COLLECTIONS}/fresh/search");
+    let (sent, body) = (Instant::now(), request.to_string());
+    let (status, headers, found) = runtime().block_on(send(&node.api, "POST", &path, &[], &body));
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{found}");
+    assert_eq!(found["error"]["code"], "shard_unavailable", "{found}");
+    assert!(
+        sent.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        sent.elapsed()
+    );
+    if let Some(refused) = refused {
+        let message = found["error"]["message"].as_str().unwrap();
+        assert_eq!(message.contains("Freshness bound"), refused, "{found}");
+        assert_eq!(headers.contains_key("retry-after"), refused, "{headers:?}");
+    }
+}
+
+/// The entry of `found`'s `member` (`freshness`, `failover`) for Shard `shard`.
+fn of_shard<'a>(found: &'a Value, member: &str, shard: u32) -> &'a Value {
+    let entries = found[member]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let entry = entries.iter().find(|f| f["shard"] == shard);
+    entry.unwrap_or_else(|| panic!("no {member} of Shard {shard} in {found}"))
+}
+
+/// That `found` is flagged `failover` for Shard `shard` alone, answered by Node `by`'s Replica,
+/// as RS10 states it: the age of a Confirmation past the bound less the clock margin, none in the
+/// Shard's `freshness`, and its Seqs as `freshness` has them.
+fn failover_by(found: &Value, shard: u32, by: Uuid) {
+    let flagged = found["failover"].as_array().expect("flagged");
+    assert_eq!(flagged.len(), 1, "{found}");
+    let (entry, f) = (&flagged[0], of_shard(found, "freshness", shard));
+    assert_eq!(entry["shard"], json!(shard), "{found}");
+    assert_eq!(entry["replica"], json!(by), "{found}");
+    let age = entry["confirmation_age_ms"].as_u64().expect("an age");
+    assert!(age > (BOUND - CLOCK_MARGIN).as_millis() as u64, "{found}");
+    assert!(f.get("confirmation_age_ms").is_none(), "{found}");
+    for (seq, of) in [
+        ("applied_seq", "committed_seq"),
+        ("indexed_seq", "indexed_seq"),
+        ("visibility_seq", "visibility_seq"),
+    ] {
+        assert_eq!(entry[seq], f[of], "{found}");
+    }
+}
+
+/// The Primary keys of `found`'s hits of Shard `shard`.
+fn pks_of(found: &Value, shard: u32) -> Vec<String> {
+    let hits = found["hits"].as_array().unwrap().iter();
+    let of = hits.filter(|h| h["shard"] == shard);
+    of.map(|h| h["pk"].as_str().unwrap().to_owned()).collect()
+}
+
+/// Cuts each of `off` off from every other of `ids`, both ways.
+fn cut_off(network: &InMemoryNetwork, ids: &[Uuid], off: &[Uuid]) {
+    for x in off {
+        for other in ids.iter().filter(|o| *o != x) {
+            network.partition(&x.to_string(), &other.to_string());
+        }
+    }
+}
+
+/// A search allowing stale results through `node` again until answered whole, `n` hits, flagged
+/// for no Shard, each by Node `by`'s Replica: how long after `since` that was.
+fn unflagged_again(node: &Node, by: Uuid, n: usize, since: Instant) -> Duration {
+    until_some(|| {
+        let (status, found) = search(node, &asking(&["allow_stale"]));
+        let whole = status == StatusCode::OK && hits(&found) == n;
+        let by = found["freshness"]
+            .as_array()?
+            .iter()
+            .all(|f| f["replica"] == json!(by));
+        (whole && by && found["failover"] == json!([])).then(|| since.elapsed())
+    })
+}
+
+/// Four Nodes configured by [`node_config`], joined to Node 0, and a Collection `fresh` of two
+/// Shards of 3 Data Replicas each, no Search-only Replica, holding `docs` documents: the Nodes and
+/// the Collection.
+fn two_shards(
+    network: &Arc<InMemoryNetwork>,
+    dirs: &[tempfile::TempDir],
+    docs: u64,
+) -> (Vec<Node>, Collection) {
+    global_telemetry();
+    let configs: Vec<Config> = (dirs.iter().enumerate())
+        .map(|(i, d)| node_config(d.path(), i, BOUND))
+        .collect();
+    let nodes: Vec<Node> = configs.iter().map(|c| up(c, network)).collect();
+    for node in &nodes[1..] {
+        runtime()
+            .block_on(node.coordinator.join(nodes[0].id().to_string()))
+            .unwrap();
+    }
+    let decl = json!({ "name": "fresh", "shards": 2, "data_replicas": 3,
+        "fields": { "title": { "text": {} } } });
+    created(&nodes, &decl);
+    let c = until_some(|| {
+        let read: Option<Vec<Collection>> = (nodes.iter())
+            .map(|n| n.coordinator.catalog().collection(1, "fresh").cloned())
+            .collect();
+        read?.pop()
+    });
+    runtime().block_on(async {
+        for i in 0..docs {
+            let (status, written) = until_ok(|| put(&nodes[i as usize % 4], i)).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    (nodes, c)
+}
+
+/// thoth-ng-5eyq.12, criteria 1, 3 and 4: two of Shard `s`'s three Data Replicas cut off, the
+/// third, `a`, answers searches through its Node unflagged until its Confirmations pass the
+/// Freshness bound. Then a search answers by its policy: by default 503, retryable; with
+/// `allow_partial` from the other Shard alone, saying so; with `allow_stale` whole, at once, not
+/// at the request deadline, `s` flagged `failover` with the age of `a`'s youngest Confirmation its
+/// view covers and its Seqs applied, indexed and visible, and its pages through another Node go
+/// back to `a`, stale through the transport. A get of a document of `s` fails retryably. Healed,
+/// `a`'s answers are unflagged again once its next probe succeeds: the time it takes is printed.
+#[test]
+fn with_a_shard_s_majority_cut_off_a_search_answers_unflagged_until_the_bound_then_by_its_policy() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, c) = two_shards(&network, &dirs, 20);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let at = |id: &Uuid| ids.iter().position(|i| i == id).unwrap();
+    // `s` loses its majority and `t` keeps one: two of `s`'s Data Replicas cut off, one of them
+    // `t`'s too, and `a`, the third, holds `t`'s.
+    let replicas = |s: usize| c.shards[s].replicas();
+    let (s, off, a) = (0..2)
+        .flat_map(|s| replicas(s).into_iter().map(move |a| (s, a)))
+        .map(|(s, a)| {
+            let off: Vec<Uuid> = replicas(s).into_iter().filter(|x| *x != a).collect();
+            (s, off, a)
+        })
+        .find(|(s, off, a)| {
+            let t = replicas(1 - s);
+            t.contains(a) && t.iter().filter(|x| !off.contains(x)).count() == 2
+        })
+        .expect("a placement");
+    let t = 1 - s;
+    let (sid, tid) = (c.shards[s].shard_id, c.shards[t].shard_id);
+    let z = *ids.iter().find(|i| !off.contains(i) && **i != a).unwrap();
+    hand_to(&nodes, at(&a), c.identity(t));
+    // `a` answers both Shards, whole, under Confirmations young enough to last past the cut.
+    let through = &nodes[at(&a)];
+    let whole = until_some(|| {
+        let (status, found) = search(through, &query());
+        let young = (found["freshness"].as_array()?.iter()).all(|f| {
+            f["replica"] == json!(a)
+                && f["confirmation_age_ms"]
+                    .as_u64()
+                    .is_some_and(|ms| ms < 2_000)
+        });
+        (status == StatusCode::OK && hits(&found) == 20 && young).then_some(found)
+    });
+    let (in_s, in_t) = (pks_of(&whole, sid), pks_of(&whole, tid));
+    let cut = Instant::now();
+    cut_off(&network, &ids, &off);
+    let (status, found) = search(through, &asking(&["allow_stale"]));
+    assert!(
+        cut.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        cut.elapsed()
+    );
+    assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+    assert_eq!(found["failover"], json!([]), "{found}");
+    for f in found["freshness"].as_array().unwrap() {
+        assert!(
+            f["confirmation_age_ms"]
+                .as_u64()
+                .is_some_and(|ms| ms <= BOUND.as_millis() as u64),
+            "{f}"
+        );
+    }
+    // Past the bound.
+    std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
+    let s_round = || round(&network, through, c.identity(s));
+    until_some(|| stale(&s_round(), "Freshness bound").then_some(()));
+    // Criterion 3: a get of a document of `s` fails retryably, one of `t` is answered.
+    let get_path = |pk: &str| format!("{COLLECTIONS}/fresh/documents/{pk}");
+    let of_s = get_path(&in_s[0]);
+    let (status, headers, got) = runtime().block_on(send(&through.api, "GET", &of_s, &[], ""));
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{got}");
+    assert!(headers.contains_key("retry-after"), "{headers:?}");
+    let (status, got) = runtime().block_on(call(&through.api, "GET", &get_path(&in_t[0]), ""));
+    assert_eq!(status, StatusCode::OK, "{got}");
+    // By default: 503.
+    refused_retryably(through, &query(), Some(true));
+    // With `allow_partial`: `t` alone, saying so.
+    let (status, found) = search(through, &asking(&["allow_partial"]));
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["partial"], json!(true), "{found}");
+    let coverage = json!({ "shards_answered": 1, "shards_total": 2 });
+    assert_eq!(found["coverage"], coverage, "{found}");
+    assert_eq!(found["freshness"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(
+        (pks_of(&found, tid), hits(&found)),
+        (in_t.clone(), in_t.len())
+    );
+    assert!(found.get("failover").is_none(), "{found}");
+    // With `allow_stale`: whole, `s` flagged, at once.
+    let sent = Instant::now();
+    let (status, stale_whole) = search(through, &asking(&["allow_stale"]));
+    let took = sent.elapsed();
+    assert_eq!(
+        (status, hits(&stale_whole)),
+        (StatusCode::OK, 20),
+        "{stale_whole}"
+    );
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    failover_by(&stale_whole, sid, a);
+    let f = of_shard(&stale_whole, "freshness", tid);
+    assert!(
+        f["confirmation_age_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms <= BOUND.as_millis() as u64),
+        "{f}"
+    );
+    eprintln!("answered stale in {took:?}: {}", stale_whole["failover"]);
+    // With both: whole, `s` flagged, not partial.
+    let (status, found) = search(through, &asking(&["allow_stale", "allow_partial"]));
+    assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+    assert_eq!(found["partial"], json!(false), "{found}");
+    failover_by(&found, sid, a);
+    // Pages: the second through `z`, which holds no Replica of `s`, goes back to `a`.
+    let mut request = asking(&["allow_stale"]);
+    request["page_size"] = json!(5);
+    let (status, first) = search(through, &request);
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let ranked = stale_whole["hits"].as_array().unwrap();
+    assert_eq!(first["hits"], json!(ranked[..5]));
+    request["pagination_token"] = first["pagination_token"].clone();
+    let (status, second) = search(&nodes[at(&z)], &request);
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["hits"], json!(ranked[5..10]));
+    failover_by(&second, sid, a);
+    // Criterion 4: healed, unflagged once `a`'s next probe succeeds.
+    network.heal();
+    let resumed = unflagged_again(through, a, 20, Instant::now());
+    eprintln!("the majority back, a complete unflagged search {resumed:?} after");
+}
+
+/// thoth-ng-5eyq.12, criteria 1 and 4 with a Search-only Replica, and a Replica that may answer
+/// fresh preferred: on 4 Nodes, 3 Data Replicas and a Search-only Replica. With probes refused at
+/// the Primary Replica, past the bound only it, asking itself, may answer fresh: a search allowing
+/// stale results through the Search-only Replica's Node is answered by it, unflagged. A round
+/// naming a Shard the Node does not hold is refused, stale allowed or not. Then the two other
+/// Data Replicas cut off: past the bound, a search allowing stale results through the Search-only
+/// Replica's Node is answered by it, flagged `failover`, and a page through the Primary Replica's
+/// Node goes back to it, stale through the transport; healed, it answers unflagged again.
+#[test]
+fn a_search_only_replica_answers_stale_flagged_failover_once_no_replica_may_answer_fresh() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, identity) = three(&network, &dirs, (BOUND, 20), |_, _| {});
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    assert_eq!(search_only_at(&nodes, "fresh"), Some(3));
+    answered_by(&nodes[3], ids[3], 20);
+    let saved = refuse_probes(&network, ids[0]);
+    for node in &nodes[1..] {
+        until_some(|| stale(&round(&network, node, identity), "no Confirmation").then_some(()));
+    }
+    // Through each Node, its Replica and others refusing first, as each search's seed has it.
+    for _ in 0..3 {
+        for node in &nodes[1..] {
+            let (status, found) = search(node, &asking(&["allow_stale"]));
+            assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+            assert_eq!(replica_of(&found), Some(ids[0]), "{found}");
+            assert_eq!(found["failover"], json!([]), "{found}");
+            age_within(&found, BOUND);
+        }
+    }
+    // Asked directly, stale allowed, it answers stale; a Shard of no Collection it holds, never.
+    let (age, failover) = round_as(&network, &nodes[3], identity, true).unwrap();
+    assert!(failover && age > Some((BOUND - CLOCK_MARGIN).as_millis() as u64));
+    let other = ShardIdentity {
+        collection_id: identity.collection_id ^ 1,
+        ..identity
+    };
+    let refused = round_as(&network, &nodes[3], other, true);
+    assert!(refused.is_err(), "{refused:?}");
+    restore(&network, ids[0], saved);
+    answered_by(&nodes[3], ids[3], 20);
+    let cut = Instant::now();
+    cut_off(&network, &ids, &ids[1..3]);
+    std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
+    for n in [0, 3] {
+        let refused = || round(&network, &nodes[n], identity);
+        until_some(|| stale(&refused(), "Freshness bound").then_some(()));
+    }
+    refused_retryably(&nodes[3], &query(), Some(true));
+    let (status, whole) = search(&nodes[3], &asking(&["allow_stale"]));
+    assert_eq!((status, hits(&whole)), (StatusCode::OK, 20), "{whole}");
+    failover_by(&whole, identity.shard_id, ids[3]);
+    let mut request = asking(&["allow_stale"]);
+    request["page_size"] = json!(5);
+    let (status, first) = search(&nodes[3], &request);
+    assert_eq!(status, StatusCode::OK, "{first}");
+    request["pagination_token"] = first["pagination_token"].clone();
+    let (status, second) = search(&nodes[0], &request);
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let ranked = whole["hits"].as_array().unwrap();
+    assert_eq!(second["hits"], json!(ranked[5..10]));
+    failover_by(&second, identity.shard_id, ids[3]);
+    network.heal();
+    let resumed = unflagged_again(&nodes[3], ids[3], 20, Instant::now());
+    eprintln!("the majority back, a complete unflagged search {resumed:?} after");
+}
+
+/// thoth-ng-5eyq.12, criterion 5: every Replica of Shard `s` out of reach of Node `d`, which holds
+/// none of it: `s` adds nothing to a search through `d`, stale results allowed or not. By default
+/// the search answers 503, retryable, and with `allow_partial` it answers from `t` alone, saying
+/// so, `t` flagged `failover` as `d`'s Replica of it, alone too, passed the bound.
+#[test]
+fn a_shard_none_of_whose_replicas_is_reached_adds_nothing_even_with_stale_results_allowed() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, c) = two_shards(&network, &dirs, 20);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let (d, s) = (0..4)
+        .flat_map(|n| (0..2).map(move |s| (n, s)))
+        .find(|(n, s)| !c.shards[*s].replicas().contains(&ids[*n]))
+        .unwrap();
+    let t = 1 - s;
+    assert!(c.shards[t].replicas().contains(&ids[d]));
+    let tid = c.shards[t].shard_id;
+    let whole = until_some(|| {
+        let (status, found) = search(&nodes[d], &query());
+        (status == StatusCode::OK && hits(&found) == 20).then_some(found)
+    });
+    let in_t = pks_of(&whole, tid);
+    let cut = Instant::now();
+    cut_off(&network, &ids, &ids[d..=d]);
+    std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
+    let refused = || round(&network, &nodes[d], c.identity(t));
+    until_some(|| stale(&refused(), "Freshness bound").then_some(()));
+    refused_retryably(&nodes[d], &query(), None);
+    refused_retryably(&nodes[d], &asking(&["allow_stale"]), Some(false));
+    let (status, found) = search(&nodes[d], &asking(&["allow_stale", "allow_partial"]));
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["partial"], json!(true), "{found}");
+    let coverage = json!({ "shards_answered": 1, "shards_total": 2 });
+    assert_eq!(found["coverage"], coverage, "{found}");
+    assert_eq!(found["freshness"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(
+        (pks_of(&found, tid), hits(&found)),
+        (in_t.clone(), in_t.len())
+    );
+    failover_by(&found, tid, ids[d]);
+}
+
+/// thoth-ng-5eyq.12, a fix: a search with `allow_partial` passes over a Replica it does not reach
+/// for another of its Shard's, as one without it passes, and leaves the Shard out only once none
+/// answers: a page whose token names the Replica of a Node cut off is answered whole through
+/// another Node. Before, the Shard was left out at once and, the Collection's one Shard, the
+/// search answered 503.
+#[test]
+fn a_partial_search_passes_over_a_replica_it_does_not_reach_for_another_of_its_shard() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, _) = three(&network, &dirs, (BOUND, 20), |_, _| {});
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    answered_by(&nodes[1], ids[1], 20);
+    let mut request = asking(&["allow_partial"]);
+    request["page_size"] = json!(5);
+    let first = until_some(|| {
+        let (status, found) = search(&nodes[2], &request);
+        (status == StatusCode::OK && replica_of(&found) == Some(ids[2])).then_some(found)
+    });
+    cut_off(&network, &ids, &ids[2..]);
+    request["pagination_token"] = first["pagination_token"].clone();
+    let (status, second) = search(&nodes[1], &request);
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["partial"], json!(false), "{second}");
+    assert_ne!(replica_of(&second), Some(ids[2]), "{second}");
+    assert_eq!(hits(&second), 5, "{second}");
 }

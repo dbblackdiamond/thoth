@@ -9,6 +9,7 @@
 //! deadline (section 8, a Move's hand-over); nothing of it waits past nine tenths of the request
 //! deadline from the request's start. A search goes, per Shard, to a Node holding an in-sync
 //! Replica, the same way (section 6.2).
+use super::search::Stale;
 use super::*;
 use crate::catalog::{MoveStep, ShardRange};
 use crate::shard_service::{self, ShardRequest, ShardResponse};
@@ -164,7 +165,8 @@ impl Coordinator {
     /// 6.2 and 9.4); for a replicated Shard, one of its Replicas, the In-sync set unread: the one
     /// `named` names by its position, as a page's token does, else this Node's, else the one
     /// `named`'s seed falls on, passing over one refused lately for a search reading vector field
-    /// `vector`, if any ([`Groups::search_copy`]), returned by its position. `None` is this
+    /// `vector`, if any ([`Groups::search_copy`]), returned by its position; for one a search lets
+    /// answer stale (`stale`), among those that have not refused it since. `None` is this
     /// Node, first when it answers for any. 503 for a Shard with no in-sync Replica, or one on a
     /// Node the Catalog has no cluster address for, as a lost one; with `partial`, such a Shard
     /// is left out instead, and returned by its position.
@@ -175,7 +177,7 @@ impl Coordinator {
         catalog: &Catalog,
         c: &Collection,
         partial: bool,
-        (seed, named): (u64, &[u64]),
+        ((seed, named), stale): ((u64, &[u64]), &Stale),
         vector: Option<u16>,
     ) -> Result<SearchRoute, ApiError> {
         let here = self.node_id();
@@ -183,7 +185,12 @@ impl Coordinator {
         let mut copies = vec![None; c.shards.len()];
         for (at, s) in c.shards.iter().enumerate() {
             if s.replicated() {
-                let replicas = &s.replicas();
+                let replicas = match stale.get(&at) {
+                    Some(refused) if !s.replicas().is_subset(refused) => {
+                        &s.replicas().difference(refused).copied().collect()
+                    }
+                    _ => &s.replicas(),
+                };
                 let named = (named.get(at))
                     .and_then(|n| replicas.iter().find(|r| r.as_u128() as u64 == *n).copied());
                 let turn = seed.wrapping_add(at as u64);
@@ -794,10 +801,12 @@ mod tests {
             .clone();
         c.shards[1].in_sync = BTreeSet::from([Uuid::now_v7()]);
         c.shards[2].in_sync.clear();
-        let refused = node.search_route(&catalog, &c, false, (0, &[]), None).err();
+        let refused = node
+            .search_route(&catalog, &c, false, ((0, &[]), &Stale::new()), None)
+            .err();
         assert_eq!(refused, Some(ApiError::ShardUnavailable));
         let (route, missing, _) = node
-            .search_route(&catalog, &c, true, (0, &[]), None)
+            .search_route(&catalog, &c, true, ((0, &[]), &Stale::new()), None)
             .unwrap();
         assert_eq!(missing, BTreeSet::from([1, 2]));
         let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
@@ -827,7 +836,7 @@ mod tests {
         for in_sync in [BTreeSet::from([Uuid::now_v7()]), BTreeSet::new()] {
             c.shards[0].in_sync = in_sync;
             let (route, missing, copies) = node
-                .search_route(&catalog, &c, false, (0, &[]), None)
+                .search_route(&catalog, &c, false, ((0, &[]), &Stale::new()), None)
                 .unwrap();
             assert!(missing.is_empty());
             let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
@@ -836,7 +845,7 @@ mod tests {
         // Named by a token, the other Replica: its Node has no address here, so it is lost.
         let named = [other.as_u128() as u64];
         let (_, missing, copies) = node
-            .search_route(&catalog, &c, true, (0, &named), None)
+            .search_route(&catalog, &c, true, ((0, &named), &Stale::new()), None)
             .unwrap();
         assert_eq!((missing, copies), (BTreeSet::from([0]), vec![Some(other)]));
     }

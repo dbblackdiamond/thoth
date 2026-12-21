@@ -836,11 +836,13 @@ fn shard_requests() -> Vec<Call<ShardRequest>> {
             primary_terms: vec![3, 0],
             clauses: clauses(),
             rerank: true,
+            stale: Vec::new(),
         },
         ShardRequest::SearchRandom {
             shards: vec![(shard(1), 42)],
             primary_terms: vec![3],
             top_k: 10,
+            stale: Vec::new(),
         },
         ShardRequest::Rerank {
             clauses: clauses(),
@@ -1128,6 +1130,7 @@ fn shard_responses() -> Vec<Result<ShardResponse, ApiError>> {
         ShardResponse::Search {
             lists: vec![Ok(lists), Err(ApiError::IndexNotReady("building".into()))],
             confirmed: Vec::new(),
+            failover: Vec::new(),
         },
         ShardResponse::Rerank {
             hits: vec![Ok(vec![(key(1), 0.25)])],

@@ -60,6 +60,11 @@ pub enum ShardRequest {
         primary_terms: Vec<u64>,
         clauses: Clauses,
         rerank: bool,
+        /// Whether each Shard, replicated, may answer stale, flagged `failover`, in their order;
+        /// false past its end (INVARIANTS.md RS10). Written only when one may, so a call that
+        /// allows none encodes as before.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stale: Vec<bool>,
     },
     /// The empty search: each Shard's random set, drawn from its seed.
     SearchRandom {
@@ -67,6 +72,9 @@ pub enum ShardRequest {
         #[serde(default)]
         primary_terms: Vec<u64>,
         top_k: usize,
+        /// As `Search`'s.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        stale: Vec<bool>,
     },
     /// The rerank of each Shard's keys, by key.
     Rerank {
@@ -213,14 +221,18 @@ pub enum ShardResponse {
         revision: Option<RevisionFrame>,
     },
     /// To `Search` and `SearchRandom`; with each Shard's Confirmation age, in milliseconds, when
-    /// one is replicated (INVARIANTS.md RS9).
+    /// one is replicated (INVARIANTS.md RS9), and whether each answered stale, flagged
+    /// `failover`, its age then that of the youngest Confirmation its view covers (RS10).
     ///
     /// shortcut: a Node of an earlier release reads no `confirmed`, and a search through it
-    /// reports no Confirmation age, as [`ApiError::NotEligible`] (thoth-ng-5eyq.26).
+    /// reports no Confirmation age, as [`ApiError::NotEligible`]; nor reads `stale`, so never
+    /// answers stale (thoth-ng-5eyq.26).
     Search {
         lists: Vec<Result<ClauseLists, ApiError>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         confirmed: Vec<Option<u64>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failover: Vec<bool>,
     },
     Rerank {
         hits: Vec<Result<Vec<(DocKey, f32)>, ApiError>>,
@@ -765,32 +777,50 @@ impl ShardService {
         Ok(parts)
     }
 
-    /// Whether this Node's Replica of `shard`, replicated, holds a Confirmation within the bound
-    /// at all ([`Groups::holds_confirmation`]): checked before a search's round.
+    /// Whether this Node's Replica of `shard`, replicated, the `i`th a search names, holds a
+    /// Confirmation within the bound at all ([`Groups::holds_confirmation`]), unless `stale` lets
+    /// it answer stale: checked before a search's round.
     ///
     /// [`Groups::holds_confirmation`]: crate::groups::Groups::holds_confirmation
-    fn holds_confirmation(&self, shard: &ShardHost) -> Result<(), ApiError> {
+    fn holds_confirmation(
+        &self,
+        shard: &ShardHost,
+        stale: &[bool],
+        i: usize,
+    ) -> Result<(), ApiError> {
         let replica = self.groups.replica(shard.identity)?;
-        self.groups.holds_confirmation(&replica, shard)
+        match stale.get(i).copied().unwrap_or(false) {
+            true => Ok(()),
+            false => self.groups.holds_confirmation(&replica, shard),
+        }
     }
 
     /// Each of `shards`' clause lists `lists`, in order, refused where a replicated Shard's
-    /// Replica here may not answer through the view taken ([`Groups::fresh`]); and each
-    /// replicated Shard's Confirmation age, in milliseconds, none at all without one.
+    /// Replica here may not answer through the view taken ([`Groups::fresh`]), or answered
+    /// stale where `stale` allows it; and each replicated Shard's Confirmation age, in
+    /// milliseconds, and whether it answered stale, none at all without one.
     ///
     /// [`Groups::fresh`]: crate::groups::Groups::fresh
     fn fresh(
         &self,
         shards: &[Arc<ShardHost>],
         lists: Vec<Result<ClauseLists, ApiError>>,
-    ) -> (Vec<Result<ClauseLists, ApiError>>, Vec<Option<u64>>) {
-        let mut ages = vec![None; shards.len()];
+        stale: &[bool],
+    ) -> (
+        Vec<Result<ClauseLists, ApiError>>,
+        Vec<Option<u64>>,
+        Vec<bool>,
+    ) {
+        let (mut ages, mut failover) = (vec![None; shards.len()], vec![false; shards.len()]);
         let lists = (shards.iter().zip(lists).enumerate())
             .map(|(i, (shard, lists))| {
                 let lists = lists?;
                 if shard.replicated {
                     let replica = self.groups.replica(shard.identity)?;
-                    ages[i] = Some(self.groups.fresh(&replica, shard, &lists.freshness)?);
+                    let stale = stale.get(i).copied().unwrap_or(false);
+                    (ages[i], failover[i]) =
+                        self.groups
+                            .fresh(&replica, shard, &lists.freshness, stale)?;
                 }
                 Ok(lists)
             })
@@ -798,7 +828,10 @@ impl ShardService {
         if ages.iter().all(Option::is_none) {
             ages.clear();
         }
-        (lists, ages)
+        if !failover.contains(&true) {
+            failover.clear();
+        }
+        (lists, ages, failover)
     }
 
     /// The hosted Shards of `parts`, each where this Node holds an in-sync Replica of it at the
@@ -873,6 +906,7 @@ impl ShardService {
                 primary_terms,
                 clauses,
                 rerank,
+                stale,
             } => {
                 let shards = shards.into_iter().map(|s| (s, ())).collect();
                 let shards: Vec<_> = (self.searchable(shards, &primary_terms)?.into_iter())
@@ -880,10 +914,10 @@ impl ShardService {
                     .collect();
                 let hosts = shards.clone();
                 // A replicated Shard's Replica not eligible for a vector search, or that holds no
-                // Confirmation within the bound, refuses that Shard's round alone, before its
-                // work, so a partial search leaves only it out; its Collection not in this Node's
-                // Catalog, it is not served unchecked.
-                let eligible = |shard: &ShardHost| {
+                // Confirmation within the bound (unless it may answer stale), refuses that Shard's
+                // round alone, before its work, so a partial search leaves only it out; its
+                // Collection not in this Node's Catalog, it is not served unchecked.
+                let eligible = |(i, shard): (usize, &Arc<ShardHost>)| {
                     if clauses.vector.is_some() {
                         let catalog = self.catalog.upgrade().map(|store| store.snapshot());
                         let c = (catalog.as_deref())
@@ -891,10 +925,10 @@ impl ShardService {
                         let (c, _) = c.ok_or(ApiError::ShardUnavailable)?;
                         groups::eligible(shard, c, &clauses, self.groups.node())?;
                     }
-                    self.holds_confirmation(shard)
+                    self.holds_confirmation(shard, &stale, i)
                 };
-                let refused: Vec<Option<ApiError>> = (shards.iter())
-                    .map(|shard| shard.replicated.then(|| eligible(shard).err()).flatten())
+                let refused: Vec<Option<ApiError>> = (shards.iter().enumerate())
+                    .map(|s| s.1.replicated.then(|| eligible(s).err()).flatten())
                     .collect();
                 let shards: Vec<_> = (shards.into_iter().zip(&refused))
                     .filter(|(_, refused)| refused.is_none())
@@ -910,19 +944,24 @@ impl ShardService {
                 let lists = (refused.into_iter())
                     .map(|refused| refused.map_or_else(|| lists.next().expect("searched"), Err))
                     .collect();
-                let (lists, confirmed) = self.fresh(&hosts, lists);
-                A::Search { lists, confirmed }
+                let (lists, confirmed, failover) = self.fresh(&hosts, lists, &stale);
+                A::Search {
+                    lists,
+                    confirmed,
+                    failover,
+                }
             }
             Q::SearchRandom {
                 shards,
                 primary_terms,
                 top_k,
+                stale,
             } => {
                 let shards = self.searchable(shards, &primary_terms)?;
                 let hosts: Vec<_> = shards.iter().map(|(s, _)| Arc::clone(s)).collect();
-                let refused: Vec<Option<ApiError>> = (hosts.iter())
-                    .map(|shard| match shard.replicated {
-                        true => self.holds_confirmation(shard).err(),
+                let refused: Vec<Option<ApiError>> = (hosts.iter().enumerate())
+                    .map(|(i, shard)| match shard.replicated {
+                        true => self.holds_confirmation(shard, &stale, i).err(),
                         false => None,
                     })
                     .collect();
@@ -939,8 +978,12 @@ impl ShardService {
                 let lists = (refused.into_iter())
                     .map(|refused| refused.map_or_else(|| lists.next().expect("searched"), Err))
                     .collect();
-                let (lists, confirmed) = self.fresh(&hosts, lists);
-                A::Search { lists, confirmed }
+                let (lists, confirmed, failover) = self.fresh(&hosts, lists, &stale);
+                A::Search {
+                    lists,
+                    confirmed,
+                    failover,
+                }
             }
             Q::Rerank {
                 clauses,
@@ -1094,9 +1137,14 @@ fn each<T>(asked: usize, outcomes: Vec<T>) -> Result<Vec<T>, ApiError> {
 
 type Parts = Vec<(ShardIdentity, Vec<DocKey>)>;
 
-/// A search round's answer: each Shard's clause lists, and each replicated Shard's Confirmation
-/// age in milliseconds, none at all without one.
-pub type SearchAnswer = (Vec<Result<ClauseLists, ApiError>>, Vec<Option<u64>>);
+/// A search round's answer: each Shard's clause lists, each replicated Shard's Confirmation age
+/// in milliseconds, none at all without one, and whether each answered stale, none at all
+/// without one ([`ShardResponse::Search`]).
+pub type SearchAnswer = (
+    Vec<Result<ClauseLists, ApiError>>,
+    Vec<Option<u64>>,
+    Vec<bool>,
+);
 
 /// A shard op's call to another Node, logged at DEBUG when it ends, however it ends.
 struct Ended<'a> {
@@ -1302,14 +1350,15 @@ impl ShardClient {
         )
     }
 
-    /// Each Shard's clause lists, and each replicated Shard's Confirmation age in milliseconds,
-    /// none at all without one.
+    /// Each Shard's clause lists, each replicated Shard's Confirmation age in milliseconds, and
+    /// whether each answered stale, as `stale` lets each ([`SearchAnswer`]).
     pub async fn search(
         &self,
         shards: Vec<ShardIdentity>,
         primary_terms: Vec<u64>,
         clauses: Clauses,
         rerank: bool,
+        stale: Vec<bool>,
     ) -> Result<SearchAnswer, ApiError> {
         let asked = shards.len();
         let request = ShardRequest::Search {
@@ -1317,11 +1366,9 @@ impl ShardClient {
             primary_terms,
             clauses,
             rerank,
+            stale,
         };
-        match self.call(&request).await? {
-            ShardResponse::Search { lists, confirmed } => Ok((each(asked, lists)?, confirmed)),
-            _ => Err(unexpected()),
-        }
+        self.searched(asked, &request).await
     }
 
     pub async fn search_random(
@@ -1329,15 +1376,29 @@ impl ShardClient {
         shards: Vec<(ShardIdentity, u64)>,
         primary_terms: Vec<u64>,
         top_k: usize,
+        stale: Vec<bool>,
     ) -> Result<SearchAnswer, ApiError> {
         let asked = shards.len();
         let request = ShardRequest::SearchRandom {
             shards,
             primary_terms,
             top_k,
+            stale,
         };
-        match self.call(&request).await? {
-            ShardResponse::Search { lists, confirmed } => Ok((each(asked, lists)?, confirmed)),
+        self.searched(asked, &request).await
+    }
+
+    async fn searched(
+        &self,
+        asked: usize,
+        request: &ShardRequest,
+    ) -> Result<SearchAnswer, ApiError> {
+        match self.call(request).await? {
+            ShardResponse::Search {
+                lists,
+                confirmed,
+                failover,
+            } => Ok((each(asked, lists)?, confirmed, failover)),
             _ => Err(unexpected()),
         }
     }
@@ -1560,11 +1621,13 @@ mod tests {
                 primary_terms: vec![3, 0],
                 clauses: clauses(),
                 rerank: false,
+                stale: vec![false, true],
             },
             ShardRequest::SearchRandom {
                 shards: vec![(shard(), 42)],
                 primary_terms: vec![3],
                 top_k: 10,
+                stale: Vec::new(),
             },
             ShardRequest::Rerank {
                 clauses: clauses(),
@@ -1656,10 +1719,12 @@ mod tests {
             ShardResponse::Search {
                 lists: vec![Ok(lists()), Err(ApiError::IndexNotReady("building".into()))],
                 confirmed: Vec::new(),
+                failover: Vec::new(),
             },
             ShardResponse::Search {
                 lists: vec![Ok(lists()), Ok(lists())],
                 confirmed: vec![Some(250), None],
+                failover: vec![false, true],
             },
             ShardResponse::Rerank {
                 hits: vec![Ok(vec![(key(1), 0.25)]), Err(failed.clone())],
@@ -1761,6 +1826,7 @@ mod tests {
             shards: vec![(shard(), 1), (other, 2)],
             primary_terms: Vec::new(),
             top_k: 1,
+            stale: Vec::new(),
         };
         assert_eq!(random.named(), [shard(), other]);
         let fetch = ShardRequest::Fetch {
@@ -1785,6 +1851,7 @@ mod tests {
         let answer = ShardResponse::Search {
             lists: vec![Ok(lists()), Err(failed.clone())],
             confirmed: Vec::new(),
+            failover: Vec::new(),
         };
         assert_eq!(answer.refusals(), [None, Some(&failed)]);
     }

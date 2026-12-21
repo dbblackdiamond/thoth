@@ -1669,7 +1669,8 @@ fn a_search_finds_a_replica_s_group_failed(through: usize) {
             .keyed(key)
             .transport(&nodes[through].id().to_string());
         let client = ShardClient::new(transport, &nodes[2].id().to_string());
-        let round = runtime().block_on(client.search_random(vec![(identity, 1)], vec![0], 5));
+        let round =
+            runtime().block_on(client.search_random(vec![(identity, 1)], vec![0], 5, Vec::new()));
         assert!(matches!(round, Err(ApiError::ShardFailed(_))), "{round:?}");
     }
     let (status, found) = search(&nodes[through], "failing", &query);
@@ -2714,10 +2715,10 @@ fn refused_for_no_codebook(
         active: Some(c.active_ids()),
     };
     let identity = c.identity(0);
-    let searched_once = client.search(vec![identity], vec![0], clauses, true);
+    let searched_once = client.search(vec![identity], vec![0], clauses, true, Vec::new());
     match runtime()
         .block_on(searched_once)
-        .map(|(mut lists, _)| lists.pop())
+        .map(|(mut lists, ..)| lists.pop())
     {
         Ok(Some(Err(ApiError::NotEligible { shard, from, why }))) => {
             assert_eq!((shard, from), (identity, node));
@@ -2851,6 +2852,69 @@ fn a_search_passes_over_a_replica_not_eligible_for_it_for_another_of_its_shard()
         assert_eq!(found["partial"], json!(false), "{found}");
         found["freshness"][0]["replica"] == json!(ids[b])
     });
+}
+
+/// thoth-ng-5eyq.12, criterion 2: a search answered stale still needs the Codebook version the
+/// Catalog names. `b`, which does not train, down while the version is trained, returns holding
+/// none, catches up, and is cut off from the two other Data Replicas: past its Freshness bound, a
+/// vector search allowing stale results through it is refused 503, never answered from its view,
+/// while a text search allowing them is answered by it, flagged `failover`.
+#[test]
+fn a_replica_without_the_codebook_version_named_answers_no_vector_search_stale() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let bound = Duration::from_secs(3);
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| {
+            let mut config = vector_config(d.path(), Duration::from_secs(5));
+            config.server.search_freshness_bound = bound;
+            config.server.search_probe_interval = Duration::from_millis(200);
+            config.server.search_clock_margin = Duration::from_millis(50);
+            config.validate().unwrap();
+            config
+        })
+        .collect();
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &vectors_decl(1));
+    let catalog = same(&nodes);
+    let c = catalog.collection(1, "vectors").unwrap().clone();
+    let trainer = catalog.trainer(&c).unwrap();
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let b = (1..3).find(|i| ids[*i] != trainer).unwrap();
+    network.stop(&ids[b].to_string());
+    stop(nodes.remove(b));
+    let documents = vector_documents(120, 17);
+    write_documents(&nodes[0], &documents);
+    let (_, c, named) = named(&nodes);
+    everywhere(&nodes, &c, &named);
+    let _held_back = hold_files(&network, &nodes);
+    nodes.insert(b, up(Arc::new(RealFs), &configs[b], &network));
+    until(Duration::from_secs(60), "not open", || {
+        held(&nodes[b], &c) == [0]
+    });
+    // Caught up: its own Replica answers a text search through it, every document indexed.
+    let mut text = json!({ "text": { "query": "alpha" }, "top_k": 10 });
+    until(Duration::from_secs(60), "never answered by b", || {
+        let (status, found) = search(&nodes[b], "vectors", &text);
+        let f = &found["freshness"][0];
+        let whole = f["indexed_seq"] == f["committed_seq"] && f["replica"] == json!(ids[b]);
+        status == StatusCode::OK && whole
+    });
+    for other in ids.iter().filter(|id| **id != ids[b]) {
+        network.partition(&ids[b].to_string(), &other.to_string());
+    }
+    std::thread::sleep(bound + Duration::from_millis(500));
+    let mut vector = vector_search(&documents[0]["vectors"]["embedding"], false);
+    vector["allow_stale"] = json!(true);
+    let (status, found) = search(&nodes[b], "vectors", &vector);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{found}");
+    let message = found["error"]["message"].as_str().unwrap();
+    assert!(message.contains("no Codebook"), "{found}");
+    text["allow_stale"] = json!(true);
+    let (status, found) = search(&nodes[b], "vectors", &text);
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert!(!found["hits"].as_array().unwrap().is_empty(), "{found}");
+    assert_eq!(found["failover"][0]["replica"], json!(ids[b]), "{found}");
 }
 
 /// thoth-ng-5eyq.19: a replicated Collection retrains its Codebook as it grows, and vector

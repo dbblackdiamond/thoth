@@ -20,7 +20,7 @@ use crate::shard_ops::{self, Clauses};
 use crate::shard_service::{FetchedPart, ShardClient};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -57,6 +57,12 @@ pub struct SearchRequest {
     /// false, so a token issued before it existed holds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_partial: bool,
+    /// Answers a replicated Shard none of whose Replicas may answer it fresh from a Replica's
+    /// own view, stale, flagged `failover` (replication design section 6; INVARIANTS.md RS10),
+    /// where it would fail the search 503 or, with `allow_partial`, be left out. Left out of the
+    /// fingerprint when false, so a token issued before it existed holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_stale: bool,
 }
 
 /// The MaxSim rescore of the fused window: the best `window` candidates of the clauses,
@@ -120,6 +126,26 @@ pub struct SearchResults {
     /// With `allow_partial`: the Shards that answered, of the Collection's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Coverage>,
+    /// With `allow_stale`: each Shard answered stale, none when every one answered fresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failover: Option<Vec<Failover>>,
+}
+
+/// A replicated Shard answered stale, with `allow_stale` (INVARIANTS.md RS10): by `replica`,
+/// through a view of its own that no Confirmation within the Freshness bound qualified, as none
+/// of the Shard's Replicas could answer it fresh. `confirmation_age_ms` is the age of the
+/// youngest Confirmation that view covers, however old, so the answer holds every write the
+/// Primary Replica had committed when the Replica asked for it; null when it covers none since
+/// the Replica's start. Its Seqs applied, indexed and made visible as `freshness` has them.
+#[derive(Debug, Serialize)]
+pub struct Failover {
+    pub shard: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replica: Option<Uuid>,
+    pub confirmation_age_ms: Option<u64>,
+    pub applied_seq: u64,
+    pub indexed_seq: u64,
+    pub visibility_seq: u64,
 }
 
 /// The Shards a search answered from, of its Collection's. Not the documents they hold: no
@@ -139,7 +165,8 @@ pub struct SearchHit {
 
 /// What one Shard's part of a search covered (the engine's `Freshness`); for a replicated
 /// Shard, the Replica that answered and the age of the Confirmation it answered under
-/// (INVARIANTS.md RS9), its Seq applied as `committed_seq`.
+/// (INVARIANTS.md RS9), none when it answered stale ([`Failover`]), its Seq applied as
+/// `committed_seq`.
 #[derive(Debug, Serialize)]
 pub struct ShardFreshness {
     pub shard: u32,
@@ -249,6 +276,11 @@ type Search<'a> = (
     &'a Token,
     (Instant, Instant),
 );
+
+/// The replicated Shards, by position, a search with `allow_stale` lets answer stale, none of
+/// their Replicas having answered fresh, each with the Replicas that refused it since, so the
+/// next round goes to another ([`Coordinator::search_route`]).
+pub(super) type Stale = BTreeMap<usize, BTreeSet<Uuid>>;
 
 /// The clause lists of a Shard a partial search left out: none.
 fn unanswered() -> ClauseLists {
@@ -510,7 +542,11 @@ impl Coordinator {
     /// or that is not reached, is passed over for another and the search runs again, at once
     /// while another is left, else after a pause, until nine tenths of the request deadline, then
     /// answering the last refusal; with `allow_partial`, a Shard none of whose Replicas answers
-    /// is left out instead. Refused on a stale route, the search runs again, whole, routed from the Catalog
+    /// is left out instead. With `allow_stale`, a Shard every Replica of which refused lately is
+    /// asked again at once, of each Replica in turn as a search routes to it, stale: one that may
+    /// answer fresh still does, unflagged, another answers through its own view, flagged
+    /// `failover` (INVARIANTS.md RS10), and once every one refused even so, the search goes on as
+    /// without it. Refused on a stale route, the search runs again, whole, routed from the Catalog
     /// [`Coordinator::route_again`] gives, so it waits out a Node one Catalog change behind, as
     /// a Move's hand-over leaves one; held so for the ingest wait, it answers 503 (clustering
     /// design section 6.1). Every round's call to another Node is answered by nine tenths of the
@@ -580,7 +616,10 @@ impl Coordinator {
         let search = (&codec, &request, &clauses, &token, (clauses_until, until));
         // With `allow_partial`, the replicated Shards none of whose Replicas answered, left out.
         let mut out = BTreeSet::new();
-        let (mut found, mut held) = (self.rounds(&catalog, c, search, &out).await, None);
+        // With `allow_stale`, those none of whose Replicas answered fresh, which may answer stale.
+        let mut stale = Stale::new();
+        let mut found = self.rounds(&catalog, c, search, (&out, &stale)).await;
+        let mut held = None;
         let bound = start + self.server.request_deadline * 9 / 10;
         let mut pause = Duration::from_millis(10);
         // The last refusal saying why a Replica is not eligible: the answer once the bound passes.
@@ -608,7 +647,20 @@ impl Coordinator {
                     // Every Replica of the Shard refused lately for a search like this one, none
                     // to pass on to, or the bound passed while they refuse in turn.
                     let avoided = self.groups.avoided(shard, replicas, vector);
-                    let every = avoided.len() == replicas.len();
+                    let every = match stale.get_mut(&at) {
+                        // Asked stale: every Replica refused even so, each asked once.
+                        Some(refused) => {
+                            refused.insert(from);
+                            replicas.is_subset(refused)
+                        }
+                        // None fresh: with `allow_stale`, asked again at once, stale, the Replicas
+                        // in the order a search goes to them, each preferring to answer fresh.
+                        None if request.allow_stale && avoided.len() == replicas.len() => {
+                            stale.insert(at, BTreeSet::new());
+                            false
+                        }
+                        None => avoided.len() == replicas.len(),
+                    };
                     let now = Instant::now();
                     match (every || now >= bound, request.allow_partial) {
                         (false, _) => {}
@@ -616,17 +668,25 @@ impl Coordinator {
                             out.insert(at);
                         }
                         (true, false) if now >= bound => {
-                            return Err(ineligible.unwrap_or(ApiError::ShardUnavailable));
+                            // Saying why if a Replica of this Shard refused as not eligible.
+                            let why = ineligible.filter(|e| {
+                                matches!(e, ApiError::NotEligible { shard: s, .. } if *s == shard)
+                            });
+                            return Err(why.unwrap_or(ApiError::ShardUnavailable));
                         }
                         (true, false) => {
                             tokio::time::sleep_until((now + pause).min(bound).into()).await;
                             pause = (pause * 2).min(Duration::from_millis(500));
+                            // Each asked stale again after the pause.
+                            if let Some(refused) = stale.get_mut(&at) {
+                                refused.clear();
+                            }
                         }
                     }
                     let catalog = self.catalog.snapshot();
                     let (c, _) =
                         locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
-                    found = self.rounds(&catalog, c, search, &out).await;
+                    found = self.rounds(&catalog, c, search, (&out, &stale)).await;
                     continue;
                 }
                 _ => break,
@@ -637,7 +697,7 @@ impl Coordinator {
                     e => e,
                 })?;
             let (c, _) = locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
-            found = self.rounds(&catalog, c, search, &out).await;
+            found = self.rounds(&catalog, c, search, (&out, &stale)).await;
         }
         let found = found?;
         self.stats.record_search();
@@ -650,7 +710,11 @@ impl Coordinator {
     /// group elects among the others), a refusal naming no Primary Replica, so that the search
     /// asks another Replica ([`Groups::avoid`]); every other Shard of `ats` that is replicated
     /// passes over that Node too, so that one round's lost Replicas are all passed over at once.
-    /// A search that allows partial results leaves such Shards out instead.
+    /// A search that allows partial results does so too, and leaves a Shard out only once every
+    /// Replica of it was passed over ([`Coordinator::search`]), but for a Node that has not
+    /// answered by half the request deadline, whose Shards it leaves out at once, so that the
+    /// rounds after have time (thoth-ng-5eyq.12: before, it left out a replicated Shard as soon
+    /// as the Replica it went to was not reached, though another would answer).
     ///
     /// [`Groups::avoid`]: crate::groups::Groups::avoid
     fn unrouted(
@@ -663,11 +727,13 @@ impl Coordinator {
         let replicated: Vec<usize> = (ats.iter().copied())
             .filter(|at| c.shards[*at].replicated())
             .collect();
+        let passed_over = match e {
+            ApiError::ShardUnavailable | ApiError::ShardFailed(_) => true,
+            ApiError::Deadline => !partial,
+            _ => false,
+        };
         match (e, replicated.split_first()) {
-            (
-                ApiError::ShardUnavailable | ApiError::Deadline | ApiError::ShardFailed(_),
-                Some((first, others)),
-            ) if !partial => {
+            (_, Some((first, others))) if passed_over => {
                 for at in others {
                     self.groups.avoid(c.identity(*at), from, None);
                 }
@@ -688,13 +754,14 @@ impl Coordinator {
     /// the search runs again without them, from its clauses round, so that it ranks as a search
     /// that left them out from the start (clustering design section 6.2). That round's Shards
     /// have answered it once, so it is bounded as the later rounds are, at nine tenths of the
-    /// request deadline; from then on no search runs again, and it answers 503.
+    /// request deadline; from then on no search runs again, and it answers 503. The Shards of
+    /// `stale` may answer stale.
     async fn rounds(
         &self,
         catalog: &Catalog,
         c: &Collection,
         search: Search<'_>,
-        out: &BTreeSet<usize>,
+        (out, stale): (&BTreeSet<usize>, &Stale),
     ) -> Result<SearchResults, ApiError> {
         let (codec, request, clauses, token, (clauses_until, until)) = search;
         let mut lost = BTreeSet::new();
@@ -705,7 +772,10 @@ impl Coordinator {
             };
             let search = (codec, request, clauses, token, bounds);
             let without = lost.union(out).copied().collect();
-            match self.rounds_without(catalog, c, search, &without).await? {
+            match self
+                .rounds_without(catalog, c, search, (&without, stale))
+                .await?
+            {
                 Ok(found) => return Ok(found),
                 Err(more) if Instant::now() < until => lost.extend(more),
                 Err(_) => return Err(ApiError::ShardUnavailable),
@@ -719,19 +789,25 @@ impl Coordinator {
     /// from the clauses to the fetch (clustering design section 6.2). A Node not reached fails
     /// the search, whole; with `allow_partial`, a Shard not routed or not answered in the
     /// clauses round is left out of every round, and `Ok(Err(lost))` names those lost after it,
-    /// at the first later round that loses some.
+    /// at the first later round that loses some. The Shards of `stale` go to a Replica that has
+    /// not refused them since, which may answer stale, flagged `failover` (INVARIANTS.md RS10).
     async fn rounds_without(
         &self,
         catalog: &Catalog,
         c: &Collection,
         (codec, request, clauses, token, (clauses_until, until)): Search<'_>,
-        lost: &BTreeSet<usize>,
+        (lost, stale): (&BTreeSet<usize>, &Stale),
     ) -> Result<Result<SearchResults, BTreeSet<usize>>, ApiError> {
         let partial = request.allow_partial;
         let named = (token.seed, &token.copies[..]);
         let vector = clauses.vector.as_ref().map(|(field, ..)| *field);
         let (mut route, mut missing, copies) =
-            self.search_route(catalog, c, partial, named, vector)?;
+            self.search_route(catalog, c, partial, (named, stale), vector)?;
+        // Whether each of `ats` may answer stale: none written when none may.
+        let stale_of = |ats: &[usize]| match ats.iter().any(|at| stale.contains_key(at)) {
+            true => ats.iter().map(|at| stale.contains_key(at)).collect(),
+            false => Vec::new(),
+        };
         for (_, ats) in &mut route {
             ats.retain(|at| !lost.contains(at));
         }
@@ -761,8 +837,12 @@ impl Coordinator {
                     })
                     .and_then(|()| crate::groups::hosted(&shard, &replica).map_err(unrouted))
                     .and_then(|()| crate::groups::eligible(&shard, c, clauses, self.node_id()))
-                    // Before its round: no Confirmation within the bound, it does no work.
-                    .and_then(|()| self.groups.holds_confirmation(&replica, &shard));
+                    // Before its round: no Confirmation within the bound, it does no work,
+                    // unless it may answer stale.
+                    .and_then(|()| match stale.contains_key(&at) {
+                        true => Ok(()),
+                        false => self.groups.holds_confirmation(&replica, &shard),
+                    });
                 if kept(&mut partial.then_some(&mut missing), &[at], eligible)?.is_none() {
                     route[0].1.retain(|a| *a != at);
                     continue;
@@ -791,30 +871,34 @@ impl Coordinator {
             let Some(client) = node.as_ref().or(self.remote()) else {
                 let seeds = empty.then(|| ats.iter().map(|at| seed(*at)).collect());
                 let here = self.clauses_here(shards.clone(), seeds, clauses.clone(), rerank);
-                return Ok((here.await?, Vec::new()));
+                return Ok((here.await?, Vec::new(), Vec::new()));
             };
             let answered = match empty {
                 true => {
                     let shards = ats.iter().map(|at| (c.identity(*at), seed(*at))).collect();
-                    let asked = client.search_random(shards, terms(ats), clauses.top_k);
+                    let k = clauses.top_k;
+                    let asked = client.search_random(shards, terms(ats), k, stale_of(ats));
                     answered_by(clauses_until, (client, "SearchRandom"), asked).await
                 }
                 false => {
                     let shards = ats.iter().map(|at| c.identity(*at)).collect();
-                    let asked = client.search(shards, terms(ats), clauses.clone(), rerank);
+                    let (clauses, stale) = (clauses.clone(), stale_of(ats));
+                    let asked = client.search(shards, terms(ats), clauses, rerank, stale);
                     answered_by(clauses_until, (client, "Search"), asked).await
                 }
             };
-            let (lists, ages) = answered?;
+            let (lists, ages, failover) = answered?;
             let lists = (lists.into_iter()).map(|l| l.map(|l| (None, l))).collect();
-            Ok::<(Searched, Vec<Option<u64>>), _>((lists, ages))
+            Ok::<(Searched, Vec<Option<u64>>, Vec<bool>), _>((lists, ages, failover))
         });
         // Each Shard's by its position, a Shard left out adding nothing.
         let n = c.shards.len();
         let mut views: Vec<Option<SearchView>> = (0..n).map(|_| None).collect();
         let mut lists = vec![unanswered(); n];
-        // Each replicated Shard's Confirmation age, in milliseconds.
+        // Each replicated Shard's Confirmation age, in milliseconds, and whether it answered
+        // stale.
         let mut confirmed: Vec<Option<u64>> = vec![None; n];
+        let mut failed_over = vec![false; n];
         let mut left_out = partial.then_some(&mut missing);
         for ((node, ats), found) in route.iter().zip(join_all(rounds).await) {
             // The Replica its replicated Shards went to, or the Node its address names.
@@ -834,17 +918,20 @@ impl Coordinator {
                     _ => self.unrouted(c, (from, ats), partial, e),
                 }
             });
-            let Some((found, ages)) = kept(&mut left_out, ats, found)? else {
+            let Some((found, ages, failover)) = kept(&mut left_out, ats, found)? else {
                 continue;
             };
             for (i, (at, searched)) in ats.iter().copied().zip(found).enumerate() {
                 confirmed[at] = ages.get(i).copied().flatten();
+                failed_over[at] = failover.get(i).copied().unwrap_or(false);
                 let searched = searched.map_err(|e| failed(at, e));
                 // This Node's Replica, held to its Freshness bound through the view taken.
                 let searched = match (node, self.remote()) {
                     (None, None) if c.shards[at].replicated() => {
                         searched.and_then(|(view, lists)| {
-                            confirmed[at] = Some(self.fresh_here(c.identity(at), &lists)?);
+                            let stale = stale.contains_key(&at);
+                            (confirmed[at], failed_over[at]) =
+                                self.fresh_here(c.identity(at), &lists, stale)?;
                             Ok((view, lists))
                         })
                     }
@@ -1035,7 +1122,7 @@ impl Coordinator {
                     committed_seq: l.freshness.committed_seq,
                     visibility_seq: l.freshness.visibility_seq,
                     replica: copies[at],
-                    confirmation_age_ms: confirmed[at],
+                    confirmation_age_ms: confirmed[at].filter(|_| !failed_over[at]),
                 })
                 .collect(),
             partial: partial.then_some(!missing.is_empty()),
@@ -1043,16 +1130,36 @@ impl Coordinator {
                 shards_answered: n - missing.len(),
                 shards_total: n,
             }),
+            // Flagged whenever a Shard answered stale, so none is ever unflagged.
+            failover: (request.allow_stale || failed_over.contains(&true)).then(|| {
+                (c.shards.iter().zip(&lists).enumerate())
+                    .filter(|(at, _)| failed_over[*at] && !missing.contains(at))
+                    .map(|(at, (s, l))| Failover {
+                        shard: s.shard_id,
+                        replica: copies[at],
+                        confirmation_age_ms: confirmed[at],
+                        applied_seq: l.freshness.committed_seq,
+                        indexed_seq: l.freshness.indexed_seq,
+                        visibility_seq: l.freshness.visibility_seq,
+                    })
+                    .collect()
+            }),
         }))
     }
 
     /// Whether this Node's Replica of replicated Shard `identity` may answer a search through
-    /// a view covering what `lists` says ([`crate::groups::Groups::fresh`]): the age of its
-    /// Confirmation, in milliseconds.
-    fn fresh_here(&self, identity: ShardIdentity, lists: &ClauseLists) -> Result<u64, ApiError> {
+    /// a view covering what `lists` says, or answer it stale with `stale`
+    /// ([`crate::groups::Groups::fresh`]): the age of its Confirmation, in milliseconds, and
+    /// whether it answered stale.
+    fn fresh_here(
+        &self,
+        identity: ShardIdentity,
+        lists: &ClauseLists,
+        stale: bool,
+    ) -> Result<(Option<u64>, bool), ApiError> {
         let replica = self.groups.replica(identity)?;
         let host = self.service.shard(identity)?;
-        self.groups.fresh(&replica, &host, &lists.freshness)
+        self.groups.fresh(&replica, &host, &lists.freshness, stale)
     }
 
     /// The clauses round on this Node's `shards`, a function call, as one search; each view is
@@ -1443,5 +1550,53 @@ mod tests {
         let fingerprint = fingerprint("notes", &paged);
         paged.pagination_token = Some(format!("{fingerprint:016x}{:08x}{:016x}", 3, 42));
         assert_eq!(pks(&search(&paged)), ranked[3..6]);
+    }
+
+    /// thoth-ng-5eyq.12: a request without `allow_stale` serializes, so fingerprints and answers,
+    /// as before the option existed; with it, a Collection of one copy answers the same hits and
+    /// an empty `failover`; and a page's token is the same request's alone, the option included.
+    #[test]
+    fn allow_stale_leaves_a_request_without_it_as_before_and_a_shard_of_one_copy_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = open(dir.path());
+        let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
+        c.create("default", from(decl)).unwrap();
+        for i in 0..8 {
+            let (pk, document) = (format!("doc-{i}"), json!({ "fields": { "title": "note" } }));
+            rt.block_on(c.put_document(("default", "notes", &pk), None, from(document)))
+                .unwrap();
+        }
+        let whole: SearchRequest = from(json!({ "text": { "query": "note" }, "top_k": 8 }));
+        let search =
+            |request: &SearchRequest| rt.block_on(c.search(("default", "notes"), request.clone()));
+        let started = Instant::now();
+        while search(&whole).unwrap().hits.len() < 8 {
+            assert!(started.elapsed() < Duration::from_secs(60), "indexing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let encoded = serde_json::to_value(&whole).unwrap();
+        assert!(encoded.get("allow_stale").is_none(), "{encoded}");
+        let stale = SearchRequest {
+            allow_stale: true,
+            ..whole.clone()
+        };
+        let pks = |found: &SearchResults| -> Vec<String> {
+            (found.hits.iter()).map(|h| h.document.pk.clone()).collect()
+        };
+        let (fresh, flagged) = (search(&whole).unwrap(), search(&stale).unwrap());
+        assert_eq!(pks(&fresh), pks(&flagged));
+        assert!(fresh.failover.is_none());
+        assert!(flagged.failover.is_some_and(|f| f.is_empty()));
+        let page = |request: &SearchRequest| SearchRequest {
+            page_size: Some(3),
+            ..request.clone()
+        };
+        let mut next = page(&stale);
+        next.pagination_token = search(&page(&whole)).unwrap().pagination_token;
+        assert!(matches!(search(&next), Err(ApiError::InvalidRequest(_))));
     }
 }

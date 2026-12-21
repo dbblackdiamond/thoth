@@ -1353,18 +1353,33 @@ impl Groups {
     /// INVARIANTS.md RS9): under a Confirmation asked for within the Freshness bound less the
     /// clock margin, on its own clock, of its Replica generation, whose position it has applied
     /// through, mapped then to a Seq that both the view's Segments and its Visibility generation
-    /// cover. The Confirmation's age in milliseconds, or refused as not eligible, saying why, and
-    /// counted, for the routing Node to ask another Replica.
+    /// cover. The Confirmation's age in milliseconds, unflagged; or refused as not eligible,
+    /// saying why, and counted, for the routing Node to ask another Replica. With `stale` (a
+    /// search allowing stale results, its Shard none of whose Replicas answered it fresh), a view
+    /// that does not qualify answers flagged `failover` instead (INVARIANTS.md RS10), with the
+    /// age of the youngest Confirmation it covers, however old, if any ([`Freshness::covered_age`]):
+    /// only freshness is waived, every check before the round still holds. The age and whether
+    /// the answer is flagged.
+    ///
+    /// [`Freshness::covered_age`]: thoth_replication::freshness::Freshness::covered_age
     pub(crate) fn fresh(
         &self,
         replica: &Replica,
         host: &ShardHost,
         view: &thoth_engine::search::Freshness,
-    ) -> Result<u64, ApiError> {
+        stale: bool,
+    ) -> Result<(Option<u64>, bool), ApiError> {
+        let ms = |a: Duration| a.as_millis() as u64;
         let covered = view.indexed_seq.min(view.visibility_seq);
-        let age = self.check(replica, host, covered);
-        age.map(|a| a.as_millis() as u64)
-            .map_err(|why| self.not_fresh(host, why))
+        match self.check(replica, host, covered) {
+            Ok(age) => Ok((Some(ms(age)), false)),
+            Err(_) if stale => {
+                let (shard, freshness) = (&host.shard, replica.freshness());
+                let age = freshness.covered_age(shard.applied(), shard.generation(), covered);
+                Ok((age.map(ms), true))
+            }
+            Err(why) => Err(self.not_fresh(host, why)),
+        }
     }
 
     /// Whether `replica`, as [`Self::fresh`] has it, holds a Confirmation within the bound at
