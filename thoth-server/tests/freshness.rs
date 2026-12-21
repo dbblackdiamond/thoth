@@ -793,10 +793,11 @@ fn a_confirmation_answered_later_than_the_bound_qualifies_nothing_and_a_get_rest
         if held.elapsed() > bound {
             let refused = round(&network, &nodes[1], identity);
             assert!(stale(&refused, "no Confirmation"), "{refused:?}");
-            // A late answer is as old as its probe: never younger than the delay. A check drops
-            // what is older than the bound, so between answers the Replica holds none.
+            // A late answer is as old as its probe, never younger than the delay, so the youngest
+            // Confirmation held, a late one or one of before the delay kept past the bound for a
+            // stale answer to report (RS10), is past the bound.
             let age = replica.freshness().age();
-            assert!(age.is_none_or(|a| a >= late), "{age:?}");
+            assert!(age.is_none_or(|a| a >= bound), "{age:?}");
         }
         runtime().block_on(async {
             let i = 100 + held.elapsed().as_millis() as u64;
