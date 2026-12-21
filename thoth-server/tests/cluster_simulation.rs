@@ -491,6 +491,9 @@ struct Slot {
     addr: String,
     up: Mutex<Option<Up>>,
     starts: AtomicU64,
+    /// Held while a step brings it up: two steps that took it down together each bring it up,
+    /// and the second, which would open its Database under the first's lock, finds it up.
+    starting: Mutex<()>,
 }
 
 impl Slot {
@@ -1408,6 +1411,7 @@ impl Sim {
 
     /// Starts Node `n` again on what its disk holds: false if it does not start.
     fn bring_up(&self, n: usize) -> bool {
+        let _starting = lock(&self.slots[n].starting);
         if self.slots[n].is_up() {
             return true;
         }
@@ -2395,6 +2399,7 @@ fn set_up(seed: u64) -> Arc<Sim> {
             addr: up.coordinator.node_id().to_string(),
             up: Mutex::new(Some(up)),
             starts: AtomicU64::new(0),
+            starting: Mutex::new(()),
         })
         .collect();
     let sim = Arc::new(Sim {
