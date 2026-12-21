@@ -806,11 +806,7 @@ impl ShardService {
         shards: &[Arc<ShardHost>],
         lists: Vec<Result<ClauseLists, ApiError>>,
         stale: &[bool],
-    ) -> (
-        Vec<Result<ClauseLists, ApiError>>,
-        Vec<Option<u64>>,
-        Vec<bool>,
-    ) {
+    ) -> SearchAnswer {
         let (mut ages, mut failover) = (vec![None; shards.len()], vec![false; shards.len()]);
         let lists = (shards.iter().zip(lists).enumerate())
             .map(|(i, (shard, lists))| {
