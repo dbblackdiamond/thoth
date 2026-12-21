@@ -974,6 +974,39 @@ fn probe_answer(answer: &[u8]) -> String {
     }
 }
 
+/// A Primary Replica's Node stopped while the other Replicas' probes wait on it for its round
+/// lets go of its data directory as it stops, and opens again at once. A probe is served on the
+/// Primary Replica's Node's own runtime, which its stop ends, not on the asking Node's, where
+/// the probe's wait would hold the Replica, its Shard and its Engine until it ended.
+#[test]
+fn a_primary_replica_s_node_stopped_while_probes_wait_on_it_opens_again_at_once() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut nodes, configs, identity) = three(&network, &dirs, (BOUND, 0), |_, _| {});
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    answered_by(&nodes[1], ids[1], 0);
+    // The others take each heartbeat 2 s late: every probe waiting at the Primary Replica for
+    // a round sent after it arrived waits out its own 2 s.
+    for other in &ids[1..] {
+        let _ = wrap(&network, *other, |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let late = group_message(&request).as_deref() == Some("Append");
+                let answer = handler(request);
+                Box::pin(async move {
+                    if late {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    answer.await
+                })
+            })
+        });
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    stop(&network, nodes.remove(0));
+    nodes.insert(0, up(&configs[0], &network));
+    replica_on(&nodes[0], identity);
+}
+
 /// The Primary Replica serves one probe in flight per Replica asking and Shard: the same probe
 /// sent twice at once, the second is refused while the first waits for its round, so a Replica
 /// holds at most one pending read at the Primary Replica. And once every Replica stops, the

@@ -215,10 +215,22 @@ where
                     // One probe in flight here per Replica asking (its start's number) and Shard:
                     // a later one is refused, as each Replica waits for its probe's answer before
                     // the next, so the Primary Replica holds a bounded number of pending reads.
-                    let Some(_probing) = Probing::of(&groups, (shard, id.start)) else {
-                        return answer(Ok::<_, String>(ProbeAnswer::Refused { primary: None }));
+                    let refused = ProbeAnswer::Refused { primary: None };
+                    let Some(probing) = Probing::of(&groups.probing, (shard, id.start)) else {
+                        return answer(Ok::<_, String>(refused));
                     };
-                    answer(Ok::<_, String>(confirmed(&replica, id).await))
+                    // On this Node's runtime, not the asking Node's, which runs this future: this
+                    // Node's stop ends the wait and lets go of its Replica, its Shard and its
+                    // Engine, which the asking Node would hold until the wait ended.
+                    let Some(running) = groups.running.get() else {
+                        return answer(Ok::<_, String>(refused));
+                    };
+                    let served = running.runtime.spawn(async move {
+                        let _probing = probing;
+                        confirmed(&replica, id).await
+                    });
+                    drop(groups);
+                    answer(Ok::<_, String>(served.await.unwrap_or(refused)))
                 }
             }
         })
@@ -551,7 +563,7 @@ pub struct Groups {
     search_avoided: Mutex<HashMap<Avoided, Instant>>,
     /// The probes served here in flight, by Shard and the number of the Replica asking
     /// ([`Probing`]).
-    probing: Mutex<HashSet<(ShardIdentity, u64)>>,
+    probing: Arc<Mutex<HashSet<(ShardIdentity, u64)>>>,
 }
 
 /// A Replica a search round refused ([`Groups::avoid`]): its Shard, its Node, and the vector field
@@ -747,21 +759,27 @@ impl Drop for Gauges {
 }
 
 /// A probe served here for the Replica numbered `.1` of Shard `.0` ([`GroupMessage::Probe`]),
-/// until it is answered or its caller gives it up.
-struct Probing<'a>(&'a Groups, (ShardIdentity, u64));
+/// among those in flight `.0`, until it is answered or its Node stops.
+struct Probing(
+    Arc<Mutex<HashSet<(ShardIdentity, u64)>>>,
+    (ShardIdentity, u64),
+);
 
-impl<'a> Probing<'a> {
+impl Probing {
     /// The one probe in flight here for `of`, unless one is already.
-    fn of(groups: &'a Groups, of: (ShardIdentity, u64)) -> Option<Self> {
+    fn of(
+        probing: &Arc<Mutex<HashSet<(ShardIdentity, u64)>>>,
+        of: (ShardIdentity, u64),
+    ) -> Option<Self> {
         // Made only once the lock is let go, and only if inserted: dropped, it locks again.
-        let inserted = lock(&groups.probing).insert(of);
-        inserted.then(|| Self(groups, of))
+        let inserted = lock(probing).insert(of);
+        inserted.then(|| Self(Arc::clone(probing), of))
     }
 }
 
-impl Drop for Probing<'_> {
+impl Drop for Probing {
     fn drop(&mut self) {
-        lock(&self.0.probing).remove(&self.1);
+        lock(&self.0).remove(&self.1);
     }
 }
 
@@ -897,7 +915,7 @@ impl Groups {
             routes: Mutex::default(),
             freshness: FreshnessRule::of(&ServerConfig::default()),
             search_avoided: Mutex::default(),
-            probing: Mutex::default(),
+            probing: Arc::default(),
         }
     }
 
