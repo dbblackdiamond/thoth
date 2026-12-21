@@ -550,10 +550,12 @@ impl Coordinator {
     /// [`Coordinator::route_again`] gives, so it waits out a Node one Catalog change behind, as
     /// a Move's hand-over leaves one; held so for the ingest wait, it answers 503 (clustering
     /// design section 6.1). Every round's call to another Node is answered by nine tenths of the
-    /// request deadline, or the search answers 503 ([`answered_by`]). With `allow_partial`, a
-    /// Shard the clauses round does not reach, or whose Node has not answered it by half the
-    /// request deadline, is left out instead, and so is one lost at a later round, the search
-    /// run again without it; the answer says so.
+    /// request deadline, or the search answers 503 ([`answered_by`]). With `allow_partial`, the
+    /// clauses round's calls are answered by half the request deadline, and once a Replica is
+    /// passed over the round runs again within half the time then left, so the rounds after have
+    /// time; a Shard without a Replication group the clauses round does not reach, or whose Node has not answered
+    /// it by its bound, is left out instead, and so is one lost at a later round, the search run
+    /// again without it; the answer says so.
     pub async fn search(
         &self,
         (tenant, collection): (&str, &str),
@@ -613,7 +615,7 @@ impl Coordinator {
         if empty && clauses.rescore.is_some() {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
         }
-        let search = (&codec, &request, &clauses, &token, (clauses_until, until));
+        let mut search = (&codec, &request, &clauses, &token, (clauses_until, until));
         // With `allow_partial`, the replicated Shards none of whose Replicas answered, left out.
         let mut out = BTreeSet::new();
         // With `allow_stale`, those none of whose Replicas answered fresh, which may answer stale.
@@ -691,6 +693,11 @@ impl Coordinator {
                     let catalog = self.catalog.snapshot();
                     let (c, _) =
                         locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
+                    // The clauses round again, given half the time left if its bound passed, as
+                    // when a Replica did not answer by it: the next Replica has time, and the
+                    // rounds after it theirs. Without `allow_partial` its bound is `until`.
+                    let now = Instant::now();
+                    search.4 .0 = clauses_until.max(now + until.saturating_duration_since(now) / 2);
                     found = self.rounds(&catalog, c, search, (&out, &stale)).await;
                     continue;
                 }
@@ -715,11 +722,13 @@ impl Coordinator {
     /// group elects among the others), a refusal naming no Primary Replica, so that the search
     /// asks another Replica ([`Groups::avoid`]); every other Shard of `ats` that is replicated
     /// passes over that Node too, so that one round's lost Replicas are all passed over at once.
-    /// A search that allows partial results does so too, and leaves a Shard out only once every
-    /// Replica of it was passed over ([`Coordinator::search`]), but for a Node that has not
-    /// answered by half the request deadline, whose Shards it leaves out at once, so that the
-    /// rounds after have time (thoth-ng-5eyq.12: before, it left out a replicated Shard as soon
-    /// as the Replica it went to was not reached, though another would answer).
+    /// A search that allows partial results does so too, a Node that did not answer by its
+    /// clauses round's bound among them, and leaves a Shard out only once every Replica of it was
+    /// passed over ([`Coordinator::search`], whose round after a pass-over has half the time then
+    /// left, so the next Replica has time and the rounds after it theirs), or a Node answering
+    /// that its own deadline passed, whose Shards it leaves out at once (thoth-ng-5eyq.12: before,
+    /// it left out a replicated Shard as soon as the Replica it went to was not reached, though
+    /// another would answer).
     ///
     /// [`Groups::avoid`]: crate::groups::Groups::avoid
     fn unrouted(
@@ -1558,10 +1567,11 @@ mod tests {
     }
 
     /// thoth-ng-5eyq.12: a request without `allow_stale` serializes, so fingerprints and answers,
-    /// as before the option existed; with it, a Collection of one copy answers the same hits and
+    /// as before the option existed; with it, a Collection without a Replication group answers the same hits and
     /// an empty `failover`; and a page's token is the same request's alone, the option included.
     #[test]
-    fn allow_stale_leaves_a_request_without_it_as_before_and_a_shard_of_one_copy_unchanged() {
+    fn allow_stale_leaves_a_request_without_it_as_before_and_a_shard_without_a_replication_group_unchanged(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

@@ -606,7 +606,9 @@ impl Clock for Ahead {
     }
 }
 
-/// The age of a Replica's youngest Confirmation, in seconds, by Shard: none held, `+Inf`.
+/// The age of a Replica's youngest Confirmation, in seconds, by Shard, growing past the
+/// Freshness bound while no probe succeeds, as a Replica keeps its last ones for a stale answer
+/// to report (INVARIANTS.md RS10): `+Inf` only while it holds none, as since its start.
 pub const CONFIRMATION_AGE: &str = "thoth_replication_confirmation_age_seconds";
 /// The entries a Replica knows committed and has not applied yet, by Shard.
 pub const COMMITTED_APPLIED_LAG: &str = "thoth_replication_committed_applied_entries";
@@ -1322,7 +1324,7 @@ impl Groups {
 
     /// Of replicated Shard `identity`'s Replicas `replicas`, those refused lately for a search
     /// reading vector field `vector`, if any ([`Self::avoid`]).
-    pub(crate) fn avoided(
+    pub fn avoided(
         &self,
         identity: ShardIdentity,
         replicas: &BTreeSet<Uuid>,
@@ -1373,7 +1375,9 @@ impl Groups {
         let covered = view.indexed_seq.min(view.visibility_seq);
         match self.check(replica, host, covered) {
             Ok(age) => Ok((Some(ms(age)), false)),
-            Err(_) if stale => {
+            // A Replica that applied no entry, as one awaiting its Shard snapshot, has no
+            // committed view to answer from, stale or not.
+            Err(_) if stale && (host.shard.applied()).is_some_and(|a| a.entry.is_some()) => {
                 let (shard, freshness) = (&host.shard, replica.freshness());
                 let age = freshness.covered_age(shard.applied(), shard.generation(), covered);
                 Ok((age.map(ms), true))

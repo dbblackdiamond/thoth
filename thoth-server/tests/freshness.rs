@@ -12,8 +12,9 @@ use axum::Router;
 use common::*;
 use openraft::async_runtime::WatchReceiver;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::RealFs;
@@ -338,6 +339,20 @@ fn group_message(request: &[u8]) -> Option<String> {
     }
 }
 
+/// The name of the shard op `request` is, sent to a Node, as `Search`.
+fn shard_op(request: &[u8]) -> Option<String> {
+    use ciborium::Value;
+    let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
+        return None;
+    };
+    match call.first()? {
+        (Value::Text(name), Value::Map(op)) if name == "ShardOp" => {
+            op.first()?.0.as_text().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
 /// Whether `request`, sent to a Node, is a Replica's probe for a Confirmation.
 fn probe(request: &[u8]) -> bool {
     group_message(request).as_deref() == Some("Probe")
@@ -654,8 +669,8 @@ fn a_search_only_replica_cut_off_with_its_primary_replica_answers_no_search_sent
 /// thoth-ng-5eyq.10's criterion 5: a Search-only Replica rebuilt from a Shard snapshot answers
 /// no search until a Confirmation covers its view. Running empty under its new Replica
 /// incarnation, its Shard snapshot held back, it holds Confirmations it has not applied through
-/// and refuses every search round, while every search through its Node is answered whole by
-/// another Replica. Sent its Shard snapshot, it answers.
+/// and refuses every search round, stale results allowed or not (RS10), while every search
+/// through its Node is answered whole by another Replica. Sent its Shard snapshot, it answers.
 #[test]
 fn a_search_only_replica_rebuilt_from_a_shard_snapshot_answers_no_search_until_a_confirmation_covers_its_view(
 ) {
@@ -725,6 +740,9 @@ fn a_search_only_replica_rebuilt_from_a_shard_snapshot_answers_no_search_until_a
         let refused = round(&network, &nodes[3], identity);
         assert!(stale(&refused, ""), "{refused:?}");
         unapplied += usize::from(stale(&refused, "not applied through"));
+        // Stale results allowed too (RS10): awaiting its Shard snapshot, it applied nothing.
+        let refused = round_as(&network, &nodes[3], identity, true).map(|(age, _)| age);
+        assert!(stale(&refused, ""), "{refused:?}");
         let (status, found) = search(&nodes[3], &query());
         assert_eq!(status, StatusCode::OK, "{found}");
         assert_ne!(replica_of(&found), Some(ids[3]), "{found}");
@@ -1636,4 +1654,67 @@ fn a_partial_search_passes_over_a_replica_it_does_not_reach_for_another_of_its_s
     assert_eq!(second["partial"], json!(false), "{second}");
     assert_ne!(replica_of(&second), Some(ids[2]), "{second}");
     assert_eq!(hits(&second), 5, "{second}");
+}
+
+/// thoth-ng-5eyq.12, a fix: a search with `allow_partial` and `allow_stale` whose call to the
+/// Replica of Shard `s` it goes to is answered past the clauses round's bound, half the request
+/// deadline, passes that Replica over and is answered whole, fresh, by another, the clauses
+/// round run again within half the time then left; no Replica that answers in time is passed
+/// over. Before, the round ran again under the bound passed, so each other Replica's call failed
+/// at once and was passed over in turn, and `s` was left out.
+#[test]
+fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_another() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, c) = two_shards(&network, &dirs, 20);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    // `d` holds no Replica of `s`, so each search through it calls one of them; `t` it answers.
+    let (d, s) = (0..4)
+        .flat_map(|n| (0..2).map(move |s| (n, s)))
+        .find(|(n, s)| !c.shards[*s].replicas().contains(&ids[*n]))
+        .unwrap();
+    let (sid, tid) = (c.shards[s].shard_id, c.shards[1 - s].shard_id);
+    let replicas = c.shards[s].replicas();
+    until_some(|| {
+        let (status, found) = search(&nodes[d], &query());
+        let whole = status == StatusCode::OK && hits(&found) == 20;
+        let own = || of_shard(&found, "freshness", tid)["replica"] == json!(ids[d]);
+        (whole && own()).then_some(())
+    });
+    // The first search call to a Replica of `s` answered 3 s late, past the clauses round's 2 s.
+    let (first, late) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(None)));
+    for r in &replicas {
+        let (r, first, late) = (*r, Arc::clone(&first), Arc::clone(&late));
+        wrap(&network, r, move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let search = shard_op(&request).as_deref() == Some("Search");
+                let answer = handler(request);
+                if !(search && first.swap(false, Ordering::SeqCst)) {
+                    return answer;
+                }
+                *late.lock().unwrap() = Some(r);
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    answer.await
+                })
+            })
+        });
+    }
+    let sent = Instant::now();
+    let (status, found) = search(&nodes[d], &asking(&["allow_partial", "allow_stale"]));
+    let took = sent.elapsed();
+    let late = late.lock().unwrap().expect("a call answered late");
+    assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+    assert_eq!(found["partial"], json!(false), "{found}");
+    assert_eq!(found["failover"], json!([]), "{found}");
+    let by = &of_shard(&found, "freshness", sid)["replica"];
+    let other = replicas.iter().any(|r| *r != late && *by == json!(r));
+    assert!(other, "{found}");
+    assert!(took > Duration::from_secs(2), "{took:?}");
+    // Of `s`'s Replicas, at most the one answered late passed over.
+    let avoided = nodes[d]
+        .coordinator
+        .groups()
+        .avoided(c.identity(s), &replicas, None);
+    assert!(avoided.is_subset(&BTreeSet::from([late])), "{avoided:?}");
 }
