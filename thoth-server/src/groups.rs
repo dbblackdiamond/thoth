@@ -1594,6 +1594,7 @@ impl Groups {
             return;
         };
         let gate = self.gate(identity);
+        let began = Instant::now();
         // Waiting on a runtime may not happen on an async thread: on a thread of its own.
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -1606,10 +1607,18 @@ impl Groups {
             });
         });
         drop(replica);
+        if began.elapsed() > Duration::from_secs(5) {
+            let took = began.elapsed();
+            tracing::warn!(shard = %identity.label(), ?took, "a Replica's Replication group was slow to stop: its start, or what its Raft was doing, held it");
+        }
         // Its state machine's task lets go of the Shard soon after the Raft stops.
         let start = Instant::now();
         while Weak::strong_count(&shard) > 1 && start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        let held = Weak::strong_count(&shard);
+        if held > 1 {
+            tracing::warn!(shard = %identity.label(), held, "a stopped Replica's Shard was not let go within 30s: it stops all the same");
         }
     }
 

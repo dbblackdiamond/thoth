@@ -219,6 +219,30 @@ fn stream(seed: u64, k: u64) -> u64 {
 
 /// Runs `f` on a thread of its own and waits for it at most `within`: its value, or `None` if it
 /// did not return in time (the thread is left to run).
+/// What Node `c` still holds open of each Shard it hosts, for a planned stop that does not
+/// close: whether the Replica still runs, and how many hold its Shard, its host one of them.
+fn held_open(c: &Coordinator) -> String {
+    let running: Vec<ShardIdentity> = (c.groups().running_replicas().into_iter())
+        .map(|(i, _)| i)
+        .collect();
+    let mut each = Vec::new();
+    for collection in &c.catalog().collections {
+        for host in c.replicas(collection.id) {
+            let state = ["stopped", "running"][running.contains(&host.identity) as usize];
+            let held = Arc::strong_count(&host.shard);
+            let shard = host.identity.shard_id;
+            each.push(format!(
+                "{} Shard {shard}'s Replica {state}, its Shard held {held} times",
+                collection.name
+            ));
+        }
+    }
+    match each.is_empty() {
+        true => "no Shard hosted".to_owned(),
+        false => each.join("; "),
+    }
+}
+
 fn within<T: Send + 'static>(
     within: Duration,
     f: impl FnOnce() -> T + Send + 'static,
@@ -2009,10 +2033,22 @@ impl Sim {
         let began = Instant::now();
         if down == Down::Planned {
             coordinator.stop(Stop::Terminated);
+            let (tx, closed) = std::sync::mpsc::channel();
             let closing = Arc::clone(&coordinator);
-            if within(CLOSE_WITHIN, move || closing.close()).is_none() {
+            std::thread::spawn(move || {
+                closing.close();
+                let _ = tx.send(());
+            });
+            if closed.recv_timeout(CLOSE_WITHIN).is_err() {
+                let held = held_open(&coordinator);
                 self.fatal(format!(
-                    "n{n}'s planned stop did not close within {CLOSE_WITHIN:?}"
+                    "n{n}'s planned stop did not close within {CLOSE_WITHIN:?}: {held}"
+                ));
+                // For the step log, which no replay reproduces: whether it closes at all.
+                let late = closed.recv_timeout(CLOSE_WITHIN * 3).is_ok();
+                let (closed, took) = (["has not closed", "closed"][late as usize], began.elapsed());
+                self.line(format!(
+                    "n{n}'s planned stop {closed} {took:?} after it began"
                 ));
                 return false;
             }
