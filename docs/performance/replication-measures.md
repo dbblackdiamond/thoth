@@ -17,7 +17,7 @@ and the bead's comments: the heartbeat comparison, and the parameters marked
 | Commit | _fill: `meta.txt`_ |
 | Dataset | `~/bench-data/cohere-1m`: 1M × 1024-dim f32 (Cohere Wikipedia embed-multilingual-v3), text from `corpus.jsonl`, `queries.fbin` and `queries.jsonl`, `gt-ip-k10-1M.ibin` |
 | Collection | `bench`: `DOCS` documents (1,000,000 unless stated), `SHARDS` Shards (1), fields `text`, `cohort` (filter) and `embedding` (1024 dims, inner product), filled by the `api` workload in batches of `FILL_BATCH` (100) by 8 clients |
-| (a) | One Node, a Collection of one copy, as on `main`: no cluster key, no Replication group |
+| (a) | One Node of the same binary as (b) (this branch, at the commit cited, not `main`), alone with no cluster key, holding a Collection of one copy: no Replication group, no Replication WAL |
 | (b) | 4 Nodes on the same host, one cluster: each Shard's Replication group holds 3 Data Replicas (`data_replicas: 3`) and 1 Search-only Replica (`search_replicas: 4`), one on each Node |
 | Server settings | Defaults (Freshness bound 30 s, probe interval 1 s, clock margin 100 ms, heartbeat 1 s), but `max_shards_per_collection: 1024` and `max_collections_per_tenant: 64`. Each Node's engine is sized to the whole host (`cpu.cores: 0`), unpinned |
 
@@ -25,9 +25,14 @@ and the bead's comments: the heartbeat comparison, and the parameters marked
 dir and ports, all on loopback (API on `PORT` + 10(I-1), admin +1, cluster listener +2). Node 1
 starts the cluster; the others join it through `POST /cluster/join` on their own admin listener.
 It creates a Collection, sending the create again while it answers 503 (each Shard's group not
-yet led), and kills, stops, hangs and restarts Nodes by the PIDs it started. `cluster.sh W roles
-bench` names which Node holds the Primary Replica, the other Data Replicas and the Search-only
-Replica of Shard 0, from `/cluster/placement` and each Node's `thoth_replication_primary_replicas`.
+yet led), and kills, stops, hangs and restarts Nodes by the PIDs it started, printing the time
+just before each signal. `cluster.sh W roles bench` names which Node holds the Primary Replica,
+the other Data Replicas and the Search-only Replica of Shard 0, from `/cluster/placement` and
+each Node's `thoth_replication_primary_replicas`, asking any Node that answers (not Node 1, which
+a failure step may have killed or stopped), and fails unless exactly one Node reports a Primary
+Replica within 60 s: the failure steps need a Collection of one Shard. It makes W afresh with a
+`.repl-measures` marker, refuses a W without it, and refuses to start on a port anything listens
+on.
 
 ## 2. Runbook
 
@@ -53,42 +58,54 @@ log alike.
 | # | Step | What | Expected time | Disk under `W` at its peak |
 |---|---|---|---|---|
 | 0 | `meta` | host description into `R/meta/host.txt` | 1 s | 0 |
-| 1 | `all-one` | (a): `fill one`, `writes`, `gets`, `fresh`, then the data deleted | 15 min | about 6 GB (3.6 GB for 1M documents, plus the write runs') |
-| 2 | `all-repl` | (b): `fill repl`, `writes`, `gets`, `fresh`, `f1`, `f2`, `f3`, `f4`, `f5`, `f5i`, then the data deleted | 60 min (f5 and f5i: up to 15 min each) | about 35 GB: 4 Replicas × (3.6 GB of Shard + up to 3.5 GB of Replication WAL), the write runs' documents, and a staged Shard snapshot during f5 |
+| 1 | `all-one` | (a): `fill one`, `writes`, `gets`, `fresh`, then the data deleted | 20 min (`writes` waits after each run until the Node's writing settles, 5 s to 5 min) | about 6 GB (3.6 GB for 1M documents, plus the write runs') |
+| 2 | `all-repl` | (b): `fill repl`, `writes`, `gets`, `fresh`, `f1`, `f2`, `f3`, `f4`, `f5`, `f5i`, then the data deleted | 70 min (`writes` as above; f5 and f5i: up to 15 min each) | about 35 GB: 4 Replicas × (3.6 GB of Shard + up to 3.5 GB of Replication WAL), the write runs' documents, and a staged Shard snapshot during f5 |
 | 3 | `all-idle` | idle cost: (a) and (b) at 0, 1, 100 and 500 Shards a Node at a 1 s heartbeat; (b) at 100 and 500 at 2 s and 5 s; (b) at 500 at a 1 s heartbeat and a 5 s probe interval. Each its own Nodes, deleted after | 50 to 80 min (13 runs: settle 60 s, idle 120 s; a 500-Shard create on (b) waits until every group is led, longer at a 5 s heartbeat, up to the 20 min `cluster.sh create` allows) | under 1 GB (empty Shards) |
-| 4 | `all-hb` | failover time at a 1, 2 and 5 s heartbeat, 3 kills each, a small Collection | 12 min | under 1 GB |
+| 4 | `all-hb` | failover time at a 1, 2 and 5 s heartbeat, 3 kills each, a small Collection; each kill's window 20 s + 20 heartbeats (40, 60, 120 s) | 17 min | under 1 GB |
 
-`run.sh` checks before each heavy step that `MIN_FREE_GB` (8) stays free, and stops otherwise.
-Before step 2, read `R/fill-one/du.txt`: (b) holds about 4 × that, plus about as much again in
-Replication WAL (each Replica keeps the last 10,000 to 11,000 entries, a batch of `FILL_BATCH`
-documents each). If that and 8 GB do not fit, run step 2 with `DOCS=500000` and step 1 again
-with it, so both configurations hold the same documents.
+**Disk.** Each step estimates what it adds (`DIMS` × 4 bytes a document on each Replica, in its
+Shard and, on (b), its Replication WAL, which keeps about the last 11,000 entries of `FILL_BATCH`
+documents: about 15% over what 1M documents measured) and refuses to start unless that plus
+`MIN_FREE_GB` (8) is free on `W`'s filesystem. At 1M documents: `fill one` 5 GB, `fill repl`
+33 GB (so 41 GB free), `writes` 2 GB on (a) and 5 GB on (b), `f5` and `f5i` 6 GB (a staged
+Shard snapshot beside the old data), the others 1 GB. A watchdog runs beside every step but
+`meta`, `stop` and `clean`: when less than `MIN_FREE_GB` is free, it stops every Node of `W`,
+`W-idle` and `W-hb` (SIGTERM, data kept), writes `R/disk-full`, and fails the step. If `fill
+repl` is refused, run step 2 with `DOCS=500000` and step 1 again with it, so both configurations
+hold the same documents.
 
 **Steps alone.** `run.sh fill one|repl` leaves its Nodes running; the steps after it (`writes`,
 `gets`, `fresh`, `f1` to `f5i`) run against them; `run.sh clean` deletes them. A failed step
 leaves the Nodes running: `run.sh stop` (data kept) or `run.sh clean`. A step run again keeps
 the earlier run's directory as `R/<step>.<its time>` and writes a new `R/<step>`.
 
-**Cleanup.** `run.sh clean` (stops the Nodes, deletes `W`); `rm -rf $W-idle $W-hb` if an idle or
-hb step was interrupted. Results stay in `R`. Check that no `thoth-server` started from `W` still
-runs: `pgrep -af "$W"`, then `kill` those PIDs only.
+**Cleanup.** `run.sh clean` stops the Nodes of `W` and deletes `W`. An `idle` or `hb` step that
+fails cleans its own Nodes and data on its way out; if one was killed outright, run
+`thoth-bench/scripts/repl-measures/cluster.sh $W-idle clean` and `cluster.sh $W-hb clean`: they
+signal only the PIDs they started, and delete a directory only if it holds the `.repl-measures`
+marker `cluster.sh start` writes. Results stay in `R`. Then check that no `thoth-server` started
+from `W` still runs: `pgrep -af "$W"`, and `kill` those PIDs only.
 
 ## 3. Write throughput and acknowledgement latency
 
 `run.sh writes` (after `fill`): `op-load --kind write`, each run until its `--requests` or `DUR`
 (60 s), to every Node in turn (to the Primary Replica's Node only for `-primary`). A write stores
 new documents and is acknowledged once committed: on (b), once 2 of 3 Data Replicas hold it in
-their Replication WAL and the Primary Replica applied it.
+their Replication WAL and the Primary Replica applied it. Before the first run, and after each,
+the step waits until the Nodes' writing settles (under `SETTLE_BPS`, 1 MiB/s, over 10 s, at most
+5 min): fill's flushes and compaction count in no run, and each run's own count with it (section
+5). Each percentile is over the run's answers 200: quote n (`successful` in its summary) beside
+it; batch 100 with 1 client sends 500 requests, so its p99 rests on 5.
 
-| Run | (a) docs/s | (a) p50 ms | (a) p99 ms | (b) docs/s | (b) p50 ms | (b) p99 ms | (b) 429 / 503 |
-|---|---|---|---|---|---|---|---|
-| batch 1, 1 client (serial) | | | | | | | |
-| batch 1, 1 client, Primary Replica's Node only | n/a | n/a | n/a | | | | |
-| batch 1, 8 clients | | | | | | | |
-| batch 1, 64 clients | | | | | | | |
-| batch 100, 1 client | | | | | | | |
-| batch 100, 16 clients | | | | | | | |
-| fill (`api`, batch 100, 8 clients) | | | | | | | |
+| Run | (a) docs/s | (a) p50 / p99 ms (n) | (b) docs/s | (b) p50 / p99 ms (n) | (b) 429 / 503 |
+|---|---|---|---|---|---|
+| batch 1, 1 client (serial) | | | | | |
+| batch 1, 1 client, Primary Replica's Node only | n/a | n/a | | | |
+| batch 1, 8 clients | | | | | |
+| batch 1, 64 clients | | | | | |
+| batch 100, 1 client | | | | | |
+| batch 100, 16 clients | | | | | |
+| fill (`api`, batch 100, 8 clients) | | | | | |
 
 Sources: `R/writes-{one,repl}/write-*.json`, `R/fill-*/api.json`.
 
@@ -97,42 +114,60 @@ Sources: `R/writes-{one,repl}/write-*.json`, `R/fill-*/api.json`.
 `run.sh gets`: `op-load --kind get` on `doc-<x>`, x random below `DOCS`, 1 and 64 clients for
 60 s, to every Node in turn; then 500 gets a second for 60 s, for the CPU a get costs above
 idle. On (b) a get goes to the Primary Replica, which takes a Read barrier (a quorum round of its
-own) before it reads; on (a) it reads at once.
+own) before it reads; on (a) it reads at once. Latency leaves out each run's first 5 s
+(connections opened, caches warmed): `an-lat-get-*.json`, which give n; throughput is the
+whole run's (`get-*.json`).
 
 | | (a) | (b) | (b) less (a) |
 |---|---|---|---|
 | gets/s, 1 client | | | |
-| p50 / p99 ms, 1 client | | | |
-| p50 / p99 ms, 1 client, Primary Replica's Node only | n/a | | |
+| p50 / p99 ms (n), 1 client | | | |
+| p50 / p99 ms (n), 1 client, Primary Replica's Node only | n/a | | |
 | gets/s, 64 clients | | | |
-| p50 / p99 ms, 64 clients | | | |
+| p50 / p99 ms (n), 64 clients | | | |
 | CPU ms per get at 500/s, all Nodes, idle subtracted | | | |
 
 The Read barrier's cost is the last column: latency and CPU above a Collection of one copy. Sources:
-`R/gets-*/get-*.json`, `an-cpu-idle.json`, `an-cpu-get-r500.json`.
+`R/gets-*/get-*.json`, `an-lat-get-*.json`, `an-cpu-idle.json`, `an-cpu-get-r500.json`.
 
 ## 5. Disk bytes written per ingested byte, and peak disk occupancy
 
-Storage bytes written are `/proc/<pid>/io` `write_bytes`, summed over the Nodes (the bytes each
-process caused to be written to storage, page-cache writeback included; logs included). The
-ingested bytes are the request bodies `op-load` sent (JSON, vectors as base64 f16).
+Two series, each from the last sample at or before a run's start to when the Nodes' writing
+settled after it (section 3):
 
-| | (a) | (b) all Nodes | (b) Primary Replica's Node | (b) each other Data Replica | (b) Search-only Replica |
-|---|---|---|---|---|---|
-| bytes written / ingested byte, batch 100, 16 clients | | | | | |
-| bytes written / ingested byte, batch 1, 64 clients | | | | | |
-| bytes written during the fill, per document | | | | | |
-| data on disk after the fill (`du.txt`) | | | | | |
+- **Bytes dirtied per Node**: `/proc/<pid>/io` `write_bytes`, summed over the Nodes. It counts
+  the bytes a process dirtied for storage when it dirtied them: data later dropped before or after
+  writeback still counts (a Replication WAL segment purged, a file deleted by compaction), and the
+  filesystem's journal does not. The Servers' logs count too: each run's log bytes are in
+  `log-bytes.txt` (a line a request at INFO), to subtract. A Node started inside a window counts
+  from 0; what a Node did between its last sample and its end (SIGKILL) is lost.
+- **Bytes written to the device**: sectors written to `W`'s block device (`/sys/dev/block/M:m/stat`
+  x 512, no root needed), every process's, the journal included, Plex's and the clients' as well.
 
-Peak occupancy during a Shard snapshot install (f5) and an interrupted one (f5i), sampled every
-0.5 s (`--du`):
+The denominator is the request bodies `op-load` sent (`body_bytes`): JSON with the vectors as
+base64 f16 and the text, not the bytes a document takes once stored. A ratio of 3 on (b)
+therefore does not mean each of 3 Replicas stored the document once.
 
-| | before | peak, the returning Replica's Node | peak, all Nodes | peak rise of the filesystem's used bytes | staged at the kill | left staged once caught up |
+| | (a) | (b) all Nodes | (b) Primary Replica's Node | (b) each other Data Replica | (b) Search-only Replica | device, (a) / (b) |
 |---|---|---|---|---|---|---|
-| install (f5) | | | | | n/a | |
-| interrupted install (f5i) | | | | | | |
+| bytes dirtied / request body byte, batch 100, 16 clients | | | | | | |
+| bytes dirtied / request body byte, batch 1, 64 clients | | | | | | |
+| bytes dirtied during the fill, per document | | | | | | |
+| data on disk after the fill (`du.txt`) | | | | | | n/a |
 
-Sources: `R/writes-*/an-amp-*.json`, `R/fill-*/an-cpu.json`, `R/f5*/an-peak.json`,
+Peak occupancy during a Shard snapshot install (f5) and an interrupted one (f5i): every 0.2 s from
+the returning Replica's start, the bytes of the Shard snapshots it stages (its
+`collections/*/*.snapshot.staged*` alone, cheap to walk) and the filesystem's used bytes; each
+Node's whole directory only at the step's start and end (a walk of every file each tick would
+perturb the host). `longest_step_s` in `an-staged.json` shows the 0.2 s loop kept pace.
+
+| | each Node's data at start / end | peak staged, the returning Replica | peak rise of the filesystem's used bytes from its start | staged at the kill | left staged once caught up |
+|---|---|---|---|---|---|
+| install (f5) | | | | n/a | |
+| interrupted install (f5i) | | | | | |
+
+Sources: `R/writes-*/an-amp-*.json` (`per_ingested_byte`, `disk_per_ingested_byte`),
+`log-bytes.txt`, `R/fill-*/an-cpu.json`, `R/f5*/an-peak.json`, `R/f5*/an-staged.json`,
 `R/f5i-*/staged-at-kill.txt` and `R/f5*/staged-after.txt` (`du -sk` of each staged Shard
 snapshot; an empty file: none).
 
@@ -141,8 +176,14 @@ snapshot; an empty file: none).
 Clients during each scenario: writes (20/s, batch 1), gets (20/s) and hybrid searches (10/s
 without, 10/s with `allow_stale`), open loop, sent only to Nodes that stay up (a client of a
 killed Node fails for want of a connection, not for the cluster). A complete search is answered
-200 with every Shard fresh. `first ok` is from the event until the first answer 200 to a request
-sent after it; `gap` the longest time without an answer 200.
+200 with every Shard fresh. Each event is stamped when its action was sent: a SIGKILL, SIGSTOP
+or SIGCONT just before the signal (the moment peers can first notice), a restart when it was
+asked. f2 sends SIGKILL to both Nodes in one call (`cluster.sh kill I J`), so the majority is
+lost at one moment, the event's. `first ok` is from the event until the first
+answer 200 to a request sent after it (in its window or a later one); `gap` the longest time
+without an answer 200 until the next event. Windows are 20 s + 20 heartbeats (40 s at 1 s; f2's
+outage at least 60 s, past the 30 s Freshness bound). A gap flagged `censored` ran to the
+window's end: write it "> gap". Each row rests on one run.
 
 | Scenario (event) | writes first ok / gap s | gets first ok / gap s | searches first ok / gap s | searches with `allow_stale`: flagged / refused |
 |---|---|---|---|---|
@@ -164,20 +205,32 @@ Sources: `R/f{1,2,3}-*/an-resume.json`, `events.jsonl`.
 | f5i: as f5, killed while its Shard snapshot stages, started again | | | | | | |
 
 Caught up: the returning Replica applied as many entries as the most advanced other Replica had
-when it started. f5's recipe: the Data Replica X is killed; `ENTRIES` (15,000) writes commit; the
-other Data Replica Y purges past X's position; the Primary Replica's Node stops by SIGTERM,
-handing the role to Y, and starts again; X starts and Y sends it a Shard snapshot. Sources:
-`R/f{4,5,5i}-*/an-catchup.json`, `installs.txt`, `an-cpu-install.json`.
+when it started, read from its `/metrics` at the time scraped. "After start" counts from its
+restart (`restart X`; in f5i the restart after the interrupted install). f5's recipe: the Data
+Replica X is killed; `ENTRIES` (15,000) writes commit; the other Data Replica Y purges past X's
+position; the Primary Replica's Node P stops by SIGTERM, handing the role to Y, and starts again;
+X starts and Y sends it a Shard snapshot. P's stop has two events, `SIGTERM P sent` and `P gone
+(term returned)`: no figure counts from them, and no client load runs before P is back. f5i
+kills X as soon as it stages a Shard snapshot, and counts as interrupted only if no install
+finished before the kill, the staging was still there after it, and an install followed the
+restart (`interrupted.txt`; otherwise the step fails, its figures kept). `installs.txt`: installs
+logged since X's last start. Sources: `R/f{4,5,5i}-*/an-catchup.json`, `installs.txt`,
+`interrupted.txt`, `an-cpu-install.json` (CPU from X's start, its new process counted from 0).
 
 ## 8. Idle cost of many Shard groups
 
 `run.sh all-idle`: Nodes started afresh, a Collection of N Shards created (on (b) every Node
 holds a Replica of each Shard: 3 Data Replicas and the Search-only Replica), 60 s to settle, then
-120 s sampled. Per Node; elections are rises of the summed Primary terms of its Replicas.
-Network is the host's loopback (`/sys/class/net/lo/statistics`), which carries every Node's
-traffic: the Server counts no transport bytes or messages of its own.
+120 s sampled. Per Node, but elections, which are per Replication group: the rise of every
+Replica's term, summed over the Nodes between the window's first and last scrape, divided by the
+Replicas a group holds (4 on (b)), since one election raises each Replica's term by one; an
+election that fails and the one after it count as two. `an-idle.json` flags the window if a Node
+restarted or its Replicas changed between the two scrapes, which moves the sum without an
+election; a flagged window gives no election figure. Network is the host's loopback
+(`/sys/class/net/lo/statistics`), which carries every Node's traffic: the Server counts no
+transport bytes or messages of its own.
 
-| Config | Shards a Node | CPU % of a core | RSS MiB | threads | context switches/s | loopback KB/s (host) | elections |
+| Config | Shards a Node | CPU % of a core | RSS MiB | threads | context switches/s | loopback KB/s (host) | elections per group in 120 s |
 |---|---|---|---|---|---|---|---|
 | (a) | 0 | | | | | | n/a |
 | (a) | 1 | | | | | | n/a |
@@ -188,7 +241,17 @@ traffic: the Server counts no transport bytes or messages of its own.
 | (b) | 100 | | | | | | |
 | (b) | 500 | | | | | | |
 
-Sources: `R/idle-*/an-idle.json`.
+Sources: `R/idle-*/an-idle.json` (`elections.per_group`).
+
+Elections under load are counted the same way over `writes`, `gets` and `fresh` on (b)
+(`R/{writes,gets,fresh}-repl/an-elections.json`), and over `fill repl`: any there is spurious.
+
+| (b) step | seconds | terms entered per group | flagged |
+|---|---|---|---|
+| `fill` | | | |
+| `writes` | | | |
+| `gets` | | | |
+| `fresh` | | | |
 
 ## 9. Heartbeat: 1 s against 2 s and 5 s
 
@@ -199,7 +262,15 @@ openraft's lease (the longest election timeout), the step-down margin (three lon
 election timeouts: 12 s at 1 s) and a probe's wait (two heartbeats, at least 2 s). Fixed: a
 get's Read barrier wait (2 s), a search's lease wait (1 s), a planned stop's hand-over waits (2 s
 each, 5 s in all), the step-down check's 1 s poll, `search_probe_interval` (set to the heartbeat
-in these runs), and the Catalog's own Raft (500 ms heartbeat).
+in these runs), the Catalog's own Raft (500 ms heartbeat), `server.request_deadline` (30 s: a
+request unanswered by then answers 504), and the Freshness bound (30 s).
+
+What that does to the 5 s row: a failover takes about 35 to 40 s there, longer than the 30 s
+deadline, so a write or get sent early in it answers 504 instead of waiting; `first ok` (the
+first answer 200 to a request sent after the kill) still measures when service came back, and the
+504s show in each run's `failed`. The step-down margin (60 s) also exceeds the deadline, and a
+search sent while no Replica holds a Confirmation younger than the 30 s bound is refused (503).
+The 5 s row's figures are therefore bounded by fixed timings the heartbeat does not move.
 
 | Heartbeat | probe interval | Shards a Node | CPU % a Node | context switches/s | loopback KB/s | writes resume after a Primary Replica's Node is killed, s (3 kills) | searches resume, s |
 |---|---|---|---|---|---|---|---|
@@ -213,17 +284,23 @@ in these runs), and the Catalog's own Raft (500 ms heartbeat).
 
 The last row separates the probes' share from the heartbeats'. Failover times come from
 `run.sh hb` on a Collection of one Shard: `R/hb-*/an-hb.json` holds, per kind, the longest time
-without an answer 200 after each of the 3 kills and their median (from `R/hb-*/r*/an-resume.json`).
-Report the median and the range. A new Primary Replica can lead only once the former one's lease
+without an answer 200 after each of the 3 kills, whether each was censored (ran to the window's
+end, 20 s + 20 heartbeats: 40, 60, 120 s), and their median (from `R/hb-*/r*/an-resume.json`).
+Report the median and the range of the 3 (n = 3), a censored one as "> gap". A new Primary Replica can lead only once the former one's lease
 has run out, so a write's failover is expected near the lease plus an election timeout, about 7
 to 8 heartbeats; a figure far from that needs explaining. "searches resume" is the
 `search` kind (without `allow_stale`); give `search-allow-stale` beside it if it differs.
 
 ## 10. Freshness: probe latency, Confirmation age, Visibility lag, refused and flagged searches
 
-Probe latency: each Replica's `thoth_replication_confirmation_age_seconds`, set as each probe
-completes (the time since the probe was asked: its round trip, the wait for the heartbeat it
-rides, and the wait until the Replica applied through it), sampled each second. Confirmation age
+Probe latency: each Replica's `thoth_replication_confirmation_age_seconds`, sampled each second
+(0.5 s in f5), quoted with n, the samples (about 120 in `fresh`). The Server sets it after each
+probe, succeeded or not, to the age of the youngest Confirmation the Replica holds: while probes
+succeed, the time since the last one was asked (its round trip, the wait for the heartbeat it
+rides, the wait until the Replica applied through it), so a probe's latency; while they fail (f2,
+f3 until a new Primary Replica leads), the time since the last success, which grows. So the
+failure rows give that gauge's p50 and maximum per event window, not a latency, and say so;
+`none_held` counts Replicas holding no Confirmation at all. Confirmation age
 at view selection: `confirmation_age_ms` in each search answer, the age of the youngest
 Confirmation whose Seq the answering view covers (`Freshness::check`). Under writes it is the
 probe latency plus the time the view takes to reach that Seq, so it follows the Visibility lag
@@ -233,7 +310,7 @@ part of an answer, the age at its send of the oldest write acknowledged before i
 does not cover (it covers Seqs through the lower of `indexed_seq` and `visibility_seq`); 0 when
 it covers every acknowledged write.
 
-| Condition | probe latency p50 / p99 ms (Search-only Replica) | Confirmation age p50 / p99 ms | Visibility lag p50 / p99 s | refused % | flagged % (`allow_stale`) |
+| Condition | probe gauge p50 / p99 ms (n), Search-only Replica | Confirmation age p50 / p99 ms (n) | Visibility lag p50 / p99 s (n) | refused % | flagged % (`allow_stale`) |
 |---|---|---|---|---|---|
 | (a) normal load (`fresh`) | n/a | n/a | | | n/a |
 | (b) normal load (`fresh`) | | | | | |
@@ -241,7 +318,8 @@ it covers every acknowledged write.
 | (b) hung Primary Replica: f3 | | | | | |
 | (b) rebuild: f5 while the Replica installs | | | | | |
 
-Sources: `R/fresh-*/an-freshness*.json`, `an-probe.json`, `R/f*/an-freshness*.json`.
+Sources: `R/fresh-*/an-freshness*.json`, `R/{fresh,f*}-*/an-probe.json` (per event window),
+`R/f*/an-freshness*.json`.
 
 ## 11. Not measured, and why
 
@@ -262,6 +340,10 @@ Sources: `R/fresh-*/an-freshness*.json`, `an-probe.json`, `R/f*/an-freshness*.js
   Replica to a running Collection by an operation.
 - **Crash and partition tests with compaction and Delete jobs**: correctness, not cost; the
   cluster simulation (thoth-ng-5eyq.14) and the crash tests check them.
+- **Spurious elections under disk stalls.** Stalling one Node's disk takes root (cgroup I/O
+  limits, dm-delay, a FUSE layer); none is available. Section 8 counts elections under the write
+  runs' own disk load only, all Nodes sharing one disk, so a stall of one Node's disk alone is
+  not reproduced.
 
 ## 12. The parameters the code's shortcuts leave to this bead
 
@@ -285,6 +367,12 @@ Sources: `R/fresh-*/an-freshness*.json`, `an-probe.json`, `R/f*/an-freshness*.js
 - **Loopback network.** Round trips are microseconds, not the 100 to 500 µs of a LAN: Read
   barriers, probes and commits look cheaper than across hosts.
 - **The partition stand-ins** of section 11.
+- **The clients run on the same host** as the Nodes (op-load, and the `api` workload during
+  `fill`): their CPU and memory come out of the Nodes' share, and their requests ride the same
+  loopback, so the loopback counters hold the clients' traffic too, outside the idle runs.
+- **Every request writes a timeline line** (op-load's `--timeline`, a JSON line of a few hundred
+  bytes, buffered): at the write runs' rates a few MB, to the same disk, counted in the device
+  series of section 5 (not in the Nodes' `write_bytes`).
 - **One run each**, unless stated; elections are randomized, so failover times vary run to run
   (section 9 gives three each).
 - **Plex Media Server** runs on plexsrv, idle; other benchmarks are held off by the lock.
