@@ -1928,8 +1928,9 @@ impl Sim {
             let primary = self.primary(identity).map(|(_, n)| n);
             let third = (three.iter().copied()).find(|n| *n != d && Some(*n) != primary);
             if let (Some(primary), Some(third)) = (primary, third) {
-                if purged(third) > held {
-                    behind = Some((third, primary));
+                let through = purged(third);
+                if through > held {
+                    behind = Some((third, primary, through));
                     break;
                 }
             }
@@ -1963,8 +1964,8 @@ impl Sim {
         }
         let took = writing.elapsed();
         // The entry the third Data Replica purged through, past the Replica on `d`, before it is
-        // made the Primary Replica.
-        let mut through = 0;
+        // made the Primary Replica: as it was then, not read again from a Replica since gone.
+        let through = behind.map_or(0, |(_, _, through)| through);
         let fell = match behind {
             None => {
                 self.line(format!(
@@ -1972,8 +1973,7 @@ impl Sim {
                 ));
                 false
             }
-            Some((third, primary)) => {
-                through = purged(third);
+            Some((third, primary, _)) => {
                 self.line(format!(
                     "step {i}: n{third} purged {label}'s Replication WAL through entry {through} after {n} writes in {took:?}; n{primary} the Primary Replica"
                 ));
@@ -2054,18 +2054,16 @@ impl Sim {
             let alone = self.active.load(Ordering::SeqCst) <= 1;
             quiet = (alone && self.slots.iter().all(Slot::is_up))
                 .then(|| quiet.unwrap_or_else(Instant::now));
-            let late = quiet.is_some_and(|q| q.elapsed() > INSTALL_WITHIN);
+            // A Collection recreated since, between two looks included, ends the step unjudged.
+            let recreated = lock(&self.held)[coll].epoch != epoch;
+            let late = !recreated && quiet.is_some_and(|q| q.elapsed() > INSTALL_WITHIN);
             if late {
                 self.violation(format!(
                     "step {i}: n{d}'s Replica of {label} installed no Shard snapshot within {INSTALL_WITHIN:?} of no other step under way and every Node up, {:?} after it was brought back: Replica generation {serves:?}, applied through {applied:?}",
                     since.elapsed()
                 ));
             }
-            if late
-                || self.aborted()
-                || since.elapsed() > INSTALL_UNDECIDED
-                || lock(&self.held)[coll].epoch != epoch
-            {
+            if late || recreated || self.aborted() || since.elapsed() > INSTALL_UNDECIDED {
                 self.line(format!(
                     "step {i}: n{d}'s Replica of {label} installed no Shard snapshot in {:?}: Replica generation {serves:?}, applied through {applied:?}",
                     since.elapsed()
