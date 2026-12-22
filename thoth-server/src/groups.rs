@@ -627,7 +627,9 @@ fn labels(identity: ShardIdentity) -> [(&'static str, String); 2] {
 /// [`GET_WITHIN`], or two heartbeat intervals if longer, as the probe rides the next heartbeat
 /// (`server.replication_heartbeat`, [`Groups::beating`]).
 fn probe_within(replica: &Replica) -> Duration {
-    GET_WITHIN.max(Duration::from_millis(2 * replica.raft().config().heartbeat_interval))
+    GET_WITHIN.max(Duration::from_millis(
+        2 * replica.raft().config().heartbeat_interval,
+    ))
 }
 
 /// Asks Shard `network.shard`'s Primary Replica for a Confirmation for `replica`, this Node's
@@ -2212,7 +2214,10 @@ mod tests {
         assert_eq!(timings, (5_000, 15_000, 20_000));
         assert_eq!(quorum_lost_after(&five), Duration::from_secs(60));
         assert_eq!(five.enable_pre_vote, Some(true));
-        assert_eq!(five.max_payload_entries, group::config().max_payload_entries);
+        assert_eq!(
+            five.max_payload_entries,
+            group::config().max_payload_entries
+        );
     }
 
     /// A step that keeps failing waits twice as long after each failure, up to [`RETRY_CAP`],
