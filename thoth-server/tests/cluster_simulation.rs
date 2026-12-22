@@ -496,9 +496,6 @@ struct Slot {
     addr: String,
     up: Mutex<Option<Up>>,
     starts: AtomicU64,
-    /// Held while a step brings it up: two steps that took it down together each bring it up,
-    /// and the second, which would open its Database under the first's lock, finds it up.
-    starting: Mutex<()>,
 }
 
 impl Slot {
@@ -670,6 +667,20 @@ struct Held {
     in_flight: usize,
 }
 
+/// A Replica a step put behind the purge, brought back: what [`Sim::installed`] waits on.
+struct Back {
+    /// Its Node.
+    d: usize,
+    identity: ShardIdentity,
+    label: String,
+    /// The Collection and incarnation of its Shard.
+    of: (usize, u32),
+    /// The Replica generation it served as it was kept away.
+    generation: Option<u64>,
+    /// The entry the Data Replica its Primary Replica moved to purged through, past it.
+    through: u64,
+}
+
 /// A Shard's Primary Replica lost, and how long writes and gets took to be answered again.
 struct Loss {
     cause: &'static str,
@@ -730,6 +741,9 @@ struct Sim {
     /// resolved before a drop are sent to their own incarnation, and one Collection at least
     /// takes the clients' operations meanwhile.
     recreating: Mutex<()>,
+    /// The step that holds the one Node down at a time, taken once every Node is up
+    /// ([`Self::claim_down`]): no other takes a Node down, or brings one up, meanwhile.
+    claim: Mutex<Option<usize>>,
     /// The steps under way.
     active: AtomicU64,
     /// Each kind of step: how many began, and how many did what they name (a step that finds
@@ -1339,10 +1353,53 @@ impl Sim {
 
     // --- Nodes down and up --------------------------------------------------------------------
 
-    /// Takes Node `n` down by `down`: false if a bound was passed (the run is aborted).
+    /// Step `i` takes the one Node down at a time, once every Node is up and no other step holds
+    /// it, waiting and taking as one (thoth-ng-5eyq.53: two steps that both saw every Node up
+    /// each took the same Node, and the second brought it up under the first): false if it was
+    /// not free within [`OPEN_WITHIN`], or the run is aborted.
+    fn claim_down(&self, i: usize) -> bool {
+        let began = Instant::now();
+        loop {
+            {
+                let mut claim = lock(&self.claim);
+                if claim.is_none() && self.slots.iter().all(Slot::is_up) {
+                    *claim = Some(i);
+                    return true;
+                }
+            }
+            if self.aborted() || began.elapsed() > OPEN_WITHIN {
+                let held = *lock(&self.claim);
+                let down: Vec<String> = (0..self.slots.len())
+                    .filter(|o| !self.slots[*o].is_up())
+                    .map(|o| format!("n{o}"))
+                    .collect();
+                self.line(format!(
+                    "step {i}: the one Node down is held by step {held:?}, {down:?} down: nothing taken down"
+                ));
+                return false;
+            }
+            std::thread::sleep(ms(20));
+        }
+    }
+
+    /// Step `i` lets go of the one Node down.
+    fn release_down(&self, i: usize) {
+        let mut claim = lock(&self.claim);
+        if *claim == Some(i) {
+            *claim = None;
+        }
+    }
+
+    /// Takes Node `n` down by `down`, for the step holding the one Node down: false if a bound
+    /// was passed (the run is aborted), or the Node is down already, which no step holding it
+    /// finds (a violation).
     fn take_down(&self, n: usize, down: Down) -> bool {
         let Some(up) = lock(&self.slots[n].up).take() else {
-            return true;
+            let held = *lock(&self.claim);
+            self.violation(format!(
+                "n{n} is to go down ({down:?}) but is down already, the one Node down held by step {held:?}"
+            ));
+            return false;
         };
         let Up {
             coordinator,
@@ -1414,9 +1471,18 @@ impl Sim {
         true
     }
 
-    /// Starts Node `n` again on what its disk holds: false if it does not start.
-    fn bring_up(&self, n: usize) -> bool {
-        let _starting = lock(&self.slots[n].starting);
+    /// Starts Node `n` again on what its disk holds, for step `by`, which holds the one Node
+    /// down (a step that does not is a violation), or for the run's end: false if it does not
+    /// start.
+    fn bring_up(&self, n: usize, by: Option<usize>) -> bool {
+        if let Some(i) = by {
+            let held = *lock(&self.claim);
+            if held != Some(i) {
+                self.violation(format!(
+                    "step {i} brings n{n} up, where step {held:?} holds the one Node down"
+                ));
+            }
+        }
         if self.slots[n].is_up() {
             return true;
         }
@@ -1716,8 +1782,25 @@ impl Sim {
     }
 
     /// Step `i`, `down` of `target`, its Node started again at `until`, or `hold` after it went
-    /// down if the step began late (it waits for every other Node to be up).
+    /// down if the step began late (it waits for the one Node down, every Node up).
     fn down_step(
+        self: &Arc<Self>,
+        i: usize,
+        down: Down,
+        target: Target,
+        (until, hold): (Instant, Duration),
+    ) {
+        // One Node down at a time: one a step put behind the purge keeps away may outlast its
+        // plan.
+        if !self.claim_down(i) {
+            return;
+        }
+        self.take_down_and_up(i, down, target, (until, hold));
+        self.release_down(i);
+    }
+
+    /// [`Self::down_step`], once step `i` holds the one Node down.
+    fn take_down_and_up(
         self: &Arc<Self>,
         i: usize,
         down: Down,
@@ -1740,16 +1823,6 @@ impl Sim {
                 }
             }
         };
-        // One Node down at a time: one a step put behind the purge keeps away may outlast its
-        // plan.
-        let began = Instant::now();
-        while let Some(o) = (0..NODES).find(|o| !self.slots[*o].is_up()) {
-            if self.aborted() || began.elapsed() > OPEN_WITHIN {
-                self.line(format!("step {i}: n{o} is still down: nothing taken down"));
-                return;
-            }
-            std::thread::sleep(ms(20));
-        }
         self.line(format!("step {i}: n{n} goes down ({down:?})"));
         self.count(Step::Down(down, target).kind(), true);
         let cause = match down {
@@ -1766,7 +1839,7 @@ impl Sim {
             std::thread::sleep(ms(20));
         }
         if !self.aborted() {
-            self.bring_up(n);
+            self.bring_up(n, Some(i));
         }
     }
 
@@ -1830,24 +1903,28 @@ impl Sim {
     /// client's, and checked as any other: through the install, none acknowledged is lost, and
     /// the Replicas, their Op id records too, end alike.
     fn behind_step(self: &Arc<Self>, i: usize, s: usize, away: Away, pick: usize) {
+        // The one Node down, as a Node down is kept away, until the Replica is back.
+        if !self.claim_down(i) {
+            return;
+        }
+        let back = self.keep_behind(i, s, away, pick);
+        self.release_down(i);
+        if let Some(back) = back {
+            self.installed(i, back);
+        }
+    }
+
+    /// [`Self::behind_step`] while step `i` holds the one Node down: once the Replica it put
+    /// behind the purge is back, what [`Self::installed`] waits on.
+    fn keep_behind(self: &Arc<Self>, i: usize, s: usize, away: Away, pick: usize) -> Option<Back> {
         const HAND_WITHIN: Duration = Duration::from_secs(10);
         let (coll, epoch, at, identity) = self.shard(s);
         let label = self.label(coll, epoch, at);
-        let began = Instant::now();
-        while let Some(o) = (0..NODES).find(|o| !self.slots[*o].is_up()) {
-            if self.aborted() || began.elapsed() > OPEN_WITHIN {
-                self.line(format!(
-                    "step {i}: n{o} is still down: no Replica kept away"
-                ));
-                return;
-            }
-            std::thread::sleep(ms(20));
-        }
         let Some((term, p)) = self.primary_within(identity) else {
             self.line(format!(
                 "step {i}: {label} has no Primary Replica known: no Replica kept away"
             ));
-            return;
+            return None;
         };
         let collection = Arc::clone(&lock(&self.held)[coll].collection);
         let placement = &collection.shards[at].placement;
@@ -1860,7 +1937,7 @@ impl Sim {
             self.line(format!(
                 "step {i}: {label}'s Primary Replica n{p} is not one of 3 Data Replicas on {three:?}: no Replica kept away"
             ));
-            return;
+            return None;
         };
         let (d, q) = if pick == 0 { (a, b) } else { (b, a) };
         let Some((held, generation)) = self.replica_on(d, identity).map(|r| {
@@ -1870,7 +1947,7 @@ impl Sim {
             self.line(format!(
                 "step {i}: n{d} runs no Replica of {label}: no Replica kept away"
             ));
-            return;
+            return None;
         };
         let cause = match away {
             Away::Down(Down::Crash) => "crashed",
@@ -1886,7 +1963,7 @@ impl Sim {
         match away {
             Away::Down(down) => {
                 if !self.take_down(d, down) {
-                    return;
+                    return None;
                 }
             }
             Away::CutOff => {
@@ -2005,14 +2082,14 @@ impl Sim {
         };
         match away {
             Away::Down(_) => {
-                if self.aborted() || !self.bring_up(d) {
-                    return;
+                if self.aborted() || !self.bring_up(d, Some(i)) {
+                    return None;
                 }
             }
             Away::CutOff => cuts.into_iter().for_each(|(f, t)| self.remove_cut(f, t)),
         }
         if !fell {
-            return;
+            return None;
         }
         self.count(
             Step::Behind {
@@ -2024,6 +2101,28 @@ impl Sim {
             true,
         );
         self.count(INSTALLED, false);
+        Some(Back {
+            d,
+            identity,
+            label,
+            of: (coll, epoch),
+            generation,
+            through,
+        })
+    }
+
+    /// Step `i`'s Replica put behind the purge, `back`, installs a Shard snapshot within
+    /// [`INSTALL_WITHIN`] of no other step under way and every Node up, or catches up through the
+    /// Replication WAL.
+    fn installed(self: &Arc<Self>, i: usize, back: Back) {
+        let Back {
+            d,
+            identity,
+            label,
+            of: (coll, epoch),
+            generation,
+            through,
+        } = back;
         let since = Instant::now();
         // Since when no other step is under way and every Node is up.
         let mut quiet: Option<Instant> = None;
@@ -2428,7 +2527,6 @@ fn set_up(seed: u64) -> Arc<Sim> {
             addr: up.coordinator.node_id().to_string(),
             up: Mutex::new(Some(up)),
             starts: AtomicU64::new(0),
-            starting: Mutex::new(()),
         })
         .collect();
     let sim = Arc::new(Sim {
@@ -2449,6 +2547,7 @@ fn set_up(seed: u64) -> Arc<Sim> {
         primaries: Mutex::default(),
         names: Mutex::default(),
         recreating: Mutex::new(()),
+        claim: Mutex::new(None),
         active: AtomicU64::new(0),
         fired: Mutex::default(),
         losses: Mutex::default(),
@@ -2665,7 +2764,7 @@ fn finish(sim: &Arc<Sim>) {
         if let Some(up) = lock(&sim.slots[n].up).as_ref() {
             up.holds.release_all();
         }
-        if !sim.slots[n].is_up() && !sim.bring_up(n) {
+        if !sim.slots[n].is_up() && !sim.bring_up(n, None) {
             return;
         }
     }
