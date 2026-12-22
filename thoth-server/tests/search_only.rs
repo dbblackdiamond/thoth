@@ -1065,6 +1065,49 @@ fn a_search_only_replica_that_lost_all_its_state_is_sent_it_again_under_its_inca
     );
 }
 
+/// A group idle with a Search-only Replica: its Primary Replica's Raft publishes its metrics a
+/// few times a heartbeat, not in a loop (thoth-ng-5eyq.54). openraft publishes them at each
+/// turn of its core, so an `allow_next_revert` at each change of them woke the task that sent
+/// it, which sent another, a core busy for good and a log line each turn.
+#[test]
+fn an_idle_group_with_a_search_only_replica_does_not_keep_its_primary_replica_busy() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let nodes = cluster(&network, &configs);
+    create(&nodes[0], &decl("idle", 3, 4));
+    let (_, identity, on, replica) = search_only(&nodes, "idle");
+    write(&nodes[0], "idle", 0);
+    until(
+        Duration::from_secs(60),
+        "the Search-only Replica added",
+        || {
+            membership(&nodes, identity).1.contains(&replica)
+                && caught_up(&nodes, &nodes[at(&nodes, on)], identity)
+        },
+    );
+    let mut metrics = replica_on(&nodes[led(&nodes, identity)], identity)
+        .raft()
+        .metrics();
+    let (mut sent, idle) = (0u64, Duration::from_secs(3));
+    // A watch keeps only the latest, so this counts too few, never too many.
+    runtime().block_on(async {
+        let counting = async {
+            while metrics.changed().await.is_ok() {
+                sent += 1;
+            }
+        };
+        let _ = tokio::time::timeout(idle, counting).await;
+    });
+    // A heartbeat a second to three Replicas, each answered: a few turns each, two re-allows.
+    assert!(
+        sent <= 20 * idle.as_secs(),
+        "{sent} metrics sends in {idle:?} idle"
+    );
+}
+
 /// A create of fewer `search_replicas` than `data_replicas` is refused, saying why, as are more
 /// than the Nodes, and Search-only Replicas beside a Data Replica alone; as many is a
 /// Collection without Search-only Replicas, which reports none.

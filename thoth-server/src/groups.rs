@@ -1875,13 +1875,17 @@ fn membership_step(
 /// stops; spawned beside each Replica.
 ///
 /// shortcut: a Search-only Replica's log may revert only once this Replica, newly the Primary
-/// Replica, looked at its metrics; one that restarts empty within that half second still fails
-/// the check (a panic of this Raft in a debug build, a Replica that never catches up in a release
-/// one); let openraft allow it from the election on with the hardening (thoth-ng-5eyq.26).
+/// Replica, looked at its metrics, and again half a second at most after a reversion spent that;
+/// one that restarts empty within that half second still fails the check (a panic of this Raft
+/// in a debug build, a Replica that never catches up in a release one); let openraft allow it
+/// from the election on with the hardening (thoth-ng-5eyq.26).
 async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: Weak<CatalogStore>) {
+    const REALLOW_EVERY: Duration = Duration::from_millis(500);
     let mut metrics = raft.metrics();
     let mut added = None;
     let mut backoff = Backoff::default();
+    // When this Replica, leading, last let its Search-only Replicas' logs revert.
+    let mut allowed: Option<Instant> = None;
     loop {
         let changed = match added {
             Some(_) => tokio::time::timeout(Duration::from_millis(500), metrics.changed()).await,
@@ -1892,12 +1896,17 @@ async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: We
         }
         let m = metrics.borrow_watched().clone();
         if m.current_leader != Some(m.id) {
-            (added, backoff) = (None, Backoff::default());
+            (added, backoff, allowed) = (None, Backoff::default(), None);
             continue;
         }
-        // One-shot each, so allowed again at each look: none is spent but by a reversion.
-        for to in m.membership_config.membership().non_write_voter_ids() {
-            let _ = raft.trigger().allow_next_revert(&to, true).await;
+        // One-shot each, so allowed again, none being spent but by a reversion; each half second
+        // at most, as openraft sends its metrics at every turn of its core, changed or not: each
+        // allow woke this loop again, to allow again, a core kept busy for good (thoth-ng-5eyq.54).
+        if allowed.is_none_or(|at| at.elapsed() >= REALLOW_EVERY) {
+            allowed = Some(Instant::now());
+            for to in m.membership_config.membership().non_write_voter_ids() {
+                let _ = raft.trigger().allow_next_revert(&to, true).await;
+            }
         }
         let Some(store) = catalog.upgrade() else {
             return;
