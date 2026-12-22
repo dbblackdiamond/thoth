@@ -230,13 +230,13 @@ enum NsOp {
 
 impl NsOp {
     fn in_dir(&self, dir: &Path) -> bool {
-        let p = match self {
-            NsOp::Link(p, _) | NsOp::Unlink(p) => p,
-            // shortcut: renames stay within one directory here; a cross-directory rename would
-            // need both parents synced.
-            NsOp::Rename { to, .. } => to,
-        };
-        p.parent() == Some(dir)
+        match self {
+            NsOp::Link(p, _) | NsOp::Unlink(p) => p.parent() == Some(dir),
+            // shortcut: a sync of only `to`'s directory makes `to` durable and leaves `from`
+            // until its own is synced, both names a state no journaling fs leaves; make the
+            // rename durable whole there too if a protocol ever syncs only the destination.
+            NsOp::Rename { from, to, .. } => [from, to].iter().any(|p| p.parent() == Some(dir)),
+        }
     }
 
     fn apply(&self, entries: &mut BTreeMap<PathBuf, usize>) {
@@ -305,7 +305,17 @@ impl Model {
                 None => self.durable.remove(&path),
             };
         }
-        self.pending.retain(|op| !op.in_dir(dir));
+        let durable = &mut self.durable;
+        self.pending.retain(|op| {
+            // A rename out of `dir` is durable whole once `dir` is: `from` went just above, and a
+            // journaling fs never leaves neither name.
+            if let NsOp::Rename { from, to, ino } = op {
+                if from.parent() == Some(dir) && to.parent() != Some(dir) {
+                    durable.insert(to.clone(), *ino);
+                }
+            }
+            !op.in_dir(dir)
+        });
     }
 
     /// The directory entries a power cut leaves: the durable ones, plus each pending operation

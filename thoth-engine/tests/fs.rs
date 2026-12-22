@@ -559,6 +559,30 @@ fn two_opens_of_a_path_never_seen_share_one_inode() {
     assert_eq!(read_all(&*recovered, &p), b"before after");
 }
 
+/// A rename out of a directory is durable whole once that directory is synced, as the seal
+/// renames the sealing log into `segments`: a power cut never leaves neither name.
+#[test]
+fn a_rename_out_of_a_synced_directory_survives_a_power_cut() {
+    let root = tempfile::tempdir().unwrap();
+    let docs = root.path().join("docs");
+    let segments = docs.join("segments");
+    let fault = FaultFs::new(Arc::new(RealFs));
+    fault.create_dir_all(&segments).unwrap();
+    let (from, to) = (docs.join("sealing.log"), segments.join("doc-1.pack"));
+    let mut log = fault.create(&from).unwrap();
+    log.append(b"sealed").unwrap();
+    log.sync_data().unwrap();
+    fault.sync_dir(&docs).unwrap();
+    fault.rename(&from, &to).unwrap();
+    fault.sync_dir(&docs).unwrap();
+    let recovered = fault.recover();
+    assert_eq!(read_all(&*recovered, &to), b"sealed");
+    assert!(!recovered
+        .list(&docs)
+        .unwrap()
+        .contains(&"sealing.log".to_owned()));
+}
+
 #[test]
 fn crash_at_k_performs_nothing_and_cuts_power() {
     for kind in OpKind::ALL {
