@@ -1656,6 +1656,40 @@ fn a_partial_search_passes_over_a_replica_it_does_not_reach_for_another_of_its_s
     assert_eq!(hits(&second), 5, "{second}");
 }
 
+/// thoth-ng-5eyq.14, a fix: a search with `allow_partial` none of whose Shards may answer waits
+/// within the request deadline as one without it does, and is answered whole once a Replica
+/// may: here every Node is cut off from the others past the bound, then healed as the search is
+/// sent. Before, its one Shard was left out at once and the search answered 503, where the
+/// default policy waited and answered (the cluster simulation refused 18% of `allow_partial`
+/// searches, nearly all within 0.2 s, against 12% by default).
+#[test]
+fn a_partial_search_none_of_whose_shards_may_answer_waits_as_without_and_answers_once_one_may() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, identity) = three(&network, &dirs, (BOUND, 20), |_, _| {});
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    answered_by(&nodes[1], ids[1], 20);
+    cut_off(&network, &ids, &ids);
+    for node in &nodes {
+        until_some(|| stale(&round(&network, node, identity), "").then_some(()));
+    }
+    let healing = std::thread::spawn({
+        let network = Arc::clone(&network);
+        move || {
+            std::thread::sleep(Duration::from_millis(300));
+            network.heal();
+        }
+    });
+    let sent = Instant::now();
+    let (status, found) = search(&nodes[1], &asking(&["allow_partial"]));
+    let took = sent.elapsed();
+    healing.join().unwrap();
+    assert_eq!(status, StatusCode::OK, "after {took:?}: {found}");
+    assert_eq!(found["partial"], json!(false), "{found}");
+    assert_eq!(hits(&found), 20, "{found}");
+    eprintln!("answered whole {took:?} after it was sent, healed after 300ms");
+}
+
 /// thoth-ng-5eyq.12, a fix: a search with `allow_partial` and `allow_stale` whose call to the
 /// Replica of Shard `s` it goes to is answered past the clauses round's bound, half the request
 /// deadline, passes that Replica over and is answered whole, fresh, by another, the clauses

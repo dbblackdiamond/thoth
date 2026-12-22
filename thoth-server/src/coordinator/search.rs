@@ -542,7 +542,7 @@ impl Coordinator {
     /// or that is not reached, is passed over for another and the search runs again, at once
     /// while another is left, else after a pause, until nine tenths of the request deadline, then
     /// answering the last refusal; with `allow_partial`, a Shard none of whose Replicas answers
-    /// is left out instead. With `allow_stale`, a Shard every Replica of which refused lately is
+    /// is left out instead, while another Shard may still answer. With `allow_stale`, a Shard every Replica of which refused lately is
     /// asked again at once, of each Replica in turn as a search routes to it, stale: one that may
     /// answer fresh still does, unflagged, another answers through its own view, flagged
     /// `failover` (INVARIANTS.md RS10), and once every one refused even so, the search goes on as
@@ -669,7 +669,10 @@ impl Coordinator {
                     let now = Instant::now();
                     match (every || now >= bound, request.allow_partial) {
                         (false, _) => {}
-                        (true, true) => {
+                        // Left out while another Shard may still answer: with every one left
+                        // out the search would answer 503 at once, where waiting as without
+                        // `allow_partial` answers once a Replica may (thoth-ng-5eyq.14).
+                        (true, true) if now >= bound || out.len() + 1 < c.shards.len() => {
                             out.insert(at);
                         }
                         (true, false) if now >= bound => {
@@ -681,7 +684,7 @@ impl Coordinator {
                             });
                             return Err(why.unwrap_or(ApiError::ShardUnavailable));
                         }
-                        (true, false) => {
+                        (true, _) => {
                             tokio::time::sleep_until((now + pause).min(bound).into()).await;
                             pause = (pause * 2).min(Duration::from_millis(500));
                             // Each asked stale again after the pause.
