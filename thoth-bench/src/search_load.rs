@@ -373,7 +373,7 @@ pub fn run(p: &Params) -> Result<Summary, String> {
 /// `cycle` from the send if any, until `deadline`: no search starts at or past it. User `i`
 /// starts `i / users` of a cycle in, so the searches arrive at a steady `users` per cycle
 /// rather than all at once each cycle.
-async fn users_loop(users: usize, cycle: Duration, deadline: Instant, next: Next) {
+pub(crate) async fn users_loop(users: usize, cycle: Duration, deadline: Instant, next: Next) {
     let start = Instant::now();
     let mut tasks = JoinSet::new();
     for i in 0..users {

@@ -74,6 +74,13 @@ pub struct ApiConfig {
     /// no create and no ingest, only the wait until searchable, the searches and the recall
     /// (spread-bar measures one ingest before and after Moves, thoth-ng-yyyx.66.1).
     pub existing: bool,
+    /// The `bench` Collection's `data_replicas`: above 1, each Shard runs a Replication group of
+    /// that many Data Replicas, each on its own Node (thoth-ng-5eyq.15). Sent only above 1, so a
+    /// Server without replication is sent the declaration it always was.
+    pub data_replicas: u32,
+    /// Its `search_replicas`: the Replicas of each Shard, Data Replicas included; above
+    /// `data_replicas`, Search-only Replicas. Sent only when set.
+    pub search_replicas: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -203,6 +210,8 @@ impl Default for ApiConfig {
             min_recall_at_10: 0.9,
             recall_nprobes: Vec::new(),
             existing: false,
+            data_replicas: 1,
+            search_replicas: None,
         }
     }
 }
@@ -255,6 +264,10 @@ impl ApiConfig {
             (
                 !c.existing || c.server.url.is_some(),
                 "existing needs server.url",
+            ),
+            (
+                c.data_replicas > 0 && c.search_replicas.is_none_or(|s| s >= c.data_replicas),
+                "data_replicas must be above 0, and search_replicas at least data_replicas",
             ),
         ];
         match checks.iter().find(|(holds, _)| !holds) {
@@ -753,7 +766,7 @@ pub(crate) async fn closed_loop(clients: usize, tally: &Arc<Mutex<Tally>>, next:
 /// timed from when it was due: when answers slow down, the requests behind them count the
 /// wait (no coordinated omission). One due while `max_in_flight` are in flight is dropped
 /// and takes nothing from `next`.
-async fn open_loop(o: &OpenLoop, tally: &Arc<Mutex<Tally>>, next: Next) {
+pub(crate) async fn open_loop(o: &OpenLoop, tally: &Arc<Mutex<Tally>>, next: Next) {
     // Its rate may then be 0, and `0 / rate` not a number.
     if o.duration.is_zero() {
         return;
@@ -1060,10 +1073,10 @@ impl Bench {
         })
     }
 
-    /// Creates the Collection and ingests rows `0..docs`: whether the run goes on.
-    async fn fill(self: &Arc<Self>, tally: &Arc<Mutex<Tally>>, report: &mut Report) -> bool {
+    /// The `bench` Collection's declaration: its replication only when asked for.
+    fn declaration(&self) -> serde_json::Value {
         let c = &self.c;
-        let declaration = serde_json::json!({
+        let mut declaration = serde_json::json!({
             "name": COLLECTION,
             "shards": c.shards,
             "fields": {
@@ -1072,14 +1085,45 @@ impl Bench {
                 "embedding": { "vector": { "dims": c.dims, "metric": "inner_product" } },
             },
         });
-        let created = (self.http).must(
-            "create",
-            201,
-            &self.http.collections,
-            json(&declaration),
-            Instant::now(),
-        );
-        if created.await.is_none() {
+        if c.data_replicas > 1 {
+            declaration["data_replicas"] = c.data_replicas.into();
+        }
+        if let Some(search_replicas) = c.search_replicas {
+            declaration["search_replicas"] = search_replicas.into();
+        }
+        declaration
+    }
+
+    /// Creates the Collection and ingests rows `0..docs`: whether the run goes on.
+    async fn fill(self: &Arc<Self>, tally: &Arc<Mutex<Tally>>, report: &mut Report) -> bool {
+        let c = &self.c;
+        // A replicated create answers 503 until each Shard's group has a Primary Replica: the
+        // same create, sent again, answers 200 with the Collection once each has. A 200 to the
+        // first is a Collection an earlier run left, which fails the run as a 409 would.
+        let (until, mut resent) = (Instant::now() + Duration::from_secs(120), false);
+        let created = loop {
+            let body = json(&self.declaration());
+            let answer = self
+                .http
+                .send(Method::POST, &self.http.collections, None, body);
+            match answer.await {
+                Ok(a) if a.status == 503 && Instant::now() < until => {
+                    resent = true;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Ok(a) if a.status == 201 || (a.status == 200 && resent) => break Some(a),
+                Ok(a) => {
+                    self.http
+                        .fail(format!("create answered {}: {}", a.status, a.text()));
+                    break None;
+                }
+                Err(e) => {
+                    self.http.fail(format!("create: transport error: {e}"));
+                    break None;
+                }
+            }
+        };
+        if created.is_none() {
             return false;
         }
 
@@ -1371,6 +1415,45 @@ mod tests {
         assert!(report.summary()[0].contains("searchable: not measured"));
         report.searchable_seconds = Some(4.25);
         assert!(report.summary()[0].contains("searchable 4.2 s after ingest"));
+    }
+
+    #[test]
+    fn replication_is_declared_only_when_asked_for_and_checked() {
+        // thoth-ng-5eyq.15: a Collection of one copy is declared as it always was.
+        let dir = tempfile::tempdir().unwrap();
+        let fbin = |name: &str, rows: usize| {
+            let mut b = [rows as u32, 2].map(u32::to_le_bytes).concat();
+            b.extend((0..rows * 2).flat_map(|i| (i as f32).to_le_bytes()));
+            std::fs::write(dir.path().join(name), b).unwrap();
+        };
+        fbin("base.fbin", 1);
+        fbin("queries.fbin", RECALL_QUERIES);
+        let real = RealConfig {
+            dir: dir.path().into(),
+            text: false,
+        };
+        let declared = |yaml: &str| {
+            let bench = Bench {
+                c: ApiConfig::from_yaml(&format!("dataset_dir: /set\ndims: 2\n{yaml}")).unwrap(),
+                set: RealSet::open(&real, 0, 2).unwrap(),
+                words: Dataset::new(1, 10, 1.0, 1, 1),
+                http: Http::new("http://127.0.0.1:1", "default", "key"),
+                run: 0,
+            };
+            bench.declaration()
+        };
+        let one = declared("");
+        assert!(one.get("data_replicas").is_none() && one.get("search_replicas").is_none());
+        let three = declared("data_replicas: 3\nsearch_replicas: 4");
+        let replicas = (
+            three["data_replicas"].as_u64(),
+            three["search_replicas"].as_u64(),
+        );
+        assert_eq!(replicas, (Some(3), Some(4)));
+        for bad in ["data_replicas: 0", "data_replicas: 3\nsearch_replicas: 2"] {
+            let yaml = format!("dataset_dir: /set\n{bad}");
+            assert!(ApiConfig::from_yaml(&yaml).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # thoth-bench options
 
 Every option of the `thoth-bench` crate: the `thoth-bench` binary and its workloads, the
-`search-load` binary, the examples, the environment variables and the scripts. Every default
+`search-load` and `op-load` binaries, the examples, the environment variables and the scripts. Every default
 below is the code's (`Default` impls and the argument parsers, 2026-11-25).
 
 This is a reference. For procedures and results, read:
@@ -20,9 +20,10 @@ Contents:
 4. [The engine config (`--config`)](#the-engine-config---config)
 5. [Shipped configs](#shipped-configs)
 6. [The search-load binary](#the-search-load-binary)
-7. [Examples](#examples)
-8. [Environment variables](#environment-variables)
-9. [Scripts](#scripts)
+7. [The op-load binary](#the-op-load-binary)
+8. [Examples](#examples)
+9. [Environment variables](#environment-variables)
+10. [Scripts](#scripts)
 
 ## Quick start
 
@@ -282,6 +283,8 @@ Top level:
 | `min_recall_at_10` | `0.9` | Least vector recall@10, judged when it is measured. |
 | `recall_nprobes` | `[]` | `vector.nprobe` values, e.g. `[32, 64, 128, 256, 512]`. When the recall is measured, it runs again at each, every recall search probing that many lists (thoth-ng-aywd.1). Empty: only the default-width pass. |
 | `existing` | `false` | The Collection `bench` exists at `server.url` and holds rows `0..docs`, stored by an earlier run: no create and no ingest, only the wait until searchable, the searches and the recall. `spread-bar` measures one ingest on one Node, then again once Moves spread its Shards (thoth-ng-yyyx.66.1). Needs `server.url`. |
+| `data_replicas` | `1` | The `bench` Collection's `data_replicas`: above 1, each Shard runs a Replication group of that many Data Replicas, each on a Node of its own, so the Server at `server.url` must be one Node of a cluster of at least that many. Sent only above 1, so a Collection of one copy is declared as before. The create is sent again while it answers 503 (each Shard's group not yet led), for 2 minutes (thoth-ng-5eyq.15). |
+| `search_replicas` | none | The `bench` Collection's `search_replicas`: the Replicas of each Shard, Data Replicas included; above `data_replicas`, the rest are Search-only Replicas. At least `data_replicas`. Sent only when set. |
 
 `server` (`Target`; every field optional):
 
@@ -490,6 +493,41 @@ Exit codes:
 - The number of searches the Server holds at once is its `server.max_searches_in_flight`
   (`docs/operations/configuration.md`): past it, the 429 waits dominate p90 and p99. Read `answers_429`
   before reading p99 as search time.
+
+## The op-load binary
+
+`thoth-bench/src/bin/op-load.rs` and `thoth-bench/src/op_load.rs` (thoth-ng-5eyq.15). One kind
+of request against a running Server's Collection: `write` (new documents, `--batch-docs` each,
+Primary keys `w<run>-<n>`, or `<--pk-prefix><row>` to write the documents gets will ask for, the
+set's rows from `--first-row`), `get` (`doc-<x>`, `x` drawn below `--docs`: the documents the
+`api` workload stored) or `search` (a `--mode` query of the set, with `allow_stale` if
+`--allow-stale`). `--users` closed-loop clients, or `--rate` requests a second
+open loop (at most `--max-in-flight`, the rest dropped and counted). It runs for `--duration`,
+until `--requests` were sent, or until `--stop-file` exists. Several `--url`s, comma-separated,
+are sent to in turn. Nothing is resent: every answer is counted by its status, so a run across a
+failure shows when each kind stopped and came back.
+
+```text
+op-load --url <http://host:port[,...]> --key-file <file> --set <dir> --kind write|get|search
+  --duration <e.g. 60s> (--users <N> [--cycle 0s] | --rate <per second> [--max-in-flight 1024])
+  [--requests <N>] [--batch-docs 1] [--first-row 0] [--pk-prefix <e.g. doc->]
+  [--docs <N>, required by get]
+  [--mode vector|bm25|hybrid] [--allow-stale] [--top-k 10] [--tenant default]
+  [--collection bench] [--seed 42] [--timeline <out.jsonl>] [--json <out.json>]
+  [--stop-file <file>]
+```
+
+The summary (stdout, and `--json`) gives the successful requests a second, their latency (p50,
+p90, p99, p99.9, max, from the send), the answers by status, the documents and request bytes a
+write stored (`body_bytes`, for bytes written per ingested byte), and for searches the Shard
+parts answered fresh and stale and the Confirmation age at view selection. With `--timeline`,
+each request appends one JSON line once answered: `k` (kind), `t0` and `t1` (sent and answered,
+Unix seconds), `st` (status, `transport error` or `timeout`), `u` (the URL's index), for a write
+`seq` (`[shard, first_seq, last_seq]` each), for a search `f` (`[shard, replica, committed_seq,
+indexed_seq, visibility_seq, confirmation_age_ms]` each) and `fo` (the stale ones: `[shard,
+replica, confirmation_age_ms, applied_seq, indexed_seq, visibility_seq]`), and `as` for a search
+sent with `allow_stale`. A replica is named by the last 8 hex digits of its Node's id.
+`scripts/repl-measures/analyze.py` reads them. Exit 1 when no request was answered 200.
 
 ## Examples
 
@@ -929,6 +967,18 @@ under `-I`.
 | `summarize.py` | `python3 -I summarize.py RESULTS_DIR`, and `--self-check` | Markdown summary on stdout, `summary.json` in `RESULTS_DIR`: recall one against spread, p50 and p99 per kind and rate, CPU per search summed over the Servers (idle subtracted), X, and the ceiling over N hosts projected as N / (1 + X) times one Node's CPU-bound ceiling. Standard library only. |
 | `profile.py` | `python3 -I profile.py RESULTS_DIR`, and `--self-check` | From a `PROFILE_S` run: per kind, each category's CPU per search (the engine's text, vector and reads, CBOR, h2 between Nodes, the runtime's sockets and wake-ups, ...) on one Node, spread, and the extra, each sample in the category of its innermost frame that names one. Standard library only. |
 | `local-set.py` | `python3 -I local-set.py VECTORS OUT DOCS` | A set for a laptop run: `VECTORS`' `.fbin` and `.ibin` files linked, and `corpus.jsonl` and `queries.jsonl` of made-up words (a Zipf law over 50,000), ~60 a document and 6 a query, which `search-load`'s text searches need. Standard library only. |
+
+### repl-measures/ (thoth-ng-5eyq.15: the replication prototype against a Collection of one copy)
+
+The runbook, and the report the figures go into, are `docs/performance/replication-measures.md`.
+bash 3.2 and 5; the /proc parts are Linux-only and skip on macOS.
+
+| Script | Usage | Purpose |
+|---|---|---|
+| `cluster.sh` | `cluster.sh W start N \| restart I \| kill I \| term I \| pause I \| resume I \| create NAME SHARDS DATA_REPLICAS [SEARCH_REPLICAS] \| drop NAME \| roles NAME \| primary NAME \| url I...\|all \| admin I \| id I \| pid I \| pids \| key \| stop \| clean` | Nodes on this host under work dir `W`, each with its own data dir and ports (API on loopback at `PORT` + 10(I-1), admin +1, cluster +2). One Node runs alone as on `main`; with more, Node 1 starts the cluster and the others join it. `create` sends the create again while it answers 503. `roles` names each Node's Replica of Shard 0: `primary`, `data`, `search-only`. Signals go only to the PIDs it started, checked to be a `thoth-server`. Env: `BIN`, `PORT`, `DIMS`, `SERVER_YAML` and `ENGINE_YAML` (lines added to every Node's config), `CORES` (pinning, Linux), `THOTH_LOG` (passed on). |
+| `sampler.py` | `python3 -I sampler.py W OUT [--interval 1] [--duration S] [--metrics-every S] [--du]`, and `--self-check` | One JSON line a tick: per Node (its PID read again each tick, so a restart is followed) CPU seconds, RSS, RssAnon, threads, context switches over its threads, storage bytes read and written, fds (from /proc; on macOS CPU and RSS only, from `ps`); every `--metrics-every` seconds its `/metrics` (Replicas, Primary Replicas, summed Primary terms, applied and purged entries, refused searches, Confirmation ages); with `--du` its directory's bytes; and the host's loopback bytes and packets and its filesystem's used bytes. Standard library only. |
+| `analyze.py` | `python3 -I analyze.py resume\|freshness\|idle\|cpu\|amp\|peak\|catchup\|probe ...`, and `--self-check` | From `op-load` timelines, samples and an events file: time to resume each kind after each event, refused and flagged searches, Confirmation age and Visibility lag, idle rates per Node, CPU and storage bytes in a window, bytes written per ingested byte, peak disk occupancy, catch-up time, probe latency. Standard library only. |
+| `run.sh` | `SET=<dir> run.sh meta \| fill one\|repl \| writes \| gets \| fresh \| f1..f5 \| f5i \| idle one\|repl N [HB] [PROBE] \| hb HB \| stop \| clean \| all-one \| all-repl \| all-idle \| all-hb` | The measurement steps, each writing `R/<step>/` with `cmd.txt`, `meta.txt` (commit, uname, parameters), raw outputs and analyses. Env (defaults in its header): `R`, `W`, `DOCS`, `SHARDS`, `FILL_BATCH`, `SEARCH_REPLICAS`, `DUR`, `IDLE`, `SETTLE`, `OUTAGE`, `ENTRIES`, `SHARD_COUNTS`, `HB_COUNTS`, `MIN_FREE_GB`, `PORT`, `BIN`, `BENCH`. The sequence and its cost: `docs/performance/replication-measures.md`, section 2. |
 
 ### soak-tools/ (analysis of soak result dirs, read-only)
 
