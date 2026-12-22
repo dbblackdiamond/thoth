@@ -60,11 +60,14 @@
 //! is read through the view its `freshness` reports ([`judge_searches`]): each hit a put
 //! committed at its Seq, with its fields, answering the clauses, indexed and not hidden by the
 //! view's Visibility generation; every revision the view shows a hit, unless the answer is cut
-//! short; and unflagged, the view covering every write acknowledged more than the bound before
-//! the search was sent. A search through the two Nodes of a Primary Replica cut off with its
-//! Search-only Replica, sent past the bound, answers that Shard refused, left out or flagged.
-//! Before each drop and at the end, every Replica's view shows the revisions the writes left
-//! live, no other ([`read_alike`]).
+//! short, or, answered by another Node's Replica, which fetches by DocKey through a new view,
+//! the revision was written again before the answer; and unflagged, the view covering every
+//! write acknowledged more than the bound before the search was sent. A search through the two
+//! Nodes of a Primary Replica cut off with its Search-only Replica, sent past the bound and
+//! answered before the cut ends, answers that Shard refused, left out or flagged. Before each
+//! drop and at the end, every Replica's view shows the revisions the writes left live, no
+//! other, and its own text and vector indexes find them as their puts' fields say
+//! ([`read_alike`]).
 mod common;
 
 use axum::http::StatusCode;
@@ -106,8 +109,13 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// A request unanswered this long after it was sent, its deadline and a loaded machine's margin
 /// past, is a violation.
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
-/// A planned stop's close: the hand-overs' bound (`LEAVE_WITHIN` and its second) and a margin.
-const CLOSE_WITHIN: Duration = Duration::from_secs(20);
+/// A planned stop's close, by the product's own bounds: the hand-overs' (`LEAVE_WITHIN` and its
+/// second, 6 s), then each Replica's stop letting go of its Shard (30 s, the Replicas together
+/// since thoth-ng-5eyq.52), and 4 s for their Rafts to stop and the shard ops in flight to end,
+/// which no bound of the product's holds. A stop past it held something past those bounds
+/// (thoth-ng-5eyq.57): [`held_open`] says which Replica, running or stopped, and its Shard's
+/// holders.
+const CLOSE_WITHIN: Duration = Duration::from_secs(40);
 /// A Node's Coordinator let go of and dropped, once it is stopped, crashed or its power cut.
 const STOP_WITHIN: Duration = Duration::from_secs(60);
 /// A Node's start.
@@ -127,6 +135,20 @@ const MIN_ANSWERED: f64 = 0.5;
 /// run's least was 46% (6 of 13).
 const MIN_SHARD_ANSWERED: f64 = 0.2;
 const MIN_SHARD_GETS: usize = 10;
+/// The searches a run sends under a policy before [`min_searches_answered`] judges them.
+const MIN_POLICY_SEARCHES: usize = 10;
+
+/// The least part of a run's searches answered under `policy`, of those sent (refused and
+/// failed among them): by default 15%, with `allow_partial` alone 15% (refused only as by
+/// default, or once every Shard is left out), with `allow_stale` 80%, as a Shard none of whose
+/// Replicas may answer fresh is answered flagged. The 100-seed run's least was 26%, 45%, 95% and
+/// 100% (with both), of seeds sending 10 or more.
+fn min_searches_answered(policy: &str) -> f64 {
+    match policy {
+        "default" | "allow_partial" => 0.15,
+        _ => 0.8,
+    }
+}
 /// After a Primary Replica's loss, a write and then a get of its Shard answered within: twice the
 /// longest the 100-seed run took, 60 s, with other steps under way.
 const RESUME_WITHIN: Duration = Duration::from_secs(120);
@@ -163,6 +185,13 @@ const INSTALL_UNDECIDED: Duration = Duration::from_secs(300);
 const INSTALLED: &str = "Shard snapshot installed, of Replicas behind the purge";
 /// The steps counted: of the installs a step armed a power cut in, those it cut.
 const INTERRUPTED: &str = "Shard snapshot install interrupted, of those armed";
+/// The steps counted: those to take a Node down that found the one Node down held past
+/// [`OPEN_WITHIN`], and took none down.
+const DOWN_HELD: &str = "Node not taken down, the one Node down held";
+/// The seeds of a sweep from which [`run_seeds`] fails one whose steps never installed a Shard
+/// snapshot, never interrupted an install, or never had a search judged through a Primary
+/// Replica cut off with its Search-only Replica.
+const SWEEP_SEEDS: usize = 20;
 /// The steps of an install a power cut may interrupt, at the receiving Replica's Node: its import
 /// into a new Replica generation, its selection record, its switch, the old generation's removal.
 const INSTALL_POINTS: [&str; 9] = [
@@ -197,6 +226,12 @@ const DIMS: usize = 4;
 /// A search through a Node cut off with a Shard's Primary Replica, sent this long past the cut
 /// (the bound and a margin for the cut's own time), answers that Shard unflagged from neither.
 const PAIR_STALE_AFTER: Duration = Duration::from_millis(3_050);
+/// The policies of the searches through a Primary Replica cut off with its Search-only Replica,
+/// one thread each: `(allow_partial, allow_stale)`.
+const SEARCHERS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+/// The first client of the steps cutting a Primary Replica off with its Search-only Replica: step
+/// `i`'s is `PAIR_CLIENTS + i`.
+const PAIR_CLIENTS: usize = 5_000;
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -217,10 +252,10 @@ fn stream(seed: u64, k: u64) -> u64 {
     seed ^ (k + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-/// Runs `f` on a thread of its own and waits for it at most `within`: its value, or `None` if it
-/// did not return in time (the thread is left to run).
 /// What Node `c` still holds open of each Shard it hosts, for a planned stop that does not
-/// close: whether the Replica still runs, and how many hold its Shard, its host one of them.
+/// close: whether the Replica still runs (its Raft's stop, which no bound of the product's
+/// holds) or stopped with its Shard held (past its 30 s let-go), and how many hold its Shard,
+/// its host one of them.
 fn held_open(c: &Coordinator) -> String {
     let running: Vec<ShardIdentity> = (c.groups().running_replicas().into_iter())
         .map(|(i, _)| i)
@@ -243,6 +278,8 @@ fn held_open(c: &Coordinator) -> String {
     }
 }
 
+/// Runs `f` on a thread of its own and waits for it at most `within`: its value, or `None` if it
+/// did not return in time (the thread is left to run).
 fn within<T: Send + 'static>(
     within: Duration,
     f: impl FnOnce() -> T + Send + 'static,
@@ -985,6 +1022,10 @@ struct Part {
     visible: u64,
     /// Answered stale: the age of the youngest Confirmation its view covers, if any.
     flagged: Option<Option<u64>>,
+    /// Answered by the routing Node's own Replica through one view pinned from the clauses to
+    /// the fetch, so no hit drops out between them; else fetched by DocKey through a new view,
+    /// which drops a revision dead since (clustering design section 6.2).
+    pinned: bool,
 }
 
 impl Part {
@@ -1576,7 +1617,7 @@ impl Sim {
         let sent = self.at();
         let body = ask.request().to_string();
         let found = match self.call(rt, node, ("POST", &path, &[], &body)) {
-            Ok((StatusCode::OK, found)) => match self.answer(&ask, collection, &found) {
+            Ok((StatusCode::OK, found)) => match self.answer(&ask, collection, node, &found) {
                 Ok(answered) => answered,
                 Err(why) => {
                     self.violation(format!(
@@ -1636,7 +1677,16 @@ impl Sim {
     /// Replicas, unflagged under a Confirmation within the bound, flagged with none in its
     /// `freshness`, the youngest its view covers past the bound less the margin, and its Seqs as
     /// `freshness` has them; each hit of a Shard that answered.
-    fn answer(&self, ask: &Ask, collection: &Collection, found: &Value) -> Result<Found, String> {
+    fn answer(
+        &self,
+        ask: &Ask,
+        collection: &Collection,
+        node: usize,
+        found: &Value,
+    ) -> Result<Found, String> {
+        // As `common::config` sets it: every shard op through the transport, by DocKey after
+        // the clauses round, the routing Node's own Replica's too.
+        let transport = std::env::var_os("THOTH_TEST_SHARD_TRANSPORT").is_some();
         let entries = |member: &str| -> Result<Vec<Value>, String> {
             match &found[member] {
                 Value::Null => Ok(Vec::new()),
@@ -1668,9 +1718,11 @@ impl Sim {
         for f in &freshness {
             let shard = seq(f, "shard")? as u32;
             let flagged = failover.iter().find(|e| e["shard"] == shard);
+            let replica = f["replica"].as_str().map(str::to_owned);
             let part = Part {
                 shard,
-                replica: f["replica"].as_str().map(str::to_owned),
+                pinned: !transport && replica.as_deref() == Some(self.slots[node].addr.as_str()),
+                replica,
                 age_ms: f["confirmation_age_ms"].as_u64(),
                 applied: seq(f, "committed_seq")?,
                 indexed: seq(f, "indexed_seq")?,
@@ -1997,6 +2049,8 @@ impl Sim {
                 self.line(format!(
                     "step {i}: the one Node down is held by step {held:?}, {down:?} down: nothing taken down"
                 ));
+                self.count(DOWN_HELD, false);
+                self.count(DOWN_HELD, true);
                 return false;
             }
             std::thread::sleep(ms(20));
@@ -2045,7 +2099,7 @@ impl Sim {
                     "n{n}'s planned stop did not close within {CLOSE_WITHIN:?}: {held}"
                 ));
                 // For the step log, which no replay reproduces: whether it closes at all.
-                let late = closed.recv_timeout(CLOSE_WITHIN * 3).is_ok();
+                let late = closed.recv_timeout(CLOSE_WITHIN * 2).is_ok();
                 let (closed, took) = (["has not closed", "closed"][late as usize], began.elapsed());
                 self.line(format!(
                     "n{n}'s planned stop {closed} {took:?} after it began"
@@ -2624,9 +2678,10 @@ impl Sim {
     /// Step `i`: the Nodes of Shard `s`'s Primary Replica and of its Search-only Replica hear
     /// each other and no other, nor the others them, until `until`. Meanwhile the step writes to
     /// the Shard through the others, where its two other Data Replicas elect a Primary Replica,
-    /// and searches it through the two Nodes cut off: one sent [`PAIR_STALE_AFTER`] past the
-    /// cut answers the Shard refused, left out or flagged, never unflagged
-    /// ([`judge_pair_cuts`]).
+    /// and searches it through the two Nodes cut off, on a thread per policy: one sent
+    /// [`PAIR_STALE_AFTER`] past the cut and answered before it ends answers the Shard refused,
+    /// left out or flagged, never unflagged ([`judge_searches`]). Those without `allow_stale`,
+    /// which wait out the request deadline for a Replica that may answer, send their first then.
     fn pair_step(self: &Arc<Self>, i: usize, s: usize, until: Instant) {
         let (coll, epoch, at, identity) = self.shard(s);
         let label = self.label(coll, epoch, at);
@@ -2651,7 +2706,7 @@ impl Sim {
                 }
             }
         }
-        let from = self.at();
+        let (from, started) = (self.at(), Instant::now());
         self.line(format!(
             "step {i}: n{p}, {label}'s Primary Replica in term {term}, and n{q}, its Search-only Replica, cut off together"
         ));
@@ -2672,14 +2727,14 @@ impl Sim {
             .take(4)
             .collect();
         let others: Vec<usize> = (0..self.nodes).filter(|o| !pair.contains(o)).collect();
-        // One turn of `who` (0 writes through the others, 1 searches through the two cut off):
-        // false once the step is over or its incarnation dropped.
+        // One turn of `who` (0 writes through the others, 1 to 4 search through the two cut off,
+        // by [`SEARCHERS`]' policies): false once the step is over or its incarnation dropped.
         let turn = |who: usize, n: usize, rng: &mut Rng, rt: &tokio::runtime::Runtime| {
             let (from, second) = (
                 rng.below(others.len() as u64) as usize,
                 rng.below(2) as usize,
             );
-            let (word, ask) = (rng.below(WORDS.len() as u64) as usize, Ask::draw(rng));
+            let (word, mut ask) = (rng.below(WORDS.len() as u64) as usize, Ask::draw(rng));
             if Instant::now() >= until || self.aborted() {
                 return false;
             }
@@ -2690,7 +2745,7 @@ impl Sim {
                 self.end_op(c);
                 return false;
             }
-            let (node, client) = (others[from], 5_000 + i);
+            let (node, client) = (others[from], PAIR_CLIENTS + i);
             match who {
                 0 if self.slots[node].is_up() => {
                     let title = format!("{} pair {i}-{n}", WORDS[word]);
@@ -2699,23 +2754,31 @@ impl Sim {
                     let nodes = (node, others[(from + 1) % others.len()]);
                     self.write(rt, client, (coll, epoch), key, op_id, Some(fields), nodes);
                 }
-                1 if self.slots[pair[second]].is_up() => {
+                1.. if self.slots[pair[second]].is_up() => {
+                    (ask.partial, ask.stale) = SEARCHERS[who - 1];
                     let at = (coll, epoch);
                     self.search(rt, client, at, &collection, pair[second], ask);
                 }
                 _ => {}
             }
             self.end_op(coll);
-            std::thread::sleep(ms(50));
+            // A search answered flagged comes back at once: a few a second is enough.
+            std::thread::sleep(ms([50, 200][(who > 0) as usize]));
             true
         };
         let turns: Vec<usize> = std::thread::scope(|scope| {
-            let each: Vec<_> = (0..2)
+            let each: Vec<_> = (0..=SEARCHERS.len())
                 .map(|who| {
                     scope.spawn(move || {
                         let (rt, mut n) = (client_runtime(), 0);
-                        let mut rng = Rng::new(stream(self.seed, 5_000 + 2 * i as u64 + who));
-                        while turn(who as usize, n, &mut rng, &rt) {
+                        let stale = (SEARCHERS.get(who.wrapping_sub(1))).is_none_or(|p| p.1);
+                        let first = started + PAIR_STALE_AFTER;
+                        while !stale && Instant::now() < first.min(until) && !self.aborted() {
+                            std::thread::sleep(ms(20));
+                        }
+                        let stream_of = 10_000 + 8 * i as u64 + who as u64;
+                        let mut rng = Rng::new(stream(self.seed, stream_of));
+                        while turn(who, n, &mut rng, &rt) {
                             n += 1;
                         }
                         n
@@ -2947,7 +3010,10 @@ impl Sim {
                 std::thread::sleep(ms(20));
                 continue;
             };
-            let fields = json!({ "title": format!("behind {i}-{n}"), "year": n });
+            // A word in its title, so the end's text search of each Replica reads these too:
+            // no other step writes them, so they are what a Shard snapshot installed holds.
+            let title = format!("{} behind {i}-{n}", WORDS[n % WORDS.len()]);
+            let fields = json!({ "title": title, "year": n });
             let (key, op_id) = (&keys[n % keys.len()], format!("behind{i}-{n}"));
             self.write(
                 &rt,
@@ -3785,8 +3851,9 @@ fn finish(sim: &Arc<Sim>) {
 
 /// Of the writes, at least [`MIN_ANSWERED`] acknowledged, and of the gets as many answered (200
 /// or 404), and of each Shard's (each Collection's Shard, over its incarnations) at least
-/// [`MIN_SHARD_ANSWERED`] once it took [`MIN_SHARD_GETS`]: a run whose clients' operations mostly
-/// fail tells little.
+/// [`MIN_SHARD_ANSWERED`] once it took [`MIN_SHARD_GETS`]; of the searches under each policy, at
+/// least [`min_searches_answered`] once it sent [`MIN_POLICY_SEARCHES`]: a run whose clients'
+/// operations mostly fail tells little, and a Node refusing every search passes no judge.
 fn check_answered(sim: &Arc<Sim>) {
     let history = lock(&sim.history);
     let part = |n: usize, of: usize| n as f64 / of.max(1) as f64;
@@ -3805,6 +3872,20 @@ fn check_answered(sim: &Arc<Sim>) {
     }
     if part(read, gets) < MIN_ANSWERED {
         few.push(format!("{read} of {gets} gets answered"));
+    }
+    let mut by_policy: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    // Not those through a Primary Replica cut off with its Search-only Replica, refused by design.
+    for s in history.searches.iter().filter(|s| s.client < PAIR_CLIENTS) {
+        let (answered, sent) = by_policy.entry(policy(&s.ask)).or_default();
+        *answered += matches!(s.found, Found::Answered { .. }) as usize;
+        *sent += 1;
+    }
+    for (policy, (answered, sent)) in by_policy {
+        if sent >= MIN_POLICY_SEARCHES && part(answered, sent) < min_searches_answered(policy) {
+            few.push(format!(
+                "{answered} of {sent} searches answered under {policy}"
+            ));
+        }
     }
     for (coll, name) in NAMES.iter().enumerate() {
         for at in 0..SHARDS {
@@ -3908,8 +3989,8 @@ fn compare_incarnation(sim: &Arc<Sim>, coll: usize, epoch: u32, collection: &Col
                 .map(|(n, _, r)| (*n, r.shard().expect("a settled Replica holds its Shard")))
                 .collect();
             let (mut found, mut times_at) = (Vec::new(), Vec::new());
-            // The Seqs of the revisions the writes left live in the Shard.
-            let mut live = BTreeSet::new();
+            // The revisions the writes left live in the Shard, by Seq: the put of each.
+            let mut live: BTreeMap<u64, &Write> = BTreeMap::new();
             // Every key any Replica's log names, and every key a client sent to the incarnation.
             let mut keys: BTreeSet<Vec<u8>> = (incarnation.iter())
                 .map(|(_, w)| w.key.as_bytes().to_vec())
@@ -3938,7 +4019,9 @@ fn compare_incarnation(sim: &Arc<Sim>, coll: usize, epoch: u32, collection: &Col
                     .filter_map(|(_, w)| Some((w.committed?, w)))
                     .max_by_key(|((_, seq), _)| *seq);
                 let expected = last.and_then(|((_, seq), w)| w.fields.as_ref().map(|_| seq));
-                live.extend(expected);
+                if let (Some(seq), Some((_, w))) = (expected, last) {
+                    live.insert(seq, w);
+                }
                 let mut held = Vec::new();
                 for (n, shard) in &shards {
                     match shard.get(key) {
@@ -4007,7 +4090,7 @@ fn compare_incarnation(sim: &Arc<Sim>, coll: usize, epoch: u32, collection: &Col
             }
             for (n, _, _) in &replicas {
                 found.extend(
-                    read_alike(sim, *n, identity, &live)
+                    read_alike(sim, *n, (identity, collection), &live)
                         .map(|why| format!("{label} on n{n}: {why}")),
                 );
             }
@@ -4033,51 +4116,126 @@ fn compare_incarnation(sim: &Arc<Sim>, coll: usize, epoch: u32, collection: &Col
     }
 }
 
-/// Whether Node `n`'s Replica of Shard `identity`, settled, shows through its view every
-/// revision whose Seq is in `live`, and no other, once its Segments and its Visibility
-/// generation cover all it applied, within [`SETTLE_WITHIN`]: its indexes read alike with the
-/// other Replicas' and the writes'. Why not, if not.
-///
-/// shortcut: reads each Replica's live documents through its view (its Segments' primary keys
-/// and its Visibility generation), not through its text and vector indexes, whose field ids
-/// the field dictionary gives; those are judged by the searches during the run. Search each
-/// index here once a test can name a field's id.
+/// Whether Node `n`'s Replica of Shard `identity` of `collection`, settled, shows through its
+/// view every revision whose Seq `live` holds, and no other, once its Segments and its
+/// Visibility generation cover all it applied, within [`SETTLE_WITHIN`]; and its own indexes
+/// find them: its text index each word in the titles holding it, its vector index, searched
+/// exactly, each at the distance its put's vector lies. So a Replica no client search reaches,
+/// one that installed a Shard snapshot among them, is judged too. Why not, if not.
 fn read_alike(
     sim: &Arc<Sim>,
     n: usize,
-    identity: ShardIdentity,
-    live: &BTreeSet<u64>,
+    (identity, collection): (ShardIdentity, &Collection),
+    live: &BTreeMap<u64, &Write>,
 ) -> Option<String> {
     let began = Instant::now();
-    loop {
+    let names = collection.field_names();
+    let id = |name: &str| (names.iter().position(|n| n == name)).map(|i| i as u16);
+    let (Some(title), Some(embedding)) = (id("title"), id("embedding")) else {
+        return Some(format!(
+            "its field dictionary names no title or embedding: {names:?}"
+        ));
+    };
+    let seqs: BTreeSet<u64> = live.keys().copied().collect();
+    let titled = |w: &Write, word: &str| {
+        (w.fields.as_ref().and_then(|f| f["title"].as_str()))
+            .is_some_and(|t| t.split_whitespace().any(|t| t == word))
+    };
+    let at = [0.5_f32; DIMS];
+    let distance = |w: &Write| -> f32 {
+        let v = vector_of(&w.op_id);
+        v.iter().zip(&at).map(|(a, b)| (a - b) * (a - b)).sum()
+    };
+    'settle: loop {
         let (coordinator, _) = sim.slots[n].coordinator()?;
         let hosts = coordinator.replicas(Uuid::from_u128(identity.collection_id));
         let Some(host) = hosts.into_iter().find(|h| h.identity == identity) else {
             return Some("its Replica holds no Shard open to search".to_owned());
         };
-        let clauses = thoth_server::shard_ops::Clauses {
-            text: None,
-            vector: None,
-            filter: None,
-            rescore: None,
-            top_k: 10_000,
-            active: None,
+        let search = |text, vector| {
+            let clauses = thoth_server::shard_ops::Clauses {
+                text,
+                vector,
+                filter: None,
+                rescore: None,
+                top_k: 10_000,
+                active: None,
+            };
+            thoth_server::shard_ops::search_clauses(&host, clauses, true, None).map(|(_, l)| l)
         };
-        let lists = thoth_server::shard_ops::search_clauses(&host, clauses, true, None);
-        let (_, lists) = match lists {
+        let lists = match search(None, None) {
             Ok(lists) => lists,
             Err(e) => return Some(format!("a search of every document fails: {e:?}")),
         };
-        let f = &lists.freshness;
+        let f = lists.freshness;
         let covered = f.indexed_seq >= f.committed_seq && f.visibility_seq >= f.committed_seq;
         if covered {
             let shown: BTreeSet<u64> = (lists.unscored.unwrap_or_default().iter())
                 .map(|k| k.put_seq)
                 .collect();
-            return (shown != *live).then(|| {
-                let missing: Vec<_> = live.difference(&shown).collect();
-                let extra: Vec<_> = shown.difference(live).collect();
-                format!("its view, through Seq {}, shows other revisions than the writes left live: missing Seqs {missing:?}, past them {extra:?}", f.committed_seq)
+            let through = f.committed_seq;
+            let differ = |what: String, want: &BTreeSet<u64>, got: &BTreeSet<u64>| {
+                let missing: Vec<_> = want.difference(got).collect();
+                let extra: Vec<_> = got.difference(want).collect();
+                format!("{what}, through Seq {through}, other revisions than the writes left live: missing Seqs {missing:?}, past them {extra:?}")
+            };
+            if shown != seqs {
+                return Some(differ("its view shows".into(), &seqs, &shown));
+            }
+            for word in WORDS {
+                let text = thoth_engine::search::TextQuery {
+                    text: word.to_owned(),
+                    fields: vec![thoth_engine::search::FieldBoost {
+                        field_id: title,
+                        boost: 1.0,
+                    }],
+                };
+                let lists = match search(Some(text), None) {
+                    Ok(lists) => lists,
+                    Err(e) => return Some(format!("a text search of {word:?} fails: {e:?}")),
+                };
+                if lists.freshness.committed_seq != through {
+                    continue 'settle;
+                }
+                let found: BTreeSet<u64> = (lists.text.unwrap_or_default().iter())
+                    .map(|(k, _)| k.put_seq)
+                    .collect();
+                let want: BTreeSet<u64> = (live.iter())
+                    .filter(|(_, w)| titled(w, word))
+                    .map(|(seq, _)| *seq)
+                    .collect();
+                if found != want || lists.incomplete {
+                    let what = format!(
+                        "its text index finds {word:?} (cut short: {}) in",
+                        lists.incomplete
+                    );
+                    return Some(differ(what, &want, &found));
+                }
+            }
+            let lists = match search(None, Some((embedding, at.to_vec(), None))) {
+                Ok(lists) => lists,
+                Err(e) => return Some(format!("a vector search fails: {e:?}")),
+            };
+            if lists.freshness.committed_seq != through {
+                continue 'settle;
+            }
+            let found: BTreeMap<u64, f32> = (lists.vector.unwrap_or_default().iter())
+                .map(|(k, d)| (k.put_seq, *d))
+                .collect();
+            let keys: BTreeSet<u64> = found.keys().copied().collect();
+            if keys != seqs || lists.incomplete {
+                let what = format!("its vector index (cut short: {}) finds", lists.incomplete);
+                return Some(differ(what, &seqs, &keys));
+            }
+            let off: Vec<String> = (found.iter())
+                .filter(|(seq, d)| {
+                    let want = distance(live[*seq]);
+                    (**d - want).abs() > 1e-3 * want.max(1.0)
+                })
+                .map(|(seq, d)| format!("Seq {seq} at {d}, not {}", distance(live[seq])))
+                .collect();
+            return (!off.is_empty()).then(|| {
+                format!("its vector index, through Seq {through}, finds revisions at other distances than their puts' vectors lie: {}", off.join(", "))
             });
         }
         if began.elapsed() > SETTLE_WITHIN || sim.aborted() {
@@ -4101,10 +4259,12 @@ fn check_searches(sim: &Arc<Sim>) {
 }
 
 /// What the searches came to beside what [`judge_searches`] judges: the figures of criterion 8
-/// of thoth-ng-5eyq.14.
+/// of thoth-ng-5eyq.14. Those through a cut-off pair count only in [`Self::pair`],
+/// [`Self::complete`] and [`Self::pinned`].
 #[derive(Default, Clone)]
 struct SearchFigures {
-    /// By policy: the searches answered, refused, and failed (unanswered, or their Node down).
+    /// By policy: the searches answered, refused, and failed (unanswered, or their Node down),
+    /// but those through a cut-off pair ([`Self::pair`]).
     policies: BTreeMap<&'static str, (u64, u64, u64)>,
     /// The Shards answers under `allow_partial` left out, of the Shards they could answer.
     left_out: (u64, u64),
@@ -4119,8 +4279,17 @@ struct SearchFigures {
     /// Of the searches through a Node cut off with a Shard's Primary Replica and its Search-only
     /// Replica, sent [`PAIR_STALE_AFTER`] past the cut and answered before it ended: refused,
     /// answered without that Shard, answered with it flagged, and with it unflagged (each a
-    /// violation), by policy.
-    pair: BTreeMap<&'static str, [u64; 4]>,
+    /// violation); and sent then but answered once it ended, not judged; by policy.
+    pair: BTreeMap<&'static str, [u64; 5]>,
+    /// The cuts of a Primary Replica with its Search-only Replica one of whose searches was
+    /// judged, of those that ended.
+    pair_cuts: (u64, u64),
+    /// The answers not cut short, whose every revision the view shows is judged a hit, of
+    /// those answered.
+    complete: (u64, u64),
+    /// The Shards answered by the routing Node's own Replica through one pinned view, of those
+    /// answered: the others fetch by DocKey through a new view.
+    pinned: (u64, u64),
 }
 
 impl SearchFigures {
@@ -4142,8 +4311,20 @@ impl SearchFigures {
         self.missed.1.extend(&other.missed.1);
         for (policy, counts) in &other.pair {
             let p = self.pair.entry(policy).or_default();
-            (0..4).for_each(|k| p[k] += counts[k]);
+            (0..5).for_each(|k| p[k] += counts[k]);
         }
+        self.pair_cuts = (
+            self.pair_cuts.0 + other.pair_cuts.0,
+            self.pair_cuts.1 + other.pair_cuts.1,
+        );
+        self.complete = (
+            self.complete.0 + other.complete.0,
+            self.complete.1 + other.complete.1,
+        );
+        self.pinned = (
+            self.pinned.0 + other.pinned.0,
+            self.pinned.1 + other.pinned.1,
+        );
     }
 
     fn text(&self) -> String {
@@ -4156,13 +4337,17 @@ impl SearchFigures {
         let longest = self.runs.iter().map(|(n, _)| *n).max().unwrap_or(0);
         let longest_for = self.runs.iter().map(|(_, d)| *d).max().unwrap_or_default();
         let pair: Vec<String> = (self.pair.iter())
-            .map(|(policy, [refused, left_out, flagged, unflagged])| {
-                format!("{policy}: refused {refused}, left out {left_out}, flagged {flagged}, unflagged {unflagged}")
+            .map(|(policy, [refused, left_out, flagged, unflagged, after])| {
+                format!("{policy}: refused {refused}, left out {left_out}, flagged {flagged}, unflagged {unflagged} (answered once the cut ended, not judged: {after})")
             })
             .collect();
         format!(
-            "  searches: {}\n  {} of {} Shards left out under allow_partial; {} of {} Shards answered flagged under allow_stale, in {} runs of flagged answers per Shard (longest {longest} answers, longest {longest_for:?} from first sent to last answered)\n  writes acknowledged before a search was sent that its Shard's answer missed, by the oldest one's age: unflagged {}; flagged {}\n  searches through a Primary Replica cut off with its Search-only Replica, past the bound, its Shard by policy: {}\n",
+            "  searches: {}; {} of {} answers not cut short, each revision their views show judged a hit; {} of {} Shards answered through one pinned view by the routing Node's own Replica\n  {} of {} Shards left out under allow_partial; {} of {} Shards answered flagged under allow_stale, in {} runs of flagged answers per Shard (longest {longest} answers, longest {longest_for:?} from first sent to last answered)\n  writes acknowledged before a search was sent that its Shard's answer missed, by the oldest one's age: unflagged {}; flagged {}\n  searches through a Primary Replica cut off with its Search-only Replica, past the bound, its Shard by policy: {}; {} of {} cuts judged a search\n",
             policies.join("; "),
+            self.complete.0,
+            self.complete.1,
+            self.pinned.0,
+            self.pinned.1,
             self.left_out.0,
             self.left_out.1,
             self.flagged.0,
@@ -4171,6 +4356,8 @@ impl SearchFigures {
             spread(self.missed.0.clone()),
             spread(self.missed.1.clone()),
             pair.join("; "),
+            self.pair_cuts.0,
+            self.pair_cuts.1,
         )
     }
 }
@@ -4187,10 +4374,11 @@ fn policy(ask: &Ask) -> &'static str {
 /// What `history`'s searches answered that its writes do not allow, and their figures. Of each
 /// Shard an answer holds, read through the view its `freshness` reports:
 /// - each hit is a put committed at its Seq before the search was answered, under its key, with
-///   the fields it stored, answering the search's clauses; its Seq indexed, and the next write to
-///   its key not within the view's Visibility generation, unless it is a put not indexed yet;
-/// - unless the answer is cut short, each revision the view shows answering the clauses is a hit,
-///   or was written again before the answer (and dropped as the hits were fetched);
+///   the fields it stored, answering the search's clauses; its Seq indexed, and no later write to
+///   its key within the view's Visibility generation a delete or an indexed put;
+/// - unless the answer is cut short, each revision the view shows answering the clauses is a hit;
+///   or, fetched by DocKey through a new view (a Replica on another Node), was written again
+///   before the answer, and dropped as dead by then;
 /// - answered unflagged, the view covers every write to the Shard acknowledged more than the
 ///   Freshness bound before the search was sent (RS9): one it misses is a stale read;
 ///   flagged, what it misses is counted, not judged (RS10).
@@ -4222,7 +4410,14 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
     // Each incarnation's Shard: its run of flagged answers under way.
     let mut runs: HashMap<Of, (u64, Duration, Duration)> = HashMap::new();
     for s in searches {
-        let counts = figures.policies.entry(policy(&s.ask)).or_default();
+        // Those through a cut-off pair are judged as any other, counted on their own
+        // ([`SearchFigures::pair`]).
+        let general = s.client < PAIR_CLIENTS;
+        let mut ignored = (0, 0, 0);
+        let counts = match general {
+            true => figures.policies.entry(policy(&s.ask)).or_default(),
+            false => &mut ignored,
+        };
         let (hits, parts, incomplete) = match &s.found {
             Found::Answered {
                 hits,
@@ -4230,6 +4425,8 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
                 incomplete,
             } => {
                 counts.0 += 1;
+                figures.complete.0 += !*incomplete as u64;
+                figures.complete.1 += 1;
                 (hits, parts, *incomplete)
             }
             Found::Refused(_) => {
@@ -4241,12 +4438,14 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
                 continue;
             }
         };
-        if s.ask.partial {
+        if s.ask.partial && general {
             figures.left_out.0 += (SHARDS - parts.len()) as u64;
             figures.left_out.1 += SHARDS as u64;
         }
         let mut found = Vec::new();
         for part in parts {
+            figures.pinned.0 += part.pinned as u64;
+            figures.pinned.1 += 1;
             let of = (s.coll, s.epoch, part.shard);
             let writes = by_seq.get(&of);
             let all = || writes.into_iter().flat_map(|w| w.iter());
@@ -4254,15 +4453,20 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
                 let seqs = by_key.get(&(s.coll, s.epoch, key));
                 seqs.and_then(|seqs| seqs.range(seq + 1..).next().copied())
             };
-            // The write that hides the revision of `key` at `seq` from the view: the next to
-            // its key, within its Visibility generation, a delete or a put its Segments cover. A
-            // put they do not cover yet kills it only once they do, so that a key never drops
-            // out of search while its new revision is unindexed (the visibility module).
+            // The write that hides the revision of `key` at `seq` from the view: the first
+            // later one to its key within its Visibility generation that is a delete or a put its
+            // Segments cover. A put they do not cover yet kills it only once they do, so that a
+            // key never drops out of search while its new revision is unindexed; and a delete or
+            // a covered put kills the key's revision and each one whose kill waited, before it,
+            // on a put not covered (the visibility module's `supersede`).
             let killer = |key: &str, seq: u64| {
-                let next = later(key, seq)?;
-                let deletes =
-                    (writes.and_then(|w| w.get(&next))).is_some_and(|w| w.fields.is_none());
-                (next <= part.visible && (next <= part.indexed || deletes)).then_some(next)
+                let seqs = by_key.get(&(s.coll, s.epoch, key))?;
+                let within = seqs.range(seq + 1..).take_while(|l| **l <= part.visible);
+                within.copied().find(|l| {
+                    let deletes =
+                        (writes.and_then(|w| w.get(l))).is_some_and(|w| w.fields.is_none());
+                    *l <= part.indexed || deletes
+                })
             };
             let shown: Vec<&Hit> = hits.iter().filter(|h| h.shard == part.shard).collect();
             for hit in &shown {
@@ -4290,11 +4494,26 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
                 for (seq, w) in all() {
                     let shows = *seq <= part.indexed
                         && (w.fields.as_ref()).is_some_and(|f| s.ask.matches(f));
-                    let next = later(&w.key, *seq);
                     let killed = killer(&w.key, *seq).is_some();
-                    let dropped = next.is_some_and(|l| {
-                        (writes.and_then(|w| w.get(&l))).is_some_and(|w| committed_by(w, s))
-                    });
+                    // Through one pinned view, a revision is gone before its view's Visibility
+                    // generation kills it only once compaction drops its Put: deleted, or
+                    // written again by a put the Segments cover, as the PK directory says
+                    // (`thoth_engine::log::compaction`), never for a put they do not cover yet.
+                    // Fetched by DocKey through a new view, one whose next write committed before
+                    // the answer may have died since the clauses round, and is dropped.
+                    // shortcut: by DocKey, excused by any such write, as the answer reports the
+                    // clauses round's view, not the fetch's; narrow it to the writes the fetch's
+                    // view covers once an answer reports that view
+                    let gone = |l: &u64| {
+                        let w = writes.and_then(|w| w.get(l));
+                        let early = !part.pinned || *l <= part.indexed;
+                        w.is_some_and(|w| committed_by(w, s) && (early || w.fields.is_none()))
+                    };
+                    let dropped = match part.pinned {
+                        true => (by_key.get(&(s.coll, s.epoch, w.key.as_str())))
+                            .is_some_and(|seqs| seqs.range(*seq + 1..).any(gone)),
+                        false => later(&w.key, *seq).as_ref().is_some_and(gone),
+                    };
                     if shows && !killed && !dropped && !shown.iter().any(|h| h.seq == *seq) {
                         found.push(format!(
                             "its view shows {}, not among its hits",
@@ -4311,6 +4530,7 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
                 .max_by_key(|(age, _)| *age);
             if let Some((age, w)) = missed {
                 match part.flagged {
+                    _ if !general => {}
                     None => figures.missed.0.push(age),
                     Some(_) => figures.missed.1.push(age),
                 }
@@ -4323,7 +4543,7 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
                     ));
                 }
             }
-            if s.ask.stale {
+            if s.ask.stale && general {
                 figures.flagged.1 += 1;
                 match part.flagged {
                     Some(_) => {
@@ -4347,17 +4567,31 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
     (figures.runs).extend(runs.into_values().map(|(n, from, to)| (n, to - from)));
     for cut in pair_cuts {
         let Some(until) = cut.until else {
+            violations.push(format!(
+                "step {}'s cut of n{} and n{} at {:.3}s never ended: its searches are not judged",
+                cut.step,
+                cut.nodes[0],
+                cut.nodes[1],
+                cut.from.as_secs_f64()
+            ));
             continue;
         };
+        figures.pair_cuts.1 += 1;
+        let mut judged = false;
         for s in &history.searches {
             let through = cut.nodes.contains(&s.node)
                 && (s.coll, s.epoch) == cut.of
                 && s.sent >= cut.from + PAIR_STALE_AFTER
-                && s.answered <= until;
+                && s.sent < until;
             if !through {
                 continue;
             }
             let counts = figures.pair.entry(policy(&s.ask)).or_default();
+            if s.answered > until {
+                counts[4] += 1;
+                continue;
+            }
+            judged |= !matches!(s.found, Found::Failed(_));
             let part = match &s.found {
                 Found::Answered { parts, .. } => parts.iter().find(|p| p.shard == cut.shard),
                 Found::Refused(_) => {
@@ -4384,6 +4618,7 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
                 }
             }
         }
+        figures.pair_cuts.0 += judged as u64;
     }
     (violations, figures)
 }
@@ -4593,7 +4828,11 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
                 let named = format!("{name}.");
                 if !violations
                     .iter()
-                    .any(|v| v.contains(&named) && v.contains(&format!(" {key} ")))
+                    // A write names its key " k3 ", a hit "k3@" before its Shard and Seq.
+                    .any(|v| {
+                        v.contains(&named)
+                            && (v.contains(&format!(" {key} ")) || v.contains(&format!(" {key}@")))
+                    })
                 {
                     continue;
                 }
@@ -4756,6 +4995,81 @@ fn a_404_is_explained_only_by_a_delete_committed_before_it_was_answered() {
         late.len() == 1 && late[0].contains("nothing, with no delete"),
         "{late:?}"
     );
+}
+
+/// The checker's own test: a put of `k0` at Seq 10, indexed, then one at Seq 20, committed and
+/// visible but not indexed, and a search answered without `k0`. Through the routing Node's own
+/// Replica, one pinned view from the clauses to the fetch, `k0` at Seq 10 may not drop out (its
+/// new Revision unindexed, it stays visible): a violation. Fetched by DocKey through a new view,
+/// Seq 10 may have died since the clauses round: no violation. With a delete at Seq 20 instead,
+/// committed past the view's Visibility generation, compaction may have dropped Seq 10's Put
+/// from the pinned view too: no violation.
+#[test]
+fn a_revision_missing_from_a_pinned_view_is_excused_by_no_later_unindexed_put() {
+    let s = Duration::from_secs;
+    let write = |seq: u64, fields: Option<Value>| Write {
+        client: 0,
+        coll: 0,
+        epoch: 0,
+        key: "k0".into(),
+        op_id: format!("w{seq}"),
+        fields,
+        attempts: vec![Attempt {
+            node: 0,
+            sent: s(seq),
+            answered: s(seq) + ms(100),
+            outcome: Outcome::Acked { shard: 1, seq },
+        }],
+        committed: Some((1, seq)),
+        committed_at: Some(s(seq)),
+    };
+    let red = Some(json!({ "title": "red" }));
+    let judged = |pinned, then: Option<Value>| {
+        let part = Part {
+            shard: 1,
+            replica: Some("n0".into()),
+            age_ms: Some(100),
+            applied: 20,
+            indexed: 10,
+            visible: 15,
+            flagged: None,
+            pinned,
+        };
+        let search = Search {
+            client: 1,
+            coll: 0,
+            epoch: 0,
+            node: 0,
+            sent: s(21),
+            answered: s(21) + ms(50),
+            answered_wall: s(21) + ms(50),
+            ask: Ask {
+                query: Query::Text(0),
+                partial: false,
+                stale: false,
+            },
+            found: Found::Answered {
+                hits: Vec::new(),
+                parts: vec![part],
+                incomplete: false,
+            },
+        };
+        let history = History {
+            writes: vec![write(10, red.clone()), write(20, then)],
+            gets: Vec::new(),
+            searches: vec![search],
+        };
+        judge_searches(&history, &[]).0
+    };
+    let pinned = judged(true, red.clone());
+    assert!(
+        pinned.len() == 1 && pinned[0].contains("not among its hits"),
+        "{pinned:?}"
+    );
+    for (pinned, then) in [(false, red.clone()), (true, None), (false, None)] {
+        let found = judged(pinned, then.clone());
+        assert!(found.is_empty(), "{pinned} {then:?}: {found:?}");
+    }
 }
 
 /// The cluster simulation over `THOTH_CLUSTER_SIM_SEEDS` seeds (1 by default, the short run of
@@ -4923,8 +5237,30 @@ fn run_seeds(nodes: usize, seeds: &str) {
             spread(read)
         );
     }
+    // Over a sweep, the steps whose judges are the only ones on what they do did it at least once.
+    let mut unexercised = Vec::new();
+    if results.len() >= SWEEP_SEEDS {
+        let did = |kind: &str| fired.get(kind).map_or(0, |(_, did)| *did);
+        if did(INSTALLED) == 0 || installs == 0 {
+            unexercised.push("no Shard snapshot installed");
+        }
+        if did(INTERRUPTED) == 0 {
+            unexercised.push("no Shard snapshot install interrupted");
+        }
+        if searches.pair_cuts.0 == 0 {
+            unexercised.push(
+                "no search judged through a Primary Replica cut off with its Search-only Replica",
+            );
+        }
+    }
     eprintln!("{summary}");
     if let Some((_, report)) = failed.first() {
         panic!("{}\n{summary}", report.text);
     }
+    assert!(
+        unexercised.is_empty(),
+        "{} seeds, yet {}\n{summary}",
+        results.len(),
+        unexercised.join(", ")
+    );
 }

@@ -1607,8 +1607,8 @@ impl Groups {
             });
         });
         drop(replica);
-        if began.elapsed() > Duration::from_secs(5) {
-            let took = began.elapsed();
+        let took = began.elapsed();
+        if took > Duration::from_secs(5) {
             tracing::warn!(shard = %identity.label(), ?took, "a Replica's Replication group was slow to stop: its start, or what its Raft was doing, held it");
         }
         // Its state machine's task lets go of the Shard soon after the Raft stops.
