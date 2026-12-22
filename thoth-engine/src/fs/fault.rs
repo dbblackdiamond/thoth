@@ -29,11 +29,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 /// paths it names alone, from its fault check through its real op to its model update, so the
 /// model sees the operations on a path in the disk's order. One that changes entries (create,
 /// rename, remove) also claims their directories, shared with other such operations, which
-/// commute; a `sync_dir` claims its directory alone for its model update, so it sees each of
-/// them whole or not at all, as when one lock serialized every operation. An operation that
-/// completes after the power cut records its volatile effect but returns [`FsError::Crashed`]
-/// and makes nothing durable, but a namespace operation counted before the cut completes as
-/// before it, as it did under one lock. Operations racing on the same path are not supported.
+/// commute, from before its real op through its model update; a `sync_dir` claims its directory
+/// alone for its model update, after its real sync, so every such operation whose real op ran
+/// before that sync is in what the sync makes durable. That matters as `list` reads the disk: an
+/// entry listed before a `sync_dir` of its directory began is durable once that sync returns.
+/// An operation that completes after the power cut records its volatile effect but returns
+/// [`FsError::Crashed`] and makes nothing durable, but a namespace operation counted before the
+/// cut completes as before it, as it did under one lock. Operations racing on the same path are
+/// not supported.
 ///
 /// shortcut: directories count as durable as soon as `create_dir_all` returns; model their
 /// entries like files if a protocol ever depends on syncing a new directory's parent.
@@ -106,6 +109,9 @@ impl Shared {
 
     /// Waits until `dirs` can be claimed shared and `paths` alone, then claims them all at once,
     /// so two operations' claims cannot deadlock.
+    // shortcut: a `sync_dir` waiting to claim its directory alone does not hold off new shared
+    // claims of it, so creates in it one after another could keep it waiting (none seen); mark
+    // the directory wanted and have shared claimers wait on that if one ever is.
     fn claim(&self, dirs: &[&Path], paths: &[&Path]) -> Claim<'_> {
         let mut claims = self.claims();
         while dirs.iter().any(|dir| claims.get(*dir) == Some(&ALONE))
@@ -614,7 +620,8 @@ impl Fs for FaultFs {
         let _io = self.shared.io();
         self.shared.before(OpKind::SyncDir)?;
         self.inner.sync_dir(dir)?;
-        // Each create, rename and remove in `dir` lands in the model whole before this, or after.
+        // Each create, rename and remove in `dir` whose real op ran before the real sync holds
+        // `dir` shared until it is in the model: what a `list` showed then, this makes durable.
         let _dir = self.shared.claim(&[], &[dir]);
         let mut state = self.shared.state();
         state.finish(())?;

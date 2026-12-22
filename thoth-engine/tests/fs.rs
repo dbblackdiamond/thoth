@@ -1,8 +1,9 @@
 //! The filesystem seam: RealFs semantics, and every fault FaultFs can inject.
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::Duration;
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 
 fn real() -> (tempfile::TempDir, Arc<dyn Fs>) {
@@ -438,6 +439,124 @@ fn concurrent_operations_in_and_across_directories_keep_exactly_what_was_synced(
         read_all(&*recovered, &root.join("pre")),
         b"on disk before the FaultFs"
     );
+}
+
+/// RealFs, but the first `create` of `at` stops just after its real create, or with `on_open`
+/// its first `open` (the read a FaultFs import makes) just before it, until released. Once only:
+/// `recover` creates the path again.
+struct Pausing {
+    at: PathBuf,
+    on_open: bool,
+    paused: Barrier,
+    release: Barrier,
+    fired: AtomicBool,
+}
+
+impl Pausing {
+    fn new(at: PathBuf, on_open: bool) -> Arc<Self> {
+        Arc::new(Self {
+            at,
+            on_open,
+            paused: Barrier::new(2),
+            release: Barrier::new(2),
+            fired: AtomicBool::new(false),
+        })
+    }
+
+    fn pause(&self, path: &Path) {
+        if path == self.at && !self.fired.swap(true, Ordering::SeqCst) {
+            self.paused.wait();
+            self.release.wait();
+        }
+    }
+}
+
+impl Fs for Pausing {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        let file = RealFs.create(path)?;
+        if !self.on_open {
+            self.pause(path);
+        }
+        Ok(file)
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        if self.on_open {
+            self.pause(path);
+        }
+        RealFs.open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        RealFs.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        RealFs.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        RealFs.sync_dir(dir)
+    }
+}
+
+/// An entry a `list` showed before a `sync_dir` of its directory began is durable once the sync
+/// returns, though the create that made it had not reached the model yet: the sync waits for it
+/// (thoth-ng-5eyq.42).
+#[test]
+fn an_entry_listed_before_a_dir_sync_began_is_durable_once_it_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let x = dir.path().join("x");
+    let inner = Pausing::new(x.clone(), false);
+    let fault = FaultFs::new(inner.clone());
+    std::thread::scope(|s| {
+        let creating = s.spawn(|| fault.create(&x).map(drop));
+        inner.paused.wait();
+        assert!(fault.list(dir.path()).unwrap().contains(&"x".to_owned()));
+        let syncing = s.spawn(|| fault.sync_dir(dir.path()));
+        // Time for the sync to reach its model update, were it not held back.
+        std::thread::sleep(Duration::from_millis(200));
+        inner.release.wait();
+        creating.join().unwrap().unwrap();
+        syncing.join().unwrap().unwrap();
+    });
+    let recovered = fault.recover();
+    assert!(recovered
+        .list(dir.path())
+        .unwrap()
+        .contains(&"x".to_owned()));
+}
+
+/// Two opens of a path the model has never seen bring it in once: the first claims the path
+/// through its import, so the other finds its inode, and bytes synced through either handle
+/// survive a power cut (thoth-ng-5eyq.42).
+#[test]
+fn two_opens_of_a_path_never_seen_share_one_inode() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("p");
+    RealFs.create(&p).unwrap().append(b"before ").unwrap();
+    let inner = Pausing::new(p.clone(), true);
+    let fault = FaultFs::new(inner.clone());
+    let mut later = std::thread::scope(|s| {
+        // Stopped in its import's read, before it adds an inode for `p`.
+        let earlier = s.spawn(|| fault.open_append(&p).map(drop));
+        inner.paused.wait();
+        let later = s.spawn(|| fault.open_append(&p));
+        // Time for this open to import `p` and look up its inode, were it not held back.
+        std::thread::sleep(Duration::from_millis(200));
+        inner.release.wait();
+        earlier.join().unwrap().unwrap();
+        later.join().unwrap().unwrap()
+    });
+    later.append(b"after").unwrap();
+    later.sync_data().unwrap();
+    let recovered = fault.recover();
+    assert_eq!(read_all(&*recovered, &p), b"before after");
 }
 
 #[test]
