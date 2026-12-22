@@ -53,7 +53,6 @@ use thoth_format::EntryId;
 use thoth_replication::freshness::{BootClock, ProbeId, Stale};
 use thoth_replication::group::{
     self, Budget, GetError, HandOverError, NodeId, Options, Published, Replica, Types, WriteError,
-    QUORUM_LOST_AFTER,
 };
 use thoth_replication::snapshot::{self, Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
@@ -120,7 +119,7 @@ pub(crate) enum ProbeAnswer {
 
 /// `replica`'s answer to probe `id` (`Replica::confirm`).
 async fn confirmed(replica: &Replica, id: ProbeId) -> ProbeAnswer {
-    match replica.confirm(PROBE_WITHIN).await {
+    match replica.confirm(probe_within(replica)).await {
         Ok(at) => ProbeAnswer::Confirmed {
             id,
             term: at.primary_term,
@@ -624,8 +623,12 @@ fn labels(identity: ShardIdentity) -> [(&'static str, String); 2] {
     [("collection", collection), ("shard", identity.label())]
 }
 
-/// How long a probe waits for its Read barrier on the Primary Replica.
-const PROBE_WITHIN: Duration = GET_WITHIN;
+/// How long a probe waits for its Read barrier on `replica`, its Primary Replica: a get's wait,
+/// [`GET_WITHIN`], or two heartbeat intervals if longer, as the probe rides the next heartbeat
+/// (`server.replication_heartbeat`, [`Groups::beating`]).
+fn probe_within(replica: &Replica) -> Duration {
+    GET_WITHIN.max(Duration::from_millis(2 * replica.raft().config().heartbeat_interval))
+}
 
 /// Asks Shard `network.shard`'s Primary Replica for a Confirmation for `replica`, this Node's
 /// Replica of it, every `rule.interval` until the Replica stops (design section 6, step 1): the
@@ -668,14 +671,17 @@ async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
                 m.id,
             )
         };
+        let Some(waits) = replica.upgrade().map(|r| probe_within(&r)) else {
+            return;
+        };
         let position = match primary {
             Some(primary) if primary == own => match replica.upgrade() {
-                Some(replica) => replica.confirm(PROBE_WITHIN).await.ok(),
+                Some(replica) => replica.confirm(waits).await.ok(),
                 None => return,
             },
             Some(primary) => {
                 let asked = GroupMessage::Probe { id };
-                let within = PROBE_WITHIN + Duration::from_millis(500);
+                let within = waits + Duration::from_millis(500);
                 match network.to(primary).call_within(asked, within).await {
                     Ok(ProbeAnswer::Confirmed {
                         id: echoed,
@@ -885,6 +891,33 @@ const LEADING_WAIT: Duration = Duration::from_secs(1);
 /// is refused for the routing Node to try another Data Replica ([`Replica::get`]).
 pub(crate) const GET_WITHIN: Duration = Duration::from_secs(2);
 
+/// `config` with a heartbeat every `heartbeat`, and an election timeout of three to four times
+/// it, as [`group::config`]'s 3 to 4 s at its 1 s heartbeat. openraft's leader lease, its longest
+/// election timeout, follows; so do the step-down margin ([`quorum_lost_after`]) and a probe's
+/// wait ([`probe_within`]). Pre-Vote and the rest stay as they are.
+///
+/// shortcut: a measurement setting, the 1 s heartbeat tried first (owner, 2026-12-16) and raised
+/// only if the idle CPU of many groups asks for it; settle it, and the waits that stay fixed,
+/// once thoth-ng-5eyq.15 has measured 1, 2 and 5 s.
+fn beat(config: &openraft::Config, heartbeat: Duration) -> Arc<openraft::Config> {
+    let ms = heartbeat.as_millis() as u64;
+    let config = openraft::Config {
+        heartbeat_interval: ms,
+        election_timeout_min: 3 * ms,
+        election_timeout_max: 4 * ms,
+        ..config.clone()
+    };
+    Arc::new(config.validate().expect("a valid heartbeat"))
+}
+
+/// How long a Primary Replica of a group configured `config` goes without an answer from a
+/// majority before it steps down: three times its longest election timeout,
+/// [`group::QUORUM_LOST_AFTER`] at the 1 s heartbeat (replication design section 11, "Losing a
+/// quorum").
+fn quorum_lost_after(config: &openraft::Config) -> Duration {
+    Duration::from_millis(3 * config.election_timeout_max)
+}
+
 impl Groups {
     /// The groups of the Node `node`, reaching the others through `transport` at the addresses
     /// its Catalog `catalog` records, their files through `fs`, their ingest budget and Op id
@@ -944,6 +977,14 @@ impl Groups {
             config.max_in_snapshot_log_to_keep = keep;
             self.raft = Arc::new(config.validate().expect("a valid retention"));
         }
+        self
+    }
+
+    /// Its groups send a heartbeat every `heartbeat` (`server.replication_heartbeat`), their
+    /// election timeout three to four times it, where `group::config` beats every second with a
+    /// timeout of 3 to 4 s: the same configuration at 1 s ([`beat`]).
+    pub(crate) fn beating(mut self, heartbeat: Duration) -> Self {
+        self.raft = beat(&self.raft, heartbeat);
         self
     }
 
@@ -1059,7 +1100,7 @@ impl Groups {
                 let initialized = raft.initialize(voters).await;
                 initialized.map_err(|e| format!("initializing its group: {e}"))?;
             }
-            tokio::spawn(replica.step_down(QUORUM_LOST_AFTER));
+            tokio::spawn(replica.step_down(quorum_lost_after(raft.config())));
             tokio::spawn(keep_membership(raft.clone(), identity, kept));
             Ok::<_, String>(replica)
         };
@@ -2152,6 +2193,27 @@ pub(crate) fn get_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `server.replication_heartbeat` at its default, 1 s, builds `group::config` as it is, and
+    /// the step-down margin stays 12 s; at 5 s, the election timeout, the margin and the lease
+    /// follow, and Pre-Vote stays on.
+    #[test]
+    fn the_default_heartbeat_builds_the_groups_configuration_unchanged() {
+        let default = crate::config::ServerConfig::default().replication_heartbeat;
+        let beaten = beat(&group::config(), default);
+        assert_eq!(format!("{beaten:?}"), format!("{:?}", group::config()));
+        assert_eq!(quorum_lost_after(&beaten), group::QUORUM_LOST_AFTER);
+        let five = beat(&group::config(), Duration::from_secs(5));
+        let timings = (
+            five.heartbeat_interval,
+            five.election_timeout_min,
+            five.election_timeout_max,
+        );
+        assert_eq!(timings, (5_000, 15_000, 20_000));
+        assert_eq!(quorum_lost_after(&five), Duration::from_secs(60));
+        assert_eq!(five.enable_pre_vote, Some(true));
+        assert_eq!(five.max_payload_entries, group::config().max_payload_entries);
+    }
 
     /// A step that keeps failing waits twice as long after each failure, up to [`RETRY_CAP`],
     /// and is warned of at its first failure only, within [`WARN_EVERY`]; it is due again only

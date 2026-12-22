@@ -685,6 +685,7 @@ impl Coordinator {
             &config.engine,
             Arc::clone(&not_open),
         );
+        let groups = groups.beating(config.server.replication_heartbeat);
         let groups = groups.retaining(config.server.replication_retention);
         let groups = groups.chunked(config.server.snapshot_chunk_bytes);
         let groups = Arc::new(groups.fresh_by(FreshnessRule::of(&config.server)));

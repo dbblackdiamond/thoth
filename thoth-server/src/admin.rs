@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use humantime_serde::re::humantime::format_rfc3339_seconds;
+use openraft::async_runtime::WatchReceiver;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -56,12 +57,41 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .with_state(started)
 }
 
+/// This Node's Replicas of replicated Shards, counted at each scrape.
+const REPLICAS: &str = "thoth_replication_replicas";
+/// Of them, those that are their Replication group's Primary Replica.
+const PRIMARY_REPLICAS: &str = "thoth_replication_primary_replicas";
+/// Their Primary terms, summed: it rises by one for each term a Replica here enters, so its rise
+/// over a while counts the elections its groups held (thoth-ng-5eyq.15).
+const TERMS: &str = "thoth_replication_terms";
+/// The index of the last entry each applied, summed.
+const APPLIED_ENTRIES: &str = "thoth_replication_applied_entries";
+/// The index each one's Replication WAL is purged through, summed.
+const PURGED_ENTRIES: &str = "thoth_replication_purged_entries";
+
 /// Every series in the Prometheus text format. The voters down are counted at each scrape:
-/// liveness is in the Leader's memory only.
+/// liveness is in the Leader's memory only; so are this Node's Replicas, from their groups'
+/// metrics.
 fn metrics(telemetry: &Telemetry, started: &Started) -> impl IntoResponse {
     if let Some(c) = started.get() {
         let down = c.voters_down() as f64;
-        telemetry.in_scope(|| ::metrics::gauge!(VOTERS_DOWN).set(down));
+        let replicas = c.groups().running_replicas();
+        let (mut primary, mut terms, mut applied, mut purged) = (0, 0, 0, 0);
+        for (_, replica) in &replicas {
+            let m = replica.raft().metrics().borrow_watched().clone();
+            primary += u64::from(m.current_leader == Some(m.id));
+            terms += m.current_term;
+            applied += m.last_applied.map_or(0, |l| l.index);
+            purged += m.purged.map_or(0, |l| l.index);
+        }
+        telemetry.in_scope(|| {
+            ::metrics::gauge!(VOTERS_DOWN).set(down);
+            ::metrics::gauge!(REPLICAS).set(replicas.len() as f64);
+            ::metrics::gauge!(PRIMARY_REPLICAS).set(primary as f64);
+            ::metrics::gauge!(TERMS).set(terms as f64);
+            ::metrics::gauge!(APPLIED_ENTRIES).set(applied as f64);
+            ::metrics::gauge!(PURGED_ENTRIES).set(purged as f64);
+        });
     }
     let text = telemetry.snapshot().prometheus();
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], text)

@@ -32,6 +32,7 @@
 //!   search_freshness_bound: 30s   # a replicated Shard's Replica answers a search only under a
 //!   search_probe_interval: 1s     # Confirmation asked for within the bound, less the margin
 //!   search_clock_margin: 100ms
+//!   replication_heartbeat: 1s     # measurement setting: the Replication groups' heartbeat
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -137,6 +138,16 @@ pub struct ServerConfig {
     /// on may run slow over the bound.
     #[serde(with = "humantime_serde")]
     pub search_clock_margin: Duration,
+    /// A measurement setting: the heartbeat interval of every Shard's Replication group, its
+    /// election timeout three to four times it, and with it openraft's leader lease, the
+    /// step-down margin (three longest election timeouts) and a probe's wait (two heartbeats, at
+    /// least 2 s). The Catalog's own Raft keeps its settings; Pre-Vote stays on. 1 s, the
+    /// heartbeat tried first (owner, 2026-12-16, from spike thoth-ng-5eyq.20), raised only if the
+    /// idle CPU of many groups asks for it: thoth-ng-5eyq.15 measures 1, 2 and 5 s. Not raised
+    /// with it: a get's Read barrier wait (2 s), a search's lease wait (1 s), a planned stop's
+    /// hand-over waits (2 s each, 5 s in all) and `search_probe_interval`.
+    #[serde(with = "humantime_serde")]
+    pub replication_heartbeat: Duration,
     /// Tests only, never read from the file: the clock this Node ages its Confirmations on runs
     /// this far ahead, so the Nodes of one process read clocks hours apart.
     #[doc(hidden)]
@@ -230,6 +241,7 @@ impl Default for ServerConfig {
             // shortcut: provisional default, a clock slewed at NTP's most (0.05 %) loses 15 ms over
             // the 30 s bound, rounded up; thoth-ng-5eyq.15 measures the cost
             search_clock_margin: Duration::from_millis(100),
+            replication_heartbeat: Duration::from_secs(1),
             freshness_clock_offset: Duration::ZERO,
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
@@ -307,6 +319,14 @@ impl Config {
             return Err(invalid(
                 "server.search_probe_interval",
                 "must be greater than zero",
+            ));
+        }
+        // openraft takes whole milliseconds, its election timeout above the heartbeat.
+        let heartbeats = Duration::from_millis(1)..=Duration::from_secs(60);
+        if !heartbeats.contains(&s.replication_heartbeat) {
+            return Err(invalid(
+                "server.replication_heartbeat",
+                "must be 1ms to 60s",
             ));
         }
         // Otherwise a Confirmation expires before the next is asked for.
@@ -404,6 +424,7 @@ mod tests {
         assert_eq!(c.server.search_freshness_bound, Duration::from_secs(30));
         assert_eq!(c.server.search_probe_interval, Duration::from_secs(1));
         assert_eq!(c.server.search_clock_margin, Duration::from_millis(100));
+        assert_eq!(c.server.replication_heartbeat, Duration::from_secs(1));
         assert_eq!(c.engine, EngineConfig::default());
     }
 
@@ -472,6 +493,8 @@ mod tests {
             "server:\n  data_dir: d\n  raise_cluster_level: never\n",
             "server:\n  data_dir: d\n  raise_cluster_level: Manual\n",
             "server:\n  data_dir: d\n  search_probe_interval: 0s\n",
+            "server:\n  data_dir: d\n  replication_heartbeat: 0s\n",
+            "server:\n  data_dir: d\n  replication_heartbeat: 61s\n",
             // A Confirmation would expire before the next is asked for.
             "server:\n  data_dir: d\n  search_freshness_bound: 1s\n",
             "server:\n  data_dir: d\n  search_freshness_bound: 2s\n  search_clock_margin: 1s\n",
