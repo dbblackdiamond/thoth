@@ -85,8 +85,11 @@
 //! among the Engines' syncs as they come, not repeatably. Cut there once the Engine's writer runs
 //! on a tick the simulation drives (thoth-ng-5eyq.26).
 //!
-//! shortcut: a Shard here has no indexes (no Deriver runs): they are built from the Canonical log
-//! alone, which is checked; check them once searches join the simulation (thoth-ng-5eyq.14).
+//! A Shard here has no indexes (no Deriver runs): they are built from the Canonical log alone,
+//! which is checked. The cluster simulation judges them: its searches, through random Nodes and
+//! from every Replica of a Shard, its Search-only Replica's too, each hit against the writes and
+//! each unflagged answer against the Freshness bound, and at its end every Replica's view against
+//! the writes (thoth-ng-5eyq.14).
 mod common;
 mod harness;
 
@@ -852,14 +855,15 @@ impl Sim {
     }
 
     /// Holds a Replica's Engine syncs for a few ms of real time: its writer stalls. On one
-    /// thread, a state machine waiting for it blocks every Replica, in no virtual time.
-    ///
-    /// shortcut: a stall costs real time only, so no election, Backpressure answer or client
-    /// timeout comes of it: it checks that a slow Engine neither deadlocks the run nor changes
-    /// its schedule, nothing more (a slow Engine in virtual time is the threaded tests' of
-    /// `tests/group.rs`, Budget and answers); a Replica lagging behind a slow Engine under random
-    /// failures needs a threaded variant, whose schedule repeats only usually: add it with the
-    /// simulation's next failures (thoth-ng-5eyq.14).
+    /// thread, a state machine waiting for it blocks every Replica, in no virtual time: a stall
+    /// costs real time only, so no election, Backpressure answer or client timeout comes of it.
+    /// It checks that a slow Engine neither deadlocks the run nor changes its schedule, nothing
+    /// more. A slow Engine in virtual time is the threaded tests' of `tests/group.rs`, Budget and
+    /// answers; a Replica lagging behind a slow Engine under random failures is the cluster
+    /// simulation's (`thoth-server/tests/cluster_simulation.rs`): its stalls hold the Engine of a
+    /// Shard's Primary Replica or of its Search-only Replica for 1 to 10 s on the Nodes' own
+    /// runtimes, where time moves, and searches judge what they answer meanwhile
+    /// (thoth-ng-5eyq.14).
     fn stall(&mut self) {
         let id = self.pick(&self.running());
         let ms = 1 + self.draw(20);
