@@ -3,13 +3,17 @@
 # directory W. bash 3.2 (macOS) and 5 (Linux).
 #   cluster.sh W start N        N Nodes, each in W/nodeI with its own data dir and ports: API
 #                               on loopback at PORT+10(I-1), admin +1, cluster listener +2.
-#                               N=1: one Node with no cluster key, alone, as on `main`; N>1:
-#                               Node 1 starts the cluster and the others join it. Prints nothing.
+#                               N=1: one Node with no cluster key, alone (this checkout's binary
+#                               serving a Collection of one copy); N>1: Node 1 starts the cluster
+#                               and the others join it. W is made afresh, with a .repl-measures
+#                               marker; an existing W without it is refused. Prints nothing.
 #   cluster.sh W restart I      Node I again, on its config and data, once ready
-#   cluster.sh W kill I         SIGKILL to Node I (a crash), once it is gone
+#   cluster.sh W kill I...      SIGKILL to those Nodes together (a crash), returning once gone
 #   cluster.sh W term I         SIGTERM to Node I (a planned stop: it hands its Primary
 #                               Replicas over), once it is gone (60 s, then SIGKILL)
 #   cluster.sh W pause I        SIGSTOP to Node I (a hung Node); resume I: SIGCONT
+#                               kill, term, pause and resume print the Unix time (seconds, to
+#                               the ms) just before the first signal is sent: when it happened
 #   cluster.sh W create NAME SHARDS DATA_REPLICAS [SEARCH_REPLICAS]
 #                               the Collection NAME (fields text, cohort and an `embedding` of
 #                               DIMS dims, as the api workload declares them), sent until
@@ -17,15 +21,18 @@
 #                               Shard's group has a Primary Replica)
 #   cluster.sh W drop NAME      drops it, and waits until it is gone (404)
 #   cluster.sh W roles NAME     one line per Node of Shard 0 of NAME: I, its id, `primary`,
-#                               `data` or `search-only` (`one` for a Shard of one Replica)
-#   cluster.sh W primary NAME   the I of Shard 0's Primary Replica (Collections of one Shard)
+#                               `data` or `search-only` (`one` for a Shard of one Replica). A
+#                               Collection of one Shard: the Primary Replica is the Node whose
+#                               /metrics counts one; asked of any Node that answers, until
+#                               exactly one Node does (60 s), else it fails
+#   cluster.sh W primary NAME   the I of Shard 0's Primary Replica, as roles finds it
 #   cluster.sh W url I...       the API URLs of those Nodes, comma-separated (all: every Node)
 #   cluster.sh W admin I        Node I's admin URL
 #   cluster.sh W id I           Node I's id
 #   cluster.sh W pid I          Node I's PID, if it runs; pids: each Node's, `I PID` per line
 #   cluster.sh W key            the management key file's path
 #   cluster.sh W stop           SIGTERM to every Node started (60 s, then SIGKILL); data kept
-#   cluster.sh W clean          stop, then remove W
+#   cluster.sh W clean          stop, then remove W, only if it holds the .repl-measures marker
 # Env: BIN (thoth-server; default target/release/thoth-server of this checkout), PORT (18080),
 # DIMS (the `embedding` field of `create`, 1024), SERVER_YAML and ENGINE_YAML (lines added
 # under `server:` and `engine:` of every Node's config, e.g. SERVER_YAML='replication_heartbeat:
@@ -113,7 +120,7 @@ run() {
 ready() {
   local d=$W/node$1
   for _ in $(seq 1200); do
-    curl -sf "$(admin_url "$1")/readyz" > /dev/null && return 0
+    curl -sf --max-time 2 "$(admin_url "$1")/readyz" > /dev/null && return 0
     [ -n "$(alive "$d")" ] || { echo "node$1 stopped:" >&2; tail -5 "$d/server.log" >&2; exit 1; }
     sleep 0.5
   done
@@ -121,51 +128,82 @@ ready() {
   exit 1
 }
 
-# Signals Node $1 with $2, then waits up to $3 half-seconds for it to be gone.
+now() { python3 -I -c 'import time; print("%.3f" % time.time())'; }
+
+# Signals Nodes $3... with $1, printing the time just before, then waits up to $2 half-seconds
+# for each to be gone; fails if one is still there. $2 = 0: no wait.
 signal() {
-  local pid
-  pid=$(alive "$W/node$1") || { echo "node$1 does not run" >&2; return 1; }
-  kill "-$2" "$pid"
-  for _ in $(seq "$3"); do
-    alive "$W/node$1" > /dev/null || return 0
-    sleep 0.5
+  local sig=$1 wait=$2 i pids=""
+  shift 2
+  for i in "$@"; do pids="$pids $(alive "$W/node$i")" || { echo "node$i does not run" >&2; return 1; }; done
+  now
+  # shellcheck disable=SC2086
+  kill "-$sig" $pids
+  [ "$wait" != 0 ] || return 0
+  for i in "$@"; do
+    for _ in $(seq "$wait"); do
+      alive "$W/node$i" > /dev/null || continue 2
+      sleep 0.5
+    done
+    return 1
   done
-  return 1
 }
 
 # curl with the management key: method $1, URL $2, optional body $3. Prints the body, then the
-# status on its own last line.
+# status on its own last line (000: no answer within 40 s, past a request's 30 s deadline).
 call() {
-  curl -s -w '\n%{http_code}' -X "$1" "$2" -H "Authorization: Bearer $(cat "$W/management.keys")" \
-    -H 'content-type: application/json' ${3:+-d "$3"}
+  curl -s --max-time 40 -w '\n%{http_code}' -X "$1" "$2" -H "Authorization: Bearer $(cat "$W/management.keys")" \
+    -H 'content-type: application/json' ${3:+-d "$3"} || true
 }
 
 # Reads JSON on stdin and prints what the Python expression $1 makes of it (`j` is the value).
 json() { python3 -I -c "import json, sys; j = json.load(sys.stdin); $1"; }
 
-collections() { echo "$(api_url 1)/v1/tenants/default/collections"; }
+# The I of the first Node that runs and answers ready within 2 s (a killed or SIGSTOPped Node
+# does not), so no command depends on Node 1.
+up() {
+  local d
+  for d in $(nodes); do
+    alive "$d" > /dev/null && curl -sf --max-time 2 "$(admin_url "${d##*node}")/readyz" > /dev/null &&
+      { echo "${d##*node}"; return 0; }
+  done
+  echo "no Node of $W answers" >&2
+  return 1
+}
+
+collections() { local i; i=$(up) || return 1; echo "$(api_url "$i")/v1/tenants/default/collections"; }
+
+# Refuses to delete W unless cluster.sh made it.
+owned() {
+  [ -e "$W/.repl-measures" ] || { echo "$W has no .repl-measures marker: not made by cluster.sh start, not deleted" >&2; exit 1; }
+}
 
 case "$cmd" in
 start)
   N=$1
   [ -z "$(for d in $(nodes); do alive "$d"; done)" ] || { echo "Nodes of $W still run: stop them first" >&2; exit 1; }
   [ -x "$BIN" ] || { echo "no thoth-server at $BIN: build it (cargo build --release) or set BIN" >&2; exit 2; }
+  # Another listener on these ports, HTTP or not, would take this one's place.
+  ports=""
+  for i in $(seq "$N"); do ports="$ports $(api_port "$i") $(($(api_port "$i") + 1)) $(($(api_port "$i") + 2))"; done
+  # shellcheck disable=SC2086
+  python3 -I -c '
+import socket, sys
+for p in sys.argv[1:]:
+    try:
+        socket.create_connection(("127.0.0.1", int(p)), timeout=0.5).close()
+    except OSError:
+        continue
+    sys.exit("port %s is in use: stop what listens there, or set PORT" % p)' $ports
+  if [ -e "$W" ] && [ -n "$(ls -A "$W")" ]; then owned; fi
   rm -rf "${W:?}"
   mkdir -p "$W"
+  : > "$W/.repl-measures"
   (umask 077
     od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$W/management.keys"
     od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$W/cluster.key")
   : > "$W/document.keys"
-  for i in $(seq "$N"); do
-    mkdir -p "$W/node$i"
-    # Another server on these ports would answer for this one.
-    for port in $(api_port "$i") $(($(api_port "$i") + 1)) $(($(api_port "$i") + 2)); do
-      if curl -s --max-time 1 "http://127.0.0.1:$port/" > /dev/null; then
-        echo "port $port is in use: stop what listens there, or set PORT" >&2
-        exit 1
-      fi
-    done
-  done
+  for i in $(seq "$N"); do mkdir -p "$W/node$i"; done
   for i in $(seq "$N"); do launch "$i"; done
   for i in $(seq "$N"); do ready "$i"; done
   [ "$N" -gt 1 ] || exit 0
@@ -175,7 +213,7 @@ start)
     [ "$(echo "$out" | tail -1)" = 200 ] || { echo "node$i: join answered: $out" >&2; exit 1; }
   done
   for _ in $(seq 240); do
-    listed=$(curl -s "$(admin_url 1)/cluster/nodes" | json 'print(len(j["nodes"]))' 2> /dev/null || echo 0)
+    listed=$(curl -s --max-time 2 "$(admin_url 1)/cluster/nodes" | json 'print(len(j["nodes"]))' 2> /dev/null || echo 0)
     [ "$listed" -eq "$N" ] && exit 0
     sleep 0.5
   done
@@ -187,10 +225,10 @@ restart)
   run "$1"
   ready "$1"
   ;;
-kill) signal "$1" KILL 20 ;;
-term) signal "$1" TERM 120 || signal "$1" KILL 20 ;;
-pause) kill -STOP "$(alive "$W/node$1")" ;;
-resume) kill -CONT "$(alive "$W/node$1")" ;;
+kill) signal KILL 20 "$@" ;;
+term) signal TERM 120 "$1" || signal KILL 20 "$1" > /dev/null ;;
+pause) signal STOP 0 "$1" ;;
+resume) signal CONT 0 "$1" ;;
 create)
   name=$1 shards=$2 dr=$3 sr=${4:-}
   body="{\"name\":\"$name\",\"shards\":$shards,\"fields\":{\"text\":{\"text\":{}},\"cohort\":{\"filter\":true},\"embedding\":{\"vector\":{\"dims\":$DIMS,\"metric\":\"inner_product\"}}}"
@@ -219,30 +257,48 @@ drop)
   echo "$1 still listed 300 s after its drop" >&2
   exit 1
   ;;
-id) curl -sf "$(admin_url 1)/cluster/nodes" | json "
+id) curl -sf --max-time 5 "$(admin_url "$(up)")/cluster/nodes" | json "
 port = '$(api_port "$1")'
 print([n['id'] for n in j['nodes'] if (n['api'] or '').endswith(':' + port)][0])" ;;
 roles | primary)
-  placement=$(curl -sf "$(admin_url 1)/cluster/placement")
-  for d in $(nodes); do
-    i=${d##*node}
-    id=$("$0" "$W" id "$i" 2> /dev/null || echo -)
-    primary=0
-    if alive "$d" > /dev/null; then
-      primary=$(curl -s --max-time 5 "$(admin_url "$i")/metrics" | awk '$1 == "thoth_replication_primary_replicas" { print $2 }')
+  name=$1 out="" primaries=0
+  for _ in $(seq 30); do
+    i=$(up) || exit 1
+    a=$(admin_url "$i")
+    # Per Node: its API port, id and role in Shard 0 of NAME, from the placement and node list.
+    if listing=$( (curl -sf --max-time 5 "$a/cluster/placement" && curl -sf --max-time 5 "$a/cluster/nodes") |
+      python3 -I -c '
+import json, sys
+text, decode = sys.stdin.read(), json.JSONDecoder().raw_decode
+placement, end = decode(text)
+listed, _ = decode(text[end:].lstrip())
+s = [c for c in placement["collections"] if c["name"] == sys.argv[1]][0]["shards"][0]
+data, searchers = s.get("data_replicas", []), s.get("search_only_replicas", {})
+for n in listed["nodes"]:
+    i = n["id"]
+    role = "data" if i in data else "search-only" if i in searchers else "one" if i in s["placement"] else "none"
+    print((n["api"] or "-").rsplit(":", 1)[-1], i, role)' "$name"); then
+      out="" primaries=0
+      for d in $(nodes); do
+        i=${d##*node}
+        set -- $(echo "$listing" | awk -v p="$(api_port "$i")" '$1 == p { print $2, $3 }') - none
+        id=$1 role=$2 primary=0
+        if alive "$d" > /dev/null; then
+          primary=$(curl -s --max-time 2 "$(admin_url "$i")/metrics" | awk '$1 == "thoth_replication_primary_replicas" { print $2 + 0 }')
+        fi
+        if [ "$role" = data ] && [ "${primary:-0}" != 0 ]; then role=primary primaries=$((primaries + 1)); fi
+        out="$out$i $id $role
+"
+      done
+      [ "$primaries" -ne 1 ] || break
     fi
-    role=$(echo "$placement" | json "
-c = [c for c in j['collections'] if c['name'] == '$1'][0]
-s = c['shards'][0]
-data, searchers = s.get('data_replicas', []), s.get('search_only_replicas', {})
-role = 'data' if '$id' in data else 'search-only' if '$id' in searchers else 'one' if '$id' in s['placement'] else 'none'
-print(role)")
-    [ "$role" = data ] && [ "${primary:-0}" != 0 ] && role=primary
-    case $cmd in
-    roles) echo "$i $id $role" ;;
-    primary) [ "$role" != primary ] || echo "$i" ;;
-    esac
+    sleep 2
   done
+  [ "$primaries" -eq 1 ] || { echo "Shard 0 of $name: $primaries Nodes report a Primary Replica, not 1, for 60 s (roles needs a Collection of one Shard)" >&2; exit 1; }
+  case $cmd in
+  roles) printf '%s' "$out" ;;
+  primary) printf '%s' "$out" | awk '$3 == "primary" { print $1 }' ;;
+  esac
   ;;
 url)
   [ "$1" = all ] && set -- $(nodes | sed 's/.*node//')
@@ -261,7 +317,7 @@ stop | clean)
   for d in $(nodes); do
     pid=$(alive "$d") && { echo "${d##*/}: no exit 60 s after SIGTERM, SIGKILL" >&2; kill -KILL "$pid"; }
   done
-  [ "$cmd" = stop ] || rm -rf "${W:?}"
+  if [ "$cmd" = clean ] && [ -e "$W" ]; then owned; rm -rf "${W:?}"; fi
   ;;
 *) echo "unknown command $cmd" >&2; exit 2 ;;
 esac

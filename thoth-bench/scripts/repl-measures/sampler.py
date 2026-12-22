@@ -3,25 +3,38 @@
 on OUT, until SIGTERM or SIGINT, or for --duration seconds.
 
 Each tick reads each Node's PID from W/nodeI/pid again, so a restarted Node is followed (a PID
-that is no longer a thoth-server reads as down). Per Node, key "n" -> "I":
+that is no longer a thoth-server reads as down). The tick's "t" is when /proc was read, every
+Node's first, before any /metrics scrape, so a hung Node delays no reading. Per Node, key "n" ->
+"I":
 - pid; from /proc (Linux): cpu_s (user + system), rss_kb, anon_kb (RssAnon), threads, ctx
   (voluntary + involuntary context switches summed over its threads), read_bytes and write_bytes
-  (/proc/PID/io: bytes it caused to be read from and written to storage), fds. On macOS only
-  cpu_s and rss_kb, from ps; the rest null.
-- every --metrics-every seconds, from its admin listener's /metrics: replicas, primary, terms
-  (summed over its Replicas: their Primary terms, so a rise counts elections its Replicas saw),
-  applied, purged (summed applied and purged Replication WAL entries), refused (searches its
-  Replicas refused as not fresh), age_min and age_max (the finite Confirmation age gauges, in
-  seconds: each set as a probe completes, so about a probe's latency), age_inf (its Replicas
-  holding no Confirmation), lag_applied, lag_indexed, lag_visible (summed lag gauges). A Node
-  not answering within a second has no "m".
-- with --du: du (bytes allocated under W/nodeI).
+  (/proc/PID/io: bytes the process dirtied for storage, counted when dirtied: page-cache data
+  later dropped, as a purged Replication WAL segment's, counts; the filesystem's journal does
+  not), fds. On macOS only cpu_s and rss_kb, from ps; the rest null.
+- every --metrics-every seconds, from its admin listener's /metrics, with "t" when scraped:
+  replicas, primary, terms (summed over its Replicas: each one's current term, so one election
+  in a group raises every Replica's by one), applied, purged (summed applied and purged
+  Replication WAL entries), refused (searches its Replicas refused as not fresh), age_min and
+  age_max (the finite Confirmation age gauges, in seconds: each set after a probe to the age of
+  the youngest Confirmation held, so about a probe's latency while probes succeed, growing while
+  they fail), age_inf (its Replicas holding no Confirmation), lag_applied, lag_indexed,
+  lag_visible (summed lag gauges). A Node not answering within 0.5 s has no "m".
+- with --du: du (bytes allocated under W/nodeI), on the first tick and the last only (a walk of
+  every file each tick would perturb the host).
 Host: lo = [tx_bytes, tx_packets] of the loopback (Linux /sys, null elsewhere: every Node talks
 over loopback, so this is the cluster's traffic and the clients', the host's other loopback
-users included), fs_used (bytes used on W's filesystem).
+users included), fs_used (bytes used on W's filesystem), dw (bytes written to W's block device,
+/sys/dev/block/MAJ:MIN/stat sectors written x 512: every process's, the journal included; null
+elsewhere).
+
+--staged DIR: instead, each --interval (0.2 s) one line {"t", "fs_used", "staged": bytes
+allocated under DIR/collections/*/*.snapshot.staged*, "paths": how many}: the Shard snapshots a
+Node stages, cheap to walk.
 
 Usage: sampler.py W OUT [--interval 1] [--duration S] [--metrics-every S, 0 never] [--du]
+       sampler.py --staged DIR OUT [--interval 0.2]
        sampler.py --self-check"""
+import glob
 import json
 import os
 import re
@@ -55,6 +68,11 @@ def parse_status(text):
 
 def parse_io(text):
     return {k: int(v) for k, v in (line.split(": ") for line in text.splitlines() if ": " in line)}
+
+
+def parse_blockstat(text):
+    """Bytes written from /sys/block/*/stat: its 7th field, sectors written, of 512 bytes."""
+    return int(text.split()[6]) * 512
 
 
 def parse_metrics(text):
@@ -139,6 +157,11 @@ def proc_sample(pid):
 
 
 def du(path):
+    if not os.path.isdir(path):
+        try:
+            return os.lstat(path).st_blocks * 512
+        except OSError:
+            return 0
     total = 0
     for root, _, files in os.walk(path):
         for f in files:
@@ -152,8 +175,10 @@ def du(path):
 def scrape(i):
     url = f"http://127.0.0.1:{PORT + 10 * (i - 1) + 1}/metrics"
     try:
-        with urllib.request.urlopen(url, timeout=1) as r:
-            return parse_metrics(r.read().decode())
+        with urllib.request.urlopen(url, timeout=0.5) as r:
+            m = parse_metrics(r.read().decode())
+        m["t"] = round(time.time(), 3)
+        return m
     except (OSError, ValueError):
         return None
 
@@ -165,9 +190,23 @@ def loopback():
     return [int(read(s + "tx_bytes")), int(read(s + "tx_packets"))]
 
 
-def tick(w, with_metrics, with_du, pool):
+def blockstat_path(w):
+    """W's block device's stat file, or None (not Linux, or not found)."""
+    if not LINUX:
+        return None
+    dev = os.stat(w).st_dev
+    path = f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}/stat"
+    return path if os.path.exists(path) else None
+
+
+def fs_used(w):
+    st = os.statvfs(w)
+    return (st.f_blocks - st.f_bfree) * st.f_frsize
+
+
+def tick(w, with_metrics, with_du, pool, block):
     nodes = sorted(int(d[4:]) for d in os.listdir(w) if re.fullmatch(r"node\d+", d))
-    scraped = dict(zip(nodes, pool.map(scrape, nodes))) if with_metrics else {}
+    t = time.time()
     out = {}
     for i in nodes:
         d = os.path.join(w, f"node{i}")
@@ -178,13 +217,35 @@ def tick(w, with_metrics, with_du, pool):
                 n.update(proc_sample(pid))
             except (OSError, ValueError, KeyError):
                 n["pid"] = None  # ended while read
-        if scraped.get(i):
-            n["m"] = scraped[i]
-        if with_du:
-            n["du"] = du(d)
         out[str(i)] = n
-    st = os.statvfs(w)
-    return {"lo": loopback(), "fs_used": (st.f_blocks - st.f_bfree) * st.f_frsize, "n": out}
+    line = {"t": round(t, 3), "lo": loopback(), "fs_used": fs_used(w),
+            "dw": parse_blockstat(read(block)) if block else None, "n": out}
+    # After every reading: a hung Node's scrape waits its timeout, in parallel with the others'.
+    if with_metrics:
+        for i, m in zip(nodes, pool.map(scrape, nodes)):
+            if m:
+                out[str(i)]["m"] = m
+    if with_du:
+        for i in nodes:
+            out[str(i)]["du"] = du(os.path.join(w, f"node{i}"))
+    return line
+
+
+def staged_main(argv):
+    d, out = argv[0], argv[1]
+    interval = float(argv[argv.index("--interval") + 1]) if "--interval" in argv else 0.2
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+    with open(out, "a") as f:
+        while not stop:
+            now = time.time()
+            paths = glob.glob(os.path.join(d, "collections", "*", "*.snapshot.staged*"))
+            line = {"t": round(now, 3), "fs_used": fs_used(d), "staged": sum(du(p) for p in paths),
+                    "paths": len(paths)}
+            f.write(json.dumps(line, separators=(",", ":")) + "\n")
+            f.flush()
+            time.sleep(max(0.0, interval - (time.time() - now)))
 
 
 def main(argv):
@@ -203,16 +264,21 @@ def main(argv):
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     start = time.time()
     last_metrics = None
+    block = blockstat_path(w)
     with open(out, "a") as f, ThreadPoolExecutor(8) as pool:
-        while not stop:
+        first = True
+        while True:
             now = time.time()
-            due = metrics_every > 0 and (last_metrics is None or now - last_metrics >= metrics_every - 1e-3)
+            # The last tick: stopped by a signal (during the sleep below), or the duration reached.
+            last = bool(stop) or bool(opts["--duration"] and now - start >= opts["--duration"])
+            due = metrics_every > 0 and (last or last_metrics is None or now - last_metrics >= metrics_every - 1e-3)
             if due:
                 last_metrics = now
-            line = {"t": round(now, 3), **tick(w, due, with_du, pool)}
+            line = tick(w, due, with_du and (first or last), pool, block)
             f.write(json.dumps(line, separators=(",", ":")) + "\n")
             f.flush()
-            if opts["--duration"] and now - start >= opts["--duration"]:
+            first = False
+            if last:
                 break
             time.sleep(max(0.0, interval - (time.time() - now)))
 
@@ -228,7 +294,9 @@ def self_check():
     io = parse_io("rchar: 10\nwchar: 20\nsyscr: 1\nsyscw: 2\nread_bytes: 4096\nwrite_bytes: 8192\n"
                   "cancelled_write_bytes: 0\n")
     assert (io["read_bytes"], io["write_bytes"]) == (4096, 8192), io
-    metrics = """# HELP thoth_replication_terms x
+    block = "  187052     5033 13148314    48121   962155   587470 51520786  1208437        0   567636  1271240"
+    assert parse_blockstat(block) == 51520786 * 512, parse_blockstat(block)
+    metrics ="""# HELP thoth_replication_terms x
 # TYPE thoth_replication_terms gauge
 thoth_replication_terms 7
 thoth_replication_primary_replicas 1
@@ -255,6 +323,8 @@ thoth_api_requests_total{route="search"} 9
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-check"]:
         self_check()
+    elif sys.argv[1:2] == ["--staged"] and len(sys.argv) >= 4:
+        staged_main(sys.argv[2:])
     elif len(sys.argv) < 3:
         sys.exit(__doc__)
     else:
