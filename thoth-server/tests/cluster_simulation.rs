@@ -128,11 +128,13 @@ const RETENTION: (u64, u64) = (16, 16);
 const BEHIND_WITHIN: Duration = Duration::from_secs(60);
 const BEHIND_HOLD: Duration = Duration::from_secs(20);
 /// A Replica put behind the purge, brought back, installs a Shard snapshot within this long of
-/// no other step under way and every Node up, or it is a violation.
+/// no other step under way and every Node up, or it is a violation; unless it catches up through
+/// the Replication WAL, from a Primary Replica another step moved to a Replica that still held
+/// the entries it lacks.
 const INSTALL_WITHIN: Duration = Duration::from_secs(60);
-/// A Replica put behind the purge that has not installed a Shard snapshot this long after it
-/// was brought back, other steps under way all along, is logged, not a violation (one that never
-/// catches up fails the end's comparison).
+/// A Replica put behind the purge that has not caught up this long after it was brought back,
+/// other steps under way all along, is logged, not a violation (one that never catches up fails
+/// the end's comparison).
 const INSTALL_UNDECIDED: Duration = Duration::from_secs(300);
 /// The steps counted: of the Replicas a step put behind the purge, those that installed a Shard
 /// snapshot.
@@ -1960,6 +1962,9 @@ impl Sim {
             self.end_op(coll);
         }
         let took = writing.elapsed();
+        // The entry the third Data Replica purged through, past the Replica on `d`, before it is
+        // made the Primary Replica.
+        let mut through = 0;
         let fell = match behind {
             None => {
                 self.line(format!(
@@ -1968,9 +1973,9 @@ impl Sim {
                 false
             }
             Some((third, primary)) => {
+                through = purged(third);
                 self.line(format!(
-                    "step {i}: n{third} purged {label}'s Replication WAL through entry {} after {n} writes in {took:?}; n{primary} the Primary Replica",
-                    purged(third)
+                    "step {i}: n{third} purged {label}'s Replication WAL through entry {through} after {n} writes in {took:?}; n{primary} the Primary Replica"
                 ));
                 let handed = match (primary == third, self.replica_on(primary, identity)) {
                     (true, _) => Ok(()),
@@ -2034,6 +2039,15 @@ impl Sim {
                     since.elapsed()
                 ));
                 self.count(INSTALLED, true);
+                return;
+            }
+            // Entries past the purge reached it without a Shard snapshot: the Primary Replica
+            // moved to a Replica that held them.
+            if applied.is_some_and(|a| a > through) {
+                self.line(format!(
+                    "step {i}: n{d}'s Replica of {label} caught up through the Replication WAL in {:?}, no Shard snapshot installed: Replica generation {serves:?}, applied through {applied:?}, past entry {through}",
+                    since.elapsed()
+                ));
                 return;
             }
             // This step is under way itself.
