@@ -1634,7 +1634,9 @@ impl Groups {
 
     /// Stops every Replica here ([`Self::stop`]) once the hand-overs of the planned stop
     /// ([`Self::leave_all`]), begun now if not yet, ended: within [`LEAVE_WITHIN`] of their
-    /// start, past which each Replica stops all the same and its group elects. Blocking.
+    /// start, past which each Replica stops all the same and its group elects. The Replicas stop
+    /// together, each on a thread of its own, so a planned stop waits on the slowest one's
+    /// storage, not on the sum of theirs (thoth-ng-5eyq.52). Blocking.
     pub fn stop_all(&self) {
         self.leave_all();
         let leaving = lock(&self.leaving).take();
@@ -1659,9 +1661,11 @@ impl Groups {
             let _ = self.handed_over.set((led, handed));
         }
         let identities: Vec<_> = lock(&self.members).keys().copied().collect();
-        for identity in identities {
-            self.stop(identity);
-        }
+        std::thread::scope(|s| {
+            for identity in identities {
+                s.spawn(move || self.stop(identity));
+            }
+        });
     }
 
     /// Whether this Node's Replica of Shard `identity` runs a group stopped by its storage or a

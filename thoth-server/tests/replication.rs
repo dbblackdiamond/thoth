@@ -1121,6 +1121,61 @@ fn with_one_group_s_disk_held_a_node_still_applies_catalog_changes_and_serves_it
     writing.join().unwrap();
 }
 
+/// thoth-ng-5eyq.52: a planned stop stops its Node's Replicas together, so with slow storage it
+/// takes as long as the slowest Replica's stop, not their sum. Each of the Node's four Replicas
+/// has its Shard held a second past the start of its stop, as a state machine waiting on its
+/// disk holds it: the Node closes about a second after its first Replica began to stop, where one
+/// Replica after another took four. Fails with the Replicas stopped in turn.
+#[test]
+fn a_planned_stop_stops_its_node_s_replicas_together_so_slow_storage_costs_the_slowest_not_their_sum(
+) {
+    const HELD: Duration = Duration::from_secs(1);
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    create(&nodes[0], &decl("slow", 4, 3));
+    let coordinator = Arc::clone(&nodes[2].coordinator);
+    let mut held = Vec::new();
+    until(Duration::from_secs(60), "four Replicas running", || {
+        held = (coordinator.groups().running_replicas().into_iter())
+            .filter_map(|(identity, r)| Some((identity, r.shard()?)))
+            .collect();
+        held.len() == 4
+    });
+    // Each Shard let go of HELD after its Replica's stop began, which takes it out of those
+    // running: when the first one began.
+    let watched = Arc::clone(&coordinator);
+    let watcher = std::thread::spawn(move || {
+        let (mut first, mut letting) = (None, Vec::new());
+        while !held.is_empty() || !letting.is_empty() {
+            let running: Vec<ShardIdentity> = (watched.groups().running_replicas())
+                .into_iter()
+                .map(|(identity, _)| identity)
+                .collect();
+            let (stopping, still): (Vec<_>, Vec<_>) =
+                held.into_iter().partition(|(i, _)| !running.contains(i));
+            held = still;
+            for (_, shard) in stopping {
+                first.get_or_insert_with(Instant::now);
+                letting.push((Instant::now() + HELD, shard));
+            }
+            letting.retain(|(until, _)| Instant::now() < *until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        first
+    });
+    coordinator.stop(Stop::Terminated);
+    coordinator.close();
+    let closed = Instant::now();
+    let first = watcher.join().unwrap().expect("its Replicas stopped");
+    let took = closed - first;
+    assert!(took >= HELD, "{took:?}: a Shard let go before it was");
+    assert!(
+        took < HELD * 2,
+        "{took:?}: its Replicas stopped one after another"
+    );
+}
+
 /// The idle cost of Replication groups: the CPU the process spends, and the group messages each
 /// Node receives, over 10 s with nothing written, for 3 Nodes in one process holding a Collection
 /// of 0, 1 and 100 Shards of 3 Data Replicas each (one Replica of each Shard per Node), and, for
