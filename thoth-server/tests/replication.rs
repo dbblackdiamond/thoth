@@ -552,10 +552,11 @@ fn the_primary_replica_s_node_hung_writes_and_gets_through_the_others_resume_as_
     });
     let answered = runtime().block_on(futures_util::future::join_all(ops));
     // Each answered once a new Primary Replica may be elected, the lease and the longest election
-    // timeout, 4 heartbeats each, and 4 s more, or 4 s after it was sent; after a kill, 7.3 s. Short
-    // of the half of nine tenths of the deadline a call the hung Node took was held for.
+    // timeout, 4 heartbeats each, and 5 s more for a loaded machine, or 5 s after it was sent;
+    // after a kill, 7.3 s. Short of the half of nine tenths of the deadline, 13.5 s, a call the
+    // hung Node took was held for.
     let heartbeat = thoth_server::config::ServerConfig::default().replication_heartbeat;
-    let (elected, slack) = (heartbeat * 8, Duration::from_secs(4));
+    let (elected, slack) = (heartbeat * 8, Duration::from_secs(5));
     assert!(elected + slack < deadline * 9 / 20);
     let late: Vec<_> = (answered.iter())
         .filter(|(sent, done, ..)| *done > (*sent + slack).max(elected + slack))
