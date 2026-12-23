@@ -503,6 +503,88 @@ fn the_primary_replica_s_node_killed_writes_and_gets_resume_and_the_node_restart
     }
 }
 
+/// thoth-ng-5eyq.55: the Primary Replica's Node hung, as a process stopped whose sockets stay
+/// open, on 4 Nodes holding 3 Data Replicas and a Search-only Replica of one Shard: the writes
+/// and gets sent through each other Node while it hangs resume as after a kill, once a new
+/// Primary Replica is elected (its lease, then an election timeout), not once the calls the hung
+/// Node took are given up, which a request deadline of 30 s puts 13.5 s after each was sent.
+#[test]
+fn the_primary_replica_s_node_hung_writes_and_gets_through_the_others_resume_as_after_a_kill() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    let mut body = decl("replicated", 1, 3);
+    body["search_replicas"] = json!(4);
+    create(&nodes[0], &body);
+    let identity = same(&nodes)
+        .collection(1, "replicated")
+        .unwrap()
+        .identity(0);
+    runtime().block_on(async {
+        for i in 0..8 {
+            let (status, written) = put(&nodes[i as usize % 4], "replicated", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    let p = led(&nodes, identity);
+    let others: Vec<&Node> = (nodes.iter().enumerate())
+        .filter(|(k, _)| *k != p)
+        .map(|(_, n)| n)
+        .collect();
+    let hung = nodes[p].id().to_string();
+    network.hang(&hung);
+    let at = Instant::now();
+    // Through each other Node, a write and a get every half second for 10 s.
+    let ops = (0..20u64).flat_map(|k| {
+        let others = &others;
+        (0..others.len()).flat_map(move |o| {
+            [true, false].map(|write| async move {
+                tokio::time::sleep_until((at + Duration::from_millis(500 * k)).into()).await;
+                let sent = at.elapsed();
+                let (status, answer) = match write {
+                    true => put(others[o], "replicated", 100 + k * 10 + o as u64, "").await,
+                    false => get(others[o], "replicated", k % 8).await,
+                };
+                (sent, at.elapsed(), write, status, answer)
+            })
+        })
+    });
+    let answered = runtime().block_on(futures_util::future::join_all(ops));
+    // Each answered by 11 s, the 8 s of a lease and the longest election timeout and 3 s more,
+    // or 3 s after it was sent: after a kill, 7.3 s.
+    let late: Vec<_> = (answered.iter())
+        .filter(|(sent, done, ..)| {
+            *done > (*sent + Duration::from_secs(3)).max(Duration::from_secs(11))
+        })
+        .map(|(sent, done, write, ..)| {
+            format!(
+                "{} {sent:.2?} -> {done:.2?}",
+                if *write { "write" } else { "get" }
+            )
+        })
+        .collect();
+    let done = || answered.iter().map(|a| a.1);
+    let (first, last) = (done().min().unwrap(), done().max().unwrap());
+    eprintln!("the Primary Replica's Node hung: the first answer after {first:?}, the last after {last:?}, the late: {late:?}");
+    for (_, _, _, status, answer) in &answered {
+        assert_eq!(*status, StatusCode::OK, "{answer}");
+    }
+    assert!(
+        late.is_empty(),
+        "held past a new Primary Replica's election: {late:?}"
+    );
+    // Resumed, the Node rejoins its group, and what it was sent while hung is answered or given up.
+    network.resume(&hung);
+    runtime().block_on(async {
+        let read = || get(&nodes[p], "replicated", 100);
+        let (status, got) = until_ok(Duration::from_secs(60), read).await;
+        assert_eq!(
+            (status, &got["fields"]),
+            (StatusCode::OK, &doc(100)["fields"])
+        );
+    });
+}
+
 #[test]
 fn a_write_with_no_answer_sent_again_through_another_node_returns_its_original_seq() {
     let network = InMemoryNetwork::new(0, Faults::default());

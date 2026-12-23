@@ -1314,21 +1314,33 @@ impl Groups {
     }
 
     /// The Node the next op of replicated Shard `identity`, of the Data Replicas `replicas`,
-    /// goes to: the Primary Replica this Node last heard of, else the one its own Replica
-    /// knows, else its own Replica, else the lowest Data Replica (replication design section
-    /// 9). A hint only: the Replica there checks it is the Primary Replica, by its lease or a
-    /// Read barrier, never by openraft's metrics (thoth-ng-5eyq.28).
+    /// goes to: the Primary Replica its own Replica knows at a later Raft term than the route
+    /// last heard of ([`Self::refused`]), else that route, else the one its own Replica knows,
+    /// else its own Replica, else the lowest Data Replica (replication design section 9). So a
+    /// route to a Primary Replica deposed, as one hung, is left once this Node's Replica hears
+    /// of the next (thoth-ng-5eyq.55). A hint only: the Replica there checks it is the Primary
+    /// Replica, by its lease or a Read barrier, never by openraft's metrics (thoth-ng-5eyq.28).
     pub(crate) fn route(&self, identity: ShardIdentity, replicas: &BTreeSet<Uuid>) -> Uuid {
-        let heard = lock(&self.routes).get(&identity).map(|(_, node)| *node);
-        let known = (self.replica(identity).ok())
-            .and_then(|r| r.raft().metrics().borrow_watched().current_leader)
-            .map(Uuid::from_u128);
-        [heard, known, Some(self.node)]
+        let heard = lock(&self.routes).get(&identity).copied();
+        let (term, known) = self.known(identity);
+        let later = known.filter(|_| heard.is_none_or(|(at, _)| term > at));
+        [later, heard.map(|(_, node)| node), known, Some(self.node)]
             .into_iter()
             .flatten()
             .find(|n| replicas.contains(n))
             .or_else(|| replicas.first().copied())
             .unwrap_or(self.node)
+    }
+
+    /// The Raft term of this Node's Replica of `identity` and the Primary Replica it knows, by
+    /// openraft's metrics: `(0, None)` with none running here.
+    fn known(&self, identity: ShardIdentity) -> (u64, Option<Uuid>) {
+        let Ok(replica) = self.replica(identity) else {
+            return (0, None);
+        };
+        let metrics = replica.raft().metrics();
+        let m = metrics.borrow_watched();
+        (m.current_term, m.current_leader.map(Uuid::from_u128))
     }
 
     /// The Node a search round of replicated Shard `identity` goes to, of its Replicas `replicas`

@@ -55,6 +55,10 @@ pub(crate) fn not_for_replicated(identity: ShardIdentity) -> ApiError {
     ))
 }
 
+/// How often a replicated Shard's op waiting on a Data Replica looks whether its route moved on
+/// ([`Coordinator::on_group`]).
+const ROUTE_CHECK: Duration = Duration::from_millis(100);
+
 /// The Nodes a search goes to, each with the positions of the Shards it answers for: `None` is
 /// this Node.
 pub(super) type Route = Vec<(Option<ShardClient>, Vec<usize>)>;
@@ -335,8 +339,17 @@ impl Coordinator {
     /// ([`Coordinator::failed`]). The pauses grow from 10 ms to half a second, until nine
     /// tenths of the request deadline from `start`, past the ingest wait that
     /// [`Coordinator::served`] holds a call for: an election takes up to the group's election
-    /// timeout, as a Move's hand-over does; then [`ApiError::NoPrimaryReplica`]. A write not answered, or refused with its outcome
-    /// unknown, is sent again under its Op id, which deduplicates it.
+    /// timeout, as a Move's hand-over does; then [`ApiError::NoPrimaryReplica`]. A call not
+    /// answered yet once the route moves on, as when this Node's Replica hears of a later
+    /// Primary Replica, is given up and the op sent where the route then goes, at once, so a
+    /// Primary Replica hung holds it no longer than its successor takes to be elected
+    /// (thoth-ng-5eyq.55). A write not answered, or refused with its outcome unknown, is sent
+    /// again under its Op id, which deduplicates it.
+    ///
+    /// shortcut: a Node holding no Replica of the Shard hears of the next Primary Replica only
+    /// from a refusal, so its call to one hung waits out the attempt; ask another Data Replica
+    /// once a call waited an election timeout, if Nodes without a Replica of a Shard route its
+    /// writes in production (thoth-ng-5eyq.26).
     ///
     /// [`Groups::route`]: crate::groups::Groups::route
     pub(crate) async fn on_group(
@@ -363,7 +376,23 @@ impl Coordinator {
             };
             let now = Instant::now();
             let attempt = now + bound.saturating_duration_since(now) / 2;
-            let answer = tokio::time::timeout_at(attempt.into(), call).await;
+            // Given up once the route moves on, as when this Node's Replica hears of a later
+            // Primary Replica: a call to one hung is not held to the attempt's end (5eyq.55).
+            let moved = async {
+                loop {
+                    tokio::time::sleep(ROUTE_CHECK).await;
+                    if self.groups.route(identity, replicas) != to {
+                        return;
+                    }
+                }
+            };
+            let answer = tokio::select! {
+                answer = tokio::time::timeout_at(attempt.into(), call) => answer,
+                () = moved => {
+                    tracing::info!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica had not answered a replicated Shard's op when this Node heard of another Primary Replica: that one is asked");
+                    continue;
+                }
+            };
             let answer = answer.unwrap_or_else(|_| {
                 tracing::warn!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica did not answer a replicated Shard's op within half the time left: the next is asked");
                 Err(ApiError::Deadline)
