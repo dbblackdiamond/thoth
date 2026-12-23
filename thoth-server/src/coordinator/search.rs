@@ -626,11 +626,13 @@ impl Coordinator {
         let mut held = None;
         // How long a Shard none of whose Replicas answers is waited for: an ordinary failover,
         // the former Primary Replica's lease and an election timeout, 4 heartbeats each at most
-        // (7.5 measured, docs/performance/replication-measures.md section 9), then a probe and
-        // the heartbeat its Read barrier rides, so that a Shard that lost its majority is answered
+        // (7.5 measured, docs/performance/replication-measures.md section 9), then the new
+        // Primary Replica's Confirmation, up to a probe interval and the heartbeat its Read
+        // barrier rides; and one heartbeat and one probe interval more, for a split vote or a
+        // loaded machine: 12 s at the defaults. So a Shard that lost its majority is answered
         // 503 well before the deadline, and one that elects is answered fresh (thoth-ng-5eyq.56).
         let heartbeat = self.server.replication_heartbeat;
-        let failover = heartbeat * 9 + self.server.search_probe_interval;
+        let failover = heartbeat * 10 + self.server.search_probe_interval * 2;
         let bound = start + (deadline * 9 / 10).min(failover);
         let mut pause = Duration::from_millis(10);
         // The last refusal saying why a Replica is not eligible: the answer once the bound passes.
@@ -676,6 +678,15 @@ impl Coordinator {
                         None => avoided.len() == replicas.len(),
                     };
                     let now = Instant::now();
+                    // Past the bound, saying why, with `Retry-After`, only if a Replica of this
+                    // Shard refused as not eligible (thoth-ng-5eyq.12: before, the last such
+                    // refusal of any Shard, maybe one answered since, stale or not).
+                    let past = |ineligible: Option<ApiError>| {
+                        let why = ineligible.filter(
+                            |e| matches!(e, ApiError::NotEligible { shard: s, .. } if *s == shard),
+                        );
+                        why.unwrap_or(ApiError::ShardUnavailable)
+                    };
                     match (every || now >= bound, request.allow_partial) {
                         (false, _) => {}
                         // Left out while another Shard may still answer: with every one left
@@ -685,29 +696,30 @@ impl Coordinator {
                             out.insert(at);
                         }
                         // With `allow_partial` too, its last Shard: as without it.
-                        (true, _) if now >= bound => {
-                            // Saying why, with `Retry-After`, only if a Replica of this Shard
-                            // refused as not eligible (thoth-ng-5eyq.12: before, the last such
-                            // refusal of any Shard, maybe one answered since, stale or not).
-                            let why = ineligible.filter(|e| {
-                                matches!(e, ApiError::NotEligible { shard: s, .. } if *s == shard)
-                            });
-                            return Err(why.unwrap_or(ApiError::ShardUnavailable));
-                        }
+                        (true, _) if now >= bound => return Err(past(ineligible)),
                         (true, _) => {
                             // Asleep, it does no work: its place in the search cap is given back
                             // meanwhile, so that searches waiting on a Shard never fill the cap
                             // the others need, and taken again to run again, refused 429 if
-                            // none is free (thoth-ng-5eyq.56: before, at 10 searches a second
-                            // each holding one for 27 s, every search was refused 429, those
-                            // allowing stale results and those of other Collections among them).
+                            // none is free, or at the bound as past it (thoth-ng-5eyq.56:
+                            // before, at 10 searches a second each holding one for 27 s, every
+                            // search was refused 429, those allowing stale results and those of
+                            // other Collections among them).
                             // shortcut: the searches asleep so are bounded in number only by
-                            // the rate they come at times the failover's wait; bound them apart
-                            // if a flood of them against a Shard that lost its majority shows in
-                            // a Node's memory
+                            // the rate they come at times the failover's wait, and each still
+                            // takes a place for each round it runs again, so a long loss
+                            // against a small cap can still refuse some of them 429, and a
+                            // round stuck on a hung Node holds its place for that round's whole
+                            // bound; bound them apart if a flood of them against a Shard that
+                            // lost its majority shows in a Node's memory or its 429s
                             drop(slot);
-                            tokio::time::sleep_until((now + pause).min(bound).into()).await;
-                            slot = self.search_slot()?;
+                            let wake = (now + pause).min(bound);
+                            tokio::time::sleep_until(wake.into()).await;
+                            slot = match self.search_slot() {
+                                Ok(slot) => slot,
+                                Err(_) if wake >= bound => return Err(past(ineligible)),
+                                Err(e) => return Err(e),
+                            };
                             pause = (pause * 2).min(Duration::from_millis(500));
                             // Each asked stale again after the pause.
                             if let Some(refused) = stale.get_mut(&at) {

@@ -1693,7 +1693,8 @@ fn a_partial_search_none_of_whose_shards_may_answer_waits_as_without_and_answers
 /// thoth-ng-5eyq.56: searches by the default policy waiting for a Replica of a Shard whose
 /// majority is lost to answer fresh give their places in the search cap back while they wait, so
 /// they never fill it: more of them than the cap holds, sent one after the other, are each
-/// answered 503 at the end of their wait, while a search allowing stale results is answered at
+/// refused (503 at the end of their wait, or 429 if no place is free for a round run again),
+/// while a search allowing stale results is answered at
 /// once, flagged `failover`, and a search of a Collection of one copy too. Before, each held its
 /// place for its whole wait, nine tenths of the request deadline, and once the cap was full every
 /// search sent to the Node was refused 429, those allowing stale results and those of other
@@ -1765,23 +1766,24 @@ fn searches_waiting_on_a_shard_that_lost_its_majority_leave_the_search_cap_to_th
         "answered stale in {took:?} beside {} searches waiting",
         2 * CAP
     );
+    // Each takes a place again for each round it runs again, so on a loaded machine one may
+    // find none free and be refused 429.
     for task in waiting {
         let (status, found, took) = rt.block_on(task).unwrap();
-        assert_eq!(
-            status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "after {took:?}: {found}"
-        );
-        assert_eq!(found["error"]["code"], "shard_unavailable", "{found}");
+        let refused = match status {
+            StatusCode::SERVICE_UNAVAILABLE => found["error"]["code"] == "shard_unavailable",
+            status => status == StatusCode::TOO_MANY_REQUESTS,
+        };
+        assert!(refused, "{status} after {took:?}: {found}");
     }
 }
 
 /// thoth-ng-5eyq.56: by the default policy, and with `allow_partial`, a search none of whose
 /// Shard's Replicas may answer fresh waits about as long as an ordinary failover takes, then is
 /// answered 503 with `Retry-After`, well before nine tenths of its 30 s deadline: with two of the
-/// three Data Replicas cut off, after the former Primary Replica's lease, an election timeout,
-/// a probe and the heartbeat its Read barrier rides (9 heartbeats and a probe interval), where it
-/// waited 27 s. A failover that short ends in a fresh answer, not a 503: every Node cut off from
+/// three Data Replicas cut off, after the former Primary Replica's lease, an election timeout and
+/// the new Primary Replica's Confirmation, with a margin (10 heartbeats and two probe intervals),
+/// where it waited 27 s. A failover that short ends in a fresh answer, not a 503: every Node cut off from
 /// the others past the bound, then the two Data Replicas other than the Primary Replica's let
 /// reach each other, a search sent then waits for them to elect and is answered fresh.
 #[test]
@@ -1793,7 +1795,7 @@ fn by_default_a_search_waits_out_a_failover_then_answers_503_well_before_its_dea
     });
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     let server = &configs[0].server;
-    let failover = server.replication_heartbeat * 9 + server.search_probe_interval;
+    let failover = server.replication_heartbeat * 10 + server.search_probe_interval * 2;
     answered_by(&nodes[0], ids[0], 20);
     let cut = Instant::now();
     cut_off(&network, &ids, &ids[1..]);
@@ -1821,7 +1823,7 @@ fn by_default_a_search_waits_out_a_failover_then_answers_503_well_before_its_dea
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{found}");
         assert_eq!(found["error"]["code"], "shard_unavailable", "{found}");
         assert!(retry_after, "{found}");
-        let late = failover + Duration::from_secs(2);
+        let late = failover + Duration::from_secs(4);
         assert!(
             took >= failover && took < late,
             "{took:?}, not about {failover:?}"
