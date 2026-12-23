@@ -3,7 +3,7 @@
 //! its answer back, and a Node serves the others' requests on its [`Network`]. Every call
 //! carries the cluster key, and a Node refuses one that does not hold its own.
 //! [`InMemoryNetwork`] is the in-process implementation, which delays, drops, reorders and
-//! partitions messages, each message's fate drawn from a seed; [`http2::Http2`] is the real
+//! partitions messages, each message's fate drawn from a seed, and hangs Nodes; [`http2::Http2`] is the real
 //! one, the cluster listener and its client. A shard op on the Coordinator's own Node takes no
 //! transport: it is a function call (`shard_ops`).
 pub mod http2;
@@ -86,6 +86,8 @@ struct State {
     one_way: HashSet<(String, String)>,
     /// Tests only: how long a call over a new connection waits for its answer.
     wait: Option<Duration>,
+    /// Nodes hung ([`InMemoryNetwork::hang`]).
+    hung: HashSet<String>,
 }
 
 impl InMemoryNetwork {
@@ -97,6 +99,7 @@ impl InMemoryNetwork {
             cut: HashSet::new(),
             one_way: HashSet::new(),
             wait: None,
+            hung: HashSet::new(),
         })))
     }
 
@@ -145,6 +148,26 @@ impl InMemoryNetwork {
         self.state()
             .one_way
             .remove(&(from.to_owned(), to.to_owned()));
+    }
+
+    /// `node` hangs, as a process stopped (SIGSTOP) whose sockets stay open: a call to it is
+    /// taken, so it is reached, and not answered, and none of its own calls arrives, until
+    /// [`Self::resume`], which lets both go on, as the process continued.
+    pub fn hang(&self, node: &str) {
+        self.state().hung.insert(node.to_owned());
+    }
+
+    /// Ends [`Self::hang`] of `node`.
+    pub fn resume(&self, node: &str) {
+        self.state().hung.remove(node);
+    }
+
+    /// Returns once neither `a` nor `b` hangs.
+    async fn while_hung(&self, a: &str, b: &str) {
+        let hung = || (self.state().hung).iter().any(|n| n == a || n == b);
+        while hung() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Every partition ends.
@@ -237,7 +260,9 @@ impl InMemory {
             let unanswered = || CallError::Unanswered(to.clone());
             let answer = async {
                 tokio::time::sleep(delay).await;
+                network.while_hung(&from, &to).await;
                 let answer = node(request).await;
+                network.while_hung(&from, &to).await;
                 let delay = network.send(&to, &from).ok_or_else(unanswered)?;
                 tokio::time::sleep(delay).await;
                 Ok(answer)
@@ -412,6 +437,36 @@ mod tests {
                 a.call_fresh("slow", vec![6], wait).await,
                 unreachable("slow")
             );
+        });
+    }
+
+    /// thoth-ng-5eyq.55: a Node hung takes calls and answers none, and sends none, until resumed.
+    #[test]
+    fn a_hung_node_takes_calls_answers_none_and_sends_none_until_resumed() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = InMemoryNetwork::new(1, Faults::default());
+            let (to_a, _) = (echo(&network, "a"), echo(&network, "b"));
+            let (a, b) = (network.transport("a"), network.transport("b"));
+            network.hang("a");
+            let wait = Duration::from_secs(10);
+            let late = Err(CallError::Unanswered("a".to_owned()));
+            assert_eq!(b.call_fresh("a", vec![1], wait).await, late);
+            let sent = tokio::spawn(a.call("b", vec![2]));
+            let taken = tokio::spawn(b.call("a", vec![3]));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(!sent.is_finished() && !taken.is_finished());
+            assert!(
+                to_a.lock().unwrap().is_empty(),
+                "nothing reached its handler"
+            );
+            network.resume("a");
+            assert_eq!(sent.await.unwrap(), Ok(vec![2]));
+            assert_eq!(taken.await.unwrap(), Ok(vec![3]));
         });
     }
 
