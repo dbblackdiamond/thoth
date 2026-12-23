@@ -2,7 +2,7 @@
 
 **Architecture assessment · 16 December 2026**  
 **Scope** — `main` at `e38ca4ee` and `feat/ha` at `4dedd363`  
-**Status** — Agreed design for a prototype. Adoption depends on the correctness, cost and effort checks in section 12.  
+**Status** — Prototype built through stage 3 on `feat/new-ha-prototype` (16 to 22 December 2026). All five conditions of section 12 held; the decision report, `replication-wal-decision.md`, recommends switching. Awaiting the owner's decision.  
 **Vocabulary** — `GLOSSARY.md` holds the terms the implementation uses. This document's plain words map to them: a copy is a Replica, a voter a Data Replica, a learner a Search-only Replica, a Shard's leader its Primary Replica, its Raft group its Replication group, the WAL the Replication WAL, a snapshot a Shard snapshot, and a generation of installed state a Replica generation. Code, tests, messages and later documents use the glossary's terms.
 
 ## Executive summary
@@ -570,7 +570,18 @@ Compare the prototype with a Collection of one copy on `main`, on the same hardw
 
 **Recommendation.** Prototype the three-voter write path, combined recovery mechanism and one search-only learner together. Retain the current implementation until the prototype demonstrates the read and recovery guarantees, and the measured cost and estimated effort justify changing direction.
 
-**Limits of this assessment.** The latency overlap in section 4, the cost of running many Raft groups and the capacity of twelve indexed copies remain unmeasured. OpenRaft interfaces were checked in the pinned source. The proposed integration has yet to be exercised. The Stage 2 assessment draws on selected code paths, commit history and the model's README. It does not constitute a line-by-line audit of `Replication.tla` or a new model-checking run. The operations of section 9 beyond stage 3 (replacing a voter, removing a Node, lossy recovery) are design text only: the prototype does not build them.
+### Decisions
+
+| Date | Decision (owner) | Record |
+|---|---|---|
+| 2026-12-16 | The Codebook trainer is the Node of lowest id holding the Data Replicas of the Collection's lowest-numbered Shard; three full, indexed Data Replicas are the minimum for writing through one failure; each bead is reviewed before it merges | epic `thoth-ng-5eyq` |
+| 2026-12-16 | A Shard's Replication group starts with a 1 s heartbeat and a 3 to 4 s election timeout, raised only if the measured CPU asks for it | section 11 |
+| 2026-12-18 | Checkpoint 1: go on to the cluster; the design unchanged | `replication-wal-checkpoint-1.md` |
+| 2026-12-18 | Fix the refused hand-over (`thoth-ng-5eyq.30`) in our code; report it to openraft later (`thoth-ng-5eyq.33`) | `thoth-ng-5eyq.30` |
+| 2026-12-20 | Checkpoint 2: go on to stage 3; the design unchanged | `replication-wal-checkpoint-2.md` |
+| Pending | Whether to switch, and the heartbeat | `replication-wal-decision.md` |
+
+**Limits of this assessment.** The prototype measured the latency overlap of section 4 and the cost of many Replication groups (`docs/performance/replication-measures.md`), but on one host: four Nodes sharing its CPU, disk and loopback, up to 500 Shards a Node. A real multi-host network, and the capacity of five to twelve indexed Replicas, remain unmeasured (stage 4). The integration is exercised through stage 3, judged by the two simulations and the two TLA+ models of recovery and freshness; nothing models the Catalog or placement. The Stage 2 assessment draws on selected code paths, commit history and the model's README. It does not constitute a line-by-line audit of `Replication.tla` or a new model-checking run. The operations of section 9 beyond stage 3 (Moves of replicated Shards, replacing a Data Replica, removing a Node, lossy recovery, Delete jobs by filter) are design text only: the prototype refuses them, and `thoth-ng-5eyq.26` lists them.
 
 ## References
 
