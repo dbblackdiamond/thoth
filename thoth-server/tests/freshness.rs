@@ -1690,6 +1690,174 @@ fn a_partial_search_none_of_whose_shards_may_answer_waits_as_without_and_answers
     eprintln!("answered whole {took:?} after it was sent, healed after 300ms");
 }
 
+/// thoth-ng-5eyq.56: searches by the default policy waiting for a Replica of a Shard whose
+/// majority is lost to answer fresh give their places in the search cap back while they wait, so
+/// they never fill it: more of them than the cap holds, sent one after the other, are each
+/// answered 503 at the end of their wait, while a search allowing stale results is answered at
+/// once, flagged `failover`, and a search of a Collection of one copy too. Before, each held its
+/// place for its whole wait, nine tenths of the request deadline, and once the cap was full every
+/// search sent to the Node was refused 429, those allowing stale results and those of other
+/// Collections among them (on plexsrv, 45 s into a majority lost, at 10 searches a second).
+#[test]
+fn searches_waiting_on_a_shard_that_lost_its_majority_leave_the_search_cap_to_the_others() {
+    const CAP: u32 = 4;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, identity) = three(&network, &dirs, (BOUND, 20), |_, config| {
+        config.server.max_searches_in_flight = CAP;
+    });
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    // `one`, of one copy, on Node `o`, which stays up.
+    let decl = json!({ "name": "one", "shards": 1, "fields": { "title": { "text": {} } } });
+    created(&nodes, &decl);
+    let o = until_some(|| {
+        let catalog = nodes[0].coordinator.catalog();
+        let on = *catalog.collection(1, "one")?.shards[0].in_sync.first()?;
+        ids.iter().position(|id| *id == on)
+    });
+    let one = format!("{COLLECTIONS}/one");
+    let (pk, body) = (format!("{one}/documents/pk-0"), doc(0).to_string());
+    let (status, written) = runtime().block_on(call(&nodes[o].api, "PUT", &pk, &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    // Two of `fresh`'s three Data Replicas cut off, neither on `o`; `d`, the other Node up, routes.
+    let off: Vec<Uuid> = (0..3).filter(|n| *n != o).take(2).map(|n| ids[n]).collect();
+    let d = (0..4).find(|n| *n != o && !off.contains(&ids[*n])).unwrap();
+    let cut = Instant::now();
+    cut_off(&network, &ids, &off);
+    std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
+    for n in [o, d] {
+        let refused = || round(&network, &nodes[n], identity);
+        until_some(|| stale(&refused(), "Freshness bound").then_some(()));
+    }
+    // Twice as many searches by the default policy as the cap holds, one every 100 ms, so that
+    // their pauses do not end together.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let path = format!("{COLLECTIONS}/fresh/search");
+    let waiting: Vec<_> = (0..2 * CAP)
+        .map(|_| {
+            let (api, path) = (nodes[d].api.clone(), path.clone());
+            let task = rt.spawn(async move {
+                let sent = Instant::now();
+                let (status, found) = call(&api, "POST", &path, &query().to_string()).await;
+                (status, found, sent.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            task
+        })
+        .collect();
+    let sent = Instant::now();
+    let (status, found) = search(&nodes[d], &asking(&["allow_stale"]));
+    let took = sent.elapsed();
+    assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+    failover_by(&found, identity.shard_id, ids[d]);
+    let request = query().to_string();
+    let (status, found) = runtime().block_on(call(
+        &nodes[d].api,
+        "POST",
+        &format!("{one}/search"),
+        &request,
+    ));
+    assert_eq!((status, hits(&found)), (StatusCode::OK, 1), "{found}");
+    eprintln!(
+        "answered stale in {took:?} beside {} searches waiting",
+        2 * CAP
+    );
+    for task in waiting {
+        let (status, found, took) = rt.block_on(task).unwrap();
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "after {took:?}: {found}"
+        );
+        assert_eq!(found["error"]["code"], "shard_unavailable", "{found}");
+    }
+}
+
+/// thoth-ng-5eyq.56: by the default policy, and with `allow_partial`, a search none of whose
+/// Shard's Replicas may answer fresh waits about as long as an ordinary failover takes, then is
+/// answered 503 with `Retry-After`, well before nine tenths of its 30 s deadline: with two of the
+/// three Data Replicas cut off, after the former Primary Replica's lease, an election timeout,
+/// a probe and the heartbeat its Read barrier rides (9 heartbeats and a probe interval), where it
+/// waited 27 s. A failover that short ends in a fresh answer, not a 503: every Node cut off from
+/// the others past the bound, then the two Data Replicas other than the Primary Replica's let
+/// reach each other, a search sent then waits for them to elect and is answered fresh.
+#[test]
+fn by_default_a_search_waits_out_a_failover_then_answers_503_well_before_its_deadline() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, configs, identity) = three(&network, &dirs, (BOUND, 20), |_, config| {
+        config.server.request_deadline = Duration::from_secs(30);
+    });
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let server = &configs[0].server;
+    let failover = server.replication_heartbeat * 9 + server.search_probe_interval;
+    answered_by(&nodes[0], ids[0], 20);
+    let cut = Instant::now();
+    cut_off(&network, &ids, &ids[1..]);
+    std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
+    until_some(|| stale(&round(&network, &nodes[0], identity), "Freshness bound").then_some(()));
+    let path = format!("{COLLECTIONS}/fresh/search");
+    let refused = |request: Value| {
+        let (api, path) = (nodes[0].api.clone(), path.clone());
+        std::thread::spawn(move || {
+            let sent = Instant::now();
+            let body = request.to_string();
+            let (status, headers, found) =
+                runtime().block_on(send(&api, "POST", &path, &[], &body));
+            (
+                status,
+                headers.contains_key("retry-after"),
+                found,
+                sent.elapsed(),
+            )
+        })
+    };
+    let waits = [refused(query()), refused(asking(&["allow_partial"]))];
+    for waited in waits {
+        let (status, retry_after, found, took) = waited.join().unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{found}");
+        assert_eq!(found["error"]["code"], "shard_unavailable", "{found}");
+        assert!(retry_after, "{found}");
+        let late = failover + Duration::from_secs(2);
+        assert!(
+            took >= failover && took < late,
+            "{took:?}, not about {failover:?}"
+        );
+        eprintln!("refused after {took:?}, the failover's wait {failover:?}: {found}");
+    }
+    network.heal();
+    hand_to(&nodes, 0, identity);
+    answered_by(&nodes[1], ids[1], 20);
+    let name = |n: usize| ids[n].to_string();
+    let cut = Instant::now();
+    for (x, y) in (0..3).flat_map(|x| (0..3).map(move |y| (x, y))) {
+        if x != y {
+            network.cut_one_way(&name(x), &name(y));
+        }
+    }
+    std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
+    for node in &nodes {
+        until_some(|| stale(&round(&network, node, identity), "Freshness bound").then_some(()));
+    }
+    for (x, y) in [(1, 2), (2, 1)] {
+        network.uncut_one_way(&name(x), &name(y));
+    }
+    let sent = Instant::now();
+    let (status, found) = search(&nodes[1], &query());
+    let took = sent.elapsed();
+    assert_eq!(
+        (status, hits(&found)),
+        (StatusCode::OK, 20),
+        "after {took:?}: {found}"
+    );
+    age_within(&found, BOUND);
+    let elected = cut.elapsed();
+    eprintln!("answered fresh {took:?} after it was sent, {elected:?} after the cut");
+}
+
 /// thoth-ng-5eyq.12, a fix: a search with `allow_partial` and `allow_stale` whose call to the
 /// Replica of Shard `s` it goes to is answered past the clauses round's bound, half the request
 /// deadline, passes that Replica over and is answered whole, fresh, by another, the clauses

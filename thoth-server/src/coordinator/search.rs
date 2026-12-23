@@ -540,9 +540,11 @@ impl Coordinator {
     /// it, or for a replicated Shard to one of its Replicas ([`Coordinator::search_route`]): one
     /// that refuses the search, as not eligible for it or not fresh enough (INVARIANTS.md RS9),
     /// or that is not reached, is passed over for another and the search runs again, at once
-    /// while another is left, else after a pause, until nine tenths of the request deadline, then
-    /// answering the last refusal; with `allow_partial`, a Shard none of whose Replicas answers
-    /// is left out instead, while another Shard may still answer. With `allow_stale`, a Shard every Replica of which refused lately is
+    /// while another is left, else after a pause, for as long as an ordinary failover takes, at
+    /// most nine tenths of the request deadline, then answering the last refusal; with
+    /// `allow_partial`, a Shard none of whose Replicas answers is left out instead, while another
+    /// Shard may still answer. Asleep in a pause, a search holds no place in the search cap
+    /// (thoth-ng-5eyq.56). With `allow_stale`, a Shard every Replica of which refused lately is
     /// asked again at once, of each Replica in turn as a search routes to it, stale: one that may
     /// answer fresh still does, unflagged, another answers through its own view, flagged
     /// `failover` (INVARIANTS.md RS10), and once every one refused even so, the search goes on as
@@ -610,7 +612,7 @@ impl Coordinator {
             ..clauses(&codec, &request, limits)?
         };
         check_returned(&codec, &request)?;
-        let _slot = self.search_slot()?;
+        let mut slot = self.search_slot()?;
         let empty = clauses.text.is_none() && clauses.vector.is_none() && clauses.filter.is_none();
         if empty && clauses.rescore.is_some() {
             return refuse("a rescore needs a `text`, `vector` or `filter` clause".into());
@@ -622,7 +624,14 @@ impl Coordinator {
         let mut stale = Stale::new();
         let mut found = self.rounds(&catalog, c, search, (&out, &stale)).await;
         let mut held = None;
-        let bound = start + self.server.request_deadline * 9 / 10;
+        // How long a Shard none of whose Replicas answers is waited for: an ordinary failover,
+        // the former Primary Replica's lease and an election timeout, 4 heartbeats each at most
+        // (7.5 measured, docs/performance/replication-measures.md section 9), then a probe and
+        // the heartbeat its Read barrier rides, so that a Shard that lost its majority is answered
+        // 503 well before the deadline, and one that elects is answered fresh (thoth-ng-5eyq.56).
+        let heartbeat = self.server.replication_heartbeat;
+        let failover = heartbeat * 9 + self.server.search_probe_interval;
+        let bound = start + (deadline * 9 / 10).min(failover);
         let mut pause = Duration::from_millis(10);
         // The last refusal saying why a Replica is not eligible: the answer once the bound passes.
         let mut ineligible = None;
@@ -672,10 +681,11 @@ impl Coordinator {
                         // Left out while another Shard may still answer: with every one left
                         // out the search would answer 503 at once, where waiting as without
                         // `allow_partial` answers once a Replica may (thoth-ng-5eyq.14).
-                        (true, true) if now >= bound || out.len() + 1 < c.shards.len() => {
+                        (true, true) if out.len() + 1 < c.shards.len() => {
                             out.insert(at);
                         }
-                        (true, false) if now >= bound => {
+                        // With `allow_partial` too, its last Shard: as without it.
+                        (true, _) if now >= bound => {
                             // Saying why, with `Retry-After`, only if a Replica of this Shard
                             // refused as not eligible (thoth-ng-5eyq.12: before, the last such
                             // refusal of any Shard, maybe one answered since, stale or not).
@@ -685,7 +695,19 @@ impl Coordinator {
                             return Err(why.unwrap_or(ApiError::ShardUnavailable));
                         }
                         (true, _) => {
+                            // Asleep, it does no work: its place in the search cap is given back
+                            // meanwhile, so that searches waiting on a Shard never fill the cap
+                            // the others need, and taken again to run again, refused 429 if
+                            // none is free (thoth-ng-5eyq.56: before, at 10 searches a second
+                            // each holding one for 27 s, every search was refused 429, those
+                            // allowing stale results and those of other Collections among them).
+                            // shortcut: the searches asleep so are bounded in number only by
+                            // the rate they come at times the failover's wait; bound them apart
+                            // if a flood of them against a Shard that lost its majority shows in
+                            // a Node's memory
+                            drop(slot);
                             tokio::time::sleep_until((now + pause).min(bound).into()).await;
+                            slot = self.search_slot()?;
                             pause = (pause * 2).min(Duration::from_millis(500));
                             // Each asked stale again after the pause.
                             if let Some(refused) = stale.get_mut(&at) {
