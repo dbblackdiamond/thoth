@@ -389,7 +389,7 @@ impl Coordinator {
             let answer = tokio::select! {
                 answer = tokio::time::timeout_at(attempt.into(), call) => answer,
                 () = moved => {
-                    tracing::info!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica had not answered a replicated Shard's op when this Node heard of another Primary Replica: that one is asked");
+                    tracing::debug!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica had not answered a replicated Shard's op when its route moved on: the op is sent where it goes");
                     continue;
                 }
             };
