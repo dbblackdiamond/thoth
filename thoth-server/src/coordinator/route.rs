@@ -343,8 +343,10 @@ impl Coordinator {
     /// answered yet once the route moves on to a Primary Replica of a later term than this
     /// Node knew of at the send, as when its Replica hears of the next, is given up and the op
     /// sent there at once, so a Primary Replica hung holds it no longer than its successor
-    /// takes to be elected (thoth-ng-5eyq.55); a route moved by another op's refusal at the same
-    /// term gives up no call. A write not answered, or refused with its outcome unknown, is sent
+    /// takes to be elected (thoth-ng-5eyq.55); so is one to a Data Replica this Node's Replica
+    /// does not name, after a heartbeat, and the route moves on from it; a route moved by
+    /// another op's refusal at the same term gives up no call ([`Groups::given_up`]). A write
+    /// not answered, or refused with its outcome unknown, is sent
     /// again under its Op id, which deduplicates it.
     ///
     /// shortcut: a Node holding no Replica of the Shard hears of the next Primary Replica only
@@ -353,6 +355,7 @@ impl Coordinator {
     /// writes in production (thoth-ng-5eyq.26).
     ///
     /// [`Groups::route`]: crate::groups::Groups::route
+    /// [`Groups::given_up`]: crate::groups::Groups::given_up
     pub(crate) async fn on_group(
         &self,
         catalog: &Catalog,
@@ -381,22 +384,20 @@ impl Coordinator {
             };
             let now = Instant::now();
             let attempt = now + bound.saturating_duration_since(now) / 2;
-            // Given up once the route moves on to a Primary Replica of a later term than known at
-            // the send, as when this Node's Replica hears of the next: a call to one hung is not
-            // held to the attempt's end; another op's refusal at the same term gives up none.
-            let moved = async {
+            // A call to a Data Replica hung is not held to the attempt's end ([`Groups::given_up`]).
+            let given_up = async {
                 loop {
                     tokio::time::sleep(ROUTE_CHECK).await;
-                    let (now, seen) = self.groups.route(identity, replicas);
-                    if seen > sent && now != to {
+                    if (self.groups).given_up(identity, replicas, (to, sent), now.elapsed()) {
                         return;
                     }
                 }
             };
             let answer = tokio::select! {
                 answer = tokio::time::timeout_at(attempt.into(), call) => answer,
-                () = moved => {
-                    tracing::debug!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica had not answered a replicated Shard's op when a later Primary Replica was known: the op is sent there");
+                () = given_up => {
+                    tracing::debug!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica had not answered a replicated Shard's op once another was known Primary Replica: the op is sent on");
+                    self.groups.refused(identity, replicas, (to, 0), None);
                     if Instant::now() >= bound {
                         return no_primary();
                     }

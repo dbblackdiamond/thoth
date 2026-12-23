@@ -1345,6 +1345,39 @@ impl Groups {
         (to, heard.map_or(0, |(at, _)| at).max(named))
     }
 
+    /// Whether a call of an op of replicated Shard `identity` to `to`, sent `waited` ago with the
+    /// route at term `sent` ([`Self::route`]), is given up (thoth-ng-5eyq.55): at once once the
+    /// route goes to a Primary Replica of a later term, as when this Node's Replica hears of the
+    /// next; after a heartbeat once this Node's Replica names another Primary Replica at a term
+    /// no earlier than the route's, as `to` then is not one, and a Data Replica that is not
+    /// refuses at once: so a route moved on from a Primary Replica that did not serve, onto one
+    /// hung, holds no op to the attempt's end. Another op's refusal at the same term, moving
+    /// the route, gives up no call.
+    pub(crate) fn given_up(
+        &self,
+        identity: ShardIdentity,
+        replicas: &BTreeSet<Uuid>,
+        (to, sent): (Uuid, u64),
+        waited: Duration,
+    ) -> bool {
+        self.given_up_by(identity, replicas, (to, sent), waited, self.known(identity))
+    }
+
+    /// [`Self::given_up`], this Node's Replica at term `known.0` naming `known.1` Primary Replica.
+    fn given_up_by(
+        &self,
+        identity: ShardIdentity,
+        replicas: &BTreeSet<Uuid>,
+        (to, sent): (Uuid, u64),
+        waited: Duration,
+        known: (u64, Option<Uuid>),
+    ) -> bool {
+        let (now, seen) = self.route_by(identity, replicas, known);
+        let other = known.1.is_some_and(|k| k != to) && known.0 >= sent;
+        let heartbeat = Duration::from_millis(self.raft.heartbeat_interval);
+        (seen > sent && now != to) || (other && waited >= heartbeat)
+    }
+
     /// The Raft term of this Node's Replica of `identity` and the Primary Replica it knows, by
     /// openraft's metrics: `(0, None)` with none running here.
     fn known(&self, identity: ShardIdentity) -> (u64, Option<Uuid>) {
@@ -2589,5 +2622,65 @@ mod tests {
         refused(n(1), (5, None));
         assert_eq!(route((5, None)), (n(2), 4));
         assert_eq!(route((5, Some(n(3)))), (n(3), 5));
+    }
+
+    /// thoth-ng-5eyq.55: a call is given up at once once a Primary Replica of a later term is
+    /// known, after a heartbeat once this Node's Replica names another at a term no earlier than
+    /// the route's, and never as another op's refusal moves the route at the same term, nor
+    /// while this Node's Replica names the one called or is behind the route.
+    #[test]
+    fn a_call_is_given_up_once_another_primary_replica_is_known_and_not_as_another_op_moves_the_route(
+    ) {
+        let n = Uuid::from_u128;
+        let network = crate::transport::InMemoryNetwork::new(1, Default::default());
+        let groups = Groups::new(
+            n(2),
+            Arc::new(thoth_engine::fs::RealFs),
+            network.transport("2"),
+            Weak::new(),
+            &EngineConfig::default(),
+            Arc::default(),
+        );
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 7,
+            shard_id: 0,
+        };
+        let replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        let (now, beat) = (Duration::ZERO, Duration::from_secs(1));
+        let given_up =
+            |call, waited, known| groups.given_up_by(identity, &replicas, call, waited, known);
+        // Sent to Node 1, the Primary Replica of term 4 this Node's Replica names: held, however
+        // long, until it names Node 3 at term 5.
+        let one = (4, Some(n(1)));
+        assert!(!given_up((n(1), 4), beat * 30, one));
+        assert!(!given_up((n(1), 4), beat * 30, (5, None)), "an election");
+        assert!(
+            given_up((n(1), 4), now, (5, Some(n(3)))),
+            "a later term, at once"
+        );
+        // A refusal named Node 1 Primary Replica of term 4; Node 1's refusal of another op moves
+        // the route on, and gives up no call to it, this Node's Replica naming it or none here.
+        groups.refused_by(identity, &replicas, (n(3), 4), Some(n(1)), (0, None));
+        groups.refused_by(identity, &replicas, (n(1), 4), None, (0, None));
+        assert_eq!(groups.route_by(identity, &replicas, (0, None)), (n(2), 4));
+        assert!(!given_up((n(1), 4), beat * 30, (0, None)));
+        assert!(!given_up((n(1), 4), beat * 30, one));
+        // From no route heard of, its own Replica, the Primary Replica of term 4, refused naming
+        // none: the route moves on to Node 3, which, not that Primary Replica, is passed over
+        // once silent a heartbeat.
+        lock(&groups.routes).clear();
+        let itself = (4, Some(n(2)));
+        groups.refused_by(identity, &replicas, (n(2), 4), None, itself);
+        assert_eq!(groups.route_by(identity, &replicas, itself), (n(3), 4));
+        assert!(!given_up((n(3), 4), beat / 2, itself));
+        assert!(given_up((n(3), 4), beat, itself));
+        // Nor with this Node's Replica behind the route, which a refusal took to term 6.
+        groups.refused_by(identity, &replicas, (n(1), 6), Some(n(3)), itself);
+        assert!(!given_up((n(3), 6), beat * 30, itself));
+        assert!(
+            !given_up((n(3), 6), beat * 30, (0, None)),
+            "no Replica here"
+        );
     }
 }
