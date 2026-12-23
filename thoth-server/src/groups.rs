@@ -1320,16 +1320,29 @@ impl Groups {
     /// route to a Primary Replica deposed, as one hung, is left once this Node's Replica hears
     /// of the next (thoth-ng-5eyq.55). A hint only: the Replica there checks it is the Primary
     /// Replica, by its lease or a Read barrier, never by openraft's metrics (thoth-ng-5eyq.28).
-    pub(crate) fn route(&self, identity: ShardIdentity, replicas: &BTreeSet<Uuid>) -> Uuid {
+    /// With the latest Raft term at which this Node knows a Primary Replica: its Replica's, if
+    /// it names one, or the route's.
+    pub(crate) fn route(&self, identity: ShardIdentity, replicas: &BTreeSet<Uuid>) -> (Uuid, u64) {
+        self.route_by(identity, replicas, self.known(identity))
+    }
+
+    /// [`Self::route`], this Node's Replica at term `term` naming `known` Primary Replica.
+    fn route_by(
+        &self,
+        identity: ShardIdentity,
+        replicas: &BTreeSet<Uuid>,
+        (term, known): (u64, Option<Uuid>),
+    ) -> (Uuid, u64) {
         let heard = lock(&self.routes).get(&identity).copied();
-        let (term, known) = self.known(identity);
         let later = known.filter(|_| heard.is_none_or(|(at, _)| term > at));
-        [later, heard.map(|(_, node)| node), known, Some(self.node)]
+        let to = [later, heard.map(|(_, node)| node), known, Some(self.node)]
             .into_iter()
             .flatten()
             .find(|n| replicas.contains(n))
             .or_else(|| replicas.first().copied())
-            .unwrap_or(self.node)
+            .unwrap_or(self.node);
+        let named = known.map_or(0, |_| term);
+        (to, heard.map_or(0, |(at, _)| at).max(named))
     }
 
     /// The Raft term of this Node's Replica of `identity` and the Primary Replica it knows, by
@@ -1480,13 +1493,27 @@ impl Groups {
     /// no Replica that serves): the next op goes to `leader` if it is one of the Data Replicas
     /// `replicas` and `term` is no earlier than the route's, so that a refusal answered late
     /// never takes the route back to an earlier Primary Replica; else to the Data Replica after
-    /// `from`, in id order, unless another op's refusal moved the route already.
+    /// `from`, in id order, unless another op's refusal moved the route already. That move
+    /// outranks this Node's Replica naming `from` Primary Replica, until it names one of a
+    /// later term ([`Self::route`]); this Node's own Replica, whose lease lapsed, among them.
     pub(crate) fn refused(
+        &self,
+        identity: ShardIdentity,
+        replicas: &BTreeSet<Uuid>,
+        refusal: (Uuid, u64),
+        leader: Option<Uuid>,
+    ) {
+        self.refused_by(identity, replicas, refusal, leader, self.known(identity))
+    }
+
+    /// [`Self::refused`], this Node's Replica at term `known.0` naming `known.1` Primary Replica.
+    fn refused_by(
         &self,
         identity: ShardIdentity,
         replicas: &BTreeSet<Uuid>,
         (from, term): (Uuid, u64),
         leader: Option<Uuid>,
+        known: (u64, Option<Uuid>),
     ) {
         let mut routes = lock(&self.routes);
         let heard = routes.get(&identity).copied();
@@ -1501,8 +1528,13 @@ impl Groups {
         }
         let after = replicas.range(from..).filter(|n| **n != from);
         if let Some(next) = after.chain(replicas).find(|n| **n != from) {
-            // No later term heard of: the route's stays.
-            routes.insert(identity, (heard.map_or(0, |(at, _)| at), *next));
+            // At the term this Node's Replica names `from` at, if it does: the move outranks
+            // that Replica's view until it names a Primary Replica of a later term.
+            let named = match known {
+                (term, Some(l)) if l == from => term,
+                _ => 0,
+            };
+            routes.insert(identity, (heard.map_or(0, |(at, _)| at).max(named), *next));
         }
     }
 
@@ -2474,33 +2506,33 @@ mod tests {
             shard_id: 0,
         };
         let replicas = BTreeSet::from([n(1), n(2), n(3)]);
-        assert_eq!(groups.route(identity, &replicas), n(2), "its own Replica");
+        assert_eq!(groups.route(identity, &replicas).0, n(2), "its own Replica");
         let elsewhere = BTreeSet::from([n(3), n(4), n(5)]);
-        assert_eq!(groups.route(identity, &elsewhere), n(3), "the lowest");
+        assert_eq!(groups.route(identity, &elsewhere).0, n(3), "the lowest");
         groups.refused(identity, &replicas, (n(2), 0), None);
-        assert_eq!(groups.route(identity, &replicas), n(3));
+        assert_eq!(groups.route(identity, &replicas).0, n(3));
         // Another op refused by Node 2 before the first's refusal moved the route.
         groups.refused(identity, &replicas, (n(2), 0), None);
-        assert_eq!(groups.route(identity, &replicas), n(3));
+        assert_eq!(groups.route(identity, &replicas).0, n(3));
         groups.refused(identity, &replicas, (n(3), 0), None);
         assert_eq!(
-            groups.route(identity, &replicas),
+            groups.route(identity, &replicas).0,
             n(1),
             "round to the lowest"
         );
         // A refusal by Node 2 answered late, the route moved past it since: it stays.
         groups.refused(identity, &replicas, (n(2), 0), None);
-        assert_eq!(groups.route(identity, &replicas), n(1));
+        assert_eq!(groups.route(identity, &replicas).0, n(1));
         groups.refused(identity, &replicas, (n(1), 4), Some(n(3)));
-        assert_eq!(groups.route(identity, &replicas), n(3));
+        assert_eq!(groups.route(identity, &replicas).0, n(3));
         // A Primary Replica of a later term, then one of an earlier term named late.
         groups.refused(identity, &replicas, (n(3), 5), Some(n(2)));
-        assert_eq!(groups.route(identity, &replicas), n(2));
+        assert_eq!(groups.route(identity, &replicas).0, n(2));
         groups.refused(identity, &replicas, (n(1), 4), Some(n(3)));
-        assert_eq!(groups.route(identity, &replicas), n(2), "an earlier term");
+        assert_eq!(groups.route(identity, &replicas).0, n(2), "an earlier term");
         groups.refused(identity, &replicas, (n(2), 5), Some(n(9)));
         assert_eq!(
-            groups.route(identity, &replicas),
+            groups.route(identity, &replicas).0,
             n(3),
             "no Data Replica named"
         );
@@ -2512,5 +2544,50 @@ mod tests {
         drop(gate);
         groups.prune(&Catalog::default());
         assert!(lock(&groups.gates).is_empty());
+    }
+
+    /// thoth-ng-5eyq.55: the route moved off a Data Replica that did not serve outranks this
+    /// Node's Replica naming that one Primary Replica, until it names one of a later term; one
+    /// moved during an election, the Replica naming none, gives way to the Primary Replica it
+    /// then names. The term `route` returns rises only as a Primary Replica of a later term is
+    /// known, not as another op's refusal moves the route.
+    #[test]
+    fn a_route_moved_off_a_data_replica_outranks_this_node_s_replica_naming_it_until_a_later_term()
+    {
+        let n = Uuid::from_u128;
+        let network = crate::transport::InMemoryNetwork::new(1, Default::default());
+        let groups = Groups::new(
+            n(2),
+            Arc::new(thoth_engine::fs::RealFs),
+            network.transport("2"),
+            Weak::new(),
+            &EngineConfig::default(),
+            Arc::default(),
+        );
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 7,
+            shard_id: 0,
+        };
+        let replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        let route = |known| groups.route_by(identity, &replicas, known);
+        let refused = |from, known| groups.refused_by(identity, &replicas, (from, 0), None, known);
+        // Its own Replica, the Primary Replica at term 4, refuses naming none (its lease lapsed):
+        // the route moves on, and stays off it while it names itself at term 4.
+        let itself = (4, Some(n(2)));
+        assert_eq!(route(itself), (n(2), 4));
+        refused(n(2), itself);
+        assert_eq!(route(itself), (n(3), 4), "off itself");
+        // Node 3, which it names at term 4, not reached: the route moves on again.
+        let three = (4, Some(n(3)));
+        refused(n(3), three);
+        assert_eq!(route(three), (n(1), 4), "off Node 3");
+        // A Primary Replica of term 5 named: it goes there, at the later term.
+        assert_eq!(route((5, Some(n(3)))), (n(3), 5));
+        // During term 5's election, naming none: moved off Node 1 at the route's term, so the
+        // Primary Replica of term 5, once named, outranks the move.
+        refused(n(1), (5, None));
+        assert_eq!(route((5, None)), (n(2), 4));
+        assert_eq!(route((5, Some(n(3)))), (n(3), 5));
     }
 }

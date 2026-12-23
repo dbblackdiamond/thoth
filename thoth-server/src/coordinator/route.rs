@@ -340,10 +340,11 @@ impl Coordinator {
     /// tenths of the request deadline from `start`, past the ingest wait that
     /// [`Coordinator::served`] holds a call for: an election takes up to the group's election
     /// timeout, as a Move's hand-over does; then [`ApiError::NoPrimaryReplica`]. A call not
-    /// answered yet once the route moves on, as when this Node's Replica hears of a later
-    /// Primary Replica, is given up and the op sent where the route then goes, at once, so a
-    /// Primary Replica hung holds it no longer than its successor takes to be elected
-    /// (thoth-ng-5eyq.55). A write not answered, or refused with its outcome unknown, is sent
+    /// answered yet once the route moves on to a Primary Replica of a later term than this
+    /// Node knew of at the send, as when its Replica hears of the next, is given up and the op
+    /// sent there at once, so a Primary Replica hung holds it no longer than its successor
+    /// takes to be elected (thoth-ng-5eyq.55); a route moved by another op's refusal at the same
+    /// term gives up no call. A write not answered, or refused with its outcome unknown, is sent
     /// again under its Op id, which deduplicates it.
     ///
     /// shortcut: a Node holding no Replica of the Shard hears of the next Primary Replica only
@@ -363,10 +364,14 @@ impl Coordinator {
         let bound = start + self.server.request_deadline * 9 / 10;
         let (here, mut catalog) = (self.node_id(), Arc::new(catalog.clone()));
         let (mut pause, mut hops) = (Duration::from_millis(10), 0);
+        let no_primary = || {
+            tracing::warn!(shard = %identity.label(), "no Data Replica served a replicated Shard's op as its Primary Replica by nine tenths of the request deadline: answered 503");
+            Err(ApiError::NoPrimaryReplica)
+        };
         loop {
             let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
             let replicas = &c.shards[at].data_replicas;
-            let to = self.groups.route(identity, replicas);
+            let (to, sent) = self.groups.route(identity, replicas);
             let call = async {
                 match (to == here, self.remote()) {
                     (true, Some(remote)) => remote.call(&request).await,
@@ -376,12 +381,14 @@ impl Coordinator {
             };
             let now = Instant::now();
             let attempt = now + bound.saturating_duration_since(now) / 2;
-            // Given up once the route moves on, as when this Node's Replica hears of a later
-            // Primary Replica: a call to one hung is not held to the attempt's end (5eyq.55).
+            // Given up once the route moves on to a Primary Replica of a later term than known at
+            // the send, as when this Node's Replica hears of the next: a call to one hung is not
+            // held to the attempt's end; another op's refusal at the same term gives up none.
             let moved = async {
                 loop {
                     tokio::time::sleep(ROUTE_CHECK).await;
-                    if self.groups.route(identity, replicas) != to {
+                    let (now, seen) = self.groups.route(identity, replicas);
+                    if seen > sent && now != to {
                         return;
                     }
                 }
@@ -389,7 +396,10 @@ impl Coordinator {
             let answer = tokio::select! {
                 answer = tokio::time::timeout_at(attempt.into(), call) => answer,
                 () = moved => {
-                    tracing::debug!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica had not answered a replicated Shard's op when its route moved on: the op is sent where it goes");
+                    tracing::debug!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica had not answered a replicated Shard's op when a later Primary Replica was known: the op is sent there");
+                    if Instant::now() >= bound {
+                        return no_primary();
+                    }
                     continue;
                 }
             };
@@ -425,8 +435,7 @@ impl Coordinator {
             }
             let now = Instant::now();
             if now >= bound {
-                tracing::warn!(shard = %identity.label(), "no Data Replica served a replicated Shard's op as its Primary Replica by nine tenths of the request deadline: answered 503");
-                return Err(ApiError::NoPrimaryReplica);
+                return no_primary();
             }
             tokio::time::sleep_until((now + pause).min(bound).into()).await;
             (pause, hops) = ((pause * 2).min(Duration::from_millis(500)), 0);
