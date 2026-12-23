@@ -554,6 +554,7 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `searches_per_search_turn` | `4` | Places in the default search cap per Engine search turn (`cpu.max_searching_cores`) and per Node. Read only when `max_searches_in_flight` is `0`. |
 | `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source, takes no step and does not wait, caught up, until it can lead for this long is cancelled by the Leader (`docs/design/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
 | `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/design/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
+| `replication_heartbeat` | `1s` | The heartbeat interval of every Shard's Replication group, on a Collection created with `data_replicas` above 1 (`docs/design/replication-wal-design.md` section 11). A Data Replica that hears no heartbeat for three to four times it starts an election, so it sets how long writes and gets wait after a Primary Replica's Node is lost; a Primary Replica that hears no majority for twelve times it steps down. The Catalog's own Raft keeps its settings. Collections of one copy have no Replication group and ignore it. |
 
 Constraints:
 
@@ -571,6 +572,7 @@ Constraints:
   be `host:port` with a port above 0, as must `api_address` when set. A cluster key file that is
   set must hold a key.
 - `raise_cluster_level` must be `auto` or `manual`.
+- `replication_heartbeat` must be 1ms to 60s.
 
 When to change them:
 
@@ -610,6 +612,14 @@ When to change them:
   if the source's searches slow during a Move; raise it, or set `0`, when a Move must end fast,
   as when emptying a Node. The export's hash, which reads every file of the Shard once before
   the copy, is not paced.
+- **`replication_heartbeat`**: a trade between failover time and idle cost. Measured on one
+  host with 500 Shards a Node (`docs/performance/replication-measures.md` section 9), writes
+  resumed after a Primary Replica's Node was killed in 7.5 s at `1s`, 14.9 s at `2s` and 36.9 s
+  at `5s`, while a Data Replica's Node took 56 %, 51 % and 48 % of a core at idle. At `5s` a
+  failover outlasts the 30 s Freshness bound, so complete searches are refused for part of it.
+  Raise it to `2s` only if a Node holding many Shards needs the CPU. **Set the same value on
+  every Node**: a Replica whose election timeout is shorter than its Primary Replica's
+  heartbeat starts needless elections.
 - **`request_bytes`**: a request holds its share until it is answered, so while its Batches
   commit its bytes count here and in `memory.ingest_bytes`. Lower it on a small host; raise it
   for many concurrent large batch writes.

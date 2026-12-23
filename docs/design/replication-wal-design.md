@@ -2,7 +2,7 @@
 
 **Architecture assessment · 16 December 2026**  
 **Scope** — `main` at `e38ca4ee` and `feat/ha` at `4dedd363`  
-**Status** — Prototype built through stage 3 on `feat/new-ha-prototype` (16 to 22 December 2026). All five conditions of section 12 held; the decision report, `replication-wal-decision.md`, recommends switching. Awaiting the owner's decision.  
+**Status** — Prototype built through stage 3 on `feat/new-ha-prototype` (16 to 22 December 2026). All five conditions of section 12 held (`replication-wal-decision.md`). **Adopted** (owner, 2026-12-22): this design replaces the In-sync design, and release is built on the prototype.  
 **Vocabulary** — `GLOSSARY.md` holds the terms the implementation uses. This document's plain words map to them: a copy is a Replica, a voter a Data Replica, a learner a Search-only Replica, a Shard's leader its Primary Replica, its Raft group its Replication group, the WAL the Replication WAL, a snapshot a Shard snapshot, and a generation of installed state a Replica generation. Code, tests, messages and later documents use the glossary's terms.
 
 ## Executive summary
@@ -579,7 +579,8 @@ Compare the prototype with a Collection of one copy on `main`, on the same hardw
 | 2026-12-18 | Checkpoint 1: go on to the cluster; the design unchanged | `replication-wal-checkpoint-1.md` |
 | 2026-12-18 | Fix the refused hand-over (`thoth-ng-5eyq.30`) in our code; report it to openraft later (`thoth-ng-5eyq.33`) | `thoth-ng-5eyq.30` |
 | 2026-12-20 | Checkpoint 2: go on to stage 3; the design unchanged | `replication-wal-checkpoint-2.md` |
-| Pending | Whether to switch, and the heartbeat | `replication-wal-decision.md` |
+| 2026-12-22 | Switch to this design and build release on the prototype | `replication-wal-decision.md` |
+| 2026-12-22 | Keep the 1 s heartbeat for now, as the configuration option `server.replication_heartbeat` (1 ms to 60 s, the same on every Node) | `replication-wal-decision.md`, `docs/operations/configuration.md` |
 
 **Limits of this assessment.** The prototype measured the latency overlap of section 4 and the cost of many Replication groups (`docs/performance/replication-measures.md`), but on one host: four Nodes sharing its CPU, disk and loopback, up to 500 Shards a Node. A real multi-host network, and the capacity of five to twelve indexed Replicas, remain unmeasured (stage 4). The integration is exercised through stage 3, judged by the two simulations and the two TLA+ models of recovery and freshness; nothing models the Catalog or placement. The Stage 2 assessment draws on selected code paths, commit history and the model's README. It does not constitute a line-by-line audit of `Replication.tla` or a new model-checking run. The operations of section 9 beyond stage 3 (Moves of replicated Shards, replacing a Data Replica, removing a Node, lossy recovery, Delete jobs by filter) are design text only: the prototype refuses them, and `thoth-ng-5eyq.26` lists them.
 

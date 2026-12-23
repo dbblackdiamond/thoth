@@ -896,11 +896,8 @@ pub(crate) const GET_WITHIN: Duration = Duration::from_secs(2);
 /// `config` with a heartbeat every `heartbeat`, and an election timeout of three to four times
 /// it, as [`group::config`]'s 3 to 4 s at its 1 s heartbeat. openraft's leader lease, its longest
 /// election timeout, follows; so do the step-down margin ([`quorum_lost_after`]) and a probe's
-/// wait ([`probe_within`]). Pre-Vote and the rest stay as they are.
-///
-/// shortcut: a measurement setting, the 1 s heartbeat tried first (owner, 2026-12-16) and raised
-/// only if the idle CPU of many groups asks for it; settle it, and the waits that stay fixed,
-/// once thoth-ng-5eyq.15 has measured 1, 2 and 5 s.
+/// wait ([`probe_within`]). Pre-Vote and the rest stay as they are. The heartbeat is
+/// `server.replication_heartbeat`, 1 s by default (owner, 2026-12-22).
 fn beat(config: &openraft::Config, heartbeat: Duration) -> Arc<openraft::Config> {
     let ms = heartbeat.as_millis() as u64;
     let config = openraft::Config {

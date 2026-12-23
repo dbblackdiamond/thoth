@@ -32,7 +32,7 @@
 //!   search_freshness_bound: 30s   # a replicated Shard's Replica answers a search only under a
 //!   search_probe_interval: 1s     # Confirmation asked for within the bound, less the margin
 //!   search_clock_margin: 100ms
-//!   replication_heartbeat: 1s     # measurement setting: the Replication groups' heartbeat
+//!   replication_heartbeat: 1s     # the Replication groups' heartbeat, election timeout 3-4x it
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -138,14 +138,15 @@ pub struct ServerConfig {
     /// on may run slow over the bound.
     #[serde(with = "humantime_serde")]
     pub search_clock_margin: Duration,
-    /// A measurement setting: the heartbeat interval of every Shard's Replication group, its
-    /// election timeout three to four times it, and with it openraft's leader lease, the
-    /// step-down margin (three longest election timeouts) and a probe's wait (two heartbeats, at
-    /// least 2 s). The Catalog's own Raft keeps its settings; Pre-Vote stays on. 1 s, the
-    /// heartbeat tried first (owner, 2026-12-16, from spike thoth-ng-5eyq.20), raised only if the
-    /// idle CPU of many groups asks for it: thoth-ng-5eyq.15 measures 1, 2 and 5 s. Not raised
-    /// with it: a get's Read barrier wait (2 s), a search's lease wait (1 s), a planned stop's
-    /// hand-over waits (2 s each, 5 s in all) and `search_probe_interval`.
+    /// The heartbeat interval of every Shard's Replication group, its election timeout three to
+    /// four times it, and with it openraft's leader lease, the step-down margin (three longest
+    /// election timeouts) and a probe's wait (two heartbeats, at least 2 s). The Catalog's own
+    /// Raft keeps its settings; Pre-Vote stays on. 1 s by default (owner, 2026-12-22): a write
+    /// fails over in about 7.5 s, where 2 s takes about 15 s and 5 s about 37 s, past the
+    /// Freshness bound; 5 s saves about 9 points of a core per 500 Shards on a Node
+    /// (`docs/performance/replication-measures.md` section 9). Not scaled with it: a get's Read
+    /// barrier wait (2 s), a search's lease wait (1 s), a planned stop's hand-over waits (2 s
+    /// each, 5 s in all) and `search_probe_interval`.
     #[serde(with = "humantime_serde")]
     pub replication_heartbeat: Duration,
     /// Tests only, never read from the file: the clock this Node ages its Confirmations on runs

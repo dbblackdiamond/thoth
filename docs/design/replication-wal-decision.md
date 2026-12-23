@@ -330,4 +330,6 @@ The branch adds 35,683 lines of Rust and removes 360.
 
 ## Decision
 
-Pending the owner's decision.
+**Switch to this design** (owner, 2026-12-22): "The data for this design is pretty compelling, so we need to switch to it." Release is built on the prototype. Next come .55 and .56, then the hardening list (.26), then stages 4 and 5 on several hosts.
+
+**Keep the 1 s heartbeat for the time being** (owner, 2026-12-22), as a configuration option. It is `server.replication_heartbeat`: 1 s by default, 1 ms to 60 s, and the same on every Node. It is now documented in `docs/operations/configuration.md`, section 16, with the measured trade-off, and its `shortcut:` marker is lifted.
