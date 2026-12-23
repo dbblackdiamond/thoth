@@ -512,7 +512,8 @@ fn the_primary_replica_s_node_killed_writes_and_gets_resume_and_the_node_restart
 fn the_primary_replica_s_node_hung_writes_and_gets_through_the_others_resume_as_after_a_kill() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    let deadline = Duration::from_secs(30);
+    let nodes = cluster(&network, &dirs, deadline);
     let mut body = decl("replicated", 1, 3);
     body["search_replicas"] = json!(4);
     create(&nodes[0], &body);
@@ -550,12 +551,14 @@ fn the_primary_replica_s_node_hung_writes_and_gets_through_the_others_resume_as_
         })
     });
     let answered = runtime().block_on(futures_util::future::join_all(ops));
-    // Each answered by 11 s, the 8 s of a lease and the longest election timeout and 3 s more,
-    // or 3 s after it was sent: after a kill, 7.3 s.
+    // Each answered once a new Primary Replica may be elected, the lease and the longest election
+    // timeout, 4 heartbeats each, and 4 s more, or 4 s after it was sent; after a kill, 7.3 s. Short
+    // of the half of nine tenths of the deadline a call the hung Node took was held for.
+    let heartbeat = thoth_server::config::ServerConfig::default().replication_heartbeat;
+    let (elected, slack) = (heartbeat * 8, Duration::from_secs(4));
+    assert!(elected + slack < deadline * 9 / 20);
     let late: Vec<_> = (answered.iter())
-        .filter(|(sent, done, ..)| {
-            *done > (*sent + Duration::from_secs(3)).max(Duration::from_secs(11))
-        })
+        .filter(|(sent, done, ..)| *done > (*sent + slack).max(elected + slack))
         .map(|(sent, done, write, ..)| {
             format!(
                 "{} {sent:.2?} -> {done:.2?}",
