@@ -9,7 +9,7 @@
 //! deadline (section 8, a Move's hand-over); nothing of it waits past nine tenths of the request
 //! deadline from the request's start. A search goes, per Shard, to a Node holding an in-sync
 //! Replica, the same way (section 6.2).
-use super::search::Stale;
+use super::search::{Refusals, Stale};
 use super::*;
 use crate::catalog::{MoveStep, ShardRange};
 use crate::shard_service::{self, ShardRequest, ShardResponse};
@@ -173,7 +173,11 @@ impl Coordinator {
     /// answer stale (`stale`), among those that have not refused it since. `None` is this
     /// Node, first when it answers for any. 503 for a Shard with no in-sync Replica, or one on a
     /// Node the Catalog has no cluster address for, as a lost one; with `partial`, such a Shard
-    /// is left out instead, and returned by its position.
+    /// is left out instead, and returned by its position. A replicated Shard's Replica on such a
+    /// Node refuses as one not reached, with `partial` too, its refusal recorded in `why`, so
+    /// that the search asks another ([`Coordinator::unrouted`], thoth-ng-5eyq.66: before, 503,
+    /// or the Shard left out, at once). The Shards `lost` are left out, routed nowhere, so that
+    /// none of their Replicas refuses again.
     ///
     /// [`Groups::search_copy`]: crate::groups::Groups::search_copy
     pub(super) fn search_route(
@@ -183,11 +187,16 @@ impl Coordinator {
         partial: bool,
         ((seed, named), stale): ((u64, &[u64]), &Stale),
         vector: Option<u16>,
+        (lost, why): (&BTreeSet<usize>, &Refusals),
     ) -> Result<SearchRoute, ApiError> {
         let here = self.node_id();
         let (mut nodes, mut missing) = (BTreeMap::<_, Vec<usize>>::new(), BTreeSet::new());
         let mut copies = vec![None; c.shards.len()];
         for (at, s) in c.shards.iter().enumerate() {
+            if lost.contains(&at) {
+                missing.insert(at);
+                continue;
+            }
             if s.replicated() {
                 let replicas = match stale.get(&at) {
                     Some(refused) if !s.replicas().is_subset(refused) => {
@@ -221,8 +230,10 @@ impl Coordinator {
         for (node, ats) in nodes {
             match node.map(|n| self.client(catalog, Some(n))).transpose() {
                 Ok(client) => route.push((client, ats)),
-                Err(_) if partial => missing.extend(ats),
-                Err(e) => return Err(e),
+                Err(e) => match self.unrouted(c, ((&copies, why), &ats), partial, e) {
+                    ApiError::ShardUnavailable if partial => missing.extend(ats),
+                    e => return Err(e),
+                },
             }
         }
         Ok((route, missing, copies))
@@ -840,12 +851,13 @@ mod tests {
             .clone();
         c.shards[1].in_sync = BTreeSet::from([Uuid::now_v7()]);
         c.shards[2].in_sync.clear();
+        let none = (&BTreeSet::new(), &Refusals::default());
         let refused = node
-            .search_route(&catalog, &c, false, ((0, &[]), &Stale::new()), None)
+            .search_route(&catalog, &c, false, ((0, &[]), &Stale::new()), None, none)
             .err();
         assert_eq!(refused, Some(ApiError::ShardUnavailable));
         let (route, missing, _) = node
-            .search_route(&catalog, &c, true, ((0, &[]), &Stale::new()), None)
+            .search_route(&catalog, &c, true, ((0, &[]), &Stale::new()), None, none)
             .unwrap();
         assert_eq!(missing, BTreeSet::from([1, 2]));
         let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
@@ -853,8 +865,7 @@ mod tests {
     }
 
     /// thoth-ng-5eyq.11: a search of a replicated Shard reads no In-sync set: it goes to one of
-    /// its Data Replicas, this Node's here, whether the In-sync set names another Node or none;
-    /// a token naming another Replica sends it there.
+    /// its Data Replicas, this Node's here, whether the In-sync set names another Node or none.
     #[test]
     fn a_search_of_a_replicated_shard_routes_among_its_data_replicas_reading_no_in_sync_set() {
         let network = InMemoryNetwork::new(0, Faults::default());
@@ -874,19 +885,68 @@ mod tests {
         c.shards[0].data_replicas = BTreeSet::from([here, other, Uuid::now_v7()]);
         for in_sync in [BTreeSet::from([Uuid::now_v7()]), BTreeSet::new()] {
             c.shards[0].in_sync = in_sync;
+            let none = (&BTreeSet::new(), &Refusals::default());
             let (route, missing, copies) = node
-                .search_route(&catalog, &c, false, ((0, &[]), &Stale::new()), None)
+                .search_route(&catalog, &c, false, ((0, &[]), &Stale::new()), None, none)
                 .unwrap();
             assert!(missing.is_empty());
             let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
             assert_eq!((route, copies), (vec![(true, &vec![0])], vec![Some(here)]));
         }
-        // Named by a token, the other Replica: its Node has no address here, so it is lost.
-        let named = [other.as_u128() as u64];
-        let (_, missing, copies) = node
-            .search_route(&catalog, &c, true, ((0, &named), &Stale::new()), None)
+    }
+
+    /// thoth-ng-5eyq.66: a replicated Shard's Replica on a Node the Catalog holds no cluster
+    /// address for, as one joining or leaving, here the one a page's token names, refuses a
+    /// search as one not reached, by the default policy and with `allow_partial`, its refusal
+    /// recorded as such, not as an internal error, so the search waits for it as for any that
+    /// may mend ([`Coordinator::search`]); passed over as the search passes over a refusal, the
+    /// next round goes to another Replica. A Shard left out is routed nowhere, so refuses
+    /// nothing more. Before, the search answered 503 at once, or left the Shard out, though
+    /// another Replica would answer.
+    #[test]
+    fn a_search_passes_over_a_replica_on_a_node_with_no_cluster_address_for_another() {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path(), &network);
+        let decl = json!({ "name": "notes", "shards": 1, "fields": { "title": {} } });
+        let create = node.create_collection("default", serde_json::from_value(decl).unwrap());
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(create)
             .unwrap();
-        assert_eq!((missing, copies), (BTreeSet::from([0]), vec![Some(other)]));
+        let catalog = node.catalog();
+        let mut c = (catalog.collection(node.server.tenant.id, "notes"))
+            .unwrap()
+            .clone();
+        let (here, other) = (node.node_id(), Uuid::now_v7());
+        c.shards[0].data_replicas = BTreeSet::from([here, other]);
+        let (shard, named) = (c.identity(0), [other.as_u128() as u64]);
+        let routed = |partial, lost: &BTreeSet<usize>, why: &Refusals| {
+            let named = ((0, &named[..]), &Stale::new());
+            node.search_route(&catalog, &c, partial, named, None, (lost, why))
+        };
+        for partial in [false, true] {
+            let why = Refusals::default();
+            let refused = routed(partial, &BTreeSet::new(), &why).err();
+            let from = match &refused {
+                Some(ApiError::NotPrimaryReplica { shard: s, from, .. }) if *s == shard => {
+                    Some(*from)
+                }
+                _ => None,
+            };
+            assert_eq!(from, Some(other), "{partial}: {refused:?}");
+            let recorded = lock(&why).remove(&(shard, other));
+            assert_eq!(recorded, Some(ApiError::ShardUnavailable), "{partial}");
+            let (route, missing, _) = routed(partial, &BTreeSet::from([0]), &why).unwrap();
+            assert!(route.is_empty() && lock(&why).is_empty(), "{partial}");
+            assert_eq!(missing, BTreeSet::from([0]), "{partial}");
+        }
+        node.groups.avoid(shard, other, None);
+        let (route, missing, copies) =
+            routed(false, &BTreeSet::new(), &Refusals::default()).unwrap();
+        let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
+        assert!(missing.is_empty());
+        assert_eq!((route, copies), (vec![(true, &vec![0])], vec![Some(here)]));
     }
 
     /// A Codebook of four lists, trained once the Shards hold 48 vectors; a filtered vector

@@ -287,7 +287,7 @@ pub(super) type Stale = BTreeMap<usize, BTreeSet<Uuid>>;
 /// Replica's of a replicated Shard by that Shard, as it failed the round
 /// ([`Coordinator::unrouted`]): gathered while the rounds run, for the search to tell once every
 /// Replica of a Shard refused whether waiting may mend it ([`unmended`]).
-type Refusals = std::sync::Mutex<HashMap<(ShardIdentity, Uuid), ApiError>>;
+pub(super) type Refusals = std::sync::Mutex<HashMap<(ShardIdentity, Uuid), ApiError>>;
 
 /// The Replica each replicated Shard's round goes to, by position, and the refusals of those
 /// passed over.
@@ -825,11 +825,13 @@ impl Coordinator {
 
     /// `e`, the failure of a search round for the Shards `ats` of `c`, any round, each sent to
     /// the Replica `copies` names, by position: for a replicated Shard among them whose Node was
-    /// not reached, did not answer, holds no Replica that serves, or holds one whose group failed
-    /// (which stops that Node, and the group elects among the others), or that failed the round
-    /// for any reason of its own, not of the request (an internal or storage error, or its Node
-    /// out of places for rounds: thoth-ng-5eyq.64, where the search failed 500), a refusal naming
-    /// no Primary Replica, so that the search asks another Replica ([`Groups::avoid`]); every
+    /// not reached (one the Catalog holds no cluster address for among them, before the round:
+    /// [`Coordinator::search_route`]), did not answer, holds no Replica that serves, or holds one
+    /// whose group failed (which stops that Node, and the group elects among the others), or
+    /// that failed the round for any reason of its own, not of the request (an internal or
+    /// storage error, or its Node out of places for rounds: thoth-ng-5eyq.64, where the search
+    /// failed 500), a refusal naming no Primary Replica, so that the search asks another Replica
+    /// ([`Groups::avoid`]); every
     /// other Shard of `ats` that is replicated passes over its Replica too, so that one round's
     /// lost Replicas are all passed over at once. A search that allows partial results does so
     /// too, a Node that did not answer by its clauses round's bound among them, and leaves a
@@ -844,7 +846,7 @@ impl Coordinator {
     /// Shard of one copy, are left as they are.
     ///
     /// [`Groups::avoid`]: crate::groups::Groups::avoid
-    fn unrouted(
+    pub(super) fn unrouted(
         &self,
         c: &Collection,
         ((copies, why), ats): (Passed<'_>, &[usize]),
@@ -941,17 +943,12 @@ impl Coordinator {
         let named = (token.seed, &token.copies[..]);
         let vector = clauses.vector.as_ref().map(|(field, ..)| *field);
         let (mut route, mut missing, copies) =
-            self.search_route(catalog, c, partial, (named, stale), vector)?;
+            self.search_route(catalog, c, partial, (named, stale), vector, (lost, why))?;
         // Whether each of `ats` may answer stale: none written when none may.
         let stale_of = |ats: &[usize]| match ats.iter().any(|at| stale.contains_key(at)) {
             true => ats.iter().map(|at| stale.contains_key(at)).collect(),
             false => Vec::new(),
         };
-        for (_, ats) in &mut route {
-            ats.retain(|at| !lost.contains(at));
-        }
-        route.retain(|(_, ats)| !ats.is_empty());
-        missing.extend(lost);
         // A round of `ats` failed: a replicated Shard's Replica passed over for another, unless
         // the request is at fault ([`Coordinator::unrouted`]).
         let passed: Passed = (&copies, why);
