@@ -793,6 +793,7 @@ impl Replica {
                 return Err(WriteError::Refused(refused));
             }
         }
+        self.first_answer().await;
         let budget = self.reserve(frames.len())?;
         let started = Instant::now();
         let proposal = Proposal {
@@ -852,6 +853,26 @@ impl Replica {
             Outcome::OpIdConflict => Err(WriteError::OpIdConflict { entry }),
             Outcome::NoBatch => unreachable!("a proposal's entry carries a Batch"),
         }
+    }
+
+    /// Waits, a heartbeat at most, for a majority of the Data Replicas to answer this Replica
+    /// once in the Primary term it leads, if none has yet (openraft's `last_quorum_acked`):
+    /// until then openraft holds a Primary Replica just elected without a lease and refuses its
+    /// writes naming no Primary Replica, as it does one cut off, and the routing Node would move
+    /// off it (thoth-ng-5eyq.62). One whose majority answered before and stopped is not waited
+    /// for; one that no majority answers within the heartbeat is refused so, as cut off.
+    async fn first_answer(&self) {
+        let id = self.id;
+        let unanswered = move |m: &RaftMetrics<Types>| {
+            m.current_leader == Some(id) && m.last_quorum_acked.is_none()
+        };
+        if !unanswered(&self.raft.metrics().borrow_watched()) {
+            return;
+        }
+        let beat = Duration::from_millis(self.raft.config().heartbeat_interval);
+        let wait = self.raft.wait(Some(beat));
+        // Unanswered by then, the write goes on and openraft refuses it.
+        let _ = (wait.metrics(move |m| !unanswered(m), "a majority's first answer")).await;
     }
 
     /// Reads `pk`'s Current revision through this Replica, which must be the Shard's Primary

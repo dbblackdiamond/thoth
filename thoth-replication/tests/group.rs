@@ -219,6 +219,74 @@ fn an_old_primary_replica_cut_off_acknowledges_none_of_its_pending_writes_and_it
     });
 }
 
+/// thoth-ng-5eyq.62: openraft grants a Primary Replica just elected no lease until a majority
+/// answers it once, and refuses its writes until then naming no Primary Replica, as it does one
+/// cut off, which moved the routing Node's route off it. Written through the moment it sees
+/// itself Primary Replica, its answers coming back 300 ms late, it serves the write, as it
+/// serves a get, which waits for its Read barrier. Its answers 2 s late, the write is refused
+/// naming none after a heartbeat; one whose majority stopped answering refuses so at once.
+#[test]
+fn a_primary_replica_just_elected_serves_a_write_before_a_majority_answered_it_one_cut_off_names_none(
+) {
+    run(async {
+        let group = &Group::start(Setup::paused(6)).await;
+        let a = group.wait_primary(None).await;
+        group.write(a, "before", "1").await.unwrap();
+        group.wait_all_applied(a).await;
+        let beat = Duration::from_millis(group.setup.config.heartbeat_interval);
+        // Handed from `from` to `to`, whose messages' answers come back `late`, until `to` sees
+        // itself Primary Replica, none of the others having answered it in its term.
+        let elect = |from: u128, to: u128, late| async move {
+            for o in others(group, to) {
+                group.net.set(to, o, Link::Slow(late));
+            }
+            let trigger = group.replica(from).raft().trigger();
+            trigger.transfer_leader(to).await.unwrap();
+            let wait = group.replica(to).raft().wait(Some(Duration::from_secs(30)));
+            let elected = wait.metrics(|m| m.current_leader == Some(to), "elected");
+            let m = elected.await.unwrap();
+            assert!(m.last_quorum_acked.is_none(), "{m:?}");
+        };
+        let b = others(group, a)[0];
+        elect(a, b, Duration::from_millis(300)).await;
+        let write = group.write(b, "first", "x");
+        let get = group.replica(b).get(b"pk-before", 2 * beat);
+        let (write, get) = tokio::join!(write, get);
+        assert!(matches!(get, Ok(Some(_))), "{get:?}");
+        assert!(write.is_ok(), "{write:?}");
+        group.net.heal();
+        group.wait_all_applied(b).await;
+        // No majority answers it within a heartbeat of its election: refused naming none then.
+        let c = others(group, b).into_iter().find(|&o| o != a).unwrap();
+        elect(b, c, Duration::from_secs(2)).await;
+        let sent = tokio::time::Instant::now();
+        let write = group.write(c, "unanswered", "x").await;
+        let waited = sent.elapsed();
+        assert!(
+            matches!(write, Err(WriteError::NotPrimaryReplica { leader: None })),
+            "{write:?}"
+        );
+        assert!(waited >= beat, "refused after {waited:?}");
+        group.net.heal();
+        let wait = group.replica(c).raft().wait(Some(Duration::from_secs(30)));
+        let answered = wait.metrics(|m| m.last_quorum_acked.is_some(), "answered");
+        answered.await.unwrap();
+        group.write(c, "answered", "x").await.unwrap();
+        // Its majority answering no more, past its lease: refused naming none, at once.
+        for o in others(group, c) {
+            group.net.set(c, o, Link::Deaf);
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let sent = tokio::time::Instant::now();
+        let write = group.write(c, "lapsed", "x").await;
+        assert!(
+            matches!(write, Err(WriteError::NotPrimaryReplica { leader: None })),
+            "{write:?}"
+        );
+        assert!(sent.elapsed() < beat, "refused after {:?}", sent.elapsed());
+    });
+}
+
 #[test]
 fn a_write_whose_answer_was_lost_returns_its_original_seq_range_through_the_new_primary_replica() {
     run(async {
