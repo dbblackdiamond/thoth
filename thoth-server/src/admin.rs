@@ -47,6 +47,7 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route("/cluster/recover", post(recover))
         .route("/cluster/voter-count", put(voter_count))
         .route("/cluster/level", post(raise_level))
+        .route("/cluster/replication-heartbeat", put(replication_heartbeat))
         .route("/cluster/moves", post(start_move))
         .route("/cluster/moves/{id}", delete(abort_move))
         .route("/cluster/moves/{id}/promote", post(promote_move))
@@ -130,20 +131,24 @@ async fn stats(State(started): State<Started>) -> Response {
 
 /// The cluster's Nodes as this Node's Catalog records them, its voter count, its level (`null`
 /// while it has none), the level `POST /cluster/level` would raise it to (`level_due`, `null`
-/// when none) and its version, and whether the Leader counts each Node down (`down`, `null`
+/// when none), its Replication groups' heartbeat (`replication_heartbeat_ms`, `null` when it
+/// records none) and its version, and whether the Leader counts each Node down (`down`, `null`
 /// when no Leader answers). A Node's `api` is its `api_address`, or its `api_bind` when it sets
-/// none; its `release` the release it was recorded running.
+/// none; its `release` the release it was recorded running; its `heartbeat_in_use` the timing
+/// its Replication groups run with, as it reported it (`null` before it did).
 fn listing(catalog: &Catalog, down: Option<&BTreeSet<Uuid>>) -> Value {
     let node = |(id, n): (&Uuid, &crate::catalog::NodeRecord)| {
         let api = (n.addr.api_address.clone()).or_else(|| n.addr.api.map(|a| a.to_string()));
         let (cluster, voter, release) = (&n.addr.cluster, n.voter, &n.addr.release);
         let down = down.map(|d| d.contains(id));
-        json!({ "id": id, "api": api, "cluster": cluster, "state": n.state, "voter": voter, "down": down, "release": release })
+        let in_use = catalog.heartbeats_in_use.get(id);
+        json!({ "id": id, "api": api, "cluster": cluster, "state": n.state, "voter": voter, "down": down, "release": release, "heartbeat_in_use": in_use })
     };
     let nodes: Vec<Value> = catalog.nodes.iter().map(node).collect();
     let (voter_count, level) = (catalog.voter_count, catalog.level.map(|l| l.to_string()));
     let level_due = catalog.level_due(RELEASE).map(|l| l.to_string());
-    json!({ "version": catalog.version, "voter_count": voter_count, "level": level, "level_due": level_due, "nodes": nodes })
+    let heartbeat = catalog.replication_heartbeat_ms;
+    json!({ "version": catalog.version, "voter_count": voter_count, "level": level, "level_due": level_due, "replication_heartbeat_ms": heartbeat, "nodes": nodes })
 }
 
 /// `GET /cluster/nodes`: [`listing`]; 503 while the Server is starting.
@@ -421,6 +426,38 @@ async fn raise_level(State(started): State<Started>, headers: HeaderMap) -> Resp
         coordinator.raise_level().await
     };
     match raised.await {
+        Ok(()) => listed(coordinator).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The body of `PUT /cluster/replication-heartbeat`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeartbeatIn {
+    replication_heartbeat_ms: u64,
+}
+
+/// `PUT /cluster/replication-heartbeat`, with a management key: every Shard's Replication group
+/// beats every `replication_heartbeat_ms` milliseconds, 1 to 60,000, from each Node's next
+/// restart, committed through the Catalog Leader. Answers the Nodes once this Node's Catalog
+/// shows it; 400 outside the range, 409 `level_refused` below the release that adds it.
+async fn replication_heartbeat(
+    State(started): State<Started>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let set = async {
+        management(coordinator, &headers)?;
+        let HeartbeatIn {
+            replication_heartbeat_ms: ms,
+        } = crate::http::parse(body)?;
+        coordinator.set_replication_heartbeat(ms).await
+    };
+    match set.await {
         Ok(()) => listed(coordinator).await,
         Err(e) => e.into_response(),
     }

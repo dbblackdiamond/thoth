@@ -32,7 +32,7 @@
 //!   search_freshness_bound: 30s   # a replicated Shard's Replica answers a search only under a
 //!   search_probe_interval: 1s     # Confirmation asked for within the bound, less the margin
 //!   search_clock_margin: 100ms
-//!   replication_heartbeat: 1s     # the Replication groups' heartbeat, election timeout 3-4x it
+//!   replication_heartbeat: 1s     # a new cluster's Replication groups' heartbeat (the Catalog's after)
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -146,7 +146,9 @@ pub struct ServerConfig {
     /// Freshness bound; 5 s saves about 9 points of a core per 500 Shards on a Node
     /// (`docs/performance/replication-measures.md` section 9). Not scaled with it: a get's Read
     /// barrier wait (2 s), a search's lease wait (1 s), a planned stop's hand-over waits (2 s
-    /// each, 5 s in all) and `search_probe_interval`.
+    /// each, 5 s in all) and `search_probe_interval`. A new cluster's only: the Node that starts
+    /// a cluster records it in the Catalog, whose value every Node's groups run with from then
+    /// on (`Catalog::replication_heartbeat_ms`); read again only while the Catalog records none.
     #[serde(with = "humantime_serde")]
     pub replication_heartbeat: Duration,
     /// Tests only, never read from the file: the clock this Node ages its Confirmations on runs

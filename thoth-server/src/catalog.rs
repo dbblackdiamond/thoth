@@ -87,8 +87,44 @@ pub struct Catalog {
     /// cannot read is proposed, set or sent (clustering design section 13.5).
     #[serde(default)]
     pub level: Option<Level>,
+    /// The heartbeat of every Shard's Replication group, in milliseconds (1 to 60,000), which
+    /// each Node builds its groups from ([`Catalog::timing`]): recorded by the Node that starts
+    /// the cluster, from its `server.replication_heartbeat`, and changed by an operator
+    /// ([`Change::ReplicationHeartbeat`]). `None` in a Catalog of before, or of a cluster started
+    /// below [`Level::HEARTBEAT`]: each Node then runs its own setting. Not written while `None`,
+    /// so such a Catalog encodes as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_heartbeat_ms: Option<u64>,
+    /// By Node, the timing its Replication groups run with, as it last reported it
+    /// ([`Change::HeartbeatInUse`]): a Node keeps it until it restarts. Not written while empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub heartbeats_in_use: BTreeMap<Uuid, Timing>,
     pub collections: Vec<Collection>,
 }
+
+/// The timing of a Node's Replication groups, in milliseconds: their heartbeat, and the value
+/// their election timeouts (3 to 4 times it), openraft's lease (4 times) and the step-down margin
+/// (12 times) are reckoned from. The Catalog's value for both, once a change of it is taken up
+/// on every Node; the shorter and the longer of two while one rolls out ([`Catalog::timing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timing {
+    pub heartbeat_ms: u64,
+    pub election_ms: u64,
+}
+
+impl Timing {
+    /// `ms` for both.
+    pub fn of(ms: u64) -> Self {
+        Self {
+            heartbeat_ms: ms,
+            election_ms: ms,
+        }
+    }
+}
+
+/// The longest heartbeat a Replication group may have, in milliseconds, as
+/// `server.replication_heartbeat`'s; the shortest is 1.
+pub const MAX_HEARTBEAT_MS: u64 = 60_000;
 
 /// A release as the cluster level orders it: its `major.minor.patch`, and nothing after. So
 /// `0.0.3-dev` and `0.0.3` are one level, above `0.0.2` and below `0.0.4-dev`: the builds of a
@@ -101,6 +137,10 @@ impl Level {
     /// The first level: 0.0.3, the release that adds the cluster level. A Node of an earlier
     /// release reads neither the level nor the change that raises it, so none is below it.
     pub const FIRST: Level = Level(0, 0, 3);
+
+    /// 0.0.4, the release that records the Replication groups' heartbeat in the Catalog
+    /// ([`Catalog::replication_heartbeat_ms`]).
+    pub const HEARTBEAT: Level = Level(0, 0, 4);
 
     /// The level of `release`, a version as `thoth-server`'s ([`RELEASE`]); `None` for one that
     /// is not `major.minor.patch` with an optional `-` or `+` suffix, which is then below every
@@ -138,6 +178,8 @@ impl Default for Catalog {
             removed: BTreeSet::new(),
             moves_between: BTreeSet::new(),
             level: None,
+            replication_heartbeat_ms: None,
+            heartbeats_in_use: BTreeMap::new(),
             collections: Vec::new(),
         }
     }
@@ -336,6 +378,17 @@ pub enum Change {
         node: Uuid,
         replica: Uuid,
     },
+    /// The heartbeat of every Shard's Replication group becomes `ms` milliseconds
+    /// ([`Catalog::replication_heartbeat_ms`]), taken up by each Node at its next restart:
+    /// recorded by the Node that starts its cluster, which it leaves at version 0, or set by an
+    /// operator (`PUT /cluster/replication-heartbeat`). The value held makes no version. Refused
+    /// outside 1 to [`MAX_HEARTBEAT_MS`], and below [`Level::HEARTBEAT`].
+    ReplicationHeartbeat { ms: u64 },
+    /// The Node `node`'s Replication groups run with `timing` ([`Catalog::heartbeats_in_use`]),
+    /// as it reports once it built them. The timing recorded makes no version, nor does one a
+    /// Node alone at version 0 reports. Refused for a Node not in the cluster, and below
+    /// [`Level::HEARTBEAT`].
+    HeartbeatInUse { node: Uuid, timing: Timing },
 }
 
 /// openraft logs a change by it.
@@ -402,6 +455,12 @@ impl Display for Change {
             } => write!(
                 f,
                 "{id} Shard {shard}'s Search-only Replica {replica} removed from {node}"
+            ),
+            Change::ReplicationHeartbeat { ms } => write!(f, "replication heartbeat {ms} ms"),
+            Change::HeartbeatInUse { node, timing } => write!(
+                f,
+                "{node} runs a heartbeat of {} ms, election timeouts reckoned from {} ms",
+                timing.heartbeat_ms, timing.election_ms
             ),
         }
     }
@@ -1176,9 +1235,66 @@ impl Catalog {
                 s.placement.remove(&node);
                 c.version = version;
             }
+            Change::ReplicationHeartbeat { ms } => {
+                if let Some(why) = self.refuses_below_level(Level::HEARTBEAT, HEARTBEAT) {
+                    return Err(why);
+                }
+                if !(1..=MAX_HEARTBEAT_MS).contains(&ms) {
+                    return Err(format!("{HEARTBEAT} is 1 ms to 60 s, not {ms} ms"));
+                }
+                // A Node starting its cluster records it before any change, as its level.
+                if self.replication_heartbeat_ms.replace(ms) == Some(ms) || self.version == 0 {
+                    return Ok(self.version);
+                }
+            }
+            Change::HeartbeatInUse { node, timing } => {
+                if let Some(why) = self.refuses_below_level(Level::HEARTBEAT, HEARTBEAT) {
+                    return Err(why);
+                }
+                if !self.nodes.contains_key(&node) {
+                    return Err(format!("no Node {node} in the cluster"));
+                }
+                if self.heartbeats_in_use.insert(node, timing) == Some(timing) || self.version == 0
+                {
+                    return Ok(self.version);
+                }
+            }
         }
         self.version = version;
         Ok(version)
+    }
+
+    /// The timing the Node `node`, whose own setting is `file` milliseconds
+    /// (`server.replication_heartbeat`), starts its Replication groups with, which they keep
+    /// until it restarts (replication design section 11): its own setting in a Catalog that
+    /// records no heartbeat, as before; the Catalog's alone once every other Node reports a timing
+    /// that value fits (a heartbeat no longer, election timeouts reckoned from no less); else,
+    /// a change of it rolling out, the shortest heartbeat and the longest value to reckon the
+    /// election timeouts from, of the Catalog's and the others', so that no Replica's election
+    /// comes due between its Primary Replica's heartbeats whatever mix of Nodes runs.
+    ///
+    /// shortcut: a Node that reports no timing is taken to run no group, as one that runs groups
+    /// started before the cluster level let it report does until its report commits, just after
+    /// the raise; have such a Node report before the level lets the heartbeat change, if a
+    /// cluster upgraded with Collections needs it (thoth-ng-5eyq.26).
+    pub fn timing(&self, node: Uuid, file: u64) -> Timing {
+        let Some(set) = self.replication_heartbeat_ms else {
+            return Timing::of(file);
+        };
+        let others: Vec<Timing> = (self.heartbeats_in_use.iter())
+            .filter(|(id, _)| **id != node && self.nodes.contains_key(id))
+            .map(|(_, timing)| *timing)
+            .collect();
+        if others
+            .iter()
+            .all(|t| t.heartbeat_ms <= set && set <= t.election_ms)
+        {
+            return Timing::of(set);
+        }
+        Timing {
+            heartbeat_ms: others.iter().map(|t| t.heartbeat_ms).fold(set, u64::min),
+            election_ms: others.iter().map(|t| t.election_ms).fold(set, u64::max),
+        }
     }
 
     /// Whether every Node of the cluster runs the release `level` or a later one: the release
@@ -1600,6 +1716,9 @@ pub const ALTER: &str = "an alter";
 pub const MOVE: &str = "a Move of one of its Shards";
 pub const RESET: &str = "a reset of one of its Shards";
 pub const DELETE_JOB: &str = "a Delete job by filter";
+
+/// What [`Level::HEARTBEAT`] adds, as its refusals name it.
+pub const HEARTBEAT: &str = "the Replication groups' heartbeat";
 
 impl Collection {
     /// Why this Collection refuses `what` ([`ALTER`], [`MOVE`], [`RESET`], [`DELETE_JOB`]), if it
@@ -3977,6 +4096,107 @@ mod tests {
             refused.starts_with("the cluster level is 0.0.3: Node 00000000-0000-0000-0000-000000000001 runs release 0.0.3, earlier than 0.0.4"),
             "{refused}"
         );
+    }
+
+    /// The Replication groups' heartbeat and each Node's timing in use are recorded only at the
+    /// level of the release that adds them, a heartbeat only from 1 ms to 60 s, a timing only
+    /// for a Node of the cluster; a value held makes no version, nor does one at version 0.
+    #[test]
+    fn the_replication_heartbeat_and_the_timings_in_use_are_recorded_at_their_level_only() {
+        let node = Uuid::from_u128(1);
+        let set = |ms| Change::ReplicationHeartbeat { ms };
+        let report = |node, ms| Change::HeartbeatInUse {
+            node,
+            timing: Timing::of(ms),
+        };
+        let mut catalog = recording(&[Some("0.0.4")]);
+        catalog.level = Some(Level(0, 0, 3));
+        for change in [set(500), report(node, 500)] {
+            let refused = catalog.clone().apply(change).unwrap_err();
+            let named = "the cluster level is 0.0.3: every Node runs release 0.0.4 or a later one: raise it with POST /cluster/level to use the Replication groups' heartbeat";
+            assert_eq!(refused, named);
+        }
+        // At version 0, as a Node starting its cluster records it: no version.
+        catalog.level = Some(Level::HEARTBEAT);
+        assert_eq!(catalog.apply(set(1_000)), Ok(0));
+        assert_eq!(catalog.apply(report(node, 1_000)), Ok(0));
+        assert_eq!(
+            (
+                catalog.replication_heartbeat_ms,
+                catalog.heartbeats_in_use.len()
+            ),
+            (Some(1_000), 1)
+        );
+        catalog.version = 7;
+        for ms in [0, MAX_HEARTBEAT_MS + 1] {
+            let refused = catalog.clone().apply(set(ms)).unwrap_err();
+            assert_eq!(
+                refused,
+                format!("the Replication groups' heartbeat is 1 ms to 60 s, not {ms} ms")
+            );
+        }
+        let stranger = Uuid::from_u128(9);
+        let refused = catalog.clone().apply(report(stranger, 1)).unwrap_err();
+        assert_eq!(refused, format!("no Node {stranger} in the cluster"));
+        assert_eq!(catalog.apply(set(1_000)), Ok(7), "the value held");
+        assert_eq!(catalog.apply(report(node, 1_000)), Ok(7), "the timing held");
+        assert_eq!(catalog.apply(set(MAX_HEARTBEAT_MS)), Ok(8));
+        assert_eq!(catalog.apply(report(node, 1)), Ok(9));
+        let expected = (Some(MAX_HEARTBEAT_MS), Some(&Timing::of(1)));
+        let held = (
+            catalog.replication_heartbeat_ms,
+            catalog.heartbeats_in_use.get(&node),
+        );
+        assert_eq!(held, expected);
+    }
+
+    /// A Node starts its groups at its own setting while the Catalog records no heartbeat; at the
+    /// Catalog's alone once every other Node runs a timing that fits it; otherwise at the
+    /// shortest heartbeat and the longest election timeouts of the Catalog's and the others',
+    /// raising or lowering it alike. Its own report, and those of Nodes out of the cluster, do
+    /// not count, and a Node that reports nothing runs no group as far as it can tell.
+    #[test]
+    fn a_node_starts_its_groups_at_the_catalog_s_heartbeat_once_every_other_runs_a_timing_it_fits()
+    {
+        let ids: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let mut catalog = recording(&[Some(RELEASE); 3]);
+        let (me, two, three) = (ids[0], ids[1], ids[2]);
+        let both = |heartbeat_ms, election_ms| Timing {
+            heartbeat_ms,
+            election_ms,
+        };
+        // A Catalog of before: the Node's own setting.
+        assert_eq!(catalog.timing(me, 300), Timing::of(300));
+        catalog.replication_heartbeat_ms = Some(1_000);
+        assert_eq!(catalog.timing(me, 300), Timing::of(1_000), "no report");
+        catalog.heartbeats_in_use = BTreeMap::from([(two, Timing::of(1_000))]);
+        assert_eq!(catalog.timing(me, 300), Timing::of(1_000));
+        // Raised to 5 s while the others run 1 s: beat at 1 s, time out from 5 s.
+        catalog.replication_heartbeat_ms = Some(5_000);
+        let running = [(me, Timing::of(5_000)), (two, Timing::of(1_000))];
+        catalog.heartbeats_in_use = BTreeMap::from(running);
+        catalog.heartbeats_in_use.insert(three, Timing::of(1_000));
+        assert_eq!(catalog.timing(me, 300), both(1_000, 5_000));
+        // Every other Node started since: 5 s alone, for the Node starting next.
+        catalog.heartbeats_in_use.insert(two, both(1_000, 5_000));
+        assert_eq!(
+            catalog.timing(me, 300),
+            both(1_000, 5_000),
+            "Node 3 runs 1 s"
+        );
+        catalog.heartbeats_in_use.insert(three, Timing::of(5_000));
+        assert_eq!(catalog.timing(me, 300), Timing::of(5_000));
+        // A Node out of the cluster counts no more.
+        catalog
+            .heartbeats_in_use
+            .insert(Uuid::from_u128(9), Timing::of(10));
+        assert_eq!(catalog.timing(me, 300), Timing::of(5_000));
+        // Lowered back to 1 s: beat at 1 s, time out from 5 s, until the others run it.
+        catalog.replication_heartbeat_ms = Some(1_000);
+        assert_eq!(catalog.timing(me, 300), both(1_000, 5_000));
+        catalog.heartbeats_in_use.insert(two, both(1_000, 5_000));
+        catalog.heartbeats_in_use.insert(three, both(1_000, 5_000));
+        assert_eq!(catalog.timing(me, 300), Timing::of(1_000));
     }
 
     #[test]

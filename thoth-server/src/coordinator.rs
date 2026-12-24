@@ -3,7 +3,8 @@
 //! thin and another transport can call the same functions.
 use crate::catalog::{
     shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
-    CollectionState, FieldDecl, NodeAddr, NodeState, Recovery, ShardRange, VOTER_COUNTS,
+    CollectionState, FieldDecl, Level, NodeAddr, NodeState, Recovery, ShardRange, HEARTBEAT,
+    MAX_HEARTBEAT_MS, VOTER_COUNTS,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
@@ -670,6 +671,16 @@ impl Coordinator {
         let raise = config.server.raise_cluster_level;
         let catalog = CatalogStore::open_raising(Arc::clone(&fs), dir, addr, cluster, raise)?;
         let catalog = Arc::new(catalog);
+        // A Node starting its cluster records its heartbeat, before any change, as its level:
+        // from then on its setting is only a new cluster's (replication design section 11).
+        let held = catalog.snapshot();
+        let new = held.version == 0 && held.replication_heartbeat_ms.is_none();
+        if new && held.at_least(Level::HEARTBEAT) {
+            let ms = config.server.replication_heartbeat.as_millis() as u64;
+            if let Err(e) = catalog.commit(Change::ReplicationHeartbeat { ms }) {
+                tracing::warn!(error = %e, "the Replication groups' heartbeat is not recorded: each Node runs its own");
+            }
+        }
         // Its cluster address, or its id when it has none, as its Catalog records it.
         let own = address.unwrap_or_else(|| catalog.id().to_string());
         let transport = kept.network.transport(&own);
@@ -900,7 +911,7 @@ impl Coordinator {
                 self.reconciled(catalog.version);
             }
             self.remove_dropped();
-            let building = self.report(&catalog);
+            let building = self.report(&catalog) | self.report_timing(&catalog);
             if self.catalog.snapshot().version == catalog.version {
                 return building;
             }
@@ -956,6 +967,25 @@ impl Coordinator {
             }
         }
         building
+    }
+
+    /// Reports to the Catalog the timing this Node's Replication groups run with, once they
+    /// have one and where the Catalog records another ([`Change::HeartbeatInUse`]), so that the
+    /// Nodes starting next take a change of the heartbeat up safely ([`Catalog::timing`]).
+    /// Whether its report did not commit: it is to be made again.
+    fn report_timing(&self, catalog: &Catalog) -> bool {
+        let (node, timing) = (self.catalog.id(), self.groups.timing());
+        let Some(timing) = timing.filter(|_| catalog.at_least(Level::HEARTBEAT)) else {
+            return false;
+        };
+        if catalog.heartbeats_in_use.get(&node) == Some(&timing) {
+            return false;
+        }
+        let reported = self.commit(Change::HeartbeatInUse { node, timing });
+        if let Err(e) = &reported {
+            tracing::warn!(error = ?e, "the Replication groups' timing is not reported yet");
+        }
+        reported.is_err()
     }
 
     /// Waits until every other Node `c` is placed on has reported a Catalog version that holds
@@ -1058,6 +1088,31 @@ impl Coordinator {
             CatalogError::Refused(why) => ApiError::LevelRefused(why),
             CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
             e => ApiError::Internal(format!("raising the cluster level: {e}")),
+        })
+    }
+
+    /// Sets the heartbeat of every Shard's Replication group to `ms` milliseconds, one Catalog
+    /// change committed through the Catalog Leader ([`Change::ReplicationHeartbeat`]), which each
+    /// Node takes up at its next restart; refused as invalid outside 1 ms to 60 s, and as
+    /// `LevelRefused` below [`Level::HEARTBEAT`].
+    pub async fn set_replication_heartbeat(self: &Arc<Self>, ms: u64) -> Result<(), ApiError> {
+        if !(1..=MAX_HEARTBEAT_MS).contains(&ms) {
+            let why = format!("`replication_heartbeat_ms` is 1 to {MAX_HEARTBEAT_MS}, not {ms}");
+            return Err(ApiError::InvalidRequest(why));
+        }
+        if let Some(why) = self
+            .catalog()
+            .refuses_below_level(Level::HEARTBEAT, HEARTBEAT)
+        {
+            return Err(ApiError::LevelRefused(why));
+        }
+        let this = Arc::clone(self);
+        let change = Change::ReplicationHeartbeat { ms };
+        let set = tokio::task::spawn_blocking(move || this.catalog.commit(change));
+        let set = set.await.map_err(|e| ApiError::Internal(e.to_string()))?;
+        set.map(drop).map_err(|e| match e {
+            CatalogError::Refused(why) => ApiError::LevelRefused(why),
+            e => catalog_error(e),
         })
     }
 

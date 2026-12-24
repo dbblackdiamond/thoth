@@ -17,7 +17,7 @@
 //! over the same transport ([`probe`]), and answers an unflagged search only under one recent
 //! enough that its view covers ([`Groups::fresh`]; design section 6, INVARIANTS.md RS9). A search
 //! of a replicated Shard goes to any of its Replicas ([`Groups::search_copy`]).
-use crate::catalog::{Catalog, CatalogStore, Collection};
+use crate::catalog::{Catalog, CatalogStore, Collection, Timing};
 use crate::config::ServerConfig;
 use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
@@ -42,7 +42,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::{Clock, SystemClock};
@@ -546,8 +546,15 @@ pub struct Groups {
     /// The Shard snapshot in transfer to each Replica here, one per Shard: a transfer's first
     /// chunk drops the one before it, and its end takes it.
     incoming: Mutex<HashMap<ShardIdentity, Incoming>>,
-    /// Each group's openraft configuration: `group::config`, or a test's.
+    /// Each group's openraft configuration before its timing: `group::config`, or a test's.
     raft: Arc<openraft::Config>,
+    /// This Node's `server.replication_heartbeat`.
+    file: Duration,
+    /// The timing every group of this Node runs with, and the configuration it makes, set as
+    /// the first is needed, from the Catalog then ([`Self::config`]).
+    timed: OnceLock<(Timing, Arc<openraft::Config>)>,
+    /// Whether a group started here, so that its timing is reported ([`Self::timing`]).
+    started: AtomicBool,
     /// The bytes a chunk of a Shard snapshot sent from here carries, at least:
     /// [`SNAPSHOT_CHUNK_BYTES`], or a test's.
     chunk_bytes: usize,
@@ -893,20 +900,47 @@ const LEADING_WAIT: Duration = Duration::from_secs(1);
 /// is refused for the routing Node to try another Data Replica ([`Replica::get`]).
 pub(crate) const GET_WITHIN: Duration = Duration::from_secs(2);
 
-/// `config` with a heartbeat every `heartbeat`, and an election timeout of three to four times
-/// it, as [`group::config`]'s 3 to 4 s at its 1 s heartbeat. openraft's leader lease, its longest
-/// election timeout, follows; so do the step-down margin ([`quorum_lost_after`]) and a probe's
-/// wait ([`probe_within`]). Pre-Vote and the rest stay as they are. The heartbeat is
-/// `server.replication_heartbeat`, 1 s by default (owner, 2026-12-22).
-fn beat(config: &openraft::Config, heartbeat: Duration) -> Arc<openraft::Config> {
-    let ms = heartbeat.as_millis() as u64;
+/// `config` with a heartbeat every `timing.heartbeat_ms`, and an election timeout of three to
+/// four times `timing.election_ms`, as [`group::config`]'s 3 to 4 s at its 1 s heartbeat.
+/// openraft's leader lease, its longest election timeout, follows; so do the step-down margin
+/// ([`quorum_lost_after`]) and a probe's wait ([`probe_within`]). Pre-Vote and the rest stay as
+/// they are. The timing is the Catalog's heartbeat, 1 s by default (owner, 2026-12-22), or two
+/// while a change of it rolls out ([`Catalog::timing`]).
+fn beat(config: &openraft::Config, timing: Timing) -> Arc<openraft::Config> {
     let config = openraft::Config {
-        heartbeat_interval: ms,
-        election_timeout_min: 3 * ms,
-        election_timeout_max: 4 * ms,
+        heartbeat_interval: timing.heartbeat_ms,
+        election_timeout_min: 3 * timing.election_ms,
+        election_timeout_max: 4 * timing.election_ms,
         ..config.clone()
     };
     Arc::new(config.validate().expect("a valid heartbeat"))
+}
+
+/// The timing a Node whose own setting is `file` starts its groups with, by `catalog` if it has
+/// one ([`Catalog::timing`]), and the configuration it makes of `config`; warns that `file` is
+/// not the Catalog's heartbeat, which the groups run with.
+fn timed(
+    config: &openraft::Config,
+    catalog: Option<&Catalog>,
+    node: Uuid,
+    file: Duration,
+) -> (Timing, Arc<openraft::Config>) {
+    let file = file.as_millis() as u64;
+    let set = catalog.and_then(|c| c.replication_heartbeat_ms);
+    if let Some(set) = set.filter(|set| *set != file) {
+        tracing::warn!(
+            file_ms = file,
+            catalog_ms = set,
+            "server.replication_heartbeat is not the Catalog's: the Replication groups run with the Catalog's"
+        );
+    }
+    let timing = catalog.map_or(Timing::of(file), |c| c.timing(node, file));
+    tracing::info!(
+        heartbeat_ms = timing.heartbeat_ms,
+        election_ms = timing.election_ms,
+        "the Replication groups' timing"
+    );
+    (timing, beat(config, timing))
 }
 
 /// How long a Primary Replica of a group configured `config` goes without an answer from a
@@ -945,6 +979,9 @@ impl Groups {
             gates: Mutex::default(),
             incoming: Mutex::default(),
             raft: group::config(),
+            file: ServerConfig::default().replication_heartbeat,
+            timed: OnceLock::new(),
+            started: AtomicBool::new(false),
             chunk_bytes: SNAPSHOT_CHUNK_BYTES,
             routes: Mutex::default(),
             freshness: FreshnessRule::of(&ServerConfig::default()),
@@ -979,12 +1016,33 @@ impl Groups {
         self
     }
 
-    /// Its groups send a heartbeat every `heartbeat` (`server.replication_heartbeat`), their
-    /// election timeout three to four times it, where `group::config` beats every second with a
-    /// timeout of 3 to 4 s: the same configuration at 1 s ([`beat`]).
+    /// Its Node's own setting is `heartbeat` (`server.replication_heartbeat`), where it is the
+    /// default's, 1 s: its groups run with it only while the Catalog records no heartbeat
+    /// ([`Self::config`]).
     pub(crate) fn beating(mut self, heartbeat: Duration) -> Self {
-        self.raft = beat(&self.raft, heartbeat);
+        self.file = heartbeat;
         self
+    }
+
+    /// The configuration every group of this Node runs with: [`beat`] at the timing
+    /// [`Catalog::timing`] gives as the first is needed (a group's start, a search's or a route's
+    /// wait), kept until the Node restarts, as openraft takes it at `Raft::new`.
+    pub(crate) fn config(&self) -> Arc<openraft::Config> {
+        let (_, config) = self.timed.get_or_init(|| {
+            let catalog = self.catalog.upgrade().map(|c| c.snapshot());
+            timed(&self.raft, catalog.as_deref(), self.node, self.file)
+        });
+        Arc::clone(config)
+    }
+
+    /// The timing this Node's groups run with, once one of them started ([`Self::config`]): a
+    /// Node of one-copy Collections only reports none, so its Catalog changes as before.
+    pub(crate) fn timing(&self) -> Option<Timing> {
+        let started = self.started.load(Ordering::Acquire);
+        self.timed
+            .get()
+            .filter(|_| started)
+            .map(|(timing, _)| *timing)
     }
 
     /// This Node's id, its Replicas' id in their groups.
@@ -1066,8 +1124,9 @@ impl Groups {
             catalog: self.catalog.clone(),
             chunk_bytes: self.chunk_bytes,
         };
+        self.started.store(true, Ordering::Release);
         let options = Options {
-            raft: Arc::clone(&self.raft),
+            raft: self.config(),
             seed: seed(),
             budget: self.budget,
             op_id_retention: self.op_id_retention,
@@ -1374,7 +1433,7 @@ impl Groups {
     ) -> bool {
         let (now, seen) = self.route_by(identity, replicas, known);
         let other = known.1.is_some_and(|k| k != to) && known.0 >= sent;
-        let heartbeat = Duration::from_millis(self.raft.heartbeat_interval);
+        let heartbeat = Duration::from_millis(self.config().heartbeat_interval);
         (seen > sent && now != to) || (other && waited >= heartbeat)
     }
 
@@ -2285,26 +2344,69 @@ mod tests {
 
     /// `server.replication_heartbeat` at its default, 1 s, builds `group::config` as it is, and
     /// the step-down margin stays 12 s; at 5 s, the election timeout, the margin and the lease
-    /// follow, and Pre-Vote stays on.
+    /// follow, and Pre-Vote stays on. A timing of two values, as a change rolls out, beats at
+    /// the first and reckons the election timeouts, the lease and the margin from the second.
     #[test]
     fn the_default_heartbeat_builds_the_groups_configuration_unchanged() {
         let default = crate::config::ServerConfig::default().replication_heartbeat;
-        let beaten = beat(&group::config(), default);
+        let beaten = beat(&group::config(), Timing::of(default.as_millis() as u64));
         assert_eq!(format!("{beaten:?}"), format!("{:?}", group::config()));
         assert_eq!(quorum_lost_after(&beaten), group::QUORUM_LOST_AFTER);
-        let five = beat(&group::config(), Duration::from_secs(5));
-        let timings = (
-            five.heartbeat_interval,
-            five.election_timeout_min,
-            five.election_timeout_max,
-        );
-        assert_eq!(timings, (5_000, 15_000, 20_000));
+        let timings = |c: &openraft::Config| {
+            let ms = (c.heartbeat_interval, c.election_timeout_min);
+            (ms, c.election_timeout_max)
+        };
+        let five = beat(&group::config(), Timing::of(5_000));
+        assert_eq!(timings(&five), ((5_000, 15_000), 20_000));
         assert_eq!(quorum_lost_after(&five), Duration::from_secs(60));
         assert_eq!(five.enable_pre_vote, Some(true));
         assert_eq!(
             five.max_payload_entries,
             group::config().max_payload_entries
         );
+        let rolling = Timing {
+            heartbeat_ms: 1_000,
+            election_ms: 5_000,
+        };
+        let rolling = beat(&group::config(), rolling);
+        assert_eq!(timings(&rolling), ((1_000, 15_000), 20_000));
+        assert_eq!(quorum_lost_after(&rolling), Duration::from_secs(60));
+    }
+
+    /// A Node whose own setting is not the Catalog's heartbeat builds its groups from the
+    /// Catalog's, and warns that its setting is not used; one whose Catalog records none, from
+    /// its own, as before, with no warning.
+    #[test]
+    fn a_node_whose_setting_is_not_the_catalog_s_heartbeat_runs_the_catalog_s_and_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let file = Arc::new(std::fs::File::create(&log).unwrap());
+        let logs = crate::json_logs(file, crate::log_filter(None).unwrap());
+        let node = Uuid::from_u128(1);
+        let catalog = Catalog {
+            replication_heartbeat_ms: Some(200),
+            ..Catalog::default()
+        };
+        let mine = Duration::from_secs(1);
+        let (timing, config) = tracing::subscriber::with_default(logs, || {
+            timed(&group::config(), Some(&catalog), node, mine)
+        });
+        assert_eq!(timing, Timing::of(200));
+        assert_eq!(config.heartbeat_interval, 200);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let warned = "server.replication_heartbeat is not the Catalog's";
+        assert_eq!(logged.matches(warned).count(), 1, "{logged}");
+        assert!(logged.contains("\"catalog_ms\":200"), "{logged}");
+        // A Catalog of before: the Node's own, unwarned.
+        let log = dir.path().join("before");
+        let file = Arc::new(std::fs::File::create(&log).unwrap());
+        let logs = crate::json_logs(file, crate::log_filter(None).unwrap());
+        let (timing, _) = tracing::subscriber::with_default(logs, || {
+            timed(&group::config(), Some(&Catalog::default()), node, mine)
+        });
+        assert_eq!(timing, Timing::of(1_000));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains(warned), "{logged}");
     }
 
     /// A step that keeps failing waits twice as long after each failure, up to [`RETRY_CAP`],

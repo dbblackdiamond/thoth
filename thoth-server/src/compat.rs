@@ -410,6 +410,8 @@ fn catalog() -> Catalog {
         moves_between: BTreeSet::from([["0.0.2".into(), "0.0.3".into()]]),
         // v0.0.2 holds no cluster level.
         level: None,
+        replication_heartbeat_ms: None,
+        heartbeats_in_use: BTreeMap::new(),
         collections: vec![collection(), dropping()],
     }
 }
@@ -540,7 +542,10 @@ fn every_change_has_a_fixture(change: &Change) {
         Change::RaiseLevel { .. } => {}
         // shortcut: the replication prototype's changes are in no release's fixtures; they join
         // the release that ships them, at its cluster level (thoth-ng-5eyq.26).
-        Change::SearchOnlyLost { .. } | Change::SearchOnlyRemoved { .. } => {}
+        Change::SearchOnlyLost { .. }
+        | Change::SearchOnlyRemoved { .. }
+        | Change::ReplicationHeartbeat { .. }
+        | Change::HeartbeatInUse { .. } => {}
     }
 }
 

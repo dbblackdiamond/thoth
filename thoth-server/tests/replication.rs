@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::vector::kmeans::Rng;
-use thoth_server::catalog::{Catalog, CodebookVersion, Collection, CollectionState};
+use thoth_server::catalog::{Catalog, CodebookVersion, Collection, CollectionState, Timing};
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator, Stop};
 use thoth_server::shard_ops::Clauses;
@@ -3707,4 +3707,297 @@ fn a_planned_stop_whose_hand_over_no_data_replica_answers_stops_all_the_same_in_
             StatusCode::OK
         );
     });
+}
+
+/// Node `node`'s admin port.
+fn admin_of(node: &Node) -> Router {
+    let started = thoth_server::admin::Started::default();
+    let _ = started.set(Arc::clone(&node.coordinator));
+    let telemetry = thoth_engine::telemetry::Telemetry::new();
+    thoth_server::admin::router(started, telemetry)
+}
+
+/// `PUT /cluster/replication-heartbeat` with `body` through `node`'s admin port, with `key`.
+fn set_heartbeat(node: &Node, key: Option<&str>, body: &str) -> (StatusCode, Value) {
+    let path = "/cluster/replication-heartbeat";
+    runtime().block_on(call_as(&admin_of(node), key, "PUT", path, &[], body))
+}
+
+/// `GET /cluster/nodes` through `node`'s admin port.
+fn listing(node: &Node) -> Value {
+    let admin = admin_of(node);
+    let (status, body) = runtime().block_on(call(&admin, "GET", "/cluster/nodes", ""));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// The timing `node`'s Replica of Shard `identity` runs with, read from its openraft
+/// configuration: its heartbeat, and the value its election timeouts are three to four times.
+fn running_timing(node: &Node, identity: ShardIdentity) -> Timing {
+    let replica = replica_on(node, identity);
+    let config = replica.raft().config();
+    assert_eq!(
+        config.election_timeout_max * 3,
+        config.election_timeout_min * 4
+    );
+    Timing {
+        heartbeat_ms: config.heartbeat_interval,
+        election_ms: config.election_timeout_min / 3,
+    }
+}
+
+/// The configuration of three Nodes over `dirs` whose own heartbeat settings are `heartbeats`.
+fn beating(dirs: &[tempfile::TempDir], heartbeats: [u64; 3]) -> Vec<Config> {
+    (dirs.iter().zip(heartbeats))
+        .map(|(dir, ms)| {
+            let mut config = node_config(dir.path(), Duration::from_secs(30));
+            config.server.replication_heartbeat = Duration::from_millis(ms);
+            config
+        })
+        .collect()
+}
+
+#[test]
+fn a_cluster_keeps_its_replication_heartbeat_as_nodes_join_and_an_operator_changes_it_through_the_catalog_leader(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // The Node that starts the cluster records its 200 ms; the two that join set 1 s.
+    let nodes = cluster_on(&network, &beating(&dirs, [200, 1_000, 1_000]), |_| {
+        Arc::new(RealFs)
+    });
+    assert_eq!(same(&nodes).replication_heartbeat_ms, Some(200));
+    create(&nodes[1], &decl("replicated", 1, 3));
+    let identity = same(&nodes)
+        .collection(1, "replicated")
+        .unwrap()
+        .identity(0);
+    // Every Node's group runs the Catalog's, and each reports it, readable on any Node.
+    for node in &nodes {
+        assert_eq!(running_timing(node, identity), Timing::of(200));
+    }
+    until(Duration::from_secs(60), "every Node reports", || {
+        let reported = same(&nodes).heartbeats_in_use.clone();
+        reported.len() == 3 && reported.values().all(|t| *t == Timing::of(200))
+    });
+    let listed = listing(&nodes[2]);
+    assert_eq!(listed["replication_heartbeat_ms"], 200, "{listed}");
+    for node in listed["nodes"].as_array().unwrap() {
+        let in_use = json!({ "heartbeat_ms": 200, "election_ms": 200 });
+        assert_eq!(node["heartbeat_in_use"], in_use, "{listed}");
+    }
+    // Out of 1 ms to 60 s, or not a count of milliseconds: 400, nothing changed.
+    // Node 2 joined: the Catalog Leader is Node 0, which started the cluster, as a rule.
+    let joined = 2;
+    for body in [
+        r#"{"replication_heartbeat_ms":0}"#,
+        r#"{"replication_heartbeat_ms":60001}"#,
+        r#"{"replication_heartbeat":"1s"}"#,
+    ] {
+        let (status, answer) = set_heartbeat(&nodes[joined], Some(MANAGEMENT_KEY), body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    }
+    let (status, _) = set_heartbeat(&nodes[joined], None, r#"{"replication_heartbeat_ms":500}"#);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Committed through the Catalog Leader, to which the Node asked passes it.
+    let body = r#"{"replication_heartbeat_ms":500}"#;
+    let (status, answer) = set_heartbeat(&nodes[joined], Some(MANAGEMENT_KEY), body);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["replication_heartbeat_ms"], 500, "{answer}");
+    assert_eq!(same(&nodes).replication_heartbeat_ms, Some(500));
+    // Taken up at each Node's next restart only: the groups running keep their timing.
+    for node in &nodes {
+        assert_eq!(running_timing(node, identity), Timing::of(200));
+    }
+}
+
+#[test]
+fn a_cluster_below_the_heartbeat_s_level_runs_each_node_s_own_setting_and_refuses_to_set_one() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // Held below every level, as a cluster upgraded from a release before the heartbeat's.
+    let mut configs = beating(&dirs, [200, 300, 400]);
+    for config in &mut configs {
+        config.server.raise_cluster_level = thoth_server::config::RaiseClusterLevel::Manual;
+    }
+    let nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    let catalog = same(&nodes);
+    assert_eq!(
+        (catalog.level, catalog.replication_heartbeat_ms),
+        (None, None)
+    );
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let identity = same(&nodes)
+        .collection(1, "replicated")
+        .unwrap()
+        .identity(0);
+    for (node, ms) in nodes.iter().zip([200, 300, 400]) {
+        assert_eq!(running_timing(node, identity), Timing::of(ms));
+    }
+    let body = r#"{"replication_heartbeat_ms":500}"#;
+    let (status, answer) = set_heartbeat(&nodes[1], Some(MANAGEMENT_KEY), body);
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "level_refused", "{answer}");
+    let catalog = same(&nodes);
+    assert_eq!(catalog.replication_heartbeat_ms, None);
+    // Nor does a Node report its timing below the level.
+    assert!(catalog.heartbeats_in_use.is_empty());
+}
+
+/// How many times the Primary Replica of Shard `identity` changed on `nodes` beyond the
+/// hand-overs counted: the Primary terms past `from` that no hand-over took.
+fn elections_beyond(nodes: &[Node], identity: ShardIdentity, from: u64, handed: u64) -> u64 {
+    let term = (nodes.iter())
+        .map(|n| term_on(n, identity).0)
+        .max()
+        .unwrap();
+    term - from - handed
+}
+
+/// Hands Shard `identity`'s Primary Replica to `nodes[k]` if another holds it: whether it did.
+fn handed_to(nodes: &[Node], k: usize, identity: ShardIdentity) -> bool {
+    let p = led(nodes, identity);
+    if p == k {
+        return false;
+    }
+    let replica = replica_on(&nodes[p], identity);
+    let to = nodes[k].id().as_u128();
+    let handed = runtime().block_on(replica.hand_over(to, Duration::from_secs(10)));
+    handed
+        .inspect_err(|e| eprintln!("hand-over to {k}: {e:?}"))
+        .is_ok()
+}
+
+/// Three Nodes, a cluster started at a heartbeat of `from` ms with a Collection of one Shard of
+/// three Data Replicas, have the heartbeat set to `to` ms, then are restarted one after another by
+/// a planned stop under a client's writes and gets, each Node made the Shard's Primary Replica
+/// before its stop and again once back, and the client quiet a while each time: what a Primary
+/// Replica's heartbeat alone does to Replicas started at another timing shows. Returns the
+/// elections beyond the planned hand-overs and the calls that failed, once the Node restarted
+/// first is restarted again, and asserts that it then runs `to` alone, every Node reporting a
+/// timing `to` fits.
+fn rolling_heartbeat_change(from: u64, to: u64) -> (u64, Vec<String>) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut configs = beating(&dirs, [from; 3]);
+    // A probe's Read barrier reaches every Data Replica as a heartbeat does, as a write or a get
+    // does: at 1 s, three Replicas' probes would keep one whose election comes due after 700 ms
+    // from ever timing out, and hide what the heartbeat alone does.
+    for config in &mut configs {
+        config.server.search_probe_interval = Duration::from_secs(20);
+        config.server.search_freshness_bound = Duration::from_secs(60);
+    }
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("rolling", 1, 3));
+    let c = same(&nodes).collection(1, "rolling").unwrap().clone();
+    let identity = c.identity(0);
+    let body = json!({ "replication_heartbeat_ms": to }).to_string();
+    let (status, answer) = set_heartbeat(&nodes[1], Some(MANAGEMENT_KEY), &body);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let routers = (nodes.iter()).map(|n| (n.id(), n.api.clone())).collect();
+    let serving = Arc::new(tokio::sync::RwLock::new(routers));
+    let (done, quiet) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    // A client writes, then gets what it wrote through another Node, one call after another,
+    // but while it is told to be quiet.
+    let client = std::thread::spawn({
+        let (serving, done, quiet) = (Arc::clone(&serving), Arc::clone(&done), Arc::clone(&quiet));
+        move || {
+            let serving: Arc<tokio::sync::RwLock<Vec<(Uuid, Router)>>> = serving;
+            let (mut i, mut failed) = (0u64, Vec::new());
+            runtime().block_on(async {
+                while !done.load(Ordering::SeqCst) {
+                    if quiet.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    let routers = serving.read().await;
+                    let (path, body) = (path("rolling", &format!("pk-{i}")), doc(i).to_string());
+                    let op = format!("op-{i}");
+                    let write = &routers[i as usize % routers.len()].1;
+                    let put = call_with(write, "PUT", &path, &[("Op-Id", &op)], &body).await;
+                    if put.0 != StatusCode::OK {
+                        failed.push(format!("put {i}: {} {}", put.0, put.1));
+                    }
+                    let read = &routers[(i as usize + 1) % routers.len()].1;
+                    let (status, got) = call(read, "GET", &path, "").await;
+                    if (status, &got["fields"]) != (StatusCode::OK, &doc(i)["fields"]) {
+                        failed.push(format!("get {i}: {status} {got}"));
+                    }
+                    drop(routers);
+                    i += 1;
+                }
+            });
+            failed
+        }
+    });
+    // The client quiet long enough for an election due between a Primary Replica's heartbeats
+    // to come.
+    let hold = || {
+        quiet.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(3 * from.max(to)));
+        quiet.store(false, Ordering::SeqCst);
+    };
+    let start = (nodes.iter())
+        .map(|n| term_on(n, identity).0)
+        .max()
+        .unwrap();
+    let mut handed = 0;
+    for (k, config) in configs.iter().enumerate() {
+        handed += u64::from(handed_to(&nodes, k, identity));
+        hold();
+        let leaving = nodes.remove(k);
+        serving.blocking_write().retain(|(n, _)| *n != leaving.id());
+        let (_, handed_over) = planned_stop(&network, leaving);
+        handed += handed_over.map_or(0, |(_, h)| h as u64);
+        let back = up(Arc::new(RealFs), config, &network);
+        caught_up(&nodes.iter().collect::<Vec<_>>(), &back, &c);
+        // Its report in, so the Node restarted next reckons with what it runs.
+        let runs = running_timing(&back, identity);
+        until(Duration::from_secs(60), "its timing reported", || {
+            back.coordinator.catalog().heartbeats_in_use.get(&back.id()) == Some(&runs)
+        });
+        eprintln!("Node {k} back at {runs:?}");
+        serving.blocking_write().push((back.id(), back.api.clone()));
+        nodes.insert(k, back);
+        handed += u64::from(handed_to(&nodes, k, identity));
+        hold();
+    }
+    done.store(true, Ordering::SeqCst);
+    let failed = client.join().unwrap();
+    drop(serving);
+    let elections = elections_beyond(&nodes, identity, start, handed);
+    eprintln!("{from} ms to {to} ms: {elections} elections beyond {handed} hand-overs");
+    // Every Node runs a timing the new heartbeat fits: the Node restarted next runs it alone.
+    let reported = same(&nodes).heartbeats_in_use.clone();
+    let fits = |t: &Timing| t.heartbeat_ms <= to && to <= t.election_ms;
+    assert!(
+        reported.len() == 3 && reported.values().all(fits),
+        "{reported:?}"
+    );
+    let first = nodes.remove(0);
+    planned_stop(&network, first);
+    let back = up(Arc::new(RealFs), &configs[0], &network);
+    caught_up(&nodes.iter().collect::<Vec<_>>(), &back, &c);
+    assert_eq!(running_timing(&back, identity), Timing::of(to));
+    (elections, failed)
+}
+
+#[test]
+fn a_rolling_restart_raising_the_replication_heartbeat_holds_no_needless_election_and_fails_no_write(
+) {
+    let (elections, failed) = rolling_heartbeat_change(100, 1_000);
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(elections, 0);
+}
+
+#[test]
+fn a_rolling_restart_lowering_the_replication_heartbeat_holds_no_needless_election_and_fails_no_write(
+) {
+    let (elections, failed) = rolling_heartbeat_change(1_000, 100);
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(elections, 0);
 }

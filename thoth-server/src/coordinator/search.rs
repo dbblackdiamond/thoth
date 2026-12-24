@@ -235,6 +235,20 @@ impl Token {
 }
 
 /// The Shards a partial search left out, by position, as its token records them: 0 for none.
+/// How long a search waits for a Shard none of whose Replicas answers, its groups configured
+/// `raft` (the Catalog's timing, `Groups::config`), probes asked every `probe`: an ordinary
+/// failover, the former Primary Replica's lease and an election timeout, the longest election
+/// timeout each, 4 heartbeats at one value (7.5 measured, docs/performance/replication-measures.md
+/// section 9), then the new Primary Replica's Confirmation, up to a probe interval and the
+/// heartbeat its Read barrier rides; and one heartbeat and one probe interval more, for a split
+/// vote or a loaded machine: 12 s at the defaults. So a Shard that lost its majority is answered
+/// 503 well before the deadline, and one that elects is answered fresh (thoth-ng-5eyq.56).
+fn failover(raft: &openraft::Config, probe: Duration) -> Duration {
+    let heartbeat = Duration::from_millis(raft.heartbeat_interval);
+    let election = Duration::from_millis(raft.election_timeout_max);
+    (election + heartbeat + probe) * 2
+}
+
 fn coverage(missing: &BTreeSet<usize>) -> u64 {
     if missing.is_empty() {
         return 0;
@@ -671,15 +685,7 @@ impl Coordinator {
         let (mut last, mut warned) = (HashMap::new(), HashSet::new());
         let mut found = self.rounds(&catalog, c, search, (&out, &stale, &why)).await;
         let mut held = None;
-        // How long a Shard none of whose Replicas answers is waited for: an ordinary failover,
-        // the former Primary Replica's lease and an election timeout, 4 heartbeats each at most
-        // (7.5 measured, docs/performance/replication-measures.md section 9), then the new
-        // Primary Replica's Confirmation, up to a probe interval and the heartbeat its Read
-        // barrier rides; and one heartbeat and one probe interval more, for a split vote or a
-        // loaded machine: 12 s at the defaults. So a Shard that lost its majority is answered
-        // 503 well before the deadline, and one that elects is answered fresh (thoth-ng-5eyq.56).
-        let heartbeat = self.server.replication_heartbeat;
-        let failover = heartbeat * 10 + self.server.search_probe_interval * 2;
+        let failover = failover(&self.groups.config(), self.server.search_probe_interval);
         let bound = start + (deadline * 9 / 10).min(failover);
         let mut pause = Duration::from_millis(10);
         // The last refusal saying why a Replica is not eligible: the answer once the bound passes.
@@ -1509,6 +1515,44 @@ mod tests {
 
     fn from<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// A Server records its heartbeat as it starts its cluster, and keeps it when restarted with
+    /// another setting: its groups, and a search's wait for a Shard that does not answer, run the
+    /// Catalog's, the wait reckoned from the longest election timeout.
+    #[test]
+    fn a_search_waits_out_a_failover_at_the_catalog_s_heartbeat_not_its_node_s_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = tuned(dir.path(), |c| {
+            c.server.replication_heartbeat = Duration::from_millis(300);
+        });
+        assert_eq!(first.catalog().replication_heartbeat_ms, Some(300));
+        drop(first);
+        let c = tuned(dir.path(), |c| {
+            c.server.replication_heartbeat = Duration::from_secs(5);
+        });
+        assert_eq!(c.catalog().replication_heartbeat_ms, Some(300));
+        let raft = c.groups.config();
+        assert_eq!(raft.heartbeat_interval, 300);
+        // No group started: a Node of one-copy Collections reports no timing to the Catalog.
+        assert_eq!(c.groups.timing(), None);
+        let probe = c.server.search_probe_interval;
+        let waited = failover(&raft, probe);
+        assert_eq!(waited, (Duration::from_millis(1_200 + 300) + probe) * 2);
+        // At 1 s for both, 12 s; at a heartbeat of 100 ms and election timeouts reckoned from
+        // 1 s, as a change rolls out, the longest election timeout counts.
+        let beats = |heartbeat_interval, election_timeout_max| openraft::Config {
+            heartbeat_interval,
+            election_timeout_max,
+            ..Default::default()
+        };
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            failover(&beats(1_000, 4_000), second),
+            Duration::from_secs(12)
+        );
+        let rolling = failover(&beats(100, 4_000), second);
+        assert_eq!(rolling, Duration::from_millis(10_200));
     }
 
     /// thoth-ng-yyyx.136: a round past twice the cap waits for a place given back, and waits
