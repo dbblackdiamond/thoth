@@ -554,7 +554,7 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `searches_per_search_turn` | `4` | Places in the default search cap per Engine search turn (`cpu.max_searching_cores`) and per Node. Read only when `max_searches_in_flight` is `0`. |
 | `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source, takes no step and does not wait, caught up, until it can lead for this long is cancelled by the Leader (`docs/design/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
 | `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/design/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
-| `replication_heartbeat` | `1s` | The heartbeat interval of every Shard's Replication group, on a Collection created with `data_replicas` above 1 (`docs/design/replication-wal-design.md` section 11). A Data Replica that hears no heartbeat for three to four times it starts an election, so it sets how long writes and gets wait after a Primary Replica's Node is lost; a Primary Replica that hears no majority for twelve times it steps down. A search of a Shard none of whose Replicas answers it, for a lost majority or any other refusal (a Codebook or a Schema not installed yet, a Search-only Replica installing a Shard snapshot, the Nodes holding its Replicas restarting), waits ten times it and two probe intervals for one that does (12 s at the defaults), at most nine tenths of `request_deadline`, then is answered 503, with `Retry-After` only when a Replica last refused it as not eligible, as one not fresh does. The Catalog's own Raft keeps its settings. Collections of one copy have no Replication group and ignore it. |
+| `replication_heartbeat` | `1s` | The heartbeat interval of every Shard's Replication group, on a Collection created with `data_replicas` above 1 (`docs/design/replication-wal-design.md` section 11), **for a new cluster only**: the Node that starts a cluster records it in the Catalog, and from then on every Node builds its groups from the Catalog's value, whatever its own file says (a Node whose file disagrees logs it once, as its first group starts); an operator changes it with `PUT /cluster/replication-heartbeat` (below). A Data Replica that hears nothing from its Primary Replica for seven to eight times it (openraft's lease, four times it, then an election timeout of three to four times it) starts an election, so it sets how long writes and gets wait after a Primary Replica's Node is lost; a Primary Replica that hears no majority for twelve times it steps down. A search of a Shard none of whose Replicas answers it, for a lost majority or any other refusal (a Codebook or a Schema not installed yet, a Search-only Replica installing a Shard snapshot, the Nodes holding its Replicas restarting), waits ten times it and two probe intervals for one that does (12 s at the defaults), at most nine tenths of `request_deadline`, then is answered 503, with `Retry-After` only when a Replica last refused it as not eligible, as one not fresh does. The Catalog's own Raft keeps its settings. Collections of one copy have no Replication group and ignore it. |
 
 Constraints:
 
@@ -617,9 +617,23 @@ When to change them:
   resumed after a Primary Replica's Node was killed in 7.5 s at `1s`, 14.9 s at `2s` and 36.9 s
   at `5s`, while a Data Replica's Node took 56 %, 51 % and 48 % of a core at idle. At `5s` a
   failover outlasts the 30 s Freshness bound, so complete searches are refused for part of it.
-  Raise it to `2s` only if a Node holding many Shards needs the CPU. **Set the same value on
-  every Node**: a Replica whose election timeout is shorter than its Primary Replica's
-  heartbeat starts needless elections.
+  Raise it to `2s` only if a Node holding many Shards needs the CPU. **The value lives in the
+  Catalog**, not in this file: the file sets it for a cluster this Node starts, and is read
+  again only while the Catalog records none, as in a cluster started before release 0.0.4, or
+  below that cluster level (`raise_cluster_level: manual`), where each Node runs its own file's
+  value as before. To change it on a running cluster, call `PUT /cluster/replication-heartbeat`
+  with `{"replication_heartbeat_ms": 2000}` on any Node's admin port, with a management key
+  (`docs/design/api-layer-design.md` section 6.10), then restart the Nodes one after another:
+  openraft fixes a group's timing as it starts, so each Node takes the new value up at its next
+  restart. Until every Node runs a timing the new value fits, a Node that restarts runs the
+  shorter of the old and new values as its heartbeat and the longer for its election timeouts,
+  lease and step-down margin, so no Replica times out between its Primary Replica's heartbeats
+  whatever mix of Nodes runs; once each Node reports such a timing, the next Node to restart
+  runs the new value alone. So after one rolling restart the Node restarted last runs the new
+  value alone and the others the pair, until their next restart. `GET /cluster/nodes` lists
+  the Catalog's value, `replication_heartbeat_ms`, and each Node's timing in use,
+  `heartbeat_in_use`: its `heartbeat_ms`, and the `election_ms` its election timeouts are three
+  to four times.
 - **`request_bytes`**: a request holds its share until it is answered, so while its Batches
   commit its bytes count here and in `memory.ingest_bytes`. Lower it on a small host; raise it
   for many concurrent large batch writes.
