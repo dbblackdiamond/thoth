@@ -447,6 +447,11 @@ fn a_bad_rescore_is_refused() {
         let clause = json!({ "vector": { "field": "tokens", "values": [1, 0, 0, 0] }, "top_k": 5 });
         let answer = refused(&router, "POST", &search, &clause).await;
         assert_eq!(answer, (400, "not_indexed".into()));
+        // Nor is a cosine vector clause of zero length, without a direction, as a zero row is
+        // not a rescore's (thoth-ng-5eyq.64: before, the engine refused it as its own fault, 500,
+        // and a search of a replicated Shard asked every Replica in turn).
+        let zero = json!({ "vector": { "field": "embedding", "values": [0, 0, 0, 0] }, "top_k": 5 });
+        assert_eq!(refused(&router, "POST", &search, &zero).await, invalid);
     });
 }
 

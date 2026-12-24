@@ -13,6 +13,7 @@ use thoth_engine::manifest::{DeleteJobState, DeleteJobStatus};
 use thoth_engine::search::{
     self, ClauseLists, Filter, Query, Rescore, SearchError, TextBound, TextQuery, VectorQuery,
 };
+use thoth_engine::vector::VectorError;
 use thoth_engine::visibility::{self, VisibilityError};
 use thoth_format::{DocKey, RecordBody};
 
@@ -265,8 +266,8 @@ pub fn sample_vectors(
     let index = (shard.vector(field_id))
         .ok_or_else(|| ApiError::Internal(format!("vector field {field_id} has no handle")))?;
     index.sample(&shard.shard, want, seed).map_err(|e| match e {
-        thoth_engine::vector::VectorError::Log(e) => read_error(e),
-        thoth_engine::vector::VectorError::BackedOff => ApiError::Overloaded,
+        VectorError::Log(e) => read_error(e),
+        VectorError::BackedOff => ApiError::Overloaded,
         e => ApiError::Internal(e.to_string()),
     })
 }
@@ -290,14 +291,23 @@ pub(crate) fn read_error(e: LogError) -> ApiError {
     }
 }
 
+/// A search round's error as the API says it. The request's own, alike on every Replica of a
+/// replicated Shard, says so (400), so that a search fails at once rather than asking another
+/// Replica (`Coordinator::unrouted`, thoth-ng-5eyq.64); the rest is the Shard's own.
 fn search_error(e: SearchError) -> ApiError {
     match e {
-        SearchError::InvalidQuery(_) => ApiError::InvalidRequest(e.to_string()),
+        // Unsupported names what the engine does not implement: none of it is sent today.
+        SearchError::InvalidQuery(_) | SearchError::Unsupported(_) => {
+            ApiError::InvalidRequest(e.to_string())
+        }
         SearchError::NotIndexed { .. } => ApiError::NotIndexed(e.to_string()),
         SearchError::IndexNotReady { .. } => ApiError::IndexNotReady(e.to_string()),
         SearchError::Closed => ApiError::ShardUnavailable,
-        SearchError::Log(e) => read_error(e),
-        // Unsupported names what the engine does not implement; the Server sends none of it.
+        SearchError::Log(e) | SearchError::Vector(VectorError::Log(e)) => read_error(e),
+        // Its files, derived files or vector index: a storage error, a Segment its definition
+        // does not cover, an invariant broken. `VectorError::BadQuery` among them: the one a
+        // request could cause, a cosine query vector of zero length, is refused before
+        // (`coordinator::search`).
         e => ApiError::Internal(e.to_string()),
     }
 }

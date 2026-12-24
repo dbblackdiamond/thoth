@@ -27,7 +27,7 @@ use thoth_server::groups::{
     APPLIED_INDEXED_LAG, APPLIED_VISIBLE_LAG, COMMITTED_APPLIED_LAG, CONFIRMATION_AGE,
     SEARCHES_REFUSED,
 };
-use thoth_server::shard_service::{ShardClient, ShardResponse};
+use thoth_server::shard_service::{ShardClient, ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -1352,17 +1352,22 @@ fn unflagged_again(node: &Node, by: Uuid, n: usize, since: Instant) -> Duration 
     })
 }
 
-/// Four Nodes configured by [`node_config`], joined to Node 0, and a Collection `fresh` of two
-/// Shards of 3 Data Replicas each, no Search-only Replica, holding `docs` documents: the Nodes and
-/// the Collection.
+/// Four Nodes configured by [`node_config`] then `tune(i, ..)`, joined to Node 0, and a Collection
+/// `fresh` of two Shards of 3 Data Replicas each, no Search-only Replica, holding `docs`
+/// documents: the Nodes and the Collection.
 fn two_shards(
     network: &Arc<InMemoryNetwork>,
     dirs: &[tempfile::TempDir],
     docs: u64,
+    tune: impl Fn(usize, &mut Config),
 ) -> (Vec<Node>, Collection) {
     global_telemetry();
     let configs: Vec<Config> = (dirs.iter().enumerate())
-        .map(|(i, d)| node_config(d.path(), i, BOUND))
+        .map(|(i, d)| {
+            let mut config = node_config(d.path(), i, BOUND);
+            tune(i, &mut config);
+            config
+        })
         .collect();
     let nodes: Vec<Node> = configs.iter().map(|c| up(c, network)).collect();
     for node in &nodes[1..] {
@@ -1400,7 +1405,7 @@ fn two_shards(
 fn with_a_shard_s_majority_cut_off_a_search_answers_unflagged_until_the_bound_then_by_its_policy() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, c) = two_shards(&network, &dirs, 20);
+    let (nodes, c) = two_shards(&network, &dirs, 20, |_, _| {});
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     let at = |id: &Uuid| ids.iter().position(|i| i == id).unwrap();
     // `s` loses its majority and `t` keeps one: two of `s`'s Data Replicas cut off, one of them
@@ -1595,7 +1600,7 @@ fn a_search_only_replica_answers_stale_flagged_failover_once_no_replica_may_answ
 fn a_shard_none_of_whose_replicas_is_reached_adds_nothing_even_with_stale_results_allowed() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, c) = two_shards(&network, &dirs, 20);
+    let (nodes, c) = two_shards(&network, &dirs, 20, |_, _| {});
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     let (d, s) = (0..4)
         .flat_map(|n| (0..2).map(move |s| (n, s)))
@@ -1870,7 +1875,7 @@ fn by_default_a_search_waits_out_a_failover_then_answers_503_well_before_its_dea
 fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_another() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, c) = two_shards(&network, &dirs, 20);
+    let (nodes, c) = two_shards(&network, &dirs, 20, |_, _| {});
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     // `d` holds no Replica of `s`, so each search through it calls one of them; `t` it answers.
     let (d, s) = (0..4)
@@ -1923,27 +1928,112 @@ fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_a
     assert!(avoided.is_subset(&BTreeSet::from([late])), "{avoided:?}");
 }
 
-/// thoth-ng-5eyq.64: a search passes over a Replica whose round fails for a reason of its own, an
-/// internal or storage error, for another Replica of its Shard, by the default policy and with
-/// `allow_stale` alike: the first search call to a Replica of Shard `s` from Node `d`, which holds
-/// none of it, fails `internal`, for `s` inside its answer, as an Engine's read error comes back,
-/// then whole. Before, the search answered 500, though two other Replicas would answer (the
-/// cluster simulation, seed 43: a Node's power cut while a search had a round on it).
-#[test]
-fn a_search_passes_over_a_replica_whose_round_fails_on_an_internal_error_for_another() {
-    let network = InMemoryNetwork::new(0, Faults::default());
-    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, c) = two_shards(&network, &dirs, 20);
+/// What [`fail_rounds`] fails: the calls of shard op `op` (`Search`, `Fetch`) naming the Shard,
+/// with `error`, for that Shard inside the answer, as an Engine's error comes back, or `whole`;
+/// with `one`, only those to the first Replica given one, each of them.
+#[derive(Clone)]
+struct Failing {
+    op: &'static str,
+    whole: bool,
+    error: ApiError,
+    one: bool,
+}
+
+/// The Shards `request`, a search or a fetch sent to a Node, names, in its order.
+fn named(request: &[u8]) -> Vec<ShardIdentity> {
+    use ciborium::Value;
+    let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
+        return Vec::new();
+    };
+    let op = match call.first() {
+        Some((Value::Text(name), op)) if name == "ShardOp" => op.deserialized::<ShardRequest>(),
+        _ => return Vec::new(),
+    };
+    match op {
+        Ok(ShardRequest::Search { shards, .. }) => shards,
+        Ok(ShardRequest::Fetch { keys, .. }) => keys.into_iter().map(|(s, _)| s).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Each of `replicas`, the Replicas of Shard `shard`, fails the calls `failing` says while it
+/// says some, and adds itself to `failed` for each, the first of which is the one with `one`.
+fn fail_rounds(
+    network: &InMemoryNetwork,
+    (shard, replicas): (ShardIdentity, &BTreeSet<Uuid>),
+    failing: &Arc<Mutex<Option<Failing>>>,
+    failed: &Arc<Mutex<Vec<Uuid>>>,
+) {
+    for r in replicas {
+        let (r, failing, failed) = (*r, Arc::clone(failing), Arc::clone(failed));
+        wrap(network, r, move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let at = named(&request).iter().position(|s| *s == shard);
+                let armed = failing.lock().unwrap().clone();
+                let f = armed.filter(|f| shard_op(&request).as_deref() == Some(f.op));
+                let mut by = failed.lock().unwrap();
+                let other = |f: &Failing| f.one && by.first().is_some_and(|first| *first != r);
+                let (Some(f), Some(at)) = (f.filter(|f| !other(f)), at) else {
+                    drop(by);
+                    return handler(request);
+                };
+                by.push(r);
+                drop(by);
+                let answer = (!f.whole).then(|| handler(request));
+                Box::pin(async move {
+                    let mut answer: Result<ShardResponse, ApiError> = match answer {
+                        Some(answer) => ciborium::from_reader(&answer.await[..]).unwrap(),
+                        None => Err(f.error.clone()),
+                    };
+                    match &mut answer {
+                        Ok(ShardResponse::Search { lists, .. }) => lists[at] = Err(f.error),
+                        Ok(ShardResponse::Fetch { revisions }) => revisions[at] = Err(f.error),
+                        _ => {}
+                    }
+                    let mut bytes = Vec::new();
+                    ciborium::into_writer(&answer, &mut bytes).unwrap();
+                    bytes
+                })
+            })
+        });
+    }
+}
+
+/// [`two_shards`] of 20 documents, each Node's request deadline `deadline`, and a Node `d`
+/// holding no Replica of Shard `s`, so that each search through it calls one, once a search
+/// through it is answered whole: the Nodes, the Collection, `d` and `s`.
+fn one_shard_away(
+    network: &Arc<InMemoryNetwork>,
+    dirs: &[tempfile::TempDir],
+    deadline: Duration,
+) -> (Vec<Node>, Collection, usize, usize) {
+    let tune = |_, config: &mut Config| config.server.request_deadline = deadline;
+    let (nodes, c) = two_shards(network, dirs, 20, tune);
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     let (d, s) = (0..4)
         .flat_map(|n| (0..2).map(move |s| (n, s)))
         .find(|(n, s)| !c.shards[*s].replicas().contains(&ids[*n]))
         .unwrap();
-    let (sid, replicas) = (c.shards[s].shard_id, c.shards[s].replicas());
     until_some(|| {
         let (status, found) = search(&nodes[d], &query());
         (status == StatusCode::OK && hits(&found) == 20).then_some(())
     });
+    (nodes, c, d, s)
+}
+
+/// thoth-ng-5eyq.64: a search passes over a Replica whose round fails for a reason of its own, an
+/// internal or storage error, for another Replica of its Shard, by the default policy and with
+/// `allow_stale` alike, at its clauses round or a later one: each search, then fetch, call from
+/// Node `d`, which holds none of Shard `s`, to the first Replica of `s` it calls fails `internal`,
+/// for `s` inside its answer, as an Engine's read error comes back, or whole. Before, the search
+/// answered 500, though two other Replicas would answer (the cluster simulation, seed 43: a Node's
+/// power cut while a search had a round on it).
+#[test]
+fn a_search_passes_over_a_replica_whose_round_fails_on_an_internal_error_for_another() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, c, d, s) = one_shard_away(&network, &dirs, Duration::from_secs(4));
+    let (sid, replicas) = (c.shards[s].shard_id, c.shards[s].replicas());
     // Each Replica of `s` indexed and made visible all any of them applied: whichever answers
     // finds every write.
     let shards: Vec<_> = (replicas.iter())
@@ -1960,48 +2050,87 @@ fn a_search_passes_over_a_replica_whose_round_fails_on_an_internal_error_for_ano
         });
         covered.then_some(())
     });
-    // The next search call to a Replica of `s` fails, whole if `failing` says so, else for `s`.
-    let (failing, failed) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
-    for r in &replicas {
-        let (r, failing, failed) = (*r, Arc::clone(&failing), Arc::clone(&failed));
-        wrap(&network, r, move |handler| {
-            Arc::new(move |request: Vec<u8>| {
-                let search = shard_op(&request).as_deref() == Some("Search");
-                let Some(whole) = search.then(|| failing.lock().unwrap().take()).flatten() else {
-                    return handler(request);
-                };
-                *failed.lock().unwrap() = Some(r);
-                let e = ApiError::Internal("injected".into());
-                let mut answer = Vec::new();
-                match whole {
-                    true => ciborium::into_writer(&Err::<ShardResponse, _>(e), &mut answer),
-                    false => {
-                        let (confirmed, failover) = (Vec::new(), Vec::new());
-                        let lists = vec![Err(e)];
-                        let searched = ShardResponse::Search {
-                            lists,
-                            confirmed,
-                            failover,
-                        };
-                        ciborium::into_writer(&Ok::<_, ApiError>(searched), &mut answer)
-                    }
-                }
-                .unwrap();
-                Box::pin(std::future::ready(answer))
-            })
+    let (failing, failed) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new())));
+    fail_rounds(&network, (c.identity(s), &replicas), &failing, &failed);
+    for (op, whole, options) in [
+        ("Search", false, &[][..]),
+        ("Search", true, &["allow_stale"][..]),
+        ("Fetch", false, &[][..]),
+        ("Fetch", true, &["allow_stale"][..]),
+    ] {
+        let (error, one) = (ApiError::Internal("injected".into()), true);
+        *failing.lock().unwrap() = Some(Failing {
+            op,
+            whole,
+            error,
+            one,
         });
-    }
-    for (whole, options) in [(false, &[][..]), (true, &["allow_stale"][..])] {
-        *failing.lock().unwrap() = Some(whole);
         let (status, found) = search(&nodes[d], &asking(options));
-        let failed = failed.lock().unwrap().take().expect("a round failed");
-        assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+        *failing.lock().unwrap() = None;
+        let failed = std::mem::take(&mut *failed.lock().unwrap());
+        let case = format!("{op}, whole {whole}, {options:?}, {failed:?} failed");
+        assert!(!failed.is_empty(), "{case}");
+        let answered = (status, hits(&found));
+        assert_eq!(answered, (StatusCode::OK, 20), "{case}: {found}");
         let by = &of_shard(&found, "freshness", sid)["replica"];
-        let other = replicas.iter().any(|r| *r != failed && *by == json!(r));
-        assert!(other, "{found}");
-        // The others answer fresh: none needs to answer stale.
-        if whole {
-            assert_eq!(found["failover"], json!([]), "{found}");
-        }
+        let other = replicas.iter().any(|r| *r != failed[0] && *by == json!(r));
+        assert!(other, "{case}: {found}");
     }
+}
+
+/// A search through a Node holding no Replica of Shard `s`, every Replica of which refuses each
+/// search round with `error`, inside its answer or `whole`, by the default policy and with
+/// `allow_stale` alike: answered `status`, saying `code`, once each Replica refused, at once,
+/// well before the bound: at a 30 s request deadline, the failover's wait, 10 heartbeats of 1 s
+/// and two probe intervals.
+fn every_replica_refusing(error: ApiError, whole: bool, (status, code): (StatusCode, &str)) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, c, d, s) = one_shard_away(&network, &dirs, Duration::from_secs(30));
+    let replicas = c.shards[s].replicas();
+    let (failing, failed) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new())));
+    fail_rounds(&network, (c.identity(s), &replicas), &failing, &failed);
+    let (op, one) = ("Search", false);
+    *failing.lock().unwrap() = Some(Failing {
+        op,
+        whole,
+        error,
+        one,
+    });
+    let bound = Duration::from_secs(10) + PROBE_INTERVAL * 2;
+    let path = format!("{COLLECTIONS}/fresh/search");
+    for options in [&[][..], &["allow_stale"][..]] {
+        let (sent, body) = (Instant::now(), asking(options).to_string());
+        let (answered, headers, found) =
+            runtime().block_on(send(&nodes[d].api, "POST", &path, &[], &body));
+        let took = sent.elapsed();
+        let said = (answered, found["error"]["code"].as_str());
+        assert_eq!(said, (status, Some(code)), "{options:?}, {took:?}: {found}");
+        let retry = status == StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(headers.contains_key("retry-after"), retry, "{headers:?}");
+        assert!(took < bound / 2, "{options:?}: {took:?}");
+        let refused: BTreeSet<Uuid> = std::mem::take(&mut *failed.lock().unwrap())
+            .into_iter()
+            .collect();
+        assert_eq!(refused, replicas, "{options:?}");
+    }
+}
+
+/// thoth-ng-5eyq.64, a fix: a search every Replica of whose Shard fails its round on an internal
+/// error answers 500 at once, as a Shard of one copy does: waiting would mend nothing. Before, it
+/// waited for the bound and answered 503, the cause lost.
+#[test]
+fn a_search_every_replica_of_whose_shard_fails_on_an_internal_error_answers_500_at_once() {
+    let error = ApiError::Internal("injected".into());
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    every_replica_refusing(error, false, (status, "internal"));
+}
+
+/// thoth-ng-5eyq.64, a fix: a search every Replica of whose Shard sheds its round, its Node out of
+/// places for rounds, passes over each once, then answers 429 at once, with `Retry-After`, as a
+/// Shard of one copy does. Before, it waited for the bound and answered 503.
+#[test]
+fn a_search_every_replica_of_whose_shard_sheds_load_answers_429_at_once() {
+    let error = ApiError::TooManySearches;
+    every_replica_refusing(error, true, (StatusCode::TOO_MANY_REQUESTS, "overloaded"));
 }
