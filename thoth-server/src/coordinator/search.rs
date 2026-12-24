@@ -252,7 +252,8 @@ fn coverage(missing: &BTreeSet<usize>) -> u64 {
 
 /// `answer`, or, for a search with `allow_partial` (`out` set), none once `ats` are added to
 /// `out` when it says they did not answer: unavailable or failed. A replicated Shard's Replica
-/// not eligible for the search is passed over for another ([`Coordinator::search`]).
+/// not eligible for the search, or failing it for a reason of its own, is passed over for another
+/// ([`Coordinator::search`], [`Coordinator::unrouted`]).
 fn kept<T>(
     out: &mut Option<&mut BTreeSet<usize>>,
     ats: &[usize],
@@ -539,7 +540,9 @@ impl Coordinator {
     /// round goes, per Shard, to a Node holding an in-sync Replica as this Node's Catalog places
     /// it, or for a replicated Shard to one of its Replicas ([`Coordinator::search_route`]): one
     /// that refuses the search, as not eligible for it or not fresh enough (INVARIANTS.md RS9),
-    /// or that is not reached, is passed over for another and the search runs again, at once
+    /// that is not reached, or that fails a round for a reason of its own, as an internal or
+    /// storage error, not one of the request ([`Coordinator::unrouted`], thoth-ng-5eyq.64), is
+    /// passed over for another and the search runs again, at once
     /// while another is left, else after a pause, for as long as an ordinary failover takes, at
     /// most nine tenths of the request deadline, then answering the last refusal; with
     /// `allow_partial`, a Shard none of whose Replicas answers is left out instead, while another
@@ -640,8 +643,9 @@ impl Coordinator {
         let vector = clauses.vector.as_ref().map(|(field, ..)| *field);
         loop {
             let refused = match &found {
-                // A replicated Shard's Replica not reached, not running its group, or not over
-                // the Replica generation it serves ([`Coordinator::unrouted`]): for any search.
+                // A replicated Shard's Replica not reached, not running its group, not over the
+                // Replica generation it serves, or failing the round for a reason of its own
+                // ([`Coordinator::unrouted`]): for any search.
                 Err(ApiError::NotPrimaryReplica { shard, from, .. }) => Some((*shard, *from, None)),
                 // Or not eligible for this search, or not fresh enough: for those like it.
                 Err(e @ ApiError::NotEligible { shard, from, .. }) => {
@@ -753,43 +757,61 @@ impl Coordinator {
         Ok(found)
     }
 
-    /// `e`, the failure of a search round sent to Node `from` for the Shards `ats` of `c`: for
-    /// a replicated Shard among them whose Node was not reached, did not answer, holds no
-    /// Replica that serves, or holds one whose group failed (which stops that Node, and the
-    /// group elects among the others), a refusal naming no Primary Replica, so that the search
-    /// asks another Replica ([`Groups::avoid`]); every other Shard of `ats` that is replicated
-    /// passes over that Node too, so that one round's lost Replicas are all passed over at once.
-    /// A search that allows partial results does so too, a Node that did not answer by its
-    /// clauses round's bound among them, and leaves a Shard out only once every Replica of it was
-    /// passed over ([`Coordinator::search`], whose round after a pass-over has half the time then
-    /// left, so the next Replica has time and the rounds after it theirs), or a Node answering
-    /// that its own deadline passed, whose Shards it leaves out at once (thoth-ng-5eyq.12: before,
-    /// it left out a replicated Shard as soon as the Replica it went to was not reached, though
-    /// another would answer).
+    /// `e`, the failure of a search round for the Shards `ats` of `c`, any round, each sent to
+    /// the Replica `copies` names, by position: for a replicated Shard among them whose Node was
+    /// not reached, did not answer, holds no Replica that serves, or holds one whose group failed
+    /// (which stops that Node, and the group elects among the others), or that failed the round
+    /// for any reason of its own, not of the request (an internal or storage error, or its Node
+    /// out of places for rounds: thoth-ng-5eyq.64, where the search failed 500), a refusal naming
+    /// no Primary Replica, so that the search asks another Replica ([`Groups::avoid`]); every
+    /// other Shard of `ats` that is replicated passes over its Replica too, so that one round's
+    /// lost Replicas are all passed over at once. A search that allows partial results does so
+    /// too, a Node that did not answer by its clauses round's bound among them, and leaves a
+    /// Shard out only once every Replica of it was passed over ([`Coordinator::search`], whose
+    /// round after a pass-over has half the time then left, so the next Replica has time and the
+    /// rounds after it theirs), or a Node answering that its own deadline passed, whose Shards it
+    /// leaves out at once (thoth-ng-5eyq.12: before, it left out a replicated Shard as soon as
+    /// the Replica it went to was not reached, though another would answer). An error of the
+    /// request, alike on every Replica (a query, field, definition or token refused), and a
+    /// Shard of one copy, are left as they are.
     ///
     /// [`Groups::avoid`]: crate::groups::Groups::avoid
     fn unrouted(
         &self,
         c: &Collection,
-        (from, ats): (Uuid, &[usize]),
+        (copies, ats): (&[Option<Uuid>], &[usize]),
         partial: bool,
         e: ApiError,
     ) -> ApiError {
-        let replicated: Vec<usize> = (ats.iter().copied())
+        let replicated: Vec<(usize, Uuid)> = (ats.iter().copied())
             .filter(|at| c.shards[*at].replicated())
+            .filter_map(|at| Some((at, copies[at]?)))
             .collect();
         let passed_over = match e {
-            ApiError::ShardUnavailable | ApiError::ShardFailed(_) => true,
+            ApiError::ShardUnavailable
+            | ApiError::ShardFailed(_)
+            | ApiError::Internal(_)
+            | ApiError::TooManySearches
+            | ApiError::Overloaded => true,
             ApiError::Deadline => !partial,
+            // The request's own, alike on every Replica: a query, field or token refused.
+            // shortcut: a definition that Replica has not built yet (`IndexNotReady`) fails the
+            // search at once, as on a Shard of one copy, though another Replica may have built
+            // it; pass it over too once a Node can tell one Replica behind from a definition none
+            // has built, as readiness hints would (thoth-ng-5eyq.15)
             _ => false,
         };
         match (e, replicated.split_first()) {
-            (_, Some((first, others))) if passed_over => {
-                for at in others {
-                    self.groups.avoid(c.identity(*at), from, None);
+            (e, Some((&(first, from), others))) if passed_over => {
+                if let ApiError::Internal(cause) = &e {
+                    let shard = c.identity(first);
+                    tracing::warn!(shard = %shard.label(), node = %from, cause, "a Replica failed a search round on an internal error: passed over for another");
+                }
+                for (at, from) in others {
+                    self.groups.avoid(c.identity(*at), *from, None);
                 }
                 ApiError::NotPrimaryReplica {
-                    shard: c.identity(*first),
+                    shard: c.identity(first),
                     from,
                     leader: None,
                     term: 0,
@@ -864,6 +886,9 @@ impl Coordinator {
         }
         route.retain(|(_, ats)| !ats.is_empty());
         missing.extend(lost);
+        // A round of `ats` failed: a replicated Shard's Replica passed over for another, unless
+        // the request is at fault ([`Coordinator::unrouted`]).
+        let refused = |ats: &[usize], e| self.unrouted(c, (&copies, ats), partial, e);
         // The Shards this Node answers for, a Shard found failed among them stopping it, and
         // their hosts, in order: every Shard's, by its position, when it answers for all.
         let ours: Vec<usize> = match route.first() {
@@ -872,20 +897,18 @@ impl Coordinator {
         };
         let (mut here, mut shards) = (vec![false; c.shards.len()], Vec::new());
         for at in ours {
-            let shard = self.service.shard(c.identity(at))?;
+            let shard = (self.service.shard(c.identity(at))).map_err(|e| refused(&[at], e))?;
             // A replicated Shard is read here through its Replica while it runs its group over
             // the Shard hosted, held to its Freshness bound once its view is taken (below);
             // through the transport, the shard service checks.
             if c.shards[at].replicated() && self.remote().is_none() {
                 let identity = c.identity(at);
-                let unrouted = |e| self.unrouted(c, (self.node_id(), &[at]), partial, e);
+                let unrouted = |e| refused(&[at], e);
                 let replica = self.groups.replica(identity).map_err(unrouted)?;
                 let eligible = crate::groups::running(&replica, identity)
-                    .map_err(|e| match e {
-                        // Its group failed here: this Node stops, as for a Shard of one copy.
-                        e @ ApiError::ShardFailed(_) => self.failed(c, at, e),
-                        e => unrouted(e),
-                    })
+                    // Its group failed here: this Node stops, as for a Shard of one copy, and
+                    // the search asks another Replica.
+                    .map_err(|e| unrouted(self.failed(c, at, e)))
                     .and_then(|()| crate::groups::hosted(&shard, &replica).map_err(unrouted))
                     .and_then(|()| crate::groups::eligible(&shard, c, clauses, self.node_id()))
                     // Before its round: no Confirmation within the bound, it does no work,
@@ -952,22 +975,17 @@ impl Coordinator {
         let mut failed_over = vec![false; n];
         let mut left_out = partial.then_some(&mut missing);
         for ((node, ats), found) in route.iter().zip(join_all(rounds).await) {
-            // The Replica its replicated Shards went to, or the Node its address names.
-            let named = ats.iter().find_map(|at| copies[*at]);
-            let from = node.as_ref().or(self.remote()).map(|n| n.node().parse());
-            let from = named
-                .or(from.and_then(Result::ok))
-                .unwrap_or(self.node_id());
             let found = found.map_err(|e| {
                 // This Node's group found failed through the transport stops it, as the check
                 // above does without one.
                 let failed_here = |at: &&usize| self.groups.failed_here(c.identity(**at));
-                match (node, ats.iter().find(failed_here)) {
+                let e = match (node, ats.iter().find(failed_here)) {
                     (None, Some(at)) if matches!(e, ApiError::ShardFailed(_)) => {
                         self.failed(c, *at, e)
                     }
-                    _ => self.unrouted(c, (from, ats), partial, e),
-                }
+                    _ => e,
+                };
+                refused(ats, e)
             });
             let Some((found, ages, failover)) = kept(&mut left_out, ats, found)? else {
                 continue;
@@ -988,6 +1006,7 @@ impl Coordinator {
                     }
                     _ => searched,
                 };
+                let searched = searched.map_err(|e| refused(&[at], e));
                 if let Some(searched) = kept(&mut left_out, &[at], searched)? {
                     (views[at], lists[at]) = searched;
                 }
@@ -1004,7 +1023,7 @@ impl Coordinator {
         if !rerank && clauses.vector.is_some() {
             views = self
                 .rerank_once(
-                    (c, &route, &shards),
+                    (c, &route, &shards, &copies),
                     clauses,
                     window,
                     views,
@@ -1033,7 +1052,7 @@ impl Coordinator {
             let scored;
             (views, scored) = self
                 .by_key(
-                    (c, &route, &shards),
+                    (c, &route, &shards, &copies),
                     keys,
                     views,
                     partial.then_some(&mut lost),
@@ -1113,17 +1132,18 @@ impl Coordinator {
         let mut documents = HashMap::new();
         let mut out = partial.then_some(&mut lost);
         for (ats, read) in join_all(sent).await {
-            let Some(read) = kept(&mut out, &ats, read)? else {
+            let Some(read) = kept(&mut out, &ats, read.map_err(|e| refused(&ats, e)))? else {
                 continue;
             };
             for (at, read) in ats.into_iter().zip(read) {
                 let read = read.and_then(|read| documents_of(codec, (&fields, &vectors), read));
-                let read = kept(&mut out, &[at], read.map_err(|e| failed(at, e)))?;
-                documents.extend(read.unwrap_or_default());
+                let read = read.map_err(|e| refused(&[at], failed(at, e)));
+                documents.extend(kept(&mut out, &[at], read)?.unwrap_or_default());
             }
         }
         for (at, task) in tasks {
-            let read = task.await.map_err(internal)?.map_err(|e| failed(at, e));
+            let read = task.await.map_err(internal).and_then(|read| read);
+            let read = read.map_err(|e| refused(&[at], failed(at, e)));
             documents.extend(kept(&mut out, &[at], read)?.unwrap_or_default());
         }
         if !lost.is_empty() {
@@ -1247,7 +1267,7 @@ impl Coordinator {
     /// search read and scored that many per Shard (thoth-ng-s2ev.2).
     async fn rerank_once(
         &self,
-        (c, route, shards): (&Collection, &Route, &[Arc<ShardHost>]),
+        (c, route, shards, copies): (&Collection, &Route, &[Arc<ShardHost>], &[Option<Uuid>]),
         clauses: &Clauses,
         window: usize,
         views: Vec<Option<SearchView>>,
@@ -1272,7 +1292,7 @@ impl Coordinator {
         let here = clauses.clone();
         let (views, reranked) = self
             .by_key(
-                (c, route, shards),
+                (c, route, shards, copies),
                 keys,
                 views,
                 lost,
@@ -1296,11 +1316,14 @@ impl Coordinator {
     /// Node holding some, carrying each of its Shards' Primary term, all at once; this Node's
     /// part (`shards`, those `route` gives it, in order) by `here`, through the view that found
     /// it or by key, as one search in one turn, started first. Each Shard's answer, by its
-    /// position; a Shard found failed here stops it. A Node not reached fails the round, unless
-    /// `lost` is set (`allow_partial`): the Shards that do not answer are added to it instead.
+    /// position; a Shard found failed here stops it. A replicated Shard's Replica, the one
+    /// `copies` names, that fails the round for a reason of its own, as not reached, is passed
+    /// over for another, the search run again from its clauses round ([`Coordinator::unrouted`]).
+    /// Otherwise a Node not reached fails the round, unless `lost` is set (`allow_partial`): the
+    /// Shards that do not answer are added to it instead.
     async fn by_key<'a, T, F>(
         &'a self,
-        (c, route, shards): (&Collection, &'a Route, &[Arc<ShardHost>]),
+        (c, route, shards, copies): (&Collection, &'a Route, &[Arc<ShardHost>], &[Option<Uuid>]),
         mut keys: Vec<Vec<DocKey>>,
         mut views: Vec<Option<SearchView>>,
         mut lost: Option<&mut BTreeSet<usize>>,
@@ -1342,6 +1365,7 @@ impl Coordinator {
                 }
             }
         }
+        let ours: Vec<usize> = local.iter().map(|(at, ..)| *at).collect();
         let task = (!local.is_empty()).then(|| {
             let (engine, views) = (self.engine.clone(), std::mem::take(&mut views));
             tokio::task::spawn_blocking(move || {
@@ -1354,9 +1378,11 @@ impl Coordinator {
                 (views, answers)
             })
         });
+        let partial = lost.is_some();
+        let refused = |ats: &[usize], e| self.unrouted(c, (copies, ats), partial, e);
         let mut answers = Vec::new();
         for (ours, ats, answer) in join_all(sent).await {
-            let Some(answer) = kept(&mut lost, &ats, answer)? else {
+            let Some(answer) = kept(&mut lost, &ats, answer.map_err(|e| refused(&ats, e)))? else {
                 continue;
             };
             for (at, answer) in ats.into_iter().zip(answer) {
@@ -1364,14 +1390,16 @@ impl Coordinator {
                     true => self.failed(c, at, e),
                     false => e,
                 });
+                let answer = answer.map_err(|e| refused(&[at], e));
                 answers.extend(kept(&mut lost, &[at], answer)?.map(|a| (at, a)));
             }
         }
         if let Some(task) = task {
             let answered;
-            (views, answered) = task.await.map_err(|e| ApiError::Internal(e.to_string()))?;
+            let internal = |e: tokio::task::JoinError| ApiError::Internal(e.to_string());
+            (views, answered) = (task.await).map_err(|e| refused(&ours, internal(e)))?;
             for (at, answer) in answered {
-                let answer = answer.map_err(|e| self.failed(c, at, e));
+                let answer = answer.map_err(|e| refused(&[at], self.failed(c, at, e)));
                 answers.extend(kept(&mut lost, &[at], answer)?.map(|a| (at, a)));
             }
         }

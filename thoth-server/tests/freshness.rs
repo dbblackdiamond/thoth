@@ -27,7 +27,7 @@ use thoth_server::groups::{
     APPLIED_INDEXED_LAG, APPLIED_VISIBLE_LAG, COMMITTED_APPLIED_LAG, CONFIRMATION_AGE,
     SEARCHES_REFUSED,
 };
-use thoth_server::shard_service::ShardClient;
+use thoth_server::shard_service::{ShardClient, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -1921,4 +1921,87 @@ fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_a
         .groups()
         .avoided(c.identity(s), &replicas, None);
     assert!(avoided.is_subset(&BTreeSet::from([late])), "{avoided:?}");
+}
+
+/// thoth-ng-5eyq.64: a search passes over a Replica whose round fails for a reason of its own, an
+/// internal or storage error, for another Replica of its Shard, by the default policy and with
+/// `allow_stale` alike: the first search call to a Replica of Shard `s` from Node `d`, which holds
+/// none of it, fails `internal`, for `s` inside its answer, as an Engine's read error comes back,
+/// then whole. Before, the search answered 500, though two other Replicas would answer (the
+/// cluster simulation, seed 43: a Node's power cut while a search had a round on it).
+#[test]
+fn a_search_passes_over_a_replica_whose_round_fails_on_an_internal_error_for_another() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, c) = two_shards(&network, &dirs, 20);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let (d, s) = (0..4)
+        .flat_map(|n| (0..2).map(move |s| (n, s)))
+        .find(|(n, s)| !c.shards[*s].replicas().contains(&ids[*n]))
+        .unwrap();
+    let (sid, replicas) = (c.shards[s].shard_id, c.shards[s].replicas());
+    until_some(|| {
+        let (status, found) = search(&nodes[d], &query());
+        (status == StatusCode::OK && hits(&found) == 20).then_some(())
+    });
+    // Each Replica of `s` indexed and made visible all any of them applied: whichever answers
+    // finds every write.
+    let shards: Vec<_> = (replicas.iter())
+        .map(|r| nodes.iter().find(|n| n.id() == *r).unwrap())
+        .map(|n| replica_on(n, c.identity(s)).shard().expect("its Shard"))
+        .collect();
+    until_some(|| {
+        let applied = (shards.iter().map(|s| s.applied().map_or(0, |a| a.seq))).max()?;
+        let covered = shards.iter().all(|s| {
+            let view = s.search_view();
+            let m = view.manifest();
+            let (indexed, visible) = (m.segment_coverage(), m.derived_checkpoints.visibility_seq);
+            indexed.min(visible) >= applied
+        });
+        covered.then_some(())
+    });
+    // The next search call to a Replica of `s` fails, whole if `failing` says so, else for `s`.
+    let (failing, failed) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+    for r in &replicas {
+        let (r, failing, failed) = (*r, Arc::clone(&failing), Arc::clone(&failed));
+        wrap(&network, r, move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let search = shard_op(&request).as_deref() == Some("Search");
+                let Some(whole) = search.then(|| failing.lock().unwrap().take()).flatten() else {
+                    return handler(request);
+                };
+                *failed.lock().unwrap() = Some(r);
+                let e = ApiError::Internal("injected".into());
+                let mut answer = Vec::new();
+                match whole {
+                    true => ciborium::into_writer(&Err::<ShardResponse, _>(e), &mut answer),
+                    false => {
+                        let (confirmed, failover) = (Vec::new(), Vec::new());
+                        let lists = vec![Err(e)];
+                        let searched = ShardResponse::Search {
+                            lists,
+                            confirmed,
+                            failover,
+                        };
+                        ciborium::into_writer(&Ok::<_, ApiError>(searched), &mut answer)
+                    }
+                }
+                .unwrap();
+                Box::pin(std::future::ready(answer))
+            })
+        });
+    }
+    for (whole, options) in [(false, &[][..]), (true, &["allow_stale"][..])] {
+        *failing.lock().unwrap() = Some(whole);
+        let (status, found) = search(&nodes[d], &asking(options));
+        let failed = failed.lock().unwrap().take().expect("a round failed");
+        assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+        let by = &of_shard(&found, "freshness", sid)["replica"];
+        let other = replicas.iter().any(|r| *r != failed && *by == json!(r));
+        assert!(other, "{found}");
+        // The others answer fresh: none needs to answer stale.
+        if whole {
+            assert_eq!(found["failover"], json!([]), "{found}");
+        }
+    }
 }
