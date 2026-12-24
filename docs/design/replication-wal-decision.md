@@ -21,9 +21,9 @@ The cost is real but expected:
 - **Disk:** about 1.65 times one copy's bytes written per Replica.
 - **Failover:** about 7.5 s without writes after a Primary Replica's Node crashes.
 
-Two liveness bugs found by the measurements are open (.55, .56). Both are routing and admission fixes, not design changes.
+Two liveness bugs found by the measurements (.55, .56) were routing and admission fixes, not design changes. Both are fixed and were re-measured on plexsrv on 2026-12-24: a hung Primary Replica's Node now holds writes and gets 7.2 s, as a crashed one does, and with a Shard's majority lost no search is refused 429.
 
-**Recommendation: switch.** Adopt this design and build release on the prototype. Keep the 1 s heartbeat. Fix .55 and .56 first, then work through the hardening list (.26).
+**Recommendation: switch.** Adopt this design and build release on the prototype. Keep the 1 s heartbeat. Fix .55 and .56 first (done, 2026-12-24), then work through the hardening list (.26).
 
 ## The five conditions
 
@@ -138,8 +138,8 @@ Every child bug of the epic, by its `bug-class` label. Stage 2's bugs (the In-sy
 | .51 Cluster seed 52 timed out under load | liveness | .12's sweep | machine load; 3 of 3 alone on a quiet machine | closed |
 | .52 A planned stop stopped its Replicas one after another | liveness | .13, .14 | this epic's code (.18) | closed |
 | .54 A Primary Replica with a Search-only Replica busy-looped at idle | new | .15 | this epic's code (.10), on openraft's metrics channel | closed |
-| .55 A hung Primary Replica's Node holds writes and gets 14 to 21 s | liveness | .15 on plexsrv | this epic's code: routing keeps forwarding to it | open, P2 |
-| .56 With a Shard's majority lost, searches hold a slot for 27 s, then all are refused 429 | liveness | .15 on plexsrv | this epic's code (.12): admission | open, P2 |
+| .55 A hung Primary Replica's Node holds writes and gets 14 to 21 s | liveness | .15 on plexsrv | this epic's code: routing keeps forwarding to it | closed (c3f050d5); re-measured 7.2 s |
+| .56 With a Shard's majority lost, searches hold a slot for 27 s, then all are refused 429 | liveness | .15 on plexsrv | this epic's code (.12): admission | closed (9517f8c8); re-measured 503 at 12 s, no 429 |
 | .57 Under load a planned stop didn't close within 20 s (seeds 73 and 12) | liveness | .14's sweeps | not reproduced alone, 3 of 3 each | open, P3 |
 | .58 `allow_partial` answered 503 at once when every Shard's Replicas refused | liveness | .14's review | this epic's code (.12) | closed |
 
@@ -178,8 +178,8 @@ All four Nodes of (b) share the host's CPU and disk while (a) has it alone, so e
 | Failure (b) | Writes and gets | Searches |
 |---|---|---|
 | Primary Replica's Node killed | resumed after 7.3 s | did not stop (0.1 s) |
-| Primary Replica's Node hung | 13.9 s; writes sent 8 to 13.5 s in answered at about 20.9 s (.55) | did not stop |
-| 2 of 3 Data Replicas lost | none for the whole outage (> 60.5 s), as designed | refused from the bound; from about 45 s all refused 429 (.56) |
+| Primary Replica's Node hung | 13.9 s; writes sent 8 to 13.5 s in answered at about 20.9 s (.55). After the fix: 7.2 s, as killed | did not stop |
+| 2 of 3 Data Replicas lost | none for the whole outage (> 60.5 s), as designed | refused from the bound; from about 45 s all refused 429 (.56). After the fix: refused 503 at 12 s, none 429; every `allow_stale` search answered |
 | Data Replica back after 30.5 s | caught up 3.5 s after its restart | |
 | Data Replica past the purge | caught up by Shard snapshot in 27.7 s (26.8 s after an interrupted install) | |
 
@@ -256,7 +256,7 @@ The original estimate for the work beyond stage 3 was 35 to 86 days of work, 20 
 - **The hardening list (.26) has grown:**
   - 30 product shortcuts now name it;
   - 10 more named .15, which has measured them, and pass to .26;
-  - .55 and .56 come before it.
+  - .55 and .56 came before it, and are fixed.
 - **Hardware.** Stage 4 needs 5 to 12 indexed Replicas on separate hosts, which plexsrv alone can't give. Its measurements need several machines, such as the droplets `thoth-bench/scripts/` already drives.
 
 ## The change, in size
@@ -323,13 +323,13 @@ The branch adds 35,683 lines of Rust and removes 360.
 - **The effort is affordable.** Through stage 3 it took a third of its estimated calendar. The revised estimate through release is about 25 calendar days from the start.
 
 **Before release:**
-1. Fix .55 (route away from a hung Primary Replica sooner) and .56 (searches at quorum loss shouldn't hold slots for their whole deadline).
+1. Fix .55 (route away from a hung Primary Replica sooner) and .56 (searches at quorum loss shouldn't hold slots for their whole deadline). Done and re-measured on plexsrv, 2026-12-24.
 2. Work through the hardening list (.26), with the shortcut limits .15 measured.
 3. Run stages 4 and 5 on several hosts.
 4. Keep Collections of one copy on their current path until a Collection asks for replication.
 
 ## Decision
 
-**Switch to this design** (owner, 2026-12-22): "The data for this design is pretty compelling, so we need to switch to it." Release is built on the prototype. Next come .55 and .56, then the hardening list (.26), then stages 4 and 5 on several hosts.
+**Switch to this design** (owner, 2026-12-22): "The data for this design is pretty compelling, so we need to switch to it." Release is built on the prototype. Next came .55 and .56 (fixed 2026-12-24), then the hardening list (.26), then stages 4 and 5 on several hosts.
 
 **Keep the 1 s heartbeat for the time being** (owner, 2026-12-22), as a configuration option. It is `server.replication_heartbeat`: 1 s by default, 1 ms to 60 s, and the same on every Node. It is now documented in `docs/operations/configuration.md`, section 16, with the measured trade-off, and its `shortcut:` marker is lifted.

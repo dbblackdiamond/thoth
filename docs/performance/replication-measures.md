@@ -565,3 +565,23 @@ event window), `f*/an-freshness*.json`.
 - **thoth-ng-5eyq.56 (liveness), from f2.** With the majority lost, searches waiting for a fresh
   Confirmation fill the search admission: from about 45 s after the loss every search was refused
   429, `allow_stale` ones included, until 4.7 s after the Nodes restarted (sections 6 and 10).
+
+## 15. Re-measured after .55 and .56 (2026-12-24)
+
+f1, f2 and f3 again on configuration (b), on commit 9517f8c8 (`feat/new-ha-prototype` with both
+fixes), the same host, dataset and runbook; results in `~/repl-results-fix` on plexsrv. Times are
+from the failure event; "max" is the longest any op sent during the failure waited.
+
+| Failure (b) | Before the fixes | After |
+|---|---|---|
+| Primary Replica's Node killed (f1, reference) | writes and gets max 7.7 s | max 7.2 s |
+| Primary Replica's Node hung (f3) | writes and gets max 13.9 s; those sent in the first 10 s answered by 21.0 s | max 7.2 s; answered by 10.0 s, as killed |
+| 2 of 3 Data Replicas lost (f2), default searches | 503 after 27.0 s; 80 refused 429 | 503 after 12.0 s (10 heartbeats + 2 probe intervals); none 429 |
+| 2 of 3 Data Replicas lost (f2), `allow_stale` searches | 118 of 605 refused 429 | all 605 answered (309 flagged `failover`) |
+| 2 of 3 Data Replicas lost (f2), writes and gets | 503 after 27 s, as designed | unchanged |
+
+- f3 is the first check of .55 over the real HTTP/2 transport against a stopped process; the
+  tests only had the in-memory fault.
+- Writes and gets still wait nine tenths of the deadline at quorum loss: .56 changed searches
+  only.
+
