@@ -360,6 +360,11 @@ impl Applied {
                 // Nodes leaving change the Nodes, so this is in the version counted above.
                 if leaving {
                     catalog.take_out_dropped();
+                    // Its timing no longer holds back the others' (`Catalog::timing`).
+                    let kept = &catalog.nodes;
+                    catalog
+                        .heartbeats_in_use
+                        .retain(|id, _| kept.contains_key(id));
                 }
                 if first {
                     catalog.place_unplaced();
@@ -1889,6 +1894,33 @@ mod tests {
         assert_eq!(catalog.removed, BTreeSet::from([Uuid::from_u128(3)]));
         // The first entry does not count; the mark and the Node leaving do.
         assert_eq!(catalog.version, 2);
+    }
+
+    /// A Node leaving the cluster takes its Replication groups' timing out of the Catalog with
+    /// it, in the same entry, so it holds back no other Node's.
+    #[test]
+    fn a_node_that_leaves_takes_its_timing_in_use_with_it() {
+        let membership = |ids: &[NodeId]| {
+            let nodes: BTreeMap<NodeId, NodeAddr> =
+                ids.iter().map(|id| (*id, NodeAddr::default())).collect();
+            let m = MembershipOf::<Types>::new(vec![BTreeSet::from([1])], nodes).unwrap();
+            EntryPayload::Membership(m)
+        };
+        let mut applied = Applied::default();
+        let entry = |index, payload| Entry {
+            log_id: log_id(1, index),
+            payload,
+        };
+        applied.apply(entry(0, membership(&[1, 2, 3]))).unwrap();
+        for id in [2, 3] {
+            let timing = crate::catalog::Timing::of(1_000 * id as u64);
+            Arc::make_mut(&mut applied.catalog)
+                .heartbeats_in_use
+                .insert(Uuid::from_u128(id), timing);
+        }
+        applied.apply(entry(1, membership(&[1, 2]))).unwrap();
+        let kept: Vec<Uuid> = applied.catalog.heartbeats_in_use.keys().copied().collect();
+        assert_eq!(kept, [Uuid::from_u128(2)]);
     }
 
     /// A Collection `name` of `shards` Shards, as its create carries it.

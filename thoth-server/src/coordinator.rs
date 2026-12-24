@@ -969,10 +969,12 @@ impl Coordinator {
         building
     }
 
-    /// Reports to the Catalog the timing this Node's Replication groups run with, once they
-    /// have one and where the Catalog records another ([`Change::HeartbeatInUse`]), so that the
-    /// Nodes starting next take a change of the heartbeat up safely ([`Catalog::timing`]).
-    /// Whether its report did not commit: it is to be made again.
+    /// Reports to the Catalog the timing this Node's Replication groups run with where the
+    /// Catalog records another ([`Change::HeartbeatInUse`]): a Node commits it before its first
+    /// group starts (`groups::decide`), so only one that fell back on a timing widened from its
+    /// committed one, or started its groups below [`Level::HEARTBEAT`], has one to report.
+    /// Whether its report did not reach a Catalog Leader: it is to be made again. One refused
+    /// is not: it would be again.
     fn report_timing(&self, catalog: &Catalog) -> bool {
         let (node, timing) = (self.catalog.id(), self.groups.timing());
         let Some(timing) = timing.filter(|_| catalog.at_least(Level::HEARTBEAT)) else {
@@ -981,11 +983,11 @@ impl Coordinator {
         if catalog.heartbeats_in_use.get(&node) == Some(&timing) {
             return false;
         }
-        let reported = self.commit(Change::HeartbeatInUse { node, timing });
+        let reported = self.catalog.commit(Change::HeartbeatInUse { node, timing });
         if let Err(e) = &reported {
-            tracing::warn!(error = ?e, "the Replication groups' timing is not reported yet");
+            tracing::warn!(error = %e, "the Replication groups' timing is not reported");
         }
-        reported.is_err()
+        matches!(reported, Err(e) if !matches!(e, CatalogError::Refused(_)))
     }
 
     /// Waits until every other Node `c` is placed on has reported a Catalog version that holds

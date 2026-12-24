@@ -17,7 +17,7 @@
 //! over the same transport ([`probe`]), and answers an unflagged search only under one recent
 //! enough that its view covers ([`Groups::fresh`]; design section 6, INVARIANTS.md RS9). A search
 //! of a replicated Shard goes to any of its Replicas ([`Groups::search_copy`]).
-use crate::catalog::{Catalog, CatalogStore, Collection, Timing};
+use crate::catalog::{Catalog, CatalogError, CatalogStore, Change, Collection, Level, Timing};
 use crate::config::ServerConfig;
 use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
@@ -42,7 +42,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::{Clock, SystemClock};
@@ -553,8 +553,6 @@ pub struct Groups {
     /// The timing every group of this Node runs with, and the configuration it makes, set as
     /// the first is needed, from the Catalog then ([`Self::config`]).
     timed: OnceLock<(Timing, Arc<openraft::Config>)>,
-    /// Whether a group started here, so that its timing is reported ([`Self::timing`]).
-    started: AtomicBool,
     /// The bytes a chunk of a Shard snapshot sent from here carries, at least:
     /// [`SNAPSHOT_CHUNK_BYTES`], or a test's.
     chunk_bytes: usize,
@@ -909,24 +907,21 @@ pub(crate) const GET_WITHIN: Duration = Duration::from_secs(2);
 fn beat(config: &openraft::Config, timing: Timing) -> Arc<openraft::Config> {
     let config = openraft::Config {
         heartbeat_interval: timing.heartbeat_ms,
-        election_timeout_min: 3 * timing.election_ms,
-        election_timeout_max: 4 * timing.election_ms,
+        election_timeout_min: timing.election_ms.saturating_mul(3),
+        election_timeout_max: timing.election_ms.saturating_mul(4),
         ..config.clone()
     };
     Arc::new(config.validate().expect("a valid heartbeat"))
 }
 
-/// The timing a Node whose own setting is `file` starts its groups with, by `catalog` if it has
-/// one ([`Catalog::timing`]), and the configuration it makes of `config`; warns that `file` is
-/// not the Catalog's heartbeat, which the groups run with.
-fn timed(
+/// [`beat`], as the first group starts: warns that this Node's own setting, `file`
+/// milliseconds, is not the Catalog's heartbeat `set`, which the groups run with.
+fn beating_at(
     config: &openraft::Config,
-    catalog: Option<&Catalog>,
-    node: Uuid,
-    file: Duration,
-) -> (Timing, Arc<openraft::Config>) {
-    let file = file.as_millis() as u64;
-    let set = catalog.and_then(|c| c.replication_heartbeat_ms);
+    set: Option<u64>,
+    file: u64,
+    timing: Timing,
+) -> Arc<openraft::Config> {
     if let Some(set) = set.filter(|set| *set != file) {
         tracing::warn!(
             file_ms = file,
@@ -934,13 +929,79 @@ fn timed(
             "server.replication_heartbeat is not the Catalog's: the Replication groups run with the Catalog's"
         );
     }
-    let timing = catalog.map_or(Timing::of(file), |c| c.timing(node, file));
     tracing::info!(
         heartbeat_ms = timing.heartbeat_ms,
         election_ms = timing.election_ms,
         "the Replication groups' timing"
     );
-    (timing, beat(config, timing))
+    beat(config, timing)
+}
+
+/// How long the Node `decide`s on its timing through the Catalog before it falls back on one
+/// it has committed.
+const DECIDE_WITHIN: Duration = Duration::from_secs(2);
+
+/// The timing the Node `node`, whose own setting is `file` milliseconds, starts its groups
+/// with (replication design section 11). Its own setting where the Catalog (`snapshot`)
+/// records no heartbeat, as before. Else the timing [`Catalog::timing`] gives, once committed
+/// ([`Change::HeartbeatInUse`]): the Catalog checks it safe with every other Node's committed
+/// one, so that no Node runs a timing the others did not reckon with, whatever a report lags;
+/// refused, the Node reckons again from the Catalog that refused it. Not committed within
+/// `within`, as with no Catalog Leader, the Node runs its timing committed before widened by
+/// the one it proposed, which may still commit ([`Timing::hull`]): safe with whatever the
+/// others commit against either. One that committed none yet asks on: a group here waits for
+/// it.
+///
+/// shortcut: a proposal that commits after the Node restarted, unseen by its Catalog then, is
+/// not reckoned with if that start falls back too; persist the proposals not known committed,
+/// if a cut-off Node restarting twice needs it (thoth-ng-5eyq.26).
+pub(crate) fn decide(
+    node: Uuid,
+    file: u64,
+    within: Duration,
+    snapshot: impl Fn() -> Option<Arc<Catalog>>,
+    commit: impl Fn(Change, Duration) -> Result<u64, CatalogError>,
+) -> Timing {
+    let mut until = Instant::now() + within;
+    let mut refused = None;
+    loop {
+        let Some(catalog) = snapshot() else {
+            return Timing::of(file);
+        };
+        let proposed = catalog.timing(node, file);
+        let reports = catalog.at_least(Level::HEARTBEAT) && catalog.nodes.contains_key(&node);
+        if catalog.replication_heartbeat_ms.is_none() || !reports {
+            return proposed;
+        }
+        let own = catalog.heartbeats_in_use.get(&node).copied();
+        if own == Some(proposed) {
+            return proposed;
+        }
+        // Refused again as the Catalog stands: no race, so asking again changes nothing.
+        let failed = refused == Some(proposed) || {
+            let left = until.saturating_duration_since(Instant::now());
+            let change = Change::HeartbeatInUse {
+                node,
+                timing: proposed,
+            };
+            match commit(change, left.max(Duration::from_millis(100))) {
+                Ok(_) => return proposed,
+                Err(CatalogError::Refused(_)) => {
+                    refused = Some(proposed);
+                    continue;
+                }
+                Err(_) => Instant::now() >= until,
+            }
+        };
+        if failed {
+            if let Some(own) = own {
+                return own.hull(proposed);
+            }
+            tracing::warn!("no Catalog Leader committed this Node's Replication groups' timing yet: its first group waits for it");
+            (until, refused) = (Instant::now() + within, None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// How long a Primary Replica of a group configured `config` goes without an answer from a
@@ -981,7 +1042,6 @@ impl Groups {
             raft: group::config(),
             file: ServerConfig::default().replication_heartbeat,
             timed: OnceLock::new(),
-            started: AtomicBool::new(false),
             chunk_bytes: SNAPSHOT_CHUNK_BYTES,
             routes: Mutex::default(),
             freshness: FreshnessRule::of(&ServerConfig::default()),
@@ -1024,25 +1084,41 @@ impl Groups {
         self
     }
 
-    /// The configuration every group of this Node runs with: [`beat`] at the timing
-    /// [`Catalog::timing`] gives as the first is needed (a group's start, a search's or a route's
-    /// wait), kept until the Node restarts, as openraft takes it at `Raft::new`.
-    pub(crate) fn config(&self) -> Arc<openraft::Config> {
+    /// The configuration every group of this Node runs with, [`beat`] at the timing [`decide`]
+    /// gives as the first starts, kept until the Node restarts, as openraft takes it at
+    /// `Raft::new`. Only a group's start decides it (a search's or a route's wait reads
+    /// [`Self::config`]).
+    pub(crate) fn decided(&self) -> Arc<openraft::Config> {
         let (_, config) = self.timed.get_or_init(|| {
-            let catalog = self.catalog.upgrade().map(|c| c.snapshot());
-            timed(&self.raft, catalog.as_deref(), self.node, self.file)
+            let file = self.file.as_millis() as u64;
+            let snapshot = || self.catalog.upgrade().map(|c| c.snapshot());
+            let commit = |change, within| match self.catalog.upgrade() {
+                Some(store) => store.commit_within(change, within),
+                None => Err(CatalogError::Unavailable("the Node stops".into())),
+            };
+            let timing = decide(self.node, file, DECIDE_WITHIN, snapshot, commit);
+            let set = snapshot().and_then(|c| c.replication_heartbeat_ms);
+            (timing, beating_at(&self.raft, set, file, timing))
         });
         Arc::clone(config)
     }
 
-    /// The timing this Node's groups run with, once one of them started ([`Self::config`]): a
-    /// Node of one-copy Collections only reports none, so its Catalog changes as before.
+    /// The configuration this Node's groups run with once one started ([`Self::decided`]);
+    /// before, the one [`Catalog::timing`] gives now, decided by nothing.
+    pub(crate) fn config(&self) -> Arc<openraft::Config> {
+        if let Some((_, config)) = self.timed.get() {
+            return Arc::clone(config);
+        }
+        let catalog = self.catalog.upgrade().map(|c| c.snapshot());
+        let file = self.file.as_millis() as u64;
+        let timing = catalog.map_or(Timing::of(file), |c| c.timing(self.node, file));
+        beat(&self.raft, timing)
+    }
+
+    /// The timing this Node's groups run with, once one started ([`Self::decided`]): a Node of
+    /// one-copy Collections only has none, so its Catalog changes as before.
     pub(crate) fn timing(&self) -> Option<Timing> {
-        let started = self.started.load(Ordering::Acquire);
-        self.timed
-            .get()
-            .filter(|_| started)
-            .map(|(timing, _)| *timing)
+        self.timed.get().map(|(timing, _)| *timing)
     }
 
     /// This Node's id, its Replicas' id in their groups.
@@ -1124,9 +1200,8 @@ impl Groups {
             catalog: self.catalog.clone(),
             chunk_bytes: self.chunk_bytes,
         };
-        self.started.store(true, Ordering::Release);
         let options = Options {
-            raft: self.config(),
+            raft: self.decided(),
             seed: seed(),
             budget: self.budget,
             op_id_retention: self.op_id_retention,
@@ -2387,10 +2462,14 @@ mod tests {
             replication_heartbeat_ms: Some(200),
             ..Catalog::default()
         };
-        let mine = Duration::from_secs(1);
-        let (timing, config) = tracing::subscriber::with_default(logs, || {
-            timed(&group::config(), Some(&catalog), node, mine)
-        });
+        // Below the level that lets it commit a timing, it runs what the Catalog gives.
+        let started = |catalog: &Catalog| {
+            let snapshot = || Some(Arc::new(catalog.clone()));
+            let timing = decide(node, 1_000, MOMENT, snapshot, |_, _| unreachable!());
+            let set = catalog.replication_heartbeat_ms;
+            (timing, beating_at(&group::config(), set, 1_000, timing))
+        };
+        let (timing, config) = tracing::subscriber::with_default(logs, || started(&catalog));
         assert_eq!(timing, Timing::of(200));
         assert_eq!(config.heartbeat_interval, 200);
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -2401,12 +2480,117 @@ mod tests {
         let log = dir.path().join("before");
         let file = Arc::new(std::fs::File::create(&log).unwrap());
         let logs = crate::json_logs(file, crate::log_filter(None).unwrap());
-        let (timing, _) = tracing::subscriber::with_default(logs, || {
-            timed(&group::config(), Some(&Catalog::default()), node, mine)
-        });
+        let (timing, _) = tracing::subscriber::with_default(logs, || started(&Catalog::default()));
         assert_eq!(timing, Timing::of(1_000));
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(!logged.contains(warned), "{logged}");
+    }
+
+    const MOMENT: Duration = Duration::from_millis(100);
+
+    /// Nodes 1 to 3 at the cluster level that records timings, the Catalog's heartbeat `set`,
+    /// each running `all`.
+    fn rolled(set: u64, all: Timing) -> Mutex<Catalog> {
+        let nodes: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+        let record = crate::catalog::NodeRecord {
+            addr: crate::catalog::NodeAddr::default(),
+            state: crate::catalog::NodeState::Active,
+            voter: true,
+            joined: 0,
+        };
+        Mutex::new(Catalog {
+            version: 10,
+            level: Some(Level::HEARTBEAT),
+            nodes: nodes.iter().map(|id| (*id, record.clone())).collect(),
+            replication_heartbeat_ms: Some(set),
+            heartbeats_in_use: nodes.iter().map(|id| (*id, all)).collect(),
+            ..Catalog::default()
+        })
+    }
+
+    /// [`decide`] for Node `node`, set to 1 s, through `catalog` as its Leader commits.
+    fn decided_on(catalog: &Mutex<Catalog>, node: u128) -> Timing {
+        let snapshot = || Some(Arc::new(lock(catalog).clone()));
+        let commit = |change, _| {
+            let mut held = lock(catalog);
+            let mut next = held.clone();
+            let version = next.apply(change).map_err(CatalogError::Refused)?;
+            *held = next;
+            Ok(version)
+        };
+        decide(Uuid::from_u128(node), 1_000, MOMENT, snapshot, commit)
+    }
+
+    /// Finding 1 of the review: a Node runs the timing it proposed only once the Catalog
+    /// committed it, checked against every other's, so two changes of the heartbeat in a row
+    /// never leave two Nodes on timings one of which elects between the other's heartbeats.
+    /// The Catalog refuses a timing not safe with another Node's.
+    #[test]
+    fn two_changes_of_the_heartbeat_in_a_row_leave_no_two_nodes_on_timings_unsafe_together() {
+        let rolled_out = Timing {
+            heartbeat_ms: 1_000,
+            election_ms: 5_000,
+        };
+        // 1 s to 5 s rolled out once: every Node runs the pair.
+        let catalog = rolled(5_000, rolled_out);
+        // Node 1 restarts: every other Node's pair fits 5 s, so it runs 5 s alone, committed.
+        let first = decided_on(&catalog, 1);
+        assert_eq!(first, Timing::of(5_000));
+        // The operator sets 1 s again; Node 2 restarts, and reckons with Node 1's 5 s.
+        lock(&catalog)
+            .apply(Change::ReplicationHeartbeat { ms: 1_000 })
+            .unwrap();
+        let second = decided_on(&catalog, 2);
+        assert!(second.safe_with(first), "{second:?} beside {first:?}");
+        assert_eq!(second, rolled_out);
+        let in_use = |node| lock(&catalog).heartbeats_in_use[&Uuid::from_u128(node)];
+        assert_eq!((in_use(1), in_use(2)), (first, second));
+        // What is not safe with a timing committed is refused, changing nothing.
+        let alone = Change::HeartbeatInUse {
+            node: Uuid::from_u128(3),
+            timing: Timing::of(1_000),
+        };
+        let refused = lock(&catalog).clone().apply(alone).unwrap_err();
+        assert!(refused.contains("is not safe with Node"), "{refused}");
+    }
+
+    /// A Node no Catalog Leader answers runs its committed timing widened by the one it
+    /// proposed, which may commit still; refused as the Catalog stands, the same at once. One
+    /// that committed none asks until a Leader commits it.
+    #[test]
+    fn a_node_the_catalog_does_not_answer_runs_its_committed_timing_widened_by_its_proposal() {
+        let catalog = rolled(1_000, Timing::of(1_000));
+        lock(&catalog)
+            .apply(Change::ReplicationHeartbeat { ms: 5_000 })
+            .unwrap();
+        let held = Arc::new(lock(&catalog).clone());
+        let unanswered = |_, _| Err(CatalogError::Unavailable("no Leader".into()));
+        let node = Uuid::from_u128(1);
+        let widened = Timing {
+            heartbeat_ms: 1_000,
+            election_ms: 5_000,
+        };
+        let snapshot = || Some(Arc::clone(&held));
+        assert_eq!(decide(node, 1_000, MOMENT, snapshot, unanswered), widened);
+        let refusing = |_, _| Err(CatalogError::Refused("no".into()));
+        let at_once = Instant::now();
+        assert_eq!(
+            decide(node, 1_000, Duration::from_secs(60), snapshot, refusing),
+            widened
+        );
+        assert!(at_once.elapsed() < Duration::from_secs(5));
+        // None committed: it asks on until one commits it.
+        let mut none = (*held).clone();
+        none.heartbeats_in_use.remove(&node);
+        let asked = AtomicU64::new(0);
+        let later = |_, _| match asked.fetch_add(1, Ordering::Relaxed) {
+            0..=4 => Err(CatalogError::Unavailable("no Leader".into())),
+            _ => Ok(11),
+        };
+        let none = Arc::new(none);
+        let timing = decide(node, 1_000, MOMENT, || Some(Arc::clone(&none)), later);
+        assert_eq!(timing, widened, "the pair, as the others run 1 s");
+        assert_eq!(asked.load(Ordering::Relaxed), 6);
     }
 
     /// A step that keeps failing waits twice as long after each failure, up to [`RETRY_CAP`],

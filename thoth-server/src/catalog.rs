@@ -95,8 +95,10 @@ pub struct Catalog {
     /// so such a Catalog encodes as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replication_heartbeat_ms: Option<u64>,
-    /// By Node, the timing its Replication groups run with, as it last reported it
-    /// ([`Change::HeartbeatInUse`]): a Node keeps it until it restarts. Not written while empty.
+    /// By Node, the timing its Replication groups run with, as it committed it before the first
+    /// started ([`Change::HeartbeatInUse`]), every two safe together ([`Timing::safe_with`]): a
+    /// Node keeps it until it restarts, and takes it out as it leaves the cluster. Not written
+    /// while empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub heartbeats_in_use: BTreeMap<Uuid, Timing>,
     pub collections: Vec<Collection>,
@@ -118,6 +120,22 @@ impl Timing {
         Self {
             heartbeat_ms: ms,
             election_ms: ms,
+        }
+    }
+
+    /// Whether a Node running this timing and one running `other` never miss each other's
+    /// heartbeats: each beats no slower than the value the other's election timeouts are
+    /// reckoned from (a third of its shortest), so no Replica of either elects needlessly.
+    pub fn safe_with(self, other: Timing) -> bool {
+        self.heartbeat_ms <= other.election_ms && other.heartbeat_ms <= self.election_ms
+    }
+
+    /// The shorter heartbeat and the longer election value of the two: safe with whatever is
+    /// safe with either.
+    pub fn hull(self, other: Timing) -> Timing {
+        Timing {
+            heartbeat_ms: self.heartbeat_ms.min(other.heartbeat_ms),
+            election_ms: self.election_ms.max(other.election_ms),
         }
     }
 }
@@ -385,9 +403,11 @@ pub enum Change {
     /// outside 1 to [`MAX_HEARTBEAT_MS`], and below [`Level::HEARTBEAT`].
     ReplicationHeartbeat { ms: u64 },
     /// The Node `node`'s Replication groups run with `timing` ([`Catalog::heartbeats_in_use`]),
-    /// as it reports once it built them. The timing recorded makes no version, nor does one a
-    /// Node alone at version 0 reports. Refused for a Node not in the cluster, and below
-    /// [`Level::HEARTBEAT`].
+    /// committed before the first starts (`groups::decide`), or reported after. The timing
+    /// recorded makes no version, nor does one a Node alone at version 0 reports. Refused for a
+    /// Node not in the cluster, below [`Level::HEARTBEAT`], for values outside 1 to
+    /// [`MAX_HEARTBEAT_MS`] or a heartbeat longer than the election value, and where it is not
+    /// safe with another Node's timing ([`Timing::safe_with`]).
     HeartbeatInUse { node: Uuid, timing: Timing },
 }
 
@@ -1254,6 +1274,22 @@ impl Catalog {
                 if !self.nodes.contains_key(&node) {
                     return Err(format!("no Node {node} in the cluster"));
                 }
+                let Timing {
+                    heartbeat_ms: h,
+                    election_ms: e,
+                } = timing;
+                if !(1..=MAX_HEARTBEAT_MS).contains(&h) || !(h..=MAX_HEARTBEAT_MS).contains(&e) {
+                    return Err(format!("a timing is 1 ms to 60 s, its heartbeat no longer than the value its election timeouts are reckoned from, not {h} ms and {e} ms"));
+                }
+                // The choice is made here, one at a time, so that every pair of timings
+                // committed is safe whatever a Node's report lags (replication design
+                // section 11): a Node runs the timing it proposed only once it is committed.
+                let others = (self.heartbeats_in_use.iter())
+                    .filter(|(id, _)| **id != node && self.nodes.contains_key(id));
+                if let Some((other, t)) = others.into_iter().find(|(_, t)| !timing.safe_with(**t)) {
+                    let (oh, oe) = (t.heartbeat_ms, t.election_ms);
+                    return Err(format!("a heartbeat of {h} ms, election timeouts reckoned from {e} ms, is not safe with Node {other}'s {oh} ms and {oe} ms"));
+                }
                 if self.heartbeats_in_use.insert(node, timing) == Some(timing) || self.version == 0
                 {
                     return Ok(self.version);
@@ -1271,12 +1307,18 @@ impl Catalog {
     /// that value fits (a heartbeat no longer, election timeouts reckoned from no less); else,
     /// a change of it rolling out, the shortest heartbeat and the longest value to reckon the
     /// election timeouts from, of the Catalog's and the others', so that no Replica's election
-    /// comes due between its Primary Replica's heartbeats whatever mix of Nodes runs.
+    /// comes due between its Primary Replica's heartbeats whatever mix of Nodes runs. Safe with
+    /// every other Node's timing in this Catalog ([`Timing::safe_with`]): what the Node proposes
+    /// ([`Change::HeartbeatInUse`]), and runs once committed (`groups::decide`).
     ///
-    /// shortcut: a Node that reports no timing is taken to run no group, as one that runs groups
-    /// started before the cluster level let it report does until its report commits, just after
-    /// the raise; have such a Node report before the level lets the heartbeat change, if a
-    /// cluster upgraded with Collections needs it (thoth-ng-5eyq.26).
+    /// shortcut: a Node that reports no timing is taken to run no group, as one does that
+    /// committed none; but one whose groups started before the cluster level let it commit one
+    /// runs them meanwhile; have such a Node commit before the level lets the heartbeat change,
+    /// if a cluster upgraded with Collections needs it (thoth-ng-5eyq.26).
+    ///
+    /// shortcut: a Node lost and never removed keeps its timing here, which keeps every Node
+    /// that starts on a pair while it is not the Catalog's value, until it is removed
+    /// (`DELETE /cluster/nodes/{id}`, which drops it) (thoth-ng-5eyq.26).
     pub fn timing(&self, node: Uuid, file: u64) -> Timing {
         let Some(set) = self.replication_heartbeat_ms else {
             return Timing::of(file);
@@ -2425,6 +2467,11 @@ impl CatalogStore {
     /// that fails may have committed it. A failed write stops the Raft group, and every later
     /// change fails until the Server is restarted. Blocking.
     pub fn commit(&self, change: Change) -> Result<u64, CatalogError> {
+        self.commit_within(change, WAIT)
+    }
+
+    /// [`CatalogStore::commit`], waiting `wait` at most for a Leader to commit it, not [`WAIT`].
+    pub fn commit_within(&self, change: Change, wait: Duration) -> Result<u64, CatalogError> {
         let (raft, transport) = (self.raft(), self.transport());
         let applied = Arc::clone(&lock(&self.group).applied);
         let committed = async {
@@ -2438,7 +2485,7 @@ impl CatalogStore {
             let from = self.local.id.as_u128();
             let proposed = raft::propose(&*transport, to, from, &change).await;
             let (index, outcome) = proposed.map_err(CatalogError::Unavailable)?;
-            let wait = raft.wait(Some(WAIT));
+            let wait = raft.wait(Some(wait));
             let applied = wait
                 .applied_index_at_least(Some(index), "the change applied")
                 .await;
@@ -2446,7 +2493,7 @@ impl CatalogStore {
             Ok(outcome)
         };
         let late = || CatalogError::Unavailable("no Leader committed the change in time".into());
-        let outcome = (self.local).block_on(async { tokio::time::timeout(WAIT, committed).await });
+        let outcome = (self.local).block_on(async { tokio::time::timeout(wait, committed).await });
         outcome.map_err(|_| late())??.map_err(CatalogError::Refused)
     }
 
@@ -4148,6 +4195,47 @@ mod tests {
             catalog.heartbeats_in_use.get(&node),
         );
         assert_eq!(held, expected);
+    }
+
+    /// A timing in use is refused outside 1 ms to 60 s, or with its heartbeat longer than the
+    /// value its election timeouts are reckoned from, and where it is not safe with another
+    /// Node's committed one, changing nothing: so no Node folds or builds a group from such a
+    /// timing.
+    #[test]
+    fn a_timing_in_use_is_refused_out_of_range_and_where_it_is_not_safe_with_another_node_s() {
+        let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut catalog = recording(&[Some("0.0.4"), Some("0.0.4")]);
+        (catalog.level, catalog.version) = (Some(Level::HEARTBEAT), 7);
+        let report = |node, heartbeat_ms, election_ms| Change::HeartbeatInUse {
+            node,
+            timing: Timing {
+                heartbeat_ms,
+                election_ms,
+            },
+        };
+        let max = MAX_HEARTBEAT_MS;
+        for (h, e) in [
+            (0, 1_000),
+            (1_000, 999),
+            (1_000, max + 1),
+            (u64::MAX, u64::MAX),
+        ] {
+            let refused = catalog.clone().apply(report(first, h, e)).unwrap_err();
+            assert!(refused.starts_with("a timing is 1 ms to 60 s"), "{refused}");
+        }
+        assert_eq!(catalog.apply(report(first, 1_000, 5_000)), Ok(8));
+        // 5 s alone beside 1 s and 5 s: each beats within the other's election value.
+        assert_eq!(catalog.apply(report(second, 5_000, 5_000)), Ok(9));
+        // 1 s alone is not safe beside 5 s: its Replicas elect between 5 s heartbeats.
+        let refused = catalog
+            .clone()
+            .apply(report(first, 1_000, 1_000))
+            .unwrap_err();
+        let named = format!("a heartbeat of 1000 ms, election timeouts reckoned from 1000 ms, is not safe with Node {second}'s 5000 ms and 5000 ms");
+        assert_eq!(refused, named);
+        // A Node's own timing of before is not reckoned with.
+        assert_eq!(catalog.apply(report(second, 1_000, 5_000)), Ok(10));
+        assert_eq!(catalog.apply(report(first, 1_000, 1_000)), Ok(11));
     }
 
     /// A Node starts its groups at its own setting while the Catalog records no heartbeat; at the

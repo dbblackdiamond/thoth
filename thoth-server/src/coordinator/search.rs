@@ -12,7 +12,7 @@
 //! answered each, for the next page to go back to while it answers.
 use super::route::{answered_by, locate, Route};
 use super::{lock, ApiError, Coordinator, Held, MAX_SEARCHES_IN_FLIGHT, SEARCHES_IN_FLIGHT};
-use crate::catalog::{Catalog, Collection, Metric};
+use crate::catalog::{Catalog, Collection, Metric, Timing};
 use crate::codec::{rows, values, Codec, Document, VectorIn};
 use crate::filter::FilterIn;
 use crate::host::ShardHost;
@@ -234,21 +234,31 @@ impl Token {
     }
 }
 
-/// The Shards a partial search left out, by position, as its token records them: 0 for none.
-/// How long a search waits for a Shard none of whose Replicas answers, its groups configured
-/// `raft` (the Catalog's timing, `Groups::config`), probes asked every `probe`: an ordinary
-/// failover, the former Primary Replica's lease and an election timeout, the longest election
-/// timeout each, 4 heartbeats at one value (7.5 measured, docs/performance/replication-measures.md
-/// section 9), then the new Primary Replica's Confirmation, up to a probe interval and the
-/// heartbeat its Read barrier rides; and one heartbeat and one probe interval more, for a split
-/// vote or a loaded machine: 12 s at the defaults. So a Shard that lost its majority is answered
-/// 503 well before the deadline, and one that elects is answered fresh (thoth-ng-5eyq.56).
-fn failover(raft: &openraft::Config, probe: Duration) -> Duration {
-    let heartbeat = Duration::from_millis(raft.heartbeat_interval);
-    let election = Duration::from_millis(raft.election_timeout_max);
-    (election + heartbeat + probe) * 2
+/// How long a search waits for a Shard none of whose Replicas answers, this Node's groups
+/// configured `raft` (`Groups::config`), the other Nodes' running the timings `reported`
+/// (`Catalog::heartbeats_in_use`), probes asked every `probe`: an ordinary failover, the former
+/// Primary Replica's lease and an election timeout, the longest election timeout each, of
+/// whichever Node's group it is, 4 heartbeats at one value (7.5 measured,
+/// docs/performance/replication-measures.md section 9), then the new Primary Replica's
+/// Confirmation, up to a probe interval and the heartbeat its Read barrier rides; and one
+/// heartbeat and one probe interval more, for a split vote or a loaded machine: 12 s at the
+/// defaults. So a Shard that lost its majority is answered 503 well before the deadline, and one
+/// that elects is answered fresh (thoth-ng-5eyq.56).
+fn failover<'a>(
+    raft: &openraft::Config,
+    reported: impl IntoIterator<Item = &'a Timing>,
+    probe: Duration,
+) -> Duration {
+    let (mut heartbeat, mut election) = (raft.heartbeat_interval, raft.election_timeout_max);
+    for t in reported {
+        heartbeat = heartbeat.max(t.heartbeat_ms);
+        // `groups::beat`'s longest election timeout, 4 times the value.
+        election = election.max(t.election_ms.saturating_mul(4));
+    }
+    (Duration::from_millis(election) + Duration::from_millis(heartbeat) + probe) * 2
 }
 
+/// The Shards a partial search left out, by position, as its token records them: 0 for none.
 fn coverage(missing: &BTreeSet<usize>) -> u64 {
     if missing.is_empty() {
         return 0;
@@ -685,7 +695,9 @@ impl Coordinator {
         let (mut last, mut warned) = (HashMap::new(), HashSet::new());
         let mut found = self.rounds(&catalog, c, search, (&out, &stale, &why)).await;
         let mut held = None;
-        let failover = failover(&self.groups.config(), self.server.search_probe_interval);
+        let reported = catalog.heartbeats_in_use.values();
+        let probe = self.server.search_probe_interval;
+        let failover = failover(&self.groups.config(), reported, probe);
         let bound = start + (deadline * 9 / 10).min(failover);
         let mut pause = Duration::from_millis(10);
         // The last refusal saying why a Replica is not eligible: the answer once the bound passes.
@@ -1537,10 +1549,11 @@ mod tests {
         // No group started: a Node of one-copy Collections reports no timing to the Catalog.
         assert_eq!(c.groups.timing(), None);
         let probe = c.server.search_probe_interval;
-        let waited = failover(&raft, probe);
+        let waited = failover(&raft, [], probe);
         assert_eq!(waited, (Duration::from_millis(1_200 + 300) + probe) * 2);
         // At 1 s for both, 12 s; at a heartbeat of 100 ms and election timeouts reckoned from
-        // 1 s, as a change rolls out, the longest election timeout counts.
+        // 1 s, as a change rolls out, the longest election timeout counts, and so does another
+        // Node's, whose group the Shard may be.
         let beats = |heartbeat_interval, election_timeout_max| openraft::Config {
             heartbeat_interval,
             election_timeout_max,
@@ -1548,11 +1561,44 @@ mod tests {
         };
         let second = Duration::from_secs(1);
         assert_eq!(
-            failover(&beats(1_000, 4_000), second),
+            failover(&beats(1_000, 4_000), [], second),
             Duration::from_secs(12)
         );
-        let rolling = failover(&beats(100, 4_000), second);
+        let rolling = failover(&beats(100, 4_000), [], second);
         assert_eq!(rolling, Duration::from_millis(10_200));
+        let elsewhere = Timing {
+            heartbeat_ms: 100,
+            election_ms: 2_000,
+        };
+        let longer = failover(&beats(100, 4_000), [&elsewhere], second);
+        assert_eq!(longer, Duration::from_millis(18_200));
+    }
+
+    /// Finding 2 of the review: a search before any group starts decides nothing (nor does a
+    /// route's wait): the first group to start takes the timing the Catalog gives then, once
+    /// committed, not the one of the search's moment.
+    #[test]
+    fn a_node_that_searched_before_its_first_group_starts_it_at_the_timing_of_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = tuned(dir.path(), |c| {
+            c.server.replication_heartbeat = Duration::from_millis(300);
+        });
+        let decl = json!({ "name": "notes", "shards": 1, "fields": { "title": { "text": {} } } });
+        c.create("default", from(decl)).unwrap();
+        let request: SearchRequest = from(json!({ "text": { "query": "note" }, "top_k": 1 }));
+        rt.block_on(c.search(("default", "notes"), request))
+            .unwrap();
+        assert_eq!(c.groups.config().heartbeat_interval, 300);
+        let set = crate::catalog::Change::ReplicationHeartbeat { ms: 500 };
+        c.catalog.commit(set).unwrap();
+        assert_eq!(c.groups.decided().heartbeat_interval, 500);
+        assert_eq!(c.groups.timing(), Some(Timing::of(500)));
+        let in_use = c.catalog().heartbeats_in_use.get(&c.catalog.id()).copied();
+        assert_eq!(in_use, Some(Timing::of(500)), "committed before it runs it");
     }
 
     /// thoth-ng-yyyx.136: a round past twice the cap waits for a place given back, and waits
