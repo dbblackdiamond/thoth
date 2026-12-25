@@ -504,7 +504,9 @@ fn seed() -> u64 {
 
 /// A Replica of this Node, by its Shard.
 enum Member {
-    /// Opening its Replication WAL and Raft, for the start numbered so, over its Shard.
+    /// For the start numbered so, over its Shard: deciding its group's timing, or waiting for
+    /// another Replica's open to, then opening its Replication WAL and Raft under its Shard's
+    /// gate, holding its Shard only from there ([`Groups::start`]).
     Starting(u64, Weak<Shard>),
     Running(Arc<Replica>),
     /// Did not open, logged with why then.
@@ -966,7 +968,9 @@ const DECIDE_WITHIN: Duration = Duration::from_secs(10);
 /// `within`, as with no Catalog Leader, the Node runs its timing committed before widened by
 /// the one it proposed, which may still commit ([`Timing::hull`]): safe with whatever the
 /// others commit against either. One that committed none yet asks on: a group here waits for
-/// it. `None` once `overtaken`, as the start that asks is stopped: it decides nothing then.
+/// it. Each ask waits a second at most, so that `overtaken` is seen soon; one that commits late
+/// is found in the Catalog at the next. `None` once `overtaken`, as the start that asks is
+/// stopped, or with no Catalog, as the Node stops: it decides nothing then.
 ///
 /// shortcut: a proposal that commits after the Node restarted, unseen by its Catalog then, is
 /// not reckoned with if that start falls back too; persist the proposals not known committed,
@@ -982,12 +986,8 @@ pub(crate) fn decide(
     let mut until = Instant::now() + within;
     let mut refused = None;
     loop {
-        if overtaken() {
-            return None;
-        }
-        let Some(catalog) = snapshot() else {
-            return Some(Timing::of(file));
-        };
+        // No Catalog: the Node stops, as a stop of the start would.
+        let catalog = snapshot().filter(|_| !overtaken())?;
         let proposed = catalog.timing(node, file);
         let reports = catalog.at_least(Level::HEARTBEAT) && catalog.nodes.contains_key(&node);
         if catalog.replication_heartbeat_ms.is_none() || !reports {
@@ -1004,7 +1004,10 @@ pub(crate) fn decide(
                 node,
                 timing: proposed,
             };
-            match commit(change, left.max(Duration::from_millis(100))) {
+            // A second at a time, so a stop overtakes it soon; one that lands late is found in
+            // the Catalog then.
+            let attempt = left.clamp(Duration::from_millis(100), Duration::from_secs(1));
+            match commit(change, attempt) {
                 Ok(_) => return Some(proposed),
                 Err(CatalogError::Refused(_)) => {
                     refused = Some(proposed);
@@ -1124,7 +1127,22 @@ impl Groups {
         let (catalog, raft) = (self.catalog.clone(), Arc::clone(&self.raft));
         let timed = Arc::clone(&self.timed);
         move |overtaken| {
-            let _one = lock(&timed.deciding);
+            // Behind another's decision, as stoppable as its own.
+            let _one = loop {
+                if let Some((_, config)) = timed.decided.get() {
+                    return Some(Arc::clone(config));
+                }
+                if overtaken() {
+                    return None;
+                }
+                match timed.deciding.try_lock() {
+                    Ok(one) => break one,
+                    Err(std::sync::TryLockError::Poisoned(one)) => break one.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(Duration::from_millis(50))
+                    }
+                }
+            };
             if let Some((_, config)) = timed.decided.get() {
                 return Some(Arc::clone(config));
             }
@@ -1264,8 +1282,15 @@ impl Groups {
         let rule = self.freshness.clone();
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
-        let (kept, decision) = (self.catalog.clone(), self.decision());
+        let (kept, decision, timed) = (
+            self.catalog.clone(),
+            self.decision(),
+            Arc::clone(&self.timed),
+        );
+        // Not held before its gate: a stop overtaking the start lets it go at once.
+        let shard = Arc::downgrade(&shard);
         let open = move |raft| async move {
+            let shard = shard.upgrade().ok_or("its Shard closed before it opened")?;
             let opened = tokio::task::spawn_blocking(move || {
                 LogStore::open(fs, &wal, &syncer, SEGMENT_BYTES)
             });
@@ -1292,7 +1317,10 @@ impl Groups {
             // overtakes the decision, which decides nothing then.
             let watched = Arc::clone(&members);
             let overtaken = move || !current(&lock(&watched));
-            let decided = tokio::task::spawn_blocking(move || decision(&overtaken)).await;
+            let decided = match timed.decided.get() {
+                Some((_, raft)) => Ok(Some(Arc::clone(raft))),
+                None => tokio::task::spawn_blocking(move || decision(&overtaken)).await,
+            };
             let raft = match decided {
                 Ok(Some(raft)) => Ok(raft),
                 Ok(None) => return,
@@ -2753,6 +2781,92 @@ mod tests {
             None
         );
         assert!(stopped.elapsed() < Duration::from_secs(1));
+    }
+
+    /// thoth-ng-5eyq.79: each ask of the Catalog waits a second at most, so a decision whose
+    /// commit hangs, as on a Catalog Leader that takes the entry and does not answer, ends soon
+    /// once its start is stopped, or its groups dropped as the Node stops, not past the whole
+    /// of `DECIDE_WITHIN` one ask could wait.
+    #[test]
+    fn a_decision_whose_commit_hangs_ends_soon_once_its_start_is_stopped() {
+        let node = Uuid::from_u128(1);
+        let mut none = lock(&rolled(1_000, Timing::of(1_000))).clone();
+        none.heartbeats_in_use.remove(&node);
+        let none = Arc::new(none);
+        let hung = |_, within| {
+            std::thread::sleep(within);
+            Err(CatalogError::Unavailable("not answered".into()))
+        };
+        let stopped = Instant::now() + Duration::from_millis(300);
+        let overtaken = || Instant::now() >= stopped;
+        let snapshot = || Some(Arc::clone(&none));
+        let decided = decide(node, 1_000, DECIDE_WITHIN, snapshot, hung, overtaken);
+        assert_eq!(decided, None);
+        assert!(
+            stopped.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            stopped.elapsed()
+        );
+    }
+
+    /// thoth-ng-5eyq.79: a Replica whose start waits behind another Replica's decision of the
+    /// timing, which a Node that committed none makes as long as no Catalog Leader answers, is
+    /// stopped at once: it leaves no member and lets its Shard go, where its stop waited
+    /// `LET_GO_WITHIN` with its Shard open, while a drop removed its files.
+    #[test]
+    fn a_replica_waiting_behind_another_s_decision_stops_at_once_and_lets_its_shard_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs: Arc<dyn Fs> = Arc::new(thoth_engine::fs::RealFs);
+        let network = crate::transport::InMemoryNetwork::new(1, Default::default());
+        let n = Uuid::from_u128;
+        let groups = Groups::new(
+            n(2),
+            Arc::clone(&fs),
+            network.transport("2"),
+            Weak::new(),
+            &EngineConfig::default(),
+            Arc::default(),
+        );
+        let directories = dir.path().join("directories");
+        let engine = thoth_engine::log::Engine::open(&directories, EngineConfig::default());
+        let engine = engine.unwrap();
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 2,
+            shard_id: 1,
+        };
+        let root = dir.path().join("collections/c/shard-1");
+        let clock = Arc::new(SystemClock);
+        let shard = engine.open_shard(Arc::clone(&fs), &root, identity, clock.clone());
+        let shard = Arc::new(shard.unwrap());
+        let placement = Placement {
+            engine,
+            fs,
+            root: root.clone(),
+            identity,
+            clock,
+            staging: root.with_extension("snapshot.staged"),
+            record: dir.path().join("replicas/c/shard-1"),
+        };
+        // Another Replica's open decides, as long as no Catalog Leader answers.
+        let deciding = lock(&groups.timed.deciding);
+        let published: Published = Arc::new(|_| unreachable!("no Replica opens"));
+        let (wal, voters) = (root.join("wal"), BTreeSet::from([n(2)]));
+        let start = (identity, 2, Arc::clone(&shard), placement, wal);
+        groups.start(
+            start.0, start.1, start.2, start.3, start.4, &voters, published,
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        groups.stop(identity);
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        assert!(!lock(&groups.members).contains_key(&identity));
+        assert_eq!(Arc::strong_count(&shard), 1);
+        drop(deciding);
     }
 
     /// thoth-ng-5eyq.83: a Node whose timing commits only after a Catalog election, 3 s, as the
