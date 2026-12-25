@@ -3218,13 +3218,21 @@ fn files_under(dir: &Path) -> u64 {
     files
 }
 
-/// The top-level variant of `request` if it is a Catalog message, as `"Append"` or `"Change"`.
-fn catalog_message(request: &[u8]) -> Option<String> {
-    let Ok(ciborium::Value::Map(message)) = ciborium::from_reader(request) else {
-        return None;
+/// Whether `request` is the Catalog message `kind` (`Message::Append`, `Message::Change`) and
+/// names a drop (`Change::Drop`): an append carrying one, or a change proposing one.
+fn names_drop(request: &[u8], kind: &str) -> bool {
+    use ciborium::Value;
+    fn drop_in(value: &Value) -> bool {
+        match value {
+            Value::Map(m) => (m.iter()).any(|(k, v)| k.as_text() == Some("Drop") || drop_in(v)),
+            Value::Array(a) => a.iter().any(drop_in),
+            _ => false,
+        }
+    }
+    let Ok(Value::Map(message)) = ciborium::from_reader(request) else {
+        return false;
     };
-    let name = message.first()?.0.as_text()?;
-    (name != "ShardGroup").then(|| name.to_owned())
+    (message.first()).is_some_and(|(name, body)| name.as_text() == Some(kind) && drop_in(body))
 }
 
 /// The Node a Catalog change comes from, if `request` is one (`Message::Change`).
@@ -3252,24 +3260,28 @@ fn a_drop_sent_again_through_a_node_yet_to_apply_the_first_answers_not_found() {
     let nodes = cluster(&network, &dirs, Duration::from_secs(30));
     create(&nodes[0], &decl("dropped", 1, 3));
     same(&nodes);
-    // The third Node hears no Catalog append until it proposes a change itself.
+    // The third Node is sent no Catalog entry from the drop on until it proposes the drop
+    // itself. What comes before still reaches it (thoth-ng-5eyq.63): its Leader's heartbeats,
+    // unheard for an election timeout, would have it stand for election and forget its Leader;
+    // and a change it proposed itself just before, its groups' timing as a loaded machine's
+    // slower start has it, would wait to apply, holding up the drop sent again behind it.
     let held = Arc::new(AtomicBool::new(true));
     let kept = Arc::clone(&held);
     let third = wrap(&network, nodes[2].id(), move |handler| {
         Arc::new(move |request: Vec<u8>| {
-            let append = catalog_message(&request).as_deref() == Some("Append");
-            match append && kept.load(Ordering::SeqCst) {
+            match names_drop(&request, "Append") && kept.load(Ordering::SeqCst) {
                 true => Box::pin(std::future::pending()),
                 false => handler(request),
             }
         })
     });
-    // Released by the third Node's change alone: the second Node reports its Shards dropped
-    // (`Change::Dropped`) as soon as it applied the drop, maybe before the drop's answer.
+    // Released by the third Node's drop alone: the second Node reports its Shards dropped
+    // (`Change::Dropped`) as soon as it applied the drop, maybe before the drop's answer, and
+    // the third may report a change of its own.
     let (released, third_id) = (Arc::clone(&held), nodes[2].id().as_u128());
     let first = wrap(&network, nodes[0].id(), move |handler| {
         Arc::new(move |request: Vec<u8>| {
-            if change_from(&request) == Some(third_id) {
+            if change_from(&request) == Some(third_id) && names_drop(&request, "Change") {
                 released.store(false, Ordering::SeqCst);
             }
             handler(request)
