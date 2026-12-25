@@ -1698,6 +1698,10 @@ impl Coordinator {
     /// reconcile at the next start. Its Shards open only once that commit is applied here, so it
     /// is asked again while no Catalog Leader commits it in time, as at a cluster's start, until
     /// the Node stops, rather than leaving them not open until a restart (thoth-ng-5eyq.69).
+    ///
+    /// shortcut: on the open path this waits on a Catalog majority under `changes` with no
+    /// bound, for a Collection of before only; lift it with the timing decision's
+    /// (thoth-ng-5eyq.79)
     fn local_dictionary(
         &self,
         c: &Collection,
