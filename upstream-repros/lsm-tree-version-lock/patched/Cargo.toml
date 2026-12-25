@@ -1,0 +1,19 @@
+# The same binary, built against lsm-tree 3.1.10 with a sleep injected in
+# `file::rewrite_atomic` (see ../run.sh, which creates ../vendor).
+[package]
+name = "lsm-tree-version-lock-patched"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "repro"
+path = "../src/main.rs"
+
+[dependencies]
+fjall = "=3.1.13"
+
+[patch.crates-io]
+lsm-tree = { path = "../vendor/lsm-tree-3.1.10" }
+
+[workspace]

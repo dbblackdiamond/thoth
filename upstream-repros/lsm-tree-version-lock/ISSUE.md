@@ -1,0 +1,92 @@
+# Reads and writes block while a flush or compaction syncs the version file under the version history write lock
+
+**Versions:** lsm-tree 3.1.10, used by fjall 3.1.13 (the latest releases on crates.io). lsm-tree `main` (fd142c54) has the same code.
+
+## What happens
+
+Installing a new version holds `version_history.write()` for the whole time the version file is written and synced. Every read and every write to the tree needs `version_history.read()`, so they all wait for that I/O to finish.
+
+The flush path:
+
+- `Tree::register_tables` (`src/tree/mod.rs:449-451`) takes the `compaction_state` mutex and then `version_history.write()`, and calls `SuperVersions::upgrade_version` (`src/tree/mod.rs:463`).
+- `upgrade_version_with_seqno` (`src/version/super_version.rs:136-143`) calls `persist_version` before `append_version`.
+- `persist_version` (`src/version/persist.rs:12-54`) creates `v{id}`, writes it, then calls `sync_all` (`:41`) and `fsync_directory` (`:44`). It then calls `rewrite_atomic` on `current` (`:51`).
+- `rewrite_atomic` (`src/file.rs:112-140`) writes a temp file, calls `sync_all` (`:122`), renames it over `current` (`:123`), reopens it and calls `sync_all` again (`:128-129`), then calls `fsync_directory` (`:136`).
+- After that, still under the same lock, `SuperVersions::maintenance` (`src/version/super_version.rs:70-105`) unlinks old `v{id}` files.
+
+So one flush holds the write lock across five syncs, a rename and an unlink. On macOS each `sync_all` is `F_FULLFSYNC`.
+
+Compaction installs its versions the same way:
+
+- `move_tables`: `src/compaction/worker.rs:190`, `:225`
+- `drop_tables`: `src/compaction/worker.rs:617`, `:655`
+- `merge_tables`: `src/compaction/worker.rs:533` → `StandardCompaction::finish` (`src/compaction/flavour.rs:393-443`). Here the write lock is also held across `consume_writer` (`flavour.rs:406`). That call finishes the last output table, including its `sync_all` and directory fsync (`src/table/writer/mod.rs:519`, `:528`), and runs `Table::recover` on every output table.
+- `Tree::clear` (`src/tree/mod.rs:266-279`) and ingestion (`src/tree/ingest.rs:277`) also persist under the write lock.
+
+These callers wait on the lock:
+
+- **Read lock:** `get` → `get_internal_entry` (`src/tree/mod.rs:157-166`), range and prefix iterators (`create_range`, `:884-889`), `current_version` (`:168-175`, used by `l0_run_count`, `table_count`, `disk_space`, …), `active_memtable` (`:541-548`), `sealed_memtable_count` (`:332-340`), `approximate_len` and `get_highest_memtable_seqno`. Writes take it too: `insert` and `remove` go through `append_entry` (`:915-923`).
+- **Write lock** (queued behind the install): `rotate_memtable` (`:551-553`) and `get_version_history_lock` (`:95-99`). fjall takes the second one in `Keyspace::request_rotation` (fjall `src/keyspace/mod.rs:823-834`), which an insert calls when the memtable is full, and in `inner_rotate_memtable`'s version GC (`:772`).
+
+In fjall the stall spreads to the whole database. `Keyspace::insert` (fjall `src/keyspace/mod.rs:924-952`) and `WriteBatch::commit` (fjall `src/batch/mod.rs:106-166`) call `tree.insert` while holding the journal mutex. An insert that is blocked on one tree's version lock therefore also blocks writers to every other keyspace.
+
+## Impact
+
+Every reader and writer of a tree waits as long as the slowest sync in a version install. Disk load from other processes on the same filesystem makes those syncs slower.
+
+In a database built on fjall 3.1.13, on macOS (APFS, so `sync_all` is `F_FULLFSYNC`) with other disk load on the same volume, writes to one tree stopped for 9-13 s. Stack samples of the process showed the lock holder was a flush worker in `register_tables` → `upgrade_version` → `persist_version` → `rewrite_atomic` → `persist_temp_file` → `rename(2)` in 1263 of 1292 samples. Meanwhile the blocked threads were in `SuperVersions::read` (from `get_internal_entry`, `active_memtable`, `sealed_memtable_count`, `current_version`) or `SuperVersions::write` (from `rotate_memtable`).
+
+On Linux (ext4 on NVMe) under heavy disk load, we have seen no stall over 1 s. Fsync is much cheaper there, but the lock is still held across every sync.
+
+## Reproduction
+
+The repro is a standalone binary that depends only on fjall 3.1.13. Four reader threads do point reads every ~0.5 ms and time each one. One writer overwrites 5,000 keys of 1 KiB at ~2 MiB/s with 2 MiB memtables, so the tree flushes and compacts throughout the run. It prints p50, p99, p99.9, max, and the number of reads at or above 100 ms and 1 s.
+
+(a) Deterministic, any OS: the same binary built against lsm-tree 3.1.10 with this sleep added to `rewrite_atomic`. The sleep stands in for one slow sync:
+
+```diff
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -120,6 +120,10 @@ pub fn rewrite_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+     temp_file.write_all(content)?;
+     temp_file.flush()?;
+     temp_file.as_file_mut().sync_all()?;
++    // repro: stand-in for a slow sync (the caller holds the version history write lock)
++    if let Some(ms) = std::env::var("LSM_SLOW_SYNC_MS").ok().and_then(|v| v.parse().ok()) {
++        std::thread::sleep(std::time::Duration::from_millis(ms));
++    }
+     persist_temp_file(temp_file, path)?;
+```
+
+(b) Unpatched, with and without a disk-load generator on the same filesystem. The generator runs 4 threads that rewrite a 256 KiB file atomically (write, fsync, rename, fsync dir) and 1 thread that streams writes with an fsync every 64 MiB.
+
+Results on <!-- FILL: machine, OS / kernel, filesystem, device; rustc -->, 4 readers:
+
+| run | reads | p50 | p99 | p99.9 | max | reads ≥ 100 ms | reads ≥ 1 s |
+|---|---|---|---|---|---|---|---|
+| (a) delay 0 | <!-- FILL --> | | | | | | |
+| (a) delay 200 ms | <!-- FILL --> | | | | | | |
+| (a) delay 1 s | <!-- FILL --> | | | | | | |
+| (b) no disk load | <!-- FILL --> | | | | | | |
+| (b) disk load | <!-- FILL --> | | | | | | |
+
+<!-- FILL: one sentence, e.g. "With the injected delay, the slowest read is the delay plus the real syncs, or a multiple of it when installs come back to back (flush then compaction); with none, reads stay under N ms." and the load's own fsync p99/max from run (b). -->
+
+The full repro (`src/main.rs`, about 200 lines, and `run.sh`, which vendors and patches lsm-tree and runs all five cases) is <!-- FILL: link or attachment -->.
+
+## Possible fixes (suggestions)
+
+1. **Write and sync the version file before taking the write lock.** Take the write lock only to swap the in-memory version. A sketch:
+   - Serialize installers with a mutex of their own. `compaction_state` already serializes flush and compaction installs; `clear` and ingestion would need to take it too.
+   - Under that mutex, compute the next `Version` from the latest one and call `persist_version`.
+   - Then take `version_history.write()`, build the new `SuperVersion` from the then-latest one, `append_version`, and bump `visible_seqno`.
+
+   Constraints we see:
+   - **Version ids:** these stay monotonic, and the persisted version is the one that gets installed, as long as every path that changes the on-disk `Version` goes through the installer mutex.
+   - **Memtable changes:** `rotate_memtable` and `clear_active_memtable` change the latest `SuperVersion`'s memtables without persisting anything. The installer's own memtable edit (dropping the flushed sealed memtables) has to be applied to the latest `SuperVersion` under the write lock, not to the one it read before persisting.
+   - **Seqno:** the version file does not encode the `SuperVersion` seqno, so `seqno.next()` can still be taken under the write lock at install time.
+   - **Crash safety:** unchanged. `v{id}` and `current` are synced before the in-memory swap, as today. A crash between persist and swap leaves a durable version that recovery loads, which can already happen between `persist_version` and `append_version`.
+2. **Move the rest of the I/O out from under the lock.** In `merge_tables`, call `consume_writer` before taking the write lock, since finishing the last table and recovering the outputs do not need the version. Also move the unlinks in `maintenance` after the lock is released (#328 does this for freeing memtables).
+3. **Backport the v4 design.** The `v4` branch (4.0.0-rc.1) seems to do this already: `IoSuperVersionSetProvider::register_flush` / `register_compaction` call `persister.persist(..)` before the in-memory provider takes its lock. A 3.x fix would help users who cannot move to 4 yet.
+
+Related: fjall-rs/fjall#347 is about the same kind of stall in fjall, where the journal mutex is held across the flush worker's journal fsync (fjall `src/worker_pool.rs:192`, `:227`). That one blocks writers only.
