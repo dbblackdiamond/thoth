@@ -87,7 +87,7 @@ impl Coordinator {
                 let (c, at, m) = listed(&catalog, move_id).ok_or_else(|| unlisted(move_id))?;
                 let (id, shard) = (c.id, c.shards[at].shard_id);
                 let abort = Change::AbortMove { id, shard, move_id };
-                let version = this.catalog.commit(abort).map_err(commit_error)?;
+                let version = this.commit_held(abort).map_err(commit_error)?;
                 this.reconcile_placed();
                 (m.source, version)
             };
@@ -168,7 +168,7 @@ impl Coordinator {
             let version = {
                 let _change = lock(&this.changes);
                 let promote = Change::PromoteMove { id, shard, move_id };
-                let version = this.catalog.commit(promote).map_err(commit_error)?;
+                let version = this.commit_held(promote).map_err(commit_error)?;
                 this.reconcile_placed();
                 version
             };
@@ -353,7 +353,7 @@ impl Coordinator {
             }
             let _change = lock(&self.changes);
             let abort = Change::AbortMove { id, shard, move_id };
-            match self.catalog.commit(abort) {
+            match self.commit_held(abort) {
                 Ok(_) => {
                     tracing::warn!(collection_id = %id, shard, move_id, destination = %m.destination, ?stalled, "a Move whose destination made no progress is abandoned");
                     self.reconcile_placed();

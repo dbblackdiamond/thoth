@@ -297,7 +297,11 @@ changed it.
   request for a change the Node makes, and on the `thoth-reconcile` thread (`follow`) for each
   batch of entries the Catalog's state machine applies, which it signals
   (`CatalogStore::watch_applied`). The Node then records the version of the Catalog it read as
-  its reconciled version (`CatalogStore::report_reconciled`), while every Shard is open. A
+  its reconciled version (`CatalogStore::report_reconciled`), while every Shard is open. Its
+  reports to the Catalog (`report_placed`: `Change::IndexesActive`, `Change::HeartbeatInUse`)
+  commit after it, out of `changes`, and each other change made under `changes` waits 10 s at
+  most for its commit (`CHANGE_WAIT`), so a create, an alter or a drop sent through a Node never
+  waits behind a report its Node has yet to apply (`thoth-ng-5eyq.69`). A
   create asks each other Node placed for it (`CatalogStore::unreconciled`, the cluster
   listener's `Reconciled` message) until nine tenths of the request deadline, then answers 503
   `cluster_unavailable` with the change committed. For an active Collection, write the local

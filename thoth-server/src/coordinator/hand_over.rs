@@ -207,7 +207,7 @@ impl Coordinator {
     /// refusal is a step the Move has taken already, or its end, which the next look at the
     /// Catalog finds. Run under `changes`.
     pub(super) fn move_on(&self, change: Change) -> Result<(), CatalogError> {
-        match self.catalog.commit(change) {
+        match self.commit_held(change) {
             Ok(_) => {
                 let cut = self.fs.crash_point("move.committed");
                 cut.map_err(|e| CatalogError::Unavailable(e.to_string()))?;

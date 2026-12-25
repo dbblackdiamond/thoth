@@ -103,7 +103,7 @@ impl Coordinator {
                     shard,
                     node,
                 };
-                let version = this.catalog.commit(change).map_err(|e| match e {
+                let version = this.commit_held(change).map_err(|e| match e {
                     CatalogError::Refused(why) => ApiError::ResetRefused(why),
                     CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
                     e => ApiError::Internal(format!("resetting a Shard: {e}")),

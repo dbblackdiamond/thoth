@@ -66,6 +66,27 @@ impl Coordinator {
         alter: CollectionAlter,
     ) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
+        let (id, changed) = self.alter_held(tenant_id, name, alter)?;
+        // Its Replicas here may wait for this Node's reconcile of a change another made. It
+        // reports what they hold Active already, as on a Collection without documents: alone, the
+        // Node activates it before the alter returns; out of `changes`, as every report.
+        self.reconcile_reported();
+        self.serving(tenant)?;
+        let altered = self.applied_collection(id)?;
+        if changed {
+            tracing::info!(collection = %altered.name, collection_id = %altered.id, version = altered.version, "Collection altered");
+        }
+        Ok(altered)
+    }
+
+    /// Checks the alter against this Node's Catalog and commits it, under `changes`: the
+    /// Collection's id, and whether the alter changed it.
+    fn alter_held(
+        &self,
+        tenant_id: u64,
+        name: &str,
+        alter: CollectionAlter,
+    ) -> Result<(uuid::Uuid, bool), ApiError> {
         let _change = lock(&self.changes);
         let catalog = self.catalog.snapshot();
         let current = (catalog.collection(tenant_id, name))
@@ -109,10 +130,7 @@ impl Coordinator {
             ));
         }
         if altered == *current {
-            // Its Replicas here may wait for this Node's reconcile of a change another made.
-            self.reconcile_placed();
-            self.serving(tenant)?;
-            return self.applied_collection(altered.id);
+            return Ok((altered.id, false));
         }
         // The change is committed by its write to the Catalog's log; the reconcile after it is
         // finished at the next start if the process stops first.
@@ -122,13 +140,8 @@ impl Coordinator {
             dropped_fields: altered.dropped_fields,
         };
         let id = self.applied(altered.id, change)?.id;
-        // Reports what its Replicas here hold Active already, as on a Collection without
-        // documents: alone, the Node activates it before the alter returns.
         self.reconcile_placed();
-        self.serving(tenant)?;
-        let altered = self.applied_collection(id)?;
-        tracing::info!(collection = %altered.name, collection_id = %altered.id, version = altered.version, "Collection altered");
-        Ok(altered)
+        Ok((id, true))
     }
 
     /// The reconcile of a Collection that is hosted already: writes its field dictionary's
@@ -240,8 +253,7 @@ mod tests {
     /// What the reconcile thread does at each look, which this Server, made without one, does
     /// not run by itself: reconcile, and report the definitions its Replicas hold Active.
     fn follow(c: &Coordinator) {
-        let _change = lock(&c.changes);
-        c.reconcile_placed();
+        c.reconcile_reported();
     }
 
     fn wait_active(c: &Coordinator, field: &str) {

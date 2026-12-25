@@ -77,7 +77,7 @@ impl Coordinator {
         // The drop is committed by this write and cannot be cancelled from here on. Refused, the
         // Collection is no longer active in the Leader's Catalog: an earlier drop committed, which
         // this Node has yet to apply, as when a client sends one again after it went unanswered.
-        dropping.version = match self.catalog.commit(Change::Drop(dropping.id)) {
+        dropping.version = match self.commit_held(Change::Drop(dropping.id)) {
             Err(CatalogError::Refused(_)) => {
                 return Err(ApiError::NotFound(format!("no Collection `{name}`")))
             }
@@ -152,7 +152,7 @@ impl Coordinator {
             let reported = {
                 let _change = lock(&this.changes);
                 let node = this.catalog.id();
-                this.catalog.commit(Change::Dropped { id: c.id, node })
+                this.commit_held(Change::Dropped { id: c.id, node })
             };
             match reported {
                 Err(CatalogError::Unavailable(why)) if this.stopping().is_none() => {
@@ -264,7 +264,7 @@ impl Coordinator {
             let held = |c: &&&Collection| c.shards.iter().any(|s| s.placement.contains(&node));
             for c in dropping.iter().filter(held) {
                 let _change = lock(&self.changes);
-                match self.catalog.commit(Change::Dropped { id: c.id, node }) {
+                match self.commit_held(Change::Dropped { id: c.id, node }) {
                     Ok(_) => {
                         tracing::warn!(collection = %c.name, collection_id = %c.id, %node, "a lost Node's drop is reported for it: it removes its Replicas if it returns")
                     }

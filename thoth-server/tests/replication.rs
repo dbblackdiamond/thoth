@@ -3241,18 +3241,31 @@ fn files_under(dir: &Path) -> u64 {
 /// Whether `request` is the Catalog message `kind` (`Message::Append`, `Message::Change`) and
 /// names a drop (`Change::Drop`): an append carrying one, or a change proposing one.
 fn names_drop(request: &[u8], kind: &str) -> bool {
+    carries(request, kind, "Drop", |_| true)
+}
+
+/// Whether `request` is the Catalog message `kind` (`Message::Append`, `Message::Change`) and
+/// carries a change `change` (`Change::Drop`, `Change::IndexesActive`) whose body `is`.
+fn carries(
+    request: &[u8],
+    kind: &str,
+    change: &str,
+    is: impl Fn(&ciborium::Value) -> bool,
+) -> bool {
     use ciborium::Value;
-    fn drop_in(value: &Value) -> bool {
+    fn found(value: &Value, change: &str, is: &dyn Fn(&Value) -> bool) -> bool {
         match value {
-            Value::Map(m) => (m.iter()).any(|(k, v)| k.as_text() == Some("Drop") || drop_in(v)),
-            Value::Array(a) => a.iter().any(drop_in),
+            Value::Map(m) => (m.iter())
+                .any(|(k, v)| (k.as_text() == Some(change) && is(v)) || found(v, change, is)),
+            Value::Array(a) => a.iter().any(|v| found(v, change, is)),
             _ => false,
         }
     }
     let Ok(Value::Map(message)) = ciborium::from_reader(request) else {
         return false;
     };
-    (message.first()).is_some_and(|(name, body)| name.as_text() == Some(kind) && drop_in(body))
+    (message.first())
+        .is_some_and(|(name, body)| name.as_text() == Some(kind) && found(body, change, &is))
 }
 
 /// The Node a Catalog change comes from, if `request` is one (`Message::Change`).
@@ -3328,6 +3341,115 @@ fn a_drop_sent_again_through_a_node_yet_to_apply_the_first_answers_not_found() {
     restore(&network, nodes[2].id(), third);
     restore(&network, nodes[0].id(), first);
     until_gone(&nodes.iter().collect::<Vec<_>>());
+    for node in nodes {
+        stop(node);
+    }
+}
+
+/// A report the reconcile thread commits whose entry the Catalog Leader committed but its Node
+/// is not sent holds back no change sent through that Node (thoth-ng-5eyq.69): the report waits
+/// up to the Catalog's 30 s for its Node to apply it, out of `changes`, so a create, a drop and
+/// an alter through that Node each commit and are answered within the request deadline, where
+/// each waited behind the report until the deadline answered it 504.
+#[test]
+fn a_report_held_from_its_node_holds_back_no_create_drop_or_alter_sent_through_it() {
+    use ciborium::Value;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // Below the Catalog's 30 s, which a report waits at most, with room.
+    let deadline = Duration::from_secs(20);
+    // The first Node leads the Catalog, the others joined to it.
+    let nodes = cluster(&network, &dirs, deadline);
+    create(&nodes[0], &decl("reported", 3, 1));
+    let third = nodes[2].id();
+    let catalog = same(&nodes);
+    let reported = catalog.collection(1, "reported").unwrap();
+    assert!(
+        (reported.shards.iter()).any(|s| s.placement.contains(&third)),
+        "{reported:?}"
+    );
+    // While `held`, the third Node is sent no Catalog entry from its own report of the
+    // definitions its Replica holds Active (`Change::IndexesActive`) on: its commit waits for
+    // it. What comes before still reaches it, and the Leader's heartbeats. Released by the
+    // third Node's proposal of a create, a drop or an alter, which needs its entries.
+    let held = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicBool::new(false));
+    let of_third = Value::serialized(&third).unwrap();
+    let is_third = move |report: &Value| {
+        let node = report.as_map().and_then(|m| {
+            (m.iter())
+                .find(|(field, _)| field.as_text() == Some("node"))
+                .map(|(_, node)| node.clone())
+        });
+        node.as_ref() == Some(&of_third)
+    };
+    let kept = Arc::clone(&held);
+    let sent = wrap(&network, third, move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let report = carries(&request, "Append", "IndexesActive", &is_third);
+            match report && kept.load(Ordering::SeqCst) {
+                true => Box::pin(std::future::pending()),
+                false => handler(request),
+            }
+        })
+    });
+    let (released, told, third_id) = (Arc::clone(&held), Arc::clone(&asked), third.as_u128());
+    let leader = wrap(&network, nodes[0].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if change_from(&request) == Some(third_id) {
+                if carries(&request, "Change", "IndexesActive", |_| true) {
+                    told.store(true, Ordering::SeqCst);
+                }
+                let change = |c: &&str| carries(&request, "Change", c, |_| true);
+                if ["Create", "Drop", "Alter"].iter().any(change) {
+                    released.store(false, Ordering::SeqCst);
+                }
+            }
+            handler(request)
+        })
+    });
+    let path = format!("{COLLECTIONS}/reported");
+    // An alter through the first Node, on a thread of its own, so that the change through the
+    // third Node goes out as soon as the third Node proposed its report. The Collection holds no
+    // document, so each Node's Replica holds the new text definition Active at once, and each
+    // Node reports it. Answered 503 when the third Node's report goes out in one append with the
+    // first Node's: the third Node then waits for both, and the alter, committed, for it.
+    let report_held = |field: &str| {
+        asked.store(false, Ordering::SeqCst);
+        held.store(true, Ordering::SeqCst);
+        let alter = json!({ "put_fields": { field: { "text": {} } } }).to_string();
+        let (api, path) = (nodes[0].api.clone(), path.clone());
+        let altered =
+            std::thread::spawn(move || runtime().block_on(call(&api, "PATCH", &path, &alter)));
+        let told = "the third Node reports its Replica's definitions";
+        until(Duration::from_secs(60), told, || {
+            asked.load(Ordering::SeqCst)
+        });
+        altered
+    };
+    // Sent once: `call` sends a create answered 504 again.
+    type Altered = std::thread::JoinHandle<(StatusCode, serde_json::Value)>;
+    let through_third = |altered: Altered, (method, path, body): (&str, &str, &str), answered| {
+        let start = Instant::now();
+        let sent = send(&nodes[2].api, method, path, &[], body);
+        let (status, _, answer) = runtime().block_on(sent);
+        assert_eq!(status, answered, "{method} {path}: {answer}");
+        assert!(start.elapsed() < deadline, "{method} {path}");
+        let (status, altered) = altered.join().unwrap();
+        let committed = [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE];
+        assert!(committed.contains(&status), "{status} {altered}");
+    };
+    let created = decl("created", 1, 1).to_string();
+    let create = ("POST", COLLECTIONS, created.as_str());
+    through_third(report_held("first"), create, StatusCode::CREATED);
+    let dropped = format!("{COLLECTIONS}/created");
+    let drop = ("DELETE", dropped.as_str(), "");
+    through_third(report_held("second"), drop, StatusCode::ACCEPTED);
+    let alter = json!({ "put_fields": { "fourth": { "text": {} } } }).to_string();
+    let alter = ("PATCH", path.as_str(), alter.as_str());
+    through_third(report_held("third"), alter, StatusCode::OK);
+    restore(&network, third, sent);
+    restore(&network, nodes[0].id(), leader);
     for node in nodes {
         stop(node);
     }

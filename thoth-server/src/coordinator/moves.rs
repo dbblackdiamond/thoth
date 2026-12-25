@@ -84,7 +84,7 @@ impl Coordinator {
             shard,
             destination,
         };
-        self.catalog.commit(change).map_err(|e| match e {
+        self.commit_held(change).map_err(|e| match e {
             CatalogError::Refused(why) => ApiError::MoveRefused(why),
             CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
             e => ApiError::Internal(format!("starting a Move: {e}")),

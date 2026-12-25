@@ -73,6 +73,16 @@ pub const IN_MEMORY_NODES: [&str; 2] = ["coordinator", "node"];
 /// How often the reconcile thread looks at the Replicas building a definition not active for
 /// its Collection yet, to report it once built ([`Coordinator::follow`]).
 const REPORT_EVERY: Duration = Duration::from_millis(200);
+/// How long a Catalog change made under `changes` waits at most for a Catalog Leader to commit it
+/// and this Node to apply it ([`Coordinator::commit_held`]), not the Catalog's 30 s: a third of
+/// the default request deadline, past a Catalog election (1.5 to 3 s) with room, so a change sent
+/// through this Node behind it is answered within its deadline, 503 if its own commit is late
+/// (thoth-ng-5eyq.69).
+///
+/// shortcut: a change waits for each one made before it under `changes`, this long at most each,
+/// so one behind two or more may still meet its deadline; lift it with a wait for `changes`
+/// bounded by the request's deadline (thoth-ng-5eyq.26)
+const CHANGE_WAIT: Duration = Duration::from_secs(10);
 /// How long a planned stop's close waits at most for its replicated Shards, from its start
 /// ([`Coordinator::close`], thoth-ng-5eyq.68): their hand-overs (`groups::LEAVE_WITHIN` and a
 /// second at most, 11 s, thoth-ng-5eyq.75), then their Replicas' stops and their Shards'
@@ -410,7 +420,18 @@ pub struct Coordinator {
     remote: Option<(ShardClient, Arc<InMemoryNetwork>)>,
     /// Shared with the groups, which list a Replica that does not start.
     not_open: Arc<Mutex<Vec<NotOpen>>>,
-    /// Held across a catalog change and its reconcile, and across each reconcile.
+    /// Held across each reconcile, and across each Catalog change this Node makes, from the
+    /// check against its Catalog through the commit to the reconcile after it, so that on this
+    /// Node: no two reconciles open, retire or start the same Replica at once, and the version it
+    /// reports reconciled is one every Replica here was brought to; a change is committed before
+    /// another made here is checked, as an alter carries the Collection's whole fields, and a
+    /// Replica's role changes (a hand-over's fence, its promotion only while the Move is listed
+    /// at its catch-up) never meet a reconcile; a change is reconciled here before it is
+    /// answered; a drop's task is claimed only once no reconcile that read the Collection active
+    /// is opening its Shards; and no create runs while a join or a recovery replaces the
+    /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's
+    /// and a Node's first group's timing (`groups::decide`); the reconcile's reports, which need
+    /// none of this, commit out of it ([`Coordinator::report_placed`], thoth-ng-5eyq.69).
     changes: Mutex<()>,
     /// The `dropping` Collections whose drop task started on this Node since its start: each
     /// runs once per start ([`Coordinator::drops`]).
@@ -789,7 +810,7 @@ impl Coordinator {
         // A Node alone leads its Catalog: it reports what its Replicas hold Active now. In a
         // cluster the reconcile thread does, once it runs ([`Coordinator::follow`]).
         if catalog.nodes.len() < 2 {
-            coordinator.reconcile_placed();
+            coordinator.reconcile_reported();
         }
         Ok(coordinator)
     }
@@ -865,9 +886,10 @@ impl Coordinator {
                             Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
                             Err(std::sync::TryLockError::WouldBlock) => None,
                         };
-                        if change.is_some() {
+                        let reconciled = change.is_some();
+                        if let Some(change) = change {
                             this.search_cap();
-                            building = this.reconcile_placed();
+                            this.reconcile_placed();
                             if woken.is_ok() {
                                 this.wake_codebooks();
                             }
@@ -882,8 +904,10 @@ impl Coordinator {
                             this.remove_dropped_replicated();
                             this.search_only_upkeep();
                             this.run_moves();
+                            drop(change);
+                            building = this.report_placed();
                         }
-                        change.is_some()
+                        reconciled
                     };
                     if reconciled {
                         break;
@@ -906,15 +930,14 @@ impl Coordinator {
 
     /// Brings what this Node's applied Catalog places on it into line: each active Collection
     /// changed since the version this Node last reconciled to, then reports that Catalog's
-    /// version; then reports the definitions its Replicas hold Active ([`Coordinator::report`]),
-    /// and reconciles again what that changed. A `dropping` Collection is left to its drop task
-    /// ([`Coordinator::drops`]), and what this Node holds of one dropped while it was lost is
-    /// removed ([`Coordinator::remove_dropped`]), on a thread of its own if a Replication group
-    /// runs on it ([`Coordinator::remove_dropped_replicated`]). A Move's copy held here for no
-    /// Move listed is let go
-    /// ([`Coordinator::unstage_exports`]). Idempotent; run under `changes` after each change this
-    /// Node makes and each one it applies. Whether a definition here is still building.
-    fn reconcile_placed(&self) -> bool {
+    /// version, again while the Catalog changed meanwhile. A `dropping` Collection is left to its
+    /// drop task ([`Coordinator::drops`]), and what this Node holds of one dropped while it was
+    /// lost is removed ([`Coordinator::remove_dropped`]), on a thread of its own if a Replication
+    /// group runs on it ([`Coordinator::remove_dropped_replicated`]). A Move's copy held here for
+    /// no Move listed is let go ([`Coordinator::unstage_exports`]). Idempotent; run under
+    /// `changes` after each change this Node makes and each one it applies. Its reports to the
+    /// Catalog are made after it, out of `changes` ([`Coordinator::report_placed`]).
+    fn reconcile_placed(&self) {
         loop {
             let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
             self.unstage_exports(&catalog);
@@ -927,7 +950,7 @@ impl Coordinator {
             };
             lock(&self.not_open).retain(|n| active(n.collection_id));
             if !lock(&self.not_open).is_empty() {
-                return false;
+                return;
             }
             if since < catalog.version {
                 let changed = (catalog.collections.iter())
@@ -938,8 +961,39 @@ impl Coordinator {
                 self.reconciled(catalog.version);
             }
             self.remove_dropped();
-            let building = self.report(&catalog) | self.report_timing(&catalog);
             if self.catalog.snapshot().version == catalog.version {
+                return;
+            }
+        }
+    }
+
+    /// Makes this Node's reports to the Catalog, from the Catalog it applied, while every Shard
+    /// here is open: the definitions its Replicas hold Active ([`Coordinator::report`]) and its
+    /// groups' timing ([`Coordinator::report_timing`]). Out of `changes`: a report's commit
+    /// waits up to the Catalog's 30 s, the last of it for this Node to apply the entry, which a
+    /// Node held behind its Catalog Leader waits for, and a change sent through this Node must
+    /// not wait behind it (thoth-ng-5eyq.69). Whether to report again: a definition here is still
+    /// building, or a report did not commit.
+    fn report_placed(&self) -> bool {
+        if !lock(&self.not_open).is_empty() {
+            return false;
+        }
+        self.report(&self.catalog.snapshot()) | self.report_timing()
+    }
+
+    /// [`Coordinator::reconcile_placed`] under `changes`, then [`Coordinator::report_placed`] out
+    /// of it, again while a report changed the Catalog: the reconcile thread's look, for a caller
+    /// that returns once its Replicas' reports are made, as an alter on a Node alone activates
+    /// what its Replicas hold Active already. Whether a definition here is still building.
+    fn reconcile_reported(&self) -> bool {
+        loop {
+            let version = {
+                let _change = lock(&self.changes);
+                self.reconcile_placed();
+                self.catalog.snapshot().version
+            };
+            let building = self.report_placed();
+            if self.catalog.snapshot().version == version {
                 return building;
             }
         }
@@ -1001,9 +1055,11 @@ impl Coordinator {
     /// group starts (`groups::decide`), so only one that fell back on a timing widened from its
     /// committed one, or started its groups below [`Level::HEARTBEAT`], has one to report.
     /// Whether its report did not reach a Catalog Leader: it is to be made again. One refused
-    /// is not: it would be again.
-    fn report_timing(&self, catalog: &Catalog) -> bool {
+    /// is not: it would be again. The Catalog is read after the timing, so it holds the timing
+    /// `groups::decide` committed for it: that one is not made again (thoth-ng-5eyq.71).
+    fn report_timing(&self) -> bool {
         let (node, timing) = (self.catalog.id(), self.groups.timing());
+        let catalog = self.catalog.snapshot();
         let Some(timing) = timing.filter(|_| catalog.at_least(Level::HEARTBEAT)) else {
             return false;
         };
@@ -1648,10 +1704,17 @@ impl Coordinator {
         self.catalog.commit(change).map_err(catalog_error)
     }
 
-    /// Commits a change to Collection `id`; returns the Collection as applied, with the field
-    /// ids the change assigned.
+    /// Commits a Catalog change made under `changes`, waiting [`CHANGE_WAIT`] at most; returns
+    /// the version it made. Late, it is [`CatalogError::Unavailable`] and may still commit, as
+    /// a commit that fails may.
+    fn commit_held(&self, change: Change) -> Result<u64, CatalogError> {
+        self.catalog.commit_within(change, CHANGE_WAIT)
+    }
+
+    /// Commits a change to Collection `id` under `changes`; returns the Collection as applied,
+    /// with the field ids the change assigned.
     fn applied(&self, id: Uuid, change: Change) -> Result<Collection, ApiError> {
-        self.commit(change)?;
+        self.commit_held(change).map_err(catalog_error)?;
         self.applied_collection(id)
     }
 
@@ -1828,7 +1891,7 @@ impl Coordinator {
         // the reconcile after it, here and on each Node placed, is finished at the next start
         // if the process stops first. Applying it checks the name and the limit again: a create
         // on another Node may have come first, and this Node holds it once refused.
-        if let Err(e) = self.commit(change) {
+        if let Err(e) = self.commit_held(change).map_err(catalog_error) {
             let existing = self.existing(tenant_id, &decl)?.ok_or(e)?;
             self.reconcile_placed();
             self.serving(tenant)?;
