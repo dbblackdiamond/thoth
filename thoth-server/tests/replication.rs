@@ -965,28 +965,16 @@ fn what_a_replicated_collection_does_not_serve_yet_is_refused_saying_so() {
         // refused.
         let p = led(&nodes, identity);
         let other = &nodes[(p + 1) % 3];
+        // Once its Replica runs: a create returns once a majority of the Data Replicas elected,
+        // and one still opening refuses every op as not the Primary Replica, naming none
+        // (thoth-ng-5eyq.59).
+        replica_on(other, identity);
         let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
         let transport = network.keyed(key).transport("test");
         let client = ShardClient::new(transport, &other.id().to_string());
-        // Asked again while not served, for 30 s at most, as a routing Node asks again: on a
-        // loaded machine the first fetch was once not served, why unseen (thoth-ng-5eyq.59). A
-        // Replica refusing it as not the Primary Replica refuses all along, named below.
-        let start = Instant::now();
-        let fetched = loop {
-            let fetched = client
-                .fetch(vec![(identity, Vec::new())], vec![0], false)
-                .await;
-            let served = matches!(fetched.as_deref(), Ok([Ok(_)]));
-            if served || start.elapsed() > Duration::from_secs(30) {
-                break fetched;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        let refused = match &fetched {
-            Ok(parts) => (parts.iter()).filter_map(|p| p.as_ref().err()).collect(),
-            Err(e) => vec![e],
-        };
-        assert!(matches!(fetched.as_deref(), Ok([Ok(_)])), "{refused:?}");
+        let fetched = client.fetch(vec![(identity, Vec::new())], vec![0], false);
+        let fetched = fetched.await;
+        assert!(matches!(fetched.as_deref(), Ok([Ok(_)])), "{fetched:?}");
         let jobs = ShardRequest::DeleteJobs {
             shard: identity,
             primary_term: 0,
