@@ -582,6 +582,18 @@ mod tests {
         }
     }
 
+    /// Creates `decl` through `node`, sent again while answered 503, as a client does: a create
+    /// waits 10 s at most for its commit (`CHANGE_WAIT`), and a Catalog of several voters may
+    /// take longer on a loaded machine. Within 120 s.
+    fn create_on(rt: &tokio::runtime::Runtime, node: &Arc<Coordinator>, decl: Value) {
+        let decl: super::super::CollectionDecl = serde_json::from_value(decl).unwrap();
+        let start = Instant::now();
+        while let Err(e) = rt.block_on(node.create_collection("default", decl.clone())) {
+            assert!(matches!(e, ApiError::ClusterUnavailable(_)), "{e:?}");
+            assert!(start.elapsed() < Duration::from_secs(120), "{e}");
+        }
+    }
+
     /// Waits until `done`. Its bound only catches a hang: a loaded machine slows a Move's every
     /// step, as a tail of hundreds of parts of the log.
     fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -4554,8 +4566,7 @@ mod tests {
         });
         let decl =
             json!({ "name": "notes", "shards": shards, "fields": { "title": { "text": {} } } });
-        let decl = serde_json::from_value(decl).unwrap();
-        rt.block_on(a.create_collection("default", decl)).unwrap();
+        create_on(&rt, &a, decl);
         let c = a.catalog().collection(1, "notes").unwrap().clone();
         for node in [&a, &b, &third] {
             let on = |s: &&ShardRange| s.placement.contains(&node.node_id());
@@ -4691,9 +4702,7 @@ mod tests {
             voters == 3 && [&b, &third].iter().all(|n| !n.catalog.joint())
         });
         for name in ["notes", "other"] {
-            let decl = json!({ "name": name, "shards": 3, "fields": {} });
-            let decl = serde_json::from_value(decl).unwrap();
-            rt.block_on(a.create_collection("default", decl)).unwrap();
+            create_on(&rt, &a, json!({ "name": name, "shards": 3, "fields": {} }));
         }
         let (ida, idb) = (a.node_id(), b.node_id());
         let notes = a.catalog().collection(1, "notes").unwrap().clone();
