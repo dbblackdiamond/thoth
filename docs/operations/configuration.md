@@ -635,10 +635,11 @@ When to change them:
   the new value everywhere**: after it the Node restarted last runs the new value alone and the
   others the pair, until their next restart. Lowering the heartbeat, from 5 s to 1 s for
   example, gives the faster failover only after a second rolling restart; raising it saves its
-  CPU only then too. A Node no Catalog Leader answers within 10 s as it starts runs its
-  committed timing widened by the one it proposed until its next restart, and does not wait;
-  one that committed none yet, as a Node that joins, waits for a Catalog Leader before its
-  first group starts. A Node lost and never removed keeps every Node that restarts on the
+  CPU only then too. A Node no Catalog Leader answers within 10 s as its first Replica opens
+  runs its committed timing widened by the one it proposed until its next restart, and its
+  Replicas wait no longer; one that committed none yet, as a Node that joins, waits for a
+  Catalog Leader before its first group starts. Its creates, drops and alters do not wait for
+  either, and `/readyz` answers 503 meanwhile, naming the timing under `waiting`. A Node lost and never removed keeps every Node that restarts on the
   pair: remove it
   (`DELETE /cluster/nodes/{id}`). `GET /cluster/nodes` lists the Catalog's value,
   `replication_heartbeat_ms`, and each Node's timing in use, `heartbeat_in_use`: its

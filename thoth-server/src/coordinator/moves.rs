@@ -43,9 +43,19 @@ impl Coordinator {
                 this.reconcile_placed();
                 m
             };
+            // A Collection of before's Replicas open, their pins taken, at the reconcile of the
+            // version that records its field dictionary, none before (thoth-ng-5eyq.79).
+            let c = this.applied_collection(collection).ok();
+            let at = c
+                .filter(|c| c.field_ids.is_some())
+                .map(|c| c.version.max(m.id));
             // This Node's own reconcile ran above; it reports no version while a Shard is not open.
-            let held_here = m.source != this.node_id() || this.catalog.reconciled() >= m.id;
-            let late = this.catalog.unreconciled([m.source], m.id, until);
+            let held_here =
+                m.source != this.node_id() || at.is_some_and(|at| this.catalog.reconciled() >= at);
+            let late = match at {
+                Some(at) => this.catalog.unreconciled([m.source], at, until),
+                None => vec![m.source],
+            };
             match held_here && late.is_empty() {
                 true => Ok(()),
                 false => Err(ApiError::ClusterUnavailable(format!(
@@ -596,10 +606,14 @@ mod tests {
 
     /// Waits until `done`. Its bound only catches a hang: a loaded machine slows a Move's every
     /// step, as a tail of hundreds of parts of the log.
-    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    fn eventually(what: &str, done: impl FnMut() -> bool) {
+        within(Duration::from_secs(300), what, done);
+    }
+
+    fn within(bound: Duration, what: &str, mut done: impl FnMut() -> bool) {
         let start = Instant::now();
         while !done() {
-            assert!(start.elapsed() < Duration::from_secs(300), "{what}");
+            assert!(start.elapsed() < bound, "{what}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -4847,9 +4861,10 @@ mod tests {
     /// thoth-ng-5eyq.69 and .79: the field dictionary of a Collection of before, which its
     /// Replica on the Node holding its local copy waits for to open there, is asked again while
     /// no Catalog Leader commits it, past the 10 s a change made under `changes` waits, which
-    /// left it not open until a restart; and asked out of `changes`, so a create sent through
+    /// left it not open until a restart; and asked out of `changes`, so an alter sent through
     /// that Node meanwhile is answered within its deadline, where it waited for a Catalog
-    /// Leader as long as the Node was cut off.
+    /// Leader as long as the Node was cut off. Meanwhile its Replica there is not opened and
+    /// the Node is not ready, naming the dictionary it waits for.
     #[test]
     fn a_collection_of_before_records_its_field_dictionary_once_a_catalog_leader_answers_again_holding_no_change_meanwhile(
     ) {
@@ -4876,6 +4891,12 @@ mod tests {
         drop(held);
         // Its reconcile takes the Collection up.
         std::thread::sleep(Duration::from_secs(1));
+        within(
+            Duration::from_secs(20),
+            "the Node waiting for its field dictionary",
+            || holder.waiting() == ["Collection `before`'s field dictionary"],
+        );
+        assert!(!lock(&holder.hosts).contains_key(&c.id));
         answered_cut_off(&network, holder, "before");
         eventually("its field dictionary recorded and its Replica open", || {
             let recorded = |n: &Arc<Coordinator>| {
@@ -4884,6 +4905,7 @@ mod tests {
             };
             nodes.iter().all(recorded) && lock(&holder.hosts).contains_key(&c.id)
         });
+        assert_eq!(holder.waiting(), Vec::<String>::new());
         let [a, b, third] = nodes;
         stop(b);
         stop(third);
@@ -4894,7 +4916,8 @@ mod tests {
     /// as its first Replica opens, on the groups' runtime, asking until a Catalog Leader commits
     /// it, not in the reconcile that starts the Replica, under `changes`: so an alter sent
     /// through it meanwhile, of a Collection of one copy, is answered within its deadline, where
-    /// it waited for a Catalog Leader as long as the Node was cut off.
+    /// it waited for a Catalog Leader as long as the Node was cut off. Meanwhile the Node is not
+    /// ready, naming the timing it waits for; then its group runs the timing committed.
     #[test]
     fn a_node_that_committed_no_timing_decides_it_as_its_replica_opens_holding_no_change_meanwhile()
     {
@@ -4914,11 +4937,22 @@ mod tests {
         }
         drop(held);
         std::thread::sleep(Duration::from_secs(1));
+        within(
+            Duration::from_secs(20),
+            "the Node waiting for its timing",
+            || third.waiting() == ["the Replication groups' timing"],
+        );
         answered_cut_off(&network, third, "other");
         eventually("its timing committed and its Replica running", || {
             let committed = third.catalog().heartbeats_in_use.contains_key(&id);
             committed && third.groups.replica(c.identity(0)).is_ok()
         });
+        let committed = third.catalog().heartbeats_in_use[&id];
+        assert_eq!(third.groups.timing(), Some(committed));
+        let replica = third.groups.replica(c.identity(0)).unwrap();
+        let config = replica.raft().config().clone();
+        assert_eq!(config.heartbeat_interval, committed.heartbeat_ms);
+        assert_eq!(third.waiting(), Vec::<String>::new());
         let [a, b, third] = nodes;
         stop(b);
         stop(third);

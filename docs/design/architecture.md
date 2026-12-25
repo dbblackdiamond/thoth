@@ -297,9 +297,11 @@ changed it.
   request for a change the Node makes, and on the `thoth-reconcile` thread (`follow`) for each
   batch of entries the Catalog's state machine applies, which it signals
   (`CatalogStore::watch_applied`). The Node then records the version of the Catalog it read as
-  its reconciled version (`CatalogStore::report_reconciled`), while every Shard is open. Its
-  reports to the Catalog (`report_placed`: `Change::IndexesActive`, `Change::HeartbeatInUse`)
-  commit after it, out of `changes`, each made only from a Catalog the Node reconciled to, as
+  its reconciled version (`CatalogStore::report_reconciled`), while every Shard is open, the
+  Replicas of a Collection of before waiting for the Catalog to record its field dictionary
+  aside: until then they are not opened, and the Node is not ready (`/readyz` names them under
+  `waiting`). Its reports to the Catalog (`report_placed`: `Change::IndexesActive`,
+  `Change::HeartbeatInUse`, `Change::FieldDictionary`) commit after it, out of `changes`, each made only from a Catalog the Node reconciled to, as
   the Catalog does not check that every Replica a Node holds has a definition Active; each other
   change made under `changes` waits 10 s at most for its commit (`CHANGE_WAIT`), so a create, an
   alter or a drop sent through a Node never waits behind a report its Node has yet to apply
@@ -308,9 +310,10 @@ changed it.
   `cluster_unavailable` with the change committed. For an active Collection, write the local
   copy of its field dictionary
   (`FieldDictionaryStore`, `data_dir/collections/{id}/fields/`) from the Catalog's `field_ids`,
-  which the change declaring a field assigns (`local_dictionary`; a Collection of before first
-  records its local copy in the Catalog, `Change::FieldDictionary`, asked again while no Catalog
-  Leader commits it, `thoth-ng-5eyq.69`), take the declared fields'
+  which the change declaring a field assigns (`local_dictionary`; a Collection of before's
+  Replicas wait, unopened, for the Catalog to record its local copy, which `record_dictionaries`
+  commits among the reports, `Change::FieldDictionary`, asked again while no Catalog Leader
+  commits it, and open at the reconcile of that change, `thoth-ng-5eyq.69` and `.79`), take the declared fields'
   ids from the Catalog, open each Shard placed on this Node through `ShardHost::open` and bring
   its Schema into line (`host::align`); a Collection with no Shard here is left alone, and a
   Node that does not hold a Collection of before's local copy never records it. A hosted

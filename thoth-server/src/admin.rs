@@ -98,19 +98,21 @@ fn metrics(telemetry: &Telemetry, started: &Started) -> impl IntoResponse {
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], text)
 }
 
-/// 200 once start is done and every Shard is open, until the Server stops; otherwise 503,
-/// naming each Collection and Shard that is not open and why.
+/// 200 once start is done, every Shard is open and nothing is waited for, until the Server
+/// stops; otherwise 503, naming each Collection and Shard that is not open and why, and what
+/// is `waiting` ([`Coordinator::waiting`](crate::coordinator::Coordinator::waiting)).
 async fn ready(State(started): State<Started>) -> (StatusCode, Json<Value>) {
-    let (starting, not_open, stopping) = match started.get() {
-        None => (true, Vec::new(), false),
-        Some(c) => (false, c.not_open(), c.stopping().is_some()),
+    let (starting, not_open, waiting, stopping) = match started.get() {
+        None => (true, Vec::new(), Vec::new(), false),
+        Some(c) => (false, c.not_open(), c.waiting(), c.stopping().is_some()),
     };
-    let ready = !starting && not_open.is_empty() && !stopping;
+    let ready = !starting && not_open.is_empty() && waiting.is_empty() && !stopping;
     let status = match ready {
         true => StatusCode::OK,
         false => StatusCode::SERVICE_UNAVAILABLE,
     };
-    let body = json!({ "ready": ready, "starting": starting, "not_open": not_open });
+    let body =
+        json!({ "ready": ready, "starting": starting, "not_open": not_open, "waiting": waiting });
     (status, Json(body))
 }
 

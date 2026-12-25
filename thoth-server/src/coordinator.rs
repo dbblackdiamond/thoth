@@ -931,7 +931,12 @@ impl Coordinator {
     }
 
     /// Reports that this Node reconciled to `version`, while every Shard is open: a Node with a
-    /// Shard not open reports no further version until it is restarted.
+    /// Shard not open reports no further version until it is restarted. The Replicas of a
+    /// Collection of before waiting for the Catalog to record its field dictionary are not
+    /// opened yet, and not counted ([`Coordinator::waiting`]): they open at the reconcile of the
+    /// version that records it, which is what a Move from here waits for
+    /// ([`Coordinator::start_move`]); an alter answered meanwhile finds no Replica of it here on
+    /// the Schema of before, as each opens on the Catalog's.
     fn reconciled(&self, version: u64) {
         if lock(&self.not_open).is_empty() {
             self.catalog.report_reconciled(version);
@@ -1085,10 +1090,12 @@ impl Coordinator {
     /// timing, so it holds the timing `groups::decide` committed for it: that one is not made
     /// again (thoth-ng-5eyq.71).
     fn report_timing(&self) -> bool {
+        // Before the timing: one decided in between is looked at again, not missed.
+        let deciding = self.groups.deciding();
         let (node, timing) = (self.catalog.id(), self.groups.timing());
         let catalog = self.catalog.snapshot();
         let Some(timing) = timing.filter(|_| catalog.at_least(Level::HEARTBEAT)) else {
-            return self.groups.deciding();
+            return deciding;
         };
         if catalog.heartbeats_in_use.get(&node) == Some(&timing) {
             return false;
@@ -1727,30 +1734,36 @@ impl Coordinator {
     /// here wait for it, as this Node's local copy names it ([`Coordinator::open_placed`],
     /// [`Change::FieldDictionary`]): its Replicas open at the reconcile of that change. Out of
     /// `changes`, as a report is, so no change sent through this Node waits for a Catalog Leader
-    /// behind it (thoth-ng-5eyq.79). Whether one did not reach a Catalog Leader: it is asked
-    /// again. One refused, as the Collection was dropped or its dictionary recorded meanwhile,
-    /// is not; one that fails otherwise, as on a Catalog's Raft group stopped by a failed write,
-    /// lists the Collection's Replicas here among the Shards not open, as a Shard that did not
-    /// open.
+    /// behind it (thoth-ng-5eyq.79). One the Catalog holds recorded already, or no longer
+    /// Active, is not asked: its reconcile takes it from there. Whether one did not reach a
+    /// Catalog Leader: it, and those after it, which would wait as long, are asked again. One
+    /// that fails otherwise, refused included, while the Catalog still holds the Collection
+    /// Active and unrecorded, lists its Replicas here among the Shards not open, as a Shard
+    /// that did not open: the Node is not ready until it restarts.
     fn record_dictionaries(&self) -> bool {
         let waiting: Vec<_> = lock(&self.dictionaries).clone().into_iter().collect();
-        let mut again = false;
+        let unrecorded = |id| {
+            let catalog = self.catalog.snapshot();
+            let c = (catalog.collections.iter()).find(|c| c.id == id);
+            c.filter(|c| c.state == CollectionState::Active && c.field_ids.is_none())
+                .cloned()
+        };
         for (id, names) in waiting {
-            match self.catalog.commit(Change::FieldDictionary { id, names }) {
+            let committed = match unrecorded(id) {
+                Some(_) => self.catalog.commit(Change::FieldDictionary { id, names }),
+                None => Ok(self.catalog.snapshot().version),
+            };
+            match committed {
                 Err(CatalogError::Unavailable(e)) => {
                     tracing::warn!(collection_id = %id, error = e, "the catalog does not record the Collection's field dictionary yet: asked again");
-                    again = true;
-                    continue;
+                    return true;
                 }
-                // Dropped, or recorded meanwhile: its reconcile takes it from there.
-                Err(e @ CatalogError::Refused(_)) => {
-                    tracing::warn!(collection_id = %id, error = %e, "the Collection's field dictionary is not recorded")
+                Ok(version) => {
+                    tracing::info!(collection_id = %id, version, "the catalog records the Collection's field dictionary")
                 }
-                // Its Replicas here are listed not open: the Node is not ready until it restarts.
                 Err(e) => {
                     let cause = format!("recording the field dictionary: {e}");
-                    let catalog = self.catalog.snapshot();
-                    for c in catalog.collections.iter().filter(|c| c.id == id) {
+                    if let Some(c) = unrecorded(id) {
                         let placed = (c.shards.iter().enumerate())
                             .filter(|(_, s)| s.hosted_on(self.node_id()));
                         for (at, s) in placed {
@@ -1765,13 +1778,24 @@ impl Coordinator {
                         }
                     }
                 }
-                Ok(version) => {
-                    tracing::info!(collection_id = %id, version, "the catalog records the Collection's field dictionary")
-                }
             }
             lock(&self.dictionaries).remove(&id);
         }
-        again
+        false
+    }
+
+    /// What this Node waits for before it is ready, besides its Shards not open: the
+    /// Replication groups' timing its first Replica's open decides ([`Groups::deciding`]), and
+    /// the field dictionary of each Collection of before whose Replicas here wait for the
+    /// Catalog to record it ([`Coordinator::record_dictionaries`]), by name (thoth-ng-5eyq.79).
+    pub fn waiting(&self) -> Vec<String> {
+        let timing = (self.groups.deciding()).then(|| "the Replication groups' timing".into());
+        let catalog = self.catalog.snapshot();
+        let dictionaries = lock(&self.dictionaries);
+        let named = (catalog.collections.iter())
+            .filter(|c| dictionaries.contains_key(&c.id))
+            .map(|c| format!("Collection `{}`'s field dictionary", c.name));
+        timing.into_iter().chain(named).collect()
     }
 
     /// Commits a Catalog change; returns the version it made.
