@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::Clock;
@@ -371,7 +371,8 @@ pub(crate) fn hold(lock: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
 /// A Replica's generations as it runs (RS7): the one its durable selection record names, one it
 /// is selecting, kept whatever its record's outcome until the Replica opens next, and the number
 /// the next import takes; its Shard's lock ([`Placement::lock`]), with the count of opens it was
-/// opened at; and whether every wait on a disk blocks the thread (`Syncer::blocking`).
+/// opened at; whether every wait on a disk blocks the thread (`Syncer::blocking`); and whether
+/// the Replica stopped, past which an import into it gives up at its next record.
 #[derive(Debug)]
 pub(crate) struct Generations {
     pub selected: AtomicU64,
@@ -380,6 +381,7 @@ pub(crate) struct Generations {
     pub lock: Arc<Mutex<u64>>,
     pub opened: u64,
     pub blocking: bool,
+    pub stopped: Arc<AtomicBool>,
 }
 
 impl Generations {
@@ -398,6 +400,7 @@ impl Generations {
             lock,
             opened,
             blocking,
+            stopped: Arc::default(),
         }
     }
 
@@ -1163,16 +1166,21 @@ impl Drop for StagedFile {
     }
 }
 
-/// A staged transfer, read back record by record, each checked again.
+/// A staged transfer, read back record by record, each checked again, until its receiving
+/// Replica stops: its Node's planned stop does not wait an import out (thoth-ng-5eyq.68).
 struct Staged {
     file: Box<dyn FsFile>,
     at: u64,
     peeked: Option<(u8, Vec<u8>)>,
     count: u64,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Staged {
     fn next(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the receiving Replica stopped"));
+        }
         if let Some(peeked) = self.peeked.take() {
             return Ok(Some(peeked));
         }
@@ -1342,7 +1350,8 @@ fn import(
 ) -> io::Result<Arc<Shard>> {
     let (placement, generations) = (&target.placement, &target.generations);
     let generation = generations.next.fetch_add(1, Ordering::SeqCst);
-    match import_into(placement, generation, staged_fs, path, meta) {
+    let staged = (path, Arc::clone(&generations.stopped));
+    match import_into(placement, generation, staged_fs, staged, meta) {
         Ok(shard) => {
             let shard = Arc::new(shard);
             release_on_close(&shard, placement, generations);
@@ -1363,12 +1372,13 @@ fn import(
 /// Manifest's Replication checkpoint, at `meta`'s entry, is its durable one, so a reopen starts
 /// there and expires Op ids as the Replica that captured it did (RS4, RS6). The staged records
 /// are checked again as they were received, and the Shard opened must be at that checkpoint, its
-/// Applied position its entry with nothing to recover: anything amiss refuses it.
+/// Applied position its entry with nothing to recover: anything amiss refuses it, and so does
+/// the Replica's stop (`stopped`), at the next record read.
 fn import_into(
     placement: &Placement,
     generation: u64,
     staged_fs: &dyn Fs,
-    path: &Path,
+    (path, stopped): (&Path, Arc<AtomicBool>),
     meta: &SnapshotMetaOf<Types>,
 ) -> io::Result<Shard> {
     let file = staged_fs.open(path).map_err(io)?;
@@ -1377,6 +1387,7 @@ fn import_into(
         at: 0,
         peeked: None,
         count: 0,
+        stopped,
     };
     let (head, manifest) = check_head(&staged.expect(HEAD)?)?;
     if &head.meta != meta {
@@ -1504,6 +1515,7 @@ mod tests {
             at: 0,
             peeked: None,
             count: 0,
+            stopped: Arc::default(),
         };
         let refused = staged.next().unwrap_err().to_string();
         assert!(refused.contains("past the largest"), "{refused}");

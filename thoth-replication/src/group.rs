@@ -1027,8 +1027,10 @@ impl Replica {
     }
 
     /// Stops this Replica's Raft; its state machine, and with it its hold on the Shard, goes
-    /// once its task ends.
+    /// once its task ends. A Shard snapshot it imports gives up at its next record, and the
+    /// generation it imported into is removed (RS7): it is sent again once the Replica runs.
     pub async fn shutdown(&self) {
+        (self.target.generations.stopped).store(true, Ordering::SeqCst);
         let _ = self.raft.shutdown().await;
     }
 }
