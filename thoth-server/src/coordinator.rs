@@ -1729,7 +1729,9 @@ impl Coordinator {
     /// `changes`, as a report is, so no change sent through this Node waits for a Catalog Leader
     /// behind it (thoth-ng-5eyq.79). Whether one did not reach a Catalog Leader: it is asked
     /// again. One refused, as the Collection was dropped or its dictionary recorded meanwhile,
-    /// is not.
+    /// is not; one that fails otherwise, as on a Catalog's Raft group stopped by a failed write,
+    /// lists the Collection's Replicas here among the Shards not open, as a Shard that did not
+    /// open.
     fn record_dictionaries(&self) -> bool {
         let waiting: Vec<_> = lock(&self.dictionaries).clone().into_iter().collect();
         let mut again = false;
@@ -1740,8 +1742,28 @@ impl Coordinator {
                     again = true;
                     continue;
                 }
-                Err(e) => {
+                // Dropped, or recorded meanwhile: its reconcile takes it from there.
+                Err(e @ CatalogError::Refused(_)) => {
                     tracing::warn!(collection_id = %id, error = %e, "the Collection's field dictionary is not recorded")
+                }
+                // Its Replicas here are listed not open: the Node is not ready until it restarts.
+                Err(e) => {
+                    let cause = format!("recording the field dictionary: {e}");
+                    let catalog = self.catalog.snapshot();
+                    for c in catalog.collections.iter().filter(|c| c.id == id) {
+                        let placed = (c.shards.iter().enumerate())
+                            .filter(|(_, s)| s.hosted_on(self.node_id()));
+                        for (at, s) in placed {
+                            crate::host::shard_open_gauge(c.identity(at)).set(0.0);
+                            tracing::error!(collection = %c.name, collection_id = %id, shard = s.shard_id, cause, "the Shard did not open");
+                            lock(&self.not_open).push(NotOpen {
+                                collection: c.name.clone(),
+                                collection_id: id,
+                                shard: s.shard_id,
+                                cause: cause.clone(),
+                            });
+                        }
+                    }
                 }
                 Ok(version) => {
                     tracing::info!(collection_id = %id, version, "the catalog records the Collection's field dictionary")
