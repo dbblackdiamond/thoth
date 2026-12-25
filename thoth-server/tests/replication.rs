@@ -3789,8 +3789,9 @@ impl Fs for ImportHeld {
 /// thoth-ng-5eyq.68: a Node stops as planned while its Replica imports a Shard snapshot, the
 /// import waiting on its disk. Its close ends within the planned stop's bound, where it waited
 /// up to 30 s for the import to let go of the Replica's Shard; once the disk answers, the import
-/// goes no further. Back, the Replica is sent a Shard snapshot again, installs it and catches
-/// up. Fails with the close waiting the import out (30 s), and with the import finishing.
+/// goes no further and the generation it imported into is removed. Back, the Replica is sent a
+/// Shard snapshot again, installs it and catches up. Fails with the close waiting the import
+/// out (30 s), and with the import finishing.
 #[test]
 fn a_planned_stop_with_a_shard_snapshot_import_under_way_closes_in_its_bound_and_the_replica_catches_up_once_back(
 ) {
@@ -3836,26 +3837,23 @@ fn a_planned_stop_with_a_shard_snapshot_import_under_way_closes_in_its_bound_and
         held.store(false, Ordering::SeqCst);
     });
     assert!(closed < CLOSE_BOUND, "{closed:?}");
-    let back = loop {
-        let opened = Coordinator::open_on(Arc::new(RealFs), &configs[d], Arc::clone(&network));
-        match opened {
-            Ok(coordinator) => break coordinator,
-            // What the import held of the Engine goes once it gave up.
-            Err(e) if e.to_string().ends_with("Locked") => {
-                std::thread::sleep(Duration::from_millis(100))
-            }
-            Err(e) => panic!("{e}"),
-        }
+    let shard = (dirs[d].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1");
+    let generations = || {
+        let names = std::fs::read_dir(&shard).unwrap();
+        let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.starts_with("gen-")).collect::<Vec<_>>()
     };
+    until(
+        Duration::from_secs(60),
+        "the import's generation removed",
+        || generations().is_empty(),
+    );
     let unmarked = seen.lock().unwrap().iter().any(|p| p == "import.unmarked");
     assert!(!unmarked, "the import went on: {:?}", seen.lock().unwrap());
-    nodes.insert(
-        d,
-        Node {
-            api: thoth_server::http::router(Arc::clone(&back)),
-            coordinator: back,
-        },
-    );
+    // What the import held of the Engine goes once it gave up.
+    nodes.insert(d, open_again(Arc::new(RealFs), &configs[d], &network));
     until(
         Duration::from_secs(120),
         "a Shard snapshot installed",
@@ -3894,10 +3892,221 @@ fn planned_stop_within(
     (closed, handed_over)
 }
 
-/// A planned stop's close at most: the product's bound for the whole close and a loaded
+/// A planned stop's close at most, for replicated Shards: the product's bound and a loaded
 /// machine's margin.
 const CLOSE_BOUND: Duration =
-    Duration::from_secs(thoth_server::coordinator::CLOSE_WITHIN.as_secs() + 2);
+    Duration::from_secs(thoth_server::coordinator::CLOSE_WITHIN.as_secs() + 5);
+
+/// The Node of `config` on `network` opened again, its files through `fs`, once what its last
+/// close left still closing let go of its Engine's Database (`Locked`): within 60 s.
+fn open_again(fs: Arc<dyn Fs>, config: &Config, network: &Arc<InMemoryNetwork>) -> Node {
+    let start = Instant::now();
+    loop {
+        match Coordinator::open_on(Arc::clone(&fs), config, Arc::clone(network)) {
+            Ok(coordinator) => {
+                return Node {
+                    api: thoth_server::http::router(Arc::clone(&coordinator)),
+                    coordinator,
+                }
+            }
+            Err(e) if e.to_string().ends_with("Locked") => {
+                assert!(start.elapsed() < Duration::from_secs(60), "{e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// The last entry Node `node`'s Replica of Shard `identity` applied, and the last its
+/// Replication WAL holds.
+fn applied_and_held(node: &Node, identity: ShardIdentity) -> (Option<u64>, Option<u64>) {
+    let replica = replica_on(node, identity);
+    let m = replica.raft().metrics().borrow_watched().clone();
+    (m.last_applied.map(|l| l.index), m.last_log_index)
+}
+
+/// thoth-ng-5eyq.68: a Node with two replicated Shards stops as planned while something holds
+/// one of them past its Replica's stop, as a Shard snapshot's import or an entry its Engine
+/// applies waiting on its disk would. The other Shard closes, its writer drained, as soon as its
+/// own Replica let go of it, not once the close's bound ended the wait for the first; back, the
+/// Node serves every write acknowledged before and both Replicas catch up. Fails with each
+/// Shard's close begun only once the slowest Replica stopped.
+#[test]
+fn a_planned_stop_closes_each_replicated_shard_as_soon_as_its_own_replica_let_go_of_it() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 2, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let (a, b) = (c.identity(0), c.identity(1));
+    let write = |node: &Node, i: u64| {
+        let put = || put(node, "replicated", i, "");
+        let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+        assert_eq!(status, StatusCode::OK, "{written}");
+    };
+    for i in 0..20 {
+        write(&nodes[i as usize % 3], i);
+    }
+    let n = 2;
+    let held = replica_on(&nodes[n], a).shard().unwrap();
+    let closed_at = Arc::new(Mutex::new(None));
+    let at = Arc::clone(&closed_at);
+    let other = replica_on(&nodes[n], b).shard().unwrap();
+    other.on_close(move || *at.lock().unwrap() = Some(Instant::now()));
+    drop(other);
+    let leaving = nodes.remove(n);
+    let mut seen = None;
+    let (closed, _) = planned_stop_within(&network, leaving, || {
+        seen = Some((Instant::now(), *closed_at.lock().unwrap()));
+        drop(held);
+    });
+    assert!(closed < CLOSE_BOUND, "{closed:?}");
+    let (ended, b_closed) = seen.unwrap();
+    let b_closed = b_closed.expect("Shard B closed before the close ended");
+    let before = ended - b_closed;
+    assert!(
+        before >= Duration::from_secs(2),
+        "Shard B closed only {before:?} before the close ended, at {closed:?}"
+    );
+    nodes.insert(n, open_again(Arc::new(RealFs), &configs[n], &network));
+    for i in 0..20 {
+        let got = runtime().block_on(until_ok(Duration::from_secs(60), || {
+            get(&nodes[n], "replicated", i)
+        }));
+        assert_eq!(got.0, StatusCode::OK, "pk-{i}: {}", got.1);
+    }
+    for identity in [a, b] {
+        let target = applied_and_held(&nodes[led(&nodes, identity)], identity).0;
+        until(Duration::from_secs(60), "caught up", || {
+            applied_and_held(&nodes[n], identity).0 >= target
+        });
+    }
+}
+
+/// The filesystem `inner`, where an Engine's group commit waits once it appended, before it
+/// syncs, while `held` is set, as a disk that does not answer holds it, and the entries queued
+/// behind it with it.
+struct CommitHeld {
+    inner: Arc<FaultFs>,
+    held: Arc<AtomicBool>,
+}
+
+impl Fs for CommitHeld {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.inner.create(path)
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.inner.open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.inner.open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        self.inner.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        self.inner.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        self.inner.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        self.inner.sync_dir(dir)
+    }
+    fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        while name == "commit.appended" && self.held.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.inner.crash_point(name)
+    }
+}
+
+/// thoth-ng-5eyq.68: a Data Replica's Engine stops answering, its writer held in a group commit
+/// and the entries committed after it queued behind, while the group acknowledges writes; its
+/// Node stops as planned, the close cut at its bound, and the Node's end cuts what is left (a
+/// power cut there). Back, the Replica catches up from its Replication WAL, and as the Primary
+/// Replica serves every write acknowledged before the stop. Fails with a reopen that takes its
+/// Replication WAL's entries as applied (INVARIANTS.md RS4).
+#[test]
+fn a_replicated_shard_whose_close_a_planned_stop_cut_short_holds_every_acknowledged_write_once_back(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let (fault, held) = (Arc::new(FaultFs::new(unsynced_fs())), Arc::default());
+    let fs: Arc<dyn Fs> = Arc::new(CommitHeld {
+        inner: Arc::clone(&fault),
+        held: Arc::clone(&held),
+    });
+    let mut nodes = cluster_on(&network, &configs, |i| match i {
+        2 => Arc::clone(&fs),
+        _ => Arc::new(RealFs),
+    });
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let identity = same(&nodes)
+        .collection(1, "replicated")
+        .unwrap()
+        .identity(0);
+    hand_to(&nodes, 0, identity);
+    let write = |i: u64| {
+        let put = || put(&nodes[0], "replicated", i, "");
+        let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+        assert_eq!(status, StatusCode::OK, "{written}");
+    };
+    (0..10).for_each(write);
+    let applied = applied_and_held(&nodes[0], identity).0;
+    until(Duration::from_secs(60), "Node 2 applied them", || {
+        applied_and_held(&nodes[2], identity).0 >= applied
+    });
+    held.store(true, Ordering::SeqCst);
+    (10..20).for_each(write);
+    let applied = applied_and_held(&nodes[0], identity).0;
+    until(
+        Duration::from_secs(60),
+        "Node 2's Replication WAL holds them",
+        || applied_and_held(&nodes[2], identity).1 >= applied,
+    );
+    let (behind, _) = applied_and_held(&nodes[2], identity);
+    assert!(
+        behind < applied,
+        "Node 2's Engine applied {behind:?} of {applied:?}"
+    );
+    let leaving = nodes.remove(2);
+    let (closed, _) = planned_stop_within(&network, leaving, || {
+        // The Node's end: the group commit held cuts the power as it goes on.
+        fault.arm_crash_point("commit.appended");
+        held.store(false, Ordering::SeqCst);
+    });
+    assert!(closed < CLOSE_BOUND, "{closed:?}");
+    until(Duration::from_secs(60), "the power cut", || fault.crashed());
+    nodes.insert(2, open_again(fault.recover(), &configs[2], &network));
+    until(Duration::from_secs(120), "caught up", || {
+        applied_and_held(&nodes[2], identity).0 >= applied
+    });
+    hand_to(&nodes, 2, identity);
+    for i in 0..20 {
+        // Asked again only while refused as unavailable: one not found is lost.
+        let start = Instant::now();
+        let got = loop {
+            let got = runtime().block_on(get(&nodes[2], "replicated", i));
+            let unavailable = got.0 == StatusCode::SERVICE_UNAVAILABLE;
+            if !unavailable || start.elapsed() > Duration::from_secs(60) {
+                break got;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(got.0, StatusCode::OK, "pk-{i}: {}", got.1);
+    }
+}
 
 /// Node `node`'s admin port.
 fn admin_of(node: &Node) -> Router {

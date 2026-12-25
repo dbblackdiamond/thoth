@@ -109,13 +109,13 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// A request unanswered this long after it was sent, its deadline and a loaded machine's margin
 /// past, is a violation.
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
-/// A planned stop's close. The product bounds it as a whole at 10 s, its hand-overs included
-/// (`coordinator::CLOSE_WITHIN`, thoth-ng-5eyq.68); this stays at what its bounds added up to
-/// before (the hand-overs' 6 s, each Replica's 30 s to let go of its Shard and 4 s), so a run
-/// fails only on a close that ignores the product's bound. A stop past it held something past
-/// that bound (thoth-ng-5eyq.57): [`held_open`] says which Replica, running or stopped, and its
-/// Shard's holders.
-const CLOSE_WITHIN: Duration = Duration::from_secs(40);
+/// A planned stop's close: the product cuts it at 10 s from its start, hand-overs included, for
+/// replicated Shards, the only ones here (`coordinator::CLOSE_WITHIN`, thoth-ng-5eyq.68), and a
+/// loaded machine's margin past it. A stop past it held something past that bound
+/// (thoth-ng-5eyq.57): [`held_open`] says which Replica, running or stopped, and its Shard's
+/// holders. What the close left still closing, the restart waits out (`Locked`,
+/// [`STOP_WITHIN`]).
+const CLOSE_WITHIN: Duration = Duration::from_secs(20);
 /// A Node's Coordinator let go of and dropped, once it is stopped, crashed or its power cut.
 const STOP_WITHIN: Duration = Duration::from_secs(60);
 /// A Node's start.

@@ -238,6 +238,11 @@ impl Server {
             .await
             .map_err(std::io::Error::other)?;
         // A stop that hangs past this line hangs in the runtime's end (thoth-ng-yyyx.96).
+        // shortcut: a runtime's end waits for its blocking tasks, this one's and the Replication
+        // groups', a Shard snapshot's import or an Engine apply held on its disk among them, so
+        // the exit waits for that disk, past Kubernetes' grace period if it stalls that long
+        // (killed then: a crash, which RS4 and RS7 recover from); lift it with an exit that
+        // leaves such tasks to the process's end (thoth-ng-5eyq.26)
         let seconds = at.elapsed().as_secs_f64();
         tracing::info!(seconds, "the Server closed its Shards");
         match coordinator.stopping() {

@@ -1438,6 +1438,9 @@ fn import_into(
     }
     files.all()?;
     import.finish(frames(&mut staged)).map_err(log)?;
+    // Past its last record read, the Replica's stop no longer refuses the import: should the
+    // Raft's install select the generation before its control channel closes, the Replica
+    // serves it from its next open, a whole generation its selection record names (RS7).
     let (at, clock) = (
         (placement.identity, generation),
         Arc::clone(&placement.clock),

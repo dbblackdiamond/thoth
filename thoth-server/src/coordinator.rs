@@ -73,9 +73,11 @@ pub const IN_MEMORY_NODES: [&str; 2] = ["coordinator", "node"];
 /// How often the reconcile thread looks at the Replicas building a definition not active for
 /// its Collection yet, to report it once built ([`Coordinator::follow`]).
 const REPORT_EVERY: Duration = Duration::from_millis(200);
-/// How long a planned stop's close waits at most ([`Coordinator::close`]): its hand-overs'
-/// bound (`groups::LEAVE_WITHIN` and a second, 6 s), then 4 s for its Replicas to stop and its
-/// replicated Shards to close (thoth-ng-5eyq.68).
+/// How long a planned stop's close waits at most for its replicated Shards, from its start
+/// ([`Coordinator::close`], thoth-ng-5eyq.68): their hand-overs (`groups::LEAVE_WITHIN` and a
+/// second at most, 6 s), then their Replicas' stops and their Shards' closes, each Shard's
+/// begun as soon as its own Replica let go of it. The Shards of one copy and the Moves' pin
+/// publishes are not counted: they end whole, as before.
 pub const CLOSE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Adds `amount` to a gauge for as long as it lives, so a call the deadline cancels gives it
@@ -498,6 +500,25 @@ fn put_host(hosts: &Mutex<HashMap<Uuid, Arc<CollectionHost>>>, id: Uuid, mut hos
             }
         }
         Some(Arc::new(host))
+    });
+}
+
+/// Drops `shard`, a replicated Shard's host, on a thread of its own, which sends its identity on
+/// `closed` once the drop returned: its Shard closed, its writer drained, unless another holder
+/// closes it later. A panic in the drop is logged, and sent all the same.
+fn close_alone(shard: Arc<ShardHost>, closed: std::sync::mpsc::Sender<ShardIdentity>) {
+    // shortcut: a thread for each replicated Shard a planned stop closes; lift it with close
+    // workers of a bounded number (thoth-ng-5eyq.26)
+    std::thread::spawn(move || {
+        let identity = shard.identity;
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(shard)));
+        if let Err(panic) = dropped {
+            let what = (panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            tracing::error!(shard = %identity.label(), what, "a replicated Shard's close panicked as its Node stopped");
+        }
+        let _ = closed.send(identity);
     });
 }
 
@@ -1292,43 +1313,67 @@ impl Coordinator {
 
     /// Drops every host, so each Shard's writer drains its queue. A call still in flight keeps
     /// its host until it ends; a Move's pin publish under way ends first, and no other starts
-    /// (`catch_up.rs`). A Shard of one copy drains whole, as ever. The replicated Shards' Replicas
-    /// stop, then the Shards close, each on a thread of its own, and the close waits for them
-    /// [`CLOSE_WITHIN`] at most from its start, its hand-overs included (thoth-ng-5eyq.68): what
-    /// still closes past it goes on alone, and a Shard cut short there by the process's end
-    /// reopens from its Replication WAL (INVARIANTS.md RS4). Blocking.
+    /// (`catch_up.rs`). What is bounded is the replicated Shards' part (thoth-ng-5eyq.68): their
+    /// hand-overs, their Replicas' stops and their Shards' closes are cut at [`CLOSE_WITHIN`]
+    /// from the close's start. Each replicated Shard closes on a thread of its own as soon as
+    /// its own Replica let go of it, so one held costs only itself; one still closing past the
+    /// bound goes on alone, and cut short there by the process's end it reopens from its
+    /// Replication WAL (INVARIANTS.md RS4). The Shards of one copy drain whole and the Moves'
+    /// pin publishes end, unbounded, as before. Blocking.
     pub fn close(&self) {
         let by = Instant::now() + CLOSE_WITHIN;
-        // Each replicated Shard's Replica holds its Shard too.
-        self.groups.stop_all(by);
-        let hosts = std::mem::take(&mut *lock(&self.hosts)).into_values();
-        let (replicated, local): (Vec<_>, Vec<_>) =
-            hosts.partition(|h| h.shards.iter().any(|s| s.replicated));
-        let shards: Vec<_> = (replicated.iter())
-            .flat_map(|h| h.shards.iter().cloned())
-            .collect();
-        // Held by `shards` too, so no Shard closes here.
-        drop(replicated);
-        let (tx, closed) = std::sync::mpsc::channel();
-        let mut closing: Vec<_> = shards.iter().map(|s| s.identity).collect();
-        for shard in shards {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let identity = shard.identity;
-                drop(shard);
-                let _ = tx.send(identity);
-            });
+        self.groups.hand_over_by(by);
+        // The replicated Shards' hosts, out of the hosts once the hand-overs ended: each Shard
+        // closes once its Replica, which holds it too, let go of it.
+        let replicated = || -> HashMap<_, _> {
+            let taken: Vec<_> = {
+                let mut hosts = lock(&self.hosts);
+                let ids: Vec<Uuid> = (hosts.iter())
+                    .filter(|(_, h)| h.shards.iter().any(|s| s.replicated))
+                    .map(|(id, _)| *id)
+                    .collect();
+                ids.iter().filter_map(|id| hosts.remove(id)).collect()
+            };
+            // Held by what this returns too, so no Shard closes here.
+            (taken.iter().flat_map(|h| h.shards.iter()))
+                .map(|s| (s.identity, Arc::clone(s)))
+                .collect()
+        };
+        let shards = replicated();
+        let mut closing: Vec<_> = shards.keys().copied().collect();
+        let (shards, (tx, closed)) = (Mutex::new(shards), std::sync::mpsc::channel());
+        let close = |identity| {
+            if let Some(shard) = lock(&shards).remove(&identity) {
+                close_alone(shard, tx.clone());
+            }
+        };
+        self.groups.stop_all(by, &close);
+        // Those whose Replica did not run here, then any host over a generation a Replica
+        // installed meanwhile.
+        closing.iter().for_each(|i| close(*i));
+        for (identity, shard) in replicated() {
+            closing.push(identity);
+            close_alone(shard, tx.clone());
         }
-        drop(local);
+        let local = std::mem::take(&mut *lock(&self.hosts));
+        let local = std::thread::spawn(move || drop(local));
         while !closing.is_empty() {
             let Ok(identity) = closed.recv_timeout(by.saturating_duration_since(Instant::now()))
             else {
                 let shards: Vec<_> = closing.iter().map(ShardIdentity::label).collect();
+                // shortcut: the thread of each Shard named goes on past the close, until its
+                // Shard closed or the process ends; lift it with close workers the process's
+                // end stops (thoth-ng-5eyq.26)
                 tracing::warn!(?shards, "replicated Shards here still close, their writers draining, past the planned stop's bound: it stops all the same, and each reopens from its Replication WAL");
                 break;
             };
-            closing.retain(|i| *i != identity);
+            if let Some(at) = closing.iter().position(|i| *i == identity) {
+                closing.swap_remove(at);
+            }
         }
+        local
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p));
         while !lock(&self.pins).is_empty() {
             std::thread::sleep(Duration::from_millis(1));
         }

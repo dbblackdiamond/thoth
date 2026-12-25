@@ -1793,7 +1793,8 @@ impl Groups {
     /// [`Self::stop`], by `by` if given, the planned stop's bound: past it, its Raft may still be
     /// stopping, or its start still opening, which then stops it, and its Shard still held, by
     /// an entry its Engine applies or a call in flight, which closes it once it ends; it stops
-    /// all the same. A Shard snapshot it imports gives up at its next record.
+    /// all the same. A Shard snapshot it imports gives up at its next record. Only its waits
+    /// are bounded: the removal of a transfer staged to it, before them, is not.
     fn stop_by(&self, identity: ShardIdentity, by: Option<Instant>) {
         // What a transfer to it staged is not taken again.
         let staged = lock(&self.incoming).remove(&identity);
@@ -1835,6 +1836,7 @@ impl Groups {
                 .join()
                 .unwrap_or_else(|p| std::panic::resume_unwind(p))
         });
+        // Never its Shard's last handle, which its host holds: no close runs here.
         drop(replica);
         let took = began.elapsed();
         if !stopped {
@@ -1873,13 +1875,10 @@ impl Groups {
         }
     }
 
-    /// Stops every Replica here ([`Self::stop`]) once the hand-overs of the planned stop
-    /// ([`Self::leave_all`]), begun now if not yet, ended: within [`LEAVE_WITHIN`] of their
-    /// start, past which each Replica stops all the same and its group elects. The Replicas stop
-    /// together, each on a thread of its own, so a planned stop waits on the slowest one's
-    /// storage, not on the sum of theirs (thoth-ng-5eyq.52), and none past `by`, the planned
-    /// stop's bound (thoth-ng-5eyq.68). Blocking.
-    pub fn stop_all(&self, by: Instant) {
+    /// Waits for the hand-overs of the planned stop ([`Self::leave_all`]), begun now if not yet,
+    /// to end: within [`LEAVE_WITHIN`] of their start, past which each Replica stops all the
+    /// same and its group elects, and by `by`, the planned stop's bound. Blocking.
+    pub fn hand_over_by(&self, by: Instant) {
         self.leave_all();
         let leaving = lock(&self.leaving).take();
         if let (Some(running), Some(leaving)) = (self.running.get(), leaving) {
@@ -1887,9 +1886,8 @@ impl Groups {
             // shortcut: the last Node of a full shutdown, no Data Replica left to answer, waits
             // out the hand-over bound, lifted once a shutdown of the whole cluster is known as
             // one and skips the hand-overs (thoth-ng-5eyq.26)
-            let bounded = async {
-                tokio::time::timeout(LEAVE_WITHIN + Duration::from_secs(1), leaving).await
-            };
+            let until = by.min(Instant::now() + LEAVE_WITHIN + Duration::from_secs(1));
+            let bounded = async { tokio::time::timeout_at(until.into(), leaving).await };
             // Waiting on a runtime may not happen on an async thread: on a thread of its own.
             let left = std::thread::scope(|s| s.spawn(|| running.runtime.block_on(bounded)).join());
             let left = left.ok().and_then(|l| l.ok()?.ok()).unwrap_or_default();
@@ -1902,10 +1900,22 @@ impl Groups {
             );
             let _ = self.handed_over.set((led, handed));
         }
+    }
+
+    /// Stops every Replica here ([`Self::stop`]), by `by`, the planned stop's bound, once its
+    /// hand-overs ended ([`Self::hand_over_by`]), then calls `stopped` with its Shard on the
+    /// same thread, so the Shard's close begins as soon as its own Replica let go of it, not
+    /// once the slowest did (thoth-ng-5eyq.68). The Replicas stop together, each on a thread of
+    /// its own, so a planned stop waits on the slowest one's storage, not on the sum of theirs
+    /// (thoth-ng-5eyq.52). Blocking.
+    pub fn stop_all(&self, by: Instant, stopped: &(dyn Fn(ShardIdentity) + Sync)) {
         let identities: Vec<_> = lock(&self.members).keys().copied().collect();
         std::thread::scope(|s| {
             for identity in identities {
-                s.spawn(move || self.stop_by(identity, Some(by)));
+                s.spawn(move || {
+                    self.stop_by(identity, Some(by));
+                    stopped(identity);
+                });
             }
         });
     }
@@ -1931,7 +1941,7 @@ impl Groups {
         failed && replica.halted().is_none()
     }
 
-    /// Once a planned stop's hand-overs ended ([`Self::stop_all`]): the Primary Replicas held
+    /// Once a planned stop's hand-overs ended ([`Self::hand_over_by`]): the Primary Replicas held
     /// here as they began, and those handed to another Data Replica. What tests read.
     #[doc(hidden)]
     pub fn handed_over(&self) -> Option<(usize, usize)> {
@@ -1988,7 +1998,7 @@ const LET_GO_WITHIN: Duration = Duration::from_secs(30);
 /// ([`leave`]): two heartbeat intervals, where a healthy hand-over takes a few round trips.
 const HAND_OVER_WITHIN: Duration = Duration::from_secs(2);
 
-/// How long a planned stop waits for its hand-overs in all ([`Groups::stop_all`]): one
+/// How long a planned stop waits for its hand-overs in all ([`Groups::hand_over_by`]): one
 /// Data Replica that does not answer, then the next.
 const LEAVE_WITHIN: Duration = Duration::from_secs(5);
 
