@@ -1995,12 +1995,20 @@ impl Drop for Groups {
 const LET_GO_WITHIN: Duration = Duration::from_secs(30);
 
 /// How long a planned stop waits for each Data Replica it hands a Primary Replica's role to
-/// ([`leave`]): two heartbeat intervals, where a healthy hand-over takes a few round trips.
-const HAND_OVER_WITHIN: Duration = Duration::from_secs(2);
+/// ([`leave`]). Taking the role is up to five Replication WAL syncs one after the other, each
+/// waited on by its Replica's Raft: the target's of its log through the Primary Replica's last
+/// entry and of its vote, a Data Replica's of its grant, the target's of its vote once
+/// granted, then this Replica's of that vote, when it hears the role taken; no Engine apply.
+/// On a loaded disk each waits for the flush under way and then its own, hundreds of ms: under
+/// 1 s on a quiet machine, up to 4.0 s seen on a 16-core Mac at load 10 to 15, where 2 s gave
+/// up 13 of 101 hand-overs (thoth-ng-5eyq.75).
+const HAND_OVER_WITHIN: Duration = Duration::from_secs(5);
 
 /// How long a planned stop waits for its hand-overs in all ([`Groups::hand_over_by`]): one
-/// Data Replica that does not answer, then the next.
-const LEAVE_WITHIN: Duration = Duration::from_secs(5);
+/// Data Replica that does not answer, then the next, each for [`HAND_OVER_WITHIN`]. With the
+/// second [`Groups::hand_over_by`] adds, 11 s of the close's 20 s (`coordinator::CLOSE_WITHIN`),
+/// so the Replicas' stops and the Shards' closes have 9 s at least.
+const LEAVE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Takes `replica`, of Shard `identity`, out of its group's elections, as its Node stops, and
 /// if it is the Primary Replica hands its role to another Data Replica, the most caught up

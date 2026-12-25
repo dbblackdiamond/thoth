@@ -145,8 +145,8 @@ pub struct ServerConfig {
     /// fails over in about 7.5 s, where 2 s takes about 15 s and 5 s about 37 s, past the
     /// Freshness bound; 5 s saves about 9 points of a core per 500 Shards on a Node
     /// (`docs/performance/replication-measures.md` section 9). Not scaled with it: a get's Read
-    /// barrier wait (2 s), a search's lease wait (1 s), a planned stop's hand-over waits (2 s
-    /// each, 5 s in all) and `search_probe_interval`. A new cluster's only: the Node that starts
+    /// barrier wait (2 s), a search's lease wait (1 s), a planned stop's hand-over waits (5 s
+    /// each, 10 s in all) and `search_probe_interval`. A new cluster's only: the Node that starts
     /// a cluster records it in the Catalog, whose value every Node's groups run with from then
     /// on (`Catalog::replication_heartbeat_ms`); read again only while the Catalog records none.
     #[serde(with = "humantime_serde")]

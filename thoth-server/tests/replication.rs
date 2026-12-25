@@ -1044,6 +1044,8 @@ struct HeldFs {
     waited: Mutex<Vec<PathBuf>>,
     /// The directory under which every sync fails, as a disk that fails.
     failing: Mutex<Option<PathBuf>>,
+    /// The directory under which every sync takes this long, as a loaded disk.
+    slow: Mutex<Option<(PathBuf, Duration)>>,
 }
 
 impl HeldFs {
@@ -1060,11 +1062,20 @@ impl HeldFs {
         *self.failing.lock().unwrap() = Some(dir);
     }
 
-    /// Waits while `path` is under the held directory; fails under the failing one.
+    fn slow(&self, dir: &Path, by: Duration) {
+        *self.slow.lock().unwrap() = Some((dir.to_owned(), by));
+    }
+
+    /// Waits while `path` is under the held directory, and its time under the slow one; fails
+    /// under the failing one.
     fn sync(&self, path: &Path) -> Result<(), FsError> {
         let under = |held: &Option<PathBuf>| held.as_ref().is_some_and(|d| path.starts_with(d));
         if under(&self.failing.lock().unwrap()) {
             return Err(FsError::Io(std::io::Error::other("the disk failed")));
+        }
+        let slow = self.slow.lock().unwrap().clone();
+        if let Some((_, by)) = slow.filter(|(dir, _)| path.starts_with(dir)) {
+            std::thread::sleep(by);
         }
         let mut held = self.held.lock().unwrap();
         if under(&held) {
@@ -3725,14 +3736,15 @@ fn a_planned_stop_whose_hand_over_no_data_replica_answers_stops_all_the_same_in_
         assert_eq!(put(&nodes[0], "replicated", 0, "").await.0, StatusCode::OK);
     });
     // The Primary Replica's Node is cut off from the others, then stopped as planned: no Data
-    // Replica answers its hand-over, each tried for 2 s, and it stops all the same.
+    // Replica answers its hand-over, each tried for 5 s, 10 s in all, and it stops all the
+    // same, its Replica's stop and a loaded machine's margin past that.
     let p = led(&nodes, identity);
     let cut_off = nodes.remove(p);
     for node in &nodes {
         network.partition(&cut_off.id().to_string(), &node.id().to_string());
     }
     let (closed, handed_over) = planned_stop(&network, cut_off);
-    assert!(closed < Duration::from_secs(10), "{closed:?}");
+    assert!(closed < Duration::from_secs(15), "{closed:?}");
     assert_eq!(handed_over, Some((1, 0)));
     network.heal();
     // The others elect and serve.
@@ -3743,6 +3755,68 @@ fn a_planned_stop_whose_hand_over_no_data_replica_answers_stops_all_the_same_in_
             StatusCode::OK
         );
     });
+}
+
+/// thoth-ng-5eyq.75: a planned stop hands its Primary Replica over to a Data Replica whose disk
+/// syncs slowly, as a loaded machine's does. Taking the role costs that Data Replica two syncs
+/// of its Replication WAL one after the other, its vote as it stands for the role and its vote
+/// once granted, each of which its Raft waits on: 1.25 s each here, 2.5 s in all, past the 2 s
+/// each Data Replica was given. Its Engine's syncs are as slow, and it is held at the group
+/// commit of an entry it has yet to apply, as an Engine stalled on its disk: nothing on the way
+/// waits on its applies. Fails with 2 s, the hand-over given up and the group left to elect.
+#[test]
+fn a_planned_stop_hands_the_primary_replica_over_to_a_data_replica_whose_disk_syncs_slowly() {
+    const SLOW: Duration = Duration::from_millis(1_250);
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let disks: Vec<Arc<HeldFs>> = (0..3).map(|_| Arc::default()).collect();
+    let fs = disks.clone();
+    let mut nodes = cluster_on(&network, &configs, move |i| {
+        Arc::new(Held(Arc::clone(&fs[i])))
+    });
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let identity = c.identity(0);
+    hand_to(&nodes, 0, identity);
+    let write = |i: u64| {
+        let (status, written) = runtime().block_on(put(&nodes[0], "replicated", i, ""));
+        assert_eq!(status, StatusCode::OK, "{written}");
+    };
+    (0..10).for_each(write);
+    // The other Data Replicas' disks slow down, and their Canonical logs stop syncing.
+    for k in 1..3 {
+        let shard = (dirs[k].path().join("collections"))
+            .join(c.id.to_string())
+            .join(format!("shard-{}", c.shards[0].shard_id));
+        assert!(shard.join("docs").is_dir(), "{shard:?}");
+        disks[k].slow(dirs[k].path(), SLOW);
+        disks[k].hold(shard.join("docs"));
+    }
+    write(10);
+    until(Duration::from_secs(60), "each Engine held", || {
+        (disks[1..].iter()).all(|d| !d.waited.lock().unwrap().is_empty())
+    });
+    // Each Data Replica holds every entry durably, as the Primary Replica heard: no sync of its
+    // Replication WAL is under way, so taking the role costs the two syncs alone.
+    until(Duration::from_secs(60), "every entry held", || {
+        let m = replica_on(&nodes[0], identity)
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .clone();
+        let mut matched = m.replication.unwrap_or_default().into_values();
+        matched.all(|l| l.map(|l| l.index) == m.last_log_index)
+    });
+    let (closed, handed_over) = planned_stop(&network, nodes.remove(0));
+    // Fast again, so the Nodes left close at once, the check passed or not.
+    for k in 1..3 {
+        disks[k].slow(dirs[k].path(), Duration::ZERO);
+        disks[k].release();
+    }
+    assert_eq!(handed_over, Some((1, 1)), "closed in {closed:?}");
 }
 
 /// The real filesystem, where an import into a Replica generation waits at its first directory

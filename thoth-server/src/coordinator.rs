@@ -75,11 +75,11 @@ pub const IN_MEMORY_NODES: [&str; 2] = ["coordinator", "node"];
 const REPORT_EVERY: Duration = Duration::from_millis(200);
 /// How long a planned stop's close waits at most for its replicated Shards, from its start
 /// ([`Coordinator::close`], thoth-ng-5eyq.68): their hand-overs (`groups::LEAVE_WITHIN` and a
-/// second at most, 6 s), then their Replicas' stops and their Shards' closes, each Shard's
-/// begun as soon as its own Replica let go of it, in the 14 s left at least. The Shards of one
-/// copy and the Moves' pin publishes are not counted: they end whole, as before. 20 s by the
-/// owner's decision of 2026-12-25, where it was 10 s: with Kubernetes' 5 s `preStop` hook and
-/// the 30 s request deadline, 55 s of the default 60 s grace period.
+/// second at most, 11 s, thoth-ng-5eyq.75), then their Replicas' stops and their Shards'
+/// closes, each Shard's begun as soon as its own Replica let go of it, in the 9 s left at
+/// least. The Shards of one copy and the Moves' pin publishes are not counted: they end whole,
+/// as before. 20 s by the owner's decision of 2026-12-25, where it was 10 s: with Kubernetes'
+/// 5 s `preStop` hook and the 30 s request deadline, 55 s of the default 60 s grace period.
 pub const CLOSE_WITHIN: Duration = Duration::from_secs(20);
 
 /// Adds `amount` to a gauge for as long as it lives, so a call the deadline cancels gives it
