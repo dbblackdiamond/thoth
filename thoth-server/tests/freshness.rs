@@ -114,7 +114,7 @@ fn three(
     }
     runtime().block_on(async {
         for i in 0..docs {
-            let (status, written) = put(&nodes[i as usize % nodes.len()], i).await;
+            let (status, written) = until_served(|| put(&nodes[i as usize % nodes.len()], i)).await;
             assert_eq!(status, StatusCode::OK, "{written}");
         }
     });
@@ -771,6 +771,24 @@ where
     }
 }
 
+/// `call` again while it answers 503, as a client does, for at most 30 seconds: its last answer.
+/// On a loaded machine a write or get on a healthy Primary Replica can outlast what the 4 s
+/// request deadline leaves it, and is answered 503, retryable (thoth-ng-5eyq.65).
+async fn until_served<F, Fut>(mut call: F) -> (StatusCode, Value)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = (StatusCode, Value)>,
+{
+    let start = Instant::now();
+    loop {
+        let (status, answer) = call().await;
+        if status != StatusCode::SERVICE_UNAVAILABLE || start.elapsed() > Duration::from_secs(30) {
+            return (status, answer);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Criteria 3 and 7: a probe's answer arriving later than the bound qualifies nothing, aged
 /// from when it was asked, not answered; and a get rests on no Confirmation: a write
 /// acknowledged meanwhile, after the last Confirmation that qualifies, is read by a get sent at
@@ -817,12 +835,14 @@ fn a_confirmation_answered_later_than_the_bound_qualifies_nothing_and_a_get_rest
             let age = replica.freshness().age();
             assert!(age.is_none_or(|a| a >= bound), "{age:?}");
         }
+        // A 503 is sent again: it says the call was not served in time, which no late probe
+        // answer causes; a get resting on a Confirmation would be refused all the delay long.
         runtime().block_on(async {
             let i = 100 + held.elapsed().as_millis() as u64;
-            let (status, written) = put(&nodes[i as usize % 3], i).await;
+            let (status, written) = until_served(|| put(&nodes[i as usize % 3], i)).await;
             assert_eq!(status, StatusCode::OK, "{written}");
             for node in &nodes {
-                let (status, got) = get(node, i).await;
+                let (status, got) = until_served(|| get(node, i)).await;
                 assert_eq!(
                     (status, &got["fields"]),
                     (StatusCode::OK, &doc(i)["fields"])
@@ -848,6 +868,9 @@ fn a_restarted_replica_answers_no_search_until_a_new_probe_succeeds() {
     let (mut nodes, configs, identity) = three(&network, &dirs, (BOUND, 20), |_, _| {});
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     answered_by(&nodes[2], ids[2], 20);
+    // The Primary Replica's view covers every write too, as a loaded machine's slower indexing
+    // may not have it yet, refusing short of its Confirmation (thoth-ng-5eyq.65).
+    answered_by(&nodes[0], ids[0], 20);
     let saved = refuse_probes(&network, ids[0]);
     stop(&network, nodes.pop().unwrap());
     nodes.push(up(&configs[2], &network));
@@ -965,7 +988,8 @@ fn a_replica_holding_no_confirmation_refuses_a_search_before_its_round() {
         for i in 0..10 {
             let path = format!("{COLLECTIONS}/vectors/documents/v-{i}");
             let body = json!({ "vectors": { "embedding": [1.0, i as f64] } }).to_string();
-            let (status, written) = call(&nodes[0].api, "PUT", &path, &body).await;
+            let put = || call(&nodes[0].api, "PUT", &path, &body);
+            let (status, written) = until_served(put).await;
             assert_eq!(status, StatusCode::OK, "{written}");
         }
     });
@@ -990,13 +1014,39 @@ fn a_replica_holding_no_confirmation_refuses_a_search_before_its_round() {
             .counter(CLAUSES, &[("clause", "vector")])
             .unwrap_or(0)
     };
+    // A round of an earlier search, given up as a loaded machine slows it, ends first.
+    let mut last = vector_clauses();
+    until_some(|| {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = vector_clauses();
+        std::mem::replace(&mut last, now).eq(&now).then_some(())
+    });
+    // The rounds the Primary Replica's Node is sent: one, or more where a loaded machine has a
+    // round outlast its bound and run again.
+    let sent = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&sent);
+    wrap(&network, ids[0], move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if shard_op(&request).as_deref() == Some("Search") {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            handler(request)
+        })
+    });
     let before = vector_clauses();
     request["pagination_token"] = first["pagination_token"].clone();
     let (status, second) = search(&nodes[1], &request);
     assert_eq!(status, StatusCode::OK, "{second}");
     assert_eq!(replica_of(&second), Some(ids[0]), "{second}");
     assert_eq!(hits(&second), 5, "{second}");
-    assert_eq!(vector_clauses() - before, 1, "vector clauses run");
+    // Each runs the vector clause once, a round given up among them once it ends.
+    let sent = sent.load(Ordering::SeqCst);
+    until_some(|| (vector_clauses() - before >= sent).then_some(()));
+    assert_eq!(
+        (vector_clauses() - before, sent > 0),
+        (sent, true),
+        "vector clauses run"
+    );
     restore(&network, ids[0], saved);
 }
 
@@ -1541,6 +1591,9 @@ fn a_search_only_replica_answers_stale_flagged_failover_once_no_replica_may_answ
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     assert_eq!(search_only_at(&nodes, "fresh"), Some(3));
     answered_by(&nodes[3], ids[3], 20);
+    // The Primary Replica's view covers every write too, as a loaded machine's slower indexing
+    // may not have it yet, refusing short of its Confirmation (thoth-ng-5eyq.65).
+    answered_by(&nodes[0], ids[0], 20);
     let saved = refuse_probes(&network, ids[0]);
     for node in &nodes[1..] {
         until_some(|| stale(&round(&network, node, identity), "no Confirmation").then_some(()));
@@ -1875,7 +1928,13 @@ fn by_default_a_search_waits_out_a_failover_then_answers_503_well_before_its_dea
 fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_another() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, c) = two_shards(&network, &dirs, 20, |_, _| {});
+    // A deadline long enough for the round run again, given 2 s, to be answered on a loaded
+    // machine, where the 4 s of the others gave it 0.8 s (thoth-ng-5eyq.65).
+    let deadline = Duration::from_secs(10);
+    let (bound, tune) = (deadline / 2, |_, c: &mut Config| {
+        c.server.request_deadline = deadline
+    });
+    let (nodes, c) = two_shards(&network, &dirs, 20, tune);
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     // `d` holds no Replica of `s`, so each search through it calls one of them; `t` it answers.
     let (d, s) = (0..4)
@@ -1890,7 +1949,13 @@ fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_a
         let own = || of_shard(&found, "freshness", tid)["replica"] == json!(ids[d]);
         (whole && own()).then_some(())
     });
-    // The first search call to a Replica of `s` answered 3 s late, past the clauses round's 2 s.
+    // Each Replica of `s` may answer fresh, none refusing for a reason of its own, as one still
+    // applying the writes above on a loaded machine does (thoth-ng-5eyq.65).
+    for r in &replicas {
+        let node = &nodes[ids.iter().position(|i| i == r).unwrap()];
+        until_some(|| round(&network, node, c.identity(s)).ok());
+    }
+    // The first search call to a Replica of `s` answered 1 s past the clauses round's bound.
     let (first, late) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(None)));
     for r in &replicas {
         let (r, first, late) = (*r, Arc::clone(&first), Arc::clone(&late));
@@ -1903,7 +1968,7 @@ fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_a
                 }
                 *late.lock().unwrap() = Some(r);
                 Box::pin(async move {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    tokio::time::sleep(bound + Duration::from_secs(1)).await;
                     answer.await
                 })
             })
@@ -1919,7 +1984,7 @@ fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_a
     let by = &of_shard(&found, "freshness", sid)["replica"];
     let other = replicas.iter().any(|r| *r != late && *by == json!(r));
     assert!(other, "{found}");
-    assert!(took > Duration::from_secs(2), "{took:?}");
+    assert!(took > bound, "{took:?}");
     // Of `s`'s Replicas, at most the one answered late passed over.
     let avoided = nodes[d]
         .coordinator

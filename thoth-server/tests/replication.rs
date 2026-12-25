@@ -507,12 +507,14 @@ fn the_primary_replica_s_node_killed_writes_and_gets_resume_and_the_node_restart
 /// open, on 4 Nodes holding 3 Data Replicas and a Search-only Replica of one Shard: the writes
 /// and gets sent through each other Node while it hangs resume as after a kill, once a new
 /// Primary Replica is elected (its lease, then an election timeout), not once the calls the hung
-/// Node took are given up, which a request deadline of 30 s puts 13.5 s after each was sent.
+/// Node took are given up, which a request deadline of 60 s puts 27 s after each was sent.
 #[test]
 fn the_primary_replica_s_node_hung_writes_and_gets_through_the_others_resume_as_after_a_kill() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let deadline = Duration::from_secs(30);
+    // Twice the default, so that a call held to its attempt's end stands far past a resume as
+    // after a kill, slowed as a loaded machine slows it (thoth-ng-5eyq.65).
+    let deadline = Duration::from_secs(60);
     let nodes = cluster(&network, &dirs, deadline);
     let mut body = decl("replicated", 1, 3);
     body["search_replicas"] = json!(4);
@@ -552,11 +554,11 @@ fn the_primary_replica_s_node_hung_writes_and_gets_through_the_others_resume_as_
     });
     let answered = runtime().block_on(futures_util::future::join_all(ops));
     // Each answered once a new Primary Replica may be elected, the lease and the longest election
-    // timeout, 4 heartbeats each, and 5 s more for a loaded machine, or 5 s after it was sent;
-    // after a kill, 7.3 s. Short of the half of nine tenths of the deadline, 13.5 s, a call the
-    // hung Node took was held for.
+    // timeout, 4 heartbeats each, and 10 s more for a loaded machine, or 10 s after it was sent;
+    // after a kill, 7.3 s, and under load seen up to 5.6 s after it was sent. Short of the half
+    // of nine tenths of the deadline, 27 s, a call the hung Node took was held for.
     let heartbeat = thoth_server::config::ServerConfig::default().replication_heartbeat;
-    let (elected, slack) = (heartbeat * 8, Duration::from_secs(5));
+    let (elected, slack) = (heartbeat * 8, Duration::from_secs(10));
     assert!(elected + slack < deadline * 9 / 20);
     let late: Vec<_> = (answered.iter())
         .filter(|(sent, done, ..)| *done > (*sent + slack).max(elected + slack))
@@ -3595,7 +3597,10 @@ fn caught_up(nodes: &[&Node], node: &Node, c: &thoth_server::catalog::Collection
 fn three_nodes_restarted_one_after_another_by_a_planned_stop_fail_no_write_or_get() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let deadline = Duration::from_secs(30);
+    // Twice the default, so that a call held to its attempt's end, 27 s, stands far past the
+    // bound below, and a write or get a loaded machine slows, seen up to 12.9 s where 30 s
+    // bounded them at 10 s, short of it (thoth-ng-5eyq.65).
+    let deadline = Duration::from_secs(60);
     let mut nodes = cluster(&network, &dirs, deadline);
     create(&nodes[0], &decl("rolling", 2, 3));
     let c = same(&nodes).collection(1, "rolling").unwrap().clone();

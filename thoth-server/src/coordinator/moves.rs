@@ -3343,8 +3343,10 @@ mod tests {
                 rt, a, b, c, pks, ..
             } = moving(&dirs, &network, fs, &tap, NEVER);
             let identity = c.identity(0);
-            // A, the Leader, restarts abandoning a Move that makes no progress for 2 s.
-            let stall = Duration::from_secs(2);
+            // A, the Leader, restarts abandoning a Move that makes no progress for 5 s: on a
+            // loaded machine B was seen to make none for 2.5 s before its copy began, and the
+            // Move, abandoned at 2 s, never reached its catch-up (thoth-ng-5eyq.65).
+            let stall = Duration::from_secs(5);
             stop(a);
             let a = open_as(Arc::new(RealFs), dirs[0].path(), &network, stall);
             eventually("A leads", || a.catalog.leader() == Some(a.node_id()));
