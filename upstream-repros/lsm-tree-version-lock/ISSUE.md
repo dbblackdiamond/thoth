@@ -1,4 +1,12 @@
+<!--
+Not part of the issue. Open it at https://github.com/fjall-rs/lsm-tree/issues/new
+- Title: the line below, without the "# ".
+- Body: everything after the "---" line, to the end of this file.
+-->
+
 # Reads and writes block while a flush or compaction syncs the version file under the version history write lock
+
+---
 
 **Versions:** lsm-tree 3.1.10, used by fjall 3.1.13 (the latest releases on crates.io). lsm-tree `main` (fd142c54) has the same code.
 
@@ -36,7 +44,18 @@ Every reader and writer of a tree waits as long as the slowest sync in a version
 
 In a database built on fjall 3.1.13, on macOS (APFS, so `sync_all` is `F_FULLFSYNC`) with other disk load on the same volume, writes to one tree stopped for 9-13 s. Stack samples of the process showed the lock holder was a flush worker in `register_tables` → `upgrade_version` → `persist_version` → `rewrite_atomic` → `persist_temp_file` → `rename(2)` in 1263 of 1292 samples. Meanwhile the blocked threads were in `SuperVersions::read` (from `get_internal_entry`, `active_memtable`, `sealed_memtable_count`, `current_version`) or `SuperVersions::write` (from `rotate_memtable`).
 
-On Linux (ext4 on NVMe) under heavy disk load, we have seen no stall over 1 s. Fsync is much cheaper there, but the lock is still held across every sync.
+On Linux (ext4 on NVMe) under heavy disk load, we have seen no stall over 1 s. Fsync is much cheaper there, but the lock is still held across every sync, and reads wait up to a few hundred milliseconds (see the reproduction below).
+
+## Where we see it
+
+We hit this in [Thoth](https://github.com/dbblackdiamond/thoth), a search and document database. Its storage engine keeps each shard's primary-key index, operation-id table (used to answer retried writes) and visibility state in fjall keyspaces ([`thoth-engine/src/log/engine.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/engine.rs#L545-L553)). Each shard has a single writer thread. For every batch it:
+
+- looks the batch's operation ids up ([`ops.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/ops.rs#L87-L101));
+- reads and writes those keyspaces;
+- after the batch, rotates the largest memtables to keep them within a memory budget and counts the sealed ones ([`engine.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/engine.rs#L612-L629)), and waits while too many are sealed ([`engine.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/engine.rs#L583-L605));
+- rotates its memtables once the shard has been quiet for a while ([`writer.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/writer.rs#L606-L613)).
+
+While one of those keyspaces installs a version, the writer waits on its version lock, so the shard accepts no writes until the install's syncs finish. In a replicated build we are working on, the same writer applies writes the replicas have already agreed on. A 9-13 s stall there held a replica back long enough that a planned hand-over of the primary role to it failed. We have removed the waits on our own locks around these calls; the version lock is the one left.
 
 ## Reproduction
 
@@ -73,7 +92,246 @@ Results on Linux 5.15 (Ubuntu 22.04), ext4 on LVM on an NVMe SSD, a 6-core deskt
 
 With the injected delay, the slowest read is the delay itself, or twice it when two installs come back to back (flush then compaction: 405 ms at 200 ms); with none, reads stay under 11 ms. Unpatched, a point read whose median is 4 µs waits up to 242 ms beside the 4-thread disk load (whose own fsyncs reach p99 128 ms, max 613 ms) and up to 432 ms beside 16 threads (fsync p99 183 ms, max 463 ms): one slow sync during a version install stops every reader for its length. Inserts show the same maxima (596 ms and 432 ms). On macOS, where each `sync_all` is `F_FULLFSYNC`, the same pattern reached seconds in the database described above.
 
-The full repro (`src/main.rs`, about 200 lines, and `run.sh`, which vendors and patches lsm-tree and runs all five cases) is <!-- FILL: link or attachment -->.
+The full repro is below: a `Cargo.toml` and one `src/main.rs`.
+
+<details>
+<summary>How to run it</summary>
+
+```sh
+cargo run --release                          # (b) no disk load
+DISK_LOAD_THREADS=4 cargo run --release      # (b) with disk load
+SECS=60 READERS=4 cargo run --release        # other settings: see the top of src/main.rs
+
+# (a) the injected delay: copy lsm-tree 3.1.10 next to Cargo.toml and apply the diff above
+cp -r ~/.cargo/registry/src/index.crates.io-*/lsm-tree-3.1.10 lsm-tree
+#   (apply the diff to lsm-tree/src/file.rs), then add to Cargo.toml:
+#   [patch.crates-io]
+#   lsm-tree = { path = "lsm-tree" }
+LSM_SLOW_SYNC_MS=200 cargo run --release
+```
+
+The database and the load files go in `target/repro-data` (set `DIR` to put them on another filesystem); it is removed before and after a run and stays under ~2 GB.
+
+</details>
+
+<details>
+<summary>Cargo.toml</summary>
+
+```toml
+[package]
+name = "lsm-tree-version-lock"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "repro"
+path = "src/main.rs"
+
+[dependencies]
+fjall = "=3.1.13" # resolves lsm-tree 3.1.10
+```
+
+</details>
+
+<details>
+<summary>src/main.rs</summary>
+
+```rust
+//! Point reads on a fjall keyspace while a writer keeps the tree flushing and
+//! compacting; prints each operation's latency distribution.
+//!
+//! Environment (all optional):
+//!   SECS (30)              measured run length
+//!   READERS (4)            reader threads, each doing a point read every ~0.5 ms
+//!   MEMTABLE_KIB (2048)    max memtable size: small, so flushes are frequent
+//!   WRITE_KIB_PER_MS (2)   writer pace, in 1 KiB values per millisecond
+//!   DISK_LOAD_THREADS (0)  threads rewriting a 256 KiB file atomically in a loop
+//!                          (write, fsync, rename, fsync dir), plus one thread
+//!                          streaming writes with an fsync every 64 MiB, beside the db
+//!   DIR (target/repro-data) where the db and the load files go (removed first and after)
+use fjall::{Database, KeyspaceCreateOptions};
+use std::{
+    env, fs,
+    io::{Seek, Write},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const KEYS: u64 = 5_000;
+
+type Samples = JoinHandle<Vec<Duration>>;
+
+fn var(name: &str, default: u64) -> u64 {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn main() -> fjall::Result<()> {
+    let secs = var("SECS", 30);
+    let readers = var("READERS", 4);
+    let memtable_kib = var("MEMTABLE_KIB", 2048);
+    let kib_per_ms = var("WRITE_KIB_PER_MS", 2).max(1);
+    let load_threads = var("DISK_LOAD_THREADS", 0);
+    let dir = PathBuf::from(env::var("DIR").unwrap_or_else(|_| "target/repro-data".into()));
+    println!(
+        "os={} secs={secs} readers={readers} memtable_kib={memtable_kib} \
+         write_kib_per_ms={kib_per_ms} disk_load_threads={load_threads} LSM_SLOW_SYNC_MS={}",
+        env::consts::OS,
+        env::var("LSM_SLOW_SYNC_MS").unwrap_or_else(|_| "-".into()),
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let db = Database::builder(dir.join("db")).open()?;
+    let ks = db.keyspace("data", || {
+        KeyspaceCreateOptions::default().max_memtable_size(memtable_kib << 10)
+    })?;
+    let value = vec![7u8; 1024];
+    for k in 0..KEYS {
+        ks.insert(k.to_be_bytes(), &value)?;
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let load_dir = dir.join("load");
+    fs::create_dir_all(&load_dir)?;
+    let rewrites: Vec<Samples> = (0..load_threads)
+        .map(|i| spawn_rewrite(load_dir.clone(), i, stop.clone()))
+        .collect();
+    let stream = (load_threads > 0).then(|| spawn_stream(load_dir.clone(), stop.clone()));
+
+    let reads: Vec<Samples> = (0..readers)
+        .map(|r| {
+            let (ks, stop) = (ks.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut x = r * 7919 + 1; // xorshift state, never 0
+                let mut lat = vec![];
+                while !stop.load(Relaxed) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let t = Instant::now();
+                    ks.get((x % KEYS).to_be_bytes()).expect("get");
+                    lat.push(t.elapsed());
+                    thread::sleep(Duration::from_micros(500));
+                }
+                lat
+            })
+        })
+        .collect();
+
+    let writes: Samples = {
+        let (ks, stop) = (ks.clone(), stop.clone());
+        thread::spawn(move || {
+            let mut lat = vec![];
+            let mut i = 0u64;
+            while !stop.load(Relaxed) {
+                let t = Instant::now();
+                ks.insert((i * 7 % KEYS).to_be_bytes(), &value)
+                    .expect("insert");
+                lat.push(t.elapsed());
+                i += 1;
+                if i.is_multiple_of(kib_per_ms) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            lat
+        })
+    };
+
+    thread::sleep(Duration::from_secs(secs));
+    stop.store(true, Relaxed);
+
+    report("get", join_all(reads));
+    report("insert (incl. fjall throttling)", writes.join().unwrap());
+    report("load fsync, 256 KiB rewrite", join_all(rewrites));
+    report("load fsync, 64 MiB stream", join_all(stream));
+
+    drop(ks);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn join_all(handles: impl IntoIterator<Item = Samples>) -> Vec<Duration> {
+    handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect()
+}
+
+fn report(name: &str, mut lat: Vec<Duration>) {
+    if lat.is_empty() {
+        return;
+    }
+    lat.sort();
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let q = |p: f64| ms(lat[((lat.len() - 1) as f64 * p) as usize]);
+    let over = |limit: u64| lat.iter().filter(|d| ms(**d) >= limit as f64).count();
+    println!(
+        "{name:<32} n={:<8} p50={:.3}ms p99={:.3}ms p99.9={:.3}ms max={:.1}ms >=100ms={} >=1s={}",
+        lat.len(),
+        q(0.5),
+        q(0.99),
+        q(0.999),
+        q(1.0),
+        over(100),
+        over(1000),
+    );
+}
+
+/// Rewrites a 256 KiB file atomically in a loop, timing each fsync.
+fn spawn_rewrite(dir: PathBuf, i: u64, stop: Arc<AtomicBool>) -> Samples {
+    thread::spawn(move || {
+        let blob = vec![1u8; 256 << 10];
+        let (tmp, dst) = (dir.join(format!("a{i}.tmp")), dir.join(format!("a{i}")));
+        let mut lat = vec![];
+        while !stop.load(Relaxed) {
+            let mut f = fs::File::create(&tmp).unwrap();
+            f.write_all(&blob).unwrap();
+            lat.push(timed(|| f.sync_all()));
+            fs::rename(&tmp, &dst).unwrap();
+            lat.push(timed(|| fs::File::open(&dir)?.sync_all()));
+        }
+        lat
+    })
+}
+
+/// Streams 4 MiB writes over a 1 GiB file, timing an fsync every 64 MiB.
+fn spawn_stream(dir: PathBuf, stop: Arc<AtomicBool>) -> Samples {
+    thread::spawn(move || {
+        let blob = vec![2u8; 4 << 20];
+        let mut f = fs::File::create(dir.join("stream")).unwrap();
+        let mut lat = vec![];
+        let mut written: u64 = 0;
+        while !stop.load(Relaxed) {
+            f.write_all(&blob).unwrap();
+            written += blob.len() as u64;
+            if written.is_multiple_of(64 << 20) {
+                lat.push(timed(|| f.sync_all()));
+            }
+            if written.is_multiple_of(1 << 30) {
+                f.rewind().unwrap();
+            }
+        }
+        lat
+    })
+}
+
+fn timed(op: impl FnOnce() -> std::io::Result<()>) -> Duration {
+    let t = Instant::now();
+    op().unwrap();
+    t.elapsed()
+}
+```
+
+</details>
 
 ## Possible fixes (suggestions)
 
