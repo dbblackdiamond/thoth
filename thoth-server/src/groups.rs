@@ -946,8 +946,16 @@ fn beating_at(
 }
 
 /// How long the Node `decide`s on its timing through the Catalog before it falls back on one
-/// it has committed.
-const DECIDE_WITHIN: Duration = Duration::from_secs(2);
+/// it has committed: past a Catalog election (1.5 to 3 s) with room, as the Catalog Leader's
+/// stop in a rolling restart calls one, where 2 s left a Node restarted under load on the
+/// widened timing (thoth-ng-5eyq.83). Its Replicas' opens wait for it, on the groups' runtime;
+/// no create, drop or alter does (thoth-ng-5eyq.79).
+///
+/// shortcut: a Node cut off from the Catalog past this falls back on the widened timing and
+/// keeps it until it restarts, as openraft fixes a group's timing at `Raft::new`; move it to the
+/// committed timing once that lands, restarting its groups, if a lowered heartbeat must take
+/// effect without a restart (thoth-ng-5eyq.83)
+const DECIDE_WITHIN: Duration = Duration::from_secs(10);
 
 /// The timing the Node `node`, whose own setting is `file` milliseconds, starts its groups
 /// with (replication design section 11). Its own setting where the Catalog (`snapshot`)
@@ -2745,6 +2753,36 @@ mod tests {
             None
         );
         assert!(stopped.elapsed() < Duration::from_secs(1));
+    }
+
+    /// thoth-ng-5eyq.83: a Node whose timing commits only after a Catalog election, 3 s, as the
+    /// Catalog Leader's stop in a rolling restart calls one, runs the timing committed, not its
+    /// committed one widened, which it fell back on at 2 s and kept until its next restart.
+    #[test]
+    fn a_timing_committed_after_a_catalog_election_is_the_one_run() {
+        // 1 s lowered to 100 ms, Node 3 restarted last: Node 1, restarted again, runs 100 ms alone.
+        let widened = Timing {
+            heartbeat_ms: 100,
+            election_ms: 1_000,
+        };
+        let catalog = rolled(100, widened);
+        lock(&catalog)
+            .heartbeats_in_use
+            .insert(Uuid::from_u128(3), Timing::of(100));
+        let elected = Instant::now() + Duration::from_secs(3);
+        let commit = |change, _| {
+            if Instant::now() < elected {
+                return Err(CatalogError::Unavailable("no Leader is known".into()));
+            }
+            let mut held = lock(&catalog);
+            let version = held.apply(change).map_err(CatalogError::Refused)?;
+            Ok(version)
+        };
+        let snapshot = || Some(Arc::new(lock(&catalog).clone()));
+        let node = Uuid::from_u128(1);
+        let decided = decide(node, 1_000, DECIDE_WITHIN, snapshot, commit, || false);
+        assert_eq!(decided, Some(Timing::of(100)));
+        assert_eq!(lock(&catalog).heartbeats_in_use[&node], Timing::of(100));
     }
 
     /// A step that keeps failing waits twice as long after each failure, up to [`RETRY_CAP`],
