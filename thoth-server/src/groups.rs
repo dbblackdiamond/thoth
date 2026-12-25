@@ -550,9 +550,8 @@ pub struct Groups {
     raft: Arc<openraft::Config>,
     /// This Node's `server.replication_heartbeat`.
     file: Duration,
-    /// The timing every group of this Node runs with, and the configuration it makes, set as
-    /// the first is needed, from the Catalog then ([`Self::config`]).
-    timed: OnceLock<(Timing, Arc<openraft::Config>)>,
+    /// The timing every group of this Node runs with, decided as the first opens ([`Timed`]).
+    timed: Arc<Timed>,
     /// The bytes a chunk of a Shard snapshot sent from here carries, at least:
     /// [`SNAPSHOT_CHUNK_BYTES`], or a test's.
     chunk_bytes: usize,
@@ -568,6 +567,15 @@ pub struct Groups {
     /// The probes served here in flight, by Shard and the number of the Replica asking
     /// ([`Probing`]).
     probing: Arc<Mutex<HashSet<(ShardIdentity, u64)>>>,
+}
+
+/// The timing every group of a Node runs with, and the configuration it makes, decided as the
+/// first opens, from the Catalog then ([`Groups::decision`]); and held while one Replica's open
+/// decides it, so the others take that decision rather than make their own.
+#[derive(Default)]
+struct Timed {
+    decided: OnceLock<(Timing, Arc<openraft::Config>)>,
+    deciding: Mutex<()>,
 }
 
 /// A Replica a search round refused ([`Groups::avoid`]): its Shard, its Node, and the vector field
@@ -950,7 +958,7 @@ const DECIDE_WITHIN: Duration = Duration::from_secs(2);
 /// `within`, as with no Catalog Leader, the Node runs its timing committed before widened by
 /// the one it proposed, which may still commit ([`Timing::hull`]): safe with whatever the
 /// others commit against either. One that committed none yet asks on: a group here waits for
-/// it.
+/// it. `None` once `overtaken`, as the start that asks is stopped: it decides nothing then.
 ///
 /// shortcut: a proposal that commits after the Node restarted, unseen by its Catalog then, is
 /// not reckoned with if that start falls back too; persist the proposals not known committed,
@@ -961,21 +969,25 @@ pub(crate) fn decide(
     within: Duration,
     snapshot: impl Fn() -> Option<Arc<Catalog>>,
     commit: impl Fn(Change, Duration) -> Result<u64, CatalogError>,
-) -> Timing {
+    overtaken: impl Fn() -> bool,
+) -> Option<Timing> {
     let mut until = Instant::now() + within;
     let mut refused = None;
     loop {
+        if overtaken() {
+            return None;
+        }
         let Some(catalog) = snapshot() else {
-            return Timing::of(file);
+            return Some(Timing::of(file));
         };
         let proposed = catalog.timing(node, file);
         let reports = catalog.at_least(Level::HEARTBEAT) && catalog.nodes.contains_key(&node);
         if catalog.replication_heartbeat_ms.is_none() || !reports {
-            return proposed;
+            return Some(proposed);
         }
         let own = catalog.heartbeats_in_use.get(&node).copied();
         if own == Some(proposed) {
-            return proposed;
+            return Some(proposed);
         }
         // Refused again as the Catalog stands: no race, so asking again changes nothing.
         let failed = refused == Some(proposed) || {
@@ -985,7 +997,7 @@ pub(crate) fn decide(
                 timing: proposed,
             };
             match commit(change, left.max(Duration::from_millis(100))) {
-                Ok(_) => return proposed,
+                Ok(_) => return Some(proposed),
                 Err(CatalogError::Refused(_)) => {
                     refused = Some(proposed);
                     continue;
@@ -995,7 +1007,7 @@ pub(crate) fn decide(
         };
         if failed {
             if let Some(own) = own {
-                return own.hull(proposed);
+                return Some(own.hull(proposed));
             }
             tracing::warn!("no Catalog Leader committed this Node's Replication groups' timing yet: its first group waits for it");
             (until, refused) = (Instant::now() + within, None);
@@ -1041,7 +1053,7 @@ impl Groups {
             incoming: Mutex::default(),
             raft: group::config(),
             file: ServerConfig::default().replication_heartbeat,
-            timed: OnceLock::new(),
+            timed: Arc::default(),
             chunk_bytes: SNAPSHOT_CHUNK_BYTES,
             routes: Mutex::default(),
             freshness: FreshnessRule::of(&ServerConfig::default()),
@@ -1084,29 +1096,46 @@ impl Groups {
         self
     }
 
-    /// The configuration every group of this Node runs with, [`beat`] at the timing [`decide`]
-    /// gives as the first starts, kept until the Node restarts, as openraft takes it at
-    /// `Raft::new`. Only a group's start decides it (a search's or a route's wait reads
-    /// [`Self::config`]).
+    /// Tests only: [`Self::decision`], made now. Blocking.
+    #[cfg(test)]
     pub(crate) fn decided(&self) -> Arc<openraft::Config> {
-        let (_, config) = self.timed.get_or_init(|| {
-            let file = self.file.as_millis() as u64;
-            let snapshot = || self.catalog.upgrade().map(|c| c.snapshot());
-            let commit = |change, within| match self.catalog.upgrade() {
+        (self.decision())(&|| false).expect("a decision nothing overtakes")
+    }
+
+    /// The configuration every group of this Node runs with, [`beat`] at the timing [`decide`]
+    /// gives as the first opens, kept until the Node restarts, as openraft takes it at
+    /// `Raft::new`: `None` once `overtaken`, the open's start stopped, deciding nothing then.
+    /// One decides at a time; the others take its decision. Only a Replica's open decides it,
+    /// on the groups' runtime, never the reconcile thread or under the Coordinator's `changes`,
+    /// as a Node that committed no timing waits for a Catalog Leader (thoth-ng-5eyq.79); a
+    /// search's or a route's wait reads [`Self::config`]. Blocking.
+    fn decision(
+        &self,
+    ) -> impl FnOnce(&dyn Fn() -> bool) -> Option<Arc<openraft::Config>> + Send + 'static {
+        let (node, file) = (self.node, self.file.as_millis() as u64);
+        let (catalog, raft) = (self.catalog.clone(), Arc::clone(&self.raft));
+        let timed = Arc::clone(&self.timed);
+        move |overtaken| {
+            let _one = lock(&timed.deciding);
+            if let Some((_, config)) = timed.decided.get() {
+                return Some(Arc::clone(config));
+            }
+            let snapshot = || catalog.upgrade().map(|c| c.snapshot());
+            let commit = |change, within| match catalog.upgrade() {
                 Some(store) => store.commit_within(change, within),
                 None => Err(CatalogError::Unavailable("the Node stops".into())),
             };
-            let timing = decide(self.node, file, DECIDE_WITHIN, snapshot, commit);
+            let timing = decide(node, file, DECIDE_WITHIN, snapshot, commit, overtaken)?;
             let set = snapshot().and_then(|c| c.replication_heartbeat_ms);
-            (timing, beating_at(&self.raft, set, file, timing))
-        });
-        Arc::clone(config)
+            let decided = (timing, beating_at(&raft, set, file, timing));
+            Some(Arc::clone(&timed.decided.get_or_init(|| decided).1))
+        }
     }
 
-    /// The configuration this Node's groups run with once one started ([`Self::decided`]);
+    /// The configuration this Node's groups run with once one started ([`Self::decision`]);
     /// before, the one [`Catalog::timing`] gives now, decided by nothing.
     pub(crate) fn config(&self) -> Arc<openraft::Config> {
-        if let Some((_, config)) = self.timed.get() {
+        if let Some((_, config)) = self.timed.decided.get() {
             return Arc::clone(config);
         }
         let catalog = self.catalog.upgrade().map(|c| c.snapshot());
@@ -1115,10 +1144,17 @@ impl Groups {
         beat(&self.raft, timing)
     }
 
-    /// The timing this Node's groups run with, once one started ([`Self::decided`]): a Node of
+    /// The timing this Node's groups run with, once one started ([`Self::decision`]): a Node of
     /// one-copy Collections only has none, so its Catalog changes as before.
     pub(crate) fn timing(&self) -> Option<Timing> {
-        self.timed.get().map(|(timing, _)| *timing)
+        self.timed.decided.get().map(|(timing, _)| *timing)
+    }
+
+    /// Whether a Replica here starts with no timing decided yet: [`Self::timing`] may come after
+    /// the reconcile that started it.
+    pub(crate) fn deciding(&self) -> bool {
+        let starting = |m: &Member| matches!(m, Member::Starting(..));
+        self.timing().is_none() && lock(&self.members).values().any(starting)
     }
 
     /// This Node's id, its Replicas' id in their groups.
@@ -1148,7 +1184,8 @@ impl Groups {
     /// `shard`, kept at `placement`, its Replication WAL in `wal`, in the group of the Data
     /// Replicas on `voters`, `published` called with each Replica generation it installs, unless
     /// it runs or is starting already. Returns at once: the Replica opens on the groups'
-    /// runtime, and the group is initialized there with `voters` if this Node is the one of them
+    /// runtime, its group's timing decided there first ([`Self::decision`]), and the group is
+    /// initialized there with `voters` if this Node is the one of them
     /// that [`initializes`] it and the Replica holds no group yet; a Search-only Replica never
     /// initializes one, and waits for its Primary Replica to add it ([`keep_membership`]). A
     /// Replica that does not open is logged and listed among the Shards not open, so its Node is
@@ -1201,7 +1238,8 @@ impl Groups {
             chunk_bytes: self.chunk_bytes,
         };
         let options = Options {
-            raft: self.decided(),
+            // Decided as it opens.
+            raft: Arc::clone(&self.raft),
             seed: seed(),
             budget: self.budget,
             op_id_retention: self.op_id_retention,
@@ -1218,13 +1256,14 @@ impl Groups {
         let rule = self.freshness.clone();
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
-        let kept = self.catalog.clone();
-        let open = async move {
+        let (kept, decision) = (self.catalog.clone(), self.decision());
+        let open = move |raft| async move {
             let opened = tokio::task::spawn_blocking(move || {
                 LogStore::open(fs, &wal, &syncer, SEGMENT_BYTES)
             });
             let wal = opened.await.map_err(|e| e.to_string())?;
             let wal = wal.map_err(|e| format!("its Replication WAL: {e}"))?;
+            let options = Options { raft, ..options };
             let replica = Replica::open(id, Some(shard), placement, wal, network, options).await;
             let replica = replica.map_err(|e| e.to_string())?;
             let raft = replica.raft();
@@ -1238,16 +1277,29 @@ impl Groups {
             Ok::<_, String>(replica)
         };
         running.runtime.spawn(async move {
-            // Held until its Replica runs, or, overtaken by a stop, has stopped.
-            let _one = gate.lock_owned().await;
-            let current = |members: &HashMap<ShardIdentity, Member>| {
+            let current = move |members: &HashMap<ShardIdentity, Member>| {
                 matches!(members.get(&identity), Some(Member::Starting(s, _)) if *s == start)
             };
+            // Its timing first, out of its gate, so a stop does not wait for the Catalog: it
+            // overtakes the decision, which decides nothing then.
+            let watched = Arc::clone(&members);
+            let overtaken = move || !current(&lock(&watched));
+            let decided = tokio::task::spawn_blocking(move || decision(&overtaken)).await;
+            let raft = match decided {
+                Ok(Some(raft)) => Ok(raft),
+                Ok(None) => return,
+                Err(e) => Err(format!("deciding its timing: {e}")),
+            };
+            // Held until its Replica runs, or, overtaken by a stop, has stopped.
+            let _one = gate.lock_owned().await;
             // Stopped before it opened: it does not.
             if !current(&lock(&members)) {
                 return;
             }
-            let opened = open.await;
+            let opened = match raft {
+                Ok(raft) => open(raft).await,
+                Err(why) => Err(why),
+            };
             let stopped = {
                 let mut members = lock(&members);
                 // Stopped while it opened, and perhaps started again since: it stops at once.
@@ -2514,7 +2566,15 @@ mod tests {
         // Below the level that lets it commit a timing, it runs what the Catalog gives.
         let started = |catalog: &Catalog| {
             let snapshot = || Some(Arc::new(catalog.clone()));
-            let timing = decide(node, 1_000, MOMENT, snapshot, |_, _| unreachable!());
+            let timing = decide(
+                node,
+                1_000,
+                MOMENT,
+                snapshot,
+                |_, _| unreachable!(),
+                || false,
+            );
+            let timing = timing.unwrap();
             let set = catalog.replication_heartbeat_ms;
             (timing, beating_at(&group::config(), set, 1_000, timing))
         };
@@ -2567,7 +2627,15 @@ mod tests {
             *held = next;
             Ok(version)
         };
-        decide(Uuid::from_u128(node), 1_000, MOMENT, snapshot, commit)
+        decide(
+            Uuid::from_u128(node),
+            1_000,
+            MOMENT,
+            snapshot,
+            commit,
+            || false,
+        )
+        .unwrap()
     }
 
     /// Finding 1 of the review: a Node runs the timing it proposed only once the Catalog
@@ -2620,12 +2688,22 @@ mod tests {
             election_ms: 5_000,
         };
         let snapshot = || Some(Arc::clone(&held));
-        assert_eq!(decide(node, 1_000, MOMENT, snapshot, unanswered), widened);
+        assert_eq!(
+            decide(node, 1_000, MOMENT, snapshot, unanswered, || false),
+            Some(widened)
+        );
         let refusing = |_, _| Err(CatalogError::Refused("no".into()));
         let at_once = Instant::now();
         assert_eq!(
-            decide(node, 1_000, Duration::from_secs(60), snapshot, refusing),
-            widened
+            decide(
+                node,
+                1_000,
+                Duration::from_secs(60),
+                snapshot,
+                refusing,
+                || false
+            ),
+            Some(widened)
         );
         assert!(at_once.elapsed() < Duration::from_secs(5));
         // None committed: it asks on until one commits it.
@@ -2637,9 +2715,36 @@ mod tests {
             _ => Ok(11),
         };
         let none = Arc::new(none);
-        let timing = decide(node, 1_000, MOMENT, || Some(Arc::clone(&none)), later);
-        assert_eq!(timing, widened, "the pair, as the others run 1 s");
+        let timing = decide(
+            node,
+            1_000,
+            MOMENT,
+            || Some(Arc::clone(&none)),
+            later,
+            || false,
+        );
+        assert_eq!(timing, Some(widened), "the pair, as the others run 1 s");
         assert_eq!(asked.load(Ordering::Relaxed), 6);
+    }
+
+    /// thoth-ng-5eyq.79: a Node that committed no timing, asking on while no Catalog Leader
+    /// answers, decides nothing once the start that asks is stopped, whatever its window.
+    #[test]
+    fn a_node_that_committed_no_timing_decides_nothing_once_its_start_is_stopped() {
+        let node = Uuid::from_u128(1);
+        let mut none = lock(&rolled(1_000, Timing::of(1_000))).clone();
+        none.heartbeats_in_use.remove(&node);
+        let none = Arc::new(none);
+        let unanswered = |_, _| Err(CatalogError::Unavailable("no Leader is known".into()));
+        let stopped = Instant::now() + Duration::from_millis(300);
+        let overtaken = || Instant::now() >= stopped;
+        let snapshot = || Some(Arc::clone(&none));
+        let within = Duration::from_secs(60);
+        assert_eq!(
+            decide(node, 1_000, within, snapshot, unanswered, overtaken),
+            None
+        );
+        assert!(stopped.elapsed() < Duration::from_secs(1));
     }
 
     /// A step that keeps failing waits twice as long after each failure, up to [`RETRY_CAP`],

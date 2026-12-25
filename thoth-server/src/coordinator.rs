@@ -429,17 +429,22 @@ pub struct Coordinator {
     /// at its catch-up) never meet a reconcile; a change is reconciled here before it is
     /// answered; a drop's task is claimed only once no reconcile that read the Collection active
     /// is opening its Shards; and no create runs while a join or a recovery replaces the
-    /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's,
-    /// a Node's first group's timing (`groups::decide`) and the field dictionary of a Collection
-    /// of before, asked until it commits (`local_dictionary`); the reconcile's reports commit out of
-    /// it, each made from a Catalog this Node reconciled to ([`Coordinator::report_placed`],
-    /// thoth-ng-5eyq.69). So no alter answered is lost to another made here, but one answered
+    /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's;
+    /// the reconcile's reports commit out of it, each made from a Catalog this Node reconciled to
+    /// ([`Coordinator::report_placed`], thoth-ng-5eyq.69), and so does the field dictionary of a
+    /// Collection of before ([`Coordinator::record_dictionaries`]); a Node's first group's timing
+    /// is decided as its Replica opens, on the groups' runtime (`groups::decide`,
+    /// thoth-ng-5eyq.79). So no alter answered is lost to another made here, but one answered
     /// 503 whose commit lands late may be: the alter after it is checked against the Catalog
     /// without it, and carries the Collection's whole fields as they stood there.
     changes: Mutex<()>,
     /// The `dropping` Collections whose drop task started on this Node since its start: each
     /// runs once per start ([`Coordinator::drops`]).
     drops: Mutex<BTreeSet<Uuid>>,
+    /// By Collection of before whose Replicas here wait for the Catalog to record its field
+    /// dictionary, the names of its local copy, to record out of `changes`
+    /// ([`Coordinator::record_dictionaries`]).
+    dictionaries: Mutex<BTreeMap<Uuid, Vec<String>>>,
     /// The Shards whose Search-only Replica here is rebuilt or reclaimed by a thread of its own
     /// ([`Coordinator::search_only_upkeep`]).
     search_only: Mutex<HashSet<ShardIdentity>>,
@@ -789,6 +794,7 @@ impl Coordinator {
             not_open,
             changes: Mutex::default(),
             drops: Mutex::default(),
+            dictionaries: Mutex::default(),
             search_only: Mutex::default(),
             search_only_wake: Mutex::default(),
             codebooks: Mutex::default(),
@@ -973,15 +979,16 @@ impl Coordinator {
 
     /// Makes this Node's reports to the Catalog while every Shard here is open, from the Catalog
     /// it applied once it reconciled to it: the definitions its Replicas hold Active
-    /// ([`Coordinator::report`]) and its groups' timing ([`Coordinator::report_timing`]). Out of
-    /// `changes`: a report's commit waits up to the Catalog's 30 s, the last of it for this Node
-    /// to apply the entry, which a Node held behind its Catalog Leader waits for, and a change
-    /// sent through this Node must not wait behind it (thoth-ng-5eyq.69). None from a Catalog
-    /// newer than the one reconciled, which may place here a Replica not open yet, as a Move's
-    /// destination: the Catalog does not check that every Replica here holds a definition Active,
-    /// which a report built from the Replicas open would then claim; the reconcile of that
-    /// Catalog reports. Whether to report again: a definition here is still building, or a
-    /// report did not commit.
+    /// ([`Coordinator::report`]), its groups' timing ([`Coordinator::report_timing`]) and the
+    /// field dictionaries of its Collections of before ([`Coordinator::record_dictionaries`]).
+    /// Out of `changes`: a report's commit waits up to the Catalog's 30 s, the last of it for
+    /// this Node to apply the entry, which a Node held behind its Catalog Leader waits for, and a
+    /// change sent through this Node must not wait behind it (thoth-ng-5eyq.69). None from a
+    /// Catalog newer than the one reconciled, which may place here a Replica not open yet, as a
+    /// Move's destination: the Catalog does not check that every Replica here holds a definition
+    /// Active, which a report built from the Replicas open would then claim; the reconcile of
+    /// that Catalog reports. Whether to report again: a definition here is still building, a
+    /// timing is still being decided, or a report did not commit.
     ///
     /// shortcut: the reconcile thread waits for each report's commit, up to the Catalog's 30 s,
     /// before it reconciles what applied meanwhile; lift it with reports made on a thread of
@@ -991,7 +998,7 @@ impl Coordinator {
         if !lock(&self.not_open).is_empty() || catalog.version > self.catalog.reconciled() {
             return false;
         }
-        self.report(&catalog) | self.report_timing()
+        self.report(&catalog) | self.report_timing() | self.record_dictionaries()
     }
 
     /// [`Coordinator::reconcile_placed`] under `changes`, then [`Coordinator::report_placed`] out
@@ -1072,14 +1079,16 @@ impl Coordinator {
     /// Catalog records another ([`Change::HeartbeatInUse`]): a Node commits it before its first
     /// group starts (`groups::decide`), so only one that fell back on a timing widened from its
     /// committed one, or started its groups below [`Level::HEARTBEAT`], has one to report.
-    /// Whether its report did not reach a Catalog Leader: it is to be made again. One refused
-    /// is not: it would be again. The Catalog is read after the timing, so it holds the timing
-    /// `groups::decide` committed for it: that one is not made again (thoth-ng-5eyq.71).
+    /// Whether its report did not reach a Catalog Leader, or its first group's open still
+    /// decides its timing, after the reconcile that started it (thoth-ng-5eyq.79): it is to be
+    /// looked at again. One refused is not: it would be again. The Catalog is read after the
+    /// timing, so it holds the timing `groups::decide` committed for it: that one is not made
+    /// again (thoth-ng-5eyq.71).
     fn report_timing(&self) -> bool {
         let (node, timing) = (self.catalog.id(), self.groups.timing());
         let catalog = self.catalog.snapshot();
         let Some(timing) = timing.filter(|_| catalog.at_least(Level::HEARTBEAT)) else {
-            return false;
+            return self.groups.deciding();
         };
         if catalog.heartbeats_in_use.get(&node) == Some(&timing) {
             return false;
@@ -1538,9 +1547,9 @@ impl Coordinator {
         }
         let collections = self.server.data_dir.join("collections");
         let dir = collections.join(c.id.to_string());
-        // Only the Node holding the local copy records a Collection of before's (J5); a Node
-        // that does not opens its Replicas once the Catalog holds it, which changes the
-        // Collection.
+        // Only the Node holding the local copy records a Collection of before's (J5), out of
+        // `changes` ([`Coordinator::record_dictionaries`]); every Node opens its Replicas once the
+        // Catalog holds it, which changes the Collection.
         let held = || (self.fs.list(&collections).unwrap_or_default()).contains(&c.id.to_string());
         if c.field_ids.is_none() && catalog.nodes.len() > 1 && !held() {
             tracing::info!(collection = %c.name, collection_id = %c.id, "the Collection's Replicas here wait for the Node holding its field dictionary to record it");
@@ -1557,6 +1566,11 @@ impl Coordinator {
             .map(Arc::new)
             .map_err(|e| format!("field dictionary: {e}")),
         };
+        if let (None, Ok(local)) = (&c.field_ids, &fields) {
+            lock(&self.dictionaries).insert(c.id, local.names());
+            tracing::info!(collection = %c.name, collection_id = %c.id, "the Collection's Replicas here wait for the Catalog to record its field dictionary");
+            return;
+        }
         let fields =
             fields.and_then(|fields| (self.local_dictionary(c, &fields)).map(|ids| (fields, ids)));
         let mut shards = hosted.map(|h| h.shards.clone()).unwrap_or_default();
@@ -1693,52 +1707,49 @@ impl Coordinator {
 
     /// Writes the local copy of `c`'s field dictionary from the catalog's and returns the ids of
     /// the declared fields. The copy assigns no id. A Collection created before the catalog held
-    /// field dictionaries first records the copy's names there: until that commit the copy is
-    /// their only record and is left as it is, so a cut on either side of it is finished by the
-    /// reconcile at the next start. Its Shards open only once that commit is applied here, so it
-    /// is asked again while no Catalog Leader commits it in time, as at a cluster's start, until
-    /// the Node stops, rather than leaving them not open until a restart (thoth-ng-5eyq.69).
-    ///
-    /// shortcut: on the open path this waits on a Catalog majority under `changes` with no
-    /// bound, for a Collection of before only; lift it with the timing decision's
-    /// (thoth-ng-5eyq.79)
+    /// field dictionaries first records the copy's names there ([`Coordinator::record_dictionaries`]):
+    /// until that commit the copy is their only record and is left as it is, so a cut on either
+    /// side of it is finished by the reconcile at the next start.
     fn local_dictionary(
         &self,
         c: &Collection,
         local: &FieldDictionaryStore,
     ) -> Result<Vec<u16>, String> {
-        let recorded;
-        let c = match c.field_ids {
-            Some(_) => c,
-            None => {
-                let names = local.names();
-                let failed = |e: ApiError| format!("recording the field dictionary: {e:?}");
-                recorded = loop {
-                    // A commit that was late may have landed since.
-                    let applied = self.applied_collection(c.id).map_err(failed)?;
-                    if applied.field_ids.is_some() {
-                        break applied;
-                    }
-                    let names = names.clone();
-                    match self
-                        .catalog
-                        .commit(Change::FieldDictionary { id: c.id, names })
-                    {
-                        Err(CatalogError::Unavailable(e)) if self.stopping().is_none() => {
-                            tracing::warn!(collection = %c.name, collection_id = %c.id, error = e, "the catalog does not record the Collection's field dictionary yet: asked again");
-                            std::thread::sleep(Duration::from_secs(1));
-                        }
-                        committed => {
-                            committed.map_err(catalog_error).map_err(failed)?;
-                        }
-                    }
-                };
-                tracing::info!(collection = %c.name, collection_id = %c.id, version = recorded.version, "the catalog records the Collection's field dictionary");
-                &recorded
-            }
-        };
+        // A Collection of before's copy, its only record, is left as it is.
+        let ids = c
+            .declared_ids()
+            .ok_or("the catalog gives a declared field no id")?;
         (local.extend(&c.field_names())).map_err(|e| format!("field dictionary: {e}"))?;
-        (c.declared_ids()).ok_or_else(|| "the catalog gives a declared field no id".into())
+        Ok(ids)
+    }
+
+    /// Records in the Catalog the field dictionary of each Collection of before whose Replicas
+    /// here wait for it, as this Node's local copy names it ([`Coordinator::open_placed`],
+    /// [`Change::FieldDictionary`]): its Replicas open at the reconcile of that change. Out of
+    /// `changes`, as a report is, so no change sent through this Node waits for a Catalog Leader
+    /// behind it (thoth-ng-5eyq.79). Whether one did not reach a Catalog Leader: it is asked
+    /// again. One refused, as the Collection was dropped or its dictionary recorded meanwhile,
+    /// is not.
+    fn record_dictionaries(&self) -> bool {
+        let waiting: Vec<_> = lock(&self.dictionaries).clone().into_iter().collect();
+        let mut again = false;
+        for (id, names) in waiting {
+            match self.catalog.commit(Change::FieldDictionary { id, names }) {
+                Err(CatalogError::Unavailable(e)) => {
+                    tracing::warn!(collection_id = %id, error = e, "the catalog does not record the Collection's field dictionary yet: asked again");
+                    again = true;
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(collection_id = %id, error = %e, "the Collection's field dictionary is not recorded")
+                }
+                Ok(version) => {
+                    tracing::info!(collection_id = %id, version, "the catalog records the Collection's field dictionary")
+                }
+            }
+            lock(&self.dictionaries).remove(&id);
+        }
+        again
     }
 
     /// Commits a Catalog change; returns the version it made.
