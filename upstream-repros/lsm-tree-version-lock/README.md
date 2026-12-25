@@ -61,7 +61,32 @@ The patch `run.sh` applies to lsm-tree 3.1.10:
 
 ## Results
 
-<!-- FILL from the Linux run: machine, OS / kernel, filesystem, device, rustc; then OUT_DIR/summary.txt. -->
+Linux 5.15 (Ubuntu 22.04), ext4 on LVM on an NVMe SSD, a 6-core desktop CPU, rustc 1.99.1, 2026-12-25 (`./run.sh OUT`, plus one (b) run at `DISK_LOAD_THREADS=16`):
+
+```
+== a-delay-0
+get                              n=188875   p50=0.004ms p99=0.022ms p99.9=0.184ms max=11.0ms >=100ms=0 >=1s=0
+insert (incl. fjall throttling)  n=52404    p50=0.006ms p99=0.027ms p99.9=0.779ms max=10.6ms >=100ms=0 >=1s=0
+== a-delay-200
+get                              n=152490   p50=0.004ms p99=0.028ms p99.9=0.188ms max=405.2ms >=100ms=115 >=1s=0
+insert (incl. fjall throttling)  n=42278    p50=0.006ms p99=0.029ms p99.9=0.744ms max=404.7ms >=100ms=28 >=1s=0
+== a-delay-1000
+get                              n=88118    p50=0.004ms p99=0.030ms p99.9=0.161ms max=1011.4ms >=100ms=64 >=1s=64
+insert (incl. fjall throttling)  n=24466    p50=0.006ms p99=0.030ms p99.9=0.716ms max=1011.2ms >=100ms=16 >=1s=16
+== b-no-load
+get                              n=378715   p50=0.004ms p99=0.023ms p99.9=0.191ms max=6.4ms >=100ms=0 >=1s=0
+insert (incl. fjall throttling)  n=104980   p50=0.006ms p99=0.027ms p99.9=0.734ms max=6.2ms >=100ms=0 >=1s=0
+== b-disk-load (4 threads)
+get                              n=377963   p50=0.005ms p99=0.028ms p99.9=0.065ms max=241.7ms >=100ms=28 >=1s=0
+insert (incl. fjall throttling)  n=65300    p50=0.006ms p99=0.063ms p99.9=78.169ms max=595.8ms >=100ms=28 >=1s=0
+load fsync, 256 KiB rewrite      n=18732    p50=1.403ms p99=128.199ms p99.9=230.580ms max=613.4ms >=100ms=328 >=1s=0
+load fsync, 64 MiB stream        n=599      p50=76.335ms p99=238.882ms p99.9=581.634ms max=613.8ms >=100ms=110 >=1s=0
+== b-disk-load-16
+get                              n=362217   p50=0.004ms p99=0.034ms p99.9=0.069ms max=432.3ms >=100ms=96 >=1s=0
+insert (incl. fjall throttling)  n=61020    p50=0.006ms p99=0.065ms p99.9=91.244ms max=431.7ms >=100ms=53 >=1s=0
+load fsync, 256 KiB rewrite      n=34148    p50=5.164ms p99=182.708ms p99.9=293.730ms max=463.5ms >=100ms=1458 >=1s=0
+load fsync, 64 MiB stream        n=545      p50=79.302ms p99=248.002ms p99.9=300.329ms max=463.1ms >=100ms=117 >=1s=0
+```
 
 A smoke run on macOS 27.2 (Apple silicon, APFS) only confirmed that both builds work. It used `SECS_A=8 SECS_B=5` on a machine busy with other work, so these are not results:
 

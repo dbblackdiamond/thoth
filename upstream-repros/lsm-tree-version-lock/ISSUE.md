@@ -60,17 +60,18 @@ The repro is a standalone binary that depends only on fjall 3.1.13. Four reader 
 
 (b) Unpatched, with and without a disk-load generator on the same filesystem. The generator runs 4 threads that rewrite a 256 KiB file atomically (write, fsync, rename, fsync dir) and 1 thread that streams writes with an fsync every 64 MiB.
 
-Results on <!-- FILL: machine, OS / kernel, filesystem, device; rustc -->, 4 readers:
+Results on Linux 5.15 (Ubuntu 22.04), ext4 on LVM on an NVMe SSD, a 6-core desktop CPU, rustc 1.99.1; 4 readers, `get` latency, (a) 30 s and (b) 60 s a run:
 
 | run | reads | p50 | p99 | p99.9 | max | reads ≥ 100 ms | reads ≥ 1 s |
 |---|---|---|---|---|---|---|---|
-| (a) delay 0 | <!-- FILL --> | | | | | | |
-| (a) delay 200 ms | <!-- FILL --> | | | | | | |
-| (a) delay 1 s | <!-- FILL --> | | | | | | |
-| (b) no disk load | <!-- FILL --> | | | | | | |
-| (b) disk load | <!-- FILL --> | | | | | | |
+| (a) delay 0 | 188,875 | 0.004 ms | 0.022 ms | 0.184 ms | 11.0 ms | 0 | 0 |
+| (a) delay 200 ms | 152,490 | 0.004 ms | 0.028 ms | 0.188 ms | 405.2 ms | 115 | 0 |
+| (a) delay 1 s | 88,118 | 0.004 ms | 0.030 ms | 0.161 ms | 1,011.4 ms | 64 | 64 |
+| (b) no disk load | 378,715 | 0.004 ms | 0.023 ms | 0.191 ms | 6.4 ms | 0 | 0 |
+| (b) disk load, 4 threads | 377,963 | 0.005 ms | 0.028 ms | 0.065 ms | 241.7 ms | 28 | 0 |
+| (b) disk load, 16 threads | 362,217 | 0.004 ms | 0.034 ms | 0.069 ms | 432.3 ms | 96 | 0 |
 
-<!-- FILL: one sentence, e.g. "With the injected delay, the slowest read is the delay plus the real syncs, or a multiple of it when installs come back to back (flush then compaction); with none, reads stay under N ms." and the load's own fsync p99/max from run (b). -->
+With the injected delay, the slowest read is the delay itself, or twice it when two installs come back to back (flush then compaction: 405 ms at 200 ms); with none, reads stay under 11 ms. Unpatched, a point read whose median is 4 µs waits up to 242 ms beside the 4-thread disk load (whose own fsyncs reach p99 128 ms, max 613 ms) and up to 432 ms beside 16 threads (fsync p99 183 ms, max 463 ms): one slow sync during a version install stops every reader for its length. Inserts show the same maxima (596 ms and 432 ms). On macOS, where each `sync_all` is `F_FULLFSYNC`, the same pattern reached seconds in the database described above.
 
 The full repro (`src/main.rs`, about 200 lines, and `run.sh`, which vendors and patches lsm-tree and runs all five cases) is <!-- FILL: link or attachment -->.
 
