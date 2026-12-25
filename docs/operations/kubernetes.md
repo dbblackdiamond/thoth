@@ -59,8 +59,11 @@ So the thoth container has a `preStop` hook, `sleep 5`, and the Server gets SIGT
 it: it keeps taking requests for those 5 seconds, by which time the endpoints have dropped the
 pod, then stops as before. The 5 seconds count in `terminationGracePeriodSeconds` (60): the hook,
 then up to `server.request_deadline` (30 s) of requests in flight, then the Shards' close: a
-replicated Collection's take 10 s at most, hand-overs included, and a Shard of one copy drains
-its writes in flight whole.
+replicated Collection's hand-overs, Replica stops and Shard closes are cut at 10 s from the
+close's start, while a Shard of one copy drains its writes in flight whole, with no bound. Past
+the close the process still waits for any Shard snapshot import or Engine apply held on its disk
+(a shortcut, `thoth-ng-5eyq.26`): a disk stalled past the grace period gets the pod killed, which
+the Node recovers from at its next start as from a crash.
 
 - **A rollout takes 5 seconds longer per pod**: 32 seconds for the `cluster/` overlay's three
   pods on kind, against 18 without the hook.

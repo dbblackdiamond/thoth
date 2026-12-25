@@ -99,9 +99,10 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   Shard is open.
 - **Stop.** On SIGTERM the Coordinator records `Stop::Terminated`; readiness fails, the API
   listener stops accepting, requests in flight get up to `server.request_deadline`, then
-  `Coordinator::close` drops every host so each Shard's writer drains its queue: a Shard of one
-  copy whole, the replicated Shards' Replicas and Shards 10 s at most from the close's start
-  (`CLOSE_WITHIN`). Exit 0.
+  `Coordinator::close` drops every host so each Shard's writer drains its queue: the replicated
+  Shards' hand-overs, Replica stops and closes are cut at 10 s from the close's start
+  (`CLOSE_WITHIN`), each Shard closing once its own Replica let go of it; a Shard of one copy
+  drains whole and a Move's pin publish ends, unbounded. Exit 0.
 - **A failed Shard.** A shard op that meets a failed writer (`ApiError::ShardFailed`) records
   `Stop::ShardFailed` (`Coordinator::failed`): the Server stops as on SIGTERM and exits non-zero,
   so its supervisor restarts it and the engine's open path recovers the Shard. The Server never
