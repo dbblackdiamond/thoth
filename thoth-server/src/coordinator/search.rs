@@ -1728,6 +1728,11 @@ mod tests {
         let before = "0123456789abcdef00000007000000000000feed";
         assert_eq!(token(0, Vec::new()).encode(), before);
         assert_eq!(token(9, Vec::new()).encode(), format!("{before}{:016x}", 9));
+        // Golden, as 0.0.4 writes it: the coverage, then each Shard's Replica, 16 digits each.
+        let naming = "0123456789abcdef00000007000000000000feed0000000000000000\
+                      0000000000000000ffffffffffffffff0000000000000003";
+        assert_eq!(token(0, vec![0, u64::MAX, 3]).encode(), naming);
+        assert_eq!(Token::decode(naming), Some(token(0, vec![0, u64::MAX, 3])));
         for coverage in [0, 9] {
             let t = token(coverage, Vec::new());
             assert_eq!(Token::decode(&t.encode()), Some(t));

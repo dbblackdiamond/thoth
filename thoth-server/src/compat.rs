@@ -10,11 +10,14 @@
 //! `THOTH_WRITE_FIXTURES=1 cargo test -p thoth-server --lib compat` wrote the files from the
 //! values until v0.0.2 shipped, and `THOTH_WRITE_FIXTURES=0.0.3` wrote 0.0.3's until it shipped.
 //! Both now fail, writing nothing: a released version's fixtures are frozen, and a new release
-//! writes a directory of its own (`tests/fixtures/v0.0.4` for stage 2's encodings).
+//! writes a directory of its own. `tests/fixtures/v0.0.4` holds what 0.0.4 adds, the Replication
+//! work's encodings (replication design section 12), `THOTH_WRITE_FIXTURES=0.0.4` writing them
+//! until 0.0.4 ships.
 use crate::catalog::join::Joining;
 use crate::catalog::*;
 use crate::coordinator::ApiError;
 use crate::file_copy::{Chunk, FileRequest, Offered};
+use crate::groups::{GroupCall, GroupMessage, ProbeAnswer};
 use crate::raft::{
     self, Applied, Join, JoinAnswer, Log, Message, NodeId, Promised, Seated, Types, Unseat,
 };
@@ -24,13 +27,13 @@ use crate::shard_service::{
 };
 use ciborium::Value;
 use openraft::raft::{
-    AppendEntriesRequest, SnapshotResponse, StreamAppendError, StreamAppendResult, VoteRequest,
-    VoteResponse,
+    AppendEntriesRequest, SnapshotResponse, StreamAppendError, StreamAppendResult,
+    TransferLeaderError, TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::type_config::alias::{
     EntryOf, LogIdOf, MembershipOf, SnapshotMetaOf, StoredMembershipOf, VoteOf,
 };
-use openraft::EntryPayload;
+use openraft::{EmptyNode, EntryPayload};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +47,7 @@ use thoth_engine::manifest::{
     CodebookInfo, DeferredRun, DeleteJobState, DeleteJobStatus, DerivedCheckpoints, DirectoryRoot,
     FinishedJob, Manifest, PendingJob, ProjectionChunk, ReplicaRole, ReplicaState, RetentionPin,
     RowsetInfo, SegmentIndex, SegmentInfo, TombstoneRun, TombstoneSet, VisibilityState,
+    REPLICATION_POLICY_VERSION,
 };
 use thoth_engine::schema::{IndexState, Schema, SchemaIndex};
 use thoth_engine::search::{
@@ -51,8 +55,11 @@ use thoth_engine::search::{
     Number, Rescore, SearchTimings, TextQuery,
 };
 use thoth_format::{
-    encode_payload, DocKey, InlineVector, LogRecord, PayloadEncoding, Put, RecordBody,
+    encode_payload, DocKey, EntryId, InlineVector, LogRecord, MembershipRecord, PayloadEncoding,
+    Put, RecordBody, ReplicationCheckpoint,
 };
+use thoth_replication::freshness::ProbeId;
+use thoth_replication::group::{Proposal, Types as GroupTypes};
 use uuid::Uuid;
 
 /// Where v0.0.2's fixtures are, under the crate.
@@ -87,6 +94,31 @@ const FIXTURES_0_0_3: &str = "tests/fixtures/v0.0.3";
 /// Every file of [`FIXTURES_0_0_3`], each read by a test below.
 const FILES_0_0_3: [&str; 3] = ["api-errors.cbor", "data/raft-log", "data/raft-snapshot"];
 
+/// Where 0.0.4's own fixtures are, under the crate: the encodings the Replication work adds to
+/// 0.0.3's, by the same rules, each also written byte for byte as its file holds it.
+/// `THOTH_WRITE_FIXTURES=0.0.4 cargo test -p thoth-server --lib compat` writes them from the
+/// values below, and `THOTH_WRITE_FIXTURES=0.0.4 cargo test -p thoth-replication --lib 0_0_4`
+/// thoth-replication's, until 0.0.4 ships: then [`writing_0_0_4`] refuses as [`writing_0_0_3`]
+/// does, and so does `golden_0_0_4` there.
+const FIXTURES_0_0_4: &str = "tests/fixtures/v0.0.4";
+
+/// Every file of [`FIXTURES_0_0_4`], each read by a test below but `replicas/*` (a Replica's
+/// selection record), `wal/*` (a Replication WAL segment) and `shard-snapshot` (a Shard
+/// snapshot's transfer), which thoth-replication's `0_0_4` tests read beside the values they
+/// hold.
+const FILES_0_0_4: [&str; 10] = [
+    "MANIFEST-000007",
+    "data/raft-log",
+    "data/raft-snapshot",
+    "group-answers.cbor",
+    "group-messages.cbor",
+    "replicas/shard-1",
+    "shard-requests.cbor",
+    "shard-responses.cbor",
+    "shard-snapshot",
+    "wal/00000000000000000001.segment",
+];
+
 fn dir() -> PathBuf {
     fixtures(FIXTURES)
 }
@@ -105,6 +137,29 @@ fn writing_0_0_3() -> bool {
          frozen; a new release adds a directory of its own (clustering design section 13.5)"
     );
     asked
+}
+
+/// Whether to write 0.0.4's fixtures rather than read them: asked, until 0.0.4 ships.
+fn writing_0_0_4() -> bool {
+    std::env::var_os("THOTH_WRITE_FIXTURES").is_some_and(|v| v == "0.0.4")
+}
+
+/// [`message_in`] of 0.0.4's fixtures, which `expected` encodes to byte for byte.
+fn message_0_0_4<T: Serialize + DeserializeOwned>(name: &str, expected: &T) {
+    let fixtures = fixtures(FIXTURES_0_0_4);
+    message_in(&fixtures, writing_0_0_4(), name, expected);
+    let bytes = std::fs::read(fixtures.join(name)).unwrap();
+    assert!(bytes == cbor(expected), "{name}: not written the same");
+}
+
+/// [`file_in`] of 0.0.4's fixtures, which `expected` is saved as byte for byte.
+fn file_0_0_4<T: Serialize + DeserializeOwned>(name: &str, expected: &T) {
+    let fixtures = fixtures(FIXTURES_0_0_4);
+    file_in(&fixtures, writing_0_0_4(), name, expected);
+    let body = cbor(expected);
+    let saved = [&crc32c::crc32c(&body).to_le_bytes()[..], &body].concat();
+    let bytes = std::fs::read(fixtures.join("data").join(name)).unwrap();
+    assert!(bytes == saved, "{name}: not written the same");
 }
 
 /// Whether to write the fixtures rather than read them: never, since v0.0.2 is released.
@@ -512,10 +567,79 @@ fn changes_0_0_3() -> Vec<Change> {
     }]
 }
 
+/// The Catalog changes 0.0.4 adds to 0.0.3's: a create of a Collection of three Data Replicas
+/// and a Search-only Replica per Shard, which its new fields encode, then each new variant.
+fn changes_0_0_4() -> Vec<Change> {
+    let (id, n4) = (collection_id(3), node(4));
+    vec![
+        Change::Create {
+            collection: Collection {
+                shards: shard_ranges(2),
+                ..replicated()
+            },
+            max_collections: 100,
+        },
+        Change::SearchOnlyLost {
+            id,
+            shard: 1,
+            node: n4,
+            replica: search_only(1),
+        },
+        Change::SearchOnlyRemoved {
+            id,
+            shard: 2,
+            node: n4,
+            replica: search_only(2),
+        },
+        Change::ReplicationHeartbeat { ms: 2_000 },
+        Change::HeartbeatInUse {
+            node: node(2),
+            timing: Timing {
+                heartbeat_ms: 1_000,
+                election_ms: 2_000,
+            },
+        },
+    ]
+}
+
+/// The Replica incarnation of the Search-only Replica of Shard `shard` of [`replicated`].
+fn search_only(shard: u32) -> Uuid {
+    incarnation(collection_id(3), shard, node(4), 41)
+}
+
+/// A Collection of three Data Replicas per Shard, on Nodes 1 to 3, and a Search-only Replica on
+/// Node 4, placed as its create's apply places them.
+fn replicated() -> Collection {
+    let mut shards = shard_ranges(2);
+    for shard in &mut shards {
+        shard.data_replicas = BTreeSet::from([node(1), node(2), node(3)]);
+        let search_only = BTreeMap::from([(node(4), search_only(shard.shard_id))]);
+        shard.placement = (shard.data_replicas.iter().chain(search_only.keys()))
+            .copied()
+            .collect();
+        shard.search_only_replicas = search_only;
+    }
+    Collection {
+        tenant_id: 1,
+        name: "replicated".into(),
+        id: collection_id(3),
+        state: CollectionState::Active,
+        shards,
+        fields: fields(),
+        dropped_fields: BTreeSet::new(),
+        field_ids: Some(fields().keys().cloned().zip(0..).collect()),
+        active: Vec::new(),
+        reported: BTreeMap::new(),
+        codebooks: BTreeMap::new(),
+        version: 41,
+        data_replicas: 3,
+        search_replicas: Some(4),
+    }
+}
+
 /// Never called: it compiles only while it names every `Change`. A new variant fails to compile
-/// here: add a value of it to the changes of the release that adds it (a `changes_0_0_4` in
-/// `tests/fixtures/v0.0.4` for stage 2's, [`changes_0_0_3`] being frozen), then name it below
-/// that release's line.
+/// here: add a value of it to the changes of the release that adds it ([`changes_0_0_4`] for
+/// 0.0.4's, [`changes_0_0_3`] being frozen), then name it below that release's line.
 #[allow(dead_code)]
 fn every_change_has_a_fixture(change: &Change) {
     match change {
@@ -540,8 +664,7 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::AllowMovesBetween { .. } => {}
         // In [`changes_0_0_3`].
         Change::RaiseLevel { .. } => {}
-        // shortcut: the replication prototype's changes are in no release's fixtures; they join
-        // the release that ships them, at its cluster level (thoth-ng-5eyq.26).
+        // In [`changes_0_0_4`].
         Change::SearchOnlyLost { .. }
         | Change::SearchOnlyRemoved { .. }
         | Change::ReplicationHeartbeat { .. }
@@ -576,6 +699,296 @@ fn applied_0_0_3() -> Applied {
         catalog: Arc::new(catalog),
         ..applied()
     }
+}
+
+/// A `raft-log` holding each of [`changes_0_0_4`].
+fn log_0_0_4() -> Log {
+    let entry = |(i, change)| EntryOf::<Types> {
+        log_id: log_id(5, 70 + i as u64),
+        payload: EntryPayload::Normal(change),
+    };
+    Log {
+        vote: Some(VoteOf::<Types>::new_committed(5, id(1))),
+        purged: Some(log_id(4, 69)),
+        entries: (changes_0_0_4().into_iter().enumerate())
+            .map(entry)
+            .map(|e| (e.log_id.index(), e))
+            .collect(),
+    }
+}
+
+/// [`applied_0_0_3`] once every Node runs 0.0.4: the cluster level raised, the Replication
+/// groups' heartbeat recorded, the timing two Nodes run, the second's rolling out a change, and
+/// [`replicated`] created.
+fn applied_0_0_4() -> Applied {
+    let mut catalog = (*applied_0_0_3().catalog).clone();
+    for node in catalog.nodes.values_mut() {
+        node.addr.release = Some("0.0.4".into());
+    }
+    catalog.level = Some(Level::HEARTBEAT);
+    catalog.replication_heartbeat_ms = Some(1_000);
+    let rolling = Timing {
+        heartbeat_ms: 1_000,
+        election_ms: 2_000,
+    };
+    catalog.heartbeats_in_use = BTreeMap::from([(node(1), Timing::of(1_000)), (node(2), rolling)]);
+    catalog.collections.push(replicated());
+    Applied {
+        catalog: Arc::new(catalog),
+        ..applied()
+    }
+}
+
+/// A Replication WAL entry's log id: its Primary term, the Raft term, and its index.
+fn group_log_id(term: u64, index: u64) -> LogIdOf<GroupTypes> {
+    LogIdOf::<GroupTypes>::new_term_index(term, index)
+}
+
+/// Shard 1 of [`replicated`].
+fn group_shard() -> ShardIdentity {
+    ShardIdentity {
+        tenant_id: 1,
+        collection_id: collection_id(3).as_u128(),
+        shard_id: 1,
+    }
+}
+
+/// The Membership of its Replication group: the Data Replicas of Nodes 1 to 3 vote; the
+/// Search-only Replica, by its Replica incarnation, does not.
+fn group_membership() -> MembershipOf<GroupTypes> {
+    let voters = BTreeSet::from([id(1), id(2), id(3)]);
+    let nodes: BTreeMap<u128, EmptyNode> = (voters.iter().copied())
+        .chain([search_only(1).as_u128()])
+        .map(|n| (n, EmptyNode {}))
+        .collect();
+    MembershipOf::<GroupTypes>::new(vec![voters], nodes).unwrap()
+}
+
+/// A Batch as its Primary Replica proposes it: its mutation frames at Seq 0.
+fn proposal() -> Proposal {
+    let delete = RecordBody::DeleteById {
+        pk: b"doc-1".to_vec(),
+    };
+    Proposal {
+        op_id: b"op-2".to_vec(),
+        frames: [frame(0, put()), frame(0, delete)].concat(),
+        proposed_at_ms: 1_700_000_000_000,
+        op_id_retention_ms: 3_600_000,
+    }
+}
+
+/// A Replication WAL entry of each kind, from index 100.
+fn group_entries() -> Vec<EntryOf<GroupTypes>> {
+    let payloads = [
+        EntryPayload::Blank,
+        EntryPayload::Membership(group_membership()),
+        EntryPayload::Normal(proposal()),
+    ];
+    let entry = |(i, payload)| EntryOf::<GroupTypes> {
+        log_id: group_log_id(4, 100 + i as u64),
+        payload,
+    };
+    payloads.into_iter().enumerate().map(entry).collect()
+}
+
+/// Every message of a Replication group, as one Node sends another.
+fn group_messages() -> Vec<GroupCall> {
+    let vote = VoteOf::<GroupTypes>::new_committed(4, id(1));
+    let ask = || {
+        let candidate = VoteOf::<GroupTypes>::new(5, id(2));
+        VoteRequest::new(candidate, Some(group_log_id(4, 102)))
+    };
+    let messages = vec![
+        GroupMessage::Append(AppendEntriesRequest {
+            vote,
+            prev_log_id: Some(group_log_id(4, 99)),
+            entries: group_entries(),
+            leader_commit: Some(group_log_id(4, 101)),
+        }),
+        GroupMessage::Vote(ask()),
+        GroupMessage::PreVote(ask()),
+        GroupMessage::TransferLeader(TransferLeaderRequest::new(
+            vote,
+            id(2),
+            Some(group_log_id(4, 102)),
+        )),
+        GroupMessage::SnapshotChunk {
+            transfer: 77,
+            n: 3,
+            records: Value::Bytes(vec![1, 2, 3]),
+            vote,
+        },
+        GroupMessage::SnapshotEnd { transfer: 77, vote },
+        GroupMessage::Membership,
+        GroupMessage::Probe {
+            id: ProbeId {
+                start: 0x0123_4567_89ab_cdef,
+                n: 9,
+            },
+        },
+    ];
+    let call = |message| GroupCall::ShardGroup {
+        shard: group_shard(),
+        to: id(2),
+        message,
+    };
+    messages.into_iter().map(call).collect()
+}
+
+/// The answers to a Replication group's messages, each as `Result<_, String>`, its refusal `Err`.
+#[derive(Serialize, Deserialize)]
+struct GroupAnswers {
+    append: Vec<Result<StreamAppendResult<GroupTypes>, String>>,
+    vote: Result<VoteResponse<GroupTypes>, String>,
+    transfer_leader: Vec<Result<TransferLeaderResponse<GroupTypes>, String>>,
+    chunk: Result<(), String>,
+    end: Result<SnapshotResponse<GroupTypes>, String>,
+    membership: Result<Vec<NodeId>, String>,
+    probe: Vec<Result<ProbeAnswer, String>>,
+}
+
+fn group_answers() -> GroupAnswers {
+    let vote = VoteOf::<GroupTypes>::new_committed(4, id(1));
+    let higher = VoteOf::<GroupTypes>::new(5, id(2));
+    GroupAnswers {
+        append: vec![
+            Ok(Ok(Some(group_log_id(4, 102)))),
+            Ok(Err(StreamAppendError::Conflict(group_log_id(4, 99)))),
+            Ok(Err(StreamAppendError::HigherVote(higher))),
+            Err("no running Replica of the Shard on this Node".into()),
+        ],
+        vote: Ok(VoteResponse::new(vote, Some(group_log_id(4, 102)), false)),
+        transfer_leader: vec![
+            Ok(Ok(())),
+            Ok(Err(TransferLeaderError::VoteChanged {
+                expected: vote,
+                actual: higher,
+            })),
+            Ok(Err(TransferLeaderError::LogNotFlushed {
+                expected: Some(group_log_id(4, 102)),
+                actual: None,
+            })),
+        ],
+        chunk: Err("chunk 3 is not the next of transfer 77".into()),
+        end: Ok(SnapshotResponse::new(vote)),
+        membership: Ok(vec![id(1), id(2), id(3), search_only(1).as_u128()]),
+        probe: vec![
+            Ok(ProbeAnswer::Confirmed {
+                id: ProbeId {
+                    start: 0x0123_4567_89ab_cdef,
+                    n: 9,
+                },
+                term: 4,
+                index: 102,
+            }),
+            Ok(ProbeAnswer::Refused {
+                primary: Some(id(1)),
+            }),
+            Ok(ProbeAnswer::Refused { primary: None }),
+        ],
+    }
+}
+
+/// The shard ops of a search through replicated Shards, the first allowed to answer stale.
+fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
+    let replicated = |n| ShardIdentity {
+        shard_id: n,
+        ..group_shard()
+    };
+    let requests = vec![
+        ShardRequest::Search {
+            shards: vec![replicated(1), replicated(2), shard(1)],
+            primary_terms: vec![0, 0, 3],
+            clauses: clauses(),
+            rerank: true,
+            stale: vec![true, false, false],
+        },
+        ShardRequest::SearchRandom {
+            shards: vec![(replicated(1), 42)],
+            primary_terms: vec![0],
+            top_k: 10,
+            stale: vec![true],
+        },
+    ];
+    requests.into_iter().map(Call::ShardOp).collect()
+}
+
+/// A search's answer through replicated Shards, the first fresh, the second stale, the third
+/// refused; and the refusals 0.0.4 adds.
+fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
+    let Ok(ShardResponse::Search { lists, .. }) = shard_responses().swap_remove(3) else {
+        panic!("v0.0.2's search answer")
+    };
+    let Ok(lists) = lists.into_iter().next().unwrap() else {
+        panic!("its first Shard's lists")
+    };
+    let not_eligible = ApiError::NotEligible {
+        shard: group_shard(),
+        from: node(4),
+        why: "it holds no Confirmation within the Freshness bound that its view covers".into(),
+    };
+    let not_primary = |leader| ApiError::NotPrimaryReplica {
+        shard: group_shard(),
+        from: node(2),
+        leader,
+        term: 4,
+    };
+    vec![
+        Ok(ShardResponse::Search {
+            lists: vec![Ok(lists.clone()), Ok(lists), Err(not_eligible.clone())],
+            confirmed: vec![Some(1_250), Some(61_000), None],
+            failover: vec![false, true, false],
+        }),
+        Err(not_primary(Some(node(1)))),
+        Err(not_primary(None)),
+        Err(not_eligible),
+    ]
+}
+
+/// The Replication checkpoint [`manifest_0_0_4`] holds: its Membership is [`group_membership`],
+/// as the Replication group encodes it.
+fn checkpoint_0_0_4() -> ReplicationCheckpoint {
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&group_membership(), &mut encoded).unwrap();
+    ReplicationCheckpoint {
+        shard_incarnation: 0,
+        entry: Some(EntryId {
+            primary_term: 4,
+            index: 102,
+        }),
+        seq: 40,
+        logical_time_ms: 1_700_000_000_000,
+        op_ids_expired_through_ms: Some(1_699_996_400_000),
+        policy_version: REPLICATION_POLICY_VERSION,
+        membership: Some(MembershipRecord {
+            entry: EntryId {
+                primary_term: 4,
+                index: 101,
+            },
+            encoded,
+        }),
+    }
+}
+
+/// [`manifest`] of a Shard with a Replication group, as a Replica publishes it: marked so, with
+/// its Replication checkpoint, a Shard snapshot's retention pin held.
+fn manifest_0_0_4() -> Manifest {
+    let identity = group_shard();
+    let mut m = manifest();
+    m.manifest_id = 7;
+    (m.tenant_id, m.collection_id, m.shard_id) = (
+        identity.tenant_id,
+        identity.collection_id,
+        identity.shard_id,
+    );
+    m.pk_root.keyspace = identity.keyspace_name("pk");
+    m.ops_root.keyspace = identity.keyspace_name("ops");
+    m.retention_pins[0].holder = "shard-snapshot-3".into();
+    m.retention_pins[0].manifest_id = 7;
+    m.replica = ReplicaState::default();
+    m.replicated = true;
+    m.replication = Some(checkpoint_0_0_4().encode());
+    m
 }
 
 /// A log entry of each kind, every change among them, from index `first`.
@@ -1282,12 +1695,13 @@ fn file_copy() -> FileCopy {
 
 #[test]
 fn every_fixture_file_is_read_by_a_test() {
-    if writing() || writing_0_0_3() {
+    if writing() || writing_0_0_3() || writing_0_0_4() {
         return; // The other tests write them meanwhile.
     }
     for (dir, files) in [
         (dir(), &FILES[..]),
         (fixtures(FIXTURES_0_0_3), &FILES_0_0_3[..]),
+        (fixtures(FIXTURES_0_0_4), &FILES_0_0_4[..]),
     ] {
         let mut found = Vec::new();
         for entry in walk(&dir) {
@@ -1365,6 +1779,51 @@ fn a_0_0_3_refusal_still_decodes() {
     ))];
     let (fixtures, write) = (fixtures(FIXTURES_0_0_3), writing_0_0_3());
     message_in(&fixtures, write, "api-errors.cbor", &refusals);
+}
+
+/// What 0.0.4 adds to a data directory's cluster files: its Catalog changes, in a `raft-log`, and
+/// a Catalog holding a replicated Collection and the Replication groups' timing, in a
+/// `raft-snapshot`.
+#[test]
+fn a_0_0_4_data_directory_s_cluster_files_still_read() {
+    file_0_0_4("raft-log", &log_0_0_4());
+    file_0_0_4("raft-snapshot", &applied_0_0_4());
+}
+
+/// Every message of a Replication group and its answers, as 0.0.4 sends them between Nodes.
+#[test]
+fn the_0_0_4_replication_group_messages_and_their_answers_still_decode() {
+    message_0_0_4("group-messages.cbor", &group_messages());
+    message_0_0_4("group-answers.cbor", &group_answers());
+}
+
+/// A search's shard ops through replicated Shards, allowed to answer stale, their answer with
+/// Confirmation ages and Shards answered stale, and the refusals 0.0.4 adds.
+#[test]
+fn the_0_0_4_shard_ops_and_their_answers_still_decode() {
+    message_0_0_4("shard-requests.cbor", &shard_requests_0_0_4());
+    message_0_0_4("shard-responses.cbor", &shard_responses_0_0_4());
+}
+
+/// A `MANIFEST` file of a Shard with a Replication group, as 0.0.4 writes it: it reads, its
+/// Replication checkpoint decodes under this build's rules, and the Membership in it as the
+/// Replication group reads it.
+#[test]
+fn a_0_0_4_replicated_shard_s_manifest_file_still_reads_and_is_written_the_same() {
+    let (dir, name) = (fixtures(FIXTURES_0_0_4), "MANIFEST-000007");
+    if writing_0_0_4() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), manifest_0_0_4().encode()).unwrap();
+    }
+    let bytes = std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let read = Manifest::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(value(&read), value(&manifest_0_0_4()), "{name}");
+    assert!(manifest_0_0_4().encode() == bytes, "{name}");
+    let checkpoint = read.replication_checkpoint().unwrap();
+    assert_eq!(checkpoint, Some(checkpoint_0_0_4()));
+    let encoded = checkpoint.and_then(|c| c.membership).unwrap().encoded;
+    let membership: MembershipOf<GroupTypes> = ciborium::from_reader(&encoded[..]).unwrap();
+    assert_eq!(membership, group_membership());
 }
 
 #[test]
