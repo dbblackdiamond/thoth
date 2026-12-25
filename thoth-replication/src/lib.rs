@@ -12,3 +12,20 @@ pub mod wal;
 pub use runtime::Runtime;
 pub use syncer::Syncer;
 pub use wal::{LogStore, SEGMENT_BYTES};
+
+/// Fixture `rel` of release 0.0.4, among thoth-server's of that release (`compat.rs` there),
+/// which must hold `expected`'s bytes: written from them first when `THOTH_WRITE_FIXTURES=0.0.4`,
+/// until 0.0.4 ships. Its path.
+#[cfg(test)]
+fn golden_0_0_4(rel: &str, expected: &[u8]) -> std::path::PathBuf {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../thoth-server/tests/fixtures/v0.0.4")
+        .join(rel);
+    if std::env::var_os("THOTH_WRITE_FIXTURES").is_some_and(|v| v == "0.0.4") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, expected).unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert!(bytes == expected, "{rel}: not written the same");
+    path
+}

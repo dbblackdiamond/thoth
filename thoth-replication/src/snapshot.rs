@@ -1574,4 +1574,196 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+
+    /// A Shard snapshot's transfer as 0.0.4 sends it, a record of each kind, golden in that
+    /// release's fixtures: written the same from its values, and taken whole by a receiving end,
+    /// its HEAD's Manifest at the meta's entry and the last Seq, each file the Manifest names
+    /// come at its length, and END counting the records before it.
+    #[test]
+    fn a_0_0_4_shard_snapshot_transfer_is_received_and_written_the_same() {
+        use openraft::type_config::alias::LogIdOf;
+        use openraft::{EmptyNode, Membership, StoredMembership};
+        use thoth_engine::log::PackInfo;
+        use thoth_engine::manifest::{
+            DerivedCheckpoints, DirectoryRoot, ReplicaState, RetentionPin, VisibilityState,
+            REPLICATION_POLICY_VERSION,
+        };
+        use thoth_format::{BatchCommit, BatchStart, EntryId, MembershipRecord, RecordBody};
+        let log_id = |term, index| LogIdOf::<Types>::new_term_index(term, index);
+        // Data Replicas 1 to 3, and a Search-only Replica.
+        let nodes = BTreeMap::from([1, 2, 3, 4].map(|n| (n, EmptyNode {})));
+        let membership = Membership::new(vec![BTreeSet::from([1, 2, 3])], nodes).unwrap();
+        let mut encoded = Vec::new();
+        ciborium::into_writer(&membership, &mut encoded).unwrap();
+        let checkpoint = ReplicationCheckpoint {
+            shard_incarnation: 0,
+            entry: Some(EntryId {
+                primary_term: 2,
+                index: 9,
+            }),
+            seq: 6,
+            logical_time_ms: 1_700_000_000_000,
+            op_ids_expired_through_ms: None,
+            policy_version: REPLICATION_POLICY_VERSION,
+            membership: Some(MembershipRecord {
+                entry: EntryId {
+                    primary_term: 1,
+                    index: 2,
+                },
+                encoded,
+            }),
+        };
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 2,
+            shard_id: 1,
+        };
+        let root = |directory: &str| DirectoryRoot {
+            path: "derived/directories".into(),
+            keyspace: identity.keyspace_name(directory),
+        };
+        // One Pack, Seqs 1 to 3; the Batch of Seqs 4 to 6 is in the log, its frames sent.
+        let manifest = Manifest {
+            manifest_id: 4,
+            tenant_id: identity.tenant_id,
+            collection_id: identity.collection_id,
+            shard_id: identity.shard_id,
+            active_pack_id: 2,
+            packs: vec![PackInfo {
+                pack_id: 1,
+                first_seq: 1,
+                last_seq: 3,
+                min_put_seq: 2,
+                max_put_seq: 2,
+                record_count: 3,
+                block_count: 1,
+                bytes: 16,
+                max_committed_at_ms: 1_700_000_000_000,
+            }],
+            pk_root: root("pk"),
+            ops_root: root("ops"),
+            derived_checkpoints: DerivedCheckpoints {
+                committed_seq: 6,
+                ..Default::default()
+            },
+            retention_pins: vec![RetentionPin {
+                holder: format!("{PIN_HOLDER}0"),
+                manifest_id: 4,
+                seq: 6,
+                taken_at_ms: 1_700_000_000_000,
+            }],
+            projections: Vec::new(),
+            rowsets: Vec::new(),
+            segments: Vec::new(),
+            codebooks: Vec::new(),
+            visibility: VisibilityState::default(),
+            schema: thoth_engine::schema::Schema::default(),
+            replica: ReplicaState::default(),
+            replicated: true,
+            replication: Some(checkpoint.encode()),
+        };
+        let meta = SnapshotMetaOf::<Types> {
+            last_log_id: Some(log_id(2, 9)),
+            last_membership: StoredMembership::new(Some(log_id(1, 2)), membership),
+        };
+        let head = Head {
+            version: VERSION,
+            meta: meta.clone(),
+            manifest: manifest.encode(),
+            through: 6,
+        };
+        let mut head_payload = Vec::new();
+        ciborium::into_writer(&head, &mut head_payload).unwrap();
+        // A directory's number in `Directory::ALL`, then each entry's length, key, length, value.
+        let directory = |n: u8, (key, value): (&[u8], &[u8])| {
+            let len = |b: &[u8]| (b.len() as u32).to_le_bytes();
+            record(
+                DIRECTORY,
+                &[&[n], &len(key)[..], key, &len(value), value].concat(),
+            )
+        };
+        let file =
+            |len: u64, rel: &str| record(FILE, &[&len.to_le_bytes()[..], rel.as_bytes()].concat());
+        let commit = BatchCommit {
+            op_id: b"op-2".to_vec(),
+            actual_count: 1,
+            batch_crc32c: 0xdead_beef,
+            committed_at_ms: 1_700_000_000_000,
+            entry: checkpoint.entry,
+        };
+        let bodies = [
+            RecordBody::BatchStart(BatchStart {
+                op_id: b"op-2".to_vec(),
+                expected_count: 1,
+                payload_hash: [7; 32],
+            }),
+            RecordBody::DeleteById {
+                pk: b"doc-1".to_vec(),
+            },
+            RecordBody::BatchCommit(commit),
+        ];
+        let mut frames = Vec::new();
+        for (seq, body) in (4..).zip(bodies) {
+            LogRecord { seq, body }.encode(&mut frames).unwrap();
+        }
+        let records = [
+            record(HEAD, &head_payload),
+            directory(0, (b"op-2", b"an Operation directory entry")),
+            directory(1, (b"doc-1", b"a PK directory entry")),
+            directory(2, (b"vis", b"a Visibility directory entry")),
+            file(16, "docs/segments/doc-000001.pack"),
+            record(DATA, &[0xaa; 16]),
+            file(8, "docs/segments/doc-000001.dir"),
+            record(DATA, &[0xbb; 8]),
+            record(FRAMES, &frames),
+            record(END, &9u64.to_le_bytes()),
+        ];
+        let fixture = crate::golden_0_0_4("shard-snapshot", &records.concat());
+        let bytes = std::fs::read(fixture).unwrap();
+        let fs: Arc<dyn Fs> = Arc::new(thoth_engine::fs::RealFs);
+        let dir = tempfile::tempdir().unwrap();
+        let mut receiver = Receiver::create(fs, &dir.path().join("staged")).unwrap();
+        let mut at = 0;
+        while at < bytes.len() {
+            let len =
+                RECORD_HEAD + u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            receiver.receive(&bytes[at..at + len]).unwrap();
+            at += len;
+        }
+        assert!(receiver.ended, "END taken");
+        let (kind, payload) = parse(&records[0]).unwrap();
+        let (read, read_manifest) = check_head(payload).unwrap();
+        assert_eq!((kind, read.version, read.through), (HEAD, VERSION, 6));
+        assert_eq!((read.meta, read_manifest), (meta, manifest));
+    }
+
+    /// A Replica's selection record as 0.0.4 writes it, golden in that release's fixtures: the
+    /// generation, u64 LE, and the CRC32C of those 8 bytes, written the same by a selection and
+    /// read back as that generation.
+    #[test]
+    fn a_0_0_4_selection_record_reads_and_is_written_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = thoth_engine::config::EngineConfig::default();
+        let placement = Placement {
+            engine: Engine::open(&dir.path().join("directories"), config).unwrap(),
+            fs: Arc::new(thoth_engine::fs::RealFs),
+            root: dir.path().join("shard"),
+            identity: ShardIdentity {
+                tenant_id: 1,
+                collection_id: 2,
+                shard_id: 1,
+            },
+            clock: Arc::new(thoth_engine::clock::SystemClock),
+            staging: dir.path().join("snapshot.staged"),
+            record: dir.path().join("replicas").join("shard-1"),
+        };
+        placement.select(3).unwrap();
+        let written = std::fs::read(&placement.record).unwrap();
+        let generation = 3u64.to_le_bytes();
+        let crc = crc32c::crc32c(&generation).to_le_bytes();
+        assert_eq!(written, [&generation[..], &crc].concat());
+        let fixture = crate::golden_0_0_4("replicas/shard-1", &written);
+        std::fs::copy(fixture, &placement.record).unwrap();
+        assert_eq!(placement.selected().unwrap(), Some(3));
+    }
 }

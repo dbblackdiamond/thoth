@@ -1152,4 +1152,76 @@ mod tests {
             "a later write is taken"
         );
     }
+
+    /// A Replication WAL segment of a Shard's Replication group as 0.0.4 writes it, a record of
+    /// each kind in it, golden in that release's fixtures: written the same from its values, and
+    /// replayed to the log they make, an entry superseded after a truncation and one purged.
+    #[test]
+    fn a_0_0_4_replication_wal_segment_replays_and_is_written_the_same() {
+        use crate::group::{Proposal, Types as G};
+        use openraft::{EmptyNode, EntryPayload, Membership};
+        use std::collections::BTreeSet;
+        let log_id = |term, index| LogIdOf::<G>::new_term_index(term, index);
+        let entry = |term, index, payload| EntryOf::<G> {
+            log_id: log_id(term, index),
+            payload,
+        };
+        let batch = |op_id: &[u8]| {
+            let mut frames = Vec::new();
+            let pk = b"doc-1".to_vec();
+            let delete = thoth_format::RecordBody::DeleteById { pk };
+            let frame = thoth_format::LogRecord {
+                seq: 0,
+                body: delete,
+            };
+            frame.encode(&mut frames).unwrap();
+            EntryPayload::Normal(Proposal {
+                op_id: op_id.to_vec(),
+                frames,
+                proposed_at_ms: 1_700_000_000_000,
+                op_id_retention_ms: 3_600_000,
+            })
+        };
+        // Data Replicas 1 to 3, and a Search-only Replica.
+        let nodes = BTreeMap::from([1, 2, 3, 4].map(|n| (n, EmptyNode {})));
+        let membership = Membership::new(vec![BTreeSet::from([1, 2, 3])], nodes).unwrap();
+        let (begun, vote) = (
+            VoteOf::<G>::new_committed(1, 1),
+            VoteOf::<G>::new_committed(2, 2),
+        );
+        let records = [
+            record(BEGIN, &(1u64, Some(begun), None::<LogIdOf<G>>)),
+            record(ENTRY, &entry(1, 1, EntryPayload::Blank)),
+            record(
+                ENTRY,
+                &entry(1, 2, EntryPayload::Membership(membership.clone())),
+            ),
+            record(ENTRY, &entry(1, 3, batch(b"op-1"))),
+            record(ENTRY, &entry(1, 4, batch(b"op-2"))),
+            record(VOTE, &vote),
+            record(TRUNCATE, &Some(log_id(1, 3))),
+            record(ENTRY, &entry(2, 4, batch(b"op-3"))),
+            record(PURGE, &log_id(1, 1)),
+        ];
+        let bytes: Vec<u8> = records.into_iter().flat_map(Result::unwrap).collect();
+        let fixture = crate::golden_0_0_4("wal/00000000000000000001.segment", &bytes);
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::copy(&fixture, segment_path(dir.path(), 1)).unwrap();
+        let (fs, syncer) = (Arc::new(RealFs), Syncer::blocking());
+        let mut store = LogStore::<G>::open(fs, dir.path(), &syncer, SEGMENT_BYTES).unwrap();
+        let state = store.get_log_state().now_or_never().unwrap().unwrap();
+        assert_eq!(state.last_purged_log_id, Some(log_id(1, 1)));
+        assert_eq!(state.last_log_id, Some(log_id(2, 4)));
+        assert_eq!(
+            store.read_vote().now_or_never().unwrap().unwrap(),
+            Some(vote)
+        );
+        let held = store.try_get_log_entries(0..).now_or_never().unwrap();
+        let want = [
+            entry(1, 2, EntryPayload::Membership(membership)),
+            entry(1, 3, batch(b"op-1")),
+            entry(2, 4, batch(b"op-3")),
+        ];
+        assert_eq!(held.unwrap(), want);
+    }
 }
