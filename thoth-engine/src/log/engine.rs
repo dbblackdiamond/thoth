@@ -121,7 +121,8 @@ pub(crate) struct EngineInner {
     /// Every Shard's ingest throttle shares its capacity estimate through it (ADR-0007).
     pub backlogged: Arc<super::throttle::Backlogged>,
     /// By identity and Replica generation (0 but for a Shard snapshot's install). Held for no
-    /// I/O: every writer reads it for the budgets after each fjall batch (thoth-ng-5eyq.74).
+    /// I/O: every writer reads it for the budgets after each fjall batch (thoth-ng-5eyq.74). A
+    /// removal's journal sync still holds every writer's batch commit, on fjall's journal lock.
     open: Mutex<HashMap<(ShardIdentity, u64), Keyspaces>>,
     /// Held across a claim or a removal of keyspaces, syncs and renames included, and only
     /// there: an entry enters `open` only under it, so a claim racing a removal of the same

@@ -32,6 +32,7 @@ pub(crate) struct SealJob {
 /// the writer must learn of it, or it would wait forever. Every `gc_every` by the Shard's clock,
 /// checked each `tick`, it runs manifest GC: GC holds the manifest publisher across its syncs and
 /// waits out any publish's, so the writer, which applies entries, never runs it (thoth-ng-5eyq.74).
+/// A compaction reservation's publish still waits out a GC run on the writer (thoth-ng-5eyq.84).
 pub(crate) fn run(
     shared: Arc<Shared>,
     config: PackConfig,
@@ -94,24 +95,20 @@ fn seal(
         active_pack_id,
         staged,
     } = job;
-    let outcome = publish(
+    // In `run`'s frame before the seal renames the log into the Pack: a panic past that rename
+    // unwinds out of here and must still leave the Pack staged, or periodic GC deletes the only
+    // copy of its Batches once a reservation raised the active Pack id past it (M6).
+    failed.push(staged);
+    publish(
         shared,
         config,
         pool,
         metrics,
         (&mut *file, &header, len),
         active_pack_id,
-    );
-    match outcome {
-        Ok(()) => {
-            drop(staged);
-            finish(shared, metrics)
-        }
-        Err(e) => {
-            failed.push(staged);
-            Err(e)
-        }
-    }
+    )?;
+    drop(failed.pop());
+    finish(shared, metrics)
 }
 
 /// Seals the log into its Pack in place, publishes it and moves the view off the sealing log.

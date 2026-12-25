@@ -1187,8 +1187,9 @@ pub struct ManifestStore {
     /// delta applied to the latest manifest, ids and `CURRENT` swaps in one order, one
     /// `CURRENT.tmp` at a time, `in_doubt` and `closed` final (M2, M3), the Replication
     /// checkpoint read in publish order (RS4), and GC's roots unchanged until its last removal
-    /// (M6). Readers never take it (`committed`). It is held across renames and syncs, so no
-    /// thread that applies entries takes it: GC runs on the seal worker (thoth-ng-5eyq.74).
+    /// (M6). Readers never take it (`committed`). It is held across renames and syncs, so the
+    /// writer, which applies entries, never runs GC: the seal worker does (thoth-ng-5eyq.74). The
+    /// writer still takes it for a compaction reservation's publish (CC3, thoth-ng-5eyq.84).
     latest: Mutex<Latest>,
     /// `latest.current` for readers, replaced under `latest` once a publish committed: pins
     /// and reads never wait out a publish's syncs or a GC (thoth-ng-e5h).

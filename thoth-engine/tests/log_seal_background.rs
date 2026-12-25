@@ -23,11 +23,12 @@ fn seal_config() -> EngineConfig {
     c
 }
 
-/// The real filesystem without real syncs, which can hold one named crash point until released
-/// and fail the sync of staged block directories.
+/// The real filesystem without real syncs, which can hold one named crash point until released,
+/// panic at another and fail the sync of staged block directories.
 #[derive(Default)]
 struct HookFs {
     pause_at: Mutex<Option<&'static str>>,
+    panic_at: Mutex<Option<&'static str>>,
     /// (paused there now, released)
     state: Mutex<(bool, bool)>,
     changed: Condvar,
@@ -134,6 +135,9 @@ impl Fs for HookFs {
         Ok(())
     }
     fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        if *self.panic_at.lock().unwrap() == Some(name) {
+            panic!("injected panic at {name}");
+        }
         if *self.pause_at.lock().unwrap() == Some(name) {
             let mut s = self.state.lock().unwrap();
             if !s.1 {
@@ -725,6 +729,44 @@ fn a_failed_seal_keeps_its_pack_staged_against_gc_after_a_reservation() {
 }
 
 #[test]
+fn a_seal_panicking_past_its_pack_rename_keeps_the_pack_staged_against_gc_after_a_reservation() {
+    let h = harness_with(seal_config());
+    let fs = Arc::new(HookFs::default());
+    let shard = h.open(fs.clone());
+    let first = first_pack(&shard);
+    append(&shard, "pending", vec![put("pending", b"x")]).unwrap();
+    let m = shard.pin().manifest().clone();
+    // The active log becomes Pack `sealed`, the only copy of "pending" once renamed into it.
+    // The reservation publishes a higher active id first; the seal then panics past the rename,
+    // and the compaction's publish meets a file in the way.
+    let sealed = m.active_pack_id;
+    *fs.panic_at.lock().unwrap() = Some("seal.pack_renamed");
+    let in_the_way = h.root.join(format!("MANIFEST-{:06}", m.manifest_id + 2));
+    std::fs::write(&in_the_way, b"in the way").unwrap();
+    let _ = shard.compact_packs(&[first]);
+    assert!(shard.settle_seals().is_err(), "the seal panicked");
+    let pack = h.segments().join(format!("doc-{sealed:06}.pack"));
+    assert!(pack.exists(), "the seal renamed the log into its Pack");
+    assert!(
+        shard.pin().manifest().active_pack_id > sealed,
+        "below the active id"
+    );
+    shard.gc().unwrap();
+    assert!(
+        pack.exists(),
+        "GC never deletes the staged Pack of a seal that panicked"
+    );
+    drop(shard);
+    let _ = std::fs::remove_file(&in_the_way);
+    let shard = h.open(unsynced_fs());
+    assert_readable(&shard, 0..12, "after reopen");
+    assert_eq!(
+        shard.get(b"pending").unwrap().unwrap().payload,
+        cbor_payload(b"x")
+    );
+}
+
+#[test]
 fn op_ids_survive_a_seal_and_a_lost_directory_journal() {
     // FaultFs does not model fjall's files: losing the derived directories whole is the worst a
     // power cut can do to them. The sealed Pack then holds the Batches the directory rebuilds.
@@ -983,6 +1025,8 @@ fn writes_are_answered_while_a_publish_is_held(
     });
 }
 
+/// Compaction stays off (`compaction.interval` 0): a compaction reservation's publish on the
+/// writer still waits out a held publish, which these tests do not cover (thoth-ng-5eyq.84).
 fn gc_config() -> EngineConfig {
     let mut c = small_config();
     c.manifest.gc_interval = std::time::Duration::from_secs(1);

@@ -495,7 +495,9 @@ open once per Engine.
   Between groups (`maintain`, at least every `log.maintenance_interval`) it rotates the log for
   sealing, sweeps expired Op ids, and flushes the directory memtables of a quiet Shard. It
   never runs manifest GC, which holds the manifest publisher across its syncs and waits out any
-  publish's: its seal thread does (section 3.5, thoth-ng-5eyq.74). Any filesystem or directory
+  publish's: its seal thread does (section 3.5, thoth-ng-5eyq.74). It still takes the publisher
+  for a compaction reservation's publish (CC3), so that waits out a publish or GC in flight
+  (thoth-ng-5eyq.84 moves it to the compaction thread). Any filesystem or directory
   error is fatal to the writer: every waiting and later Batch fails until the Shard is reopened.
 - **Admission.** `Shard::append_batch` / `append_batch_within` validate and encode the Batch on
   the caller (`prepare`), then wait on the Ingest throttle (section 3.13), the ingest bytes
@@ -569,7 +571,8 @@ reads".
   that no root reaches. Roots are the committed manifest and its predecessor, pinned manifests
   and staged files. It runs on open, after each compaction run, and on the seal thread
   (`thoth-seal-{shard_id}`) every `manifest.gc_interval`, never on the writer, whose entries
-  would otherwise wait out a publish's renames and syncs (thoth-ng-5eyq.74); it frees resident
+  would otherwise wait out a publish's renames and syncs (thoth-ng-5eyq.74; a compaction
+  reservation's publish on the writer still does, thoth-ng-5eyq.84); it frees resident
   lists and index file handles of files no longer named.
 
 ### 3.6 Canonical compaction
