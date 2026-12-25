@@ -429,8 +429,9 @@ pub struct Coordinator {
     /// at its catch-up) never meet a reconcile; a change is reconciled here before it is
     /// answered; a drop's task is claimed only once no reconcile that read the Collection active
     /// is opening its Shards; and no create runs while a join or a recovery replaces the
-    /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's
-    /// and a Node's first group's timing (`groups::decide`); the reconcile's reports commit out of
+    /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's,
+    /// a Node's first group's timing (`groups::decide`) and the field dictionary of a Collection
+    /// of before, asked until it commits (`local_dictionary`); the reconcile's reports commit out of
     /// it, each made from a Catalog this Node reconciled to ([`Coordinator::report_placed`],
     /// thoth-ng-5eyq.69).
     changes: Mutex<()>,
@@ -1692,7 +1693,9 @@ impl Coordinator {
     /// the declared fields. The copy assigns no id. A Collection created before the catalog held
     /// field dictionaries first records the copy's names there: until that commit the copy is
     /// their only record and is left as it is, so a cut on either side of it is finished by the
-    /// reconcile at the next start.
+    /// reconcile at the next start. Its Shards open only once that commit is applied here, so it
+    /// is asked again while no Catalog Leader commits it in time, as at a cluster's start, until
+    /// the Node stops, rather than leaving them not open until a restart (thoth-ng-5eyq.69).
     fn local_dictionary(
         &self,
         c: &Collection,
@@ -1703,9 +1706,27 @@ impl Coordinator {
             Some(_) => c,
             None => {
                 let names = local.names();
-                let change = Change::FieldDictionary { id: c.id, names };
-                recorded = (self.applied(c.id, change))
-                    .map_err(|e| format!("recording the field dictionary: {e:?}"))?;
+                let failed = |e: ApiError| format!("recording the field dictionary: {e:?}");
+                recorded = loop {
+                    // A commit that was late may have landed since.
+                    let applied = self.applied_collection(c.id).map_err(failed)?;
+                    if applied.field_ids.is_some() {
+                        break applied;
+                    }
+                    let names = names.clone();
+                    match self
+                        .catalog
+                        .commit(Change::FieldDictionary { id: c.id, names })
+                    {
+                        Err(CatalogError::Unavailable(e)) if self.stopping().is_none() => {
+                            tracing::warn!(collection = %c.name, collection_id = %c.id, error = e, "the catalog does not record the Collection's field dictionary yet: asked again");
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        committed => {
+                            committed.map_err(catalog_error).map_err(failed)?;
+                        }
+                    }
+                };
                 tracing::info!(collection = %c.name, collection_id = %c.id, version = recorded.version, "the catalog records the Collection's field dictionary");
                 &recorded
             }

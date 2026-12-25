@@ -309,7 +309,8 @@ changed it.
   copy of its field dictionary
   (`FieldDictionaryStore`, `data_dir/collections/{id}/fields/`) from the Catalog's `field_ids`,
   which the change declaring a field assigns (`local_dictionary`; a Collection of before first
-  records its local copy in the Catalog, `Change::FieldDictionary`), take the declared fields'
+  records its local copy in the Catalog, `Change::FieldDictionary`, asked again while no Catalog
+  Leader commits it, `thoth-ng-5eyq.69`), take the declared fields'
   ids from the Catalog, open each Shard placed on this Node through `ShardHost::open` and bring
   its Schema into line (`host::align`); a Collection with no Shard here is left alone, and a
   Node that does not hold a Collection of before's local copy never records it. A hosted

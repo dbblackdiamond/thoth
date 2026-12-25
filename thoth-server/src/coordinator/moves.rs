@@ -4744,6 +4744,94 @@ mod tests {
         stop(a);
     }
 
+    /// thoth-ng-5eyq.69: the field dictionary of a Collection of before, which its Shards on a
+    /// Node wait for to open there, is asked again while no Catalog Leader commits it, past the
+    /// 10 s a change made under `changes` waits, which left them not open until a restart.
+    #[test]
+    fn a_collection_of_before_records_its_field_dictionary_once_a_catalog_leader_answers_again() {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let a = open(dirs[0].path(), &network);
+        let (b, third) = (
+            open(dirs[1].path(), &network),
+            open(dirs[2].path(), &network),
+        );
+        for node in [&b, &third] {
+            rt.block_on(node.join(a.node_id().to_string())).unwrap();
+        }
+        eventually("three voters", || {
+            let voters = a.catalog().nodes.values().filter(|n| n.voter).count();
+            voters == 3 && [&b, &third].iter().all(|n| !n.catalog.joint())
+        });
+
+        // A Collection of before, its field ids in no Catalog: no reconcile opens it meanwhile.
+        let held: Vec<_> = [&a, &b, &third].map(|n| lock(&n.changes)).into();
+        let id = Uuid::now_v7();
+        let title = ("title".to_string(), crate::catalog::FieldDecl::default());
+        let collection = Collection {
+            tenant_id: 1,
+            name: "before".into(),
+            id,
+            state: CollectionState::Active,
+            shards: crate::catalog::shard_ranges(1),
+            fields: std::collections::BTreeMap::from([title]),
+            dropped_fields: Default::default(),
+            field_ids: None,
+            active: Vec::new(),
+            reported: Default::default(),
+            codebooks: Default::default(),
+            version: 0,
+            data_replicas: 1,
+            search_replicas: None,
+        };
+        let max_collections = u32::MAX;
+        let create = Change::Create {
+            collection,
+            max_collections,
+        };
+        a.catalog.commit(create).unwrap();
+        eventually("B holds it", || {
+            b.catalog().collection(1, "before").is_some()
+        });
+        let c = b.catalog().collection(1, "before").unwrap().clone();
+        let fields = dirs[3].path().join("fields");
+        let local = thoth_engine::fields::FieldDictionaryStore::open(
+            Arc::new(RealFs),
+            &fields,
+            1,
+            id.as_u128(),
+        );
+        let local = local.unwrap();
+        local.extend(&["title".to_string()]).unwrap();
+
+        // B, cut off past the 10 s, records it once it hears a Catalog Leader again.
+        let (ida, idb, idt) = (a.node_id(), b.node_id(), third.node_id());
+        for other in [ida, idt] {
+            network.partition(&idb.to_string(), &other.to_string());
+        }
+        let recording = {
+            let b = Arc::clone(&b);
+            std::thread::spawn(move || b.local_dictionary(&c, &local))
+        };
+        std::thread::sleep(super::super::CHANGE_WAIT + Duration::from_secs(2));
+        network.heal();
+        assert_eq!(recording.join().unwrap(), Ok(vec![0]));
+        assert!(b
+            .catalog()
+            .collection(1, "before")
+            .unwrap()
+            .field_ids
+            .is_some());
+        drop(held);
+        stop(b);
+        stop(third);
+        stop(a);
+    }
+
     /// Shard 0 of `c`, on A alone, reset onto B once A is cut off, with B cut at the `point` the
     /// reset next reaches; B then restarts on what the cut left. A third Node joined first, the
     /// call made through it, or, `recovered`, none did and B was recovered the only voter, A
