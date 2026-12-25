@@ -1987,6 +1987,27 @@ fn retaining(configs: impl IntoIterator<Item = Config>) -> Vec<Config> {
 fn behind_the_purge(
     network: &Arc<InMemoryNetwork>,
     nodes: &mut Vec<Node>,
+    at: (usize, &Config, Uuid),
+    identity: ShardIdentity,
+    writes: std::ops::Range<u64>,
+    write: impl Fn(&Node, u64),
+) {
+    behind_the_purge_on(
+        Arc::new(RealFs),
+        network,
+        nodes,
+        at,
+        identity,
+        writes,
+        write,
+    );
+}
+
+/// [`behind_the_purge`], Node `n` restarted with its files through `fs`.
+fn behind_the_purge_on(
+    fs: Arc<dyn Fs>,
+    network: &Arc<InMemoryNetwork>,
+    nodes: &mut Vec<Node>,
     (n, config, to): (usize, &Config, Uuid),
     identity: ShardIdentity,
     writes: std::ops::Range<u64>,
@@ -2011,7 +2032,7 @@ fn behind_the_purge(
         purged(&nodes[q]) > 40
     });
     hand_to(nodes, q, identity);
-    nodes.insert(n, up(Arc::new(RealFs), config, network));
+    nodes.insert(n, up(fs, config, network));
 }
 
 /// The Replica generation `node`'s Replica of Shard `identity` serves, once it runs.
@@ -3573,14 +3594,7 @@ fn a_node_cut_off_during_a_drop_stops_its_replica_off_its_catalog_changes_and_re
 /// long its close took, and the Primary Replicas it held as it began to and those it handed
 /// over, as it says.
 fn planned_stop(network: &InMemoryNetwork, node: Node) -> (Duration, Option<(usize, usize)>) {
-    node.coordinator.stop(Stop::Terminated);
-    let start = Instant::now();
-    node.coordinator.close();
-    let closed = start.elapsed();
-    let handed_over = node.coordinator.groups().handed_over();
-    network.stop(&node.id().to_string());
-    stop(node);
-    (closed, handed_over)
+    planned_stop_within(network, node, || {})
 }
 
 /// The longest election timeout of a Shard's group (`group::config`).
@@ -3730,6 +3744,160 @@ fn a_planned_stop_whose_hand_over_no_data_replica_answers_stops_all_the_same_in_
         );
     });
 }
+
+/// The real filesystem, where an import into a Replica generation waits at its first directory
+/// loaded while `held` is set, as a slow disk holds it; the crash points it passes, in `seen`.
+struct ImportHeld {
+    held: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Fs for ImportHeld {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.create(path)
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        RealFs.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        RealFs.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        RealFs.sync_dir(dir)
+    }
+    fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        self.seen.lock().unwrap().push(name.to_owned());
+        while name == "import.directory_loaded" && self.held.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+/// thoth-ng-5eyq.68: a Node stops as planned while its Replica imports a Shard snapshot, the
+/// import waiting on its disk. Its close ends within the planned stop's bound, where it waited
+/// up to 30 s for the import to let go of the Replica's Shard; once the disk answers, the import
+/// goes no further. Back, the Replica is sent a Shard snapshot again, installs it and catches
+/// up. Fails with the close waiting the import out (30 s), and with the import finishing.
+#[test]
+fn a_planned_stop_with_a_shard_snapshot_import_under_way_closes_in_its_bound_and_the_replica_catches_up_once_back(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs = retaining(
+        dirs.iter()
+            .map(|d| node_config(d.path(), Duration::from_secs(30))),
+    );
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let identity = c.identity(0);
+    let write = |node: &Node, i: u64| {
+        let put = || put(node, "replicated", i, "");
+        let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+        assert_eq!(status, StatusCode::OK, "{written}");
+    };
+    for i in 0..10 {
+        write(&nodes[i as usize % 3], i);
+    }
+    let p = led(&nodes, identity);
+    let (d, to) = ((p + 1) % 3, nodes[(p + 2) % 3].id());
+    let (held, seen) = (Arc::new(AtomicBool::new(true)), Arc::default());
+    let fs = Arc::new(ImportHeld {
+        held: Arc::clone(&held),
+        seen: Arc::clone(&seen),
+    });
+    let at = (d, &configs[d], to);
+    behind_the_purge_on(fs, &network, &mut nodes, at, identity, 10..200, write);
+    network.heal();
+    let reached = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "import.directory_loaded")
+    };
+    until(Duration::from_secs(120), "an import under way", reached);
+    let leaving = nodes.remove(d);
+    let (closed, _) = planned_stop_within(&network, leaving, || {
+        // The disk answers again once the close ended: the import, its Replica stopped, goes
+        // no further.
+        held.store(false, Ordering::SeqCst);
+    });
+    assert!(closed < CLOSE_BOUND, "{closed:?}");
+    let back = loop {
+        let opened = Coordinator::open_on(Arc::new(RealFs), &configs[d], Arc::clone(&network));
+        match opened {
+            Ok(coordinator) => break coordinator,
+            // What the import held of the Engine goes once it gave up.
+            Err(e) if e.to_string().ends_with("Locked") => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let unmarked = seen.lock().unwrap().iter().any(|p| p == "import.unmarked");
+    assert!(!unmarked, "the import went on: {:?}", seen.lock().unwrap());
+    nodes.insert(
+        d,
+        Node {
+            api: thoth_server::http::router(Arc::clone(&back)),
+            coordinator: back,
+        },
+    );
+    until(
+        Duration::from_secs(120),
+        "a Shard snapshot installed",
+        || generation_on(&nodes[d], identity).is_some_and(|g| g >= 1),
+    );
+    let primary = led(&nodes, identity);
+    write(&nodes[primary], 200);
+    let committed = |n: &Node| {
+        let m = replica_on(n, identity)
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .clone();
+        m.last_applied.map(|l| l.index)
+    };
+    let target = committed(&nodes[primary]);
+    until(Duration::from_secs(60), "caught up", || {
+        committed(&nodes[d]) >= target
+    });
+}
+
+/// [`planned_stop`], `then` called once its close ended.
+fn planned_stop_within(
+    network: &InMemoryNetwork,
+    node: Node,
+    then: impl FnOnce(),
+) -> (Duration, Option<(usize, usize)>) {
+    node.coordinator.stop(Stop::Terminated);
+    let start = Instant::now();
+    node.coordinator.close();
+    let closed = start.elapsed();
+    then();
+    let handed_over = node.coordinator.groups().handed_over();
+    network.stop(&node.id().to_string());
+    stop(node);
+    (closed, handed_over)
+}
+
+/// A planned stop's close at most: the product's bound for the whole close and a loaded
+/// machine's margin.
+const CLOSE_BOUND: Duration =
+    Duration::from_secs(thoth_server::coordinator::CLOSE_WITHIN.as_secs() + 2);
 
 /// Node `node`'s admin port.
 fn admin_of(node: &Node) -> Router {

@@ -1784,8 +1784,17 @@ impl Groups {
     /// waits on its storage. An open under way ends first, under the Shard's gate, and finding
     /// its start overtaken stops its Replica itself; a start after this one opens only once
     /// this stop has passed the gate, so no two opens of one Replication WAL overlap: the gate
-    /// stays, one per Shard, as long as a start may follow.
+    /// stays, one per Shard, as long as a start may follow. It waits [`LET_GO_WITHIN`] at most
+    /// for its Shard to be let go once its Raft stopped.
     pub fn stop(&self, identity: ShardIdentity) {
+        self.stop_by(identity, None);
+    }
+
+    /// [`Self::stop`], by `by` if given, the planned stop's bound: past it, its Raft may still be
+    /// stopping, or its start still opening, which then stops it, and its Shard still held, by
+    /// an entry its Engine applies or a call in flight, which closes it once it ends; it stops
+    /// all the same. A Shard snapshot it imports gives up at its next record.
+    fn stop_by(&self, identity: ShardIdentity, by: Option<Instant>) {
         // What a transfer to it staged is not taken again.
         let staged = lock(&self.incoming).remove(&identity);
         drop(staged);
@@ -1803,30 +1812,45 @@ impl Groups {
         };
         let gate = self.gate(identity);
         let began = Instant::now();
+        let stopping = async {
+            let _one = gate.lock().await;
+            if let Some(replica) = &replica {
+                replica.shutdown().await;
+            }
+        };
         // Waiting on a runtime may not happen on an async thread: on a thread of its own.
-        std::thread::scope(|s| {
-            s.spawn(|| {
+        let stopped = std::thread::scope(|s| {
+            let stopped = s.spawn(|| {
                 running.runtime.block_on(async {
-                    let _one = gate.lock().await;
-                    if let Some(replica) = &replica {
-                        replica.shutdown().await;
+                    match by {
+                        Some(by) => (tokio::time::timeout_at(by.into(), stopping).await).is_ok(),
+                        None => {
+                            stopping.await;
+                            true
+                        }
                     }
                 })
             });
+            stopped
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))
         });
         drop(replica);
         let took = began.elapsed();
-        if took > Duration::from_secs(5) {
+        if !stopped {
+            tracing::warn!(shard = %identity.label(), ?took, "a Replica's Replication group did not stop within the planned stop's bound: its start, or what its Raft was doing, holds it; it stops all the same");
+        } else if took > Duration::from_secs(5) {
             tracing::warn!(shard = %identity.label(), ?took, "a Replica's Replication group was slow to stop: its start, or what its Raft was doing, held it");
         }
         // Its state machine's task lets go of the Shard soon after the Raft stops.
-        let start = Instant::now();
-        while Weak::strong_count(&shard) > 1 && start.elapsed() < Duration::from_secs(30) {
+        let by = by.unwrap_or_else(|| Instant::now() + LET_GO_WITHIN);
+        while Weak::strong_count(&shard) > 1 && Instant::now() < by {
             std::thread::sleep(Duration::from_millis(10));
         }
         let held = Weak::strong_count(&shard);
         if held > 1 {
-            tracing::warn!(shard = %identity.label(), held, "a stopped Replica's Shard was not let go within 30s: it stops all the same");
+            let waited = began.elapsed();
+            tracing::warn!(shard = %identity.label(), held, ?waited, "a stopped Replica's Shard was not let go in time, held by a Shard snapshot's import or an entry its Engine applies, waiting on its disk, or by a call in flight, which closes it once it ends: it stops all the same");
         }
     }
 
@@ -1853,8 +1877,9 @@ impl Groups {
     /// ([`Self::leave_all`]), begun now if not yet, ended: within [`LEAVE_WITHIN`] of their
     /// start, past which each Replica stops all the same and its group elects. The Replicas stop
     /// together, each on a thread of its own, so a planned stop waits on the slowest one's
-    /// storage, not on the sum of theirs (thoth-ng-5eyq.52). Blocking.
-    pub fn stop_all(&self) {
+    /// storage, not on the sum of theirs (thoth-ng-5eyq.52), and none past `by`, the planned
+    /// stop's bound (thoth-ng-5eyq.68). Blocking.
+    pub fn stop_all(&self, by: Instant) {
         self.leave_all();
         let leaving = lock(&self.leaving).take();
         if let (Some(running), Some(leaving)) = (self.running.get(), leaving) {
@@ -1880,7 +1905,7 @@ impl Groups {
         let identities: Vec<_> = lock(&self.members).keys().copied().collect();
         std::thread::scope(|s| {
             for identity in identities {
-                s.spawn(move || self.stop(identity));
+                s.spawn(move || self.stop_by(identity, Some(by)));
             }
         });
     }
@@ -1952,6 +1977,12 @@ impl Drop for Groups {
         let _ = stopped.join();
     }
 }
+
+/// How long a Replica stopped outside a planned stop, its Collection dropped or its Search-only
+/// Replica no longer placed, waits for its Shard to be let go once its Raft stopped
+/// ([`Groups::stop`]), on a thread of its own, before it stops all the same. A planned stop
+/// waits to its own bound instead ([`Groups::stop_all`]).
+const LET_GO_WITHIN: Duration = Duration::from_secs(30);
 
 /// How long a planned stop waits for each Data Replica it hands a Primary Replica's role to
 /// ([`leave`]): two heartbeat intervals, where a healthy hand-over takes a few round trips.

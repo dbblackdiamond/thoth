@@ -109,12 +109,12 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// A request unanswered this long after it was sent, its deadline and a loaded machine's margin
 /// past, is a violation.
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
-/// A planned stop's close, by the product's own bounds: the hand-overs' (`LEAVE_WITHIN` and its
-/// second, 6 s), then each Replica's stop letting go of its Shard (30 s, the Replicas together
-/// since thoth-ng-5eyq.52), and 4 s for their Rafts to stop and the shard ops in flight to end,
-/// which no bound of the product's holds. A stop past it held something past those bounds
-/// (thoth-ng-5eyq.57): [`held_open`] says which Replica, running or stopped, and its Shard's
-/// holders.
+/// A planned stop's close. The product bounds it as a whole at 10 s, its hand-overs included
+/// (`coordinator::CLOSE_WITHIN`, thoth-ng-5eyq.68); this stays at what its bounds added up to
+/// before (the hand-overs' 6 s, each Replica's 30 s to let go of its Shard and 4 s), so a run
+/// fails only on a close that ignores the product's bound. A stop past it held something past
+/// that bound (thoth-ng-5eyq.57): [`held_open`] says which Replica, running or stopped, and its
+/// Shard's holders.
 const CLOSE_WITHIN: Duration = Duration::from_secs(40);
 /// A Node's Coordinator let go of and dropped, once it is stopped, crashed or its power cut.
 const STOP_WITHIN: Duration = Duration::from_secs(60);
@@ -253,9 +253,8 @@ fn stream(seed: u64, k: u64) -> u64 {
 }
 
 /// What Node `c` still holds open of each Shard it hosts, for a planned stop that does not
-/// close: whether the Replica still runs (its Raft's stop, which no bound of the product's
-/// holds) or stopped with its Shard held (past its 30 s let-go), and how many hold its Shard,
-/// its host one of them.
+/// close: whether the Replica still runs (its Raft's stop) or stopped with its Shard held, and
+/// how many hold its Shard, its host one of them.
 fn held_open(c: &Coordinator) -> String {
     let running: Vec<ShardIdentity> = (c.groups().running_replicas().into_iter())
         .map(|(i, _)| i)
