@@ -493,9 +493,10 @@ open once per Engine.
   `docs/active.log`, `sync_data` once, record outcomes in the Operation directory and PK
   writes in one fjall batch, then acknowledge each with an `Ack` (`first_seq`, `last_seq`).
   Between groups (`maintain`, at least every `log.maintenance_interval`) it rotates the log for
-  sealing, sweeps expired Op ids, runs manifest GC every `manifest.gc_interval`, and flushes the
-  directory memtables of a quiet Shard. Any filesystem or directory error is fatal to the
-  writer: every waiting and later Batch fails until the Shard is reopened.
+  sealing, sweeps expired Op ids, and flushes the directory memtables of a quiet Shard. It
+  never runs manifest GC, which holds the manifest publisher across its syncs and waits out any
+  publish's: its seal thread does (section 3.5, thoth-ng-5eyq.74). Any filesystem or directory
+  error is fatal to the writer: every waiting and later Batch fails until the Shard is reopened.
 - **Admission.** `Shard::append_batch` / `append_batch_within` validate and encode the Batch on
   the caller (`prepare`), then wait on the Ingest throttle (section 3.13), the ingest bytes
   budget and the group-commit backlog, in that order, before handing it to the writer.
@@ -566,8 +567,10 @@ reads".
   names. `Staged` guards keep written-but-unpublished files out of GC's reach.
 - **GC** (`ManifestStore::gc`, through `Shared::gc`): deletes Packs, manifests and derived files
   that no root reaches. Roots are the committed manifest and its predecessor, pinned manifests
-  and staged files. It runs on open and on the writer's tick every `manifest.gc_interval`, and
-  frees resident lists and index file handles of files no longer named.
+  and staged files. It runs on open, after each compaction run, and on the seal thread
+  (`thoth-seal-{shard_id}`) every `manifest.gc_interval`, never on the writer, whose entries
+  would otherwise wait out a publish's renames and syncs (thoth-ng-5eyq.74); it frees resident
+  lists and index file handles of files no longer named.
 
 ### 3.6 Canonical compaction
 
@@ -962,7 +965,7 @@ all completed. Completion is per Shard, not atomic across Shards.
 | Codebook trainer | `thoth-trainer` | every `vector.trainer_interval`; not on a Server's Shards | `indexes/cb-*.cbk` | Codebook in each Shard's manifest |
 | Codebooks across Nodes | `thoth-trainer-codebooks` | the Node's start, each change it applies, every `vector.trainer_interval` | `codebooks/{id}/`, `indexes/cb-*.cbk` | the trainer's `Change::Codebook`; the version in each Replica's manifest |
 | Resident list load | `resident-lists` | a probe of a Segment whose lists fit the free room | none (memory) | none |
-| Manifest GC | writer `thoth-log-{n}` | on open and every `manifest.gc_interval` | deletes files | none |
+| Manifest GC | `thoth-seal-{n}` | on open, after a compaction run, and every `manifest.gc_interval` | deletes files | none |
 | Op id sweep | writer `thoth-log-{n}` | every `log.op_id_sweep_interval` | Operation directory | none |
 | Memtable flushes | fjall workers | memtable rotation by the Engine or fjall | fjall tables under `directories/` | `pk_directory_seq` |
 | malloc trim | `thoth-trim` | every 10 s (Linux, glibc) | none | none |

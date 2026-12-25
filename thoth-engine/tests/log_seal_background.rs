@@ -5,10 +5,13 @@ use common::*;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind};
-use thoth_engine::log::{metric_names, AppendError, Shard};
+use thoth_engine::log::{metric_names, AppendError, CommittedBatch, Engine, Shard};
+use thoth_engine::manifest::ManifestDelta;
 use thoth_engine::telemetry::Telemetry;
+use thoth_format::EntryId;
 
 fn seal_config() -> EngineConfig {
     let mut c = small_config();
@@ -913,4 +916,123 @@ fn a_parked_reservation_gets_the_failure_when_the_seal_fails_the_writer() {
         matches!(outcome, Err(thoth_engine::log::LogError::WriterStopped(_))),
         "{outcome:?}"
     );
+}
+
+/// How long the writer may take to answer a write while a manifest publish is held: it answers
+/// in milliseconds; a writer waiting on the publisher never answers until the publish ends.
+const HELD_PUBLISH_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn manifests_on_disk(h: &Harness) -> usize {
+    let names = std::fs::read_dir(&h.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name());
+    names
+        .filter(|n| n.to_string_lossy().starts_with("MANIFEST-"))
+        .count()
+}
+
+/// Holds a manifest publish of another thread inside the publisher lock, just before its
+/// `CURRENT` rename, as a rename that takes seconds under disk load would, and lets manifest GC
+/// fall due. Each of 20 writes must still be answered within [`HELD_PUBLISH_BOUND`]: the writer
+/// never waits on the publisher (thoth-ng-5eyq.74). Released, the publish commits, and the
+/// periodic GC, which waited for it off the writer, removes the superseded manifests.
+fn writes_are_answered_while_a_publish_is_held(
+    h: &Harness,
+    shard: Arc<Shard>,
+    fs: &HookFs,
+    write: impl Fn(&Shard, u64) + Send + 'static,
+) {
+    for _ in 0..3 {
+        shard.publish(ManifestDelta::default()).unwrap();
+    }
+    assert!(manifests_on_disk(h) > 2);
+    *fs.pause_at.lock().unwrap() = Some("current.synced");
+    let publisher = {
+        let shard = Arc::clone(&shard);
+        std::thread::spawn(move || shard.publish(ManifestDelta::default()).map(|_| ()))
+    };
+    fs.wait_paused();
+    h.clock.advance(h.config.manifest.gc_interval);
+    // Many writer ticks: one that ran GC on the writer would be waiting on the publisher now.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let (answered, answers) = std::sync::mpsc::channel();
+    let writer = {
+        let shard = Arc::clone(&shard);
+        std::thread::spawn(move || {
+            for i in 0..20 {
+                write(&shard, i);
+                if answered.send(i).is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    for i in 0..20 {
+        let got = answers.recv_timeout(HELD_PUBLISH_BOUND);
+        assert_eq!(
+            got,
+            Ok(i),
+            "write {i} unanswered within {HELD_PUBLISH_BOUND:?} while a publish is held"
+        );
+    }
+    fs.release();
+    join_within(writer, "the writes");
+    join_within(publisher, "the held publish").unwrap();
+    eventually("periodic GC removes the superseded manifests", || {
+        manifests_on_disk(h) <= 2
+    });
+}
+
+fn gc_config() -> EngineConfig {
+    let mut c = small_config();
+    c.manifest.gc_interval = std::time::Duration::from_secs(1);
+    c.validate().unwrap();
+    c
+}
+
+#[test]
+fn one_copy_writes_are_acknowledged_while_a_manifest_publish_is_held_in_its_rename() {
+    let h = harness_with(gc_config());
+    let fs = Arc::new(HookFs::default());
+    let shard = Arc::new(h.open(fs.clone()));
+    let _release = fs.release_on_drop();
+    writes_are_answered_while_a_publish_is_held(&h, shard.clone(), &fs, |shard, i| {
+        append(
+            shard,
+            &format!("op-{i}"),
+            vec![put(&format!("pk-{i}"), b"v")],
+        )
+        .unwrap();
+    });
+    for i in 0..20 {
+        assert!(shard.get(format!("pk-{i}").as_bytes()).unwrap().is_some());
+    }
+}
+
+#[test]
+fn committed_entries_are_applied_while_a_manifest_publish_is_held_in_its_rename() {
+    let h = harness_with(gc_config());
+    let fs = Arc::new(HookFs::default());
+    let directories = h.root.join("derived").join("directories");
+    let engine = Engine::open(&directories, h.config.clone()).unwrap();
+    let shard = engine.open_replicated_shard(fs.clone(), &h.root, IDENTITY, h.clock.clone());
+    let shard = Arc::new(shard.unwrap());
+    let _release = fs.release_on_drop();
+    let at = h.clock.now_ms();
+    writes_are_answered_while_a_publish_is_held(&h, shard.clone(), &fs, move |shard, i| {
+        let op_id = format!("op-{i}").into_bytes();
+        let mutations = vec![put(&format!("pk-{i}"), b"v")];
+        let batch = shard.prepare_replicated(op_id, mutations, at, 3_600_000);
+        let committed = CommittedBatch {
+            entry: EntryId {
+                primary_term: 1,
+                index: i + 1,
+            },
+            proposed_at_ms: at,
+            op_id_retention_ms: 3_600_000,
+            batch: batch.unwrap().0,
+        };
+        block_on(shard.apply_committed(committed)).unwrap();
+    });
+    assert_eq!(shard.applied().unwrap().entry.unwrap().index, 20);
 }

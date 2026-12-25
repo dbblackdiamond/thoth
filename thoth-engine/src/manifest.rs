@@ -1183,7 +1183,12 @@ pub struct ManifestStore {
     root: PathBuf,
     segments: PathBuf,
     identity: ShardIdentity,
-    /// The publisher: held across a whole publish or GC, so they are serialized.
+    /// The publisher: held across a whole publish or GC, so they are serialized. It keeps each
+    /// delta applied to the latest manifest, ids and `CURRENT` swaps in one order, one
+    /// `CURRENT.tmp` at a time, `in_doubt` and `closed` final (M2, M3), the Replication
+    /// checkpoint read in publish order (RS4), and GC's roots unchanged until its last removal
+    /// (M6). Readers never take it (`committed`). It is held across renames and syncs, so no
+    /// thread that applies entries takes it: GC runs on the seal worker (thoth-ng-5eyq.74).
     latest: Mutex<Latest>,
     /// `latest.current` for readers, replaced under `latest` once a publish committed: pins
     /// and reads never wait out a publish's syncs or a GC (thoth-ng-e5h).

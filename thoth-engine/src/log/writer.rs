@@ -102,7 +102,6 @@ pub(crate) struct Writer {
     /// When the active log received its first Batch; `None` while it is empty.
     first_batch_at: Option<u64>,
     last_sweep: u64,
-    last_gc: u64,
     /// The last sweep hit its batch limit: continue on the next tick.
     sweep_pending: bool,
     /// The committed and visibility-applied Seqs at the last tick that saw them move, and when;
@@ -132,9 +131,10 @@ impl Writer {
         let seal_thread = {
             let (shared, pack, metrics) =
                 (Arc::clone(&shared), config.pack.clone(), metrics.clone());
+            let gc = (config.log.maintenance_interval, config.manifest.gc_interval);
             std::thread::Builder::new()
                 .name(format!("thoth-seal-{}", recovered.header.origin_shard_id))
-                .spawn(move || sealer::run(shared, pack, pool, metrics, jobs, done))
+                .spawn(move || sealer::run(shared, pack, gc, pool, metrics, jobs, done))
                 .map_err(crate::fs::FsError::Io)?
         };
         let mut writer = Self {
@@ -154,7 +154,6 @@ impl Writer {
             // A recovered log's age is unknown: count it from now.
             first_batch_at: (!empty).then_some(now),
             last_sweep: now,
-            last_gc: now,
             sweep_pending: false,
             quiet: ((0, 0), None),
             releasing: false,
@@ -788,14 +787,6 @@ impl Writer {
             if self.shared.engine.holds_inactive_memtables() {
                 self.shared.ops.rotate_to_release()?;
             }
-        }
-        let gc_every = self.config.manifest.gc_interval.as_millis() as u64;
-        if now.saturating_sub(self.last_gc) >= gc_every {
-            // Not fatal: a failed GC leaves garbage, and the next run recomputes reachability.
-            if let Err(error) = self.shared.gc() {
-                tracing::warn!(%error, "manifest GC failed");
-            }
-            self.last_gc = now;
         }
         let due =
             now.saturating_sub(self.last_sweep) >= log.op_id_sweep_interval.as_millis() as u64;

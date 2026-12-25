@@ -8,8 +8,9 @@ use crate::config::PackConfig;
 use crate::fs::FsFile;
 use crate::manifest::{ManifestDelta, Staged};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 use thoth_format::FileHeader;
 
 /// One rotated log to seal.
@@ -28,10 +29,13 @@ pub(crate) struct SealJob {
 }
 
 /// Seals each job in turn and reports each outcome on `done`. A panic is reported as a failure:
-/// the writer must learn of it, or it would wait forever.
+/// the writer must learn of it, or it would wait forever. Every `gc_every` by the Shard's clock,
+/// checked each `tick`, it runs manifest GC: GC holds the manifest publisher across its syncs and
+/// waits out any publish's, so the writer, which applies entries, never runs it (thoth-ng-5eyq.74).
 pub(crate) fn run(
     shared: Arc<Shared>,
     config: PackConfig,
+    (tick, gc_every): (Duration, Duration),
     pool: PoolHold,
     metrics: LogMetrics,
     jobs: Receiver<SealJob>,
@@ -40,20 +44,37 @@ pub(crate) fn run(
     // A failed seal's Pack may be written and unpublished, below `active_pack_id`: its staging
     // keeps GC off it until the Shard closes, and the next open adopts it or seals again.
     let mut failed: Vec<Staged> = Vec::new();
-    for job in jobs {
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            seal(&shared, &config, &pool, &metrics, job, &mut failed)
-        }))
-        .unwrap_or_else(|_| {
-            Err(LogError::WriterStopped(
-                "the background seal worker panicked".into(),
-            ))
-        });
-        if let Err(error) = &outcome {
-            tracing::error!(%error, "background seal failed; the Shard must be reopened");
+    let mut last_gc = shared.clock.now_ms();
+    loop {
+        match jobs.recv_timeout(tick) {
+            Ok(job) => {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    seal(&shared, &config, &pool, &metrics, job, &mut failed)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(LogError::WriterStopped(
+                        "the background seal worker panicked".into(),
+                    ))
+                });
+                if let Err(error) = &outcome {
+                    tracing::error!(%error, "background seal failed; the Shard must be reopened");
+                }
+                if done.send(outcome).is_err() {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
-        if done.send(outcome).is_err() {
-            return;
+        let now = shared.clock.now_ms();
+        if now.saturating_sub(last_gc) >= gc_every.as_millis() as u64 {
+            // Not fatal: a failed GC leaves garbage, and the next run recomputes reachability.
+            match catch_unwind(AssertUnwindSafe(|| shared.gc())) {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "manifest GC failed"),
+                Err(_) => tracing::error!("manifest GC panicked"),
+            }
+            last_gc = now;
         }
     }
 }
