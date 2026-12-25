@@ -120,8 +120,13 @@ pub(crate) struct EngineInner {
     pub trainer: crate::vector::Trainer,
     /// Every Shard's ingest throttle shares its capacity estimate through it (ADR-0007).
     pub backlogged: Arc<super::throttle::Backlogged>,
-    /// By identity and Replica generation (0 but for a Shard snapshot's install).
+    /// By identity and Replica generation (0 but for a Shard snapshot's install). Held for no
+    /// I/O: every writer reads it for the budgets after each fjall batch (thoth-ng-5eyq.74).
     open: Mutex<HashMap<(ShardIdentity, u64), Keyspaces>>,
+    /// Held across a claim or a removal of keyspaces, syncs and renames included, and only
+    /// there: an entry enters `open` only under it, so a claim racing a removal of the same
+    /// identity either fails or claims the keyspaces before they can be removed.
+    claiming: Mutex<()>,
     /// Identities whose keyspaces were removed, keyed by [`dropped_key`], each [`FOR_GOOD`],
     /// never claimed again, or [`RETIRED`], claimed again by an import only.
     dropped: Keyspace,
@@ -184,6 +189,7 @@ impl Engine {
                 config,
                 db,
                 open: Mutex::default(),
+                claiming: Mutex::default(),
                 dropped,
                 stalled: Mutex::new(0.0),
                 rotating: Mutex::default(),
@@ -254,8 +260,8 @@ impl Engine {
         identity: ShardIdentity,
         generation: u64,
     ) -> Result<(), LogError> {
-        let open = self.inner.lock_open();
-        if open.contains_key(&(identity, generation)) {
+        let _claiming = self.inner.lock_claiming();
+        if self.inner.lock_open().contains_key(&(identity, generation)) {
             return Err(LogError::AlreadyOpen(identity));
         }
         self.inner.delete_generation(identity, generation)
@@ -316,8 +322,8 @@ impl Engine {
     /// removed, then the mark, durably. Its files are the caller's, removed first. A mark for
     /// good stays. Refused with [`LogError::AlreadyOpen`] while the identity is open.
     pub fn unretire_shard(&self, identity: ShardIdentity) -> Result<(), LogError> {
-        let open = self.inner.lock_open();
-        if open.keys().any(|(i, _)| *i == identity) {
+        let _claiming = self.inner.lock_claiming();
+        if self.inner.is_open(identity) {
             return Err(LogError::AlreadyOpen(identity));
         }
         if self.inner.retired(identity)? {
@@ -596,6 +602,15 @@ impl EngineInner {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn lock_claiming(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.claiming.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether any Replica generation of `identity` is open.
+    fn is_open(&self, identity: ShardIdentity) -> bool {
+        self.lock_open().keys().any(|(i, _)| *i == identity)
+    }
+
     /// Removes the keyspace `name` if it exists.
     fn delete_keyspace(&self, name: &str) -> Result<(), LogError> {
         if self.db.keyspace_exists(name) {
@@ -633,8 +648,8 @@ impl EngineInner {
     /// then removes its keyspaces; refused while it is open.
     fn remove_keyspaces(&self, identity: ShardIdentity, mark: &[u8]) -> Result<(), LogError> {
         // Held throughout, so a `register` cannot claim the identity between check and removal.
-        let open = self.lock_open();
-        if open.keys().any(|(i, _)| *i == identity) {
+        let _claiming = self.lock_claiming();
+        if self.is_open(identity) {
             return Err(LogError::AlreadyOpen(identity));
         }
         let key = dropped_key(identity);
@@ -681,12 +696,12 @@ impl EngineInner {
     ) -> Result<Slot, LogError> {
         // Taken before the keyspaces are opened: `remove_shard_keyspaces` holds it too, so an
         // open racing a drop either fails or claims the keyspaces before they can be removed.
-        let mut open = self.lock_open();
+        let _claiming = self.lock_claiming();
         let mark = self.dropped.get(dropped_key(identity))?;
         if mark.is_some_and(|m| !(clear && *m == *RETIRED)) {
             return Err(LogError::Dropped(identity));
         }
-        if open.contains_key(&(identity, generation)) {
+        if self.lock_open().contains_key(&(identity, generation)) {
             return Err(LogError::AlreadyOpen(identity));
         }
         if clear {
@@ -711,7 +726,8 @@ impl EngineInner {
             pk: self.db.keyspace(&name("pk"), point_gets)?,
             vis: self.db.keyspace(&name("vis"), point_gets)?,
         };
-        open.insert((identity, generation), keyspaces.clone());
+        self.lock_open()
+            .insert((identity, generation), keyspaces.clone());
         Ok(Slot {
             engine: Arc::clone(self),
             identity,
