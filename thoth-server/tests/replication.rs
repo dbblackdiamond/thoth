@@ -3412,8 +3412,10 @@ fn a_report_held_from_its_node_holds_back_no_create_drop_or_alter_sent_through_i
     // An alter through the first Node, on a thread of its own, so that the change through the
     // third Node goes out as soon as the third Node proposed its report. The Collection holds no
     // document, so each Node's Replica holds the new text definition Active at once, and each
-    // Node reports it. Answered 503 when the third Node's report goes out in one append with the
-    // first Node's: the third Node then waits for both, and the alter, committed, for it.
+    // Node reports it. The Catalog Leader may send the third Node's report and the first Node's
+    // in the same message, which the test then holds from the third Node too. The first Node
+    // then waits for the third Node to reconcile its report, and the alter is answered 503 though
+    // it is committed: the test takes 200 or 503 for it.
     let report_held = |field: &str| {
         asked.store(false, Ordering::SeqCst);
         held.store(true, Ordering::SeqCst);

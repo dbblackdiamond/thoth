@@ -233,7 +233,12 @@ impl Coordinator {
     /// ([`waits_for_release`]), a look at one that cannot lead, or refused so, raising the Move's
     /// progress (`thoth-ng-yyyx.64`): the Leader abandons a destination stuck, not one that
     /// builds or waits for a release. The fence answered, the tail appended and the promotion
-    /// each raise it too, an empty tail appending nothing (`thoth-ng-yyyx.107`).
+    /// each raise it too, an empty tail appending nothing (`thoth-ng-yyyx.107`). A change not
+    /// committed within `CHANGE_WAIT`, which may still commit, takes the step again: the
+    /// source's fence and the promotion here, asked again with the same state, append and
+    /// publish nothing (`Shard::set_replica`), the source answering the same Seq; both
+    /// catch-ups find nothing past it; and the change made again is refused once the first is in
+    /// the Catalog, which [`Self::move_on`] takes as done, or the next look finds the hand-over.
     fn take_over(
         &self,
         catalog: &Catalog,

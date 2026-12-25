@@ -433,7 +433,9 @@ pub struct Coordinator {
     /// a Node's first group's timing (`groups::decide`) and the field dictionary of a Collection
     /// of before, asked until it commits (`local_dictionary`); the reconcile's reports commit out of
     /// it, each made from a Catalog this Node reconciled to ([`Coordinator::report_placed`],
-    /// thoth-ng-5eyq.69).
+    /// thoth-ng-5eyq.69). So no alter answered is lost to another made here, but one answered
+    /// 503 whose commit lands late may be: the alter after it is checked against the Catalog
+    /// without it, and carries the Collection's whole fields as they stood there.
     changes: Mutex<()>,
     /// The `dropping` Collections whose drop task started on this Node since its start: each
     /// runs once per start ([`Coordinator::drops`]).
