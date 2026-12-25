@@ -275,6 +275,22 @@ fn sample_records() -> Vec<(&'static str, LogRecord)> {
             },
         ),
         (
+            "record_batch_commit_entry.hex",
+            LogRecord {
+                seq: 1006,
+                body: RecordBody::BatchCommit(BatchCommit {
+                    op_id: b"op-1".to_vec(),
+                    actual_count: 2,
+                    batch_crc32c: 0xdead_beef,
+                    committed_at_ms: 1_793_059_200_123,
+                    entry: Some(EntryId {
+                        primary_term: 4,
+                        index: 102,
+                    }),
+                }),
+            },
+        ),
+        (
             "record_primary_term_marker.hex",
             LogRecord {
                 seq: 1007,
@@ -337,6 +353,45 @@ fn a_stream_of_frames_decodes_one_after_another() {
         rest = &rest[consumed..];
     }
     assert!(rest.is_empty());
+}
+
+/// A Replication checkpoint with every optional part, and a new Shard's with none.
+#[test]
+fn replication_checkpoints_round_trip_golden_bytes() {
+    let full = ReplicationCheckpoint {
+        shard_incarnation: 3,
+        entry: Some(EntryId {
+            primary_term: 4,
+            index: 102,
+        }),
+        seq: 1037,
+        logical_time_ms: 1_700_000_000_000,
+        op_ids_expired_through_ms: Some(1_699_996_400_000),
+        policy_version: 2,
+        membership: Some(MembershipRecord {
+            entry: EntryId {
+                primary_term: 4,
+                index: 101,
+            },
+            encoded: b"three Data Replicas".to_vec(),
+        }),
+    };
+    let first = ReplicationCheckpoint {
+        policy_version: 2,
+        ..Default::default()
+    };
+    for (fixture, checkpoint) in [
+        ("replication_checkpoint.hex", full),
+        ("replication_checkpoint_first.hex", first),
+    ] {
+        let bytes = golden(fixture);
+        assert_eq!(
+            ReplicationCheckpoint::decode(&bytes).as_ref(),
+            Ok(&checkpoint),
+            "{fixture}"
+        );
+        assert_eq!(checkpoint.encode(), bytes, "{fixture}");
+    }
 }
 
 #[test]

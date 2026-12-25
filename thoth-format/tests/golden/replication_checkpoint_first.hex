@@ -1,0 +1,15 @@
+# Replication checkpoint, version 2, with nothing applied: a new Shard's, its optional
+# parts absent and written as zeros.
+02 00                      # version u16 = 2
+00                         # flags u8 = 0: no entry, no expiry, no membership
+00 00 00 00 00 00 00 00    # shard_incarnation u64 = 0
+00 00 00 00 00 00 00 00    # entry.primary_term u64 = 0 (absent)
+00 00 00 00 00 00 00 00    # entry.index u64 = 0 (absent)
+00 00 00 00 00 00 00 00    # seq u64 = 0
+00 00 00 00 00 00 00 00    # logical_time_ms u64 = 0
+00 00 00 00 00 00 00 00    # op_ids_expired_through_ms u64 = 0 (absent)
+02 00 00 00                # policy_version u32 = 2
+00 00 00 00 00 00 00 00    # membership entry.primary_term u64 = 0 (absent)
+00 00 00 00 00 00 00 00    # membership entry.index u64 = 0 (absent)
+00 00 00 00                # membership len u32 = 0
+69 d0 74 46                # crc32c over every byte before it = 0x4674d069

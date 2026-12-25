@@ -1,0 +1,13 @@
+# Log frame: BatchCommit of a Shard with a Replication group: the trailing pair of u64 names
+# the Replication WAL entry that carried the Batch (its Primary term and index).
+2f 00 00 00                # frame len u32 = 47
+60 84 06 70                # len_crc32c over the 4 len bytes = 0x70068460
+e3 54 d5 b1                # body crc32c over tag..body = 0xb1d554e3
+07                         # tag = BatchCommit
+ee 03 00 00 00 00 00 00    # seq u64 = 1006
+04 00 6f 70 2d 31          # op_id: len u16 = 4, "op-1"
+02 00 00 00                # actual_count u32 = 2
+ef be ad de                # batch_crc32c u32 = 0xdeadbeef
+7b 1c a8 7a a1 01 00 00    # committed_at_ms u64 = 1793059200123 (replicated logical time, Unix ms)
+04 00 00 00 00 00 00 00    # entry.primary_term u64 = 4 (Replication WAL entry, trailing, present)
+66 00 00 00 00 00 00 00    # entry.index u64 = 102

@@ -1,0 +1,19 @@
+# Replication checkpoint, version 2, every optional part present: how far a Replica has
+# applied its Shard's history, as its manifest carries it. The Membership is the
+# Replication group's own encoding, opaque here.
+02 00                      # version u16 = 2
+07                         # flags u8 = 7: entry (1) | op_ids_expired_through_ms (2) | membership (4)
+03 00 00 00 00 00 00 00    # shard_incarnation u64 = 3
+04 00 00 00 00 00 00 00    # entry.primary_term u64 = 4 (the last entry applied)
+66 00 00 00 00 00 00 00    # entry.index u64 = 102
+0d 04 00 00 00 00 00 00    # seq u64 = 1037
+00 68 e5 cf 8b 01 00 00    # logical_time_ms u64 = 1700000000000
+80 79 ae cf 8b 01 00 00    # op_ids_expired_through_ms u64 = 1699996400000
+02 00 00 00                # policy_version u32 = 2
+04 00 00 00 00 00 00 00    # membership entry.primary_term u64 = 4
+65 00 00 00 00 00 00 00    # membership entry.index u64 = 101
+13 00 00 00                # membership len u32 = 19
+74 68 72 65 65 20 44 61    # membership bytes = "three Data Replicas"
+74 61 20 52 65 70 6c 69
+63 61 73
+72 dd cc f5                # crc32c over every byte before it = 0xf5ccdd72
