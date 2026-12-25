@@ -58,7 +58,9 @@ during 9 pod restarts, in windows up to 0.7 s long (Tested, below).
 So the thoth container has a `preStop` hook, `sleep 5`, and the Server gets SIGTERM only after
 it: it keeps taking requests for those 5 seconds, by which time the endpoints have dropped the
 pod, then stops as before. The 5 seconds count in `terminationGracePeriodSeconds` (60): the hook,
-then up to `server.request_deadline` (30 s) of requests in flight, then the Shards' close.
+then up to `server.request_deadline` (30 s) of requests in flight, then the Shards' close: a
+replicated Collection's take 10 s at most, hand-overs included, and a Shard of one copy drains
+its writes in flight whole.
 
 - **A rollout takes 5 seconds longer per pod**: 32 seconds for the `cluster/` overlay's three
   pods on kind, against 18 without the hook.
