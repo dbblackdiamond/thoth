@@ -25,7 +25,8 @@ spec:
         prometheus.io/path: /metrics
     spec:
       # The preStop hook's 5 s, then the Server lets requests in flight finish for up to
-      # server.request_deadline (30 s), then each Shard's writer drains its queue.
+      # server.request_deadline (30 s), then each Shard's writer drains its queue, a replicated
+      # Collection's close cut at 20 s: 55 s (docs/operations/kubernetes.md).
       terminationGracePeriodSeconds: 60
       automountServiceAccountToken: false
       securityContext:
