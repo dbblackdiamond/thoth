@@ -8,7 +8,7 @@ Not part of the issue. Open it at https://github.com/fjall-rs/lsm-tree/issues/ne
 
 ---
 
-**Versions:** lsm-tree 3.1.10, used by fjall 3.1.13 (the latest releases on crates.io). lsm-tree `main` (fd142c54) has the same code.
+**Versions:** lsm-tree 3.1.10, used by fjall 3.1.13 (the latest releases on crates.io). lsm-tree `main` (fd142c54) has the same code. The [`v4` branch](https://github.com/fjall-rs/lsm-tree/tree/21db06118eebc76dfc1e29f9203ae7e22a221bb4) (4.0.0-rc.1) appears not to have the problem: it syncs the version before taking the lock (see possible fix 3).
 
 ## What happens
 
@@ -346,6 +346,6 @@ fn timed(op: impl FnOnce() -> std::io::Result<()>) -> Duration {
    - **Seqno:** the version file does not encode the `SuperVersion` seqno, so `seqno.next()` can still be taken under the write lock at install time.
    - **Crash safety:** unchanged. `v{id}` and `current` are synced before the in-memory swap, as today. A crash between persist and swap leaves a durable version that recovery loads, which can already happen between `persist_version` and `append_version`.
 2. **Move the rest of the I/O out from under the lock.** In `merge_tables`, call `consume_writer` before taking the write lock, since finishing the last table and recovering the outputs do not need the version. Also move the unlinks in `maintenance` after the lock is released (#328 does this for freeing memtables).
-3. **Backport the v4 design.** The `v4` branch (4.0.0-rc.1) seems to do this already: `IoSuperVersionSetProvider::register_flush` / `register_compaction` call `persister.persist(..)` before the in-memory provider takes its lock. A 3.x fix would help users who cannot move to 4 yet.
+3. **Backport the v4 design.** The `v4` branch (4.0.0-rc.1) seems to do this already. Its [`register_flush`](https://github.com/fjall-rs/lsm-tree/blob/21db06118eebc76dfc1e29f9203ae7e22a221bb4/src/version_set/io.rs#L213-L244) and [`register_compaction`](https://github.com/fjall-rs/lsm-tree/blob/21db06118eebc76dfc1e29f9203ae7e22a221bb4/src/version_set/io.rs#L178-L206) call `persister.persist(..)` first, and only then hand the result to the in-memory version set, which takes its write lock for the install alone ([`mem.rs`](https://github.com/fjall-rs/lsm-tree/blob/21db06118eebc76dfc1e29f9203ae7e22a221bb4/src/version_set/mem.rs#L279-L305)). A 3.x fix would help users who cannot move to 4 yet.
 
 Related: fjall-rs/fjall#347 is about the same kind of stall in fjall, where the journal mutex is held across the flush worker's journal fsync (fjall `src/worker_pool.rs:192`, `:227`). That one blocks writers only.
