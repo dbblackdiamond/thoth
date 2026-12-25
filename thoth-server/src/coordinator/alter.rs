@@ -496,4 +496,48 @@ mod tests {
             assert_eq!(info.fields[field].index_state, Some("active"), "{field}");
         }
     }
+
+    /// thoth-ng-5eyq.69: a Node reports the definitions its Replicas hold Active only from a
+    /// Catalog it reconciled to. A newer one may place here a Replica not open yet, as a Move's
+    /// destination, which a report built from the Replicas open would leave out.
+    #[test]
+    fn definitions_are_reported_only_from_a_catalog_the_node_reconciled_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(dir.path());
+        let notes = json!({ "name": "notes", "fields": { "body": {}, "kind": {} } });
+        c.create("default", serde_json::from_value(notes).unwrap())
+            .unwrap();
+        let seq = put(&c, "doc-0", &json!({ "body": "disk first search" })).unwrap();
+        wait_indexed(&c, seq);
+        // Over a Segment, the definition is not Active at the alter: not reported then.
+        let text = json!({ "put_fields": { "body": { "text": {} } } });
+        let altered = alter(&c, text).unwrap();
+        let ids = altered.declared_ids().unwrap();
+        let declared = altered.definitions(&ids);
+        assert!(altered.active.is_empty());
+        let shard = host(&c).shards[0].clone();
+        wait("the Shard holds the definition Active", || {
+            let states = crate::shard_ops::index_states(&shard);
+            (declared.iter()).all(|d| states.contains(&(d.definition_id(), IndexState::Active)))
+        });
+
+        // The Catalog changes, and this Node has not reconciled to it yet: no report.
+        let mut fields = altered.fields.clone();
+        fields.insert("extra".into(), FieldDecl::default());
+        let dropped_fields = altered.dropped_fields.clone();
+        let change = Change::Alter {
+            id: altered.id,
+            fields,
+            dropped_fields,
+        };
+        c.catalog.commit(change).unwrap();
+        assert!(c.catalog().version > c.catalog.reconciled());
+        c.report_placed();
+        let unreported = &c.catalog().collections[0];
+        assert!(unreported.reported.is_empty() && unreported.active.is_empty());
+
+        // Its reconcile reports it, and the Catalog activates it.
+        follow(&c);
+        assert_eq!(c.catalog().collections[0].active, declared);
+    }
 }

@@ -430,8 +430,9 @@ pub struct Coordinator {
     /// answered; a drop's task is claimed only once no reconcile that read the Collection active
     /// is opening its Shards; and no create runs while a join or a recovery replaces the
     /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's
-    /// and a Node's first group's timing (`groups::decide`); the reconcile's reports, which need
-    /// none of this, commit out of it ([`Coordinator::report_placed`], thoth-ng-5eyq.69).
+    /// and a Node's first group's timing (`groups::decide`); the reconcile's reports commit out of
+    /// it, each made from a Catalog this Node reconciled to ([`Coordinator::report_placed`],
+    /// thoth-ng-5eyq.69).
     changes: Mutex<()>,
     /// The `dropping` Collections whose drop task started on this Node since its start: each
     /// runs once per start ([`Coordinator::drops`]).
@@ -967,24 +968,38 @@ impl Coordinator {
         }
     }
 
-    /// Makes this Node's reports to the Catalog, from the Catalog it applied, while every Shard
-    /// here is open: the definitions its Replicas hold Active ([`Coordinator::report`]) and its
-    /// groups' timing ([`Coordinator::report_timing`]). Out of `changes`: a report's commit
-    /// waits up to the Catalog's 30 s, the last of it for this Node to apply the entry, which a
-    /// Node held behind its Catalog Leader waits for, and a change sent through this Node must
-    /// not wait behind it (thoth-ng-5eyq.69). Whether to report again: a definition here is still
-    /// building, or a report did not commit.
+    /// Makes this Node's reports to the Catalog while every Shard here is open, from the Catalog
+    /// it applied once it reconciled to it: the definitions its Replicas hold Active
+    /// ([`Coordinator::report`]) and its groups' timing ([`Coordinator::report_timing`]). Out of
+    /// `changes`: a report's commit waits up to the Catalog's 30 s, the last of it for this Node
+    /// to apply the entry, which a Node held behind its Catalog Leader waits for, and a change
+    /// sent through this Node must not wait behind it (thoth-ng-5eyq.69). None from a Catalog
+    /// newer than the one reconciled, which may place here a Replica not open yet, as a Move's
+    /// destination: the Catalog does not check that every Replica here holds a definition Active,
+    /// which a report built from the Replicas open would then claim; the reconcile of that
+    /// Catalog reports. Whether to report again: a definition here is still building, or a
+    /// report did not commit.
+    ///
+    /// shortcut: the reconcile thread waits for each report's commit, up to the Catalog's 30 s,
+    /// before it reconciles what applied meanwhile; lift it with reports made on a thread of
+    /// their own (thoth-ng-5eyq.80)
     fn report_placed(&self) -> bool {
-        if !lock(&self.not_open).is_empty() {
+        let catalog = self.catalog.snapshot();
+        if !lock(&self.not_open).is_empty() || catalog.version > self.catalog.reconciled() {
             return false;
         }
-        self.report(&self.catalog.snapshot()) | self.report_timing()
+        self.report(&catalog) | self.report_timing()
     }
 
     /// [`Coordinator::reconcile_placed`] under `changes`, then [`Coordinator::report_placed`] out
-    /// of it, again while a report changed the Catalog: the reconcile thread's look, for a caller
+    /// of it, again while the Catalog changed meanwhile: the reconcile thread's look, for a caller
     /// that returns once its Replicas' reports are made, as an alter on a Node alone activates
     /// what its Replicas hold Active already. Whether a definition here is still building.
+    ///
+    /// shortcut: a caller waits for the reports' commits, up to the Catalog's 30 s each, so an
+    /// alter may still be answered at its deadline, 504, and goes round again for as long as the
+    /// Catalog keeps changing;
+    /// lift it with reports made on a thread of their own (thoth-ng-5eyq.80)
     fn reconcile_reported(&self) -> bool {
         loop {
             let version = {
