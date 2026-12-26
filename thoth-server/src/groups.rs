@@ -1907,7 +1907,9 @@ impl Groups {
     /// search like this one, which reads vector field `vector` if any ([`Self::avoid`]), is
     /// passed over while another is not, and so is one a hint says will not answer a search of
     /// `c`, which may be answered `stale` ([`Self::unready`], thoth-ng-5eyq.26.3: before, a
-    /// Replica was known not to answer only once it refused a search). Reads no In-sync set.
+    /// Replica was known not to answer only once it refused a search), but `named`: a hint
+    /// trails its Replica by a probe's round or more, and the pages of one Replica walk one
+    /// ranking, so it is asked until it refuses. Reads no In-sync set.
     pub(crate) fn search_copy(
         &self,
         identity: ShardIdentity,
@@ -1921,7 +1923,8 @@ impl Groups {
             true => replicas.iter().copied().collect(),
             false => replicas.difference(&avoided).copied().collect(),
         };
-        let unready = self.unready(identity, replicas, (c, vector, stale));
+        let mut unready = self.unready(identity, replicas, (c, vector, stale));
+        unready.retain(|n| Some(*n) != named);
         if open.iter().any(|n| !unready.contains(n)) {
             open.retain(|n| !unready.contains(n));
         }
@@ -4153,6 +4156,9 @@ mod tests {
             let unconfirmed = hinted.confirmed.is_none_or(|ms| ms > 100);
             groups.hints.heard(identity, n(2), Instant::now(), hinted);
             assert_ne!(copy(field), n(2), "{case}");
+            // Named by a page's token, it is asked all the same, until it refuses.
+            let paged = groups.search_copy(identity, &replicas, Some(n(2)), 1, (&c, field, false));
+            assert_eq!(paged, n(2), "{case}, named");
             // A search that may be answered stale asks it all the same, if only for want of a
             // Confirmation, as a Replica answers one stale under none.
             assert_eq!(asked(field, true) == n(2), unconfirmed, "{case}, stale");
