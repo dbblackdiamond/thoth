@@ -42,6 +42,7 @@ use openraft::{
     RaftNetworkFactory, RaftSnapshotBuilder, ReadPolicy, SnapshotPolicy, StoredMembership,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::{pin, Pin};
@@ -413,6 +414,35 @@ impl std::fmt::Display for HandOverError {
 
 impl std::error::Error for HandOverError {}
 
+/// Why a change of the Data Replicas was not made ([`Replica::change_data_replicas`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MembershipError {
+    /// This Replica is not its Shard's Primary Replica, or it handed the role to `leader` as the
+    /// change takes it out of the Data Replicas: nothing was proposed. Propose it through
+    /// `leader`, if known.
+    NotPrimaryReplica { leader: Option<NodeId> },
+    /// The change takes this Replica out of the Data Replicas, and the Data Replica that stays did
+    /// not take the role ([`Replica::hand_over`]): nothing was proposed.
+    HandOver(HandOverError),
+    /// Refused, by openraft or as no Data Replica stays, or not committed in time, when it may
+    /// still commit: look at the committed Membership again.
+    Failed(String),
+}
+
+impl std::fmt::Display for MembershipError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPrimaryReplica { leader } => {
+                write!(f, "not the Shard's Primary Replica; it is {leader:?}")
+            }
+            Self::HandOver(e) => write!(f, "the Primary Replica's role not handed over: {e}"),
+            Self::Failed(why) => write!(f, "the Data Replicas not changed: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for MembershipError {}
+
 /// The entries a state machine has handed its Engine and not yet seen answered, and their
 /// frame bytes.
 #[derive(Debug, Default)]
@@ -624,7 +654,10 @@ impl Replica {
     /// barrier, and its pending writes are answered [`WriteError::Unknown`] at once
     /// ([`Self::write`]); once an election timeout passes it asks the others (Pre-Vote), leading
     /// again only once a majority votes for it. A Primary Replica that is its group's only Data
-    /// Replica never steps down. Runs until the group stops; spawn it beside the Replica.
+    /// Replica never steps down. It also steps down at once, its pending writes answered alike,
+    /// once a committed Membership change took it out of the Data Replicas, where openraft (0.10.2)
+    /// lets it lead on as a Search-only Replica (thoth-ng-5eyq.29, [`Self::change_data_replicas`]).
+    /// Runs until the group stops; spawn it beside the Replica.
     pub fn step_down(&self, after: Duration) -> impl Future<Output = ()> + Send + 'static {
         let (raft, stepped_down) = (self.raft.clone(), self.stepped_down.clone());
         async move {
@@ -652,14 +685,25 @@ impl Replica {
                                 || since.elapsed(),
                                 |at| openraft::Instant::elapsed(&**at),
                             );
-                            let due = !*handed && quiet > after;
+                            // Once the change that took it out commits, as openraft's own step
+                            // down of a Primary Replica taken out of the Membership waits for.
+                            //
+                            // shortcut: left leading so only by a change not handed over first (a
+                            // Primary Replica that stays losing the role mid-change), it hands the
+                            // role to the first Data Replica without `hand_over`'s heartbeat, which
+                            // one just restarted refuses (thoth-ng-5eyq.30): the group elects an
+                            // election timeout later; use `hand_over` here if
+                            // thoth-ng-5eyq.26.7's removals meet it.
+                            let committed = m.committed_membership_config.log_id();
+                            let removed = outside(&m) && m.membership_config.log_id() == committed;
+                            let due = !*handed && (removed || quiet > after);
                             *handed |= due;
                             due.then_some(to)
                         }
                     }
                 };
                 if let Some(to) = to {
-                    tracing::warn!(?after, "no majority of the Data Replicas answers this Primary Replica: it steps down");
+                    tracing::warn!(?after, "this Primary Replica is no Data Replica, or no majority of the Data Replicas answers it: it steps down");
                     if raft.trigger().transfer_leader(to).await.is_err() {
                         return;
                     }
@@ -720,6 +764,52 @@ impl Replica {
         Ok(())
     }
 
+    /// Makes `voters` its group's Data Replicas through this Replica, which must be the Primary
+    /// Replica, and returns once the change committed, within `within`. A Data Replica taken out
+    /// stays a Search-only Replica if `retain`, and leaves the group otherwise; each one added
+    /// must be a Search-only Replica already (replication design section 9, "Intent in the
+    /// Catalog, Membership in the Replication group").
+    ///
+    /// A change that takes this Replica out is not proposed here: it first hands the role to the
+    /// Data Replica that stays and holds the most of its Replication WAL ([`Self::hand_over`]),
+    /// then answers [`MembershipError::NotPrimaryReplica`] naming it, for the change to be
+    /// proposed there. So no Search-only Replica is left leading (thoth-ng-5eyq.29), and the group
+    /// holds no election for it. A hand-over that fails proposes nothing.
+    pub async fn change_data_replicas(
+        &self,
+        voters: BTreeSet<NodeId>,
+        retain: bool,
+        within: Duration,
+    ) -> Result<(), MembershipError> {
+        let m = self.raft.metrics().borrow_watched().clone();
+        if m.current_leader != Some(self.id) {
+            let leader = elsewhere(self.id, m.current_leader);
+            return Err(MembershipError::NotPrimaryReplica { leader });
+        }
+        if !voters.contains(&self.id) {
+            let matched = |to: &NodeId| {
+                let replication = m.replication.as_ref();
+                replication.and_then(|r| r.get(to).cloned().flatten())
+            };
+            let stay = m.membership_config.membership().voter_ids();
+            let to = stay.filter(|v| voters.contains(v)).max_by_key(matched);
+            let to = to.ok_or_else(|| MembershipError::Failed("no Data Replica stays".into()))?;
+            let handed = self.hand_over(to, within).await;
+            handed.map_err(MembershipError::HandOver)?;
+            return Err(MembershipError::NotPrimaryReplica { leader: Some(to) });
+        }
+        let changed = self.raft.change_membership(voters, retain);
+        match tokio::time::timeout(within, changed).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))) => {
+                let leader = elsewhere(self.id, f.leader_id);
+                Err(MembershipError::NotPrimaryReplica { leader })
+            }
+            Ok(Err(e)) => Err(MembershipError::Failed(e.to_string())),
+            Err(_) => Err(MembershipError::Failed("not committed in time".into())),
+        }
+    }
+
     pub fn raft(&self) -> &Raft {
         &self.raft
     }
@@ -776,6 +866,9 @@ impl Replica {
         mutations: Vec<RecordBody>,
     ) -> Result<Written, WriteError> {
         let (proposed_at_ms, op_id_retention_ms) = (self.clock.now_ms(), self.op_id_retention_ms);
+        if outside(&self.raft.metrics().borrow_watched()) {
+            return Err(WriteError::NotPrimaryReplica { leader: None });
+        }
         let shard = self.the_shard()?;
         let prepared =
             shard.prepare_replicated(op_id, mutations, proposed_at_ms, op_id_retention_ms);
@@ -916,6 +1009,9 @@ impl Replica {
         deadline: Option<tokio::time::Instant>,
         mut option: LinearizerOption,
     ) -> Result<openraft::raft::linearizable_read::Linearizer<Types>, GetError> {
+        if outside(&self.raft.metrics().borrow_watched()) {
+            return Err(GetError::NotPrimaryReplica { leader: None });
+        }
         if let Some(deadline) = deadline {
             let within = deadline.saturating_duration_since(tokio::time::Instant::now());
             option = option.with_wait_timeout(within);
@@ -1054,6 +1150,16 @@ impl<T: OptionalSend + 'static> Responder<Types, T> for Reserved<T> {
 /// and a client sent back here would loop.
 fn elsewhere(id: NodeId, leader: Option<NodeId>) -> Option<NodeId> {
     leader.filter(|&l| l != id)
+}
+
+/// Whether the Replica whose metrics are `m` leads its group without being one of its Data
+/// Replicas: openraft (0.10.2) lets a Primary Replica that a Membership change takes out of them
+/// lead on as a Search-only Replica (thoth-ng-5eyq.29), which answers no write, get or probe as
+/// the Primary Replica, refused from the moment the change is in its log, and steps down once it
+/// commits ([`Replica::step_down`]).
+fn outside(m: &RaftMetrics<Types>) -> bool {
+    let mut voters = m.membership_config.membership().voter_ids();
+    m.current_leader == Some(m.id) && !voters.any(|v| v == m.id)
 }
 
 /// The Replication WAL position of `log_id`.

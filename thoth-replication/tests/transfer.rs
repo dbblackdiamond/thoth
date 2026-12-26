@@ -1,7 +1,8 @@
 //! A planned hand-over of the Primary Replica ([`Replica::hand_over`]) to a Data Replica that was
 //! restarted or power-cut (thoth-ng-5eyq.30): it completes within one election timeout, by the
-//! hand-over alone, never by an election the old Primary Replica wins. Each test runs on one
-//! thread in paused time, a function of its seed.
+//! hand-over alone, never by an election the old Primary Replica wins; and the hand-over that
+//! comes first in a change taking the Primary Replica out of the Data Replicas
+//! (thoth-ng-5eyq.29). Each test runs on one thread in paused time, a function of its seed.
 //!
 //! [`Replica::hand_over`]: thoth_replication::group::Replica::hand_over
 mod common;
@@ -9,8 +10,9 @@ mod harness;
 
 use harness::*;
 use openraft::ServerState;
+use std::collections::BTreeSet;
 use std::time::Duration;
-use thoth_replication::group::{HandOverError, NodeId};
+use thoth_replication::group::{HandOverError, MembershipError, NodeId, WriteError};
 
 /// The longest election timeout of a Shard's group (`group::config`).
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(4);
@@ -133,6 +135,61 @@ fn a_hand_over_to_a_data_replica_that_is_down_is_refused_in_time_and_the_primary
             .unwrap();
         let handed = group.replica(o).hand_over(p, within).await;
         assert_eq!(handed, Err(HandOverError::NotPrimaryReplica));
+    });
+}
+
+/// A change of the Data Replicas that takes the Primary Replica out, keeping it as a Search-only
+/// Replica (thoth-ng-5eyq.29): proposed through it, it first hands the role to a Data Replica that
+/// stays, in the next Primary term, without an election, and proposes nothing if that one does not
+/// take it; proposed through the new Primary Replica, it commits, and the Replica taken out
+/// follows it and answers no write.
+#[test]
+fn a_change_that_takes_the_primary_replica_out_of_the_data_replicas_hands_the_role_over_first() {
+    run(async {
+        let group = Group::start(Setup::paused(58)).await;
+        let old = group.wait_primary(None).await;
+        group.write(old, "a", "1").await.unwrap();
+        group.wait_all_applied(old).await;
+        let stay: BTreeSet<NodeId> = group.ids().into_iter().filter(|&id| id != old).collect();
+        let (term, replica) = (group.metrics(old).current_term, group.replica(old));
+        let membership = || *group.metrics(old).membership_config.log_id();
+        let before = membership();
+        let within = Duration::from_secs(2);
+        group.net.isolate(old, group.ids());
+        let changed = replica
+            .change_data_replicas(stay.clone(), true, within)
+            .await;
+        assert_eq!(
+            changed,
+            Err(MembershipError::HandOver(HandOverError::Unheard))
+        );
+        assert_eq!(membership(), before, "nothing proposed");
+        group.net.heal();
+        let changed = replica
+            .change_data_replicas(stay.clone(), true, ELECTION_TIMEOUT)
+            .await;
+        let Err(MembershipError::NotPrimaryReplica { leader: Some(new) }) = changed else {
+            panic!("{changed:?}");
+        };
+        assert!(stay.contains(&new), "{new}");
+        assert_eq!(group.metrics(new).current_term, term + 1, "one term on");
+        assert_eq!(membership(), before, "nothing proposed");
+        let changed = group
+            .replica(new)
+            .change_data_replicas(stay.clone(), true, ELECTION_TIMEOUT);
+        assert_eq!(changed.await, Ok(()));
+        let m = group.metrics(old).committed_membership_config;
+        assert_eq!(m.membership().voter_ids().collect::<BTreeSet<_>>(), stay);
+        assert!(m.membership().non_write_voter_ids().any(|id| id == old));
+        assert_eq!(group.wait_primary(Some(old)).await, new);
+        assert_eq!(group.metrics(new).current_term, term + 1, "no election");
+        let refused = group.write(old, "b", "1").await;
+        assert!(
+            matches!(refused, Err(WriteError::NotPrimaryReplica { .. })),
+            "{refused:?}"
+        );
+        group.write(new, "c", "1").await.unwrap();
+        group.wait_all_applied(new).await;
     });
 }
 

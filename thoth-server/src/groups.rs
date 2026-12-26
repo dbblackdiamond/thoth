@@ -2237,8 +2237,8 @@ enum Step {
 /// first one placed and missing, once each it holds took the entry that added the last, or
 /// [`BOOTSTRAP_PACE`] after `added`, when it added the last or became the Primary Replica. A
 /// Data Replica is never taken out or added: the Data Replicas and the quorum stay as they are
-/// (thoth-ng-5eyq.29 holds for a change that takes the Primary Replica out, which this never
-/// makes).
+/// (a change of them goes through `Replica::change_data_replicas`, which hands the Primary
+/// Replica's role over first where the change takes it out, thoth-ng-5eyq.29).
 fn membership_step(
     m: &openraft::RaftMetrics<Types>,
     placed: &BTreeMap<Uuid, Uuid>,
