@@ -125,8 +125,14 @@ pub(crate) enum ProbeAnswer {
         hints: Vec<Hint>,
     },
     /// Not the Primary Replica, naming the one it knows, if any; or no Read barrier in time; or
-    /// a probe of the same Replica still in flight here.
-    Refused { primary: Option<NodeId> },
+    /// a probe of the same Replica still in flight here. With the hints its Node holds once it
+    /// tried, so a Replica still reached, a Primary Replica that lost its majority among them,
+    /// keeps its hint recent while no probe is confirmed ([`Groups::most_covering`]).
+    Refused {
+        primary: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hints: Vec<Hint>,
+    },
 }
 
 /// `replica`'s answer to probe `id` (`Replica::confirm`).
@@ -138,8 +144,16 @@ async fn confirmed(replica: &Replica, id: ProbeId) -> ProbeAnswer {
             index: at.index,
             hints: Vec::new(),
         },
-        Err(GetError::NotPrimaryReplica { leader }) => ProbeAnswer::Refused { primary: leader },
-        Err(_) => ProbeAnswer::Refused { primary: None },
+        Err(GetError::NotPrimaryReplica { leader }) => ProbeAnswer::refused(leader),
+        Err(_) => ProbeAnswer::refused(None),
+    }
+}
+
+impl ProbeAnswer {
+    /// Refused, naming `primary` if any, no hints set yet.
+    fn refused(primary: Option<NodeId>) -> Self {
+        let hints = Vec::new();
+        Self::Refused { primary, hints }
     }
 }
 
@@ -373,7 +387,7 @@ where
                     // One probe in flight here per Replica asking (its start's number) and Shard:
                     // a later one is refused, as each Replica waits for its probe's answer before
                     // the next, so the Primary Replica holds a bounded number of pending reads.
-                    let refused = ProbeAnswer::Refused { primary: None };
+                    let refused = ProbeAnswer::refused(None);
                     let Some(probing) = Probing::of(&groups.probing, (shard, id.start)) else {
                         return answer(Ok::<_, String>(refused));
                     };
@@ -388,8 +402,9 @@ where
                         let _probing = probing;
                         let mut answer = confirmed(&replica, id).await;
                         // Aged as it is answered, after the Read barrier.
-                        if let ProbeAnswer::Confirmed { hints: sent, .. } = &mut answer {
-                            *sent = hints.of(shard);
+                        match &mut answer {
+                            ProbeAnswer::Confirmed { hints: sent, .. }
+                            | ProbeAnswer::Refused { hints: sent, .. } => *sent = hints.of(shard),
                         }
                         answer
                     });
@@ -916,6 +931,10 @@ async fn probe(
                             primary_term: term,
                             index,
                         })
+                    }
+                    Ok(ProbeAnswer::Refused { hints: heard, .. }) => {
+                        hints.heard_all(network.shard, sent, heard);
+                        None
                     }
                     _ => None,
                 }

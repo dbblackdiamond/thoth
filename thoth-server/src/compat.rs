@@ -919,8 +919,12 @@ fn group_answers() -> GroupAnswers {
             }),
             Ok(ProbeAnswer::Refused {
                 primary: Some(id(1)),
+                hints: Vec::new(),
             }),
-            Ok(ProbeAnswer::Refused { primary: None }),
+            Ok(ProbeAnswer::Refused {
+                primary: None,
+                hints: Vec::new(),
+            }),
             // An answer bringing the hints its Node holds (thoth-ng-5eyq.26.3).
             Ok(ProbeAnswer::Confirmed {
                 id: ProbeId {
@@ -929,6 +933,11 @@ fn group_answers() -> GroupAnswers {
                 },
                 term: 4,
                 index: 103,
+                hints: hints(),
+            }),
+            // A refusal bringing them too, as a Primary Replica that lost its majority answers.
+            Ok(ProbeAnswer::Refused {
+                primary: None,
                 hints: hints(),
             }),
         ],
