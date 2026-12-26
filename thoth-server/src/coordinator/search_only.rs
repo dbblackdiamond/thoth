@@ -20,6 +20,8 @@ enum Task {
     Rebuild,
     /// Reclaims the state of a Replica the Catalog no longer places here.
     Reclaim,
+    /// Reports that this Node, replacing a Data Replica, holds no state of the Shard.
+    Empty,
 }
 
 /// Lets go of a claim in `search_only`, the task ended or not (a panic included).
@@ -61,10 +63,12 @@ impl Coordinator {
     }
 
     /// One look: starts, on a thread of its own, the rebuild of each Search-only Replica placed
-    /// here that lost its state ([`Self::rebuild`]), and the reclaim of each Replica of an active
+    /// here that lost its state ([`Self::rebuild`]), the reclaim of each Replica of an active
     /// replicated Shard no longer placed here whose state remains ([`Self::reclaim`]): a
-    /// Search-only Replica removed as its Node drains. One task at a time per Shard, claimed in
-    /// `search_only`.
+    /// Search-only Replica removed as its Node drains, or as this Node replaces a Data Replica
+    /// of its Shard; and the report of each Shard this Node replaces a Data Replica of, not placed
+    /// here yet, of which it holds no state ([`Self::empty`]). One task at a time per Shard,
+    /// claimed in `search_only`.
     fn look_at_search_only(self: &Arc<Self>) {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
         let active = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active);
@@ -79,6 +83,7 @@ impl Coordinator {
                         Task::Rebuild
                     }
                     false if self.holds_state(c.id, identity, &placement) => Task::Reclaim,
+                    false if replacing(s, here) => Task::Empty,
                     _ => continue,
                 };
                 if !lock(&self.search_only).insert(identity) {
@@ -89,6 +94,7 @@ impl Coordinator {
                     match task {
                         Task::Rebuild => Self::rebuild(&claim.0, identity),
                         Task::Reclaim => Self::reclaim(&claim.0, identity),
+                        Task::Empty => Self::empty(&claim.0, identity),
                     }
                     drop(claim);
                 };
@@ -194,12 +200,15 @@ impl Coordinator {
 
     /// Reclaims this Node's state of its Replica of Shard `identity`, which the Catalog no longer
     /// places here: a Search-only Replica its Primary Replica took out of its group as its Node
-    /// drained ([`Change::SearchOnlyRemoved`]). Stops it first, which fences it: no message for
-    /// it finds it here. Then removes its state only once a Primary Replica confirms that its
-    /// group's committed Membership holds none but the Data Replicas and the Search-only Replicas
-    /// the Catalog places on other Nodes (replication design section 9, "A copy removed while
-    /// cut off"), asking again until one does. One whose Shard is placed here again, or whose
-    /// Collection is dropped, which its drop removes, is left.
+    /// drained ([`Change::SearchOnlyRemoved`]) or as this Node replaces a Data Replica of the
+    /// Shard ([`Change::ReplaceDataReplica`]), or a Data Replica replaced
+    /// ([`Change::DataReplicaReplaced`]). Stops it first, which fences it: no message for it
+    /// finds it here. Then removes its state only once a Primary Replica confirms that its
+    /// group's committed Membership holds none but the Data Replicas, the Nodes replacing them
+    /// and the Search-only Replicas the Catalog places on other Nodes (replication design section
+    /// 9, "A copy removed while cut off"), asking again until one does; then, replacing a Data
+    /// Replica, reports it holds no state of the Shard ([`Self::empty`]). One whose Shard is
+    /// placed here again, or whose Collection is dropped, which its drop removes, is left.
     fn reclaim(this: &Weak<Self>, identity: ShardIdentity) {
         if let Some(this) = this.upgrade() {
             let mut hosts = lock(&this.hosts);
@@ -253,11 +262,66 @@ impl Coordinator {
                 Ok(_) => {
                     this.remove_collection_if_unplaced(c);
                     tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, "the state of a Replica no longer placed here, out of its group's committed Membership, is reclaimed");
-                    return;
+                    let weak = Arc::downgrade(&this);
+                    drop(this);
+                    return Self::empty(&weak, identity);
                 }
                 Err(why) => {
                     if backoff.failed() {
                         tracing::warn!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, why, "the state of a Replica no longer placed here is kept until its group's committed Membership confirms it no longer holds it");
+                    }
+                }
+            }
+            drop(this);
+            std::thread::sleep(backoff.wait());
+        }
+    }
+
+    /// Reports that this Node, which replaces a Data Replica of Shard `identity`, holds no state
+    /// of it, once it holds none ([`Change::ReplacementEmpty`]): it joins the Placement, and the
+    /// reconcile of that change opens its Replica empty, under this Node's id. Never while it holds
+    /// some, which the reclaim removes first ([`Self::reclaim`]): so a Replica it opens as one
+    /// replacing a Data Replica never opens over another's state, a restart in between included,
+    /// which opens nothing for a Shard not placed here. Asked again, after a longer wait each
+    /// time, until it commits; left once the Shard is placed here, or this Node replaces no Data
+    /// Replica of it.
+    fn empty(this: &Weak<Self>, identity: ShardIdentity) {
+        let mut backoff = Backoff::default();
+        loop {
+            let Some(this) = this.upgrade().filter(|t| t.stopping().is_none()) else {
+                return;
+            };
+            let (catalog, here) = (this.catalog.snapshot(), this.node_id());
+            let Some((c, at)) = locate(&catalog, identity) else {
+                return;
+            };
+            let s = &c.shards[at];
+            let placement = this.placement(c.id, s.shard_id, identity);
+            if s.placement.contains(&here)
+                || !replacing(s, here)
+                || this.holds_state(c.id, identity, &placement)
+            {
+                return;
+            }
+            let change = Change::ReplacementEmpty {
+                id: c.id,
+                shard: s.shard_id,
+                node: here,
+            };
+            // Applying it refuses it too below the level; asked again until it is raised.
+            let committed = (catalog.refuses_below_level(Level::REPLICATION, REPLICATED))
+                .map_or_else(
+                    || this.catalog.commit(change),
+                    |why| Err(CatalogError::Refused(why)),
+                );
+            match committed {
+                Ok(_) => {
+                    tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, "this Node, replacing a Data Replica, holds no state of its Shard: it opens its Replica empty");
+                    return;
+                }
+                Err(e) => {
+                    if backoff.failed() {
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, error = %e, "this Node, replacing a Data Replica, holds no state of its Shard, which the Catalog does not record yet");
                     }
                 }
             }
@@ -296,14 +360,17 @@ impl Coordinator {
     }
 
     /// Removes the files of `c` here, its field dictionary's local copy and its Replicas'
-    /// selection records, once none of its Shards is placed here or holds state here: another
-    /// Shard's Replica no longer placed here may wait for its own group to confirm its reclaim.
+    /// selection records, once none of its Shards is placed here, holds state here, or has this
+    /// Node replace one of its Data Replicas: another Shard's Replica no longer placed here may
+    /// wait for its own group to confirm its reclaim.
     fn remove_collection_if_unplaced(&self, c: &Collection) {
         let here = self.node_id();
         let held = (c.shards.iter().enumerate()).any(|(at, s)| {
             let identity = c.identity(at);
             let placement = self.placement(c.id, s.shard_id, identity);
-            s.placement.contains(&here) || self.holds_state(c.id, identity, &placement)
+            s.placement.contains(&here)
+                || replacing(s, here)
+                || self.holds_state(c.id, identity, &placement)
         });
         if held {
             return;
@@ -319,9 +386,16 @@ impl Coordinator {
 }
 
 /// The ids of the Replicas Shard `s`'s group keeps once this Node's, on `here`, is out: its Data
-/// Replicas, and the Search-only Replicas the Catalog places on other Nodes.
+/// Replicas, the Node replacing one, and the Search-only Replicas the Catalog places on other
+/// Nodes.
 fn kept(s: &ShardRange, here: Uuid) -> BTreeSet<u128> {
-    let data = s.data_replicas.iter().map(Uuid::as_u128);
+    let data = s.data_replicas.iter().chain(s.replacements.values());
     let search_only = (s.search_only_replicas.iter()).filter(|(n, _)| **n != here);
-    data.chain(search_only.map(|(_, r)| r.as_u128())).collect()
+    let search_only = search_only.map(|(_, r)| r.as_u128());
+    data.map(Uuid::as_u128).chain(search_only).collect()
+}
+
+/// Whether Node `here` replaces a Data Replica of Shard `s` ([`ShardRange::replacements`]).
+fn replacing(s: &ShardRange, here: Uuid) -> bool {
+    s.replacements.values().any(|y| *y == here)
 }

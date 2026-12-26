@@ -599,6 +599,22 @@ fn changes_0_0_4() -> Vec<Change> {
                 election_ms: 2_000,
             },
         },
+        Change::ReplaceDataReplica {
+            id,
+            shard: 1,
+            node: node(3),
+        },
+        Change::ReplacementEmpty {
+            id,
+            shard: 1,
+            node: n4,
+        },
+        Change::DataReplicaReplaced {
+            id,
+            shard: 1,
+            node: node(3),
+            by: n4,
+        },
     ]
 }
 
@@ -668,7 +684,10 @@ fn every_change_has_a_fixture(change: &Change) {
         Change::SearchOnlyLost { .. }
         | Change::SearchOnlyRemoved { .. }
         | Change::ReplicationHeartbeat { .. }
-        | Change::HeartbeatInUse { .. } => {}
+        | Change::HeartbeatInUse { .. }
+        | Change::ReplaceDataReplica { .. }
+        | Change::ReplacementEmpty { .. }
+        | Change::DataReplicaReplaced { .. } => {}
     }
 }
 
@@ -719,7 +738,8 @@ fn log_0_0_4() -> Log {
 
 /// [`applied_0_0_3`] once every Node runs 0.0.4: the cluster level raised, the Replication
 /// groups' heartbeat recorded, the timing two Nodes run, the second's rolling out a change, and
-/// [`replicated`] created.
+/// [`replicated`] created, its second Shard replacing its Data Replica on Node 3, which drains,
+/// by Node 4, whose Search-only Replica it no longer places.
 fn applied_0_0_4() -> Applied {
     let mut catalog = (*applied_0_0_3().catalog).clone();
     for node in catalog.nodes.values_mut() {
@@ -732,7 +752,12 @@ fn applied_0_0_4() -> Applied {
         election_ms: 2_000,
     };
     catalog.heartbeats_in_use = BTreeMap::from([(node(1), Timing::of(1_000)), (node(2), rolling)]);
-    catalog.collections.push(replicated());
+    let mut c = replicated();
+    let s = &mut c.shards[1];
+    s.search_only_replicas.clear();
+    s.placement.remove(&node(4));
+    s.replacements = BTreeMap::from([(node(3), node(4))]);
+    catalog.collections.push(c);
     Applied {
         catalog: Arc::new(catalog),
         ..applied()

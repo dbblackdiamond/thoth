@@ -18,7 +18,8 @@
 //! enough that its view covers ([`Groups::fresh`]; design section 6, INVARIANTS.md RS9). A search
 //! of a replicated Shard goes to any of its Replicas ([`Groups::search_copy`]).
 use crate::catalog::{
-    Catalog, CatalogError, CatalogStore, Change, Collection, Level, Timing, REPLICATED,
+    Catalog, CatalogError, CatalogStore, Change, Collection, Level, NodeState, ShardRange, Timing,
+    REPLICATED,
 };
 use crate::config::ServerConfig;
 use crate::coordinator::{ApiError, NotOpen};
@@ -39,7 +40,7 @@ use openraft::ReadPolicy;
 use openraft::{EmptyNode, LinearizerOption, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
@@ -54,7 +55,8 @@ use thoth_engine::log::{Shard, ShardIdentity};
 use thoth_format::EntryId;
 use thoth_replication::freshness::{BootClock, ProbeId, Stale};
 use thoth_replication::group::{
-    self, Budget, GetError, HandOverError, NodeId, Options, Published, Replica, Types, WriteError,
+    self, Budget, GetError, HandOverError, MembershipError, NodeId, Options, Published, Replica,
+    Types, WriteError,
 };
 use thoth_replication::snapshot::{self, Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
@@ -1329,7 +1331,6 @@ impl Groups {
                 initialized.map_err(|e| format!("initializing its group: {e}"))?;
             }
             tokio::spawn(replica.step_down(quorum_lost_after(raft.config())));
-            tokio::spawn(keep_membership(raft.clone(), identity, kept));
             Ok::<_, String>(replica)
         };
         running.runtime.spawn(async move {
@@ -1370,6 +1371,9 @@ impl Groups {
                             tracing::info!(shard = %identity.label(), "the Replica of a replicated Shard runs");
                             let replica = Arc::new(replica);
                             tokio::spawn(probe(Arc::downgrade(&replica), prober, rule));
+                            let raft = replica.raft().clone();
+                            let held = Arc::downgrade(&replica);
+                            tokio::spawn(keep_membership(raft, held, identity, kept));
                             Member::Running(replica)
                         }
                         Err(why) => {
@@ -2233,36 +2237,70 @@ enum Step {
     /// Reports to the Catalog that the Search-only Replica of this incarnation, on this
     /// draining Node, is out of the committed Membership (`Change::SearchOnlyRemoved`).
     Report(Uuid, Uuid),
-    /// Adds this Search-only Replica (`Raft::add_learner`).
+    /// Adds this Search-only Replica (`Raft::add_learner`): a Search-only Replica the Catalog
+    /// places, or the Replica of a Node replacing a Data Replica, under its Node's id.
     Add(NodeId),
+    /// Has the Catalog choose a Node to replace the Data Replica on this Node, which drains or
+    /// left the cluster (`Change::ReplaceDataReplica`).
+    Replace(Uuid),
+    /// Makes these the Data Replicas, in one change (`Replica::change_data_replicas`): the one
+    /// replacing a Data Replica in place of it.
+    Promote(BTreeSet<NodeId>),
+    /// Reports to the Catalog that the Data Replica on the first Node is out of the committed
+    /// Membership, the second's in its place (`Change::DataReplicaReplaced`).
+    Replaced(Uuid, Uuid),
 }
 
 /// The next change a Primary Replica whose openraft metrics are `m` makes to bring its group's
-/// Membership to the Search-only Replicas its Catalog places, `placed` (by Node, each with its
-/// Replica incarnation), the Nodes `draining` draining, one at a time, the one before committed (replication design section 9, "Intent in the Catalog,
-/// Membership in the Replication group"): first it takes out each Search-only Replica the Catalog does not
-/// place, a draining Node's, or one of an incarnation no longer placed, rebuilt since; then it
-/// reports each draining Node's taken out, for the Catalog to stop placing it; then it adds the
-/// first one placed and missing, once each it holds took the entry that added the last, or
-/// [`BOOTSTRAP_PACE`] after `added`, when it added the last or became the Primary Replica. A
-/// Data Replica is never taken out or added: the Data Replicas and the quorum stay as they are
-/// (a change of them goes through `Replica::change_data_replicas`, which hands the Primary
-/// Replica's role over first where the change takes it out, thoth-ng-5eyq.29).
+/// Membership to what its Catalog asks of Shard `s`, the Nodes `draining` draining and those not
+/// `active` draining or out of the cluster, one at a time, the one before committed
+/// (replication design section 9, "Intent in the Catalog, Membership in the Replication group"):
+///
+/// 1. It takes out each Search-only Replica the Catalog does not place, a draining Node's, or
+///    one of an incarnation no longer placed, rebuilt since, or one replacing a Data Replica no
+///    longer; then reports each draining Node's taken out, for the Catalog to stop placing it.
+/// 2. It replaces a Data Replica as `s.replacements` lists it, never removing it first: once the
+///    Node replacing it is placed, so holds no state of the Shard, it adds that Node's Replica
+///    as a Search-only Replica; once that one holds the entry of the last change of the
+///    Membership, one change makes it a Data Replica in place of the other, which leaves the
+///    group; once that commits, it reports it. A replacing Node that drains or leaves the
+///    cluster first is replaced in turn: proposed again, the Catalog chooses another.
+/// 3. It adds the first Search-only Replica placed and missing.
+/// 4. It has the Catalog replace a Data Replica whose Node drains or left the cluster, while none
+///    is being replaced.
+///
+/// An add waits while a Search-only Replica it holds has not taken the entry that added the
+/// last, up to [`BOOTSTRAP_PACE`] after `added`, when it added the last or became the Primary
+/// Replica. The change of the Data Replicas goes through `Replica::change_data_replicas`, which
+/// hands the Primary Replica's role over first where it takes this Replica out
+/// (thoth-ng-5eyq.29).
+///
+/// shortcut: a replacing Node that is down, but neither draining nor out of the cluster, holds
+/// its replacement until it returns, as nothing tells it from one slow to catch up; choose
+/// another once it misses a bound (thoth-ng-5eyq.26.7).
 fn membership_step(
     m: &openraft::RaftMetrics<Types>,
-    placed: &BTreeMap<Uuid, Uuid>,
+    s: &ShardRange,
     draining: impl Fn(&Uuid) -> bool,
+    active: impl Fn(&Uuid) -> bool,
     added: Instant,
 ) -> Option<Step> {
     let stored = &m.membership_config;
     if stored.log_id() != m.committed_membership_config.log_id() {
         return None;
     }
+    let placed = &s.search_only_replicas;
+    let voters: BTreeSet<NodeId> = stored.membership().voter_ids().collect();
+    let held: BTreeSet<NodeId> = stored.membership().non_write_voter_ids().collect();
+    // The Replica replacing a Data Replica, once its Node holds no state of the Shard.
+    let replacing = (s.replacements.iter().next())
+        .map(|(x, y)| (*x, *y))
+        .filter(|(_, y)| s.placement.contains(y) && active(y));
     let wanted: BTreeSet<NodeId> = (placed.iter())
         .filter(|(n, _)| !draining(n))
         .map(|(_, r)| r.as_u128())
+        .chain(replacing.map(|(_, y)| y.as_u128()))
         .collect();
-    let held: BTreeSet<NodeId> = stored.membership().non_write_voter_ids().collect();
     let stale: BTreeSet<NodeId> = held.difference(&wanted).copied().collect();
     if !stale.is_empty() {
         return Some(Step::Remove(stale));
@@ -2273,26 +2311,69 @@ fn membership_step(
     if let Some((node, replica)) = gone.next() {
         return Some(Step::Report(*node, *replica));
     }
-    let missing = *wanted.difference(&held).next()?;
     let entry = stored.log_id().as_ref().map(|l| l.index);
     let matched = |to: &NodeId| {
         let replication = m.replication.as_ref();
         replication.and_then(|r| r.get(to).cloned().flatten().map(|l| l.index))
     };
-    let bootstrapping = held.iter().any(|r| matched(r) < entry);
-    if bootstrapping && added.elapsed() < BOOTSTRAP_PACE {
-        return None;
+    if let Some((&x, &y)) = s.replacements.iter().next() {
+        let (xi, yi) = (x.as_u128(), y.as_u128());
+        let promoted = || voters.iter().copied().filter(|v| *v != xi).chain([yi]);
+        match (voters.contains(&yi), held.contains(&yi)) {
+            (true, _) if !voters.contains(&xi) => return Some(Step::Replaced(x, y)),
+            (true, _) => return Some(Step::Promote(promoted().collect())),
+            // Never a Data Replica: the Catalog chooses another, then it is taken out.
+            (false, _) if !active(&y) => return Some(Step::Replace(x)),
+            (false, true) if matched(&yi) >= entry => {
+                return Some(Step::Promote(promoted().collect()))
+            }
+            _ => {}
+        }
     }
-    Some(Step::Add(missing))
+    let bootstrapping = held.iter().any(|r| matched(r) < entry);
+    if !bootstrapping || added.elapsed() >= BOOTSTRAP_PACE {
+        // The Replica replacing a Data Replica first.
+        let replacing = replacing
+            .map(|(_, y)| y.as_u128())
+            .filter(|y| !held.contains(y));
+        let mut missing = replacing
+            .into_iter()
+            .chain(wanted.difference(&held).copied());
+        if let Some(missing) = missing.next() {
+            return Some(Step::Add(missing));
+        }
+    }
+    let leaving = s.data_replicas.iter().find(|n| !active(n));
+    leaving
+        .filter(|_| s.replacements.is_empty())
+        .map(|x| Step::Replace(*x))
 }
 
-/// Brings the Membership of Shard `identity`'s group, whose Raft is `raft`, to the Search-only
-/// Replicas its Node's Catalog `catalog` places, while this Replica is the Primary Replica
-/// ([`membership_step`]): at each change of its metrics, and, while it leads, every half second
-/// for a Catalog change; a Replica that does not lead waits for its metrics alone. Each change
-/// runs on the groups' runtime and waits for its commit there, never on the reconcile or under
-/// the Coordinator's `changes`; a report to the Catalog commits off it. A change that fails is
-/// tried again after a longer wait each time ([`Backoff`]). It lets each Search-only Replica's
+/// Proposes `change` through `store`, the Catalog, off the groups' runtime: why not if it was
+/// not committed. Refused below [`Level::REPLICATION`], as its apply refuses it too: proposed
+/// again once the level is raised.
+async fn report(store: Arc<CatalogStore>, change: Change) -> Result<(), String> {
+    if let Some(why) = (store.snapshot()).refuses_below_level(Level::REPLICATION, REPLICATED) {
+        return Err(why);
+    }
+    // Returns once applied here, so the next look reads it.
+    let committed = tokio::task::spawn_blocking(move || store.commit(change)).await;
+    match committed {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(e) => Err(format!("the commit did not run: {e}")),
+    }
+}
+
+/// Brings the Membership of Shard `identity`'s group, whose Raft is `raft` and Replica
+/// `replica`, to what its Node's Catalog `catalog` asks, while this Replica is the Primary
+/// Replica ([`membership_step`]): at each change of its metrics, and, while it leads, every half
+/// second for a Catalog change; a Replica that does not lead waits for its metrics alone. Each
+/// change runs on the groups' runtime and waits for its commit there, never on the reconcile or
+/// under the Coordinator's `changes`; a report to the Catalog commits off it. A change that
+/// fails is tried again after a longer wait each time ([`Backoff`]). A change of the Data
+/// Replicas that takes this Replica out hands the Primary Replica's role over and proposes
+/// nothing: the next Primary Replica's look proposes it. It lets each Search-only Replica's
 /// log revert, which a Data Replica's never may: one that restarts empty under the Replica
 /// incarnation it ran under (`lost_state`) is sent its state again, and its Primary Replica's
 /// Raft does not fail openraft's check of a Replica's log reverting. Runs until the group
@@ -2303,7 +2384,12 @@ fn membership_step(
 /// one that restarts empty within that half second still fails the check (a panic of this Raft
 /// in a debug build, a Replica that never catches up in a release one); let openraft allow it
 /// from the election on with the hardening (thoth-ng-5eyq.26).
-async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: Weak<CatalogStore>) {
+async fn keep_membership(
+    raft: group::Raft,
+    replica: Weak<Replica>,
+    identity: ShardIdentity,
+    catalog: Weak<CatalogStore>,
+) {
     const REALLOW_EVERY: Duration = Duration::from_millis(500);
     let mut metrics = raft.metrics();
     let mut added = None;
@@ -2343,12 +2429,12 @@ async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: We
         let Some((c, at)) = crate::coordinator::locate(&catalog, identity) else {
             continue;
         };
-        let draining = |n: &Uuid| {
-            (catalog.nodes.get(n)).is_some_and(|r| r.state == crate::catalog::NodeState::Draining)
-        };
-        let placed = &c.shards[at].search_only_replicas;
-        let step = membership_step(&m, placed, draining, since);
+        let state = |n: &Uuid| catalog.nodes.get(n).map(|r| r.state);
+        let draining = |n: &Uuid| state(n) == Some(NodeState::Draining);
+        let active = |n: &Uuid| state(n) == Some(NodeState::Active);
+        let step = membership_step(&m, &c.shards[at], draining, active, since);
         let (shard, stepped) = (identity.label(), step.is_some());
+        let (id, shard_id) = (Uuid::from_u128(identity.collection_id), identity.shard_id);
         let failed = match step {
             None => None,
             Some(Step::Remove(out)) => {
@@ -2379,26 +2465,70 @@ async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: We
                     Err(_) => Some("a Search-only Replica not added yet: no commit in time".into()),
                 }
             }
-            // Applying it refuses it too below the level; reported again once it is raised.
-            Some(Step::Report(..)) if !catalog.at_least(Level::REPLICATION) => {
-                catalog.refuses_below_level(Level::REPLICATION, REPLICATED)
-            }
             Some(Step::Report(node, replica)) => {
-                let change = crate::catalog::Change::SearchOnlyRemoved {
-                    id: Uuid::from_u128(identity.collection_id),
-                    shard: identity.shard_id,
+                let change = Change::SearchOnlyRemoved {
+                    id,
+                    shard: shard_id,
                     node,
                     replica,
                 };
-                // Returns once applied here, so the next look reads it.
-                let committed = tokio::task::spawn_blocking(move || store.commit(change)).await;
-                match committed {
-                    Ok(Ok(_)) => {
+                match report(store, change).await {
+                    Ok(()) => {
                         tracing::info!(%shard, %node, "a draining Node's Search-only Replica is out of its Replication group: the Catalog places it no more");
                         None
                     }
-                    Ok(Err(e)) => Some(format!("the removal of a draining Node's Search-only Replica is not recorded yet: {e}")),
-                    Err(e) => Some(format!("the removal's report did not run: {e}")),
+                    Err(e) => Some(format!("the removal of a draining Node's Search-only Replica is not recorded yet: {e}")),
+                }
+            }
+            Some(Step::Replace(node)) => {
+                let change = Change::ReplaceDataReplica {
+                    id,
+                    shard: shard_id,
+                    node,
+                };
+                match report(store, change).await {
+                    Ok(()) => {
+                        tracing::info!(%shard, %node, "the Data Replica of a Node draining or out of the cluster is to be replaced");
+                        None
+                    }
+                    Err(e) => Some(format!("no Node is chosen yet to replace a Data Replica on a Node draining or out of the cluster: {e}")),
+                }
+            }
+            Some(Step::Promote(voters)) => match replica.upgrade() {
+                None => return,
+                Some(replica) => {
+                    let changed = replica.change_data_replicas(voters, false, MEMBERSHIP_WITHIN);
+                    match changed.await {
+                        Ok(()) => {
+                            tracing::info!(%shard, "a Data Replica replaced in the Replication group's Membership");
+                            None
+                        }
+                        Err(MembershipError::HandedOver { to }) => {
+                            let to = Uuid::from_u128(to);
+                            tracing::info!(%shard, %to, "the Primary Replica here, a Data Replica replaced, handed its role over");
+                            None
+                        }
+                        // Another leads: it makes the change.
+                        Err(MembershipError::NotPrimaryReplica { .. }) => None,
+                        Err(e) => Some(format!("a Data Replica not replaced yet: {e}")),
+                    }
+                }
+            },
+            Some(Step::Replaced(node, by)) => {
+                let change = Change::DataReplicaReplaced {
+                    id,
+                    shard: shard_id,
+                    node,
+                    by,
+                };
+                match report(store, change).await {
+                    Ok(()) => {
+                        tracing::info!(%shard, %node, %by, "a Data Replica is out of its Replication group, another in its place: the Catalog names it no more");
+                        None
+                    }
+                    Err(e) => Some(format!(
+                        "the replacement of a Data Replica is not recorded yet: {e}"
+                    )),
                 }
             }
         };
@@ -2580,6 +2710,7 @@ pub(crate) fn get_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// `server.replication_heartbeat` at its default, 1 s, builds `group::config` as it is, and
     /// the step-down margin stays 12 s; at 5 s, the election timeout, the margin and the lease
@@ -2957,61 +3088,197 @@ mod tests {
     /// Replica.
     #[test]
     fn the_primary_replica_adds_takes_out_and_reports_search_only_replicas_one_at_a_time() {
-        use openraft::type_config::alias::LogIdOf;
-        use openraft::{Membership, StoredMembership};
-        let at = |i: u64| Some(LogIdOf::<Types>::new_term_index(1, i));
-        let metrics =
-            |search_only: &[u128], (stored, committed): (u64, u64), matched: &[(u128, u64)]| {
-                let mut m = openraft::RaftMetrics::<Types>::new_initial(1);
-                let nodes: BTreeMap<NodeId, EmptyNode> = ([1, 2, 3].iter().chain(search_only))
-                    .map(|n| (*n, EmptyNode {}))
-                    .collect();
-                let membership = Membership::new(vec![BTreeSet::from([1, 2, 3])], nodes).unwrap();
-                let held = |i| Arc::new(StoredMembership::new(at(i), membership.clone()));
-                m.membership_config = held(stored);
-                m.committed_membership_config = held(committed);
-                m.current_leader = Some(1);
-                let replicated = (matched.iter()).map(|(n, i)| (*n, at(*i)));
-                m.replication = Some(replicated.collect());
-                m
-            };
         let n = Uuid::from_u128;
         let placed = BTreeMap::from([(n(4), n(40)), (n(5), n(50))]);
         let none = |_: &Uuid| false;
         let (now, long_ago) = (Instant::now(), Instant::now() - BOOTSTRAP_PACE);
-        // None held: the first placed is added.
-        let step = |m, draining: &dyn Fn(&Uuid) -> bool, added| {
-            membership_step(&m, &placed, draining, added)
+        let step = |m, placed: &BTreeMap<Uuid, Uuid>, draining: &dyn Fn(&Uuid) -> bool, added| {
+            let s = shard([1, 2, 3], placed, None);
+            membership_step(&m, &s, draining, |n: &Uuid| !draining(n), added)
         };
+        let metrics = |so: &[u128], at: (u64, u64), matched: &[(u128, u64)]| {
+            metrics(&[1, 2, 3], so, at, matched)
+        };
+        // None held: the first placed is added.
         assert_eq!(
-            step(metrics(&[], (1, 1), &[]), &none, now),
+            step(metrics(&[], (1, 1), &[]), &placed, &none, now),
             Some(Step::Add(40))
         );
         // Its add not committed yet: nothing.
-        assert_eq!(step(metrics(&[40], (2, 1), &[]), &none, now), None);
+        assert_eq!(step(metrics(&[40], (2, 1), &[]), &placed, &none, now), None);
         // Committed, its Replica not at that entry yet: the next waits, up to the pace.
         let bootstrapping = metrics(&[40], (2, 2), &[(2, 2), (3, 2), (40, 1)]);
-        assert_eq!(step(bootstrapping.clone(), &none, now), None);
-        assert_eq!(step(bootstrapping, &none, long_ago), Some(Step::Add(50)));
+        assert_eq!(step(bootstrapping.clone(), &placed, &none, now), None);
+        assert_eq!(
+            step(bootstrapping, &placed, &none, long_ago),
+            Some(Step::Add(50))
+        );
         let caught_up = metrics(&[40], (2, 2), &[(2, 2), (40, 2)]);
-        assert_eq!(step(caught_up, &none, now), Some(Step::Add(50)));
+        assert_eq!(step(caught_up, &placed, &none, now), Some(Step::Add(50)));
         // Each held: nothing.
-        assert_eq!(step(metrics(&[40, 50], (3, 3), &[]), &none, now), None);
+        assert_eq!(
+            step(metrics(&[40, 50], (3, 3), &[]), &placed, &none, now),
+            None
+        );
         // An incarnation rebuilt since, and a draining Node's, are taken out together.
         let rebuilt = BTreeMap::from([(n(4), n(41)), (n(5), n(50))]);
         let draining = |node: &Uuid| *node == n(5);
         let m = metrics(&[40, 50], (3, 3), &[]);
-        let out = membership_step(&m, &rebuilt, draining, now);
+        let out = step(m, &rebuilt, &draining, now);
         assert_eq!(out, Some(Step::Remove(BTreeSet::from([40, 50]))));
         // Taken out: the draining Node's is reported, then the rebuilt one added.
-        let m = metrics(&[], (4, 4), &[]);
-        let out = membership_step(&m, &rebuilt, draining, now);
+        let out = step(metrics(&[], (4, 4), &[]), &rebuilt, &draining, now);
         assert_eq!(out, Some(Step::Report(n(5), n(50))));
         let only = BTreeMap::from([(n(4), n(41))]);
-        assert_eq!(
-            membership_step(&m, &only, draining, now),
-            Some(Step::Add(41))
+        let out = step(metrics(&[], (4, 4), &[]), &only, &draining, now);
+        assert_eq!(out, Some(Step::Add(41)));
+    }
+
+    /// The openraft metrics of the Primary Replica, Node 1, of a group whose Data Replicas are
+    /// `voters` and Search-only Replicas `search_only`, its Membership stored at entry `stored`
+    /// and committed at `committed`, each Replica at the entry `matched` says.
+    fn metrics(
+        voters: &[u128],
+        search_only: &[u128],
+        (stored, committed): (u64, u64),
+        matched: &[(u128, u64)],
+    ) -> openraft::RaftMetrics<Types> {
+        use openraft::type_config::alias::LogIdOf;
+        use openraft::{Membership, StoredMembership};
+        let at = |i: u64| Some(LogIdOf::<Types>::new_term_index(1, i));
+        let mut m = openraft::RaftMetrics::<Types>::new_initial(1);
+        let nodes: BTreeMap<NodeId, EmptyNode> = (voters.iter().chain(search_only))
+            .map(|n| (*n, EmptyNode {}))
+            .collect();
+        let voters = BTreeSet::from_iter(voters.iter().copied());
+        let membership = Membership::new(vec![voters], nodes).unwrap();
+        let held = |i| Arc::new(StoredMembership::new(at(i), membership.clone()));
+        m.membership_config = held(stored);
+        m.committed_membership_config = held(committed);
+        m.current_leader = Some(1);
+        let replicated = (matched.iter()).map(|(n, i)| (*n, at(*i)));
+        m.replication = Some(replicated.collect());
+        m
+    }
+
+    /// A replicated Shard whose Data Replicas are on the Nodes `data`, beside the Search-only
+    /// Replicas `placed`, and which replaces, if any, the Data Replica on the first Node of
+    /// `replacing` by the second, placed if the third says so.
+    fn shard(
+        data: [u128; 3],
+        placed: &BTreeMap<Uuid, Uuid>,
+        replacing: Option<(u128, u128, bool)>,
+    ) -> ShardRange {
+        let data: BTreeSet<Uuid> = data.into_iter().map(Uuid::from_u128).collect();
+        let mut placement: BTreeSet<Uuid> = data.iter().chain(placed.keys()).copied().collect();
+        let mut replacements = BTreeMap::new();
+        if let Some((x, y, empty)) = replacing {
+            replacements.insert(Uuid::from_u128(x), Uuid::from_u128(y));
+            if empty {
+                placement.insert(Uuid::from_u128(y));
+            }
+        }
+        ShardRange {
+            shard_id: 1,
+            hash_start: 0,
+            hash_end: u64::MAX,
+            placement,
+            primary_replica: None,
+            primary_term: 0,
+            in_sync: BTreeSet::new(),
+            moving: None,
+            reset: None,
+            data_replicas: data,
+            search_only_replicas: placed.clone(),
+            replacements,
+        }
+    }
+
+    /// The Data Replica on Node 3, draining, is replaced by Node 4, never taken out first: the
+    /// Catalog chooses Node 4; once Node 4 holds no state of the Shard (placed), its Replica is
+    /// added as a Search-only Replica; once it holds the entry that added it, one change makes it
+    /// a Data Replica in place of Node 3's, which leaves the group; then it is reported. Nothing
+    /// while the Membership's last change is not committed, nothing while Node 4 is not placed,
+    /// and Node 4 is not taken out as a Search-only Replica the Catalog does not place. Added
+    /// before a Search-only Replica placed and missing.
+    #[test]
+    fn the_primary_replica_replaces_a_data_replica_adding_its_replacement_first_and_reports_it_once_out(
+    ) {
+        let n = Uuid::from_u128;
+        let none = BTreeMap::new();
+        let draining = |node: &Uuid| *node == n(3);
+        let active = |node: &Uuid| *node != n(3);
+        let now = Instant::now();
+        let step = |m, s: &ShardRange| membership_step(&m, s, draining, active, now);
+        let alone = shard([1, 2, 3], &none, None);
+        let full = metrics(&[1, 2, 3], &[], (1, 1), &[(2, 1), (3, 1)]);
+        assert_eq!(step(full.clone(), &alone), Some(Step::Replace(n(3))));
+        // Not committed: nothing.
+        let pending = metrics(&[1, 2, 3], &[], (2, 1), &[]);
+        assert_eq!(step(pending, &alone), None);
+        // Chosen, not placed yet: its Node first reclaims any state of the Shard it holds.
+        let chosen = shard([1, 2, 3], &none, Some((3, 4, false)));
+        assert_eq!(step(full.clone(), &chosen), None);
+        // Placed: added, as a Search-only Replica, before any Search-only Replica missing.
+        let placed = shard(
+            [1, 2, 3],
+            &BTreeMap::from([(n(5), n(50))]),
+            Some((3, 4, true)),
         );
+        assert_eq!(step(full.clone(), &placed), Some(Step::Add(4)));
+        let empty = shard([1, 2, 3], &none, Some((3, 4, true)));
+        assert_eq!(step(full, &empty), Some(Step::Add(4)));
+        // Added, behind: nothing, and it is not taken out.
+        let behind = metrics(&[1, 2, 3], &[4], (2, 2), &[(2, 2), (3, 2), (4, 1)]);
+        assert_eq!(step(behind, &empty), None);
+        // At the entry that added it: one change makes it a Data Replica in place of Node 3's.
+        let caught_up = metrics(&[1, 2, 3], &[4], (2, 2), &[(2, 2), (4, 2)]);
+        let promoted = Some(Step::Promote(BTreeSet::from([1, 2, 4])));
+        assert_eq!(step(caught_up, &empty), promoted);
+        // Its joint configuration not committed: nothing; committed: reported.
+        let joint = metrics(&[1, 2, 4], &[], (3, 2), &[]);
+        assert_eq!(step(joint, &empty), None);
+        let replaced = metrics(&[1, 2, 4], &[], (4, 4), &[]);
+        assert_eq!(step(replaced, &empty), Some(Step::Replaced(n(3), n(4))));
+        // A Data Replica and the one replacing it both voting: Node 3's still goes.
+        let both = metrics(&[1, 2, 3, 4], &[], (4, 4), &[]);
+        let out = Some(Step::Promote(BTreeSet::from([1, 2, 4])));
+        assert_eq!(step(both, &empty), out);
+        // Reported: nothing more.
+        let after = shard([1, 2, 4], &none, None);
+        assert_eq!(step(metrics(&[1, 2, 4], &[], (4, 4), &[]), &after), None);
+        // A Node out of the cluster is replaced as a draining one is.
+        let out_of_cluster = |node: &Uuid| *node != n(2);
+        let s = shard([1, 2, 3], &none, None);
+        let m = metrics(&[1, 2, 3], &[], (1, 1), &[]);
+        let out = membership_step(&m, &s, |_: &Uuid| false, out_of_cluster, now);
+        assert_eq!(out, Some(Step::Replace(n(2))));
+    }
+
+    /// A Node replacing a Data Replica that drains or leaves the cluster before it is made a Data
+    /// Replica is replaced in turn: taken out of the Membership if it was added, and proposed
+    /// again, so the Catalog chooses another. One that is a Data Replica already stays, and the
+    /// replacement is reported.
+    #[test]
+    fn a_node_replacing_a_data_replica_that_drains_before_its_promotion_is_taken_out_and_replaced()
+    {
+        let n = Uuid::from_u128;
+        let none = BTreeMap::new();
+        let now = Instant::now();
+        let lost = |node: &Uuid| *node == n(3) || *node == n(4);
+        let step = |m, s: &ShardRange| membership_step(&m, s, lost, |n: &Uuid| !lost(n), now);
+        // Added: taken out, then chosen again.
+        let added = shard([1, 2, 3], &none, Some((3, 4, true)));
+        let m = metrics(&[1, 2, 3], &[4], (2, 2), &[(4, 2)]);
+        assert_eq!(step(m, &added), Some(Step::Remove(BTreeSet::from([4]))));
+        let m = metrics(&[1, 2, 3], &[], (3, 3), &[]);
+        assert_eq!(step(m.clone(), &added), Some(Step::Replace(n(3))));
+        // Not placed yet: chosen again at once.
+        let chosen = shard([1, 2, 3], &none, Some((3, 4, false)));
+        assert_eq!(step(m, &chosen), Some(Step::Replace(n(3))));
+        // A Data Replica already: the replacement is reported, and Node 4 replaced after it.
+        let m = metrics(&[1, 2, 4], &[], (4, 4), &[]);
+        assert_eq!(step(m, &added), Some(Step::Replaced(n(3), n(4))));
     }
 
     /// A Replication WAL's directory is looked for through the Node's `Fs`, as every other file

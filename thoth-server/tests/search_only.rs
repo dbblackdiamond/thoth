@@ -5,7 +5,9 @@
 //! make the quorum; one whose state is lost is rebuilt under a new incarnation from a Shard
 //! snapshot and the Replication WAL; one whose Node drains is taken out of the group, then out
 //! of the Catalog, and its Node reclaims its state only once its group's committed Membership no
-//! longer holds it. Nodes in one process, on one in-memory network, each over its own data
+//! longer holds it. A Data Replica whose Node drains, or left the cluster, is replaced by
+//! another Node's, added first as a Search-only Replica, never taken out first
+//! (thoth-ng-5eyq.26.7). Nodes in one process, on one in-memory network, each over its own data
 //! directory. A Search-only Replica serves searches under the Freshness bound as every Replica
 //! does (thoth-ng-5eyq.11, `tests/freshness.rs`).
 mod common;
@@ -1134,6 +1136,397 @@ fn a_create_of_search_replicas_below_its_data_replicas_is_refused() {
     let c = same(&nodes).collection(1, "same").unwrap().clone();
     assert_eq!(c.search_replicas, None);
     assert!(c.shards[0].search_only_replicas.is_empty());
+}
+
+/// `get` of `pk-{i}` through `node` until it answers 200, for at most a minute, a group electing
+/// or handing its Primary Replica's role over meanwhile: it holds the write.
+fn got(node: &Node, collection: &str, i: u64) {
+    let start = Instant::now();
+    loop {
+        let (status, answer) = runtime().block_on(get(node, collection, i));
+        if status == StatusCode::OK {
+            assert_eq!(answer["fields"], doc(i)["fields"], "pk-{i}");
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{answer}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Collection `name` once every one of `nodes` reads it placing nothing on Node `node`, which
+/// it replaces no Data Replica on, its one Shard's group's committed Membership holding as Data
+/// Replicas those the Catalog names, and no other Replica but its Search-only Replicas: each
+/// Data Replica `node` held replaced and reported.
+fn replaced(nodes: &[Node], name: &str, node: Uuid) -> Collection {
+    let mut done = None;
+    until(
+        Duration::from_secs(180),
+        "the Data Replica replaced",
+        || {
+            let c = same(nodes).collection(1, name).unwrap().clone();
+            let s = &c.shards[0];
+            if s.placement.contains(&node) || !s.replacements.is_empty() {
+                return false;
+            }
+            let search_only = s.search_only_replicas.values().copied().collect();
+            let held = membership(nodes, c.identity(0)) == (s.data_replicas.clone(), search_only);
+            done = held.then_some(c);
+            done.is_some()
+        },
+    );
+    done.unwrap()
+}
+
+/// Every Data Replica of Shard `identity` among `nodes` holds the writes `0..n`, alike.
+fn alike(nodes: &[Node], data: &BTreeSet<Uuid>, identity: ShardIdentity, n: u64) {
+    for d in data {
+        let at = at(nodes, *d);
+        until(Duration::from_secs(60), "a Data Replica caught up", || {
+            caught_up(nodes, &nodes[at], identity)
+        });
+    }
+    let first = at(nodes, *data.first().unwrap());
+    for i in 0..n {
+        let held_there = held(&nodes[first], identity, i);
+        assert!(held_there.is_some(), "pk-{i}");
+        for d in data {
+            assert_eq!(
+                held(&nodes[at(nodes, *d)], identity, i),
+                held_there,
+                "pk-{i}"
+            );
+        }
+    }
+}
+
+/// Node `x` removed through another of `nodes`; the Catalog's Leader keeping its seat, whatever
+/// it holds, only the Catalog's check of it when it leads.
+fn removed(nodes: &[Node], x: Uuid) {
+    let other = &nodes[(nodes.iter().position(|n| n.id() == x).map_or(0, |i| i + 1)) % nodes.len()];
+    match runtime().block_on(other.coordinator.remove(x)) {
+        Ok(()) => {}
+        Err(e) if format!("{e:?}").contains("leads") => {
+            assert_eq!(other.coordinator.catalog().removable(x), Ok(()));
+        }
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+/// thoth-ng-5eyq.26.7: on 4 Nodes, the Node of a Shard's Primary Replica drains: the Catalog
+/// chooses the fourth Node, holding no Replica of the Shard, to replace its Data Replica, and
+/// the Node cannot be removed meanwhile. Its group adds the fourth Node's Replica, under its
+/// Node's id, which is sent a Shard snapshot; then one change makes it a Data Replica in place
+/// of the draining Node's, the Primary Replica's role handed over first; then the Catalog places
+/// the draining Node no more, and it is removed. Each write and get through the other Nodes
+/// meanwhile is answered, and every Data Replica holds every write alike.
+#[test]
+fn a_node_holding_a_primary_replica_drains_its_data_replica_replaced_by_a_node_holding_none_and_it_is_removed(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| retaining(node_config(d.path(), Duration::from_secs(30))))
+        .collect();
+    let nodes = cluster(&network, &configs);
+    create(&nodes[0], &decl("replaced", 3, 3));
+    let c = same(&nodes).collection(1, "replaced").unwrap().clone();
+    let (identity, data) = (c.identity(0), c.shards[0].data_replicas.clone());
+    for i in 0..50 {
+        write(&nodes[i as usize % 4], "replaced", i);
+    }
+    let x = nodes[led(&nodes, identity)].id();
+    let free = nodes.iter().map(Node::id).find(|n| !data.contains(n));
+    let free = free.unwrap();
+    runtime()
+        .block_on(nodes[0].coordinator.drain(x, true))
+        .unwrap();
+    let why = nodes[0].coordinator.catalog().removable(x).unwrap_err();
+    assert!(why.contains("replace as it drains"), "{why}");
+    let others: Vec<usize> = (0..4).filter(|i| nodes[*i].id() != x).collect();
+    let mut n = 50;
+    let start = Instant::now();
+    while same(&nodes).collection(1, "replaced").unwrap().shards[0]
+        .placement
+        .contains(&x)
+    {
+        assert!(start.elapsed() < Duration::from_secs(180), "not replaced");
+        write(&nodes[others[n as usize % 3]], "replaced", n);
+        got(&nodes[others[(n as usize + 1) % 3]], "replaced", n);
+        n += 1;
+    }
+    let c = replaced(&nodes, "replaced", x);
+    let now: BTreeSet<Uuid> = (data.iter().copied())
+        .filter(|d| *d != x)
+        .chain([free])
+        .collect();
+    assert_eq!(c.shards[0].data_replicas, now);
+    assert_eq!(c.shards[0].placement, now);
+    assert_ne!(nodes[led(&nodes, identity)].id(), x, "handed over");
+    let y = replica_on(&nodes[at(&nodes, free)], identity);
+    assert_eq!(y.raft().metrics().borrow_watched().id, free.as_u128());
+    assert!(
+        y.shard().is_some_and(|s| s.generation() >= 1),
+        "sent a Shard snapshot"
+    );
+    for i in n..n + 10 {
+        write(&nodes[others[i as usize % 3]], "replaced", i);
+    }
+    alike(&nodes, &now, identity, n + 10);
+    removed(&nodes, x);
+}
+
+/// thoth-ng-5eyq.26.7: a Node holding a Data Replica is killed, then drained: its Data Replica is
+/// replaced by the Node holding none, the two Data Replicas left a majority throughout, and the
+/// Node is removed. Every write made meanwhile is held alike.
+#[test]
+fn a_node_killed_then_drained_has_its_data_replica_replaced_then_is_removed() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| retaining(node_config(d.path(), Duration::from_secs(30))))
+        .collect();
+    let mut nodes = cluster(&network, &configs);
+    create(&nodes[0], &decl("replaced", 3, 3));
+    let c = same(&nodes).collection(1, "replaced").unwrap().clone();
+    let (identity, data) = (c.identity(0), c.shards[0].data_replicas.clone());
+    for i in 0..20 {
+        write(&nodes[i as usize % 4], "replaced", i);
+    }
+    let free = nodes.iter().map(Node::id).find(|n| !data.contains(n));
+    let (free, x) = (free.unwrap(), *data.last().unwrap());
+    let x_at = at(&nodes, x);
+    stop(kill(&network, &mut nodes, x_at));
+    for i in 20..40 {
+        write(&nodes[i as usize % 3], "replaced", i);
+    }
+    runtime()
+        .block_on(nodes[0].coordinator.drain(x, true))
+        .unwrap();
+    let c = replaced(&nodes, "replaced", x);
+    let now: BTreeSet<Uuid> = (data.iter().copied())
+        .filter(|d| *d != x)
+        .chain([free])
+        .collect();
+    assert_eq!(c.shards[0].data_replicas, now);
+    alike(&nodes, &now, identity, 40);
+    removed(&nodes, x);
+    searches_find(&nodes, "replaced", 40);
+}
+
+/// The data directory of `node`, one of `dirs`.
+fn dir_of(dirs: &[tempfile::TempDir], node: &Node) -> usize {
+    (dirs.iter())
+        .position(|d| configs_dir_of(node) == d.path())
+        .unwrap()
+}
+
+/// thoth-ng-5eyq.26.7: on 4 Nodes, a Shard of 3 Data Replicas and a Search-only Replica, a Node
+/// of a Data Replica drains: the Node of the Search-only Replica, the one not draining that holds
+/// no Data Replica of it, replaces it. Its Search-only Replica is taken out of the group and
+/// placed there no more; its Node reclaims its state, then reports it holds none; then its
+/// Replica is opened empty under its Node's id, added, sent the Shard's state, and made a Data
+/// Replica in place of the draining Node's, which is then removed. The Search-only Replica is not
+/// placed anew (thoth-ng-5eyq.26.7 C7b). Every Data Replica holds every write alike.
+#[test]
+fn a_node_holding_the_search_only_replica_replaces_a_draining_data_replica_once_its_state_is_reclaimed(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| retaining(node_config(d.path(), Duration::from_secs(30))))
+        .collect();
+    let nodes = cluster(&network, &configs);
+    create(&nodes[0], &decl("searched", 3, 4));
+    let (c, identity, y, replica) = search_only(&nodes, "searched");
+    let data = c.shards[0].data_replicas.clone();
+    for i in 0..50 {
+        write(&nodes[i as usize % 4], "searched", i);
+    }
+    let y_at = at(&nodes, y);
+    until(Duration::from_secs(60), "caught up", || {
+        caught_up(&nodes, &nodes[y_at], identity)
+    });
+    let old = replica_on(&nodes[y_at], identity);
+    assert_eq!(old.raft().metrics().borrow_watched().id, replica.as_u128());
+    drop(old);
+    let x = *data.iter().find(|d| **d != nodes[0].id()).unwrap();
+    runtime()
+        .block_on(nodes[0].coordinator.drain(x, true))
+        .unwrap();
+    let c = replaced(&nodes, "searched", x);
+    let now: BTreeSet<Uuid> = (data.iter().copied())
+        .filter(|d| *d != x)
+        .chain([y])
+        .collect();
+    let s = &c.shards[0];
+    assert_eq!((&s.data_replicas, &s.placement), (&now, &now));
+    assert!(s.search_only_replicas.is_empty(), "not placed anew");
+    let fresh = replica_on(&nodes[y_at], identity);
+    assert_eq!(fresh.raft().metrics().borrow_watched().id, y.as_u128());
+    drop(fresh);
+    alike(&nodes, &now, identity, 50);
+    removed(&nodes, x);
+}
+
+/// The 3 + 1 case above, the reclaim of the Search-only Replica's state on the Node replacing a
+/// Data Replica held back: no Data Replica answers what its group's committed Membership holds.
+/// While it is held, that Node holds the Shard's state, runs no Replica of it, and is not placed;
+/// `restart`, restarted meanwhile, it opens none at its start either. Once the Data Replicas
+/// answer, its state is reclaimed, it reports it holds none, and it replaces the Data Replica.
+fn replacing_while_its_reclaim_is_held(restart: bool) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let mut nodes = cluster(&network, &configs);
+    create(&nodes[0], &decl("searched", 3, 4));
+    let (c, identity, y, _) = search_only(&nodes, "searched");
+    let data = c.shards[0].data_replicas.clone();
+    for i in 0..10 {
+        write(&nodes[i as usize % 4], "searched", i);
+    }
+    let y_at = at(&nodes, y);
+    until(Duration::from_secs(60), "caught up", || {
+        caught_up(&nodes, &nodes[y_at], identity)
+    });
+    let k = dir_of(&dirs, &nodes[y_at]);
+    let shard = (dirs[k].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1");
+    let unconfirmed: Vec<(Uuid, Handler)> = (data.iter())
+        .map(|d| (*d, refusing(&network, *d, |m| m == "Membership")))
+        .collect();
+    let x = *data.first().unwrap();
+    runtime()
+        .block_on(nodes[0].coordinator.drain(x, true))
+        .unwrap();
+    until(Duration::from_secs(60), "Node y chosen", || {
+        let c = same(&nodes).collection(1, "searched").unwrap().clone();
+        c.shards[0].replacements.get(&x) == Some(&y)
+    });
+    until(Duration::from_secs(60), "its Replica stopped", || {
+        running(&nodes[y_at], identity).is_none()
+    });
+    if restart {
+        stop(kill(&network, &mut nodes, y_at));
+        nodes.insert(y_at, up(&configs[k], &network));
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        let c = same(&nodes).collection(1, "searched").unwrap().clone();
+        assert!(shard.exists(), "its state is kept until confirmed");
+        assert!(!c.shards[0].placement.contains(&y), "placed holding state");
+        assert!(running(&nodes[y_at], identity).is_none(), "opened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for (d, handler) in unconfirmed {
+        restore(&network, d, handler);
+    }
+    let c = replaced(&nodes, "searched", x);
+    let now: BTreeSet<Uuid> = (data.iter().copied())
+        .filter(|d| *d != x)
+        .chain([y])
+        .collect();
+    assert_eq!(c.shards[0].data_replicas, now);
+    let fresh = replica_on(&nodes[y_at], identity);
+    assert_eq!(fresh.raft().metrics().borrow_watched().id, y.as_u128());
+    drop(fresh);
+    alike(&nodes, &now, identity, 10);
+}
+
+/// thoth-ng-5eyq.26.7: a Node replacing a Data Replica, whose reclaim of its Search-only
+/// Replica's state is held back, reports it holds no state of the Shard only once the reclaim
+/// removed it: placed no sooner.
+#[test]
+fn a_node_replacing_a_data_replica_reports_it_holds_no_state_only_once_its_reclaim_removed_it() {
+    replacing_while_its_reclaim_is_held(false);
+}
+
+/// thoth-ng-5eyq.26.7: a Node replacing a Data Replica, restarted while its reclaim of its
+/// Search-only Replica's state is held back, opens no Replica of the Shard at its start: not
+/// placed, it opens none over the state of the incarnation it held.
+#[test]
+fn a_node_replacing_a_data_replica_restarted_before_it_holds_no_state_opens_no_replica_of_it() {
+    replacing_while_its_reclaim_is_held(true);
+}
+
+/// thoth-ng-5eyq.26.7: on 5 Nodes, 3 voting in the Catalog, two of those lost for good, one
+/// holding a Data Replica of a Shard of 3: the recovery call on a survivor takes them out of the
+/// cluster, then the group, its two Data Replicas left a majority, replaces the lost one by the
+/// Node holding none, as a draining Node's. Every write is held alike.
+#[test]
+fn after_a_recovery_a_group_keeping_a_majority_replaces_the_data_replica_of_a_node_lost_for_good() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    // A recovery's ask for a promise may wait out a lease on a loaded machine.
+    network.set_wait(Some(Duration::from_secs(60)));
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let mut nodes = cluster(&network, &configs);
+    let catalog = same(&nodes);
+    let voting: Vec<Uuid> = (nodes.iter().map(Node::id))
+        .filter(|n| catalog.nodes[n].voter)
+        .collect();
+    assert_eq!(voting.len(), 3);
+    // One voter drains, so holds no Data Replica, before the create.
+    runtime()
+        .block_on(nodes[0].coordinator.drain(voting[2], true))
+        .unwrap();
+    create(&nodes[0], &decl("replaced", 3, 3));
+    let c = same(&nodes).collection(1, "replaced").unwrap().clone();
+    let (identity, data) = (c.identity(0), c.shards[0].data_replicas.clone());
+    for i in 0..20 {
+        write(&nodes[i as usize % 5], "replaced", i);
+    }
+    // Lost: the drained voter and a voter holding a Data Replica; the third voter survives.
+    let lost = match data.contains(&voting[1]) {
+        true => voting[1],
+        false => voting[0],
+    };
+    let survivor = *voting
+        .iter()
+        .find(|v| **v != lost && **v != voting[2])
+        .unwrap();
+    let free = nodes
+        .iter()
+        .map(Node::id)
+        .find(|n| !data.contains(n) && *n != voting[2]);
+    let free = free.unwrap();
+    for gone in [voting[2], lost] {
+        let gone_at = at(&nodes, gone);
+        stop(kill(&network, &mut nodes, gone_at));
+    }
+    let s_at = at(&nodes, survivor);
+    let start = Instant::now();
+    loop {
+        let lost = BTreeSet::from([voting[2], lost]);
+        let recovered = runtime().block_on(nodes[s_at].coordinator.recover(lost, true));
+        match recovered {
+            Ok(r) if r.made => break,
+            other => assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{:?}",
+                other.map(|r| r.made)
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    until(Duration::from_secs(60), "out of the cluster", || {
+        let catalog = same(&nodes);
+        !catalog.nodes.contains_key(&lost) && catalog.nodes.len() == 3
+    });
+    let c = replaced(&nodes, "replaced", lost);
+    let now: BTreeSet<Uuid> = (data.iter().copied())
+        .filter(|d| *d != lost)
+        .chain([free])
+        .collect();
+    assert_eq!(c.shards[0].data_replicas, now);
+    for i in 20..30 {
+        write(&nodes[i as usize % 3], "replaced", i);
+    }
+    alike(&nodes, &now, identity, 30);
 }
 
 /// Write acknowledgement latency while a Search-only Replica is bootstrapped from a Shard

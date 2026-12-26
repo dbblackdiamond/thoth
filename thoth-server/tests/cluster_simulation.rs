@@ -10,7 +10,9 @@
 //! delay messages, crash a Node, cut its power or stop it as planned and start it again 1 to
 //! 10 s later, stall the Engine writer of a Shard's Primary Replica or of its Search-only Replica,
 //! hold a Replica's indexing or its Visibility, hold the answers to the probes its Primary Replica
-//! serves, drop a Collection and create it again, and keep a Data Replica or the Search-only
+//! serves, drop a Collection and create it again, drain a Node, each Data Replica on it replaced
+//! by another Node's and each Search-only Replica on it taken out, and keep a Data Replica or the
+//! Search-only
 //! Replica away while its group commits past the retained Replication WAL (16 entries here), so
 //! it catches up through a Shard snapshot over the Node transport, its install maybe cut short by
 //! a power cut at one of its steps. Each loss of a Primary Replica starts a probe: a write and
@@ -178,6 +180,11 @@ const BEHIND_HOLD: Duration = Duration::from_secs(20);
 /// the Replication WAL, from a Primary Replica another step moved to a Replica that still held
 /// the entries it lacks.
 const INSTALL_WITHIN: Duration = Duration::from_secs(60);
+/// A drain's Data Replicas replaced and Search-only Replicas taken out, each reported to the
+/// Catalog, within this long, or it is a violation ([`Step::Drain`]); the plan keeps every Node
+/// up, and each Collection standing, for [`DRAIN_HOLD`] (the step holds them all the same).
+const DRAIN_WITHIN: Duration = Duration::from_secs(120);
+const DRAIN_HOLD: Duration = Duration::from_secs(30);
 /// A Replica put behind the purge that has not caught up this long after it was brought back,
 /// other steps under way all along, is logged, not a violation (one that never catches up fails
 /// the end's comparison).
@@ -367,6 +374,10 @@ enum Step {
     },
     /// The Collection is dropped and created again.
     Recreate(usize),
+    /// The Node drains (thoth-ng-5eyq.26.7): each group replaces its Data Replica there by
+    /// another Node's and takes out its Search-only Replica there, which the Catalog then places
+    /// no more; then it is active again.
+    Drain(usize),
     /// Of Shard `shard`'s Replicas but its Primary Replica, the `pick`th (0 and 1 its Data
     /// Replicas, 2 its Search-only Replica) is kept away while its group commits past the
     /// retained Replication WAL; with `interrupt`, the power of its Node is cut at that step of
@@ -416,6 +427,7 @@ impl Step {
             } => "Visibility held",
             Step::DelayProbes { .. } => "probes' answers delayed",
             Step::Recreate(_) => "drop and create again",
+            Step::Drain(_) => "drain",
             Step::Behind { pick: 2, .. } => "Search-only Replica behind the purge",
             Step::Behind { .. } => "Data Replica behind the purge",
         }
@@ -431,9 +443,9 @@ struct Planned {
 }
 
 /// The steps of `seed` on `nodes` Nodes: one every 200 to 800 ms, some slots left quiet. At most
-/// one Node is down (or kept away for a Replica to fall behind the purge) at a time, at most two
-/// network cuts hold at once, and one message loss, one cut of the voters and one recreate of
-/// each Collection at a time.
+/// one Node is down (or kept away for a Replica to fall behind the purge, or draining) at a time,
+/// at most two network cuts hold at once, and one message loss, one cut of the voters and one
+/// recreate of each Collection at a time, none while a Node drains.
 fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
     let mut rng = Rng::new(seed);
     let zero = Duration::ZERO;
@@ -520,6 +532,11 @@ fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
             112..118 => {
                 let delay_ms = 500 + rng.below(2_000);
                 (Step::DelayProbes { shard, delay_ms }, hold)
+            }
+            118..120 if at >= down_free && recreate_free.iter().all(|free| at >= *free) => {
+                down_free = at + DRAIN_HOLD;
+                recreate_free = [at + DRAIN_HOLD; NAMES.len()];
+                (Step::Drain(a), DRAIN_HOLD)
             }
             _ => continue,
         };
@@ -1205,8 +1222,12 @@ struct Sim {
     names: Mutex<HashMap<ShardIdentity, String>>,
     /// Held by a step dropping and creating a Collection again: one at a time, so writes
     /// resolved before a drop are sent to their own incarnation, and one Collection at least
-    /// takes the clients' operations meanwhile.
+    /// takes the clients' operations meanwhile. Held by a drain too ([`Step::Drain`]).
     recreating: Mutex<()>,
+    /// The Nodes each Collection incarnation, by id, was seen to place or replace a Data Replica
+    /// on as a Node drained: a search may be answered by any of them, beside the Replicas it was
+    /// created with.
+    placed_since: Mutex<HashMap<Uuid, BTreeSet<String>>>,
     /// The step that holds the one Node down at a time, taken once every Node is up
     /// ([`Self::claim_down`]): no other takes a Node down, or brings one up, meanwhile.
     claim: Mutex<Option<usize>>,
@@ -1730,10 +1751,12 @@ impl Sim {
                 visible: seq(f, "visibility_seq")?,
                 flagged: flagged.map(|e| e["confirmation_age_ms"].as_u64()),
             };
+            let since = lock(&self.placed_since).get(&collection.id).cloned();
             let replicas: BTreeSet<String> = (collection.shards.iter())
                 .filter(|s| s.shard_id == shard)
                 .flat_map(|s| s.replicas())
                 .map(|id| id.to_string())
+                .chain(since.into_iter().flatten())
                 .collect();
             if !part.replica.as_ref().is_some_and(|r| replicas.contains(r)) {
                 return Err(format!(
@@ -3317,6 +3340,147 @@ impl Sim {
         self.count(Step::Recreate(coll).kind(), true);
     }
 
+    /// Step `i`: Node `n` drains (thoth-ng-5eyq.26.7). Each group replaces its Data Replica
+    /// there by another Node's, added first, and takes out its Search-only Replica there, which
+    /// the Catalog then places no more (and does not place anew: thoth-ng-5eyq.26.7 C7b). Within
+    /// [`DRAIN_WITHIN`] no Shard is placed on it, and each group's committed Data Replicas are the
+    /// Catalog's; then it is active again, and each Collection is read again from the Catalog,
+    /// for the steps and the comparisons after it. It holds the one Node down and the recreates
+    /// meanwhile: neither overlaps it.
+    fn drain_step(self: &Arc<Self>, i: usize, n: usize) {
+        let _recreating = lock(&self.recreating);
+        if !self.claim_down(i) {
+            return;
+        }
+        let node: Uuid = self.slots[n].addr.parse().unwrap();
+        let drained = self.set_draining(i, node, true) && {
+            self.line(format!("step {i}: n{n} drains"));
+            let began = Instant::now();
+            loop {
+                match self.drained_of(node) {
+                    Ok(()) => {
+                        self.line(format!(
+                            "step {i}: n{n} drained in {:?}: no Shard placed on it",
+                            began.elapsed()
+                        ));
+                        break true;
+                    }
+                    Err(_) if self.aborted() => break false,
+                    Err(why) if began.elapsed() > DRAIN_WITHIN => {
+                        self.violation(format!(
+                            "step {i}: n{n} not drained within {DRAIN_WITHIN:?}: {why}"
+                        ));
+                        break false;
+                    }
+                    Err(_) => std::thread::sleep(ms(100)),
+                }
+            }
+        };
+        self.read_held_again();
+        if self.set_draining(i, node, false) && drained {
+            self.count(Step::Drain(n).kind(), true);
+        }
+        self.release_down(i);
+    }
+
+    /// Node `node` drains, or is active again, through any Node up, again while refused, within
+    /// [`CATALOG_WITHIN`]: false past it, the run aborted.
+    fn set_draining(&self, i: usize, node: Uuid, draining: bool) -> bool {
+        let rt = client_runtime();
+        let began = Instant::now();
+        let mut k = 0;
+        loop {
+            k += 1;
+            let up = self.up_from(k % self.nodes, None);
+            let why = match up.and_then(|n| self.slots[n].coordinator()) {
+                Some((c, _)) => match rt.block_on(c.drain(node, draining)) {
+                    Ok(()) => return true,
+                    Err(e) => format!("{e:?}"),
+                },
+                None => "no Node up".into(),
+            };
+            if self.aborted() {
+                return false;
+            }
+            if began.elapsed() > CATALOG_WITHIN {
+                self.fatal(format!(
+                    "step {i}: {node} not set draining {draining} within {CATALOG_WITHIN:?}: {why}"
+                ));
+                return false;
+            }
+            std::thread::sleep(ms(100));
+        }
+    }
+
+    /// Whether, as a Node up reads its Catalog, no Shard of the Collections held is placed on
+    /// Node `node` or replaces a Data Replica, and each one's group's committed Data Replicas,
+    /// as its Primary Replica has them, are the Catalog's: why not. Records the Nodes each places
+    /// or replaces a Data Replica on ([`Sim::placed_since`]).
+    fn drained_of(&self, node: Uuid) -> Result<(), String> {
+        let up = self
+            .up_from(0, None)
+            .and_then(|n| self.slots[n].coordinator());
+        let catalog = up.ok_or("no Node up")?.0.catalog();
+        let ids: Vec<Uuid> = (lock(&self.held).iter()).map(|h| h.collection.id).collect();
+        let held: Vec<Collection> = (catalog.collections.iter())
+            .filter(|c| ids.contains(&c.id))
+            .cloned()
+            .collect();
+        for c in &held {
+            let mut since = lock(&self.placed_since);
+            let since = since.entry(c.id).or_default();
+            for s in &c.shards {
+                let on = s.placement.iter().chain(s.replacements.values());
+                since.extend(on.map(Uuid::to_string));
+            }
+        }
+        if held.len() != ids.len() {
+            return Err("a Collection held is not in the Catalog".into());
+        }
+        for c in &held {
+            for (at, s) in c.shards.iter().enumerate() {
+                if s.placement.contains(&node) || !s.replacements.is_empty() {
+                    return Err(format!(
+                        "{} Shard {} placed on {:?}, replacing {:?}",
+                        c.name, s.shard_id, s.placement, s.replacements
+                    ));
+                }
+                let identity = c.identity(at);
+                let committed = (0..self.nodes).find_map(|n| {
+                    let r = self.replica_on(n, identity)?;
+                    let m = r.raft().metrics().borrow_watched().clone();
+                    let held = m.committed_membership_config.membership();
+                    let data = held.voter_ids().map(Uuid::from_u128);
+                    (m.current_leader == Some(m.id)).then(|| data.collect::<BTreeSet<_>>())
+                });
+                if committed.as_ref() != Some(&s.data_replicas) {
+                    return Err(format!(
+                        "{} Shard {}'s committed Data Replicas {committed:?}, the Catalog's {:?}",
+                        c.name, s.shard_id, s.data_replicas
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each Collection held read again from the Catalog of a Node up: where a drain left its
+    /// Replicas.
+    fn read_held_again(&self) {
+        let up = self
+            .up_from(0, None)
+            .and_then(|n| self.slots[n].coordinator());
+        let Some((c, _)) = up else {
+            return;
+        };
+        let catalog = c.catalog();
+        for h in lock(&self.held).iter_mut() {
+            if let Some(now) = catalog.collections.iter().find(|c| c.id == h.collection.id) {
+                h.collection = Arc::new(now.clone());
+            }
+        }
+    }
+
     /// A Catalog call through any Node up, again while refused for want of a quorum or a
     /// Primary Replica, until `done` says it was answered; past [`CATALOG_WITHIN`] the run is
     /// aborted.
@@ -3592,6 +3756,7 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
         primaries: Mutex::default(),
         names: Mutex::default(),
         recreating: Mutex::new(()),
+        placed_since: Mutex::default(),
         claim: Mutex::new(None),
         active: AtomicU64::new(0),
         fired: Mutex::default(),
@@ -3681,6 +3846,9 @@ fn execute(sim: &Arc<Sim>, plan: &[Planned]) -> Vec<JoinHandle<()>> {
             }
             Step::Recreate(coll) => {
                 workers.push(worker(s, move |s| s.recreate_step(i, coll)));
+            }
+            Step::Drain(n) => {
+                workers.push(worker(s, move |s| s.drain_step(i, n)));
             }
             Step::Behind {
                 shard,
@@ -5071,6 +5239,29 @@ fn a_revision_missing_from_a_pinned_view_is_excused_by_no_later_unindexed_put() 
         let found = judged(pinned, then.clone());
         assert!(found.is_empty(), "{pinned} {then:?}: {found:?}");
     }
+}
+
+/// thoth-ng-5eyq.26.7: some seeds' plans drain a Node, each with no other drain, no Node down or
+/// kept away and no recreate beginning for [`DRAIN_HOLD`] after it.
+#[test]
+fn a_drain_is_planned_with_no_node_down_and_no_recreate_beginning_while_it_holds() {
+    let mut drains = Vec::new();
+    for seed in 1..=100 {
+        let plan = plan(seed, 40, NODES);
+        for d in plan.iter().filter(|p| matches!(p.step, Step::Drain(_))) {
+            drains.push(seed);
+            let within = |p: &&Planned| p.at > d.at && p.at < d.at + DRAIN_HOLD;
+            let overlapping = (plan.iter().filter(within)).find(|p| {
+                matches!(
+                    p.step,
+                    Step::Drain(_) | Step::Down(..) | Step::Behind { .. } | Step::Recreate(_)
+                )
+            });
+            assert!(overlapping.is_none(), "seed {seed}: {overlapping:?}");
+        }
+    }
+    // Seeds 6, 15, 18, 22, 28, 29, 32, 65, 68 (twice) and 97.
+    assert!(drains.len() >= 10, "{drains:?}");
 }
 
 /// The cluster simulation over `THOTH_CLUSTER_SIM_SEEDS` seeds (1 by default, the short run of
