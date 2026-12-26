@@ -302,8 +302,8 @@ fn round_as(
 ) -> Result<(Option<u64>, bool), ApiError> {
     let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
     let client = ShardClient::new(network.keyed(key).transport("test"), &to.id().to_string());
-    let asked = client.search_random(vec![(identity, 1)], vec![0], 5, vec![stale]);
-    let (mut lists, ages, failover) = runtime().block_on(asked)?;
+    let asked = client.search_random(vec![(identity, 1)], vec![0], 5, (vec![stale], Vec::new()));
+    let ((mut lists, ages, failover), _) = runtime().block_on(asked)?;
     lists.pop().expect("one Shard's")?;
     let failover = failover.first().copied().unwrap_or(false);
     Ok((ages.first().copied().flatten(), failover))
@@ -2182,6 +2182,35 @@ fn one_shard_away(
 /// power cut while a search had a round on it).
 #[test]
 fn a_search_passes_over_a_replica_whose_round_fails_on_an_internal_error_for_another() {
+    let error = ApiError::Internal("injected".into());
+    one_replica_refusing(
+        error,
+        &[
+            ("Search", false, &[]),
+            ("Search", true, &["allow_stale"]),
+            ("Fetch", false, &[]),
+            ("Fetch", true, &["allow_stale"]),
+        ],
+    );
+}
+
+/// thoth-ng-5eyq.26.3: a search passes over a Replica that has not built a definition yet
+/// (`IndexNotReady`) for another Replica of its Shard that has, by the default policy and with
+/// `allow_stale` alike, refused inside its answer or whole. Before, the first Replica's refusal
+/// failed the search with 503 `index_not_ready`, though two other Replicas would answer.
+#[test]
+fn a_search_passes_over_a_replica_that_has_not_built_a_definition_yet_for_another() {
+    let error = ApiError::IndexNotReady("injected: building".into());
+    one_replica_refusing(
+        error,
+        &[("Search", false, &[]), ("Search", true, &["allow_stale"])],
+    );
+}
+
+/// The first Replica of Shard `s` a search through Node `d`, which holds none of `s`, calls
+/// refuses each of `cases`, a call (`Search`, `Fetch`), inside its answer or whole, under the
+/// options given, with `error`: the search is answered whole, 200, by another Replica of `s`.
+fn one_replica_refusing(error: ApiError, cases: &[(&'static str, bool, &[&str])]) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let (nodes, c, d, s) = one_shard_away(&network, &dirs, Duration::from_secs(4));
@@ -2189,13 +2218,8 @@ fn a_search_passes_over_a_replica_whose_round_fails_on_an_internal_error_for_ano
     covered(&nodes, &c);
     let (failing, failed) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new())));
     fail_rounds(&network, (c.identity(s), &replicas), &failing, &failed);
-    for (op, whole, options) in [
-        ("Search", false, &[][..]),
-        ("Search", true, &["allow_stale"][..]),
-        ("Fetch", false, &[][..]),
-        ("Fetch", true, &["allow_stale"][..]),
-    ] {
-        let (error, one) = (ApiError::Internal("injected".into()), true);
+    for &(op, whole, options) in cases {
+        let (error, one) = (error.clone(), true);
         *failing.lock().unwrap() = Some(Failing {
             op,
             whole,
@@ -2243,7 +2267,7 @@ fn every_replica_refusing(error: ApiError, whole: bool, (status, code): (StatusC
         let took = sent.elapsed();
         let said = (answered, found["error"]["code"].as_str());
         assert_eq!(said, (status, Some(code)), "{options:?}, {took:?}: {found}");
-        let retry = status == StatusCode::TOO_MANY_REQUESTS;
+        let retry = status != StatusCode::INTERNAL_SERVER_ERROR;
         assert_eq!(headers.contains_key("retry-after"), retry, "{headers:?}");
         assert!(took < bound / 2, "{options:?}: {took:?}");
         let refused: BTreeSet<Uuid> = std::mem::take(&mut *failed.lock().unwrap())
@@ -2270,4 +2294,109 @@ fn a_search_every_replica_of_whose_shard_fails_on_an_internal_error_answers_500_
 fn a_search_every_replica_of_whose_shard_sheds_load_answers_429_at_once() {
     let error = ApiError::TooManySearches;
     every_replica_refusing(error, true, (StatusCode::TOO_MANY_REQUESTS, "overloaded"));
+}
+
+/// thoth-ng-5eyq.26.3: a search every Replica of whose Shard has not built a definition yet
+/// passes over each once, then answers 503 `index_not_ready` at once, with `Retry-After`, as a
+/// Shard of one copy does while it backfills: waiting for the bound would not build it. Before,
+/// the first Replica's refusal answered it, the others never asked.
+#[test]
+fn a_search_no_replica_of_whose_shard_has_built_a_definition_yet_answers_index_not_ready_at_once() {
+    let error = ApiError::IndexNotReady("injected: building".into());
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    every_replica_refusing(error, false, (status, "index_not_ready"));
+}
+
+/// thoth-ng-5eyq.26.3: each Node holding a Replica of a Shard holds a readiness hint of every
+/// Replica of it, no older than the stated staleness (`Groups::hints_within`), as the probes
+/// carry them, saying it applied and covers every write and holds a Confirmation; a Node
+/// holding none holds them too once a search through it asked them of a Replica of the Shard.
+#[test]
+fn every_node_routing_to_a_shard_learns_the_readiness_of_each_of_its_replicas_within_the_staleness()
+{
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, c, d, s) = one_shard_away(&network, &dirs, Duration::from_secs(4));
+    covered(&nodes, &c);
+    let (identity, replicas) = (c.identity(s), c.shards[s].replicas());
+    let holding: Vec<&Node> = (nodes.iter())
+        .filter(|n| replicas.contains(&n.id()))
+        .collect();
+    let applied = (holding.iter())
+        .map(|n| replica_on(n, identity).shard().expect("its Shard"))
+        .map(|shard| shard.applied().map_or(0, |a| a.seq))
+        .max()
+        .unwrap();
+    assert!(applied > 0);
+    let within = nodes[d].coordinator.groups().hints_within();
+    let ready = |node: &Node, within: Duration| {
+        let hints = node.coordinator.groups().readiness(identity);
+        let known: BTreeSet<Uuid> = (hints.iter())
+            .filter(|(_, age, _)| Duration::from_millis(*age) <= within)
+            .filter(|(_, _, r)| (r.applied, r.covered) == (applied, applied))
+            .filter(|(_, _, r)| r.confirmed.is_some() && r.building.is_empty())
+            .map(|(n, ..)| *n)
+            .collect();
+        (known == replicas).then_some(()).ok_or(hints)
+    };
+    for node in holding {
+        until_some(|| ready(node, within).ok());
+    }
+    let start = Instant::now();
+    let last = until_some(|| {
+        let (status, found) = search(&nodes[d], &query());
+        assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+        let hints = ready(&nodes[d], within + start.elapsed());
+        (hints.is_ok() || start.elapsed() > Duration::from_secs(10)).then_some(hints)
+    });
+    assert_eq!(last, Ok(()), "Node {d}, holding no Replica of Shard {s}");
+}
+
+/// thoth-ng-5eyq.26.3: a search allowing stale results goes first to the Replica whose view
+/// covers most, as the hints its routing Node holds have it (INVARIANTS.md RS10). The Search-only
+/// Replica's Node restarted to seal no Pack, writes land that its view does not cover; the two
+/// other Data Replicas cut off, past the bound a search allowing stale results through its Node
+/// is answered whole by the Primary Replica, flagged `failover`. Before, the Node's own Replica
+/// answered first, however far behind: the writes before the restart alone.
+#[test]
+fn a_search_allowing_stale_results_goes_first_to_the_replica_whose_view_covers_most() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut nodes, mut configs, identity) = three(&network, &dirs, (BOUND, 10), |_, _| {});
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    assert_eq!(search_only_at(&nodes, "fresh"), Some(3));
+    answered_by(&nodes[3], ids[3], 10);
+    configs[3].engine.log.seal_age = Duration::from_secs(3600);
+    stop(&network, nodes.pop().unwrap());
+    nodes.push(up(&configs[3], &network));
+    runtime().block_on(async {
+        for i in 10..20 {
+            let (status, written) = until_ok(|| put(&nodes[0], i)).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    answered_by(&nodes[0], ids[0], 20);
+    // Node 3's Replica applied every write and its view covers none of the last; Node 3 holds
+    // the Primary Replica's hint saying its view covers them.
+    let primary = replica_on(&nodes[0], identity).shard().expect("its Shard");
+    let applied = primary.applied().map_or(0, |a| a.seq);
+    let behind = replica_on(&nodes[3], identity).shard().expect("its Shard");
+    until_some(|| (behind.applied().map_or(0, |a| a.seq) >= applied).then_some(()));
+    let groups = nodes[3].coordinator.groups();
+    until_some(|| {
+        let hints = groups.readiness(identity);
+        let covered = |n: Uuid| (hints.iter().find(|(m, ..)| *m == n)).map(|(.., r)| r.covered);
+        let (first, last) = (covered(ids[0])?, covered(ids[3])?);
+        (first >= applied && last < applied).then_some(())
+    });
+    let cut = Instant::now();
+    cut_off(&network, &ids, &ids[1..3]);
+    std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
+    for n in [0, 3] {
+        let refused = || round(&network, &nodes[n], identity);
+        until_some(|| stale(&refused(), "Freshness bound").then_some(()));
+    }
+    let (status, whole) = search(&nodes[3], &asking(&["allow_stale"]));
+    assert_eq!((status, hits(&whole)), (StatusCode::OK, 20), "{whole}");
+    failover_by(&whole, identity.shard_id, ids[0]);
 }

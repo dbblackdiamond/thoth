@@ -40,7 +40,7 @@ use openraft::ReadPolicy;
 use openraft::{EmptyNode, LinearizerOption, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
@@ -52,6 +52,7 @@ use thoth_engine::clock::{Clock, SystemClock};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Shard, ShardIdentity};
+use thoth_engine::search::{IndexDefinition, IndexKind};
 use thoth_format::EntryId;
 use thoth_replication::freshness::{BootClock, ProbeId, Stale};
 use thoth_replication::group::{
@@ -102,17 +103,27 @@ pub(crate) enum GroupMessage {
     /// ([`Groups::out_of_membership`]).
     Membership,
     /// A Replica's probe `id` for a Confirmation, answered by the Primary Replica it is sent to
-    /// with a [`ProbeAnswer`] (design section 6).
+    /// with a [`ProbeAnswer`] (design section 6), with its Node and its readiness then, which
+    /// the Primary Replica's Node keeps as a hint ([`Hints`]; thoth-ng-5eyq.26.3).
     Probe {
         id: ProbeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready: Option<(Uuid, Ready)>,
     },
 }
 
 /// The answer to a [`GroupMessage::Probe`].
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ProbeAnswer {
-    /// The probe's id, echoed, and the read position: an entry's Primary term and index.
-    Confirmed { id: ProbeId, term: u64, index: u64 },
+    /// The probe's id, echoed, and the read position: an entry's Primary term and index; with
+    /// the hints the Primary Replica's Node holds of the Shard's Replicas ([`Hints::of`]).
+    Confirmed {
+        id: ProbeId,
+        term: u64,
+        index: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hints: Vec<Hint>,
+    },
     /// Not the Primary Replica, naming the one it knows, if any; or no Read barrier in time; or
     /// a probe of the same Replica still in flight here.
     Refused { primary: Option<NodeId> },
@@ -125,9 +136,145 @@ async fn confirmed(replica: &Replica, id: ProbeId) -> ProbeAnswer {
             id,
             term: at.primary_term,
             index: at.index,
+            hints: Vec::new(),
         },
         Err(GetError::NotPrimaryReplica { leader }) => ProbeAnswer::Refused { primary: leader },
         Err(_) => ProbeAnswer::Refused { primary: None },
+    }
+}
+
+/// A Replica's readiness for searches as its Node saw it at a probe tick, a hint to the Nodes
+/// that route to it (thoth-ng-5eyq.26.3): the Replica still checks each search itself
+/// ([`Groups::fresh`], [`eligible`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ready {
+    /// Its Replica generation (INVARIANTS.md RS7).
+    pub generation: u64,
+    /// The Seq it applied.
+    pub applied: u64,
+    /// The Seq its published view covers: the lower of its Segments' and its Visibility's.
+    pub covered: u64,
+    /// The age, in milliseconds, of the youngest Confirmation of its generation that view covers,
+    /// however old; none since its start.
+    pub confirmed: Option<u64>,
+    /// The text and filter definitions it holds and has not built yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub building: Vec<u64>,
+    /// The Codebook version it holds of each vector definition that has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codebooks: Vec<(u64, u64)>,
+}
+
+impl Ready {
+    /// `replica`'s, over `shard`.
+    fn of(replica: &Replica, shard: &Shard) -> Self {
+        let (applied, generation) = (shard.applied(), shard.generation());
+        let pin = shard.pin();
+        let m = pin.manifest();
+        let covered = m
+            .segment_coverage()
+            .min(m.derived_checkpoints.visibility_seq);
+        let confirmed = (replica.freshness()).covered_age(applied, generation, covered);
+        let text = |i: &&thoth_engine::schema::SchemaIndex| {
+            matches!(i.definition.kind, IndexKind::Text(_) | IndexKind::Filter)
+        };
+        Self {
+            generation,
+            applied: applied.map_or(0, |a| a.seq),
+            covered,
+            confirmed: confirmed.map(|a| a.as_millis() as u64),
+            building: (m.schema.live().filter(text))
+                .filter(|i| !m.covers(i.definition_id))
+                .map(|i| i.definition_id)
+                .collect(),
+            codebooks: (m.schema.live())
+                .filter_map(|i| Some((i.definition_id, m.codebook(i.definition_id)?.version)))
+                .collect(),
+        }
+    }
+
+    /// Whether this Replica likely answers a search of `c` reading vector field `vector`, if any:
+    /// under a Confirmation younger than `within` when hinted, unless the search may be answered
+    /// stale (`within` `None`), every text and filter definition `c` serves built, and the
+    /// Codebook version `c` names for the vector definition held, or the one before it, as
+    /// [`eligible`] has it. The Confirmation's age is not run on by the hint's: the Replica keeps
+    /// probing, so one near the bound when hinted is likely replaced since, and one that is not
+    /// is refused and passed over as before.
+    fn serves(&self, within: Option<Duration>, c: &Collection, vector: Option<u16>) -> bool {
+        let fresh = within.is_none_or(|within| {
+            (self.confirmed).is_some_and(|ms| Duration::from_millis(ms) < within)
+        });
+        let built = (c.active.iter()).all(|d| !self.building.contains(&d.definition_id()));
+        let vectors = |d: &&IndexDefinition| {
+            Some(d.field_id) == vector
+                && matches!(
+                    d.kind,
+                    IndexKind::Vector { .. } | IndexKind::MultiVector { .. }
+                )
+        };
+        let codebook = (c.active.iter().filter(vectors)).all(|d| {
+            let definition = d.definition_id();
+            let Some(named) = c.codebooks.get(&definition).map(|n| n.version) else {
+                return true;
+            };
+            let held = self.codebooks.iter().find(|(d, _)| *d == definition);
+            held.is_some_and(|(_, v)| v + 1 >= named)
+        });
+        fresh && built && codebook
+    }
+}
+
+/// A hint of a Replica's readiness as one Node passes it to another: the Replica's Node, the
+/// hint's age in milliseconds as it is sent, and what it says.
+pub type Hint = (Uuid, u64, Ready);
+
+/// The readiness hints a Node holds of each Replica of the replicated Shards it hears of, by
+/// Shard and Replica's Node (thoth-ng-5eyq.26.3): its own Replica's, set at each probe tick; on a
+/// Primary Replica's Node, each Replica's that probes it; and those a probe's answer, or a
+/// search's (to a Node holding no Replica of the Shard), carries. Each with when it was taken,
+/// on this Node's clock, no later than it was: one passed on is aged from when it was asked
+/// for, not from when it came. A newer hint replaces an older; [`Groups::prune`] forgets a
+/// Shard the Catalog no longer holds.
+#[derive(Default)]
+pub(crate) struct Hints(Mutex<HashMap<ShardIdentity, ShardHints>>);
+
+/// A Shard's readiness hints, by Replica's Node: each with when it was taken.
+type ShardHints = BTreeMap<Uuid, (Instant, Ready)>;
+
+impl Hints {
+    /// Node `node`'s Replica of `identity` was `ready` at `taken`.
+    pub(crate) fn heard(&self, identity: ShardIdentity, node: Uuid, taken: Instant, ready: Ready) {
+        let mut hints = lock(&self.0);
+        let of = hints.entry(identity).or_default();
+        if of.get(&node).is_none_or(|(at, _)| *at < taken) {
+            of.insert(node, (taken, ready));
+        }
+    }
+
+    /// Each of `hints`, as another Node sent them, asked for at `asked`.
+    pub(crate) fn heard_all(&self, identity: ShardIdentity, asked: Instant, hints: Vec<Hint>) {
+        for (node, age, ready) in hints {
+            if let Some(taken) = asked.checked_sub(Duration::from_millis(age)) {
+                self.heard(identity, node, taken, ready);
+            }
+        }
+    }
+
+    /// The hints held of `identity`'s Replicas, aged now.
+    pub(crate) fn of(&self, identity: ShardIdentity) -> Vec<Hint> {
+        let hints = lock(&self.0);
+        let of = hints.get(&identity).into_iter().flatten();
+        let aged = |(node, (taken, ready)): (&Uuid, &(Instant, Ready))| {
+            (*node, taken.elapsed().as_millis() as u64, ready.clone())
+        };
+        of.map(aged).collect()
+    }
+
+    /// The hint held of Node `node`'s Replica of `identity`, and its age.
+    fn get(&self, identity: ShardIdentity, node: Uuid) -> Option<(Duration, Ready)> {
+        let hints = lock(&self.0);
+        let (taken, ready) = hints.get(&identity)?.get(&node)?;
+        Some((taken.elapsed(), ready.clone()))
     }
 }
 
@@ -211,7 +358,10 @@ where
                     };
                     answer(led.map(committed).map_err(|e| format!("{e:?}")))
                 }
-                GroupMessage::Probe { id } => {
+                GroupMessage::Probe { id, ready } => {
+                    if let Some((node, ready)) = ready {
+                        groups.hints.heard(shard, node, Instant::now(), ready);
+                    }
                     // One probe in flight here per Replica asking (its start's number) and Shard:
                     // a later one is refused, as each Replica waits for its probe's answer before
                     // the next, so the Primary Replica holds a bounded number of pending reads.
@@ -225,9 +375,15 @@ where
                     let Some(running) = groups.running.get() else {
                         return answer(Ok::<_, String>(refused));
                     };
+                    let hints = Arc::clone(&groups.hints);
                     let served = running.runtime.spawn(async move {
                         let _probing = probing;
-                        confirmed(&replica, id).await
+                        let mut answer = confirmed(&replica, id).await;
+                        // Aged as it is answered, after the Read barrier.
+                        if let ProbeAnswer::Confirmed { hints: sent, .. } = &mut answer {
+                            *sent = hints.of(shard);
+                        }
+                        answer
                     });
                     drop(groups);
                     answer(Ok::<_, String>(served.await.unwrap_or(refused)))
@@ -583,6 +739,8 @@ pub struct Groups {
     /// The probes served here in flight, by Shard and the number of the Replica asking
     /// ([`Probing`]).
     probing: Arc<Mutex<HashSet<(ShardIdentity, u64)>>>,
+    /// What each Replica of the replicated Shards this Node hears of last said of its readiness.
+    pub(crate) hints: Arc<Hints>,
 }
 
 /// The timing every group of a Node runs with, and the configuration it makes, decided as the
@@ -675,7 +833,16 @@ fn probe_within(replica: &Replica) -> Duration {
 /// a core (55.69 to 56.70 % against 52.41 to 52.66 %) and the host's loopback 606 KB/s more
 /// (1,614.8 against 1,008.6), about 500 bytes for each probe and its answer, as 3 of each
 /// Shard's 4 Replicas probe over the transport.
-async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
+///
+/// Each tick also keeps the Replica's readiness as a hint in `hints`, under this Node `node`,
+/// and sends it with the probe; the Primary Replica's answer brings back the hints its Node
+/// holds of the Shard's Replicas (thoth-ng-5eyq.26.3).
+async fn probe(
+    replica: Weak<Replica>,
+    network: Network,
+    rule: FreshnessRule,
+    (node, hints): (Uuid, Arc<Hints>),
+) {
     let gauges = Gauges::of(network.shard);
     let Gauges {
         age,
@@ -691,7 +858,7 @@ async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
     loop {
         every.tick().await;
         // Held only across its own Read barrier: a Replica stopped lets go of its Shard.
-        let (id, generation, primary, own) = {
+        let (id, generation, primary, own, ready) = {
             let Some(replica) = replica.upgrade() else {
                 return;
             };
@@ -699,12 +866,18 @@ async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
             if m.running_state.is_err() {
                 return;
             }
-            let generation = replica.shard().map_or(0, |s| s.generation());
+            let shard = replica.shard();
+            let generation = shard.as_ref().map_or(0, |s| s.generation());
+            let ready = shard.map(|s| Ready::of(&replica, &s));
+            if let Some(ready) = &ready {
+                hints.heard(network.shard, node, Instant::now(), ready.clone());
+            }
             (
                 replica.freshness().ask(),
                 generation,
                 m.current_leader,
                 m.id,
+                ready,
             )
         };
         let Some(waits) = replica.upgrade().map(|r| probe_within(&r)) else {
@@ -716,17 +889,23 @@ async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
                 None => return,
             },
             Some(primary) => {
-                let asked = GroupMessage::Probe { id };
+                let ready = ready.map(|r| (node, r));
+                let asked = GroupMessage::Probe { id, ready };
                 let within = waits + Duration::from_millis(500);
+                let sent = Instant::now();
                 match network.to(primary).call_within(asked, within).await {
                     Ok(ProbeAnswer::Confirmed {
                         id: echoed,
                         term,
                         index,
-                    }) if echoed == id => Some(EntryId {
-                        primary_term: term,
-                        index,
-                    }),
+                        hints: heard,
+                    }) if echoed == id => {
+                        hints.heard_all(network.shard, sent, heard);
+                        Some(EntryId {
+                            primary_term: term,
+                            index,
+                        })
+                    }
                     _ => None,
                 }
             }
@@ -1093,6 +1272,7 @@ impl Groups {
             freshness: FreshnessRule::of(&ServerConfig::default()),
             search_avoided: Mutex::default(),
             probing: Arc::default(),
+            hints: Arc::default(),
         }
     }
 
@@ -1309,7 +1489,7 @@ impl Groups {
             catalog: self.catalog.clone(),
             chunk_bytes: self.chunk_bytes,
         };
-        let rule = self.freshness.clone();
+        let (rule, node, hints) = (self.freshness.clone(), self.node, Arc::clone(&self.hints));
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
         let (kept, decision, timed) = (
@@ -1375,7 +1555,8 @@ impl Groups {
                         Ok(replica) => {
                             tracing::info!(shard = %identity.label(), "the Replica of a replicated Shard runs");
                             let replica = Arc::new(replica);
-                            tokio::spawn(probe(Arc::downgrade(&replica), prober, rule));
+                            let weak = Arc::downgrade(&replica);
+                            tokio::spawn(probe(weak, prober, rule, (node, hints)));
                             let raft = replica.raft().clone();
                             let held = Arc::downgrade(&replica);
                             tokio::spawn(keep_membership(raft, held, identity, kept));
@@ -1606,7 +1787,10 @@ impl Groups {
     /// no earlier than the route's, as `to` then is not one, and a Data Replica that is not
     /// refuses at once: so a route moved on from a Primary Replica that did not serve, onto one
     /// hung, holds no op to the attempt's end. Another op's refusal at the same term, moving
-    /// the route, gives up no call.
+    /// the route, gives up no call. A Node holding no running Replica of the Shard, which hears
+    /// of no Primary Replica but by a refusal, gives up a call once it waited an election
+    /// timeout, the longest, so the next Data Replica it asks names the next Primary Replica
+    /// once elected (thoth-ng-5eyq.26.3: before, a call to one hung waited out the attempt).
     pub(crate) fn given_up(
         &self,
         identity: ShardIdentity,
@@ -1628,8 +1812,12 @@ impl Groups {
     ) -> bool {
         let (now, seen) = self.route_by(identity, replicas, known);
         let other = known.1.is_some_and(|k| k != to) && known.0 >= sent;
-        let heartbeat = Duration::from_millis(self.config().heartbeat_interval);
-        (seen > sent && now != to) || (other && waited >= heartbeat)
+        let config = self.config();
+        let heartbeat = Duration::from_millis(config.heartbeat_interval);
+        let election = Duration::from_millis(config.election_timeout_max);
+        (seen > sent && now != to)
+            || (other && waited >= heartbeat)
+            || (known == (0, None) && waited >= election)
     }
 
     /// The Raft term of this Node's Replica of `identity` and the Primary Replica it knows, by
@@ -1643,28 +1831,100 @@ impl Groups {
         (m.current_term, m.current_leader.map(Uuid::from_u128))
     }
 
+    /// How old a readiness hint may be and still steer a route ([`Hints`]): two probe intervals
+    /// and two probe waits ([`probe_within`]), 6 s at the defaults. A hint takes that long at
+    /// most to reach a Node holding a Replica while probes are answered: the Replica's tick, the
+    /// next probe of that Node to the Primary Replica and its Read barrier, then held until the
+    /// answer to its probe after. An older one is unknown, and the route is as without it.
+    pub fn hints_within(&self) -> Duration {
+        let heartbeat = Duration::from_millis(self.config().heartbeat_interval);
+        2 * (self.freshness.interval + GET_WITHIN.max(2 * heartbeat))
+    }
+
+    /// The readiness hints this Node holds of replicated Shard `identity`'s Replicas, aged now.
+    pub fn readiness(&self, identity: ShardIdentity) -> Vec<Hint> {
+        self.hints.of(identity)
+    }
+
+    /// Of replicated Shard `identity`'s Replicas `replicas`, those a hint no older than
+    /// [`Self::hints_within`] says will not answer a search of `c` reading vector field `vector`,
+    /// if any, unflagged, or flagged if it may be answered `stale` ([`Ready::serves`]). Never
+    /// this Node's own: asking it costs no call, and its own answer tells more than its hint, a
+    /// failed Shard among it, which stops this Node (`Coordinator::failed`).
+    fn unready(
+        &self,
+        identity: ShardIdentity,
+        replicas: &BTreeSet<Uuid>,
+        (c, vector, stale): (&Collection, Option<u16>, bool),
+    ) -> BTreeSet<Uuid> {
+        let (hinted, rule) = (self.hints_within(), &self.freshness);
+        let within = (!stale).then(|| rule.bound.saturating_sub(rule.margin));
+        let unready = |node: &&Uuid| match self.hints.get(identity, **node) {
+            Some((age, ready)) => age <= hinted && !ready.serves(within, c, vector),
+            None => false,
+        };
+        let others = replicas.iter().filter(|n| **n != self.node);
+        others.filter(unready).copied().collect()
+    }
+
+    /// Of replicated Shard `identity`'s Replicas `replicas`, the one whose last hint, however
+    /// old, says its view covers the most Seqs, this Node's among those covering as much: where
+    /// a search asked stale goes first (INVARIANTS.md RS10). Seqs are stamped alike on every
+    /// Replica as it applies, so they compare across Replicas and generations; a Replica's
+    /// hint, kept while no probe is answered, says at least what it covers now. None with no hint.
+    pub(crate) fn most_covering(
+        &self,
+        identity: ShardIdentity,
+        replicas: &BTreeSet<Uuid>,
+    ) -> Option<Uuid> {
+        let hints = self.hints.of(identity).into_iter();
+        (hints.filter(|(node, ..)| replicas.contains(node)))
+            .max_by_key(|(node, _, ready)| (ready.covered, *node == self.node))
+            .map(|(node, ..)| node)
+    }
+
+    /// `nodes`, Nodes of Replicas of replicated Shard `identity`, the one a hint no older than
+    /// [`Self::hints_within`] says applied most first, each unhinted after the hinted, in the
+    /// order given among those alike.
+    pub(crate) fn most_applied(
+        &self,
+        identity: ShardIdentity,
+        nodes: impl Iterator<Item = Uuid>,
+    ) -> Vec<Uuid> {
+        let hinted = self.hints_within();
+        let applied = |node: &Uuid| {
+            let (age, ready) = self.hints.get(identity, *node)?;
+            (age <= hinted).then_some(ready.applied)
+        };
+        let mut nodes: Vec<Uuid> = nodes.collect();
+        nodes.sort_by_key(|n| std::cmp::Reverse(applied(n)));
+        nodes
+    }
+
     /// The Node a search round of replicated Shard `identity` goes to, of its Replicas `replicas`
     /// (design section 6): `named`, the one a pagination token names, else this Node's, else
     /// the one `turn` falls on, so that searches spread over them; one refused lately for a
     /// search like this one, which reads vector field `vector` if any ([`Self::avoid`]), is
-    /// passed over while another is not. Reads no In-sync set.
-    ///
-    /// shortcut: a Replica is known not to answer only once it refused a search; send each
-    /// Replica's readiness to the Nodes that route to it, as hints, once thoth-ng-5eyq.15
-    /// measures the cost
+    /// passed over while another is not, and so is one a hint says will not answer a search of
+    /// `c`, which may be answered `stale` ([`Self::unready`], thoth-ng-5eyq.26.3: before, a
+    /// Replica was known not to answer only once it refused a search). Reads no In-sync set.
     pub(crate) fn search_copy(
         &self,
         identity: ShardIdentity,
         replicas: &BTreeSet<Uuid>,
         named: Option<Uuid>,
         turn: u64,
-        vector: Option<u16>,
+        (c, vector, stale): (&Collection, Option<u16>, bool),
     ) -> Uuid {
         let avoided = self.avoided(identity, replicas, vector);
-        let open: Vec<Uuid> = match replicas.len() == avoided.len() {
+        let mut open: Vec<Uuid> = match replicas.len() == avoided.len() {
             true => replicas.iter().copied().collect(),
             false => replicas.difference(&avoided).copied().collect(),
         };
+        let unready = self.unready(identity, replicas, (c, vector, stale));
+        if open.iter().any(|n| !unready.contains(n)) {
+            open.retain(|n| !unready.contains(n));
+        }
         let chosen = [named, Some(self.node)].into_iter().flatten();
         let turned = open
             .get((turn % open.len().max(1) as u64) as usize)
@@ -1825,8 +2085,9 @@ impl Groups {
         }
     }
 
-    /// Forgets the routes of the Shards whose Collection `catalog` holds active no more: a
-    /// dropped Collection's; and their gates once no Replica of them is here, starting or
+    /// Forgets the routes and readiness hints of the Shards whose Collection `catalog` holds
+    /// active no more, a dropped Collection's, and the hints of Replicas it no longer places;
+    /// and their gates once no Replica of them is here, starting or
     /// stopping: such a Shard never starts again, as a replicated Collection is only created,
     /// then dropped. Drops, off the reconcile's thread, what each Shard snapshot in transfer
     /// here staged once it waited [`SNAPSHOT_IDLE`] for its next chunk: its sender gave it up.
@@ -1847,6 +2108,14 @@ impl Groups {
         }
         let held = |identity: &ShardIdentity| crate::coordinator::locate(catalog, *identity);
         lock(&self.routes).retain(|identity, _| held(identity).is_some());
+        lock(&self.hints.0).retain(|identity, of| match held(identity) {
+            Some((c, at)) => {
+                let replicas = c.shards[at].replicas();
+                of.retain(|node, _| replicas.contains(node));
+                true
+            }
+            None => false,
+        });
         let members = lock(&self.members);
         lock(&self.gates).retain(|identity, gate| {
             held(identity).is_some()
@@ -3539,11 +3808,10 @@ mod tests {
         );
         let field_4 = groups.avoided(identity, &replicas, Some(4));
         assert_eq!(field_4, BTreeSet::from([n(2)]));
-        assert_eq!(groups.search_copy(identity, &replicas, None, 0, None), n(2));
-        assert_ne!(
-            groups.search_copy(identity, &replicas, None, 0, Some(4)),
-            n(2)
-        );
+        let c = collection(Vec::new());
+        let copy = |vector| groups.search_copy(identity, &replicas, None, 0, (&c, vector, false));
+        assert_eq!(copy(None), n(2));
+        assert_ne!(copy(Some(4)), n(2));
         groups.avoid(identity, n(3), None);
         assert_eq!(
             groups.avoided(identity, &replicas, None),
@@ -3701,7 +3969,7 @@ mod tests {
         groups.refused_by(identity, &replicas, (n(3), 4), Some(n(1)), (0, None));
         groups.refused_by(identity, &replicas, (n(1), 4), None, (0, None));
         assert_eq!(groups.route_by(identity, &replicas, (0, None)), (n(2), 4));
-        assert!(!given_up((n(1), 4), beat * 30, (0, None)));
+        assert!(!given_up((n(1), 4), beat, (0, None)));
         assert!(!given_up((n(1), 4), beat * 30, one));
         // From no route heard of, its own Replica, the Primary Replica of term 4, refused naming
         // none: the route moves on to Node 3, which, not that Primary Replica, is passed over
@@ -3715,10 +3983,297 @@ mod tests {
         // Nor with this Node's Replica behind the route, which a refusal took to term 6.
         groups.refused_by(identity, &replicas, (n(1), 6), Some(n(3)), itself);
         assert!(!given_up((n(3), 6), beat * 30, itself));
-        assert!(
-            !given_up((n(3), 6), beat * 30, (0, None)),
-            "no Replica here"
+        assert!(!given_up((n(3), 6), beat, (0, None)), "no Replica here");
+    }
+
+    /// thoth-ng-5eyq.26.3: a Node holding no Replica of the Shard, which hears of the next
+    /// Primary Replica only from a refusal, gives up a call once it waited the longest election
+    /// timeout (4 heartbeats here), and the route moves to the next Data Replica; a Node whose
+    /// Replica names the one called, or none during an election, still holds it.
+    #[test]
+    fn a_node_holding_no_replica_gives_up_a_call_once_it_waited_an_election_timeout() {
+        let n = Uuid::from_u128;
+        let groups = groups_of(n(5));
+        let identity = shard_of(0);
+        let replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        let given_up =
+            |call, waited, known| groups.given_up_by(identity, &replicas, call, waited, known);
+        let election = Duration::from_millis(groups.config().election_timeout_max);
+        assert_eq!(election, Duration::from_secs(4));
+        assert_eq!(groups.route_by(identity, &replicas, (0, None)), (n(1), 0));
+        let waited = election - Duration::from_millis(1);
+        assert!(!given_up((n(1), 0), waited, (0, None)));
+        assert!(given_up((n(1), 0), election, (0, None)));
+        assert!(!given_up((n(1), 0), election * 30, (4, Some(n(1)))));
+        assert!(!given_up((n(1), 0), election * 30, (5, None)));
+        // As `Coordinator::on_group` does with a call given up: the next Data Replica.
+        groups.refused_by(identity, &replicas, (n(1), 0), None, (0, None));
+        assert_eq!(groups.route_by(identity, &replicas, (0, None)).0, n(2));
+    }
+
+    /// The groups of Node `node`, alone, without a Catalog.
+    fn groups_of(node: Uuid) -> Groups {
+        let network = crate::transport::InMemoryNetwork::new(1, Default::default());
+        let fs = Arc::new(thoth_engine::fs::RealFs);
+        let not_open = Arc::default();
+        let config = EngineConfig::default();
+        Groups::new(
+            node,
+            fs,
+            network.transport("2"),
+            Weak::new(),
+            &config,
+            not_open,
+        )
+    }
+
+    /// Shard `shard_id` of Collection 7.
+    fn shard_of(shard_id: u32) -> ShardIdentity {
+        ShardIdentity {
+            tenant_id: 1,
+            collection_id: 7,
+            shard_id,
+        }
+    }
+
+    /// A replicated Collection of the definitions `active`.
+    fn collection(active: Vec<IndexDefinition>) -> Collection {
+        Collection {
+            tenant_id: 1,
+            name: "hinted".into(),
+            id: Uuid::from_u128(7),
+            state: crate::catalog::CollectionState::Active,
+            shards: Vec::new(),
+            fields: BTreeMap::new(),
+            dropped_fields: BTreeSet::new(),
+            field_ids: None,
+            active,
+            reported: BTreeMap::new(),
+            codebooks: BTreeMap::new(),
+            version: 1,
+            data_replicas: 3,
+            search_replicas: None,
+        }
+    }
+
+    /// A Replica's readiness: a Confirmation `confirmed` ms old, if any, its view covering Seq
+    /// `covered`, having applied Seq `applied`.
+    fn ready(confirmed: Option<u64>, covered: u64, applied: u64) -> Ready {
+        Ready {
+            generation: 0,
+            applied,
+            covered,
+            confirmed,
+            building: Vec::new(),
+            codebooks: Vec::new(),
+        }
+    }
+
+    /// thoth-ng-5eyq.26.3: a search passes over a Replica a hint no older than the stated
+    /// staleness says will not answer it, as one holding no Confirmation within the bound when
+    /// hinted, one building a definition the Collection serves, or one without the Codebook
+    /// version named for the vector field the search reads (only for those searches), while
+    /// another may; one within the bound when hinted is asked, though past it by now at the
+    /// hint's age; a hint older than the staleness is unknown, and all hinted unready are asked
+    /// as before. The Replica the turn falls on is passed over each time, but for want of a
+    /// Confirmation by a search that may be answered stale.
+    #[test]
+    fn a_search_passes_over_a_replica_hinted_not_to_answer_it_while_another_may() {
+        let n = Uuid::from_u128;
+        let groups = groups_of(n(9));
+        let identity = shard_of(0);
+        let replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        let text = IndexDefinition {
+            field_id: 1,
+            kind: IndexKind::Text(Default::default()),
+        };
+        let vector = IndexDefinition {
+            field_id: 4,
+            kind: IndexKind::Vector {
+                dims: 4,
+                metric: thoth_format::Metric::Cosine,
+            },
+        };
+        let mut c = collection(vec![text.clone(), vector.clone()]);
+        let named = crate::catalog::CodebookVersion {
+            version: 3,
+            hash: [0; 32],
+            bytes: 1,
+            node: n(1),
+        };
+        c.codebooks.insert(vector.definition_id(), named);
+        // Turn 1 falls on Node 2.
+        let asked =
+            |field, stale| groups.search_copy(identity, &replicas, None, 1, (&c, field, stale));
+        let copy = |field| asked(field, false);
+        assert_eq!(copy(None), n(2));
+        let now = Instant::now();
+        let held = vec![(vector.definition_id(), 3)];
+        let good = Ready {
+            codebooks: held.clone(),
+            ..ready(Some(100), 10, 10)
+        };
+        for node in [1, 3] {
+            groups.hints.heard(identity, n(node), now, good.clone());
+        }
+        let within = groups.freshness.bound - groups.freshness.margin;
+        let cases = [
+            ("no Confirmation", ready(None, 10, 10), None),
+            (
+                "its Confirmation past the bound when hinted",
+                ready(Some(within.as_millis() as u64), 10, 10),
+                None,
+            ),
+            (
+                "building",
+                Ready {
+                    building: vec![text.definition_id()],
+                    ..good.clone()
+                },
+                None,
+            ),
+            (
+                "no Codebook",
+                Ready {
+                    codebooks: Vec::new(),
+                    ..good.clone()
+                },
+                Some(4),
+            ),
+            (
+                "two behind",
+                Ready {
+                    codebooks: vec![(vector.definition_id(), 1)],
+                    ..good.clone()
+                },
+                Some(4),
+            ),
+        ];
+        for (case, hinted, field) in cases {
+            let unconfirmed = hinted.confirmed.is_none_or(|ms| ms > 100);
+            groups.hints.heard(identity, n(2), Instant::now(), hinted);
+            assert_ne!(copy(field), n(2), "{case}");
+            // A search that may be answered stale asks it all the same, if only for want of a
+            // Confirmation, as a Replica answers one stale under none.
+            assert_eq!(asked(field, true) == n(2), unconfirmed, "{case}, stale");
+            groups.hints.0.lock().unwrap().clear();
+            for node in [1, 3] {
+                groups
+                    .hints
+                    .heard(identity, n(node), Instant::now(), good.clone());
+            }
+        }
+        // Without the Codebook, it still answers the searches reading no vector field; one
+        // version behind, the vector ones too.
+        groups
+            .hints
+            .heard(identity, n(2), Instant::now(), ready(Some(100), 10, 10));
+        assert_eq!(copy(None), n(2));
+        let behind = Ready {
+            codebooks: vec![(vector.definition_id(), 2)],
+            ..good.clone()
+        };
+        groups.hints.heard(identity, n(2), Instant::now(), behind);
+        assert_eq!(copy(Some(4)), n(2));
+        // This Node's own Replica is asked whatever its hint says: it is asked without a call,
+        // and its answer may be its Shard failed, which stops its Node.
+        let own = groups_of(n(2));
+        let unready = ready(None, 10, 10);
+        own.hints.heard(identity, n(2), Instant::now(), unready);
+        let at_own = own.search_copy(identity, &replicas, None, 0, (&c, None, false));
+        assert_eq!(at_own, n(2));
+        // Under a Confirmation within the bound when hinted, though past it by now: it likely
+        // holds a newer one, as it keeps probing.
+        let near = ready(Some(within.as_millis() as u64 - 100), 10, 10);
+        groups.hints.0.lock().unwrap().clear();
+        let second_ago = Instant::now() - Duration::from_secs(1);
+        groups.hints.heard(identity, n(2), second_ago, near);
+        assert_eq!(copy(None), n(2));
+        // Older than the staleness: unknown.
+        let old = now - groups.hints_within() - Duration::from_millis(1);
+        groups.hints.0.lock().unwrap().clear();
+        groups.hints.heard(identity, n(2), old, ready(None, 10, 10));
+        assert_eq!(copy(None), n(2));
+        // Every Replica hinted unready: as without hints.
+        for node in [1, 2, 3] {
+            groups
+                .hints
+                .heard(identity, n(node), Instant::now(), ready(None, 10, 10));
+        }
+        assert_eq!(copy(None), n(2));
+    }
+
+    /// thoth-ng-5eyq.26.3: a search asked stale goes first to the Replica whose last hint, however
+    /// old, says its view covers the most, this Node's among those covering as much; a Replica
+    /// not among those asked is not chosen, and none is without a hint.
+    #[test]
+    fn a_stale_search_goes_to_the_replica_whose_view_covers_most() {
+        let n = Uuid::from_u128;
+        let groups = groups_of(n(2));
+        let identity = shard_of(0);
+        let replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        assert_eq!(groups.most_covering(identity, &replicas), None);
+        let old = Instant::now() - Duration::from_secs(600);
+        groups.hints.heard(identity, n(1), old, ready(None, 40, 40));
+        groups.hints.heard(identity, n(2), old, ready(None, 20, 40));
+        groups.hints.heard(identity, n(3), old, ready(None, 30, 40));
+        assert_eq!(groups.most_covering(identity, &replicas), Some(n(1)));
+        let asked = BTreeSet::from([n(2), n(3)]);
+        assert_eq!(groups.most_covering(identity, &asked), Some(n(3)));
+        groups
+            .hints
+            .heard(identity, n(2), Instant::now(), ready(None, 30, 40));
+        assert_eq!(
+            groups.most_covering(identity, &asked),
+            Some(n(2)),
+            "its own"
         );
+    }
+
+    /// thoth-ng-5eyq.26.3: Replicas in order of the Seq a hint no older than the stated staleness
+    /// says each applied, most first, those without one after, in the order given among those
+    /// alike; a hint replaced only by a newer one.
+    #[test]
+    fn replicas_go_most_applied_first_as_hinted() {
+        let n = Uuid::from_u128;
+        let groups = groups_of(n(2));
+        let identity = shard_of(0);
+        let order = |nodes: [u128; 4]| groups.most_applied(identity, nodes.into_iter().map(n));
+        assert_eq!(order([2, 1, 3, 4]), [n(2), n(1), n(3), n(4)]);
+        let now = Instant::now();
+        groups.hints.heard(identity, n(2), now, ready(None, 0, 10));
+        groups.hints.heard(identity, n(3), now, ready(None, 0, 30));
+        groups.hints.heard(identity, n(4), now, ready(None, 0, 10));
+        assert_eq!(order([2, 1, 3, 4]), [n(3), n(2), n(4), n(1)]);
+        // An older hint does not replace a newer one; one older than the staleness is unknown.
+        groups.hints.heard(
+            identity,
+            n(4),
+            now - Duration::from_secs(1),
+            ready(None, 0, 50),
+        );
+        assert_eq!(order([2, 1, 3, 4]), [n(3), n(2), n(4), n(1)]);
+        let old = now - groups.hints_within() - Duration::from_millis(1);
+        groups.hints.0.lock().unwrap().clear();
+        groups.hints.heard(identity, n(3), old, ready(None, 0, 30));
+        assert_eq!(order([2, 1, 3, 4]), [n(2), n(1), n(3), n(4)]);
+    }
+
+    /// thoth-ng-5eyq.26.3: a hint passed on is aged from when it was asked for, so its age is
+    /// never told short, and the Shard's hints are forgotten once the Catalog drops it.
+    #[test]
+    fn a_hint_passed_on_is_aged_from_its_asking_and_forgotten_with_its_shard() {
+        let n = Uuid::from_u128;
+        let groups = groups_of(n(2));
+        let identity = shard_of(0);
+        let asked = Instant::now() - Duration::from_secs(2);
+        groups
+            .hints
+            .heard_all(identity, asked, vec![(n(1), 500, ready(Some(5), 1, 1))]);
+        let (age, _) = groups.hints.get(identity, n(1)).unwrap();
+        assert!(age >= Duration::from_millis(2_500), "{age:?}");
+        groups.prune(&Catalog::default());
+        assert!(groups.hints.of(identity).is_empty());
     }
 
     /// thoth-ng-5eyq.26.1: no Replication group's message is sent below the level of the release

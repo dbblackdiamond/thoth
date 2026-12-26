@@ -316,6 +316,17 @@ fn stale_of(catalog: &Catalog, stale: &Stale, ats: &[usize]) -> Vec<bool> {
     }
 }
 
+/// Whether the answer brings the readiness hints of each of `ats`, Shards of `c`: for each
+/// replicated one Node `here` holds no Replica of, so hears of no probe (thoth-ng-5eyq.26.3).
+/// None written when none does, nor below [`Level::REPLICATION`], as [`stale_of`].
+fn hints_of(catalog: &Catalog, (c, here): (&Collection, Uuid), ats: &[usize]) -> Vec<bool> {
+    let asks = |at: &usize| c.shards[*at].replicated() && !c.shards[*at].replicas().contains(&here);
+    match catalog.at_least(Level::REPLICATION) && ats.iter().any(asks) {
+        true => ats.iter().map(asks).collect(),
+        false => Vec::new(),
+    }
+}
+
 /// The refusals of a search's rounds that passed a Replica over for a reason of its own, each
 /// Replica's of a replicated Shard by that Shard, as it failed the round
 /// ([`Coordinator::unrouted`]): gathered while the rounds run, for the search to tell once every
@@ -329,9 +340,11 @@ type Passed<'a> = (&'a [Option<Uuid>], &'a Refusals);
 /// The answer at once for replicated Shard `shard`, each of whose Replicas `replicas` refused
 /// this search, its last refusal as `last` has it, for a reason waiting does not mend: an error
 /// of its own each one hit (`Internal`), or its Node out of places for rounds (`TooManySearches`,
-/// `Overloaded`), as a Shard of one copy answers them. A load shed first, `from`'s, the last to
-/// refuse, if it shed: one with no room now may have some once the client retries. Else `from`'s
-/// internal error (thoth-ng-5eyq.64: before, the search waited for its bound, then answered 503).
+/// `Overloaded`), as a Shard of one copy answers them, or a definition it has not built yet
+/// (`IndexNotReady`), as a Shard of one copy answers while it backfills (thoth-ng-5eyq.26.3). A
+/// load shed first, `from`'s, the last to refuse, if it shed: one with no room now may have
+/// some once the client retries. Else `from`'s refusal (thoth-ng-5eyq.64: before, the search
+/// waited for its bound, then answered 503).
 fn unmended(
     last: &HashMap<(ShardIdentity, Uuid), ApiError>,
     shard: ShardIdentity,
@@ -341,7 +354,8 @@ fn unmended(
     let shed = |e: &&ApiError| matches!(e, ApiError::TooManySearches | ApiError::Overloaded);
     let of = |r: &Uuid| last.get(&(shard, *r));
     let all: Vec<&ApiError> = replicas.iter().map(of).collect::<Option<_>>()?;
-    if !(all.iter()).all(|e| shed(e) || matches!(e, ApiError::Internal(_))) {
+    let own = |e: &&ApiError| matches!(e, ApiError::Internal(_) | ApiError::IndexNotReady(_));
+    if !(all.iter()).all(|e| shed(e) || own(e)) {
         return None;
     }
     let mut picks = of(&from).into_iter().chain(all.iter().copied());
@@ -786,11 +800,9 @@ impl Coordinator {
                             refused.insert(from);
                             replicas.is_subset(refused)
                         }
-                        // None fresh: with `allow_stale`, asked again at once, stale, the Replicas
-                        // in the order a search goes to them, each preferring to answer fresh.
-                        // shortcut: the first stale Replica the route gives answers, however far
-                        // behind another; prefer the one whose view covers most once Replicas
-                        // send readiness hints (thoth-ng-5eyq.15)
+                        // None fresh: with `allow_stale`, asked again at once, stale, the Replica
+                        // a hint says covers most first ([`Coordinator::search_route`]), each
+                        // preferring to answer fresh.
                         None if request.allow_stale && avoided.len() == replicas.len() => {
                             stale.insert(at, BTreeSet::new());
                             false
@@ -893,9 +905,10 @@ impl Coordinator {
     /// leaves out at once (thoth-ng-5eyq.12: before, it left out a replicated Shard as soon as
     /// the Replica it went to was not reached, though another would answer). Each Replica passed
     /// over so has `e` recorded in `why`, for the search to answer at once once every Replica of
-    /// a Shard refused for a reason waiting does not mend ([`unmended`]). An error of the
-    /// request, alike on every Replica (a query, field, definition or token refused), and a
-    /// Shard of one copy, are left as they are.
+    /// a Shard refused for a reason waiting does not mend ([`unmended`]). A definition that
+    /// Replica has not built yet is passed over so too, as another may have (thoth-ng-5eyq.26.3).
+    /// An error of the request, alike on every Replica (a query, field, definition not indexed
+    /// or token refused), and a Shard of one copy, are left as they are.
     ///
     /// [`Groups::avoid`]: crate::groups::Groups::avoid
     pub(super) fn unrouted(
@@ -915,12 +928,12 @@ impl Coordinator {
             | ApiError::Internal(_)
             | ApiError::TooManySearches
             | ApiError::Overloaded => true,
+            // A definition that Replica has not built yet, which another may have: once none
+            // has, the search answers so at once ([`unmended`]; thoth-ng-5eyq.26.3: before, the
+            // first Replica's failed the search).
+            ApiError::IndexNotReady(_) => true,
             ApiError::Deadline => !partial,
             // The request's own, alike on every Replica: a query, field or token refused.
-            // shortcut: a definition that Replica has not built yet (`IndexNotReady`) fails the
-            // search at once, as on a Shard of one copy, though another Replica may have built
-            // it; pass it over too once a Node can tell one Replica behind from a definition none
-            // has built, as readiness hints would (thoth-ng-5eyq.26)
             _ => false,
         };
         match (e, replicated.split_first()) {
@@ -997,6 +1010,7 @@ impl Coordinator {
         let (mut route, mut missing, copies) =
             self.search_route(catalog, c, partial, (named, stale), vector, (lost, why))?;
         let stale_of = |ats: &[usize]| stale_of(catalog, stale, ats);
+        let hints_of = |ats: &[usize]| hints_of(catalog, (c, self.node_id()), ats);
         // A round of `ats` failed: a replicated Shard's Replica passed over for another, unless
         // the request is at fault ([`Coordinator::unrouted`]).
         let passed: Passed = (&copies, why);
@@ -1059,21 +1073,24 @@ impl Coordinator {
                 let here = self.clauses_here(shards.clone(), seeds, clauses.clone(), rerank);
                 return Ok((here.await?, Vec::new(), Vec::new()));
             };
+            let (flags, sent) = ((stale_of(ats), hints_of(ats)), Instant::now());
             let answered = match empty {
                 true => {
                     let shards = ats.iter().map(|at| (c.identity(*at), seed(*at))).collect();
                     let k = clauses.top_k;
-                    let asked = client.search_random(shards, terms(ats), k, stale_of(ats));
+                    let asked = client.search_random(shards, terms(ats), k, flags);
                     answered_by(clauses_until, (client, "SearchRandom"), asked).await
                 }
                 false => {
                     let shards = ats.iter().map(|at| c.identity(*at)).collect();
-                    let (clauses, stale) = (clauses.clone(), stale_of(ats));
-                    let asked = client.search(shards, terms(ats), clauses, rerank, stale);
+                    let asked = client.search(shards, terms(ats), clauses.clone(), rerank, flags);
                     answered_by(clauses_until, (client, "Search"), asked).await
                 }
             };
-            let (lists, ages, failover) = answered?;
+            let ((lists, ages, failover), hints) = answered?;
+            for (at, hints) in ats.iter().zip(hints) {
+                self.groups.hints.heard_all(c.identity(*at), sent, hints);
+            }
             let lists = (lists.into_iter()).map(|l| l.map(|l| (None, l))).collect();
             Ok::<(Searched, Vec<Option<u64>>, Vec<bool>), _>((lists, ages, failover))
         });
@@ -1902,6 +1919,11 @@ mod tests {
         );
         let asked = HashMap::from([((shard, rs[0]), one)]);
         assert_eq!(unmended(&asked, shard, &replicas, rs[0]), None);
+        // thoth-ng-5eyq.26.3: a definition none of them has built yet, at once too.
+        let building = ApiError::IndexNotReady("building".into());
+        let both = [building.clone(), building.clone()];
+        assert_eq!(answer(both, rs[0]), Some(building.clone()));
+        assert_eq!(answer([building, ApiError::ShardUnavailable], rs[0]), None);
     }
 
     /// thoth-ng-5eyq.26.1: below the level of the release that adds it, a search's round asks no
@@ -1917,6 +1939,44 @@ mod tests {
         catalog.level = Some(Level::REPLICATION);
         assert_eq!(stale_of(&catalog, &stale, &[0, 1]), [false, true]);
         assert_eq!(stale_of(&catalog, &stale, &[0]), Vec::<bool>::new());
+    }
+
+    /// thoth-ng-5eyq.26.3: a search's round asks a Node for the readiness hints of a replicated
+    /// Shard only when the routing Node holds no Replica of it, and never below the level, so a
+    /// Node holding a Replica of each Shard, which hears its probes, is sent none.
+    #[test]
+    fn a_round_asks_readiness_hints_only_of_a_replicated_shard_the_routing_node_holds_none_of() {
+        let n = Uuid::from_u128;
+        let mut catalog = Catalog {
+            level: Some(Level(0, 0, 3)),
+            ..Default::default()
+        };
+        let mut shards = crate::catalog::shard_ranges(3);
+        shards[0].data_replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        shards[1].data_replicas = BTreeSet::from([n(2), n(3), n(4)]);
+        shards[2].place(n(2));
+        let c = Collection {
+            tenant_id: 1,
+            name: "hinted".into(),
+            id: n(9),
+            state: crate::catalog::CollectionState::Active,
+            shards,
+            fields: BTreeMap::new(),
+            dropped_fields: BTreeSet::new(),
+            field_ids: None,
+            active: Vec::new(),
+            reported: BTreeMap::new(),
+            codebooks: BTreeMap::new(),
+            version: 1,
+            data_replicas: 3,
+            search_replicas: None,
+        };
+        let ats = [0, 1, 2];
+        assert_eq!(hints_of(&catalog, (&c, n(1)), &ats), Vec::<bool>::new());
+        catalog.level = Some(Level::REPLICATION);
+        assert_eq!(hints_of(&catalog, (&c, n(1)), &ats), [false, true, false]);
+        assert_eq!(hints_of(&catalog, (&c, n(2)), &ats), Vec::<bool>::new());
+        assert_eq!(hints_of(&catalog, (&c, n(1)), &[0]), Vec::<bool>::new());
     }
 
     /// thoth-ng-5eyq.26.1: a Node's shard service, as the network between Nodes reaches it

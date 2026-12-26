@@ -169,8 +169,10 @@ impl Coordinator {
     /// 6.2 and 9.4); for a replicated Shard, one of its Replicas, the In-sync set unread: the one
     /// `named` names by its position, as a page's token does, else this Node's, else the one
     /// `named`'s seed falls on, passing over one refused lately for a search reading vector field
-    /// `vector`, if any ([`Groups::search_copy`]), returned by its position; for one a search lets
-    /// answer stale (`stale`), among those that have not refused it since. `None` is this
+    /// `vector`, if any, or a hint says will not answer ([`Groups::search_copy`]), returned by its
+    /// position; for one a search lets answer stale (`stale`), among those that have not refused
+    /// it since, the token's, else the one a hint says covers most ([`Groups::most_covering`]),
+    /// else as above. `None` is this
     /// Node, first when it answers for any. 503 for a Shard with no in-sync Replica, or one on a
     /// Node the Catalog has no cluster address for, as a lost one; with `partial`, such a Shard
     /// is left out instead, and returned by its position. A replicated Shard's Replica on such a
@@ -180,6 +182,7 @@ impl Coordinator {
     /// none of their Replicas refuses again.
     ///
     /// [`Groups::search_copy`]: crate::groups::Groups::search_copy
+    /// [`Groups::most_covering`]: crate::groups::Groups::most_covering
     pub(super) fn search_route(
         &self,
         catalog: &Catalog,
@@ -206,8 +209,21 @@ impl Coordinator {
                 };
                 let named = (named.get(at))
                     .and_then(|n| replicas.iter().find(|r| r.as_u128() as u64 == *n).copied());
+                // Asked stale, the Replica whose view covers most first, as hinted
+                // (thoth-ng-5eyq.26.3: before, the first the route gave, however far behind).
+                let asked_stale = stale.contains_key(&at);
+                let named = match asked_stale {
+                    true => named.or_else(|| self.groups.most_covering(c.identity(at), replicas)),
+                    false => named,
+                };
                 let turn = seed.wrapping_add(at as u64);
-                let to = (self.groups).search_copy(c.identity(at), replicas, named, turn, vector);
+                let to = (self.groups).search_copy(
+                    c.identity(at),
+                    replicas,
+                    named,
+                    turn,
+                    (c, vector, asked_stale),
+                );
                 copies[at] = Some(to);
                 nodes
                     .entry((to != here).then_some(to))
@@ -356,14 +372,11 @@ impl Coordinator {
     /// sent there at once, so a Primary Replica hung holds it no longer than its successor
     /// takes to be elected (thoth-ng-5eyq.55); so is one to a Data Replica this Node's Replica
     /// does not name, after a heartbeat, and the route moves on from it; a route moved by
-    /// another op's refusal at the same term gives up no call ([`Groups::given_up`]). A write
-    /// not answered, or refused with its outcome unknown, is sent
-    /// again under its Op id, which deduplicates it.
-    ///
-    /// shortcut: a Node holding no Replica of the Shard hears of the next Primary Replica only
-    /// from a refusal, so its call to one hung waits out the attempt; ask another Data Replica
-    /// once a call waited an election timeout, if Nodes without a Replica of a Shard route its
-    /// writes in production (thoth-ng-5eyq.26).
+    /// another op's refusal at the same term gives up no call ([`Groups::given_up`]); a Node
+    /// holding no Replica of the Shard, which hears of the next Primary Replica only from a
+    /// refusal, gives up a call once it waited an election timeout and asks the next Data
+    /// Replica (thoth-ng-5eyq.26.3). A write not answered, or refused with its outcome unknown,
+    /// is sent again under its Op id, which deduplicates it.
     ///
     /// [`Groups::route`]: crate::groups::Groups::route
     /// [`Groups::given_up`]: crate::groups::Groups::given_up

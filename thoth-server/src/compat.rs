@@ -851,6 +851,15 @@ fn group_messages() -> Vec<GroupCall> {
                 start: 0x0123_4567_89ab_cdef,
                 n: 9,
             },
+            ready: None,
+        },
+        // A probe carrying its Replica's readiness (thoth-ng-5eyq.26.3).
+        GroupMessage::Probe {
+            id: ProbeId {
+                start: 0x0123_4567_89ab_cdef,
+                n: 10,
+            },
+            ready: Some((node(2), ready())),
         },
     ];
     let call = |message| GroupCall::ShardGroup {
@@ -906,13 +915,51 @@ fn group_answers() -> GroupAnswers {
                 },
                 term: 4,
                 index: 102,
+                hints: Vec::new(),
             }),
             Ok(ProbeAnswer::Refused {
                 primary: Some(id(1)),
             }),
             Ok(ProbeAnswer::Refused { primary: None }),
+            // An answer bringing the hints its Node holds (thoth-ng-5eyq.26.3).
+            Ok(ProbeAnswer::Confirmed {
+                id: ProbeId {
+                    start: 0x0123_4567_89ab_cdef,
+                    n: 10,
+                },
+                term: 4,
+                index: 103,
+                hints: hints(),
+            }),
         ],
     }
+}
+
+/// A Replica's readiness, as a probe carries it (thoth-ng-5eyq.26.3): building a text
+/// definition, holding a Codebook of a vector one.
+fn ready() -> crate::groups::Ready {
+    crate::groups::Ready {
+        generation: 1,
+        applied: 1_042,
+        covered: 1_017,
+        confirmed: Some(1_250),
+        building: vec![0x0102_0304_0506_0708],
+        codebooks: vec![(0x1112_1314_1516_1718, 3)],
+    }
+}
+
+/// The readiness hints of a Shard's Replicas, as a probe's or a search's answer carries them:
+/// one Replica's as [`ready`] has it, another's holding no Confirmation and building nothing.
+fn hints() -> Vec<crate::groups::Hint> {
+    let unconfirmed = crate::groups::Ready {
+        generation: 0,
+        applied: 0,
+        covered: 0,
+        confirmed: None,
+        building: Vec::new(),
+        codebooks: Vec::new(),
+    };
+    vec![(node(1), 320, ready()), (node(3), 1_900, unconfirmed)]
 }
 
 /// The shard ops of a search through replicated Shards, the first allowed to answer stale.
@@ -928,12 +975,31 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
             clauses: clauses(),
             rerank: true,
             stale: vec![true, false, false],
+            hints: Vec::new(),
         },
         ShardRequest::SearchRandom {
             shards: vec![(replicated(1), 42)],
             primary_terms: vec![0],
             top_k: 10,
             stale: vec![true],
+            hints: Vec::new(),
+        },
+        // Asking the readiness hints of a replicated Shard the caller holds no Replica of
+        // (thoth-ng-5eyq.26.3).
+        ShardRequest::Search {
+            shards: vec![replicated(1), replicated(2), shard(1)],
+            primary_terms: vec![0, 0, 3],
+            clauses: clauses(),
+            rerank: true,
+            stale: Vec::new(),
+            hints: vec![false, true, false],
+        },
+        ShardRequest::SearchRandom {
+            shards: vec![(replicated(1), 42)],
+            primary_terms: vec![0],
+            top_k: 10,
+            stale: vec![true],
+            hints: vec![true],
         },
     ];
     requests.into_iter().map(Call::ShardOp).collect()
@@ -961,13 +1027,26 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
     };
     vec![
         Ok(ShardResponse::Search {
-            lists: vec![Ok(lists.clone()), Ok(lists), Err(not_eligible.clone())],
+            lists: vec![
+                Ok(lists.clone()),
+                Ok(lists.clone()),
+                Err(not_eligible.clone()),
+            ],
             confirmed: vec![Some(1_250), Some(61_000), None],
             failover: vec![false, true, false],
+            hints: Vec::new(),
         }),
         Err(not_primary(Some(node(1)))),
         Err(not_primary(None)),
         Err(not_eligible),
+        // With the readiness hints of the second Shard's Replicas, which the call asked for
+        // (thoth-ng-5eyq.26.3).
+        Ok(ShardResponse::Search {
+            lists: vec![Ok(lists.clone()), Ok(lists)],
+            confirmed: vec![Some(1_250), Some(800)],
+            failover: Vec::new(),
+            hints: vec![Vec::new(), hints()],
+        }),
     ]
 }
 
@@ -1281,12 +1360,14 @@ fn shard_requests() -> Vec<Call<ShardRequest>> {
             clauses: clauses(),
             rerank: true,
             stale: Vec::new(),
+            hints: Vec::new(),
         },
         ShardRequest::SearchRandom {
             shards: vec![(shard(1), 42)],
             primary_terms: vec![3],
             top_k: 10,
             stale: Vec::new(),
+            hints: Vec::new(),
         },
         ShardRequest::Rerank {
             clauses: clauses(),
@@ -1575,6 +1656,7 @@ fn shard_responses() -> Vec<Result<ShardResponse, ApiError>> {
             lists: vec![Ok(lists), Err(ApiError::IndexNotReady("building".into()))],
             confirmed: Vec::new(),
             failover: Vec::new(),
+            hints: Vec::new(),
         },
         ShardResponse::Rerank {
             hits: vec![Ok(vec![(key(1), 0.25)])],

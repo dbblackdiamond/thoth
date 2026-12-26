@@ -89,12 +89,9 @@ fn file_version(file: &str) -> Option<(u64, u64)> {
 }
 
 /// Each Shard's answer in `held`, what each Replica reached holds by its Shard's position
-/// ([`Coordinator::held`]): its Primary Replica's when reached. What the list-count schedule
+/// ([`Coordinator::held`]): its Primary Replica's when reached, a replicated Shard's most
+/// applied Data Replica's reached, as hinted ([`data_replicas`]). What the list-count schedule
 /// counts and the sample weighs, a Shard once.
-///
-/// shortcut: a replicated Shard's answer is its first Data Replica's reached, this Node's
-/// first ([`Coordinator::data_replicas`]), which may lag the Shard's commits; take the most
-/// applied one's once replicated Collections are hardened (thoth-ng-5eyq.26).
 fn shards(held: &[(usize, Held)]) -> impl Iterator<Item = &(usize, Held)> {
     held.chunk_by(|a, b| a.0 == b.0)
         .map(|replicas| &replicas[0])
@@ -129,6 +126,17 @@ fn due(
     } else {
         held.iter().any(|(_, h)| h.drifted).then_some(Reason::Drift)
     }
+}
+
+/// The Data Replicas of replicated Shard `at` of `c`, the one a readiness hint of `groups` says
+/// applied most first ([`Groups::most_applied`]), then this Node's, then the others by Node id:
+/// where a training asks what the Shard holds and samples it (thoth-ng-5eyq.19; most applied
+/// first since thoth-ng-5eyq.26.3, where the first reached answered, however far behind).
+fn data_replicas(groups: &Groups, c: &Collection, at: usize) -> Vec<Uuid> {
+    let (here, s) = (groups.node(), &c.shards[at]);
+    let own = s.data_replicas.contains(&here).then_some(here);
+    let others = s.data_replicas.iter().copied().filter(|n| *n != here);
+    groups.most_applied(c.identity(at), own.into_iter().chain(others))
 }
 
 impl Coordinator {
@@ -580,7 +588,9 @@ impl Coordinator {
         let replicas = c.shards.iter().enumerate().flat_map(|(at, s)| {
             let secondary = |n: &&Uuid| s.primary_replica != Some(**n) && s.hosted_on(**n);
             let nodes: Vec<Option<Uuid>> = match s.replicated() {
-                true => self.data_replicas(s).map(Some).collect(),
+                true => (data_replicas(&self.groups, c, at).into_iter())
+                    .map(Some)
+                    .collect(),
                 false => (std::iter::once(None))
                     .chain(s.placement.iter().filter(secondary).map(|n| Some(*n)))
                     .collect(),
@@ -609,12 +619,9 @@ impl Coordinator {
     /// `request`, an op of Shard `at` of `c`, served where `catalog` places its Primary
     /// Replica: here by this Node's shard service, as another Node's serves it. A replicated
     /// Shard's, which has none in the Catalog, by each of its Data Replicas in turn until one
-    /// answers ([`Self::data_replicas`]): any one's applied state serves a sample. One without
-    /// room for it (`Overloaded`) answers for the Shard, as a Primary Replica does.
-    ///
-    /// shortcut: the first Data Replica that answers samples the Shard, though it may lag its
-    /// commits; sample the most applied one once replicated Collections are hardened
-    /// (thoth-ng-5eyq.26).
+    /// answers, the most applied as hinted first ([`data_replicas`]), so the sample lags the
+    /// Shard's commits the least. One without room for it (`Overloaded`) answers for the
+    /// Shard, as a Primary Replica does.
     fn shard_call(
         &self,
         rt: &tokio::runtime::Runtime,
@@ -627,22 +634,13 @@ impl Coordinator {
             return self.replica_call(rt, catalog, (c, at, None), request);
         }
         let mut answer = Err(ApiError::ShardUnavailable);
-        for node in self.data_replicas(s) {
+        for node in data_replicas(&self.groups, c, at) {
             answer = self.replica_call(rt, catalog, (c, at, Some(node)), request.clone());
             if matches!(answer, Ok(_) | Err(ApiError::Overloaded)) {
                 break;
             }
         }
         answer
-    }
-
-    /// The Data Replicas of replicated Shard `s`, this Node's first, then the others by Node id:
-    /// where a training asks what the Shard holds and samples it (thoth-ng-5eyq.19).
-    fn data_replicas<'a>(&self, s: &'a ShardRange) -> impl Iterator<Item = Uuid> + 'a {
-        let here = self.node_id();
-        let own = s.data_replicas.contains(&here).then_some(here);
-        let others = s.data_replicas.iter().copied().filter(move |n| *n != here);
-        own.into_iter().chain(others)
     }
 
     /// [`Self::shard_call`], served by `node`'s Replica of the Shard, or by its Primary Replica
@@ -736,5 +734,59 @@ impl Coordinator {
         let host = lock(&self.hosts).get(&c.id).cloned()?;
         let floors = (host.shards.iter()).filter_map(|s| Some(s.vector(d.field_id)?.held().floor));
         floors.min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::groups::Ready;
+
+    /// thoth-ng-5eyq.26.3: a training asks a replicated Shard what it holds, and samples it, at
+    /// its most applied Data Replica first, as hinted, this Node's own lagging; without hints,
+    /// this Node's first, then the others by Node id.
+    #[test]
+    fn a_training_asks_and_samples_the_most_applied_data_replica_first() {
+        let n = Uuid::from_u128;
+        let network = crate::transport::InMemoryNetwork::new(1, Default::default());
+        let groups = Groups::new(
+            n(2),
+            Arc::new(thoth_engine::fs::RealFs),
+            network.transport("2"),
+            std::sync::Weak::new(),
+            &EngineConfig::default(),
+            Arc::default(),
+        );
+        let mut shards = crate::catalog::shard_ranges(1);
+        shards[0].data_replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        let c = Collection {
+            tenant_id: 1,
+            name: "trained".into(),
+            id: n(9),
+            state: CollectionState::Active,
+            shards,
+            fields: BTreeMap::new(),
+            dropped_fields: BTreeSet::new(),
+            field_ids: None,
+            active: Vec::new(),
+            reported: BTreeMap::new(),
+            codebooks: BTreeMap::new(),
+            version: 1,
+            data_replicas: 3,
+            search_replicas: None,
+        };
+        assert_eq!(data_replicas(&groups, &c, 0), [n(2), n(1), n(3)]);
+        let applied = |seq| Ready {
+            generation: 0,
+            applied: seq,
+            covered: seq,
+            confirmed: None,
+            building: Vec::new(),
+            codebooks: Vec::new(),
+        };
+        for (node, seq) in [(1, 40), (2, 10), (3, 30)] {
+            (groups.hints).heard(c.identity(0), n(node), Instant::now(), applied(seq));
+        }
+        assert_eq!(data_replicas(&groups, &c, 0), [n(1), n(3), n(2)]);
     }
 }

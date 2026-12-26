@@ -3704,9 +3704,9 @@ mod tests {
             vec![term + 2],
             text_clauses("disk"),
             true,
-            Vec::new(),
+            (Vec::new(), Vec::new()),
         );
-        let (mut lists, ..) = rt.block_on(round).unwrap();
+        let ((mut lists, ..), _) = rt.block_on(round).unwrap();
         let text = lists.pop().unwrap().unwrap().text.unwrap();
         assert!(text.len() >= 14, "{text:?}");
         let notes = "/v1/tenants/default/collections/notes";

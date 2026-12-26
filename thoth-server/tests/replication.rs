@@ -1828,8 +1828,8 @@ fn a_search_finds_a_replica_s_group_failed(through: usize) {
             .keyed(key)
             .transport(&nodes[through].id().to_string());
         let client = ShardClient::new(transport, &nodes[2].id().to_string());
-        let round =
-            runtime().block_on(client.search_random(vec![(identity, 1)], vec![0], 5, Vec::new()));
+        let none = (Vec::new(), Vec::new());
+        let round = runtime().block_on(client.search_random(vec![(identity, 1)], vec![0], 5, none));
         assert!(matches!(round, Err(ApiError::ShardFailed(_))), "{round:?}");
     }
     let (status, found) = search(&nodes[through], "failing", &query);
@@ -2895,10 +2895,11 @@ fn refused_for_no_codebook(
         active: Some(c.active_ids()),
     };
     let identity = c.identity(0);
-    let searched_once = client.search(vec![identity], vec![0], clauses, true, Vec::new());
+    let none = (Vec::new(), Vec::new());
+    let searched_once = client.search(vec![identity], vec![0], clauses, true, none);
     match runtime()
         .block_on(searched_once)
-        .map(|(mut lists, ..)| lists.pop())
+        .map(|((mut lists, ..), _)| lists.pop())
     {
         Ok(Some(Err(ApiError::NotEligible { shard, from, why }))) => {
             assert_eq!((shard, from), (identity, node));

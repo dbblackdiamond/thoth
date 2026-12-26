@@ -12,7 +12,7 @@
 use crate::catalog::{Catalog, CatalogStore, CollectionState, Level, ShardRange};
 use crate::coordinator::{fenced, holds_in_sync, holds_primary, ApiError};
 use crate::file_copy::Offered;
-use crate::groups::{self, Groups};
+use crate::groups::{self, Groups, Hint};
 use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops::{self, append_error, Clauses, ShardJob};
 use crate::transport::{CallError, Handler, Transport};
@@ -65,6 +65,12 @@ pub enum ShardRequest {
         /// allows none encodes as before.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         stale: Vec<bool>,
+        /// Whether the answer brings each Shard's readiness hints, in their order, false past
+        /// its end: for a replicated Shard the calling Node holds no Replica of
+        /// (thoth-ng-5eyq.26.3). Written only when one does, and never below
+        /// [`Level::REPLICATION`], as `stale`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hints: Vec<bool>,
     },
     /// The empty search: each Shard's random set, drawn from its seed.
     SearchRandom {
@@ -75,6 +81,9 @@ pub enum ShardRequest {
         /// As `Search`'s.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         stale: Vec<bool>,
+        /// As `Search`'s.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hints: Vec<bool>,
     },
     /// The rerank of each Shard's keys, by key.
     Rerank {
@@ -222,8 +231,10 @@ pub enum ShardResponse {
     },
     /// To `Search` and `SearchRandom`; with each Shard's Confirmation age, in milliseconds, when
     /// one is replicated (INVARIANTS.md RS9), and whether each answered stale, flagged
-    /// `failover`, its age then that of the youngest Confirmation its view covers (RS10). A
-    /// Node of an earlier release reads neither, nor a request's `stale`: none is sent below
+    /// `failover`, its age then that of the youngest Confirmation its view covers (RS10); and
+    /// the readiness hints this Node holds of each Shard's Replicas the request's `hints` asks
+    /// for, none at all without one (thoth-ng-5eyq.26.3). A Node of an earlier release reads
+    /// none of them, nor a request's `stale` or `hints`: none is sent below
     /// [`Level::REPLICATION`] ([`for_level`]).
     Search {
         lists: Vec<Result<ClauseLists, ApiError>>,
@@ -231,6 +242,8 @@ pub enum ShardResponse {
         confirmed: Vec<Option<u64>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         failover: Vec<bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hints: Vec<Vec<Hint>>,
     },
     Rerank {
         hits: Vec<Result<Vec<(DocKey, f32)>, ApiError>>,
@@ -520,8 +533,8 @@ where
 /// `answer` as a Node of an earlier release than [`Level::REPLICATION`] reads it, where `catalog`
 /// is below that level: [`ApiError::NotPrimaryReplica`] as `Misrouted`, which has it route the op
 /// again once its Catalog is at this one's version, [`ApiError::NotEligible`] as
-/// `ShardUnavailable`, and a search's answer without `confirmed` and `failover`. As it is at or
-/// above the level.
+/// `ShardUnavailable`, and a search's answer without `confirmed`, `failover` and `hints`. As it
+/// is at or above the level.
 fn for_level(
     catalog: &Catalog,
     answer: Result<ShardResponse, ApiError>,
@@ -539,6 +552,7 @@ fn for_level(
             lists: lists.into_iter().map(|l| l.map_err(known)).collect(),
             confirmed: Vec::new(),
             failover: Vec::new(),
+            hints: Vec::new(),
         }),
         other => Ok(other),
     }
@@ -861,6 +875,23 @@ impl ShardService {
         (lists, ages, failover)
     }
 
+    /// The readiness hints this Node holds of the Replicas of each of `shards`, replicated, that
+    /// `asked` asks for, in order, false past its end; none at all without one
+    /// (thoth-ng-5eyq.26.3).
+    fn hints(&self, shards: &[Arc<ShardHost>], asked: &[bool]) -> Vec<Vec<Hint>> {
+        let asked = |i: usize, s: &ShardHost| s.replicated && asked.get(i) == Some(&true);
+        let mut hints: Vec<Vec<Hint>> = (shards.iter().enumerate())
+            .map(|(i, s)| match asked(i, s) {
+                true => self.groups.hints.of(s.identity),
+                false => Vec::new(),
+            })
+            .collect();
+        if hints.iter().all(Vec::is_empty) {
+            hints.clear();
+        }
+        hints
+    }
+
     /// The hosted Shards of `parts`, each where this Node holds an in-sync Replica of it at the
     /// Primary term `primary_terms` gives it, in their order, 0 past its end; refused otherwise,
     /// naming the Catalog's version (clustering design section 6.2).
@@ -934,6 +965,7 @@ impl ShardService {
                 clauses,
                 rerank,
                 stale,
+                hints,
             } => {
                 let shards = shards.into_iter().map(|s| (s, ())).collect();
                 let shards: Vec<_> = (self.searchable(shards, &primary_terms)?.into_iter())
@@ -976,6 +1008,7 @@ impl ShardService {
                     lists,
                     confirmed,
                     failover,
+                    hints: self.hints(&hosts, &hints),
                 }
             }
             Q::SearchRandom {
@@ -983,6 +1016,7 @@ impl ShardService {
                 primary_terms,
                 top_k,
                 stale,
+                hints,
             } => {
                 let shards = self.searchable(shards, &primary_terms)?;
                 let hosts: Vec<_> = shards.iter().map(|(s, _)| Arc::clone(s)).collect();
@@ -1010,6 +1044,7 @@ impl ShardService {
                     lists,
                     confirmed,
                     failover,
+                    hints: self.hints(&hosts, &hints),
                 }
             }
             Q::Rerank {
@@ -1172,6 +1207,10 @@ pub type SearchAnswer = (
     Vec<Option<u64>>,
     Vec<bool>,
 );
+
+/// A search round's answer through the transport: [`SearchAnswer`], and the readiness hints of
+/// each Shard's Replicas its call asked for, none at all without one.
+pub type SearchedAnswer = (SearchAnswer, Vec<Vec<Hint>>);
 
 /// A shard op's call to another Node, logged at DEBUG when it ends, however it ends.
 struct Ended<'a> {
@@ -1378,15 +1417,16 @@ impl ShardClient {
     }
 
     /// Each Shard's clause lists, each replicated Shard's Confirmation age in milliseconds, and
-    /// whether each answered stale, as `stale` lets each ([`SearchAnswer`]).
+    /// whether each answered stale, as `stale` lets each ([`SearchAnswer`]); with the readiness
+    /// hints of each Shard's Replicas `hints` asks for.
     pub async fn search(
         &self,
         shards: Vec<ShardIdentity>,
         primary_terms: Vec<u64>,
         clauses: Clauses,
         rerank: bool,
-        stale: Vec<bool>,
-    ) -> Result<SearchAnswer, ApiError> {
+        (stale, hints): (Vec<bool>, Vec<bool>),
+    ) -> Result<SearchedAnswer, ApiError> {
         let asked = shards.len();
         let request = ShardRequest::Search {
             shards,
@@ -1394,6 +1434,7 @@ impl ShardClient {
             clauses,
             rerank,
             stale,
+            hints,
         };
         self.searched(asked, &request).await
     }
@@ -1403,14 +1444,15 @@ impl ShardClient {
         shards: Vec<(ShardIdentity, u64)>,
         primary_terms: Vec<u64>,
         top_k: usize,
-        stale: Vec<bool>,
-    ) -> Result<SearchAnswer, ApiError> {
+        (stale, hints): (Vec<bool>, Vec<bool>),
+    ) -> Result<SearchedAnswer, ApiError> {
         let asked = shards.len();
         let request = ShardRequest::SearchRandom {
             shards,
             primary_terms,
             top_k,
             stale,
+            hints,
         };
         self.searched(asked, &request).await
     }
@@ -1419,13 +1461,14 @@ impl ShardClient {
         &self,
         asked: usize,
         request: &ShardRequest,
-    ) -> Result<SearchAnswer, ApiError> {
+    ) -> Result<SearchedAnswer, ApiError> {
         match self.call(request).await? {
             ShardResponse::Search {
                 lists,
                 confirmed,
                 failover,
-            } => Ok((each(asked, lists)?, confirmed, failover)),
+                hints,
+            } => Ok(((each(asked, lists)?, confirmed, failover), hints)),
             _ => Err(unexpected()),
         }
     }
@@ -1649,12 +1692,14 @@ mod tests {
                 clauses: clauses(),
                 rerank: false,
                 stale: vec![false, true],
+                hints: vec![true, false],
             },
             ShardRequest::SearchRandom {
                 shards: vec![(shard(), 42)],
                 primary_terms: vec![3],
                 top_k: 10,
                 stale: Vec::new(),
+                hints: Vec::new(),
             },
             ShardRequest::Rerank {
                 clauses: clauses(),
@@ -1747,11 +1792,13 @@ mod tests {
                 lists: vec![Ok(lists()), Err(ApiError::IndexNotReady("building".into()))],
                 confirmed: Vec::new(),
                 failover: Vec::new(),
+                hints: Vec::new(),
             },
             ShardResponse::Search {
                 lists: vec![Ok(lists()), Ok(lists())],
                 confirmed: vec![Some(250), None],
                 failover: vec![false, true],
+                hints: vec![vec![(Uuid::from_u128(3), 400, ready())], Vec::new()],
             },
             ShardResponse::Rerank {
                 hits: vec![Ok(vec![(key(1), 0.25)]), Err(failed.clone())],
@@ -1854,6 +1901,7 @@ mod tests {
             primary_terms: Vec::new(),
             top_k: 1,
             stale: Vec::new(),
+            hints: Vec::new(),
         };
         assert_eq!(random.named(), [shard(), other]);
         let fetch = ShardRequest::Fetch {
@@ -1879,6 +1927,7 @@ mod tests {
             lists: vec![Ok(lists()), Err(failed.clone())],
             confirmed: Vec::new(),
             failover: Vec::new(),
+            hints: Vec::new(),
         };
         assert_eq!(answer.refusals(), [None, Some(&failed)]);
     }
@@ -2013,6 +2062,7 @@ mod tests {
             lists,
             confirmed: Vec::new(),
             failover: Vec::new(),
+            hints: Vec::new(),
         };
         let answered = for_level(&catalog, Ok(search(vec![Err(not_primary())])));
         assert_eq!(answered, Ok(search(vec![Err(ApiError::Misrouted(9))])));
@@ -2029,6 +2079,7 @@ mod tests {
             lists,
             confirmed: Vec::new(),
             failover: Vec::new(),
+            hints: Vec::new(),
         };
         let answered = for_level(&catalog, Ok(search(vec![Err(not_eligible())])));
         assert_eq!(answered, Ok(search(vec![Err(ApiError::ShardUnavailable)])));
@@ -2042,19 +2093,33 @@ mod tests {
     }
 
     /// thoth-ng-5eyq.26.1: below the level of the release that adds them, a search's answer
-    /// carries no Confirmation age nor stale flag.
+    /// carries no Confirmation age nor stale flag; nor readiness hints (thoth-ng-5eyq.26.3).
     #[test]
     fn a_search_s_confirmation_ages_and_stale_flags_are_not_sent_below_the_replication_level() {
         let mut catalog = below_replication();
-        let search = |confirmed, failover| ShardResponse::Search {
+        let search = |confirmed, failover, hints| ShardResponse::Search {
             lists: vec![Err(ApiError::ShardUnavailable)],
             confirmed,
             failover,
+            hints,
         };
-        let answered = for_level(&catalog, Ok(search(vec![Some(5)], vec![true])));
-        assert_eq!(answered, Ok(search(Vec::new(), Vec::new())));
+        let hinted = || vec![vec![(Uuid::from_u128(3), 400, ready())]];
+        let answered = for_level(&catalog, Ok(search(vec![Some(5)], vec![true], hinted())));
+        assert_eq!(answered, Ok(search(Vec::new(), Vec::new(), Vec::new())));
         catalog.level = Some(Level::REPLICATION);
-        let answered = for_level(&catalog, Ok(search(vec![Some(5)], vec![true])));
-        assert_eq!(answered, Ok(search(vec![Some(5)], vec![true])));
+        let answered = for_level(&catalog, Ok(search(vec![Some(5)], vec![true], hinted())));
+        assert_eq!(answered, Ok(search(vec![Some(5)], vec![true], hinted())));
+    }
+
+    /// A Replica's readiness hint.
+    fn ready() -> groups::Ready {
+        groups::Ready {
+            generation: 0,
+            applied: 12,
+            covered: 10,
+            confirmed: Some(250),
+            building: Vec::new(),
+            codebooks: vec![(7, 2)],
+        }
     }
 }
