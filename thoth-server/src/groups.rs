@@ -1827,7 +1827,7 @@ impl Groups {
     /// turn, confirms that its group's committed Membership holds no Replica but those of
     /// `kept`: why not otherwise, as no Data Replica confirmed it, or one holds another. For a
     /// Node whose Search-only Replica the Catalog no longer places, before it reclaims its state
-    /// (replication design section 9, "A copy removed while cut off"). Blocking, for a thread of
+    /// (replication design section 9, "A Replica removed while cut off"). Blocking, for a thread of
     /// its own: it waits on other Nodes, never on the reconcile or under `changes`.
     pub(crate) fn out_of_membership(
         &self,
@@ -2217,7 +2217,7 @@ enum Step {
 /// The next change a Primary Replica whose openraft metrics are `m` makes to bring its group's
 /// Membership to the Search-only Replicas its Catalog places, `placed` (by Node, each with its
 /// Replica incarnation), the Nodes `draining` draining, one at a time, the one before committed (replication design section 9, "Intent in the Catalog,
-/// membership in the group"): first it takes out each Search-only Replica the Catalog does not
+/// Membership in the Replication group"): first it takes out each Search-only Replica the Catalog does not
 /// place, a draining Node's, or one of an incarnation no longer placed, rebuilt since; then it
 /// reports each draining Node's taken out, for the Catalog to stop placing it; then it adds the
 /// first one placed and missing, once each it holds took the entry that added the last, or

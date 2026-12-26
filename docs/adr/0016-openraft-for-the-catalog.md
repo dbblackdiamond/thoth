@@ -14,7 +14,7 @@ A cluster's Nodes agree on the Catalog through a Raft group among themselves (`d
 
 - openraft's timers run inside it, on a runtime trait. The first clustering task is to show that a seeded simulation of three Nodes over `FaultFs`, a stepped clock and the in-memory transport, with crashes and partitions, replays identically. If it cannot, the simulation tests of the Catalog are weaker than the engine's, and that is the known price of this choice.
 - openraft is before 1.0 and its API still breaks between releases (0.10.0 followed 38 alphas). The version is pinned with `=`, as every dependency is, and an upgrade is a task of its own.
-- Only the Catalog goes through it. A Shard's writes are replicated by the In-sync set through the Canonical log and never through a Raft log.
+- Only the Catalog goes through it. A Shard's writes are replicated by the In-sync set through the Canonical log and never through a Raft log. Amended on 2026-12-22 by [ADR-0019](0019-replication-by-a-raft-group-per-shard.md): a Shard with more than one Data Replica runs a Replication group on openraft too.
 
 ## Measured: a seeded simulation replays (thoth-ng-yyyx.2, 2026-11-30)
 

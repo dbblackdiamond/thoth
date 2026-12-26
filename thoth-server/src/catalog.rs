@@ -388,7 +388,7 @@ pub enum Change {
     /// Replica `replica` of the draining Node `node` out of its Replication group's Membership,
     /// and the change committed: the Replica leaves the Shard's Placement, and its Node
     /// reclaims its state once its group's committed Membership no longer holds it either
-    /// (replication design section 9, "Intent in the Catalog, membership in the group").
+    /// (replication design section 9, "Intent in the Catalog, Membership in the Replication group").
     /// Refused unless the Node is draining and the Shard places that Replica there.
     SearchOnlyRemoved {
         id: Uuid,
@@ -616,8 +616,8 @@ pub struct ShardRange {
     /// Node, each with its Replica incarnation, its id in the group, which this Catalog gives it
     /// as it places it, and anew once its state there is lost ([`Change::SearchOnlyLost`]).
     /// Their Nodes are in its Placement too. The group's Primary Replica brings its Membership
-    /// to them (replication design section 9, "Intent in the Catalog, membership in the
-    /// group"). Empty without any, and not written.
+    /// to them (replication design section 9, "Intent in the Catalog, Membership in the
+    /// Replication group"). Empty without any, and not written.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub search_only_replicas: BTreeMap<Uuid, Uuid>,
 }
