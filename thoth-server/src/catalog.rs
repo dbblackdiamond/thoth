@@ -432,11 +432,18 @@ pub enum Change {
     /// it, which is placed there no more. That Node joins the Placement only once it holds no
     /// state of the Shard ([`Change::ReplacementEmpty`]). Proposed again once the Node replacing
     /// it drains or leaves the cluster before the change of the Membership: it leaves the
-    /// Placement, and another is chosen. Refused below [`Level::REPLICATION`]; unless `node`
-    /// holds a Data Replica of the Shard and drains or left the cluster; while another of its
-    /// Data Replicas, or this one by a Node not draining, is being replaced; and when no Node
-    /// can replace it.
-    ReplaceDataReplica { id: Uuid, shard: u32, node: Uuid },
+    /// Placement, and another is chosen. `supersedes` is the Node the proposer read as replacing
+    /// it, none for a first proposal. Refused below [`Level::REPLICATION`]; unless `node` holds
+    /// a Data Replica of the Shard and drains or left the cluster; unless the Shard still lists
+    /// `supersedes` as replacing it, so a proposal read from an earlier Catalog never chooses
+    /// another in place of a Node chosen since; while another of its Data Replicas, or this one
+    /// by a Node not draining, is being replaced; and when no Node can replace it.
+    ReplaceDataReplica {
+        id: Uuid,
+        shard: u32,
+        node: Uuid,
+        supersedes: Option<Uuid>,
+    },
     /// The Node `node`, replacing a Data Replica of Shard `shard` of the active Collection `id`,
     /// holds no state of that Shard: it joins the Placement, opens its Replica empty under its
     /// own id, and its group's Primary Replica adds it. Committed by that Node, once any state of
@@ -528,9 +535,18 @@ impl Display for Change {
                 "{node} runs a heartbeat of {} ms, election timeouts reckoned from {} ms",
                 timing.heartbeat_ms, timing.election_ms
             ),
-            Change::ReplaceDataReplica { id, shard, node } => {
-                write!(f, "{id} Shard {shard}'s Data Replica on {node} replaced")
-            }
+            Change::ReplaceDataReplica {
+                id,
+                shard,
+                node,
+                supersedes,
+            } => match supersedes {
+                None => write!(f, "{id} Shard {shard}'s Data Replica on {node} replaced"),
+                Some(by) => write!(
+                    f,
+                    "{id} Shard {shard}'s Data Replica on {node} replaced, by another than {by}"
+                ),
+            },
             Change::ReplacementEmpty { id, shard, node } => {
                 write!(f, "{id} Shard {shard}'s replacing Replica on {node} empty")
             }
@@ -1370,7 +1386,12 @@ impl Catalog {
                     return Ok(self.version);
                 }
             }
-            Change::ReplaceDataReplica { id, shard, node } => {
+            Change::ReplaceDataReplica {
+                id,
+                shard,
+                node,
+                supersedes,
+            } => {
                 if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
                     return Err(why);
                 }
@@ -1397,6 +1418,12 @@ impl Catalog {
                         return Err(format!("Node {y}, not draining, replaces it already"))
                     }
                     _ => {}
+                }
+                // Read from an earlier Catalog: its Primary Replica may have made the Node
+                // chosen since a Data Replica already.
+                let replacing = s.replacements.get(&node).copied();
+                if replacing != supersedes {
+                    return Err(format!("Shard {shard} of {id} lists {replacing:?} as replacing its Data Replica on {node}, not {supersedes:?}: proposed from an earlier Catalog"));
                 }
                 // The first of the fewest, by id, of the Nodes not draining that hold no Replica
                 // of it; else of those holding its Search-only Replicas.
@@ -1777,14 +1804,14 @@ impl Catalog {
         // Each group's Primary Replica replaces it, and reports it once its Membership did.
         if !replicated.is_empty() {
             return Err(format!(
-                "Node {node} holds Data Replicas of the replicated Shards {}, which their Replication groups replace as it drains: try again once they have",
+                "Node {node} holds Data Replicas of the replicated Shards {}, which their Replication groups replace as it drains, each by a Node in the cluster, not draining, that holds no Data Replica of its Shard, so one must be there or join: try again once they have",
                 replicated.join(", ")
             ));
         }
         // Each group's Primary Replica chooses another in its place, as it drains.
         if !replacing.is_empty() {
             return Err(format!(
-                "Node {node} replaces Data Replicas of the replicated Shards {}, which their Replication groups give to other Nodes as it drains: try again once they have",
+                "Node {node} replaces Data Replicas of the replicated Shards {}, which their Replication groups give to other Nodes as it drains, each a Node in the cluster, not draining, that holds no Data Replica of its Shard, so one must be there or join: try again once they have",
                 replacing.join(", ")
             ));
         }
@@ -3948,7 +3975,12 @@ mod tests {
         let s = catalog.collections[0].shards[0].clone();
         assert_eq!(s.data_replicas, BTreeSet::from([n(1), n(2), n(3)]));
         assert_eq!(s.search_only_replicas.keys().next(), Some(&n(4)));
-        let replace = |node| Change::ReplaceDataReplica { id, shard: 1, node };
+        let replace = |node| Change::ReplaceDataReplica {
+            id,
+            shard: 1,
+            node,
+            supersedes: None,
+        };
         let empty = |node| Change::ReplacementEmpty { id, shard: 1, node };
         let replaced = |node, by| Change::DataReplicaReplaced {
             id,
@@ -4050,17 +4082,18 @@ mod tests {
         let n = Uuid::from_u128;
         let mut catalog = replicated_on(4);
         let id = catalog.collections[0].id;
-        let replace = Change::ReplaceDataReplica {
+        let replace = |supersedes: Option<u128>| Change::ReplaceDataReplica {
             id,
             shard: 1,
             node: n(1),
+            supersedes: supersedes.map(n),
         };
         let drain = |node| Change::Drain {
             node,
             draining: true,
         };
         catalog.apply(drain(n(1))).unwrap();
-        catalog.apply(replace.clone()).unwrap();
+        catalog.apply(replace(None)).unwrap();
         let s = &catalog.collections[0].shards[0];
         assert_eq!(s.replacements, BTreeMap::from([(n(1), n(4))]));
         assert!(s.search_only_replicas.is_empty());
@@ -4069,12 +4102,12 @@ mod tests {
         catalog.apply(drain(n(4))).unwrap();
         let why = catalog.removable(n(4)).unwrap_err();
         assert!(why.contains("replaces Data Replicas"), "{why}");
-        let why = catalog.apply(replace.clone()).unwrap_err();
+        let why = catalog.apply(replace(Some(4))).unwrap_err();
         assert!(why.contains("no Node not draining can replace"), "{why}");
         // A Node joins: it is chosen, and Node 4 leaves.
         let joined = catalog.nodes[&n(2)].clone();
         catalog.nodes.insert(n(5), joined);
-        catalog.apply(replace.clone()).unwrap();
+        catalog.apply(replace(Some(4))).unwrap();
         let s = &catalog.collections[0].shards[0];
         assert_eq!(s.replacements, BTreeMap::from([(n(1), n(5))]));
         assert_eq!(catalog.removable(n(4)), Ok(()));
@@ -4087,10 +4120,49 @@ mod tests {
         catalog.apply(empty).unwrap();
         catalog.apply(drain(n(5))).unwrap();
         catalog.nodes.insert(n(6), catalog.nodes[&n(2)].clone());
-        catalog.apply(replace).unwrap();
+        catalog.apply(replace(Some(5))).unwrap();
         let s = &catalog.collections[0].shards[0];
         assert_eq!(s.replacements, BTreeMap::from([(n(1), n(6))]));
         assert_eq!(s.placement, BTreeSet::from([n(1), n(2), n(3)]));
+    }
+
+    /// thoth-ng-5eyq.26.7: a proposal to replace a Data Replica names the Node it read as
+    /// replacing it, none for a first, and is refused once the Shard lists another: a Primary
+    /// Replica reading an earlier Catalog never chooses a Node in place of one chosen since,
+    /// which its group may have made a Data Replica already.
+    #[test]
+    fn a_data_replica_s_replacement_proposed_from_an_earlier_catalog_is_refused() {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(5);
+        let id = catalog.collections[0].id;
+        let replace = |supersedes: Option<u128>| Change::ReplaceDataReplica {
+            id,
+            shard: 1,
+            node: n(1),
+            supersedes: supersedes.map(n),
+        };
+        let drain = |node| Change::Drain {
+            node,
+            draining: true,
+        };
+        let replacements = |c: &Catalog| c.collections[0].shards[0].replacements.clone();
+        catalog.apply(drain(n(1))).unwrap();
+        let why = catalog.apply(replace(Some(5))).unwrap_err();
+        assert!(why.contains("earlier Catalog"), "{why}");
+        catalog.apply(replace(None)).unwrap();
+        assert_eq!(replacements(&catalog), BTreeMap::from([(n(1), n(5))]));
+        // Node 5 drains: a first proposal, read before it was chosen, chooses none in its place.
+        catalog.apply(drain(n(5))).unwrap();
+        let why = catalog.apply(replace(None)).unwrap_err();
+        assert!(why.contains("earlier Catalog"), "{why}");
+        assert_eq!(replacements(&catalog), BTreeMap::from([(n(1), n(5))]));
+        // Read since: Node 4 in its place, and a second from the same read refused.
+        catalog.apply(replace(Some(5))).unwrap();
+        assert_eq!(replacements(&catalog), BTreeMap::from([(n(1), n(4))]));
+        catalog.apply(drain(n(4))).unwrap();
+        let why = catalog.apply(replace(Some(5))).unwrap_err();
+        assert!(why.contains("earlier Catalog"), "{why}");
+        assert_eq!(replacements(&catalog), BTreeMap::from([(n(1), n(4))]));
     }
 
     #[test]
@@ -4696,6 +4768,7 @@ mod tests {
                 id,
                 shard: 1,
                 node: first,
+                supersedes: None,
             },
             Change::ReplacementEmpty { id, shard: 1, node },
             Change::DataReplicaReplaced {

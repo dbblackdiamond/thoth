@@ -497,8 +497,13 @@ fn node_of(catalog: &Catalog, shard: ShardIdentity, id: NodeId) -> Option<Uuid> 
 /// section 9, "Lossy recovery under a new Shard incarnation").
 ///
 /// shortcut: a group whose initializing Node is down at the create does not form until it
-/// returns, and never if it is lost for good; let another Data Replica initialize it once the
-/// Catalog can say that no history of the Shard exists yet (thoth-ng-5eyq.26).
+/// returns, and never if it is lost for good, not even drained, as no Primary Replica then
+/// replaces its Data Replica; and the pick is made from the Data Replicas the Catalog lists as
+/// a Replica starts, so after a replacement it can be a later Data Replica, not the one that
+/// initialized the group, whose Replica, started with none of its state left, initializes it
+/// again as the first pick's would;
+/// let another Data Replica initialize it once the Catalog can say that no history of the Shard
+/// exists yet, and record that one exists once it does (thoth-ng-5eyq.26).
 fn initializes(identity: ShardIdentity, voters: &BTreeSet<Uuid>) -> Option<Uuid> {
     let turn = (identity.collection_id as u64).wrapping_add(identity.shard_id.into());
     let n = voters.len().max(1) as u64;
@@ -2179,6 +2184,16 @@ async fn leave(
 /// up holds the others back no longer than this.
 const BOOTSTRAP_PACE: Duration = Duration::from_secs(60);
 
+/// How far behind the Primary Replica's last entry the Replica replacing a Data Replica may be
+/// when [`membership_step`] makes it a Data Replica, beside holding the entry of the Membership's
+/// last change: so it is near the head as it starts to count toward a quorum, not one entry past
+/// a change made long ago. A number of entries, not a time or a share of the log, so it does not
+/// grow with either: four of the batches the Replication transport sends (`max_payload_entries`,
+/// 64), as a Replica that keeps pace with steady writes is behind by the batch in flight and the
+/// entries appended while it travels; only a group appending more than three batches in one
+/// round trip, which its Replica could not keep pace with, holds it back.
+const CAUGHT_UP_WITHIN: u64 = 256;
+
 /// How long a membership change [`keep_membership`] proposes waits for its commit before the
 /// Primary Replica looks again.
 const MEMBERSHIP_WITHIN: Duration = Duration::from_secs(10);
@@ -2241,14 +2256,18 @@ enum Step {
     /// places, or the Replica of a Node replacing a Data Replica, under its Node's id.
     Add(NodeId),
     /// Has the Catalog choose a Node to replace the Data Replica on this Node, which drains or
-    /// left the cluster (`Change::ReplaceDataReplica`).
-    Replace(Uuid),
+    /// left the cluster, in place of the second if any (`Change::ReplaceDataReplica`).
+    Replace(Uuid, Option<Uuid>),
     /// Makes these the Data Replicas, in one change (`Replica::change_data_replicas`): the one
     /// replacing a Data Replica in place of it.
     Promote(BTreeSet<NodeId>),
     /// Reports to the Catalog that the Data Replica on the first Node is out of the committed
     /// Membership, the second's in its place (`Change::DataReplicaReplaced`).
     Replaced(Uuid, Uuid),
+    /// Nothing: the Catalog replaces the Data Replica on the first Node by the second's, and the
+    /// committed Membership holds neither as a Data Replica, which only a proposal made from
+    /// metrics older than the change of the Data Replicas leads to. Warned of.
+    Disagree(Uuid, Uuid),
 }
 
 /// The next change a Primary Replica whose openraft metrics are `m` makes to bring its group's
@@ -2262,9 +2281,11 @@ enum Step {
 /// 2. It replaces a Data Replica as `s.replacements` lists it, never removing it first: once the
 ///    Node replacing it is placed, so holds no state of the Shard, it adds that Node's Replica
 ///    as a Search-only Replica; once that one holds the entry of the last change of the
-///    Membership, one change makes it a Data Replica in place of the other, which leaves the
-///    group; once that commits, it reports it. A replacing Node that drains or leaves the
-///    cluster first is replaced in turn: proposed again, the Catalog chooses another.
+///    Membership and is within [`CAUGHT_UP_WITHIN`] of the last entry, one change makes it a
+///    Data Replica in place of the other, which leaves the group; once that commits, it reports
+///    it. A replacing Node that drains or leaves the cluster first is replaced in turn: proposed
+///    again, naming it, the Catalog chooses another. Neither a Data Replica: nothing, warned of
+///    ([`Step::Disagree`]), never a fourth Data Replica added.
 /// 3. It adds the first Search-only Replica placed and missing.
 /// 4. It has the Catalog replace a Data Replica whose Node drains or left the cluster, while none
 ///    is being replaced.
@@ -2278,6 +2299,13 @@ enum Step {
 /// shortcut: a replacing Node that is down, but neither draining nor out of the cluster, holds
 /// its replacement until it returns, as nothing tells it from one slow to catch up; choose
 /// another once it misses a bound (thoth-ng-5eyq.26.7).
+///
+/// shortcut: a Primary Replica deposed and not told yet, its metrics from before the change
+/// that made the replacing Node a Data Replica, proposes the replacement again if that Node
+/// drains or leaves the cluster before the report; the Catalog then chooses another, and the
+/// group, holding neither as a Data Replica, proposes nothing more for that Data Replica
+/// ([`Step::Disagree`]), so its Node never drains; confirm the role (a lease read) and look at
+/// the metrics again before proposing it again (thoth-ng-5eyq.26.7).
 fn membership_step(
     m: &openraft::RaftMetrics<Types>,
     s: &ShardRange,
@@ -2319,12 +2347,16 @@ fn membership_step(
     if let Some((&x, &y)) = s.replacements.iter().next() {
         let (xi, yi) = (x.as_u128(), y.as_u128());
         let promoted = || voters.iter().copied().filter(|v| *v != xi).chain([yi]);
-        match (voters.contains(&yi), held.contains(&yi)) {
-            (true, _) if !voters.contains(&xi) => return Some(Step::Replaced(x, y)),
-            (true, _) => return Some(Step::Promote(promoted().collect())),
+        let at = matched(&yi);
+        let caught_up =
+            at >= entry && at.map(|i| i.saturating_add(CAUGHT_UP_WITHIN)) >= m.last_log_index;
+        match (voters.contains(&yi), voters.contains(&xi)) {
+            (true, false) => return Some(Step::Replaced(x, y)),
+            (true, true) => return Some(Step::Promote(promoted().collect())),
+            (false, false) => return Some(Step::Disagree(x, y)),
             // Never a Data Replica: the Catalog chooses another, then it is taken out.
-            (false, _) if !active(&y) => return Some(Step::Replace(x)),
-            (false, true) if matched(&yi) >= entry => {
+            (false, true) if !active(&y) => return Some(Step::Replace(x, Some(y))),
+            (false, true) if held.contains(&yi) && caught_up => {
                 return Some(Step::Promote(promoted().collect()))
             }
             _ => {}
@@ -2346,7 +2378,7 @@ fn membership_step(
     let leaving = s.data_replicas.iter().find(|n| !active(n));
     leaving
         .filter(|_| s.replacements.is_empty())
-        .map(|x| Step::Replace(*x))
+        .map(|x| Step::Replace(*x, None))
 }
 
 /// Proposes `change` through `store`, the Catalog, off the groups' runtime: why not if it was
@@ -2480,11 +2512,12 @@ async fn keep_membership(
                     Err(e) => Some(format!("the removal of a draining Node's Search-only Replica is not recorded yet: {e}")),
                 }
             }
-            Some(Step::Replace(node)) => {
+            Some(Step::Replace(node, supersedes)) => {
                 let change = Change::ReplaceDataReplica {
                     id,
                     shard: shard_id,
                     node,
+                    supersedes,
                 };
                 match report(store, change).await {
                     Ok(()) => {
@@ -2531,6 +2564,7 @@ async fn keep_membership(
                     )),
                 }
             }
+            Some(Step::Disagree(node, by)) => Some(format!("the Catalog lists Node {by} as replacing the Data Replica on Node {node}, and the committed Membership holds neither as a Data Replica: nothing proposed")),
         };
         match failed {
             None if stepped => backoff = Backoff::default(),
@@ -3212,7 +3246,7 @@ mod tests {
         let step = |m, s: &ShardRange| membership_step(&m, s, draining, active, now);
         let alone = shard([1, 2, 3], &none, None);
         let full = metrics(&[1, 2, 3], &[], (1, 1), &[(2, 1), (3, 1)]);
-        assert_eq!(step(full.clone(), &alone), Some(Step::Replace(n(3))));
+        assert_eq!(step(full.clone(), &alone), Some(Step::Replace(n(3), None)));
         // Not committed: nothing.
         let pending = metrics(&[1, 2, 3], &[], (2, 1), &[]);
         assert_eq!(step(pending, &alone), None);
@@ -3252,7 +3286,7 @@ mod tests {
         let s = shard([1, 2, 3], &none, None);
         let m = metrics(&[1, 2, 3], &[], (1, 1), &[]);
         let out = membership_step(&m, &s, |_: &Uuid| false, out_of_cluster, now);
-        assert_eq!(out, Some(Step::Replace(n(2))));
+        assert_eq!(out, Some(Step::Replace(n(2), None)));
     }
 
     /// A Node replacing a Data Replica that drains or leaves the cluster before it is made a Data
@@ -3272,13 +3306,56 @@ mod tests {
         let m = metrics(&[1, 2, 3], &[4], (2, 2), &[(4, 2)]);
         assert_eq!(step(m, &added), Some(Step::Remove(BTreeSet::from([4]))));
         let m = metrics(&[1, 2, 3], &[], (3, 3), &[]);
-        assert_eq!(step(m.clone(), &added), Some(Step::Replace(n(3))));
+        let again = Some(Step::Replace(n(3), Some(n(4))));
+        assert_eq!(step(m.clone(), &added), again);
         // Not placed yet: chosen again at once.
         let chosen = shard([1, 2, 3], &none, Some((3, 4, false)));
-        assert_eq!(step(m, &chosen), Some(Step::Replace(n(3))));
+        assert_eq!(step(m, &chosen), again);
         // A Data Replica already: the replacement is reported, and Node 4 replaced after it.
         let m = metrics(&[1, 2, 4], &[], (4, 4), &[]);
         assert_eq!(step(m, &added), Some(Step::Replaced(n(3), n(4))));
+    }
+
+    /// The Replica replacing a Data Replica is made one only near the Primary Replica's last
+    /// entry: holding the entry that added it is not enough while it is more than
+    /// [`CAUGHT_UP_WITHIN`] entries behind the last.
+    #[test]
+    fn the_replica_replacing_a_data_replica_is_made_one_only_near_the_last_entry() {
+        let n = Uuid::from_u128;
+        let now = Instant::now();
+        let step = |m, s: &ShardRange| {
+            membership_step(&m, s, |v: &Uuid| *v == n(3), |v: &Uuid| *v != n(3), now)
+        };
+        let empty = shard([1, 2, 3], &BTreeMap::new(), Some((3, 4, true)));
+        let mut m = metrics(&[1, 2, 3], &[4], (2, 2), &[(2, 400), (4, 2)]);
+        m.last_log_index = Some(2 + CAUGHT_UP_WITHIN + 1);
+        assert_eq!(step(m.clone(), &empty), None);
+        m.last_log_index = Some(2 + CAUGHT_UP_WITHIN);
+        let promoted = Some(Step::Promote(BTreeSet::from([1, 2, 4])));
+        assert_eq!(step(m, &empty), promoted);
+    }
+
+    /// A Catalog that replaces a Data Replica by a Node while the committed Membership holds
+    /// neither as a Data Replica, as after a proposal made from metrics older than the change of
+    /// the Data Replicas: nothing is proposed, never the Node chosen since made a Data Replica
+    /// beside the one that replaced it, nor the replacement proposed again.
+    #[test]
+    fn a_replacement_the_committed_membership_holds_neither_side_of_proposes_nothing() {
+        let n = Uuid::from_u128;
+        let none = BTreeMap::new();
+        let now = Instant::now();
+        // Node 4 replaced Node 3's Data Replica, and drains; the Catalog lists Node 5 since.
+        let since = shard([1, 2, 3], &none, Some((3, 5, true)));
+        let disagree = Some(Step::Disagree(n(3), n(5)));
+        let lost = |v: &Uuid| [3, 4].map(n).contains(v);
+        let step = |m, s: &ShardRange| membership_step(&m, s, lost, |v: &Uuid| !lost(v), now);
+        let m = metrics(&[1, 2, 4], &[5], (5, 5), &[(2, 5), (4, 5), (5, 5)]);
+        assert_eq!(step(m, &since), disagree);
+        // Node 5 drains in turn: not proposed again either.
+        let lost = |v: &Uuid| [3, 4, 5].map(n).contains(v);
+        let m = metrics(&[1, 2, 4], &[], (6, 6), &[]);
+        let out = membership_step(&m, &since, lost, |v: &Uuid| !lost(v), now);
+        assert_eq!(out, disagree);
     }
 
     /// A Replication WAL's directory is looked for through the Node's `Fs`, as every other file

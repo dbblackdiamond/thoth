@@ -601,17 +601,18 @@ fn changes_0_0_4() -> Vec<Change> {
         },
         Change::ReplaceDataReplica {
             id,
-            shard: 1,
+            shard: 2,
             node: node(3),
+            supersedes: None,
         },
         Change::ReplacementEmpty {
             id,
-            shard: 1,
+            shard: 2,
             node: n4,
         },
         Change::DataReplicaReplaced {
             id,
-            shard: 1,
+            shard: 2,
             node: node(3),
             by: n4,
         },
