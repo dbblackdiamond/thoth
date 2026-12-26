@@ -429,7 +429,8 @@ paths:
         skip a document. A token sent with other parameters is refused. A search reads what
         each Shard's Segments index (`freshness`). A definition some Shard is still building
         is refused as not ready (503 `index_not_ready`, with `Retry-After`); too many searches
-        in flight are refused with 429 `overloaded` and `Retry-After`. In a cluster a Shard on
+        in flight, or waiting at once for a replicated Shard's Replica to answer
+        (`server.max_searches_waiting`), are refused with 429 `overloaded` and `Retry-After`. In a cluster a Shard on
         a Node not reached fails the search, 503 `shard_unavailable`, unless it asks
         `allow_partial`: it then answers from the Shards that answered, `partial` and its
         `coverage` said, and a page asked while other Shards answer than its token's page was
