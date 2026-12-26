@@ -8,7 +8,7 @@
 //! covers ([`Freshness::check`]). Nothing else renews one: a Replication heartbeat carries no
 //! Confirmation.
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -59,11 +59,13 @@ pub struct ProbeId {
 const AWAITED: usize = 8;
 
 /// The Confirmations a Replica keeps at most, so one its view covers is not pushed out by newer
-/// ones ahead of the view (design section 6). Kept spaced by age, each but the newest at least
-/// the bound over `HELD - 2` after the one kept before it ([`Freshness::answered`]), so those
-/// kept span the bound at any probe interval and the oldest leaves only once past it; a view
-/// that covered one dropped for the spacing falls back on the one before, at most that spacing
-/// older (0.48 s at the default 30 s bound, so none is dropped at the default 1 s probes).
+/// ones ahead of the view (design section 6). Kept spaced by age within each Replica generation,
+/// each but the generation's newest at least the bound over `HELD - 2` after the one of its
+/// generation kept before it ([`Freshness::answered`]), so those kept span the bound at any
+/// probe interval and the oldest leaves only once past it (up to two spacings sooner for each
+/// other generation held, as just after an install); a view that covered one dropped for
+/// the spacing falls back on the one before, at most that spacing older (0.48 s at the default
+/// 30 s bound, so none is dropped at the default 1 s probes).
 const HELD: usize = 64;
 
 /// A Replica's Confirmations and the probes it awaits, since its start: dropped with the Replica,
@@ -200,11 +202,17 @@ impl Freshness {
         );
         // HELD - 1 spacings past the oldest pass `within`, so it is popped only once expired.
         let apart = within.as_millis().div_ceil(HELD as u128 - 2) as u64;
-        let (newest, mut i, mut kept) = (inner.held.len() - 1, 0, None);
+        // Spaced within each Replica generation, its newest kept: one generation's never pushes
+        // out another's.
+        let newest: BTreeMap<u64, usize> = (inner.held.iter().enumerate())
+            .map(|(i, c)| (c.generation, i))
+            .collect();
+        let (mut i, mut kept) = (0, BTreeMap::new());
         inner.held.retain(|c| {
-            let keep = i == newest || kept.is_none_or(|k| c.asked_ms >= k + apart);
+            let last = kept.get(&c.generation);
+            let keep = newest[&c.generation] == i || last.is_none_or(|k| c.asked_ms >= k + apart);
             if keep {
-                kept = Some(c.asked_ms);
+                kept.insert(c.generation, c.asked_ms);
             }
             i += 1;
             keep
@@ -528,6 +536,31 @@ mod tests {
             matches!(expired, Err(Stale::Ahead { covered: 50, .. })),
             "{expired:?}"
         );
+    }
+
+    /// thoth-ng-5eyq.26.2: the spacing runs within each Replica generation, so a generation's
+    /// first Confirmation is kept however soon after the last of the generation before, and a
+    /// view of the new generation covering it, not the newer one ahead of it, qualifies. It fails
+    /// with one chain across generations: generation 1's first dropped for coming 50 ms after
+    /// generation 0's, within the 162 ms spacing of a 10 s bound.
+    #[test]
+    fn each_replica_generation_keeps_its_first_confirmation_beside_the_last_of_the_one_before() {
+        let (clock, freshness) = at(0);
+        let last = freshness.ask();
+        assert!(freshness.answered(last, entry(5), 0, BOUND));
+        freshness.map(applied(5, 50), 0);
+        // Generation 1 installed: its first Confirmation applied through, then one ahead.
+        clock.advance(Duration::from_millis(50));
+        let first = freshness.ask();
+        assert!(freshness.answered(first, entry(6), 1, BOUND));
+        freshness.map(applied(6, 60), 1);
+        clock.advance(Duration::from_millis(50));
+        let ahead = freshness.ask();
+        assert!(freshness.answered(ahead, entry(9), 1, BOUND));
+        let covered = freshness.check(applied(9, 90), 1, 60, BOUND);
+        assert_eq!(covered, Ok(Duration::from_millis(50)));
+        let before = freshness.check(applied(5, 50), 0, 50, BOUND);
+        assert_eq!(before, Ok(Duration::from_millis(100)));
     }
 
     /// The suspended-time clock moves forward, in milliseconds.
