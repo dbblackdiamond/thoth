@@ -417,6 +417,27 @@ The last row separates the probes' share from the heartbeats'. Against (a)'s 51.
 Shards, (b)'s Data Replica Nodes take 3.7 to 4.7 points more at 1 s, and 4.2 to 4.5 points less
 at 5 s; one run each, so differences of a few points are within noise.
 
+The readiness hints the probes carry (`thoth-ng-5eyq.26.3`), measured on the same step at 500
+Shards a Node, a 1 s heartbeat and a 1 s probe interval, 120 s windows:
+`thoth-bench/scripts/repl-measures/hints-cost.sh` runs the build before them (`d41fa47c`, binary
+SHA-256 `8e0f8e77…`) and the build with them (`1579a5ea`, `e0d7c3f6…`) in turn, twice. No run
+held an election.
+
+| run | CPU % a Data Replica Node | CPU % the Search-only Replicas' Node | context switches/s a Node | loopback KB/s |
+|---|---|---|---|---|
+| before, 1 | 58.75 to 59.48 | 48.22 | 46,556 to 49,615 | 1,648.7 |
+| with hints, 1 | 56.12 to 56.98 | 46.81 | 45,823 to 48,268 | 2,125.1 |
+| before, 2 | 56.32 to 57.18 | 46.70 | 46,202 to 49,188 | 1,633.0 |
+| with hints, 2 | 55.12 to 55.34 | 45.45 | 45,229 to 47,619 | 2,109.2 |
+
+The hints show no cost in CPU or context switches. Both fall from one run to the next whatever
+the build: the first run before the hints is the highest, then the first with them about equal
+to the second before them, then the second with them. So the differences are the host's drift,
+within noise. Loopback rises by 476 KB/s, 29 % (2,117.2 against 1,640.9, each build's two runs
+averaged). That is about 320 bytes for each probe and its answer: 1,500 probes a second cross
+the transport (3 of each Shard's 4 Replicas; the Primary Replica asks itself), and each answer
+carries every Replica's hint. Source: `plexsrv:~/repl-results/hints-cost/summary.txt`.
+
 Failover, from `run.sh hb` on a Collection of one Shard (2,000 documents): the longest time
 without an answer 200 after each of 3 kills of the Primary Replica's Node, their median and
 range (n = 3); none censored (windows 40, 60 and 120 s).

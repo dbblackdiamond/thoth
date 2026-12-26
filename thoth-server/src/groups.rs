@@ -844,7 +844,10 @@ fn probe_within(replica: &Replica) -> Duration {
 ///
 /// Each tick also keeps the Replica's readiness as a hint in `hints`, under this Node `node`,
 /// and sends it with the probe; the Primary Replica's answer brings back the hints its Node
-/// holds of the Shard's Replicas (thoth-ng-5eyq.26.3).
+/// holds of the Shard's Replicas (thoth-ng-5eyq.26.3). Measured the same way against the build
+/// before them (`hints-cost.sh`, the same section): no CPU or context switches the runs tell
+/// apart from the host's drift, and the loopback 476 KB/s more (2,117.2 against 1,640.9, 29 %),
+/// about 320 bytes for each probe and its answer.
 async fn probe(
     replica: Weak<Replica>,
     network: Network,
