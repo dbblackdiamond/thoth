@@ -28,7 +28,10 @@ use std::time::{Duration, Instant};
 use thoth_engine::config::TextIndexConfig;
 use thoth_engine::hybrid::rrf;
 use thoth_engine::log::{SearchView, ShardIdentity};
-use thoth_engine::search::{ClauseLists, FieldBoost, Freshness, Rescore, SearchTimings, TextQuery};
+use thoth_engine::search::{
+    ClauseLists, FieldBoost, Filter, Freshness, IndexDefinition, IndexKind, Rescore, SearchTimings,
+    TextQuery,
+};
 use thoth_format::limits::MAX_VECTOR_ROWS;
 use thoth_format::DocKey;
 use uuid::Uuid;
@@ -344,7 +347,9 @@ type Passed<'a> = (&'a [Option<Uuid>], &'a Refusals);
 /// (`IndexNotReady`), as a Shard of one copy answers while it backfills (thoth-ng-5eyq.26.3). A
 /// load shed first, `from`'s, the last to refuse, if it shed: one with no room now may have
 /// some once the client retries. Else `from`'s refusal (thoth-ng-5eyq.64: before, the search
-/// waited for its bound, then answered 503).
+/// waited for its bound, then answered 503). So too, that definition not built, once every
+/// Replica reached refused so and the others were not reached (`ShardUnavailable`,
+/// `Deadline`, `ShardFailed`), as the first such refusal answered before thoth-ng-5eyq.26.3.
 fn unmended(
     last: &HashMap<(ShardIdentity, Uuid), ApiError>,
     shard: ShardIdentity,
@@ -354,12 +359,53 @@ fn unmended(
     let shed = |e: &&ApiError| matches!(e, ApiError::TooManySearches | ApiError::Overloaded);
     let of = |r: &Uuid| last.get(&(shard, *r));
     let all: Vec<&ApiError> = replicas.iter().map(of).collect::<Option<_>>()?;
+    let building = |e: &&ApiError| matches!(e, ApiError::IndexNotReady(_));
+    let unreached = |e: &&ApiError| {
+        matches!(
+            e,
+            ApiError::ShardUnavailable | ApiError::Deadline | ApiError::ShardFailed(_)
+        )
+    };
+    if all.iter().any(building) && all.iter().all(|e| building(e) || unreached(e)) {
+        let mut picks = of(&from).into_iter().chain(all.iter().copied());
+        return picks.find(building).cloned();
+    }
     let own = |e: &&ApiError| matches!(e, ApiError::Internal(_) | ApiError::IndexNotReady(_));
     if !(all.iter()).all(|e| shed(e) || own(e)) {
         return None;
     }
     let mut picks = of(&from).into_iter().chain(all.iter().copied());
     picks.clone().find(shed).or_else(|| picks.next()).cloned()
+}
+
+/// The text and filter definitions of `c` a search of `clauses` reads: the active one of each
+/// field its text clause or its filter names, as the Engine reads them (`Query::active`), so a
+/// readiness hint is judged on those alone (thoth-ng-5eyq.26.3).
+fn reads(c: &Collection, clauses: &Clauses) -> Vec<u64> {
+    let text = clauses.text.iter().flat_map(|t| &t.fields);
+    let text: BTreeSet<u16> = text.map(|f| f.field_id).collect();
+    let (mut filtered, mut stack) = (BTreeSet::new(), Vec::from_iter(&clauses.filter));
+    while let Some(f) = stack.pop() {
+        match f {
+            Filter::And(fs) | Filter::Or(fs) => stack.extend(fs),
+            Filter::Not(f) => stack.push(f),
+            Filter::Eq { field_id, .. }
+            | Filter::In { field_id, .. }
+            | Filter::Range { field_id, .. } => {
+                filtered.insert(*field_id);
+            }
+        }
+    }
+    let read = |d: &&IndexDefinition| match d.kind {
+        IndexKind::Text(_) => text.contains(&d.field_id),
+        IndexKind::Filter => filtered.contains(&d.field_id),
+        IndexKind::Vector { .. } | IndexKind::MultiVector { .. } => false,
+    };
+    c.active
+        .iter()
+        .filter(read)
+        .map(|d| d.definition_id())
+        .collect()
 }
 
 /// The clause lists of a Shard a partial search left out: none.
@@ -1007,8 +1053,9 @@ impl Coordinator {
         let partial = request.allow_partial;
         let named = (token.seed, &token.copies[..]);
         let vector = clauses.vector.as_ref().map(|(field, ..)| *field);
+        let read = (vector, &reads(c, clauses)[..]);
         let (mut route, mut missing, copies) =
-            self.search_route(catalog, c, partial, (named, stale), vector, (lost, why))?;
+            self.search_route(catalog, c, partial, (named, stale), read, (lost, why))?;
         let stale_of = |ats: &[usize]| stale_of(catalog, stale, ats);
         let hints_of = |ats: &[usize]| hints_of(catalog, (c, self.node_id()), ats);
         // A round of `ats` failed: a replicated Shard's Replica passed over for another, unless
@@ -1919,11 +1966,29 @@ mod tests {
         );
         let asked = HashMap::from([((shard, rs[0]), one)]);
         assert_eq!(unmended(&asked, shard, &replicas, rs[0]), None);
-        // thoth-ng-5eyq.26.3: a definition none of them has built yet, at once too.
+        // thoth-ng-5eyq.26.3: a definition none of them has built yet, at once too; and so once
+        // every Replica reached refused so, the others not reached, whichever refused last.
         let building = ApiError::IndexNotReady("building".into());
         let both = [building.clone(), building.clone()];
         assert_eq!(answer(both, rs[0]), Some(building.clone()));
-        assert_eq!(answer([building, ApiError::ShardUnavailable], rs[0]), None);
+        for unreached in [
+            ApiError::ShardUnavailable,
+            ApiError::Deadline,
+            ApiError::ShardFailed("failed".into()),
+        ] {
+            let refused = [building.clone(), unreached.clone()];
+            assert_eq!(answer(refused.clone(), rs[1]), Some(building.clone()));
+            assert_eq!(answer(refused, rs[0]), Some(building.clone()));
+        }
+        // But not while one reached may answer once fresh, nor with none of them building.
+        let fresh = ApiError::NotEligible {
+            shard,
+            from: rs[1],
+            why: "no Confirmation".into(),
+        };
+        assert_eq!(answer([building.clone(), fresh], rs[0]), None);
+        let unreached = [ApiError::ShardUnavailable, ApiError::Deadline];
+        assert_eq!(answer(unreached, rs[0]), None);
     }
 
     /// thoth-ng-5eyq.26.1: below the level of the release that adds it, a search's round asks no
@@ -1977,6 +2042,74 @@ mod tests {
         assert_eq!(hints_of(&catalog, (&c, n(1)), &ats), [false, true, false]);
         assert_eq!(hints_of(&catalog, (&c, n(2)), &ats), Vec::<bool>::new());
         assert_eq!(hints_of(&catalog, (&c, n(1)), &[0]), Vec::<bool>::new());
+    }
+
+    /// thoth-ng-5eyq.26.3: a readiness hint is judged on the text and filter definitions a search
+    /// reads: the active one of each field its text clause or its filter names, however deep,
+    /// and no other.
+    #[test]
+    fn a_search_reads_the_active_definitions_of_the_fields_its_clauses_name() {
+        use thoth_engine::search::FilterValue;
+        let def = |field_id, kind| IndexDefinition { field_id, kind };
+        let text = |field_id| def(field_id, IndexKind::Text(Default::default()));
+        let vector = IndexKind::Vector {
+            dims: 4,
+            metric: thoth_format::Metric::Cosine,
+        };
+        let active = vec![
+            text(1),
+            def(2, IndexKind::Filter),
+            text(3),
+            def(4, IndexKind::Filter),
+            def(5, vector),
+        ];
+        let c = Collection {
+            tenant_id: 1,
+            name: "read".into(),
+            id: Uuid::from_u128(9),
+            state: crate::catalog::CollectionState::Active,
+            shards: Vec::new(),
+            fields: BTreeMap::new(),
+            dropped_fields: BTreeSet::new(),
+            field_ids: None,
+            active: active.clone(),
+            reported: BTreeMap::new(),
+            codebooks: BTreeMap::new(),
+            version: 1,
+            data_replicas: 3,
+            search_replicas: None,
+        };
+        let eq = Filter::Eq {
+            field_id: 2,
+            value: FilterValue::Int(1),
+        };
+        let deep = Filter::Not(Box::new(Filter::In {
+            field_id: 2,
+            values: Vec::new(),
+        }));
+        let clauses = Clauses {
+            text: Some(TextQuery {
+                text: "word".into(),
+                fields: vec![FieldBoost {
+                    field_id: 1,
+                    boost: 1.0,
+                }],
+            }),
+            vector: Some((5, vec![1.0; 4], None)),
+            filter: Some(Filter::Or(vec![Filter::And(vec![eq]), deep])),
+            rescore: None,
+            top_k: 10,
+            active: None,
+        };
+        let ids = |defs: &[IndexDefinition]| defs.iter().map(|d| d.definition_id()).collect();
+        let read: Vec<u64> = ids(&active[..2]);
+        assert_eq!(reads(&c, &clauses), read);
+        let vector_only = Clauses {
+            text: None,
+            filter: None,
+            ..clauses
+        };
+        assert_eq!(reads(&c, &vector_only), Vec::<u64>::new());
     }
 
     /// thoth-ng-5eyq.26.1: a Node's shard service, as the network between Nodes reaches it

@@ -12,6 +12,7 @@
 use super::search::{Refusals, Stale};
 use super::*;
 use crate::catalog::{MoveStep, ShardRange};
+use crate::groups::Read;
 use crate::shard_service::{self, ShardRequest, ShardResponse};
 use crate::transport::{Handler, Network, Transport};
 use std::sync::{OnceLock, Weak};
@@ -168,8 +169,9 @@ impl Coordinator {
     /// Node first, otherwise the lowest Node id of its In-sync set (clustering design sections
     /// 6.2 and 9.4); for a replicated Shard, one of its Replicas, the In-sync set unread: the one
     /// `named` names by its position, as a page's token does, else this Node's, else the one
-    /// `named`'s seed falls on, passing over one refused lately for a search reading vector field
-    /// `vector`, if any, or a hint says will not answer ([`Groups::search_copy`]), returned by its
+    /// `named`'s seed falls on, passing over one refused lately for a search reading `read`'s
+    /// vector field, if any, or a hint says will not answer a search reading `read`, its vector
+    /// field and its text and filter definitions ([`Groups::search_copy`]), returned by its
     /// position; for one a search lets answer stale (`stale`), among those that have not refused
     /// it since, the token's, else the one a hint says covers most ([`Groups::most_covering`]),
     /// else as above. `None` is this
@@ -189,7 +191,7 @@ impl Coordinator {
         c: &Collection,
         partial: bool,
         ((seed, named), stale): ((u64, &[u64]), &Stale),
-        vector: Option<u16>,
+        read: Read<'_>,
         (lost, why): (&BTreeSet<usize>, &Refusals),
     ) -> Result<SearchRoute, ApiError> {
         let here = self.node_id();
@@ -222,7 +224,7 @@ impl Coordinator {
                     replicas,
                     named,
                     turn,
-                    (c, vector, asked_stale),
+                    (c, read, asked_stale),
                 );
                 copies[at] = Some(to);
                 nodes
@@ -375,8 +377,9 @@ impl Coordinator {
     /// another op's refusal at the same term gives up no call ([`Groups::given_up`]); a Node
     /// holding no Replica of the Shard, which hears of the next Primary Replica only from a
     /// refusal, gives up a call once it waited an election timeout and asks the next Data
-    /// Replica (thoth-ng-5eyq.26.3). A write not answered, or refused with its outcome unknown,
-    /// is sent again under its Op id, which deduplicates it.
+    /// Replica (thoth-ng-5eyq.26.3), once an op: a Primary Replica slow, not lost, is not sent
+    /// the op again each election timeout. A write not answered, or refused with its outcome
+    /// unknown, is sent again under its Op id, which deduplicates it.
     ///
     /// [`Groups::route`]: crate::groups::Groups::route
     /// [`Groups::given_up`]: crate::groups::Groups::given_up
@@ -391,6 +394,8 @@ impl Coordinator {
         let bound = start + self.server.request_deadline * 9 / 10;
         let (here, mut catalog) = (self.node_id(), Arc::new(catalog.clone()));
         let (mut pause, mut hops) = (Duration::from_millis(10), 0);
+        // A call may still be given up for an election timeout ([`Groups::given_up`]).
+        let mut elect = true;
         let no_primary = || {
             tracing::warn!(shard = %identity.label(), "no Data Replica served a replicated Shard's op as its Primary Replica by nine tenths of the request deadline: answered 503");
             Err(ApiError::NoPrimaryReplica)
@@ -412,7 +417,8 @@ impl Coordinator {
             let given_up = async {
                 loop {
                     tokio::time::sleep(ROUTE_CHECK).await;
-                    if (self.groups).given_up(identity, replicas, (to, sent), now.elapsed()) {
+                    let waited = now.elapsed();
+                    if (self.groups).given_up(identity, replicas, (to, sent), waited, &mut elect) {
                         return;
                     }
                 }
@@ -866,11 +872,25 @@ mod tests {
         c.shards[2].in_sync.clear();
         let none = (&BTreeSet::new(), &Refusals::default());
         let refused = node
-            .search_route(&catalog, &c, false, ((0, &[]), &Stale::new()), None, none)
+            .search_route(
+                &catalog,
+                &c,
+                false,
+                ((0, &[]), &Stale::new()),
+                (None, &[]),
+                none,
+            )
             .err();
         assert_eq!(refused, Some(ApiError::ShardUnavailable));
         let (route, missing, _) = node
-            .search_route(&catalog, &c, true, ((0, &[]), &Stale::new()), None, none)
+            .search_route(
+                &catalog,
+                &c,
+                true,
+                ((0, &[]), &Stale::new()),
+                (None, &[]),
+                none,
+            )
             .unwrap();
         assert_eq!(missing, BTreeSet::from([1, 2]));
         let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
@@ -900,7 +920,14 @@ mod tests {
             c.shards[0].in_sync = in_sync;
             let none = (&BTreeSet::new(), &Refusals::default());
             let (route, missing, copies) = node
-                .search_route(&catalog, &c, false, ((0, &[]), &Stale::new()), None, none)
+                .search_route(
+                    &catalog,
+                    &c,
+                    false,
+                    ((0, &[]), &Stale::new()),
+                    (None, &[]),
+                    none,
+                )
                 .unwrap();
             assert!(missing.is_empty());
             let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
@@ -936,7 +963,7 @@ mod tests {
         let (shard, named) = (c.identity(0), [other.as_u128() as u64]);
         let routed = |partial, lost: &BTreeSet<usize>, why: &Refusals| {
             let named = ((0, &named[..]), &Stale::new());
-            node.search_route(&catalog, &c, partial, named, None, (lost, why))
+            node.search_route(&catalog, &c, partial, named, (None, &[]), (lost, why))
         };
         for partial in [false, true] {
             let why = Refusals::default();

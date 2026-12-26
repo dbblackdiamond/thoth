@@ -69,6 +69,10 @@ type Asks = HashMap<(Uuid, u64), Asked>;
 /// The Nodes the Leader counts down, and when this Node last asked ([`Coordinator::stands_in`]).
 type Down = Option<(Instant, Option<BTreeSet<Uuid>>)>;
 
+/// What each Replica reached holds, by its Shard's position ([`Coordinator::held`]), and the
+/// order each replicated Shard's Data Replicas were asked in, by position.
+type Reached = (Vec<(usize, Held)>, Vec<Vec<Uuid>>);
+
 /// The name a Codebook's file is offered under.
 fn offered_name(collection: Uuid, definition: u64, version: u64) -> String {
     format!("codebook/{collection}/{definition}/{version}")
@@ -414,7 +418,7 @@ impl Coordinator {
                 (before.version(), bytes, false)
             }
             None => {
-                let Some(held) = self.ask(rt, catalog, (c, d), index.held(), asks) else {
+                let Some((held, order)) = self.ask(rt, catalog, (c, d), index.held(), asks) else {
                     return Ok(());
                 };
                 let floor = held.iter().map(|(_, h)| h.floor).max().unwrap_or(0);
@@ -427,7 +431,8 @@ impl Coordinator {
                         let Some(reason) = due(named, installed.as_deref(), &held, v) else {
                             return Ok(());
                         };
-                        match self.train_codebook(rt, catalog, trained, &index, &held)? {
+                        let held = (&held[..], &order[..]);
+                        match self.train_codebook(rt, catalog, trained, &index, held)? {
                             Some(bytes) => {
                                 tracing::info!(collection = %c.name, collection_id = %c.id, definition, version, ?reason, "trained the Collection's Codebook");
                                 (version, bytes, false)
@@ -465,7 +470,8 @@ impl Coordinator {
 
     /// Codebook `version` of `c`'s definition `d` as its file, trained by `index`, this Node's
     /// handle on the Shard it trains through, from a sample of each Shard reached, in proportion to the
-    /// weight it `held` ([`shards`]), gathered under the index-build share the training holds,
+    /// weight it `held` ([`shards`]), each replicated one from its Data Replicas in `order`, as
+    /// asked ([`Self::held`]), gathered under the index-build share the training holds,
     /// each Shard's share held from the pool of the Node serving it while it is drawn;
     /// `None` while those Shards hold fewer than `vector.training_sample_vectors` vectors
     /// together, or a Node serving one has no room for its share. A Shard not reached is left
@@ -476,7 +482,7 @@ impl Coordinator {
         catalog: &Catalog,
         (c, d, version): (&Collection, &IndexDefinition, u64),
         index: &VectorIndex,
-        held: &[(usize, Held)],
+        (held, order): (&[(usize, Held)], &[Vec<Uuid>]),
     ) -> Look<Option<Vec<u8>>> {
         let v = &self.engine_config.vector;
         let weight: u64 = shards(held).map(|(_, h)| h.weight).sum();
@@ -503,7 +509,7 @@ impl Coordinator {
                     want: want(h),
                     seed: seed ^ u64::from(c.shards[*at].shard_id),
                 };
-                match self.shard_call(rt, catalog, (c, *at), request) {
+                match self.shard_call(rt, catalog, (c, *at, &order[*at]), request) {
                     Ok(answer) => {
                         let sample = answer.sample();
                         samples.push(sample.map_err(|e| VectorError::Refused(e.to_string()))?);
@@ -538,7 +544,8 @@ impl Coordinator {
     /// through holds, changed (hash routing gives it its share of new vectors), or the back-off ended:
     /// `vector.trainer_interval` after an ask that found something else than the one before, and
     /// doubled for each that found the same, up to 64 times it. `None` while none of these is
-    /// so: nothing is asked.
+    /// so: nothing is asked. With the order a training samples each replicated Shard's Data
+    /// Replicas in, the one they were asked in.
     ///
     /// shortcut: an idle Collection still costs a call per Replica and definition every 64
     /// intervals, and a Codebook lost or drifting on another Node while the trainer's own Shard
@@ -553,13 +560,13 @@ impl Coordinator {
         (c, d): (&Collection, &IndexDefinition),
         own: Held,
         asks: &mut Asks,
-    ) -> Option<Vec<(usize, Held)>> {
+    ) -> Option<Reached> {
         let (key, seen) = ((c.id, d.definition_id()), (c.version, own));
         let asked = asks.get(&key).filter(|a| a.seen == seen);
         if asked.is_some_and(|a| Instant::now() < a.next) {
             return None;
         }
-        let held = self.held(rt, catalog, c, d.field_id);
+        let (held, order) = self.held(rt, catalog, c, d.field_id);
         let same = asked
             .filter(|a| a.held == held)
             .map_or(0, |a| (a.same + 1).min(6));
@@ -571,26 +578,31 @@ impl Coordinator {
             next,
         };
         asks.insert(key, asked);
-        Some(held)
+        Some((held, order))
     }
 
     /// What each Replica of `c` reached holds of the vector definition of field `field`, with
     /// its Shard's position in `c`'s Shards, in that order, a Shard's Primary Replica first: a
     /// Codebook lost or drifting on a Secondary Replica is seen too (`thoth-ng-q7wx`). A
-    /// replicated Shard's Data Replicas, this Node's first ([`Self::data_replicas`]).
+    /// replicated Shard's Data Replicas in the order of [`data_replicas`], returned by its
+    /// position, empty for another Shard, for the training to sample them in the same order.
     fn held(
         &self,
         rt: &tokio::runtime::Runtime,
         catalog: &Catalog,
         c: &Collection,
         field: u16,
-    ) -> Vec<(usize, Held)> {
+    ) -> Reached {
+        let order: Vec<Vec<Uuid>> = (c.shards.iter().enumerate())
+            .map(|(at, s)| match s.replicated() {
+                true => data_replicas(&self.groups, c, at),
+                false => Vec::new(),
+            })
+            .collect();
         let replicas = c.shards.iter().enumerate().flat_map(|(at, s)| {
             let secondary = |n: &&Uuid| s.primary_replica != Some(**n) && s.hosted_on(**n);
             let nodes: Vec<Option<Uuid>> = match s.replicated() {
-                true => (data_replicas(&self.groups, c, at).into_iter())
-                    .map(Some)
-                    .collect(),
+                true => order[at].iter().copied().map(Some).collect(),
                 false => (std::iter::once(None))
                     .chain(s.placement.iter().filter(secondary).map(|n| Some(*n)))
                     .collect(),
@@ -613,20 +625,21 @@ impl Coordinator {
                 None
             }
         });
-        reached.collect()
+        let held = reached.collect();
+        (held, order)
     }
 
     /// `request`, an op of Shard `at` of `c`, served where `catalog` places its Primary
     /// Replica: here by this Node's shard service, as another Node's serves it. A replicated
-    /// Shard's, which has none in the Catalog, by each of its Data Replicas in turn until one
-    /// answers, the most applied as hinted first ([`data_replicas`]), so the sample lags the
-    /// Shard's commits the least. One without room for it (`Overloaded`) answers for the
-    /// Shard, as a Primary Replica does.
+    /// Shard's, which has none in the Catalog, by each of its Data Replicas `order` gives in
+    /// turn until one answers, the most applied as hinted first ([`data_replicas`]), so the
+    /// sample lags the Shard's commits the least. One without room for it (`Overloaded`)
+    /// answers for the Shard, as a Primary Replica does.
     fn shard_call(
         &self,
         rt: &tokio::runtime::Runtime,
         catalog: &Catalog,
-        (c, at): (&Collection, usize),
+        (c, at, order): (&Collection, usize, &[Uuid]),
         request: ShardRequest,
     ) -> Result<ShardResponse, ApiError> {
         let s = &c.shards[at];
@@ -634,7 +647,7 @@ impl Coordinator {
             return self.replica_call(rt, catalog, (c, at, None), request);
         }
         let mut answer = Err(ApiError::ShardUnavailable);
-        for node in data_replicas(&self.groups, c, at) {
+        for node in order.iter().copied() {
             answer = self.replica_call(rt, catalog, (c, at, Some(node)), request.clone());
             if matches!(answer, Ok(_) | Err(ApiError::Overloaded)) {
                 break;
