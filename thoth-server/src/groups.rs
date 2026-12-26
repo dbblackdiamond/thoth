@@ -660,9 +660,14 @@ fn probe_within(replica: &Replica) -> Duration {
 /// transport. Each Confirmation is kept, aged from its asking, and mapped to a Seq once the
 /// Replica applied through it; the metrics of the Replica's freshness are set at each.
 ///
-/// shortcut: every Replica probes, used by searches or not, one Shard at a time; probe only the
-/// Replicas searched lately, or once per Node pair for all their Shards, once thoth-ng-5eyq.15
-/// measures the cost
+/// Every Replica probes, searched lately or not, each Shard on its own: a Replica not probed
+/// holds no Confirmation, so the first search to reach it after a quiet spell would wait for a
+/// probe or be passed over as not fresh. The cost, measured on one host of 4 Nodes at 500
+/// Shards a Node and a 1 s heartbeat (`docs/performance/replication-measures.md` section 9):
+/// probing every 1 s rather than every 5 s took a Data Replica's Node 3.0 to 4.3 points more of
+/// a core (55.69 to 56.70 % against 52.41 to 52.66 %) and the host's loopback 606 KB/s more
+/// (1,614.8 against 1,008.6), about 500 bytes for each probe and its answer, as 3 of each
+/// Shard's 4 Replicas probe over the transport.
 async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
     let gauges = Gauges::of(network.shard);
     let Gauges {

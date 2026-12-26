@@ -241,15 +241,21 @@ impl Default for ServerConfig {
             max_searches_waiting: 1024,
             move_stall_timeout: Duration::from_secs(600),
             move_bytes_per_second: 64 << 20,
-            // shortcut: provisional default, the Engine's own freshness target
-            // (`search.freshness_target`), well past the indexing lag of the default seal age (5 s)
-            // and a probe interval; thoth-ng-5eyq.15 measures the cost
+            // The Engine's own freshness target (`search.freshness_target`). Measured on one host
+            // (`docs/performance/replication-measures.md` sections 9 and 10): a search's
+            // Confirmation was 3.0 s old p50 and 5.8 s p99 under writes, 12.6 s p99 after the
+            // Primary Replica's Node was killed, and writes failed over in 7.5 s at the 1 s
+            // heartbeat, all inside it; at a 5 s heartbeat the failover, 37 s, outlasts it
             search_freshness_bound: Duration::from_secs(30),
-            // shortcut: provisional default, the Replication groups' heartbeat interval, so a probe
-            // or two lost leave a Replica well within the bound; thoth-ng-5eyq.15 measures the cost
+            // The Replication groups' heartbeat interval, as a probe rides the next heartbeat.
+            // Measured (sections 9 and 10): a Confirmation came 9 ms p50 and 39 ms p99 after its
+            // asking, and a search's Confirmation age follows the Visibility lag (2.6 s p50), not
+            // this; 5 s would save a Data Replica's Node 3 to 4 points of a core at 500 Shards,
+            // but add up to 4 s to a Confirmation's age and 8 s to a search's wait for a failover
             search_probe_interval: Duration::from_secs(1),
-            // shortcut: provisional default, a clock slewed at NTP's most (0.05 %) loses 15 ms over
-            // the 30 s bound, rounded up; thoth-ng-5eyq.15 measures the cost
+            // A clock slewed at NTP's most (0.05 %) loses 15 ms over the 30 s bound: 100 ms covers
+            // it six times over for a third of a percent of the bound, and no measured
+            // Confirmation came near the bound
             search_clock_margin: Duration::from_millis(100),
             replication_heartbeat: Duration::from_secs(1),
             freshness_clock_offset: Duration::ZERO,
