@@ -168,7 +168,7 @@ fn a_change_that_takes_the_primary_replica_out_of_the_data_replicas_hands_the_ro
         let changed = replica
             .change_data_replicas(stay.clone(), true, ELECTION_TIMEOUT)
             .await;
-        let Err(MembershipError::NotPrimaryReplica { leader: Some(new) }) = changed else {
+        let Err(MembershipError::HandedOver { to: new }) = changed else {
             panic!("{changed:?}");
         };
         assert!(stay.contains(&new), "{new}");
@@ -190,6 +190,43 @@ fn a_change_that_takes_the_primary_replica_out_of_the_data_replicas_hands_the_ro
         );
         group.write(new, "c", "1").await.unwrap();
         group.wait_all_applied(new).await;
+    });
+}
+
+/// The Data Replica that stays furthest along is cut off: a change that takes the Primary Replica
+/// out tries it first, then hands the role to the other one that stays, all within its bound
+/// (thoth-ng-5eyq.29).
+#[test]
+fn a_change_that_takes_the_primary_replica_out_hands_the_role_to_another_data_replica_if_the_furthest_along_is_cut_off(
+) {
+    run(async {
+        let group = Group::start(Setup::paused(59)).await;
+        let old = group.wait_primary(None).await;
+        group.write(old, "a", "1").await.unwrap();
+        group.wait_all_applied(old).await;
+        let stay: BTreeSet<NodeId> = group.ids().into_iter().filter(|&id| id != old).collect();
+        let (ahead, behind) = (*stay.first().unwrap(), *stay.last().unwrap());
+        // `behind` hears heartbeats and takes no entry: `ahead` alone holds the writes.
+        group.net.set(old, behind, Link::NoEntries);
+        for op in ["b", "c", "d"] {
+            group.write(old, op, "1").await.unwrap();
+        }
+        let matched = group.metrics(old).replication.unwrap();
+        assert!(matched[&ahead] > matched[&behind], "{matched:?}");
+        group.net.set(old, behind, Link::Up);
+        group.net.isolate(ahead, group.ids());
+        let (term, started) = (group.metrics(old).current_term, tokio::time::Instant::now());
+        let within = 2 * ELECTION_TIMEOUT;
+        let changed = group.replica(old).change_data_replicas(stay, true, within);
+        assert_eq!(
+            changed.await,
+            Err(MembershipError::HandedOver { to: behind })
+        );
+        assert!(started.elapsed() <= within, "{:?}", started.elapsed());
+        assert_eq!(group.metrics(behind).current_leader, Some(behind));
+        assert_eq!(group.metrics(behind).current_term, term + 1, "one term on");
+        group.net.heal();
+        group.write(behind, "e", "1").await.unwrap();
     });
 }
 

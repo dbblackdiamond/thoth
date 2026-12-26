@@ -417,12 +417,15 @@ impl std::error::Error for HandOverError {}
 /// Why a change of the Data Replicas was not made ([`Replica::change_data_replicas`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MembershipError {
-    /// This Replica is not its Shard's Primary Replica, or it handed the role to `leader` as the
-    /// change takes it out of the Data Replicas: nothing was proposed. Propose it through
+    /// This Replica is not its Shard's Primary Replica: nothing was proposed. Propose it through
     /// `leader`, if known.
     NotPrimaryReplica { leader: Option<NodeId> },
-    /// The change takes this Replica out of the Data Replicas, and the Data Replica that stays did
-    /// not take the role ([`Replica::hand_over`]): nothing was proposed.
+    /// The change takes this Replica out of the Data Replicas, so it handed the Primary Replica's
+    /// role to `to`, a Data Replica that stays: the change has not been proposed; propose it at
+    /// `to`.
+    HandedOver { to: NodeId },
+    /// The change takes this Replica out of the Data Replicas, and no Data Replica that stays
+    /// took the role ([`Replica::hand_over`], the last one tried's refusal): nothing was proposed.
     HandOver(HandOverError),
     /// Refused, by openraft or as no Data Replica stays, or not committed in time, when it may
     /// still commit: look at the committed Membership again.
@@ -435,6 +438,10 @@ impl std::fmt::Display for MembershipError {
             Self::NotPrimaryReplica { leader } => {
                 write!(f, "not the Shard's Primary Replica; it is {leader:?}")
             }
+            Self::HandedOver { to } => write!(
+                f,
+                "the Primary Replica's role handed to {to}: propose the change there"
+            ),
             Self::HandOver(e) => write!(f, "the Primary Replica's role not handed over: {e}"),
             Self::Failed(why) => write!(f, "the Data Replicas not changed: {why}"),
         }
@@ -668,8 +675,7 @@ impl Replica {
             loop {
                 let to = {
                     let m = metrics.borrow_watched();
-                    let mut voters = m.membership_config.membership().voter_ids();
-                    let other = voters.find(|v| *v != m.id);
+                    let other = furthest_first(&m, |v| *v != m.id).first().copied();
                     match other.filter(|_| m.current_leader == Some(m.id)) {
                         None => {
                             led = None;
@@ -690,10 +696,10 @@ impl Replica {
                             //
                             // shortcut: left leading so only by a change not handed over first (a
                             // Primary Replica that stays losing the role mid-change), it hands the
-                            // role to the first Data Replica without `hand_over`'s heartbeat, which
-                            // one just restarted refuses (thoth-ng-5eyq.30): the group elects an
-                            // election timeout later; use `hand_over` here if
-                            // thoth-ng-5eyq.26.7's removals meet it.
+                            // role to the Data Replica furthest along without `hand_over`'s
+                            // heartbeat, which one just restarted refuses (thoth-ng-5eyq.30), and
+                            // tries no other: the group elects an election timeout later; use
+                            // `hand_over` here if thoth-ng-5eyq.26.7's removals meet it.
                             let committed = m.committed_membership_config.log_id();
                             let removed = outside(&m) && m.membership_config.log_id() == committed;
                             let due = !*handed && (removed || quiet > after);
@@ -770,11 +776,14 @@ impl Replica {
     /// must be a Search-only Replica already (replication design section 9, "Intent in the
     /// Catalog, Membership in the Replication group").
     ///
-    /// A change that takes this Replica out is not proposed here: it first hands the role to the
-    /// Data Replica that stays and holds the most of its Replication WAL ([`Self::hand_over`]),
-    /// then answers [`MembershipError::NotPrimaryReplica`] naming it, for the change to be
+    /// A change that takes this Replica out is not proposed here: it first hands the role to a
+    /// Data Replica that stays ([`Self::hand_over`]), trying each, the furthest along its
+    /// Replication WAL first, the next if one does not take it, each within its share of what is
+    /// left of `within`; then answers [`MembershipError::HandedOver`], for the change to be
     /// proposed there. So no Search-only Replica is left leading (thoth-ng-5eyq.29), and the group
-    /// holds no election for it. A hand-over that fails proposes nothing.
+    /// holds no election for it. If none takes it, nothing is proposed. A change that keeps none of
+    /// the Data Replicas, as one replacing a group's only Data Replica, is refused
+    /// [`MembershipError::Failed`]: add the replacement as a Data Replica first.
     pub async fn change_data_replicas(
         &self,
         voters: BTreeSet<NodeId>,
@@ -787,16 +796,21 @@ impl Replica {
             return Err(MembershipError::NotPrimaryReplica { leader });
         }
         if !voters.contains(&self.id) {
-            let matched = |to: &NodeId| {
-                let replication = m.replication.as_ref();
-                replication.and_then(|r| r.get(to).cloned().flatten())
-            };
-            let stay = m.membership_config.membership().voter_ids();
-            let to = stay.filter(|v| voters.contains(v)).max_by_key(matched);
-            let to = to.ok_or_else(|| MembershipError::Failed("no Data Replica stays".into()))?;
-            let handed = self.hand_over(to, within).await;
-            handed.map_err(MembershipError::HandOver)?;
-            return Err(MembershipError::NotPrimaryReplica { leader: Some(to) });
+            let stay = furthest_first(&m, |v| voters.contains(v));
+            let deadline = tokio::time::Instant::now() + within;
+            let mut refused = MembershipError::Failed("no Data Replica stays".into());
+            for (i, &to) in stay.iter().enumerate() {
+                // Its share, so one that is down leaves the next its turn.
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match self.hand_over(to, left / (stay.len() - i) as u32).await {
+                    Ok(()) => return Err(MembershipError::HandedOver { to }),
+                    Err(e @ (HandOverError::Unheard | HandOverError::NotTaken)) => {
+                        refused = MembershipError::HandOver(e)
+                    }
+                    Err(e) => return Err(MembershipError::HandOver(e)),
+                }
+            }
+            return Err(refused);
         }
         let changed = self.raft.change_membership(voters, retain);
         match tokio::time::timeout(within, changed).await {
@@ -1160,6 +1174,20 @@ fn elsewhere(id: NodeId, leader: Option<NodeId>) -> Option<NodeId> {
 fn outside(m: &RaftMetrics<Types>) -> bool {
     let mut voters = m.membership_config.membership().voter_ids();
     m.current_leader == Some(m.id) && !voters.any(|v| v == m.id)
+}
+
+/// The Data Replicas of the Membership in the Primary Replica's metrics `m` that `keep` keeps,
+/// the furthest along its Replication WAL first (openraft's matched log ids; the lowest id
+/// first among those alike, as all are right after an election, before any answered).
+fn furthest_first(m: &RaftMetrics<Types>, keep: impl Fn(&NodeId) -> bool) -> Vec<NodeId> {
+    let matched = |to: &NodeId| {
+        let replication = m.replication.as_ref();
+        replication.and_then(|r| r.get(to).cloned().flatten())
+    };
+    let voters = m.membership_config.membership().voter_ids();
+    let mut voters: Vec<NodeId> = voters.filter(|v| keep(v)).collect();
+    voters.sort_by_key(|to| std::cmp::Reverse(matched(to)));
+    voters
 }
 
 /// The Replication WAL position of `log_id`.
