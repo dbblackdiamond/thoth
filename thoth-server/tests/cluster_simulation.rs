@@ -11,16 +11,15 @@
 //! 10 s later, stall the Engine writer of a Shard's Primary Replica or of its Search-only Replica,
 //! hold a Replica's indexing or its Visibility, hold the answers to the probes its Primary Replica
 //! serves, drop a Collection and create it again, drain a Node, each Data Replica on it replaced
-//! by another Node's and each Search-only Replica on it taken out, and keep a Data Replica or the
-//! Search-only
-//! Replica away while its group commits past the retained Replication WAL (16 entries here), so
-//! it catches up through a Shard snapshot over the Node transport, its install maybe cut short by
-//! a power cut at one of its steps. Each loss of a Primary Replica starts a probe: a write and
-//! a get of a key of its Shard through the other Nodes, timed from the loss and each answered
-//! within 120 s of it, and for a Primary Replica cut off, a get through it once the write is
-//! acknowledged (a Node cut off answers no get, by design). Each check is a violation
-//! the run reports, not a panic in a thread, and the run fails with the seed, a replay line and
-//! its step log.
+//! by another Node's and each Search-only Replica on it taken out while Nodes go down and the
+//! network is cut, and keep a Data Replica or the Search-only Replica away while its group
+//! commits past the retained Replication WAL (16 entries here), so it catches up through a Shard
+//! snapshot over the Node transport, its install maybe cut short by a power cut at one of its
+//! steps. Each loss of a Primary Replica starts a probe: a write and a get of a key of its Shard
+//! through the other Nodes, timed from the loss and each answered within 120 s of it, and for a
+//! Primary Replica cut off, a get through it once the write is acknowledged (a Node cut off
+//! answers no get, by design). Each check is a violation the run reports, not a panic in a
+//! thread, and the run fails with the seed, a replay line and its step log.
 //!
 //! **What repeats from a seed.** The plan: each step's kind, its Nodes or Shards (a Node by its
 //! index, or "the Primary Replica of Shard s", or "the first or second Data Replica of Shard s
@@ -181,8 +180,9 @@ const BEHIND_HOLD: Duration = Duration::from_secs(20);
 /// the entries it lacks.
 const INSTALL_WITHIN: Duration = Duration::from_secs(60);
 /// A drain's Data Replicas replaced and Search-only Replicas taken out, each reported to the
-/// Catalog, within this long, or it is a violation ([`Step::Drain`]); the plan keeps every Node
-/// up, and each Collection standing, for [`DRAIN_HOLD`] (the step holds them all the same).
+/// Catalog, within this long, or it is a violation ([`Step::Drain`]); the plan keeps each
+/// Collection standing, no Replica kept away and no other drain for [`DRAIN_HOLD`] (the step
+/// holds the recreates all the same), while Nodes go down and the network is cut meanwhile.
 const DRAIN_WITHIN: Duration = Duration::from_secs(120);
 const DRAIN_HOLD: Duration = Duration::from_secs(30);
 /// A Replica put behind the purge that has not caught up this long after it was brought back,
@@ -443,13 +443,15 @@ struct Planned {
 }
 
 /// The steps of `seed` on `nodes` Nodes: one every 200 to 800 ms, some slots left quiet. At most
-/// one Node is down (or kept away for a Replica to fall behind the purge, or draining) at a time,
-/// at most two network cuts hold at once, and one message loss, one cut of the voters and one
-/// recreate of each Collection at a time, none while a Node drains.
+/// one Node is down (or kept away for a Replica to fall behind the purge) at a time, at most two
+/// network cuts hold at once, and one message loss, one cut of the voters, one drain and one
+/// recreate of each Collection at a time; a drain begins with no Node down, and while it holds
+/// no recreate and no Replica kept away begins, though Nodes go down and cuts hold.
 fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
     let mut rng = Rng::new(seed);
     let zero = Duration::ZERO;
     let (mut at, mut down_free, mut lossy_free, mut voters_free) = (zero, zero, zero, zero);
+    let mut drain_free = zero;
     let mut recreate_free = [zero; NAMES.len()];
     let mut cuts: Vec<Duration> = Vec::new();
     let mut plan = Vec::new();
@@ -499,7 +501,7 @@ fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
                 (Step::Recreate(c), zero)
             }
             // A Node kept away, as a Node down is, and its Collection left standing meanwhile.
-            90..98 if at >= down_free && at >= recreate_free[shard / SHARDS] => {
+            90..98 if at >= down_free.max(drain_free) && at >= recreate_free[shard / SHARDS] => {
                 (down_free, recreate_free[shard / SHARDS]) = (at + BEHIND_HOLD, at + BEHIND_HOLD);
                 let away = match rng.below(4) {
                     3 if cut_free => Away::CutOff,
@@ -533,9 +535,12 @@ fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
                 let delay_ms = 500 + rng.below(2_000);
                 (Step::DelayProbes { shard, delay_ms }, hold)
             }
-            118..120 if at >= down_free && recreate_free.iter().all(|free| at >= *free) => {
-                down_free = at + DRAIN_HOLD;
-                recreate_free = [at + DRAIN_HOLD; NAMES.len()];
+            118..120
+                if at >= down_free.max(drain_free)
+                    && recreate_free.iter().all(|free| at >= *free) =>
+            {
+                drain_free = at + DRAIN_HOLD;
+                recreate_free = [drain_free; NAMES.len()];
                 (Step::Drain(a), DRAIN_HOLD)
             }
             _ => continue,
@@ -3376,15 +3381,18 @@ impl Sim {
     /// the Catalog then places no more (and does not place anew: thoth-ng-5eyq.26.7 C7b). Within
     /// [`DRAIN_WITHIN`] no Shard is placed on it, and each group's committed Data Replicas are the
     /// Catalog's; then it is active again, and each Collection is read again from the Catalog,
-    /// for the steps and the comparisons after it. It holds the one Node down and the recreates
-    /// meanwhile: neither overlaps it.
+    /// for the steps and the comparisons after it. It begins with no Node down or kept away,
+    /// then lets go of the one Node down, so that a Node, the draining one or a Primary
+    /// Replica's, may go down while it runs, mid-replacement; it holds the recreates throughout.
     fn drain_step(self: &Arc<Self>, i: usize, n: usize) {
         let _recreating = lock(&self.recreating);
         if !self.claim_down(i) {
             return;
         }
         let node: Uuid = self.slots[n].addr.parse().unwrap();
-        let drained = self.set_draining(i, node, true) && {
+        let draining = self.set_draining(i, node, true);
+        self.release_down(i);
+        let drained = draining && {
             self.line(format!("step {i}: n{n} drains"));
             let began = Instant::now();
             loop {
@@ -3411,7 +3419,6 @@ impl Sim {
         if self.set_draining(i, node, false) && drained {
             self.count(Step::Drain(n).kind(), true);
         }
-        self.release_down(i);
     }
 
     /// Node `node` drains, or is active again, through any Node up, again while refused, within
@@ -5272,11 +5279,13 @@ fn a_revision_missing_from_a_pinned_view_is_excused_by_no_later_unindexed_put() 
     }
 }
 
-/// thoth-ng-5eyq.26.7: some seeds' plans drain a Node, each with no other drain, no Node down or
-/// kept away and no recreate beginning for [`DRAIN_HOLD`] after it.
+/// thoth-ng-5eyq.26.7: some seeds' plans drain a Node, each with no other drain, no Node kept
+/// away and no recreate beginning for [`DRAIN_HOLD`] after it; Nodes go down, a Primary Replica's
+/// among them, and the network is cut during some.
 #[test]
-fn a_drain_is_planned_with_no_node_down_and_no_recreate_beginning_while_it_holds() {
-    let mut drains = Vec::new();
+fn a_drain_is_planned_with_no_replica_kept_away_and_no_recreate_while_nodes_go_down_and_cuts_hold()
+{
+    let (mut drains, mut downs, mut primaries, mut cuts) = (Vec::new(), 0, 0, 0);
     for seed in 1..=100 {
         let plan = plan(seed, 40, NODES);
         for d in plan.iter().filter(|p| matches!(p.step, Step::Drain(_))) {
@@ -5285,14 +5294,24 @@ fn a_drain_is_planned_with_no_node_down_and_no_recreate_beginning_while_it_holds
             let overlapping = (plan.iter().filter(within)).find(|p| {
                 matches!(
                     p.step,
-                    Step::Drain(_) | Step::Down(..) | Step::Behind { .. } | Step::Recreate(_)
+                    Step::Drain(_) | Step::Behind { .. } | Step::Recreate(_)
                 )
             });
             assert!(overlapping.is_none(), "seed {seed}: {overlapping:?}");
+            let down = |p: &&Planned| matches!(p.step, Step::Down(..));
+            let primary = |p: &&Planned| matches!(p.step, Step::Down(_, Target::PrimaryOf(_)));
+            downs += plan.iter().filter(within).filter(down).count();
+            primaries += plan.iter().filter(within).filter(primary).count();
+            cuts += (plan.iter().filter(within))
+                .filter(|p| p.step.network())
+                .count();
         }
     }
-    // Seeds 6, 15, 18, 22, 28, 29, 32, 65, 68 (twice) and 97.
     assert!(drains.len() >= 10, "{drains:?}");
+    assert!(
+        primaries >= 10 && downs > primaries && cuts >= 10,
+        "{downs} {primaries} {cuts}"
+    );
 }
 
 /// The cluster simulation over `THOTH_CLUSTER_SIM_SEEDS` seeds (1 by default, the short run of
