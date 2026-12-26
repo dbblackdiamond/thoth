@@ -204,6 +204,9 @@ impl Ready {
         let fresh = within.is_none_or(|within| {
             (self.confirmed).is_some_and(|ms| Duration::from_millis(ms) < within)
         });
+        // shortcut: every text and filter definition `c` serves is judged, not only those the
+        // search reads, so a Replica building one it does not read is passed over while another
+        // may answer; judge the search's own once the route is given them (thoth-ng-5eyq.26).
         let built = (c.active.iter()).all(|d| !self.building.contains(&d.definition_id()));
         let vectors = |d: &&IndexDefinition| {
             Some(d.field_id) == vector
