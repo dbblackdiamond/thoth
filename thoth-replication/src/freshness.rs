@@ -59,11 +59,11 @@ pub struct ProbeId {
 const AWAITED: usize = 8;
 
 /// The Confirmations a Replica keeps at most, so one its view covers is not pushed out by newer
-/// ones ahead of the view (design section 6).
-///
-/// shortcut: counted in Confirmations, so a probe interval below a sixty-fourth of the bound
-/// pushes out an older one the view covers before it expires; keep them spaced by age once
-/// thoth-ng-5eyq.15 measures the probe interval.
+/// ones ahead of the view (design section 6). Kept spaced by age, each but the newest at least
+/// the bound over `HELD - 2` after the one kept before it ([`Freshness::answered`]), so those
+/// kept span the bound at any probe interval and the oldest leaves only once past it; a view
+/// that covered one dropped for the spacing falls back on the one before, at most that spacing
+/// older (0.48 s at the default 30 s bound, so none is dropped at the default 1 s probes).
 const HELD: usize = 64;
 
 /// A Replica's Confirmations and the probes it awaits, since its start: dropped with the Replica,
@@ -171,8 +171,15 @@ impl Freshness {
 
     /// The Primary Replica answered probe `id` with the read position `position`, under Replica
     /// generation `generation`: a Confirmation, aged from the asking, if `id` is a probe this
-    /// Replica still awaits since its start. Whether it was.
-    pub fn answered(&self, id: ProbeId, position: EntryId, generation: u64) -> bool {
+    /// Replica still awaits since its start, kept spaced for checks within `within` (the
+    /// Freshness bound less the clock margin, as [`Self::check`] is given). Whether it was.
+    pub fn answered(
+        &self,
+        id: ProbeId,
+        position: EntryId,
+        generation: u64,
+        within: Duration,
+    ) -> bool {
         if id.start != self.start {
             return false;
         }
@@ -191,6 +198,17 @@ impl Freshness {
                 seq: None,
             },
         );
+        // HELD - 1 spacings past the oldest pass `within`, so it is popped only once expired.
+        let apart = within.as_millis().div_ceil(HELD as u128 - 2) as u64;
+        let (newest, mut i, mut kept) = (inner.held.len() - 1, 0, None);
+        inner.held.retain(|c| {
+            let keep = i == newest || kept.is_none_or(|k| c.asked_ms >= k + apart);
+            if keep {
+                kept = Some(c.asked_ms);
+            }
+            i += 1;
+            keep
+        });
         if inner.held.len() > HELD {
             inner.held.pop_front();
         }
@@ -203,10 +221,10 @@ impl Freshness {
     /// bound less the clock margin), on this Replica's clock, of that generation, whose position
     /// the Shard has applied through, mapped then to the Seq of the prefix applied, and which
     /// `covered` reaches. The youngest such Confirmation's age, or why none qualifies.
-    /// Confirmations past `within` qualify nothing but are kept, up to [`HELD`], for the age a
-    /// stale answer reports ([`Self::covered_age`]); those of another generation are kept, for a
-    /// search through that generation's view, as one still holding the generation an install
-    /// replaced must not drop the new one's.
+    /// Confirmations past `within` qualify nothing but are kept, up to [`HELD`] spaced, for the
+    /// age a stale answer reports ([`Self::covered_age`]); those of another generation are kept,
+    /// for a search through that generation's view, as one still holding the generation an
+    /// install replaced must not drop the new one's.
     pub fn check(
         &self,
         applied: Option<AppliedPosition>,
@@ -305,7 +323,10 @@ mod tests {
         let (clock, freshness) = at(1_000);
         let late = freshness.ask();
         clock.advance(BOUND + Duration::from_millis(1));
-        assert!(freshness.answered(late, entry(5), 0), "still awaited");
+        assert!(
+            freshness.answered(late, entry(5), 0, BOUND),
+            "still awaited"
+        );
         let checked = freshness.check(applied(5, 50), 0, 50, BOUND);
         assert_eq!(
             checked,
@@ -314,7 +335,7 @@ mod tests {
         );
         let delayed = freshness.ask();
         clock.advance(Duration::from_secs(4));
-        assert!(freshness.answered(delayed, entry(6), 0));
+        assert!(freshness.answered(delayed, entry(6), 0, BOUND));
         assert_eq!(
             freshness.check(applied(6, 60), 0, 60, BOUND),
             Ok(Duration::from_secs(4))
@@ -332,7 +353,7 @@ mod tests {
     fn an_answer_to_a_probe_sent_before_a_restart_qualifies_nothing() {
         let (clock, before) = at(0);
         let old = before.ask();
-        assert!(before.answered(old, entry(3), 0));
+        assert!(before.answered(old, entry(3), 0, BOUND));
         let old = before.ask();
         let after = Freshness::new(Arc::clone(&clock) as Arc<dyn Clock>);
         assert_eq!(after.check(applied(3, 30), 0, 30, BOUND), Err(Stale::None));
@@ -340,12 +361,12 @@ mod tests {
         let new = after.ask();
         assert_eq!(new.n, old.n, "the count starts again");
         assert!(
-            !after.answered(old, entry(3), 0),
+            !after.answered(old, entry(3), 0, BOUND),
             "matched a probe of before"
         );
         assert_eq!(after.check(applied(3, 30), 0, 30, BOUND), Err(Stale::None));
-        assert!(after.answered(new, entry(4), 0));
-        assert!(!after.answered(new, entry(4), 0), "answered twice");
+        assert!(after.answered(new, entry(4), 0, BOUND));
+        assert!(!after.answered(new, entry(4), 0, BOUND), "answered twice");
         assert!(after.check(applied(4, 40), 0, 40, BOUND).is_ok());
     }
 
@@ -355,7 +376,7 @@ mod tests {
     fn a_confirmation_maps_to_a_seq_only_once_applied_through_its_position() {
         let (_, freshness) = at(0);
         let id = freshness.ask();
-        assert!(freshness.answered(id, entry(10), 0));
+        assert!(freshness.answered(id, entry(10), 0, BOUND));
         // Applied through entry 8, at Seq 80, and the view covers it: not through entry 10.
         let unapplied = freshness.check(applied(8, 80), 0, 80, BOUND);
         assert_eq!(
@@ -384,11 +405,11 @@ mod tests {
     fn an_older_confirmation_the_view_covers_qualifies_until_it_expires() {
         let (clock, freshness) = at(0);
         let first = freshness.ask();
-        assert!(freshness.answered(first, entry(5), 0));
+        assert!(freshness.answered(first, entry(5), 0, BOUND));
         assert!(freshness.check(applied(5, 50), 0, 50, BOUND).is_ok());
         clock.advance(Duration::from_secs(3));
         let second = freshness.ask();
-        assert!(freshness.answered(second, entry(9), 0));
+        assert!(freshness.answered(second, entry(9), 0, BOUND));
         assert_eq!(
             freshness.check(applied(9, 90), 0, 50, BOUND),
             Ok(Duration::from_secs(3)),
@@ -416,7 +437,7 @@ mod tests {
     fn a_confirmation_qualifies_only_the_views_of_its_own_replica_generation() {
         let (_, freshness) = at(0);
         let id = freshness.ask();
-        assert!(freshness.answered(id, entry(5), 0));
+        assert!(freshness.answered(id, entry(5), 0, BOUND));
         assert_eq!(
             freshness.check(applied(5, 50), 1, 50, BOUND),
             Err(Stale::None)
@@ -424,7 +445,7 @@ mod tests {
         // Generation 1 installed and probed; a search still through generation 0's view, its
         // Shard applied further.
         let id = freshness.ask();
-        assert!(freshness.answered(id, entry(5), 1));
+        assert!(freshness.answered(id, entry(5), 1, BOUND));
         assert!(freshness.check(applied(9, 90), 0, 90, BOUND).is_ok());
         assert!(freshness.check(applied(5, 50), 1, 50, BOUND).is_ok());
     }
@@ -440,7 +461,7 @@ mod tests {
         // Asked at 0; the Primary Replica's commit when the probe arrived is entry 5, Seq 50, and
         // a write it acknowledges right after, at Seq 51, is in none of it.
         let id = freshness.ask();
-        assert!(freshness.answered(id, entry(5), 0));
+        assert!(freshness.answered(id, entry(5), 0, BOUND));
         freshness.map(applied(5, 50), 0);
         // A search sent 1 ms past the bound after that write, on a view through Seq 50.
         let sent = BOUND.as_millis() as u64 + 1;
@@ -461,11 +482,11 @@ mod tests {
         let (clock, freshness) = at(0);
         assert_eq!(freshness.covered_age(applied(5, 50), 0, 50), None);
         let first = freshness.ask();
-        assert!(freshness.answered(first, entry(5), 0));
+        assert!(freshness.answered(first, entry(5), 0, BOUND));
         freshness.map(applied(5, 50), 0);
         clock.advance(Duration::from_secs(3));
         let second = freshness.ask();
-        assert!(freshness.answered(second, entry(9), 0));
+        assert!(freshness.answered(second, entry(9), 0, BOUND));
         freshness.map(applied(9, 90), 0);
         clock.advance(BOUND + Duration::from_secs(1));
         assert_eq!(
@@ -479,6 +500,34 @@ mod tests {
         assert_eq!(short, Some(BOUND + Duration::from_secs(4)));
         assert_eq!(freshness.covered_age(applied(9, 90), 0, 49), None);
         assert_eq!(freshness.covered_age(applied(9, 90), 1, 90), None);
+    }
+
+    /// thoth-ng-5eyq.26.2: probed every hundredth of the bound, more often than [`HELD`]
+    /// Confirmations span it, a Replica whose view stays behind keeps the one Confirmation the
+    /// view covers until it expires, and the newest besides. It fails with the Confirmations
+    /// counted, the oldest pushed out by the 64th after it, 6.4 s into a 10 s bound.
+    #[test]
+    fn probes_closer_than_held_span_keep_a_covered_confirmation_until_it_expires() {
+        let (clock, freshness) = at(0);
+        let first = freshness.ask();
+        assert!(freshness.answered(first, entry(5), 0, BOUND));
+        freshness.map(applied(5, 50), 0);
+        // Every 100 ms a Confirmation, applied through at once, ahead of a view held at Seq 50.
+        for i in 1..=99 {
+            clock.advance(Duration::from_millis(100));
+            let id = freshness.ask();
+            assert!(freshness.answered(id, entry(5 + i), 0, BOUND));
+            let behind = freshness.check(applied(5 + i, 50 + i), 0, 50, BOUND);
+            assert_eq!(behind, Ok(Duration::from_millis(100 * i)), "probe {i}");
+            let newest = freshness.check(applied(5 + i, 50 + i), 0, 50 + i, BOUND);
+            assert_eq!(newest, Ok(Duration::ZERO), "probe {i}");
+        }
+        clock.advance(Duration::from_millis(101));
+        let expired = freshness.check(applied(104, 149), 0, 50, BOUND);
+        assert!(
+            matches!(expired, Err(Stale::Ahead { covered: 50, .. })),
+            "{expired:?}"
+        );
     }
 
     /// The suspended-time clock moves forward, in milliseconds.

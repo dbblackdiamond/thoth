@@ -724,7 +724,11 @@ async fn probe(replica: Weak<Replica>, network: Network, rule: FreshnessRule) {
             return;
         };
         if let Some(position) = position {
-            if replica.freshness().answered(id, position, generation) {
+            let within = rule.bound.saturating_sub(rule.margin);
+            if replica
+                .freshness()
+                .answered(id, position, generation, within)
+            {
                 // Mapped as soon as applied through, to the Seq of a prefix little past it.
                 let through = |m: &openraft::RaftMetrics<Types>| {
                     m.last_applied.as_ref().map(group::entry_id) >= Some(position)
