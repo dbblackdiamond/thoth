@@ -1443,6 +1443,29 @@ fn two_shards(
     (nodes, c)
 }
 
+/// Waits until each Replica of every Shard of `c` has indexed and made visible all any Replica
+/// of its Shard applied: whichever Replica a search goes to finds every write, where RS9 lets one
+/// answer under an older Confirmation its view covers (thoth-ng-5eyq.86).
+fn covered(nodes: &[Node], c: &Collection) {
+    for (at, shard) in c.shards.iter().enumerate() {
+        let shards: Vec<_> = (shard.replicas().iter())
+            .map(|r| nodes.iter().find(|n| n.id() == *r).unwrap())
+            .map(|n| replica_on(n, c.identity(at)).shard().expect("its Shard"))
+            .collect();
+        until_some(|| {
+            let applied = (shards.iter().map(|s| s.applied().map_or(0, |a| a.seq))).max()?;
+            let covered = shards.iter().all(|s| {
+                let view = s.search_view();
+                let m = view.manifest();
+                let (indexed, visible) =
+                    (m.segment_coverage(), m.derived_checkpoints.visibility_seq);
+                indexed.min(visible) >= applied
+            });
+            covered.then_some(())
+        });
+    }
+}
+
 /// thoth-ng-5eyq.12, criteria 1, 3 and 4: two of Shard `s`'s three Data Replicas cut off, the
 /// third, `a`, answers searches through its Node unflagged until its Confirmations pass the
 /// Freshness bound. Then a search answers by its policy: by default 503, retryable; with
@@ -1949,6 +1972,7 @@ fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_a
         let own = || of_shard(&found, "freshness", tid)["replica"] == json!(ids[d]);
         (whole && own()).then_some(())
     });
+    covered(&nodes, &c);
     // Each Replica of `s` may answer fresh, none refusing for a reason of its own, as one still
     // applying the writes above on a loaded machine does (thoth-ng-5eyq.65).
     for r in &replicas {
@@ -2099,22 +2123,7 @@ fn a_search_passes_over_a_replica_whose_round_fails_on_an_internal_error_for_ano
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let (nodes, c, d, s) = one_shard_away(&network, &dirs, Duration::from_secs(4));
     let (sid, replicas) = (c.shards[s].shard_id, c.shards[s].replicas());
-    // Each Replica of `s` indexed and made visible all any of them applied: whichever answers
-    // finds every write.
-    let shards: Vec<_> = (replicas.iter())
-        .map(|r| nodes.iter().find(|n| n.id() == *r).unwrap())
-        .map(|n| replica_on(n, c.identity(s)).shard().expect("its Shard"))
-        .collect();
-    until_some(|| {
-        let applied = (shards.iter().map(|s| s.applied().map_or(0, |a| a.seq))).max()?;
-        let covered = shards.iter().all(|s| {
-            let view = s.search_view();
-            let m = view.manifest();
-            let (indexed, visible) = (m.segment_coverage(), m.derived_checkpoints.visibility_seq);
-            indexed.min(visible) >= applied
-        });
-        covered.then_some(())
-    });
+    covered(&nodes, &c);
     let (failing, failed) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new())));
     fail_rounds(&network, (c.identity(s), &replicas), &failing, &failed);
     for (op, whole, options) in [
