@@ -17,7 +17,9 @@
 //! over the same transport ([`probe`]), and answers an unflagged search only under one recent
 //! enough that its view covers ([`Groups::fresh`]; design section 6, INVARIANTS.md RS9). A search
 //! of a replicated Shard goes to any of its Replicas ([`Groups::search_copy`]).
-use crate::catalog::{Catalog, CatalogError, CatalogStore, Change, Collection, Level, Timing};
+use crate::catalog::{
+    Catalog, CatalogError, CatalogStore, Change, Collection, Level, Timing, REPLICATED,
+};
 use crate::config::ServerConfig;
 use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
@@ -60,11 +62,8 @@ use uuid::Uuid;
 
 /// A Raft message of a Shard's Replication group, as the network between Nodes carries it: a
 /// variant of its own, so that no other message a Node serves (a shard op, the Catalog's Raft,
-/// a join, a file read) decodes as one.
-///
-/// shortcut: a Node of an earlier release answers it as a message it does not know; send it
-/// only at the cluster level of the release that adds it ([`crate::catalog::Catalog::at_least`])
-/// once the hardening bead names it (thoth-ng-5eyq.26).
+/// a join, a file read) decodes as one. A Node of an earlier release would answer it as a
+/// message it does not know, so none is sent below [`Level::REPLICATION`] ([`address_of`]).
 #[derive(Serialize, Deserialize)]
 pub(crate) enum GroupCall {
     /// For the Replica on Node `to` of Shard `shard`'s group.
@@ -306,14 +305,10 @@ impl ToReplica {
         ttl: Duration,
     ) -> Result<T, Unreachable<Types>> {
         let unreachable = |e: &dyn Display| Unreachable::from_string(e);
-        let address = (self.catalog.upgrade()).and_then(|store| {
-            let catalog = store.snapshot();
-            let node = node_of(&catalog, self.shard, self.to)?;
-            catalog.nodes.get(&node)?.addr.cluster.clone()
-        });
-        let to = Uuid::from_u128(self.to);
-        let address =
-            address.ok_or_else(|| unreachable(&format!("no cluster address for Replica {to}")))?;
+        let address = (self.catalog.upgrade())
+            .ok_or_else(|| format!("no Catalog to reach Replica {}", Uuid::from_u128(self.to)))
+            .and_then(|store| address_of(&store.snapshot(), self.shard, self.to));
+        let address = address.map_err(|e| unreachable(&e))?;
         let call = GroupCall::ShardGroup {
             shard: self.shard,
             to: self.to,
@@ -465,6 +460,18 @@ fn read_chunks(
     if !out.is_empty() {
         let _ = chunks.blocking_send(Ok(out));
     }
+}
+
+/// Where the Replica `to` of Shard `shard`'s group is reached: the cluster address `catalog`
+/// records for its Node. Refused below [`Level::REPLICATION`], where a Node of an earlier release
+/// may be sent a [`GroupCall`] it does not read.
+fn address_of(catalog: &Catalog, shard: ShardIdentity, to: NodeId) -> Result<String, String> {
+    if let Some(why) = catalog.refuses_below_level(Level::REPLICATION, REPLICATED) {
+        return Err(why);
+    }
+    let node = node_of(catalog, shard, to);
+    let address = node.and_then(|n| catalog.nodes.get(&n)?.addr.cluster.clone());
+    address.ok_or_else(|| format!("no cluster address for Replica {}", Uuid::from_u128(to)))
 }
 
 /// The Node of the Replica whose id in Shard `shard`'s group is `id`: a Data Replica's id is its
@@ -2356,6 +2363,10 @@ async fn keep_membership(raft: group::Raft, identity: ShardIdentity, catalog: We
                     Err(_) => Some("a Search-only Replica not added yet: no commit in time".into()),
                 }
             }
+            // Applying it refuses it too below the level; reported again once it is raised.
+            Some(Step::Report(..)) if !catalog.at_least(Level::REPLICATION) => {
+                catalog.refuses_below_level(Level::REPLICATION, REPLICATED)
+            }
             Some(Step::Report(node, replica)) => {
                 let change = crate::catalog::Change::SearchOnlyRemoved {
                     id: Uuid::from_u128(identity.collection_id),
@@ -3274,5 +3285,40 @@ mod tests {
             !given_up((n(3), 6), beat * 30, (0, None)),
             "no Replica here"
         );
+    }
+
+    /// thoth-ng-5eyq.26.1: no Replication group's message is sent below the level of the release
+    /// that adds them: the Replica is unreachable, which openraft tries again.
+    #[test]
+    fn no_replication_group_message_is_sent_below_the_replication_level() {
+        let node = Uuid::from_u128(2);
+        let record = crate::catalog::NodeRecord {
+            addr: crate::catalog::NodeAddr {
+                cluster: Some("node-2:7400".into()),
+                release: Some("0.0.4".into()),
+                ..Default::default()
+            },
+            state: crate::catalog::NodeState::Active,
+            voter: true,
+            joined: 0,
+        };
+        let mut catalog = Catalog {
+            nodes: BTreeMap::from([(node, record)]),
+            level: Some(Level(0, 0, 3)),
+            ..Default::default()
+        };
+        let shard = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 7,
+            shard_id: 1,
+        };
+        let refused = address_of(&catalog, shard, node.as_u128()).unwrap_err();
+        assert!(
+            refused.starts_with("the cluster level is 0.0.3"),
+            "{refused}"
+        );
+        catalog.level = Some(Level::REPLICATION);
+        let address = address_of(&catalog, shard, node.as_u128());
+        assert_eq!(address.as_deref(), Ok("node-2:7400"));
     }
 }

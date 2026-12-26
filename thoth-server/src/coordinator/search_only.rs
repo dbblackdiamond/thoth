@@ -135,7 +135,13 @@ impl Coordinator {
                 node: here,
                 replica,
             };
-            match this.catalog.commit(change) {
+            // Applying it refuses it too below the level; asked again until it is raised.
+            let committed = (catalog.refuses_below_level(Level::REPLICATION, REPLICATED))
+                .map_or_else(
+                    || this.catalog.commit(change),
+                    |why| Err(CatalogError::Refused(why)),
+                );
+            match committed {
                 Ok(_) => {
                     tracing::warn!(collection = %c.name, collection_id = %c.id, shard, %replica, "a Search-only Replica here lost its state: it is rebuilt under a new Replica incarnation");
                     break;

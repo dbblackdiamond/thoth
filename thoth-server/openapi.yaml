@@ -28,7 +28,10 @@ paths:
       description: >
         Returns once the Collection is committed and its Shards are open. A name that exists
         with the same declaration returns the existing Collection; a name still dropping is
-        refused (`collection_dropping`). Needs a management key.
+        refused (`collection_dropping`). A replicated Collection (`data_replicas` above 1, or
+        `search_replicas` above it) is refused while the cluster level is below 0.0.4
+        (`level_refused`), the message naming the Node to upgrade, or saying that
+        `POST /cluster/level` on the admin port lifts it. Needs a management key.
       requestBody:
         required: true
         content:
@@ -549,6 +552,7 @@ components:
             - field_dropped       # 409: a dropped field's name declared again
             - vector_fixed        # 409: a vector definition added, changed or removed
             - coverage_changed    # 409: a partial search's page, other Shards answering than its token's
+            - level_refused       # 409: a replicated Collection's create below the cluster level 0.0.4
             - not_indexed         # 400: a search names a field without the definition
             - too_large           # 413
             - backpressure        # 429
@@ -621,17 +625,19 @@ components:
           type: integer
           default: 1
           description: >
-            The copies of each Shard a Replication group keeps, each on its own Node, at most
-            the Nodes not draining. Prototype: a Collection of more than 1 takes no vector
-            field, and refuses alters, Moves, resets and Delete jobs. Fixed at the create.
+            The Data Replicas of each Shard, its Replication group, each on its own Node, at
+            most the Nodes not draining. Above 1, refused below the cluster level 0.0.4
+            (`level_refused`). Prototype: a Collection of more than 1 refuses alters, Moves,
+            resets and Delete jobs. Fixed at the create.
         search_replicas:
           type: integer
           description: >
             The Replicas of each Shard, its Data Replicas included, at least `data_replicas`;
             above it, each Shard's Replication group holds as many Search-only Replicas more,
             each on a Node of its own, which take its writes but never vote. At most the Nodes
-            not draining; above a `data_replicas` of 1 refused. As many as `data_replicas` when
-            not given. Fixed at the create.
+            not draining; above a `data_replicas` of 1 refused; above `data_replicas`, refused
+            below the cluster level 0.0.4 (`level_refused`). As many as `data_replicas` when not
+            given. Fixed at the create.
         fields:
           type: object
           additionalProperties:

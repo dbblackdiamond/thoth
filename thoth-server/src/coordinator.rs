@@ -4,7 +4,7 @@
 use crate::catalog::{
     shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
     CollectionState, FieldDecl, Level, NodeAddr, NodeState, Recovery, ShardRange, HEARTBEAT,
-    MAX_HEARTBEAT_MS, VOTER_COUNTS,
+    MAX_HEARTBEAT_MS, REPLICATED, VOTER_COUNTS,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
@@ -295,11 +295,9 @@ pub enum ApiError {
     /// it before a write's outcome was known (retried under the same Op id, the write is
     /// deduplicated): it names `leader`, the Primary Replica it knows, itself when it is but has
     /// not applied far enough yet, and its Raft term. The routing Node keeps that as its hint and
-    /// sends the op there (replication design section 9).
-    ///
-    /// shortcut: sent between Nodes, where a Node of an earlier release cannot read it; send it
-    /// only at the cluster level of the release that adds it, with a fixture, once the hardening
-    /// bead names it (thoth-ng-5eyq.26).
+    /// sends the op there (replication design section 9). Sent between Nodes only at
+    /// [`Level::REPLICATION`]: below it, as `Misrouted`, which a Node of an earlier release reads
+    /// (`shard_service::for_level`).
     #[error("Node {from}'s Replica of Shard {} is not its Primary Replica; the one it knows is {leader:?}, at Raft term {term}", shard.label())]
     NotPrimaryReplica {
         shard: thoth_engine::log::ShardIdentity,
@@ -311,11 +309,9 @@ pub enum ApiError {
     /// not eligible for it, and says `why`: it holds no Confirmation recent enough that its view
     /// covers (replication design section 6; INVARIANTS.md RS9), or it does not hold the Codebook
     /// version the Catalog names for the vector definition the search reads (section 9,
-    /// "Codebooks"; thoth-ng-5eyq.19). The routing Node asks another Replica.
-    ///
-    /// shortcut: sent between Nodes, where a Node of an earlier release cannot read it; send it
-    /// only at the cluster level of the release that adds it, as [`ApiError::NotPrimaryReplica`]
-    /// (thoth-ng-5eyq.26).
+    /// "Codebooks"; thoth-ng-5eyq.19). The routing Node asks another Replica. Sent between Nodes
+    /// only at [`Level::REPLICATION`]: below it, as `ShardUnavailable`
+    /// (`shard_service::for_level`).
     #[error("Node {from}'s Replica of Shard {} is not eligible for this search: {why}", shard.label())]
     NotEligible {
         shard: thoth_engine::log::ShardIdentity,
@@ -355,8 +351,10 @@ pub enum ApiError {
     #[error("{0}")]
     ResetRefused(String),
     /// An operator's raise of the cluster level refused: a Node records an earlier release, or
-    /// none; nothing changed. New in 0.0.3 and admin only: answered on the admin listener, never
-    /// sent to another Node, which a Node of v0.0.2 could not read (clustering design 13.5).
+    /// none; or a call the cluster level does not allow yet (the Replication groups' heartbeat, a
+    /// create of a replicated Collection); nothing changed. New in 0.0.3: answered where the
+    /// call is made, never sent to another Node, which a Node of v0.0.2 could not read
+    /// (clustering design 13.5).
     #[error("{0}")]
     LevelRefused(String),
     #[error(
@@ -1957,10 +1955,13 @@ impl Coordinator {
             let why = "every Node is draining: no Node can hold a Shard".into();
             return Err(ApiError::ClusterUnavailable(why));
         }
+        let search_replicas = decl.search_replicas;
+        if let Some(why) = catalog.refuses_replicated(decl.data_replicas, search_replicas) {
+            return Err(ApiError::LevelRefused(why));
+        }
         if let Some(why) = catalog.refuses_data_replicas(decl.data_replicas) {
             return Err(ApiError::InvalidRequest(why));
         }
-        let search_replicas = decl.search_replicas;
         if let Some(why) = catalog.refuses_search_replicas(decl.data_replicas, search_replicas) {
             return Err(ApiError::InvalidRequest(why));
         }

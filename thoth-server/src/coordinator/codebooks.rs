@@ -383,6 +383,10 @@ impl Coordinator {
         if v.trainer_interval.is_zero() {
             return Ok(());
         }
+        // Applying the change refuses it too, before any training.
+        if let Some(why) = catalog.refuses_replicated(c.data_replicas, c.search_replicas) {
+            return Err(why);
+        }
         let here = |at: &usize| c.shards[*at].trainers().any(|n| n == self.node_id());
         let lowest = (0..c.shards.len())
             .filter(here)

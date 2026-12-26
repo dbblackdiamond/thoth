@@ -12,7 +12,7 @@
 //! answered each, for the next page to go back to while it answers.
 use super::route::{answered_by, locate, Route};
 use super::{lock, ApiError, Coordinator, Held, MAX_SEARCHES_IN_FLIGHT, SEARCHES_IN_FLIGHT};
-use crate::catalog::{Catalog, Collection, Metric, Timing};
+use crate::catalog::{Catalog, Collection, Level, Metric, Timing};
 use crate::codec::{rows, values, Codec, Document, VectorIn};
 use crate::filter::FilterIn;
 use crate::host::ShardHost;
@@ -306,6 +306,15 @@ type Search<'a> = (
 /// their Replicas having answered fresh, each with the Replicas that refused it since, so the
 /// next round goes to another ([`Coordinator::search_route`]).
 pub(super) type Stale = BTreeMap<usize, BTreeSet<Uuid>>;
+
+/// Whether each of `ats` may answer stale, as `stale` lets each: none written when none may, nor
+/// below [`Level::REPLICATION`], as a Node of an earlier release does not read it.
+fn stale_of(catalog: &Catalog, stale: &Stale, ats: &[usize]) -> Vec<bool> {
+    match catalog.at_least(Level::REPLICATION) && ats.iter().any(|at| stale.contains_key(at)) {
+        true => ats.iter().map(|at| stale.contains_key(at)).collect(),
+        false => Vec::new(),
+    }
+}
 
 /// The refusals of a search's rounds that passed a Replica over for a reason of its own, each
 /// Replica's of a replicated Shard by that Shard, as it failed the round
@@ -962,11 +971,7 @@ impl Coordinator {
         let vector = clauses.vector.as_ref().map(|(field, ..)| *field);
         let (mut route, mut missing, copies) =
             self.search_route(catalog, c, partial, (named, stale), vector, (lost, why))?;
-        // Whether each of `ats` may answer stale: none written when none may.
-        let stale_of = |ats: &[usize]| match ats.iter().any(|at| stale.contains_key(at)) {
-            true => ats.iter().map(|at| stale.contains_key(at)).collect(),
-            false => Vec::new(),
-        };
+        let stale_of = |ats: &[usize]| stale_of(catalog, stale, ats);
         // A round of `ats` failed: a replicated Shard's Replica passed over for another, unless
         // the request is at fault ([`Coordinator::unrouted`]).
         let passed: Passed = (&copies, why);
@@ -1872,5 +1877,20 @@ mod tests {
         );
         let asked = HashMap::from([((shard, rs[0]), one)]);
         assert_eq!(unmended(&asked, shard, &replicas, rs[0]), None);
+    }
+
+    /// thoth-ng-5eyq.26.1: below the level of the release that adds it, a search's round asks no
+    /// Shard to answer stale.
+    #[test]
+    fn a_round_asks_no_shard_to_answer_stale_below_the_replication_level() {
+        let mut catalog = Catalog {
+            level: Some(Level(0, 0, 3)),
+            ..Default::default()
+        };
+        let stale: Stale = BTreeMap::from([(1, BTreeSet::new())]);
+        assert_eq!(stale_of(&catalog, &stale, &[0, 1]), Vec::<bool>::new());
+        catalog.level = Some(Level::REPLICATION);
+        assert_eq!(stale_of(&catalog, &stale, &[0, 1]), [false, true]);
+        assert_eq!(stale_of(&catalog, &stale, &[0]), Vec::<bool>::new());
     }
 }

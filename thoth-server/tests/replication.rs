@@ -4409,11 +4409,18 @@ fn a_cluster_keeps_its_replication_heartbeat_as_nodes_join_and_an_operator_chang
     }
 }
 
+/// thoth-ng-5eyq.26.1: a cluster below the level of the release that adds replicated Collections
+/// refuses their create, as `level_refused` saying that `POST /cluster/level` lifts it, with
+/// Data Replicas or Search-only Replicas alike, and refuses to set the heartbeat; raised by an
+/// operator, it takes the create, and each Node runs its own heartbeat setting, as the Catalog
+/// records none.
 #[test]
-fn a_cluster_below_the_heartbeat_s_level_runs_each_node_s_own_setting_and_refuses_to_set_one() {
+fn a_cluster_below_the_replication_level_refuses_a_replicated_create_and_the_heartbeat_until_raised(
+) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    // Held below every level, as a cluster upgraded from a release before the heartbeat's.
+    // Held below every level, as a cluster upgraded from a release before replicated
+    // Collections and the heartbeat, its level not raised yet.
     let mut configs = beating(&dirs, [200, 300, 400]);
     for config in &mut configs {
         config.server.raise_cluster_level = thoth_server::config::RaiseClusterLevel::Manual;
@@ -4424,6 +4431,32 @@ fn a_cluster_below_the_heartbeat_s_level_runs_each_node_s_own_setting_and_refuse
         (catalog.level, catalog.replication_heartbeat_ms),
         (None, None)
     );
+    let searched = json!({ "name": "searched", "search_replicas": 2 });
+    for body in [decl("replicated", 1, 3), searched] {
+        let body = body.to_string();
+        let (status, answer) = runtime().block_on(call(&nodes[0].api, "POST", COLLECTIONS, &body));
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "level_refused", "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        let raise = "raise it with POST /cluster/level to use replicated Collections";
+        assert!(message.contains(raise), "{message}");
+    }
+    assert!(same(&nodes).collections.is_empty());
+    let body = r#"{"replication_heartbeat_ms":500}"#;
+    let (status, answer) = set_heartbeat(&nodes[1], Some(MANAGEMENT_KEY), body);
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "level_refused", "{answer}");
+    let admin = admin_of(&nodes[2]);
+    let raised = call_as(
+        &admin,
+        Some(MANAGEMENT_KEY),
+        "POST",
+        "/cluster/level",
+        &[],
+        "",
+    );
+    let (status, answer) = runtime().block_on(raised);
+    assert_eq!(status, StatusCode::OK, "{answer}");
     create(&nodes[0], &decl("replicated", 1, 3));
     let identity = same(&nodes)
         .collection(1, "replicated")
@@ -4432,14 +4465,7 @@ fn a_cluster_below_the_heartbeat_s_level_runs_each_node_s_own_setting_and_refuse
     for (node, ms) in nodes.iter().zip([200, 300, 400]) {
         assert_eq!(running_timing(node, identity), Timing::of(ms));
     }
-    let body = r#"{"replication_heartbeat_ms":500}"#;
-    let (status, answer) = set_heartbeat(&nodes[1], Some(MANAGEMENT_KEY), body);
-    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
-    assert_eq!(answer["error"]["code"], "level_refused", "{answer}");
-    let catalog = same(&nodes);
-    assert_eq!(catalog.replication_heartbeat_ms, None);
-    // Nor does a Node report its timing below the level.
-    assert!(catalog.heartbeats_in_use.is_empty());
+    assert_eq!(same(&nodes).replication_heartbeat_ms, None);
 }
 
 /// How many times the Primary Replica of Shard `identity` changed on `nodes` beyond the

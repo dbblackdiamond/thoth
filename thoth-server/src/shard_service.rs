@@ -9,7 +9,7 @@
 //! it, refuses it, naming its Catalog version (section 6.1); a search's clauses, rerank, rescore
 //! and fetch carry each Shard's, and are refused by a Node that does not hold an in-sync Replica
 //! of it there.
-use crate::catalog::{CatalogStore, CollectionState, ShardRange};
+use crate::catalog::{Catalog, CatalogStore, CollectionState, Level, ShardRange};
 use crate::coordinator::{fenced, holds_in_sync, holds_primary, ApiError};
 use crate::file_copy::Offered;
 use crate::groups::{self, Groups};
@@ -222,11 +222,9 @@ pub enum ShardResponse {
     },
     /// To `Search` and `SearchRandom`; with each Shard's Confirmation age, in milliseconds, when
     /// one is replicated (INVARIANTS.md RS9), and whether each answered stale, flagged
-    /// `failover`, its age then that of the youngest Confirmation its view covers (RS10).
-    ///
-    /// shortcut: a Node of an earlier release reads no `confirmed`, and a search through it
-    /// reports no Confirmation age, as [`ApiError::NotEligible`]; nor reads `stale`, so never
-    /// answers stale (thoth-ng-5eyq.26).
+    /// `failover`, its age then that of the youngest Confirmation its view covers (RS10). A
+    /// Node of an earlier release reads neither, nor a request's `stale`: none is sent below
+    /// [`Level::REPLICATION`] ([`for_level`]).
     Search {
         lists: Vec<Result<ClauseLists, ApiError>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -519,6 +517,33 @@ where
     })
 }
 
+/// `answer` as a Node of an earlier release than [`Level::REPLICATION`] reads it, where `catalog`
+/// is below that level: [`ApiError::NotPrimaryReplica`] as `Misrouted`, which has it route the op
+/// again once its Catalog is at this one's version, [`ApiError::NotEligible`] as
+/// `ShardUnavailable`, and a search's answer without `confirmed` and `failover`. As it is at or
+/// above the level.
+fn for_level(
+    catalog: &Catalog,
+    answer: Result<ShardResponse, ApiError>,
+) -> Result<ShardResponse, ApiError> {
+    if catalog.at_least(Level::REPLICATION) {
+        return answer;
+    }
+    let known = |e| match e {
+        ApiError::NotPrimaryReplica { .. } => ApiError::Misrouted(catalog.version),
+        ApiError::NotEligible { .. } => ApiError::ShardUnavailable,
+        e => e,
+    };
+    match answer.map_err(known)? {
+        ShardResponse::Search { lists, .. } => Ok(ShardResponse::Search {
+            lists: lists.into_iter().map(|l| l.map_err(known)).collect(),
+            confirmed: Vec::new(),
+            failover: Vec::new(),
+        }),
+        other => Ok(other),
+    }
+}
+
 /// One Shard's part of a fetch on the wire: the Revision at each key, `None` where none is
 /// current.
 pub type FramedPart = Vec<(DocKey, Option<RevisionFrame>)>;
@@ -645,7 +670,13 @@ impl ShardService {
     pub fn handler(self: Arc<Self>) -> Handler {
         let serve = move |request| {
             let service = Arc::clone(&self);
-            async move { service.serve(request).await }
+            async move {
+                let answer = service.serve(request).await;
+                match service.catalog.upgrade() {
+                    Some(store) => for_level(&store.snapshot(), answer),
+                    None => answer,
+                }
+            }
         };
         let other = Err::<ShardResponse, _>(ApiError::Internal("not a shard request".into()));
         let other = encode(&other);
@@ -1934,5 +1965,96 @@ mod tests {
         let answer = rt.block_on(served(unknown));
         let answer = decode::<Result<ShardResponse, ApiError>>(&answer, "").unwrap();
         assert!(matches!(answer, Err(ApiError::Internal(_))), "{answer:?}");
+    }
+
+    /// A Catalog at version 9 at the cluster level 0.0.3, below [`Level::REPLICATION`].
+    fn below_replication() -> Catalog {
+        Catalog {
+            version: 9,
+            level: Some(Level(0, 0, 3)),
+            ..Default::default()
+        }
+    }
+
+    const REFUSED: ShardIdentity = ShardIdentity {
+        tenant_id: 1,
+        collection_id: 7,
+        shard_id: 1,
+    };
+
+    fn not_primary() -> ApiError {
+        ApiError::NotPrimaryReplica {
+            shard: REFUSED,
+            from: Uuid::from_u128(2),
+            leader: None,
+            term: 3,
+        }
+    }
+
+    fn not_eligible() -> ApiError {
+        ApiError::NotEligible {
+            shard: REFUSED,
+            from: Uuid::from_u128(2),
+            why: "no Confirmation".into(),
+        }
+    }
+
+    /// thoth-ng-5eyq.26.1: below the level of the release that adds it, a Node sends
+    /// `NotPrimaryReplica` as `Misrouted`, naming its Catalog's version, which a Node of an
+    /// earlier release reads, in a write's answer and in a search's alike.
+    #[test]
+    fn not_primary_replica_is_sent_as_misrouted_below_the_replication_level() {
+        let mut catalog = below_replication();
+        assert_eq!(
+            for_level(&catalog, Err(not_primary())),
+            Err(ApiError::Misrouted(9))
+        );
+        let search = |lists| ShardResponse::Search {
+            lists,
+            confirmed: Vec::new(),
+            failover: Vec::new(),
+        };
+        let answered = for_level(&catalog, Ok(search(vec![Err(not_primary())])));
+        assert_eq!(answered, Ok(search(vec![Err(ApiError::Misrouted(9))])));
+        catalog.level = Some(Level::REPLICATION);
+        assert_eq!(for_level(&catalog, Err(not_primary())), Err(not_primary()));
+    }
+
+    /// thoth-ng-5eyq.26.1: below the level of the release that adds it, a Node sends
+    /// `NotEligible` as `ShardUnavailable`, which a Node of an earlier release reads.
+    #[test]
+    fn not_eligible_is_sent_as_shard_unavailable_below_the_replication_level() {
+        let mut catalog = below_replication();
+        let search = |lists| ShardResponse::Search {
+            lists,
+            confirmed: Vec::new(),
+            failover: Vec::new(),
+        };
+        let answered = for_level(&catalog, Ok(search(vec![Err(not_eligible())])));
+        assert_eq!(answered, Ok(search(vec![Err(ApiError::ShardUnavailable)])));
+        assert_eq!(
+            for_level(&catalog, Err(not_eligible())),
+            Err(ApiError::ShardUnavailable)
+        );
+        catalog.level = Some(Level::REPLICATION);
+        let answered = for_level(&catalog, Ok(search(vec![Err(not_eligible())])));
+        assert_eq!(answered, Ok(search(vec![Err(not_eligible())])));
+    }
+
+    /// thoth-ng-5eyq.26.1: below the level of the release that adds them, a search's answer
+    /// carries no Confirmation age nor stale flag.
+    #[test]
+    fn a_search_s_confirmation_ages_and_stale_flags_are_not_sent_below_the_replication_level() {
+        let mut catalog = below_replication();
+        let search = |confirmed, failover| ShardResponse::Search {
+            lists: vec![Err(ApiError::ShardUnavailable)],
+            confirmed,
+            failover,
+        };
+        let answered = for_level(&catalog, Ok(search(vec![Some(5)], vec![true])));
+        assert_eq!(answered, Ok(search(Vec::new(), Vec::new())));
+        catalog.level = Some(Level::REPLICATION);
+        let answered = for_level(&catalog, Ok(search(vec![Some(5)], vec![true])));
+        assert_eq!(answered, Ok(search(vec![Some(5)], vec![true])));
     }
 }

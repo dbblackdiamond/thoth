@@ -160,6 +160,15 @@ impl Level {
     /// ([`Catalog::replication_heartbeat_ms`]).
     pub const HEARTBEAT: Level = Level(0, 0, 4);
 
+    /// 0.0.4, the release that adds replicated Collections: a create of more than one Data
+    /// Replica or of Search-only Replicas ([`Catalog::refuses_replicated`]), the changes of such
+    /// a Collection (its Codebooks, [`Change::SearchOnlyLost`], [`Change::SearchOnlyRemoved`]),
+    /// and what Nodes send each other for it: the Replication groups' messages
+    /// (`groups::GroupCall`), the refusals `NotPrimaryReplica` and `NotEligible`, and a search's
+    /// `stale`, `confirmed` and `failover`. The same release as [`Level::HEARTBEAT`], named apart
+    /// for what it gates.
+    pub const REPLICATION: Level = Level(0, 0, 4);
+
     /// The level of `release`, a version as `thoth-server`'s ([`RELEASE`]); `None` for one that
     /// is not `major.minor.patch` with an optional `-` or `+` suffix, which is then below every
     /// level, as a release not recorded is.
@@ -262,7 +271,8 @@ pub enum NodeState {
 pub enum Change {
     /// A new Collection, its version, field ids and Placement set when applied. Refused if its
     /// Tenant holds one of that name, or `max_collections` active ones: the limit of the Node
-    /// that proposed it, so every Node applying it refuses alike.
+    /// that proposed it, so every Node applying it refuses alike; and, replicated, below
+    /// [`Level::REPLICATION`].
     Create {
         collection: Collection,
         max_collections: u32,
@@ -318,7 +328,8 @@ pub enum Change {
     /// 7.3). Refused unless that Node trains the Collection's Codebooks ([`Catalog::trainer`]),
     /// or, for a first version, holds the Primary Replica of one of its Shards, or a Data
     /// Replica of a replicated one (a stand-in, [`Catalog::stand_in`]), the definition is a
-    /// declared vector definition, and the version advances the one named.
+    /// declared vector definition, and the version advances the one named; and for a replicated
+    /// Collection below [`Level::REPLICATION`].
     Codebook {
         id: Uuid,
         definition: u64,
@@ -377,7 +388,8 @@ pub enum Change {
     /// the active Collection `id`: the Replica is placed there anew, under the Replica
     /// incarnation this change gives it ([`incarnation`]), and rebuilt from its Replication
     /// group, whose Primary Replica takes the incarnation lost out of its Membership. Refused
-    /// unless the Shard places a Search-only Replica on that Node under `replica`.
+    /// unless the Shard places a Search-only Replica on that Node under `replica`, and below
+    /// [`Level::REPLICATION`].
     SearchOnlyLost {
         id: Uuid,
         shard: u32,
@@ -389,7 +401,8 @@ pub enum Change {
     /// and the change committed: the Replica leaves the Shard's Placement, and its Node
     /// reclaims its state once its group's committed Membership no longer holds it either
     /// (replication design section 9, "Intent in the Catalog, Membership in the Replication group").
-    /// Refused unless the Node is draining and the Shard places that Replica there.
+    /// Refused unless the Node is draining and the Shard places that Replica there, and below
+    /// [`Level::REPLICATION`].
     SearchOnlyRemoved {
         id: Uuid,
         shard: u32,
@@ -528,21 +541,16 @@ pub struct Collection {
     pub version: u64,
     /// The Data Replicas of each of its Shards, set at its create: above 1, each Shard runs a
     /// Replication group of that many on distinct Nodes ([`ShardRange::data_replicas`]); 1, not
-    /// written, is one Replica per Shard, as before.
-    ///
-    /// shortcut: a Node of an earlier release reads a create of more than 1 as one of a single
-    /// Replica and places it otherwise; propose one only at the cluster level of the release
-    /// that adds it ([`Catalog::at_least`]) once the hardening bead names it (thoth-ng-5eyq.26).
+    /// written, is one Replica per Shard, as before. A Node of an earlier release would read a
+    /// create of more than 1 as one of a single Replica, so it is refused below
+    /// [`Level::REPLICATION`] ([`Catalog::refuses_replicated`]).
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub data_replicas: u32,
     /// The Replicas of each of its Shards, set at its create when above its Data Replicas: its
     /// Data Replicas and, on as many other Nodes, Search-only Replicas
     /// ([`ShardRange::search_only_replicas`]). Not written when it has none, so a Collection
-    /// without them encodes as before.
-    ///
-    /// shortcut: a Node of an earlier release reads such a create as one without Search-only
-    /// Replicas; propose one only at the cluster level of the release that adds it
-    /// ([`Catalog::at_least`]) once the hardening bead names it (thoth-ng-5eyq.26).
+    /// without them encodes as before. A Node of an earlier release would read such a create as
+    /// one without Search-only Replicas, so it is refused below [`Level::REPLICATION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_replicas: Option<u32>,
 }
@@ -911,6 +919,9 @@ impl Catalog {
                 if !self.nodes.is_empty() && !active {
                     return Err("every Node is draining: no Node can hold a Shard".into());
                 }
+                if let Some(why) = self.refuses_replicated(c.data_replicas, c.search_replicas) {
+                    return Err(why);
+                }
                 if let Some(why) = self.refuses_data_replicas(c.data_replicas) {
                     return Err(why);
                 }
@@ -1078,10 +1089,11 @@ impl Catalog {
                 let c = (self.collections.iter())
                     .find(|c| c.id == id && c.state == CollectionState::Active)
                     .ok_or_else(|| format!("no active Collection {id}"))?;
-                // shortcut: a Node of an earlier release refuses this change, and a vector field,
-                // for a replicated Collection, so they apply alike only on a cluster of this
-                // release; gate them at its cluster level with the rest of replicated
-                // Collections (thoth-ng-5eyq.26).
+                // A replicated Collection's vector fields come with its create, refused below
+                // the level as this change is.
+                if let Some(why) = self.refuses_replicated(c.data_replicas, c.search_replicas) {
+                    return Err(why);
+                }
                 let vectors = c.vector_definitions();
                 if !vectors.iter().any(|v| v.definition_id() == definition) {
                     return Err(format!("{id} declares no vector definition {definition}"));
@@ -1230,6 +1242,9 @@ impl Catalog {
                 node,
                 replica,
             } => {
+                if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
+                    return Err(why);
+                }
                 let c = self.find(id, CollectionState::Active)?;
                 let s = search_only(c, shard, node, replica)?;
                 (s.search_only_replicas).insert(node, incarnation(id, shard, node, version));
@@ -1241,6 +1256,9 @@ impl Catalog {
                 node,
                 replica,
             } => {
+                if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
+                    return Err(why);
+                }
                 if (self.nodes.get(&node)).is_none_or(|n| n.state != NodeState::Draining) {
                     return Err(format!(
                         "Node {node} is not draining: its Search-only Replica stays"
@@ -1523,6 +1541,18 @@ impl Catalog {
         }
     }
 
+    /// The refusal below [`Level::REPLICATION`] of a create of `data_replicas` Data Replicas and
+    /// `search_replicas` Replicas per Shard, or of a change of such a Collection, when they make
+    /// it replicated: more than one Data Replica, or Search-only Replicas beside them.
+    pub fn refuses_replicated(
+        &self,
+        data_replicas: u32,
+        search_replicas: Option<u32>,
+    ) -> Option<String> {
+        let replicated = data_replicas > 1 || search_replicas.is_some_and(|s| s > data_replicas);
+        replicated.then(|| self.refuses_below_level(Level::REPLICATION, REPLICATED))?
+    }
+
     /// Why a create of `data_replicas` Data Replicas per Shard is refused, if it is: none, or
     /// more than the Nodes not draining, as two of one Shard never share a Node. One is always
     /// taken, by a Node alone too.
@@ -1761,6 +1791,10 @@ pub const DELETE_JOB: &str = "a Delete job by filter";
 
 /// What [`Level::HEARTBEAT`] adds, as its refusals name it.
 pub const HEARTBEAT: &str = "the Replication groups' heartbeat";
+
+/// What [`Level::REPLICATION`] adds, as its refusals name it.
+pub const REPLICATED: &str =
+    "replicated Collections (`data_replicas` above 1, or `search_replicas` above it)";
 
 impl Collection {
     /// Why this Collection refuses `what` ([`ALTER`], [`MOVE`], [`RESET`], [`DELETE_JOB`]), if it
@@ -3305,6 +3339,7 @@ mod tests {
         };
         let mut catalog = Catalog {
             nodes: nodes.iter().map(|id| (*id, node.clone())).collect(),
+            level: Some(Level::REPLICATION),
             ..Default::default()
         };
         let vector = FieldDecl {
@@ -3448,6 +3483,7 @@ mod tests {
         nodes.insert(ids[3], node(NodeState::Draining));
         let catalog = Catalog {
             nodes,
+            level: Some(Level::REPLICATION),
             ..Default::default()
         };
         let with = |name: &str, shards, data_replicas| Change::Create {
@@ -3533,6 +3569,7 @@ mod tests {
         nodes.insert(ids[4], node(NodeState::Draining));
         let catalog = Catalog {
             nodes,
+            level: Some(Level::REPLICATION),
             ..Default::default()
         };
         let with = |name: &str, shards, data_replicas, search_replicas| Change::Create {
@@ -3653,6 +3690,7 @@ mod tests {
             .collect();
         let mut catalog = Catalog {
             nodes,
+            level: Some(Level::REPLICATION),
             ..Default::default()
         };
         let c = Collection {
@@ -4143,6 +4181,144 @@ mod tests {
             refused.starts_with("the cluster level is 0.0.3: Node 00000000-0000-0000-0000-000000000001 runs release 0.0.3, earlier than 0.0.4"),
             "{refused}"
         );
+    }
+
+    /// The refusal of a replicated Collection's create or change on a Catalog of Nodes of 0.0.4
+    /// whose cluster level is still 0.0.3.
+    const BELOW: &str = "the cluster level is 0.0.3: every Node runs release 0.0.4 or a later one: raise it with POST /cluster/level to use replicated Collections (`data_replicas` above 1, or `search_replicas` above it)";
+
+    /// Four Nodes of 0.0.4 at the cluster level 0.0.3.
+    fn below_replication() -> Catalog {
+        let mut catalog = recording(&[Some("0.0.4"); 4]);
+        catalog.level = Some(Level(0, 0, 3));
+        catalog
+    }
+
+    /// [`below_replication`] holding `c`, created at [`Level::REPLICATION`]: what a cluster still
+    /// below it would hold, were the create not refused, as no level is ever lowered.
+    fn holding_below(c: Collection) -> Catalog {
+        let mut catalog = below_replication();
+        catalog.level = Some(Level::REPLICATION);
+        catalog.apply(creating(c)).unwrap();
+        catalog.level = Some(Level(0, 0, 3));
+        catalog
+    }
+
+    /// A Collection of three Data Replicas per Shard and a vector field.
+    fn replicated_with_vectors() -> Collection {
+        let vector = FieldDecl {
+            vector: Some(VectorDecl {
+                dims: 8,
+                metric: Metric::L2,
+            }),
+            ..Default::default()
+        };
+        Collection {
+            data_replicas: 3,
+            fields: BTreeMap::from([("embedding".to_string(), vector)]),
+            field_ids: Some(BTreeMap::new()),
+            ..collection("replicated")
+        }
+    }
+
+    /// thoth-ng-5eyq.26.1: a create of several Data Replicas, its vector field with it, applies
+    /// only at the level of the release that adds them; one of one Data Replica as before.
+    #[test]
+    fn below_the_replication_level_a_create_of_several_data_replicas_is_refused_when_applied() {
+        let mut catalog = below_replication();
+        let create = creating(replicated_with_vectors());
+        assert_eq!(catalog.clone().apply(create.clone()), Err(BELOW.into()));
+        assert!(catalog.clone().apply(creating(collection("one"))).is_ok());
+        catalog.level = Some(Level::REPLICATION);
+        assert!(catalog.apply(create).is_ok());
+    }
+
+    /// thoth-ng-5eyq.26.1: a create of Search-only Replicas is refused below the level first,
+    /// before what a Shard of one Data Replica refuses at any level; as many Replicas as its Data
+    /// Replicas are none beside them.
+    #[test]
+    fn below_the_replication_level_a_create_of_search_only_replicas_is_refused_when_applied() {
+        let mut catalog = below_replication();
+        let with = |data_replicas, search_replicas| {
+            creating(Collection {
+                data_replicas,
+                search_replicas,
+                ..collection("searched")
+            })
+        };
+        assert_eq!(catalog.clone().apply(with(1, Some(2))), Err(BELOW.into()));
+        assert!(catalog.clone().apply(with(1, Some(1))).is_ok());
+        catalog.level = Some(Level::REPLICATION);
+        let refused = catalog.apply(with(1, Some(2))).unwrap_err();
+        assert!(refused.contains("a `data_replicas` of 1"), "{refused}");
+    }
+
+    /// thoth-ng-5eyq.26.1: a replicated Collection's Codebook is named only at the level of the
+    /// release that adds them.
+    #[test]
+    fn below_the_replication_level_a_replicated_collection_s_codebook_is_refused_when_applied() {
+        let mut catalog = holding_below(replicated_with_vectors());
+        let c = catalog.collections[0].clone();
+        let named = Change::Codebook {
+            id: c.id,
+            definition: c.vector_definitions()[0].definition_id(),
+            codebook: CodebookVersion {
+                version: 1,
+                hash: [1; 32],
+                bytes: 1_000,
+                node: catalog.trainer(&c).unwrap(),
+            },
+        };
+        assert_eq!(catalog.clone().apply(named.clone()), Err(BELOW.into()));
+        catalog.level = Some(Level::REPLICATION);
+        assert!(catalog.apply(named).is_ok());
+    }
+
+    /// [`holding_below`] a Collection of one Shard of three Data Replicas and a Search-only
+    /// Replica, and that Search-only Replica's Node and incarnation.
+    fn search_only_below() -> (Catalog, Uuid, Uuid) {
+        let catalog = holding_below(Collection {
+            shards: shard_ranges(1),
+            data_replicas: 3,
+            search_replicas: Some(4),
+            ..collection("searched")
+        });
+        let held = &catalog.collections[0].shards[0].search_only_replicas;
+        let (&node, &replica) = held.first_key_value().unwrap();
+        (catalog, node, replica)
+    }
+
+    /// thoth-ng-5eyq.26.1: a Search-only Replica's lost state is recorded only at the level of
+    /// the release that adds them.
+    #[test]
+    fn below_the_replication_level_a_search_only_replica_s_loss_is_refused_when_applied() {
+        let (mut catalog, node, replica) = search_only_below();
+        let lost = Change::SearchOnlyLost {
+            id: catalog.collections[0].id,
+            shard: 1,
+            node,
+            replica,
+        };
+        assert_eq!(catalog.clone().apply(lost.clone()), Err(BELOW.into()));
+        catalog.level = Some(Level::REPLICATION);
+        assert!(catalog.apply(lost).is_ok());
+    }
+
+    /// thoth-ng-5eyq.26.1: a draining Node's Search-only Replica's removal is recorded only at
+    /// the level of the release that adds them.
+    #[test]
+    fn below_the_replication_level_a_search_only_replica_s_removal_is_refused_when_applied() {
+        let (mut catalog, node, replica) = search_only_below();
+        catalog.nodes.get_mut(&node).unwrap().state = NodeState::Draining;
+        let removed = Change::SearchOnlyRemoved {
+            id: catalog.collections[0].id,
+            shard: 1,
+            node,
+            replica,
+        };
+        assert_eq!(catalog.clone().apply(removed.clone()), Err(BELOW.into()));
+        catalog.level = Some(Level::REPLICATION);
+        assert!(catalog.apply(removed).is_ok());
     }
 
     /// The Replication groups' heartbeat and each Node's timing in use are recorded only at the
