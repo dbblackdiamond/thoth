@@ -2568,6 +2568,30 @@ impl Sim {
         self.slots.iter().position(|s| s.addr == node)
     }
 
+    /// Of Shard `identity`'s group, as the committed Membership of its Replica on Node `p` holds
+    /// it now, the Node running a Replica that is no Data Replica and holding no Data Replica:
+    /// none while that Membership is joint or names `p`'s Replica no Data Replica.
+    fn not_voting_with(&self, identity: ShardIdentity, p: usize) -> Option<usize> {
+        let m = self
+            .replica_on(p, identity)?
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .clone();
+        let held = m.committed_membership_config.membership();
+        let voters: BTreeSet<u128> = held.voter_ids().collect();
+        if held.get_joint_config().len() != 1 || !voters.contains(&m.id) {
+            return None;
+        }
+        let others: BTreeSet<u128> = held.non_write_voter_ids().collect();
+        (0..self.nodes).find(|n| {
+            let node: Uuid = self.slots[*n].addr.parse().unwrap();
+            let running = self.replica_on(*n, identity);
+            let id = running.map(|r| r.raft().metrics().borrow_watched().id);
+            !voters.contains(&node.as_u128()) && id.is_some_and(|id| others.contains(&id))
+        })
+    }
+
     /// The directory of Shard `s`'s Replica on Node `n`, its Replication WAL under it as `wal`
     /// and each later Replica generation's root as `gen-<g>`.
     fn shard_dir(&self, n: usize, coll: usize, at: usize, identity: ShardIdentity) -> PathBuf {
@@ -2706,13 +2730,20 @@ impl Sim {
     /// [`PAIR_STALE_AFTER`] past the cut and answered before it ends answers the Shard refused,
     /// left out or flagged, never unflagged ([`judge_searches`]). Those without `allow_stale`,
     /// which wait out the request deadline for a Replica that may answer, send their first then.
+    ///
+    /// The Search-only Replica is the one the Primary Replica's committed Membership holds as the
+    /// step begins, on a Node holding no Data Replica: so the two are less than a majority of the
+    /// Data Replicas, as a drain may have made the Search-only Replica the Catalog placed at the
+    /// create a Data Replica; and no change of the Membership makes them one while they are cut
+    /// off, as it takes a majority of the Data Replicas before and after it.
     fn pair_step(self: &Arc<Self>, i: usize, s: usize, until: Instant) {
         let (coll, epoch, at, identity) = self.shard(s);
         let label = self.label(coll, epoch, at);
-        let (primary, search_only) = (self.primary_within(identity), self.search_only_of(coll, at));
+        let primary = self.primary_within(identity);
+        let search_only = primary.and_then(|(_, p)| self.not_voting_with(identity, p));
         let (Some((term, p)), Some(q)) = (primary, search_only) else {
             self.line(format!(
-                "step {i}: {label}'s Primary Replica {primary:?} or Search-only Replica {search_only:?} unknown: nothing cut"
+                "step {i}: {label}'s Primary Replica {primary:?}, or a Replica its committed Membership holds beside the Data Replicas {search_only:?}, unknown: nothing cut"
             ));
             return;
         };
