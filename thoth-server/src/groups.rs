@@ -2490,7 +2490,7 @@ async fn keep_membership(
         let state = |n: &Uuid| catalog.nodes.get(n).map(|r| r.state);
         let draining = |n: &Uuid| state(n) == Some(NodeState::Draining);
         let active = |n: &Uuid| state(n) == Some(NodeState::Active);
-        let step = membership_step(&m, &c.shards[at], &draining, &active, since);
+        let step = membership_step(&m, &c.shards[at], draining, active, since);
         let (shard, stepped) = (identity.label(), step.is_some());
         let (id, shard_id) = (Uuid::from_u128(identity.collection_id), identity.shard_id);
         let failed = match step {
@@ -2545,7 +2545,7 @@ async fn keep_membership(
                 let confirmed = leading(&r, identity, Uuid::from_u128(m.id)).await.is_ok();
                 drop(r);
                 let fresh = metrics.borrow_watched().clone();
-                let again = |m: &_| membership_step(m, &c.shards[at], &draining, &active, since);
+                let again = |m: &_| membership_step(m, &c.shards[at], draining, active, since);
                 let step = Step::Replace(node, supersedes);
                 let change = Change::ReplaceDataReplica {
                     id,
@@ -3423,12 +3423,12 @@ mod tests {
         let before = metrics(&[1, 2, 3], &[], (3, 3), &[]);
         assert_eq!(look(&before), Some(replace()));
         let after = metrics(&[1, 2, 4], &[], (5, 5), &[]);
-        assert_eq!(confirmed_step(replace(), true, &after, &look), None);
-        assert_eq!(confirmed_step(replace(), false, &before, &look), None);
+        assert_eq!(confirmed_step(replace(), true, &after, look), None);
+        assert_eq!(confirmed_step(replace(), false, &before, look), None);
         let mut deposed = before.clone();
         deposed.current_leader = Some(2);
-        assert_eq!(confirmed_step(replace(), true, &deposed, &look), None);
-        let out = confirmed_step(replace(), true, &before, &look);
+        assert_eq!(confirmed_step(replace(), true, &deposed, look), None);
+        let out = confirmed_step(replace(), true, &before, look);
         assert_eq!(out, Some(replace()));
     }
 
