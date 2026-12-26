@@ -1862,7 +1862,9 @@ fn searches_waiting_on_a_shard_that_lost_its_majority_leave_the_search_cap_to_th
 /// thoth-ng-5eyq.26.2: the searches waiting at once for a Replica of a Shard whose majority is
 /// lost are capped apart from the search cap, `max_searches_waiting`: twice the cap's searches by
 /// the default policy, sent one after the other, the cap's wait out the failover's wait and are
-/// answered 503, the others are refused 429 at once. It fails without the cap, every one waiting.
+/// answered 503, the others are refused 429 at once; then as many again all wait, their places
+/// given back. It fails without the cap, every one waiting, and with a place never given back,
+/// the last refused 429.
 #[test]
 fn searches_waiting_on_a_shard_that_lost_its_majority_are_capped_apart() {
     const WAITING: u32 = 2;
@@ -1884,33 +1886,40 @@ fn searches_waiting_on_a_shard_that_lost_its_majority_are_capped_apart() {
         .build()
         .unwrap();
     let path = format!("{COLLECTIONS}/fresh/search");
-    let sent: Vec<_> = (0..2 * WAITING)
-        .map(|_| {
-            let (api, path) = (nodes[0].api.clone(), path.clone());
-            let task = rt.spawn(async move {
-                let sent = Instant::now();
-                let (status, found) = call(&api, "POST", &path, &query().to_string()).await;
-                (status, found, sent.elapsed())
-            });
-            std::thread::sleep(Duration::from_millis(100));
-            task
-        })
-        .collect();
-    let (mut waited, mut refused) = (0, 0);
-    for task in sent {
-        let (status, found, took) = rt.block_on(task).unwrap();
-        let code = &found["error"]["code"];
-        match status {
-            StatusCode::SERVICE_UNAVAILABLE if code == "shard_unavailable" && took >= wait => {
-                waited += 1
+    // `n` searches sent 100 ms apart: how many waited and were answered 503, and how many were
+    // refused 429 at once.
+    let send = |n: u32| {
+        let sent: Vec<_> = (0..n)
+            .map(|_| {
+                let (api, path) = (nodes[0].api.clone(), path.clone());
+                let task = rt.spawn(async move {
+                    let sent = Instant::now();
+                    let (status, found) = call(&api, "POST", &path, &query().to_string()).await;
+                    (status, found, sent.elapsed())
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                task
+            })
+            .collect();
+        let (mut waited, mut refused) = (0, 0);
+        for task in sent {
+            let (status, found, took) = rt.block_on(task).unwrap();
+            let code = &found["error"]["code"];
+            match status {
+                StatusCode::SERVICE_UNAVAILABLE if code == "shard_unavailable" && took >= wait => {
+                    waited += 1
+                }
+                StatusCode::TOO_MANY_REQUESTS if code == "overloaded" && took < wait / 2 => {
+                    refused += 1
+                }
+                status => panic!("{status} after {took:?}, the wait {wait:?}: {found}"),
             }
-            StatusCode::TOO_MANY_REQUESTS if code == "overloaded" && took < wait / 2 => {
-                refused += 1
-            }
-            status => panic!("{status} after {took:?}, the wait {wait:?}: {found}"),
         }
-    }
-    assert_eq!((waited, refused), (WAITING, WAITING));
+        (waited, refused)
+    };
+    assert_eq!(send(2 * WAITING), (WAITING, WAITING));
+    // Each place given back as its search is answered: as many wait again.
+    assert_eq!(send(WAITING), (WAITING, 0), "a place not given back");
 }
 
 /// thoth-ng-5eyq.56: by the default policy, and with `allow_partial`, a search none of whose

@@ -554,7 +554,7 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// A place among the searches waiting for a Replica, given back when dropped.
+/// A place of `max_searches_waiting`, given back when dropped, as the search is answered.
 struct Waiting<'a>(&'a AtomicUsize);
 
 impl Drop for Waiting<'_> {
@@ -591,8 +591,8 @@ impl Coordinator {
         }
     }
 
-    /// A place among the searches waiting between rounds for a replicated Shard's Replica to
-    /// answer them, while fewer than `max_searches_waiting` are held, else refused at once.
+    /// A place of `max_searches_waiting`, held by a search from its first pause for a replicated
+    /// Shard's Replica until it is answered: refused at once while that many are held.
     fn waiting_slot(&self) -> Result<Waiting<'_>, ApiError> {
         let (cap, held) = (self.server.max_searches_waiting, &self.searches_waiting);
         let take = |n: usize| (n < cap as usize).then_some(n + 1);
@@ -638,10 +638,11 @@ impl Coordinator {
     /// most nine tenths of the request deadline, then answering the last refusal; with
     /// `allow_partial`, a Shard none of whose Replicas answers is left out instead, while another
     /// Shard may still answer. Asleep in a pause, a search holds no place in the search cap
-    /// (thoth-ng-5eyq.56); `max_searches_waiting` wait so at once at most, one more refused 429
-    /// at its first pause (thoth-ng-5eyq.26.2). With `allow_stale`, a Shard every Replica of which refused lately is
-    /// asked again at once, of each Replica in turn as a search routes to it, stale: one that may
-    /// answer fresh still does, unflagged, another answers through its own view, flagged
+    /// (thoth-ng-5eyq.56); it holds one of `max_searches_waiting` from its first pause until it
+    /// is answered, refused 429 at that pause if none is free (thoth-ng-5eyq.26.2). With
+    /// `allow_stale`, a Shard every Replica of which refused lately is asked again at once, of
+    /// each Replica in turn as a search routes to it, stale: one that may answer fresh still
+    /// does, unflagged, another answers through its own view, flagged
     /// `failover` (INVARIANTS.md RS10), and once every one refused even so, the search goes on as
     /// without it. Refused on a stale route, the search runs again, whole, routed from the Catalog
     /// [`Coordinator::route_again`] gives, so it waits out a Node one Catalog change behind, as
@@ -650,9 +651,9 @@ impl Coordinator {
     /// request deadline, or the search answers 503 ([`answered_by`]). With `allow_partial`, the
     /// clauses round's calls are answered by half the request deadline, and once a Replica is
     /// passed over the round runs again within half the time then left, so the rounds after have
-    /// time; a Shard without a Replication group the clauses round does not reach, or whose Node has not answered
-    /// it by its bound, is left out instead, and so is one lost at a later round, the search run
-    /// again without it; the answer says so.
+    /// time; a Shard without a Replication group the clauses round does not reach, or whose Node
+    /// has not answered it by its bound, is left out instead, and so is one lost at a later
+    /// round, the search run again without it; the answer says so.
     pub async fn search(
         &self,
         (tenant, collection): (&str, &str),
@@ -823,11 +824,13 @@ impl Coordinator {
                             // none is free, or at the bound as past it (thoth-ng-5eyq.56:
                             // before, at 10 searches a second each holding one for 27 s, every
                             // search was refused 429, those allowing stale results and those of
-                            // other Collections among them). The searches waiting so are capped
-                            // apart, `max_searches_waiting`, each from its first pause to its
-                            // end, refused 429 past it: before, only the rate they came at times
-                            // the wait bounded them. A round run again holds its place as any
-                            // round does, one on a hung Node until that round's bound.
+                            // other Collections among them). Apart from that cap, a place of
+                            // `max_searches_waiting` is held from its first pause until it is
+                            // answered, the rounds it runs again included, and one past it is
+                            // refused 429: before, only the rate they came at times the wait
+                            // bounded the searches waiting so. A round run again holds its place
+                            // in the search cap as any round does, one on a hung Node until that
+                            // round's bound.
                             if waiting.is_none() {
                                 waiting = Some(self.waiting_slot()?);
                             }

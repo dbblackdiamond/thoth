@@ -273,7 +273,7 @@ pub enum ApiError {
     /// A search reads a definition some Shard is still building.
     #[error("{0}")]
     IndexNotReady(String),
-    #[error("too many searches in flight")]
+    #[error("too many searches in flight, or waiting for a Replica to answer")]
     TooManySearches,
     #[error("a Shard is not open or has failed")]
     ShardUnavailable,
@@ -470,8 +470,8 @@ pub struct Coordinator {
     searches: AtomicUsize,
     /// Told each time a place in the search cap is given back, for a round waiting for one.
     search_freed: tokio::sync::Notify,
-    /// The searches waiting between rounds for a replicated Shard's Replica to answer them,
-    /// capped at `max_searches_waiting` ([`Coordinator::search`]).
+    /// The searches that paused for a replicated Shard's Replica to answer them and are not
+    /// answered yet, capped at `max_searches_waiting` ([`Coordinator::search`]).
     searches_waiting: AtomicUsize,
     /// `searches_per_search_turn` x the Engine's search turns: the default search cap's
     /// places for each Node of the cluster.
