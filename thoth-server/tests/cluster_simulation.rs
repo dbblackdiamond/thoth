@@ -183,7 +183,9 @@ const INSTALL_WITHIN: Duration = Duration::from_secs(60);
 /// Catalog, within this long, or it is a violation ([`Step::Drain`]); the plan keeps each
 /// Collection standing, no Replica kept away and no other drain for [`DRAIN_HOLD`] (the step
 /// holds the recreates all the same), while Nodes go down and the network is cut meanwhile.
-const DRAIN_WITHIN: Duration = Duration::from_secs(120);
+/// Long enough for elections, Shard snapshot installs and up to two Nodes down within one drain
+/// on a loaded machine (seed 6 took 117 s): the run checks that a drain ends, not how fast.
+const DRAIN_WITHIN: Duration = Duration::from_secs(240);
 const DRAIN_HOLD: Duration = Duration::from_secs(30);
 /// A Replica put behind the purge that has not caught up this long after it was brought back,
 /// other steps under way all along, is logged, not a violation (one that never catches up fails
