@@ -386,10 +386,14 @@ impl Coordinator {
 }
 
 /// The ids of the Replicas Shard `s`'s group keeps once this Node's, on `here`, is out: its Data
-/// Replicas, the Node replacing one, and the Search-only Replicas the Catalog places on other
-/// Nodes.
+/// Replicas, the Node replacing one but this one, and the Search-only Replicas the Catalog
+/// places on other Nodes. This Node's own id is never kept: a Node replacing a Data Replica that
+/// holds state of the Shard reclaims it only once the Membership holds no Replica under its id,
+/// so never a Data Replica's, which a recovery of the Catalog losing the change that placed it
+/// leaves listed as replacing, unplaced.
 fn kept(s: &ShardRange, here: Uuid) -> BTreeSet<u128> {
-    let data = s.data_replicas.iter().chain(s.replacements.values());
+    let replacing = s.replacements.values().filter(|y| **y != here);
+    let data = s.data_replicas.iter().chain(replacing);
     let search_only = (s.search_only_replicas.iter()).filter(|(n, _)| **n != here);
     let search_only = search_only.map(|(_, r)| r.as_u128());
     data.map(Uuid::as_u128).chain(search_only).collect()
@@ -398,4 +402,33 @@ fn kept(s: &ShardRange, here: Uuid) -> BTreeSet<u128> {
 /// Whether Node `here` replaces a Data Replica of Shard `s` ([`ShardRange::replacements`]).
 fn replacing(s: &ShardRange, here: Uuid) -> bool {
     s.replacements.values().any(|y| *y == here)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// thoth-ng-5eyq.26.7: a Node replacing a Data Replica never counts its own id as kept, so
+    /// the state it reclaims is never a Data Replica's in the Membership under that id; another
+    /// Node's reclaim keeps it, as its Replica joins the group.
+    #[test]
+    fn a_node_replacing_a_data_replica_keeps_no_replica_under_its_own_id() {
+        let n = Uuid::from_u128;
+        let s = ShardRange {
+            shard_id: 1,
+            hash_start: 0,
+            hash_end: u64::MAX,
+            placement: BTreeSet::from([n(1), n(2), n(3)]),
+            primary_replica: None,
+            primary_term: 0,
+            in_sync: BTreeSet::new(),
+            moving: None,
+            reset: None,
+            data_replicas: BTreeSet::from([n(1), n(2), n(3)]),
+            search_only_replicas: BTreeMap::new(),
+            replacements: BTreeMap::from([(n(3), n(4))]),
+        };
+        assert_eq!(kept(&s, n(4)), BTreeSet::from([1, 2, 3]));
+        assert_eq!(kept(&s, n(5)), BTreeSet::from([1, 2, 3, 4]));
+    }
 }

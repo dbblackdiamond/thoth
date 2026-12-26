@@ -454,8 +454,10 @@ pub enum Change {
     /// in place of `node` by one change of its group's Membership, and the change committed:
     /// `by` is one of the Shard's Data Replicas in place of `node`, which leaves the Placement,
     /// its Node reclaiming its state once the committed Membership no longer holds it either.
-    /// Refused below [`Level::REPLICATION`], and unless the Shard lists `by`, placed, as
-    /// replacing `node`.
+    /// `by` is placed, if it was not: a Primary Replica adds only a Node placed, but a recovery of
+    /// the Catalog may lose the change that placed it, and the group's committed Membership is
+    /// what the Catalog follows. Refused below [`Level::REPLICATION`], and unless the Shard lists
+    /// `by` as replacing `node`.
     DataReplicaReplaced {
         id: Uuid,
         shard: u32,
@@ -1475,15 +1477,16 @@ impl Catalog {
                 }
                 let c = self.find(id, CollectionState::Active)?;
                 let s = shard_of(c, shard)?;
-                if s.replacements.get(&node) != Some(&by) || !s.placement.contains(&by) {
+                if s.replacements.get(&node) != Some(&by) {
                     return Err(format!(
-                        "Shard {shard} of {id} lists no Node {by}, placed, replacing its Data Replica on {node}"
+                        "Shard {shard} of {id} lists no Node {by} replacing its Data Replica on {node}"
                     ));
                 }
                 s.replacements.remove(&node);
                 s.data_replicas.remove(&node);
                 s.data_replicas.insert(by);
                 s.placement.remove(&node);
+                s.placement.insert(by);
                 c.version = version;
             }
         }
@@ -4009,7 +4012,7 @@ mod tests {
             replace(n(1)),
             drain(n(2)),
             replace(n(2)),
-            replaced(n(1), n(5)),
+            replaced(n(1), n(4)),
             empty(n(4)),
             empty(n(5)),
             empty(n(5)),
@@ -4124,6 +4127,41 @@ mod tests {
         let s = &catalog.collections[0].shards[0];
         assert_eq!(s.replacements, BTreeMap::from([(n(1), n(6))]));
         assert_eq!(s.placement, BTreeSet::from([n(1), n(2), n(3)]));
+    }
+
+    /// thoth-ng-5eyq.26.7: the report of a replacement its group made is recorded even when the
+    /// Node replacing is not placed, as after a recovery of the Catalog lost the change placing
+    /// it, and places it: the Catalog follows the group's committed Membership.
+    #[test]
+    fn a_replacement_reported_before_its_node_is_placed_is_recorded_and_places_it() {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(5);
+        let id = catalog.collections[0].id;
+        let drain = Change::Drain {
+            node: n(1),
+            draining: true,
+        };
+        catalog.apply(drain).unwrap();
+        let replace = Change::ReplaceDataReplica {
+            id,
+            shard: 1,
+            node: n(1),
+            supersedes: None,
+        };
+        catalog.apply(replace).unwrap();
+        assert!(!catalog.collections[0].shards[0].placement.contains(&n(5)));
+        let replaced = Change::DataReplicaReplaced {
+            id,
+            shard: 1,
+            node: n(1),
+            by: n(5),
+        };
+        catalog.apply(replaced).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.replacements.is_empty());
+        assert_eq!(s.data_replicas, BTreeSet::from([n(2), n(3), n(5)]));
+        assert_eq!(s.placement, BTreeSet::from([n(2), n(3), n(4), n(5)]));
+        assert_eq!(catalog.removable(n(1)), Ok(()));
     }
 
     /// thoth-ng-5eyq.26.7: a proposal to replace a Data Replica names the Node it read as
