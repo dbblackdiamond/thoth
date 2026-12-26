@@ -1011,7 +1011,7 @@ components:
             within the Freshness bound. Its Replica's `confirmation_age_ms` is the age of the
             youngest Confirmation its view covers, however old, so the Shard's part holds every
             write its Primary Replica had committed that long ago; null when the view covers
-            none of those the Replica holds (its last 64): none since its start or since its
+            none of those the Replica holds (up to 64, spaced by age): none since its start or since its
             Replica generation was installed, or a view behind all of them. `applied_seq`,
             `indexed_seq` and `visibility_seq` are the Seqs the Replica applied, its Segments
             index and its Visibility generation excludes the kills of: the writes through the

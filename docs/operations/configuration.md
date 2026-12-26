@@ -550,10 +550,14 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
 | `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
-| `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more search sent to this Node is refused at once with 429 `overloaded`. A round another Node sends is never refused for want of a place: it takes one while under twice the cap, and otherwise waits for one, up to `request_deadline`. A search waiting between its rounds for a replicated Shard's Replica to answer it, whatever they refused for, holds no place while it waits, and takes one again for each round it runs again, refused 429 then if none is free, or answered 503 as past its wait if that wait is over; so a long wait against a small cap can still refuse some searches 429. `0` is `searches_per_search_turn` x the Engine's searching cores x the Nodes in the cluster, as this Node's Catalog lists them (1 on a single Server); it follows the cluster as Nodes join and leave. Reported as `thoth_api_max_searches_in_flight`. |
+| `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more search sent to this Node is refused at once with 429 `overloaded`. A round another Node sends is never refused for want of a place: it takes one while under twice the cap, and otherwise waits for one, up to `request_deadline`. A search waiting between its rounds for a replicated Shard's Replica to answer it, whatever they refused for, holds no place while it waits, and takes one again for each round it runs again, refused 429 then if none is free, or answered 503 as past its wait if that wait is over; so a long wait against a small cap can still refuse some searches 429; how many wait at once is `max_searches_waiting`'s. `0` is `searches_per_search_turn` x the Engine's searching cores x the Nodes in the cluster, as this Node's Catalog lists them (1 on a single Server); it follows the cluster as Nodes join and leave. Reported as `thoth_api_max_searches_in_flight`. |
 | `searches_per_search_turn` | `4` | Places in the default search cap per Engine search turn (`cpu.max_searching_cores`) and per Node. Read only when `max_searches_in_flight` is `0`. |
+| `max_searches_waiting` | `1024` | Searches this Node coordinates that may wait at once between their rounds for a replicated Shard's Replica to answer them, as while the Shard fails over (the wait `replication_heartbeat` describes, 12 s at the defaults). Asleep, they hold no place in `max_searches_in_flight`, but each holds its request in memory. A search takes its place at its first pause and keeps it until it is answered; one more search that would wait is refused at once with 429 `overloaded` and `Retry-After`. `0` refuses every search that would wait. Collections of one copy never wait so. |
 | `move_stall_timeout` | `10m` | A Move whose destination reads nothing from its source, takes no step and does not wait, caught up, until it can lead for this long is cancelled by the Leader (`docs/design/clustering-design.md` section 8). Its time does not run for a Move at its catch-up while the source is down or out of the cluster: the destination's copy may be the Shard's only one (section 13.3 there). It must outlast the source's export of the largest Shard, which reads every file before the first is copied. |
 | `move_bytes_per_second` | `64Mi` | The bytes a Move's destination reads from its source each second, its copy's and its catch-up's alike, so that the source's searches and writes keep near their usual latency while a Shard moves (`docs/design/clustering-design.md` section 8). `0` reads as fast as both Nodes go. A catch-up whose source is written faster than this goes on unpaced, so the pace never keeps a Move from catching up. Each Move has its own: Moves from one source add up. |
+| `search_freshness_bound` | `30s` | A Replica of a replicated Shard (`data_replicas` above 1) answers a search that does not ask `allow_stale` only under a Confirmation it asked its Primary Replica for no longer ago than this, less `search_clock_margin`, on its own clock, and that its Segments and Visibility generation cover (`docs/design/replication-wal-design.md` section 6). So an unflagged answer misses no write acknowledged more than this before the search was sent. A Replica past it refuses the search and another is asked; once none may answer, the request's policy decides: wait, leave the Shard out (`allow_partial`) or answer it stale, flagged `failover` (`allow_stale`). Not `search.freshness_target`, which bounds a Replica's Indexing lag. |
+| `search_probe_interval` | `1s` | How often each Replica of a replicated Shard asks its Primary Replica for a Confirmation (a probe): every Replica, searched lately or not, each Shard on its own, as a Replica not probed holds no Confirmation to answer the next search under. A probe rides the group's next heartbeat. |
+| `search_clock_margin` | `100ms` | Taken off `search_freshness_bound`: how much the clock a Replica ages its Confirmations on may run slow over the bound, as NTP slews it. |
 | `replication_heartbeat` | `1s` | The heartbeat interval of every Shard's Replication group, on a Collection created with `data_replicas` above 1 (`docs/design/replication-wal-design.md` section 11), **for a new cluster only**: the Node that starts a cluster records it in the Catalog, and from then on every Node builds its groups from the Catalog's value, whatever its own file says (a Node whose file disagrees logs it once, as its first group starts); an operator changes it with `PUT /cluster/replication-heartbeat` (below). A Data Replica that hears nothing from its Primary Replica for seven to eight times it (openraft's lease, four times it, then an election timeout of three to four times it) starts an election, so it sets how long writes and gets wait after a Primary Replica's Node is lost; a Primary Replica that hears no majority for twelve times it steps down. A search of a Shard none of whose Replicas answers it, for a lost majority or any other refusal (a Codebook or a Schema not installed yet, a Search-only Replica installing a Shard snapshot, the Nodes holding its Replicas restarting), waits for one that does twice its longest election timeout, heartbeat and probe interval, of this Node's timing and every other's in use (ten times it and two probe intervals, 12 s at the defaults, while every Node runs one value), at most nine tenths of `request_deadline`, then is answered 503, with `Retry-After` only when a Replica last refused it as not eligible, as one not fresh does. The Catalog's own Raft keeps its settings. Collections of one copy have no Replication group and ignore it. |
 
 Constraints:
@@ -573,6 +577,9 @@ Constraints:
   set must hold a key.
 - `raise_cluster_level` must be `auto` or `manual`.
 - `replication_heartbeat` must be 1ms to 60s.
+- `search_probe_interval` must be > 0, and `search_freshness_bound` longer than
+  `search_probe_interval` and `search_clock_margin` together (otherwise a Confirmation expires
+  before the next is asked for).
 
 When to change them:
 
@@ -644,6 +651,29 @@ When to change them:
   (`DELETE /cluster/nodes/{id}`). `GET /cluster/nodes` lists the Catalog's value,
   `replication_heartbeat_ms`, and each Node's timing in use, `heartbeat_in_use`: its
   `heartbeat_ms`, and the `election_ms` its election timeouts are three to four times.
+- **`search_freshness_bound`, `search_probe_interval`, `search_clock_margin`**: measured on one
+  host of 4 Nodes (`docs/performance/replication-measures.md` sections 9 and 10). Under 50
+  writes a second the Confirmation a search was answered under was 3.0 s old p50 and 5.8 s p99:
+  it follows the Visibility lag (2.6 s p50, the same as on a Collection of one copy), not the
+  probe interval, as a probe's Confirmation came 9 ms p50 and 39 ms p99 after its asking. After
+  the Primary Replica's Node was killed it reached 12.6 s p99, and writes failed over in 7.5 s
+  at a 1 s heartbeat, both inside the 30 s bound, so no search was held or flagged. Lower the
+  bound and searches are refused by default, and flagged with `allow_stale`, whenever indexing
+  or a failover falls behind it: keep it well above the p99 Visibility lag and the failover,
+  about 7.5 heartbeats. At a 5 s heartbeat the failover, 37 s, outlasts 30 s: complete searches
+  were held 12 to 14 s and `allow_stale` ones flagged; raise the bound past the failover if you
+  raise the heartbeat. The probe interval trades idle cost for Confirmation age: at 500 Shards a
+  Node, probing every 5 s rather than 1 s saved a Data Replica's Node 3 to 4 points of a core
+  and the host 606 KB/s of loopback, but would add up to 4 s to a Confirmation's age, and 8 s
+  to a search's wait for a failover (20 s rather than 12 s). The clock margin covers a
+  clock slewed at NTP's most, 0.05 %, which loses 15 ms over 30 s: scale it with the bound, and
+  raise it where a clock may run slower.
+- **`max_searches_waiting`**: bounds the memory of searches waiting out a failover. At the
+  default wait (12 s), 1024 lets about 85 searches a second by the default policy wait on Shards
+  none of whose Replicas answers before one is refused; past that clients see 429 rather than a
+  Node's memory growing with their rate. A search allowing stale results waits only once every
+  Replica has refused even a stale answer. Raise it if clients would rather wait out a failover
+  than retry; lower it on a small host.
 - **`request_bytes`**: a request holds its share until it is answered, so while its Batches
   commit its bytes count here and in `memory.ingest_bytes`. Lower it on a small host; raise it
   for many concurrent large batch writes.
