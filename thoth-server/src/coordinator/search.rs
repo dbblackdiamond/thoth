@@ -1893,4 +1893,70 @@ mod tests {
         assert_eq!(stale_of(&catalog, &stale, &[0, 1]), [false, true]);
         assert_eq!(stale_of(&catalog, &stale, &[0]), Vec::<bool>::new());
     }
+
+    /// thoth-ng-5eyq.26.1: a Node's shard service, as the network between Nodes reaches it
+    /// (`ShardService::handler`), answers its Replica's `NotPrimaryReplica` as `Misrouted` below
+    /// the level of the release that adds it, which a Node of an earlier release reads; as it is
+    /// once the level is raised. No cluster holds a replicated Shard below that level, so the
+    /// test makes its one Shard replicated by hand, its Replica starting.
+    #[test]
+    fn the_shard_service_sends_not_primary_replica_as_misrouted_below_the_replication_level() {
+        use crate::host::CollectionHost;
+        use crate::shard_service::{Call, ShardRequest, ShardResponse};
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // A new Server held for an operator's raise: no cluster level.
+        let c = tuned(dir.path(), |c| {
+            c.server.raise_cluster_level = crate::config::RaiseClusterLevel::Manual;
+        });
+        let decl = json!({ "name": "notes", "shards": 1, "fields": {} });
+        c.create("default", from(decl)).unwrap();
+        let catalog = c.catalog();
+        assert_eq!(catalog.level, None);
+        let identity = catalog.collections[0].identity(0);
+        let id = catalog.collections[0].id;
+        {
+            let mut hosts = lock(&c.hosts);
+            let held = hosts.remove(&id).unwrap();
+            let shard = Arc::clone(&held.shards[0].shard);
+            let (fields, codec) = (Arc::clone(&held.fields), Arc::clone(&held.codec));
+            drop(held);
+            let schema = (&[][..], Vec::new(), &[][..]);
+            let host = ShardHost::over(shard, &c.engine_config, (identity, true), schema).unwrap();
+            let shards = vec![Arc::new(host)];
+            let host = CollectionHost {
+                fields,
+                codec,
+                shards,
+            };
+            hosts.insert(id, Arc::new(host));
+        }
+        c.groups.starting(identity);
+        let served = Arc::clone(&c.service).handler();
+        // A Primary term the Catalog does not give it: refused as one of one copy, it goes to
+        // the Replica, which names no Primary Replica yet.
+        let get = ShardRequest::Get {
+            shard: identity,
+            primary_term: 7,
+            pk: b"doc-1".to_vec(),
+        };
+        let mut request = Vec::new();
+        ciborium::into_writer(&Call::ShardOp(&get), &mut request).unwrap();
+        let answer = |request: &[u8]| {
+            let answer = rt.block_on(served(request.to_vec()));
+            ciborium::from_reader::<Result<ShardResponse, ApiError>, _>(&answer[..]).unwrap()
+        };
+        let version = c.catalog().version;
+        assert_eq!(answer(&request), Err(ApiError::Misrouted(version)));
+        rt.block_on(c.raise_level()).unwrap();
+        assert!(c.catalog().at_least(Level::REPLICATION));
+        let refused = answer(&request);
+        assert!(
+            matches!(refused, Err(ApiError::NotPrimaryReplica { shard, .. }) if shard == identity),
+            "{refused:?}"
+        );
+    }
 }

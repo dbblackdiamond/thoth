@@ -1120,6 +1120,13 @@ impl Groups {
         (self.decision())(&|| false).expect("a decision nothing overtakes")
     }
 
+    /// Tests only: this Node's Replica of Shard `identity` is starting, so it names no Primary
+    /// Replica yet ([`Self::replica`]).
+    #[cfg(test)]
+    pub(crate) fn starting(&self, identity: ShardIdentity) {
+        lock(&self.members).insert(identity, Member::Starting(0, Weak::new()));
+    }
+
     /// The configuration every group of this Node runs with, [`beat`] at the timing [`decide`]
     /// gives as the first opens, kept until the Node restarts, as openraft takes it at
     /// `Raft::new`: `None` once `overtaken`, the open's start stopped, deciding nothing then.

@@ -4409,14 +4409,16 @@ fn a_cluster_keeps_its_replication_heartbeat_as_nodes_join_and_an_operator_chang
     }
 }
 
-/// thoth-ng-5eyq.26.1: a cluster below the level of the release that adds replicated Collections
-/// refuses their create, as `level_refused` saying that `POST /cluster/level` lifts it, with
-/// Data Replicas or Search-only Replicas alike, and refuses to set the heartbeat; raised by an
-/// operator, it takes the create, and each Node runs its own heartbeat setting, as the Catalog
-/// records none.
+/// thoth-ng-5eyq.26.1: a cluster held below the level of the release that adds replicated
+/// Collections refuses their create, with Data Replicas or Search-only Replicas alike, as
+/// `level_refused` saying that `POST /cluster/level` lifts it, and refuses to set the heartbeat.
+/// Once an operator raises the level, it takes the create, and each Node's Replica runs that
+/// Node's own heartbeat setting, as the Catalog records none. Below the level no Replication group
+/// runs, since no replicated Collection is created there: a Node reporting no timing then, and
+/// the heartbeat refused while groups run, are states no cluster reaches any more.
 #[test]
-fn a_cluster_below_the_replication_level_refuses_a_replicated_create_and_the_heartbeat_until_raised(
-) {
+fn a_replicated_create_is_refused_until_the_level_is_raised_then_each_node_runs_its_own_heartbeat()
+{
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     // Held below every level, as a cluster upgraded from a release before replicated
