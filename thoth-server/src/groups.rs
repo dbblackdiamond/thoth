@@ -1921,6 +1921,10 @@ impl Groups {
         identity: ShardIdentity,
         replicas: &BTreeSet<Uuid>,
     ) -> Option<Uuid> {
+        // shortcut: once the Primary Replica cut off from its majority steps down, no Replica
+        // knows one to probe, every hint but this Node's own goes stale and a stale round goes to
+        // this Node's Replica first; carry hints by another path if stale searches during a long
+        // lost majority need the most covering Replica (thoth-ng-5eyq.26).
         let (hinted, now) = (self.hints_within(), Instant::now());
         self.hints.read(identity, |hints| {
             let rank = |(node, (taken, ready)): &(&Uuid, &(Instant, Ready))| {
