@@ -1859,6 +1859,60 @@ fn searches_waiting_on_a_shard_that_lost_its_majority_leave_the_search_cap_to_th
     }
 }
 
+/// thoth-ng-5eyq.26.2: the searches waiting at once for a Replica of a Shard whose majority is
+/// lost are capped apart from the search cap, `max_searches_waiting`: twice the cap's searches by
+/// the default policy, sent one after the other, the cap's wait out the failover's wait and are
+/// answered 503, the others are refused 429 at once. It fails without the cap, every one waiting.
+#[test]
+fn searches_waiting_on_a_shard_that_lost_its_majority_are_capped_apart() {
+    const WAITING: u32 = 2;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, configs, identity) = three(&network, &dirs, (BOUND, 20), |_, config| {
+        config.server.max_searches_waiting = WAITING;
+    });
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let server = &configs[0].server;
+    let failover = server.replication_heartbeat * 10 + server.search_probe_interval * 2;
+    let wait = failover.min(server.request_deadline * 9 / 10);
+    let cut = Instant::now();
+    cut_off(&network, &ids, &ids[1..]);
+    std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
+    until_some(|| stale(&round(&network, &nodes[0], identity), "Freshness bound").then_some(()));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let path = format!("{COLLECTIONS}/fresh/search");
+    let sent: Vec<_> = (0..2 * WAITING)
+        .map(|_| {
+            let (api, path) = (nodes[0].api.clone(), path.clone());
+            let task = rt.spawn(async move {
+                let sent = Instant::now();
+                let (status, found) = call(&api, "POST", &path, &query().to_string()).await;
+                (status, found, sent.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            task
+        })
+        .collect();
+    let (mut waited, mut refused) = (0, 0);
+    for task in sent {
+        let (status, found, took) = rt.block_on(task).unwrap();
+        let code = &found["error"]["code"];
+        match status {
+            StatusCode::SERVICE_UNAVAILABLE if code == "shard_unavailable" && took >= wait => {
+                waited += 1
+            }
+            StatusCode::TOO_MANY_REQUESTS if code == "overloaded" && took < wait / 2 => {
+                refused += 1
+            }
+            status => panic!("{status} after {took:?}, the wait {wait:?}: {found}"),
+        }
+    }
+    assert_eq!((waited, refused), (WAITING, WAITING));
+}
+
 /// thoth-ng-5eyq.56: by the default policy, and with `allow_partial`, a search none of whose
 /// Shard's Replicas may answer fresh waits about as long as an ordinary failover takes, then is
 /// answered 503 with `Retry-After`, well before nine tenths of its 30 s deadline: with two of the

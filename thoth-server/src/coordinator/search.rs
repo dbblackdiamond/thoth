@@ -554,6 +554,15 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// A place among the searches waiting for a Replica, given back when dropped.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Coordinator {
     /// A place in this Node's cap of searches in flight, `max_searches_in_flight`, counted in
     /// `thoth_api_searches_in_flight` while held: one per search it coordinates and one per
@@ -580,6 +589,16 @@ impl Coordinator {
             let freed = tokio::time::timeout_at(until, self.search_freed.notified());
             freed.await.map_err(|_| ApiError::TooManySearches)?;
         }
+    }
+
+    /// A place among the searches waiting between rounds for a replicated Shard's Replica to
+    /// answer them, while fewer than `max_searches_waiting` are held, else refused at once.
+    fn waiting_slot(&self) -> Result<Waiting<'_>, ApiError> {
+        let (cap, held) = (self.server.max_searches_waiting, &self.searches_waiting);
+        let take = |n: usize| (n < cap as usize).then_some(n + 1);
+        let taken = held.try_update(Ordering::Relaxed, Ordering::Relaxed, take);
+        taken.map_err(|_| ApiError::TooManySearches)?;
+        Ok(Waiting(held))
     }
 
     /// A place, if fewer than `limit` are held.
@@ -619,7 +638,8 @@ impl Coordinator {
     /// most nine tenths of the request deadline, then answering the last refusal; with
     /// `allow_partial`, a Shard none of whose Replicas answers is left out instead, while another
     /// Shard may still answer. Asleep in a pause, a search holds no place in the search cap
-    /// (thoth-ng-5eyq.56). With `allow_stale`, a Shard every Replica of which refused lately is
+    /// (thoth-ng-5eyq.56); `max_searches_waiting` wait so at once at most, one more refused 429
+    /// at its first pause (thoth-ng-5eyq.26.2). With `allow_stale`, a Shard every Replica of which refused lately is
     /// asked again at once, of each Replica in turn as a search routes to it, stale: one that may
     /// answer fresh still does, unflagged, another answers through its own view, flagged
     /// `failover` (INVARIANTS.md RS10), and once every one refused even so, the search goes on as
@@ -709,6 +729,8 @@ impl Coordinator {
         let failover = failover(&self.groups.config(), reported, probe);
         let bound = start + (deadline * 9 / 10).min(failover);
         let mut pause = Duration::from_millis(10);
+        // Its place among the searches waiting, from its first pause on.
+        let mut waiting = None;
         // The last refusal saying why a Replica is not eligible: the answer once the bound passes.
         let mut ineligible = None;
         let vector = clauses.vector.as_ref().map(|(field, ..)| *field);
@@ -801,14 +823,14 @@ impl Coordinator {
                             // none is free, or at the bound as past it (thoth-ng-5eyq.56:
                             // before, at 10 searches a second each holding one for 27 s, every
                             // search was refused 429, those allowing stale results and those of
-                            // other Collections among them).
-                            // shortcut: the searches asleep so are bounded in number only by
-                            // the rate they come at times the failover's wait, and each still
-                            // takes a place for each round it runs again, so a long loss
-                            // against a small cap can still refuse some of them 429, and a
-                            // round stuck on a hung Node holds its place for that round's whole
-                            // bound; bound them apart if a flood of them against a Shard that
-                            // lost its majority shows in a Node's memory or its 429s
+                            // other Collections among them). The searches waiting so are capped
+                            // apart, `max_searches_waiting`, each from its first pause to its
+                            // end, refused 429 past it: before, only the rate they came at times
+                            // the wait bounded them. A round run again holds its place as any
+                            // round does, one on a hung Node until that round's bound.
+                            if waiting.is_none() {
+                                waiting = Some(self.waiting_slot()?);
+                            }
                             drop(slot);
                             let wake = (now + pause).min(bound);
                             tokio::time::sleep_until(wake.into()).await;

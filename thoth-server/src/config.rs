@@ -27,6 +27,7 @@
 //!   max_pending_delete_jobs: 8
 //!   max_searches_in_flight: 0     # searches_per_search_turn x search turns x Nodes
 //!   searches_per_search_turn: 4
+//!   max_searches_waiting: 1024    # asleep waiting for a replicated Shard's Replica to answer
 //!   move_stall_timeout: 10m
 //!   move_bytes_per_second: 64Mi  # 0: unpaced
 //!   search_freshness_bound: 30s   # a replicated Shard's Replica answers a search only under a
@@ -115,6 +116,11 @@ pub struct ServerConfig {
     /// The places in the default search cap for each Engine search turn of each Node: read
     /// only when `max_searches_in_flight` is zero. At least 1.
     pub searches_per_search_turn: u32,
+    /// Searches this Node coordinates that may wait at once, between their rounds, for a
+    /// replicated Shard's Replica to answer them, as while the Shard fails over: asleep, they hold
+    /// no place in `max_searches_in_flight`, but each holds its request and its clauses. One more
+    /// that would wait is refused with 429; zero refuses each at once.
+    pub max_searches_waiting: u32,
     /// A Move whose destination copies no file and records no step for this long is abandoned
     /// by a Catalog change the Leader proposes (clustering design section 8).
     #[serde(with = "humantime_serde")]
@@ -232,6 +238,7 @@ impl Default for ServerConfig {
             max_pending_delete_jobs: 8,
             max_searches_in_flight: 0,
             searches_per_search_turn: 4,
+            max_searches_waiting: 1024,
             move_stall_timeout: Duration::from_secs(600),
             move_bytes_per_second: 64 << 20,
             // shortcut: provisional default, the Engine's own freshness target
