@@ -17,8 +17,12 @@
 //! - Between apply steps, once its last job record is applied, it resolves a pending job: the
 //!   filter indexes answer for the Segments up to the job's snapshot cut S, and every Put's
 //!   payload above them (a lagging Deriver, or no filter index at all), so indexing never
-//!   stalls a job. It keeps each match at or below S that is not dead now (ADR-0006) and
-//!   appends the next `DeleteDocKeys` chunk, or its last one with `DeleteJobDone` in one Batch.
+//!   stalls a job. A Revision in the Segments live at S and killed after it is matched on its
+//!   Put instead (the `vis` keyspace lists it): it is excluded, so a merge or a Projection
+//!   compaction may have dropped its row, and compaction keeps the Put while the job is
+//!   pending, unless its key was deleted by id since (thoth-ng-5eyq.91). It keeps each match
+//!   at or below S that is not dead now (ADR-0006) and appends the next `DeleteDocKeys` chunk,
+//!   or its last one with `DeleteJobDone` in one Batch.
 //!   Each chunk counts the keys the job deletes: the Revisions live at S (the `vis` keyspace
 //!   names it now, or holds it as killed after S) that no earlier job deleted.
 //!   Dropping the Shard interrupts a resolve before it appends anything; the reopened Shard
@@ -49,7 +53,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use thoth_format::{
-    DeleteByFilter, DeleteDocKeys, DeleteJobDone, DocKey, FileHeader, LogRecord, RecordBody,
+    DeleteByFilter, DeleteDocKeys, DeleteJobDone, DocKey, FileHeader, LogRecord, Put, RecordBody,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -203,6 +207,28 @@ fn cut_kill(shared: &Shared, put_seq: u64) -> Result<Option<u64>, LogError> {
             path: shared.paths.root.clone(),
             reason: "visibility directory cut kill is not 8 bytes".into(),
         })
+}
+
+/// The `CUT_KILL` entries of the Revisions put in `[first, last]`, in put_seq order, as
+/// `(put_seq, kill_seq)`.
+fn cut_kills_in(
+    shared: &Shared,
+    first: u64,
+    last: u64,
+) -> impl Iterator<Item = Result<(u64, u64), LogError>> + '_ {
+    let range = cut_kill_key(first.min(last + 1))..cut_kill_key(last + 1);
+    shared.vis.range(range).map(|kv| {
+        let (k, v) = kv.into_inner()?;
+        let put_seq = k.get(1..).and_then(|b| b.try_into().ok());
+        let kill = <[u8; 8]>::try_from(&v[..]).ok();
+        let entry = put_seq.zip(kill);
+        entry
+            .map(|(p, k)| (u64::from_be_bytes(p), u64::from_le_bytes(k)))
+            .ok_or_else(|| LogError::Inconsistent {
+                path: shared.paths.root.clone(),
+                reason: "visibility directory cut kill is not 8 bytes under a 9-byte key".into(),
+            })
+    })
 }
 
 /// The lowest pending cut: no `CUT_KILL` killed at or before it counts for any pending job.
@@ -1259,6 +1285,43 @@ impl VisibilityWorker {
             if drained && indexed_to < cut && self.keeps_waiting(shared, job.job_id, indexed_to) {
                 return Ok((None, VisibilityStep::Waiting { job_id: job.job_id }));
             }
+            // The Revisions live at the cut and killed after it, matching on their Puts: they
+            // are excluded, so a merge or a Projection compaction may have dropped their rows
+            // and the indexes miss them (thoth-ng-5eyq.89). Merged with the indexes' matches
+            // in put_seq order, one held at a time; one the indexes found too counts once.
+            let origin_shard_id = self.header.origin_shard_id;
+            let mut entries = cut_kills_in(shared, after + 1, indexed_to);
+            let mut killed = || -> Result<Option<(DocKey, Vec<u8>)>, VisibilityError> {
+                for entry in entries.by_ref() {
+                    let (put_seq, kill) = entry?;
+                    if kill <= cut {
+                        continue;
+                    }
+                    if stopped() {
+                        return Err(VisibilityError::Interrupted);
+                    }
+                    let key = DocKey {
+                        origin_shard_id,
+                        put_seq,
+                    };
+                    // shortcut: a Revision whose key was deleted by id after the cut has lost
+                    // its Put to compaction, and its match is unknown; thoth-ng-5eyq.91.
+                    let Some(r) = shared.read_put_in(m, key)? else {
+                        continue;
+                    };
+                    let put = Put {
+                        pk: r.pk,
+                        vectors: Vec::new(),
+                        payload_encoding: r.payload_encoding,
+                        payload: r.payload,
+                    };
+                    if put_matches(&filter, &put) {
+                        return Ok(Some((key, put.pk)));
+                    }
+                }
+                Ok(None)
+            };
+            let mut next_killed = killed()?;
             // shortcut: each chunk evaluates the filter on every Segment again; resuming
             // within the matches is thoth-ng-ds2.36.
             'segments: for s in searcher.segment_matches(m, &filter)? {
@@ -1276,6 +1339,15 @@ impl VisibilityWorker {
                     if stopped() {
                         return Err(VisibilityError::Interrupted);
                     }
+                    while let Some(k) = next_killed.take_if(|k| k.0.put_seq <= key.put_seq) {
+                        if k.0 != key {
+                            keys.push(k);
+                            if keys.len() == limit {
+                                break 'segments;
+                            }
+                        }
+                        next_killed = killed()?;
+                    }
                     // Its pk lets the writer retire it (ds2.39); a Put compaction dropped is
                     // dead already, and has nothing to retire.
                     let pk = shared
@@ -1287,6 +1359,11 @@ impl VisibilityWorker {
                         break 'segments;
                     }
                 }
+            }
+            while keys.len() < limit {
+                let Some(k) = next_killed.take() else { break };
+                keys.push(k);
+                next_killed = killed()?;
             }
         }
         let uncovered = indexed_to < cut;

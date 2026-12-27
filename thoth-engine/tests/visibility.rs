@@ -3048,6 +3048,73 @@ fn overlapping_jobs_count_the_same_whichever_vis_apply_is_lost() {
     }
 }
 
+/// A job of red on a one-copy Shard over pk-a (`a_at_cut` at the cut) and pk-b (red), indexed;
+/// pk-a put red again after the cut, applied in the step that takes in the job, then indexed,
+/// merged with the first Segment if `merge`. Its count, and the Revisions merges dropped.
+fn one_copy_count_after_a_put_over(merge: bool, a_at_cut: &str) -> (Option<u64>, u64) {
+    let mut c = config();
+    // One apply step takes in the job and the put after its cut, before the job resolves.
+    c.visibility.step_records = 1000;
+    if merge {
+        c.segments.merge_fan_in = 2;
+    }
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    let index = || {
+        seal_now(&t.h, &t.shard);
+        let mut d = deriver_for(&t.h, &t.shard, &t.searcher);
+        let mut dropped = 0;
+        loop {
+            match d.step().unwrap() {
+                thoth_engine::derived::Step::Idle => return dropped,
+                thoth_engine::derived::Step::Merged { dropped: n, .. } => dropped += n,
+                _ => {}
+            }
+        }
+    };
+    append(
+        &t.shard,
+        "a",
+        vec![doc("pk-a", a_at_cut), doc("pk-b", "red")],
+    )
+    .unwrap();
+    index();
+    t.submit(7, &red());
+    append(&t.shard, "b", vec![doc("pk-a", "red")]).unwrap();
+    let mut w = t.worker();
+    assert!(matches!(
+        w.step(&t.shard).unwrap(),
+        VisibilityStep::Applied { .. }
+    ));
+    let dropped = index();
+    assert_eq!(
+        t.shard.pin().manifest().segments.len(),
+        if merge { 1 } else { 2 }
+    );
+    t.finish(&mut w);
+    let job = t.shard.pin().manifest().visibility.delete_job(7).unwrap();
+    assert_eq!(job.state, DeleteJobState::Completed);
+    (job.resolved, dropped)
+}
+
+/// thoth-ng-5eyq.89: pk-a's red Revision, live at the cut and put over after it, which a merge
+/// dropped from the Segments once they covered the put, still counts; left in the Segments, it
+/// counts once, though the indexes and the `vis` keyspace both list it.
+#[test]
+fn a_one_copy_shards_job_counts_a_revision_killed_after_its_cut_once_merged_away_or_not() {
+    assert_eq!(one_copy_count_after_a_put_over(true, "red"), (Some(2), 1));
+    assert_eq!(one_copy_count_after_a_put_over(false, "red"), (Some(2), 0));
+}
+
+/// thoth-ng-5eyq.89: pk-a blue at the cut and put red after it: its blue Revision, merged away,
+/// is matched on its Put and not counted.
+#[test]
+fn a_job_does_not_count_a_merged_away_revision_killed_after_its_cut_that_did_not_match() {
+    assert_eq!(one_copy_count_after_a_put_over(true, "blue"), (Some(1), 1));
+}
+
 // A Shard with a Replication group (INVARIANTS.md RS11): its Replicas append no job record; its
 // Primary Replica proposes each Batch `next_job_batch` gives to the group, and every Replica
 // applies the committed ones (`apply_committed`).
@@ -3062,7 +3129,11 @@ struct Group {
 
 impl Group {
     fn new() -> Self {
-        let h = harness_with(config());
+        Self::with(config())
+    }
+
+    fn with(config: EngineConfig) -> Self {
+        let h = harness_with(config);
         let directories = h.root.join("derived").join("directories");
         let engine = thoth_engine::log::Engine::open(&directories, h.config.clone()).unwrap();
         let fs: Arc<dyn thoth_engine::fs::Fs> = Arc::new(thoth_engine::fs::RealFs);
@@ -3207,4 +3278,41 @@ fn a_replicated_shards_job_resolves_through_its_group_alike_and_holds_back_until
     assert_eq!(g.shard.committed_seq(), before);
     run(&mut own, &g.shard);
     assert_eq!(jobs.next_job_batch(&g.shard, 0, &|| false).unwrap(), None);
+}
+
+/// thoth-ng-5eyq.89: on a Shard with a Replication group, pk-a's red Revision, live at the cut
+/// and put over after it, which a merge dropped from the Segments once they covered the put,
+/// still counts in the chunks its Primary Replica proposes.
+#[test]
+fn a_replicated_shards_job_counts_a_revision_killed_after_its_cut_that_a_merge_dropped() {
+    let mut config = config();
+    config.segments.merge_fan_in = 2;
+    config.validate().unwrap();
+    let g = Group::with(config);
+    let s = Arc::new(searcher(&g._h, &g.shard));
+    let index = || {
+        seal_now(&g._h, &g.shard);
+        derive_all(&mut deriver_for(&g._h, &g.shard, &s), &g.shard)
+    };
+    g.write("a", vec![doc("pk-a", "red"), doc("pk-b", "red")]);
+    index();
+    g.submit(7);
+    g.write("b", vec![doc("pk-a", "red")]);
+    let merged = index()
+        .into_iter()
+        .any(|s| matches!(s, thoth_engine::derived::Step::Merged { dropped: 1, .. }));
+    assert!(merged, "the merge dropped pk-a's Revision live at the cut");
+    let mut own = VisibilityWorker::new(&g.shard, None, g.config.clone()).unwrap();
+    run(&mut own, &g.shard);
+    let mut jobs = VisibilityWorker::new(&g.shard, Some(Arc::clone(&s)), g.config.clone()).unwrap();
+    let mut consumed = 0;
+    while let Some((name, records)) = jobs.next_job_batch(&g.shard, consumed, &|| false).unwrap() {
+        consumed = g.engine(&name, records).unwrap();
+        run(&mut own, &g.shard);
+    }
+    let job = g.job(7).unwrap();
+    assert_eq!(
+        (job.state, job.resolved),
+        (DeleteJobState::Completed, Some(2))
+    );
 }
