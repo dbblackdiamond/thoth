@@ -1593,6 +1593,13 @@ impl Coordinator {
     fn failed(&self, c: &Collection, at: usize, e: ApiError) -> ApiError {
         if let ApiError::ShardFailed(cause) = &e {
             let shard = c.shards[at].shard_id;
+            // Its Replica here halted (INVARIANTS.md RS2): a call failing on its Engine since,
+            // whose writer a panic applying an entry failed for good, finds the halt, not a disk.
+            // Unavailable here, as `groups::stopped` answers: no Node stops for one Shard.
+            if let Some(halted) = self.groups.halted(c.identity(at)) {
+                tracing::error!(collection = %c.name, collection_id = %c.id, shard, cause, halted, "a call failed on a halted Replica: its Shard is unavailable here, and the Server serves on");
+                return ApiError::ShardUnavailable;
+            }
             tracing::error!(collection = %c.name, collection_id = %c.id, shard, cause, "the Shard failed: the Server stops");
             let mut not_open = lock(&self.not_open);
             if !(not_open.iter()).any(|n| n.collection_id == c.id && n.shard == shard) {

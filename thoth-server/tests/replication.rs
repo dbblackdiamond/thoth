@@ -2566,10 +2566,11 @@ fn serving_and_ready(nodes: &[Node], i: u64) {
 /// thoth-ng-5eyq.26.19: every Replica of a Shard panics applying one committed entry, in its
 /// Engine's writer, as an Engine bug on that entry would. Each halts that Shard (RS2), as on an
 /// entry its Engine refuses: the Shard answers 503 to a write, the write sent again under the
-/// entry's Op id included, which no Replica applies, a get and a search through every Node; no
-/// Node stops, lists a Shard not open or stops being ready; another Collection serves throughout.
-/// Fails without the writer's answer on a panic (`LogError::WriterPanicked`): the entry reads as
-/// failed on its disk, and every Node stops.
+/// entry's Op id included, which no Replica applies, a get, a search and a Delete job through
+/// every Node; no Node stops, lists a Shard not open or stops being ready; another Collection
+/// serves throughout; dropped, the Collection's halted Replicas close with no Node stopped. Fails
+/// without the writer's answer on a panic (`LogError::WriterPanicked`): the entry reads as failed
+/// on its disk, and every Node stops.
 #[test]
 fn a_shard_whose_replicas_each_panic_applying_an_entry_halts_and_stops_no_node() {
     let Halting {
@@ -2600,12 +2601,19 @@ fn a_shard_whose_replicas_each_panic_applying_an_entry_halts_and_stops_no_node()
         .count();
     assert!(halted >= 2, "{halted} halted");
     let query = json!({ "text": { "query": "replicated" }, "top_k": 5 });
+    let (jobs, job) = (
+        format!("{COLLECTIONS}/halting/delete-jobs"),
+        json!({ "filter": years_below(2001) }).to_string(),
+    );
     for (k, node) in nodes.iter().enumerate() {
         runtime().block_on(async {
             let (status, written) = put(node, "halting", 1, "poison").await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{k}: {written}");
             let (status, got) = get(node, "halting", 0).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{k}: {got}");
+            let submit = call_with(&node.api, "POST", &jobs, &[("Op-Id", "job-0")], &job);
+            let (status, submitted) = submit.await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{k}: {submitted}");
         });
         let (status, found) = search(node, "halting", &query);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{k}: {found}");
@@ -2617,6 +2625,16 @@ fn a_shard_whose_replicas_each_panic_applying_an_entry_halts_and_stops_no_node()
         assert_eq!(shard.get(b"pk-1").unwrap(), None, "Node {k}");
     }
     serving_and_ready(&nodes, 1);
+    // Dropped, each halted Replica's Engine, its writer failed, closes and stops no Node.
+    drop_through(&nodes[0], "halting");
+    until(Duration::from_secs(90), "\"halting\" still held", || {
+        (nodes.iter()).all(|n| {
+            let gone = (n.coordinator.catalog().collections.iter()).all(|c| c.name != "halting");
+            let running = n.coordinator.groups().running_replicas();
+            gone && running.iter().all(|(i, _)| *i != identity)
+        })
+    });
+    serving_and_ready(&nodes, 2);
 }
 
 /// thoth-ng-5eyq.26.19: a Shard's Primary Replica alone panics applying one committed entry, in
@@ -2685,9 +2703,9 @@ fn a_primary_replica_that_alone_panics_applying_an_entry_halts_and_the_others_se
 /// thoth-ng-5eyq.26.19: a Data Replica, not the Primary Replica, panics applying one committed
 /// entry in its Engine's writer, as a fault of its Node alone would (bad memory, a transient
 /// state). It halts that Shard there, its Node serving its other Collection, and the Shard serves
-/// on the other two. Once its Node restarts it applies the entry again, the halt held in memory
-/// only, and serves it. Fails without the writer's answer on a panic: the Node stops before its
-/// restart.
+/// on the other two, a Delete job sent through its Node included; no Node stops. Once its Node
+/// restarts it applies the entry again, the halt held in memory only, and serves it. Fails
+/// without the writer's answer on a panic: the Node stops before its restart.
 #[test]
 fn a_data_replica_halted_by_a_panic_applying_an_entry_applies_it_once_its_node_restarts() {
     let Halting {
@@ -2712,10 +2730,18 @@ fn a_data_replica_halted_by_a_panic_applying_an_entry_applies_it_once_its_node_r
     });
     drop(replica);
     serving_and_ready(&nodes, 1);
+    // A Delete job through the halted Replica's Node: the others resolve it, and neither that
+    // Node's calls nor its Replica, its writer failed, stop it.
     runtime().block_on(async {
         let (status, got) = get(&nodes[k], "halting", 1).await;
         assert_eq!(status, StatusCode::OK, "{got}");
+        let job = submit_job(&nodes[k], "halting", "job-0", &years_below(2001)).await;
+        let state = job_finished(&nodes[k], "halting", &job).await;
+        assert_eq!(state["state"], "completed", "{state}");
+        let (status, got) = get(&nodes[k], "halting", 0).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{got}");
     });
+    serving_and_ready(&nodes, 2);
     let down = nodes.remove(k);
     network.stop(&down.id().to_string());
     stop(down);

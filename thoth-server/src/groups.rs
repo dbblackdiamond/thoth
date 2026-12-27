@@ -2567,6 +2567,13 @@ impl Groups {
         });
     }
 
+    /// Why this Node's Replica of Shard `identity` halted, if it did ([`Replica::halted`]): not
+    /// on its storage, so a call that then fails on its Engine, as on a writer a panic applying an
+    /// entry failed for good, stops no Node (`Coordinator::failed`, INVARIANTS.md RS2).
+    pub(crate) fn halted(&self, identity: ShardIdentity) -> Option<String> {
+        self.replica(identity).ok()?.halted().map(str::to_owned)
+    }
+
     /// Whether this Node's Replica of Shard `identity` runs a group stopped by its storage or a
     /// panic ([`failure`]): its Shard failed here. A request may find it before the Replica's
     /// watch does ([`watch`]).
@@ -2712,9 +2719,10 @@ async fn leave(
     Some(false)
 }
 
-/// [`Groups::known`] by a Replica's metrics `m`. Its Raft stopped, as when it halted
-/// (`Replica::halted`), it knows none, as a Node holding no Replica: its metrics stay as they
-/// were, naming itself if it led, which would hold the route on it (thoth-ng-5eyq.26.19).
+/// [`Groups::known`] by a Replica's metrics `m`. Its Raft stopped, however: halted
+/// (`Replica::halted`), failed, or shut down as its Node stops or its Collection is dropped, it
+/// knows none, as a Node holding no Replica: its metrics stay as they were, naming itself if it
+/// led, which would hold the route on it (thoth-ng-5eyq.26.19). It feeds routing only.
 fn known_by(m: &openraft::RaftMetrics<Types>) -> (u64, Option<Uuid>) {
     if m.running_state.is_err() {
         return (0, None);
@@ -2756,8 +2764,15 @@ async fn watch(
             return;
         }
     }
-    // Halted, it was told so before its group stopped.
-    let Some(why) = replica.upgrade().and_then(|r| failure(&r)) else {
+    let Some(replica) = replica.upgrade() else {
+        return;
+    };
+    // Halted, it was told so before its group stopped: logged here, where no call finds it.
+    if let Some(halted) = replica.halted() {
+        tracing::error!(shard = %identity.label(), halted, "a Replica's group halted, not on its storage: its Shard is unavailable here, and its Node serves on");
+        return;
+    }
+    let Some(why) = failure(&replica) else {
         return;
     };
     tracing::error!(shard = %identity.label(), why, "a Replica's group stopped on its storage or a panic, with no call to find it: its Node stops");
@@ -3428,10 +3443,9 @@ async fn resolve_next(
     let (id, term) = {
         let metrics = r.raft().metrics();
         let m = metrics.borrow_watched();
-        (
-            m.id,
-            (m.current_leader == Some(m.id)).then_some(m.current_term),
-        )
+        // Stopped, as when halted, its metrics may still name it: it resolves nothing.
+        let leads = m.running_state.is_ok() && m.current_leader == Some(m.id);
+        (m.id, leads.then_some(m.current_term))
     };
     let shard = term.and_then(|_| r.shard());
     let (Some(term), Some(shard)) = (term, shard.filter(|s| visibility::delete_jobs_pending(s)))
@@ -4980,6 +4994,9 @@ mod tests {
         let mut m = openraft::RaftMetrics::<Types>::new_initial(2);
         (m.current_term, m.current_leader) = (1, Some(2));
         assert_eq!(known_by(&m), (1, Some(n(2))), "leading");
+        // Shut down, as its Node stops or its Collection is dropped: it names none.
+        m.running_state = Err(openraft::errors::Fatal::Stopped);
+        assert_eq!(known_by(&m), (0, None), "shut down");
         // Halted, it stopped on a storage error; any way it stopped is alike here.
         m.running_state = Err(openraft::errors::Fatal::Panicked);
         let halted = known_by(&m);
