@@ -232,8 +232,8 @@ impl Budget {
     /// ingest bytes.
     ///
     /// shortcut: each Replication group holds a budget of its own, where on `main` a Node's
-    /// Shards share one; share the Engine's once a Node runs many groups under load (stage 5,
-    /// thoth-ng-5eyq.15 measures it).
+    /// Shards share one; share the Engine's once a Node runs many groups under load
+    /// (thoth-ng-5eyq.26.4, memory, retention and write budgets).
     pub fn of(config: &EngineConfig) -> Self {
         Self {
             entries: config.log.group_commit_max_backlog_batches,
@@ -900,6 +900,41 @@ impl Replica {
                 return Err(WriteError::Refused(refused));
             }
         }
+        self.propose(op_id, frames, proposed_at_ms, op_id_retention_ms)
+            .await
+    }
+
+    /// [`Self::write`] for the Engine's own Batch `name`, a Delete job's command, chunk or
+    /// completion ([`Shard::prepare_engine_replicated`]), which only the Shard's Primary Replica
+    /// proposes (design section 9, "Background mutations"; INVARIANTS.md RS11): committed under
+    /// its name, so the same Batch proposed again, by this Primary Replica or a later one, is
+    /// deduplicated, and one of other content under the name is refused
+    /// [`WriteError::OpIdConflict`], each applied by every Replica alike in log order.
+    pub async fn write_engine(
+        &self,
+        name: &str,
+        records: Vec<RecordBody>,
+    ) -> Result<Written, WriteError> {
+        let (proposed_at_ms, op_id_retention_ms) = (self.clock.now_ms(), self.op_id_retention_ms);
+        if outside(&self.raft.metrics().borrow_watched()) {
+            return Err(WriteError::NotPrimaryReplica { leader: None });
+        }
+        let shard = self.the_shard()?;
+        let prepared = shard.prepare_engine_replicated(name, records);
+        let ReplicatedBatch { op_id, frames } = prepared.map_err(WriteError::Refused)?;
+        self.propose(op_id, frames, proposed_at_ms, op_id_retention_ms)
+            .await
+    }
+
+    /// Proposes one prepared Batch to the group and answers once committed and applied here
+    /// ([`Self::write`]).
+    async fn propose(
+        &self,
+        op_id: Vec<u8>,
+        frames: Vec<u8>,
+        proposed_at_ms: u64,
+        op_id_retention_ms: u64,
+    ) -> Result<Written, WriteError> {
         self.first_answer().await;
         let budget = self.reserve(frames.len())?;
         let started = Instant::now();
@@ -998,6 +1033,47 @@ impl Replica {
     pub async fn get(&self, pk: &[u8], within: Duration) -> Result<Option<Revision>, GetError> {
         self.barrier(Some(within)).await?;
         self.read(pk).await
+    }
+
+    /// [`Self::barrier`] within `within`, for what reads this Replica's Engine other than a get,
+    /// a Delete job's state: refused as a get is.
+    pub async fn read_barrier(&self, within: Duration) -> Result<(), GetError> {
+        self.barrier(Some(within)).await
+    }
+
+    /// What a Primary Replica waits for before it resumes proposals of its own, a Delete job's
+    /// next Batch (INVARIANTS.md RS11): a Read barrier ([`Self::read_barrier`]), then its Engine
+    /// applied through the last entry its log held once the barrier was confirmed, which every
+    /// proposal it made in this Primary term before the call precedes, one whose answer was lost
+    /// ([`WriteError::Unknown`]) among them. Answers the Primary term and the Seq its Engine
+    /// applied through then: no proposal of this term made before the call commits past it.
+    /// Within `within`, refused as a get is, and [`GetError::NotPrimaryReplica`] if this Replica
+    /// no longer leads in that term by then.
+    pub async fn settle(&self, within: Duration) -> Result<(u64, u64), GetError> {
+        let deadline = tokio::time::Instant::now() + within;
+        self.barrier(Some(within)).await?;
+        let (id, (term, last)) = (self.id, {
+            let m = self.raft.metrics().borrow_watched().clone();
+            (m.current_term, m.last_log_index)
+        });
+        let led =
+            move |m: &RaftMetrics<Types>| m.current_leader == Some(id) && m.current_term == term;
+        let applied = move |m: &RaftMetrics<Types>| m.last_applied.map(|l| l.index) >= last;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait = self.raft.wait(Some(left));
+        let settled = wait.metrics(move |m| !led(m) || applied(m), "its own log applied");
+        match settled.await {
+            Ok(m) if led(&m) => {}
+            Ok(m) => {
+                return Err(GetError::NotPrimaryReplica {
+                    leader: elsewhere(id, m.current_leader),
+                })
+            }
+            Err(openraft::metrics::WaitError::Timeout(..)) => return Err(GetError::Behind),
+            Err(e) => return Err(GetError::Stopped(e.to_string())),
+        }
+        let shard = self.shard.get().ok_or(GetError::Behind)?;
+        Ok((term, shard.applied().map_or(0, |a| a.seq)))
     }
 
     /// Waits for a Read barrier of this call's own, then for this Replica's Engine to have
