@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::vector::kmeans::Rng;
+use thoth_replication::group::GetError;
 use thoth_server::catalog::{Catalog, CodebookVersion, Collection, CollectionState, Timing};
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator, Stop};
@@ -1252,9 +1253,9 @@ fn the_primary_replica_s_node_killed_in_the_middle_of_a_delete_job_the_next_resu
 /// thoth-ng-5eyq.26.12: a Delete job's state read through its Primary Replica right after the
 /// role moves to another Replica, whose Visibility worker is held on its disk chunks behind the
 /// last read, reads no lower than that read: the read waits for the worker to consume the job's
-/// records the Replica applied, and is asked again past its wait, until the disk is released
-/// 5 s later. Read as the Replica's manifest stood, now or at the end of its wait, it would
-/// read chunks back.
+/// records the Replica applied, and past its wait is refused, naming that Replica to be asked
+/// again (seen asked directly), until the disk is released. Read as the Replica's manifest
+/// stood, now or at the end of its wait, it would read chunks back.
 #[test]
 fn a_delete_job_s_state_read_after_its_primary_replica_moves_reads_no_lower_than_before() {
     // Enough chunks to be read 15 on, few enough to finish within its bound under load.
@@ -1268,6 +1269,7 @@ fn a_delete_job_s_state_read_after_its_primary_replica_moves_reads_no_lower_than
         1 => Arc::new(Held(Arc::clone(&fs))),
         _ => Arc::new(RealFs),
     });
+    let _released = Releases(Arc::clone(&disk));
     create(&nodes[0], &decl("jobs", 1, 3));
     let c = same(&nodes).collection(1, "jobs").unwrap().clone();
     let identity = c.identity(0);
@@ -1309,12 +1311,31 @@ fn a_delete_job_s_state_read_after_its_primary_replica_moves_reads_no_lower_than
     let before = past(held + 10);
     assert!(before < MATCHES, "the job ended before the role moved");
     hand_to(&nodes, 1, identity);
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(5));
-        disk.release();
+    // Asked directly, held: refused once its wait ends, naming itself to be asked again.
+    runtime().block_on(async {
+        let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
+        let transport = network.keyed(key).transport("test");
+        let client = ShardClient::new(transport, &nodes[1].id().to_string());
+        let read = ShardRequest::DeleteJobState {
+            shard: identity,
+            primary_term: 0,
+            job_id: u64::from_str_radix(&job, 16).unwrap(),
+        };
+        let start = Instant::now();
+        loop {
+            match client.call(&read).await {
+                Err(ApiError::NotPrimaryReplica { leader, .. })
+                    if leader == Some(nodes[1].id()) =>
+                {
+                    break
+                }
+                Err(_) if start.elapsed() < Duration::from_secs(30) => {}
+                answered => panic!("read {answered:?} with its Visibility held"),
+            }
+        }
     });
+    disk.release();
     let after = resolved(&runtime().block_on(job_state(&nodes[1], "jobs", &job)));
-    release.join().unwrap();
     assert!(
         after >= before,
         "read lower after the role moved: {after} after {before}"
@@ -1322,6 +1343,103 @@ fn a_delete_job_s_state_read_after_its_primary_replica_moves_reads_no_lower_than
     hand_to(&nodes, 0, identity);
     let done = runtime().block_on(job_finished(&nodes[2], "jobs", &job));
     assert_eq!(done["resolved"], json!(MATCHES), "{done}");
+}
+
+/// thoth-ng-5eyq.26.12: the role of Primary Replica handed in the middle of a Delete job to a
+/// Data Replica whose Engine is held on its disk, its log holding chunks its Engine has not
+/// applied: its resolver's session (`Replica::settle`) does not begin while held, and begins,
+/// once released, from a Seq past every chunk the former Primary Replica applied, so it computes
+/// the next chunk, not one its log already holds. The job then completes counting each match
+/// once. Settled at once, from what its Engine had applied, it begins chunks back (a chunk
+/// computed again is deduplicated by its name, so only the session shows it).
+#[test]
+fn a_new_primary_replica_s_job_session_begins_past_every_chunk_its_log_holds() {
+    const MATCHES: u64 = 60;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = dirs.iter().map(|d| one_key_chunks(d.path())).collect();
+    let disk = Arc::new(HeldFs::default());
+    let fs = Arc::clone(&disk);
+    let nodes = cluster_on(&network, &configs, move |i| match i {
+        2 => Arc::new(Held(Arc::clone(&fs))),
+        _ => Arc::new(RealFs),
+    });
+    let _released = Releases(Arc::clone(&disk));
+    create(&nodes[0], &decl("jobs", 1, 3));
+    let c = same(&nodes).collection(1, "jobs").unwrap().clone();
+    let identity = c.identity(0);
+    hand_to(&nodes, 0, identity);
+    runtime().block_on(async {
+        for i in 0..MATCHES {
+            let (status, written) = put(&nodes[i as usize % 3], "jobs", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    let filter = years_below(2000 + MATCHES);
+    let job = runtime().block_on(submit_job(&nodes[0], "jobs", "job-s", &filter));
+    let resolved = |state: &Value| match state["state"].as_str() {
+        Some("completed") => u64::MAX,
+        _ => state["resolved"].as_u64().unwrap(),
+    };
+    let past = |from: u64| {
+        runtime().block_on(async {
+            loop {
+                let state = job_state(&nodes[0], "jobs", &job).await;
+                if resolved(&state) >= from {
+                    return resolved(&state);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let held = past(5);
+    // Node 2's Canonical log stops syncing: its Engine applies nothing more.
+    let docs = (dirs[2].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1")
+        .join("docs");
+    assert!(docs.is_dir(), "{docs:?}");
+    disk.hold(docs);
+    until(Duration::from_secs(30), "Node 2's Engine held", || {
+        !disk.waited.lock().unwrap().is_empty()
+    });
+    assert!(
+        past(held + 10) < MATCHES,
+        "the job ended before the role moved"
+    );
+    hand_to(&nodes, 2, identity);
+    // Every chunk the former Primary Replica applied, its new one's log holds.
+    let applied = |n: usize| {
+        (replica_on(&nodes[n], identity).shard()).map_or(0, |s| s.applied().map_or(0, |a| a.seq))
+    };
+    let chunks = applied(0);
+    let replica = replica_on(&nodes[2], identity);
+    assert!(
+        applied(2) < chunks,
+        "Node 2's Engine applied {} of {chunks}",
+        applied(2)
+    );
+    let settled = runtime().block_on(replica.settle(Duration::from_secs(2)));
+    assert!(
+        matches!(settled, Err(GetError::Behind)),
+        "settled {settled:?} with its Engine held, {} of {chunks} applied",
+        applied(2)
+    );
+    disk.release();
+    let start = Instant::now();
+    let from = loop {
+        match runtime().block_on(replica.settle(Duration::from_secs(2))) {
+            Ok((_, from)) => break from,
+            Err(e) => assert!(start.elapsed() < Duration::from_secs(30), "{e:?}"),
+        }
+    };
+    assert!(
+        from >= chunks,
+        "a session from {from}, chunks applied through {chunks}"
+    );
+    let done = runtime().block_on(job_finished(&nodes[0], "jobs", &job));
+    assert_eq!(done["resolved"], json!(MATCHES), "{done}");
+    assert_eq!(completed_everywhere(&nodes, &c, &job), [MATCHES]);
 }
 
 #[test]
@@ -1384,6 +1502,16 @@ struct HeldFs {
     failing: Mutex<Option<PathBuf>>,
     /// The directory under which every sync takes this long, as a loaded disk.
     slow: Mutex<Option<(PathBuf, Duration)>>,
+}
+
+/// Releases its disk once dropped: declared after the Nodes, a test that fails while it holds
+/// the disk ends instead of waiting on the held syncs as its Nodes stop.
+struct Releases(Arc<HeldFs>);
+
+impl Drop for Releases {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 impl HeldFs {

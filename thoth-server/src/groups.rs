@@ -3343,13 +3343,14 @@ impl Session {
     }
 
     /// The session after its Batch's `outcome`: on past the Batch once committed, deduplicated
-    /// or not; on as it was when nothing was proposed; ended otherwise, as a Batch whose outcome
-    /// is unknown may still commit past where it would read on, and a refused one took another's
-    /// place: the next session begins from this Replica's log.
+    /// or not (a deduplicated one answers its first commit's Seq, maybe below `last`, which
+    /// never goes back); on as it was when nothing was proposed; ended otherwise, as a Batch
+    /// whose outcome is unknown may still commit past where it would read on, and a refused one
+    /// took another's place: the next session begins from this Replica's log.
     fn after(self, outcome: &Result<Written, WriteError>) -> Option<Session> {
         match outcome {
             Ok(written) => Some(Session {
-                last: written.appended.ack.last_seq,
+                last: self.last.max(written.appended.ack.last_seq),
                 ..self
             }),
             Err(
@@ -3722,8 +3723,9 @@ mod tests {
         };
         let on = s.after(&written(57)).expect("goes on");
         assert_eq!((on.term, on.last, on.consumed()), (3, 57, 57));
-        // Deduplicated against a Batch an earlier Primary term committed, before the session.
-        assert_eq!(on.after(&written(12)).map(|s| s.consumed()), Some(40));
+        // Deduplicated against a Batch committed earlier, its Ack the earlier one's: no lower.
+        let deduped = on.after(&written(12)).expect("goes on");
+        assert_eq!((deduped.last, deduped.consumed()), (57, 57));
         let nothing_proposed = [
             WriteError::Backpressure,
             WriteError::Refused(thoth_engine::log::AppendError::EmptyOpId),
