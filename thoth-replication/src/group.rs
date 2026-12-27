@@ -463,6 +463,46 @@ struct Applying {
     panic_on: OnceLock<Vec<u8>>,
 }
 
+impl Applying {
+    /// The error that stops this Replica's application at committed entry `entry`, which its
+    /// Engine failed to apply for `e` (RS2); a refusal of the entry itself, one its Engine
+    /// decides from the entry alone, or its writer panicking on it, not its storage failing, is
+    /// kept ([`Replica::halted`]).
+    fn failed(&self, entry: &LogId, e: &AppendError) -> io::Error {
+        let what = format!("committed entry {entry} failed to apply, and no later one is: {e}");
+        tracing::error!(%entry, error = %e, "Replication group: a committed entry failed to apply");
+        let halts = matches!(
+            e,
+            AppendError::Refused(_)
+                | AppendError::BatchBytesTooLarge { .. }
+                | AppendError::NotAMutation
+                | AppendError::InvalidVector { .. }
+                | AppendError::EmptyOpId
+                | AppendError::ReservedOpId
+                | AppendError::EngineRecord
+        ) || matches!(e, AppendError::Failed(f) if matches!(**f, LogError::WriterPanicked));
+        if halts {
+            let _ = self.halted.set(format!("entry {entry}: {e}"));
+        }
+        io::Error::other(what)
+    }
+
+    /// The error that stops this Replica's application on `panic`, raised while it applied
+    /// committed entries, its Engine's synchronous part and its own checks included: halted, as
+    /// on a refusal ([`Self::failed`]), never taken for its storage. One that repeats on an entry
+    /// repeats on every Replica applying it, and stopping their Nodes would stop every Shard they
+    /// hold; a Node restart applies the entry again, so a panic that does not repeat clears.
+    fn panicked(&self, panic: Box<dyn std::any::Any + Send>) -> io::Error {
+        let what = (panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        tracing::error!(panic = %what, "Replication group: a panic applying committed entries");
+        let what = format!("a panic applying committed entries, and no later one is: {what}");
+        let _ = self.halted.set(what.clone());
+        io::Error::other(what)
+    }
+}
+
 /// A Replica's Engine Shard, once it has one: a Replica brought up from a Shard snapshot has none
 /// until the snapshot is installed. Each install puts a new Replica generation's in its place
 /// (RS7): a caller holds the one it took for as long as it reads.
@@ -1478,44 +1518,6 @@ impl StateMachine {
         }
     }
 
-    /// The error that stops this Replica's application at committed entry `entry`, which its
-    /// Engine failed to apply for `e` (RS2); a refusal of the entry itself, one its Engine
-    /// decides from the entry alone, or its writer panicking on it, not its storage failing, is
-    /// kept ([`Replica::halted`]).
-    fn failed(&self, entry: &LogId, e: &AppendError) -> io::Error {
-        let what = format!("committed entry {entry} failed to apply, and no later one is: {e}");
-        tracing::error!(%entry, error = %e, "Replication group: a committed entry failed to apply");
-        let halts = matches!(
-            e,
-            AppendError::Refused(_)
-                | AppendError::BatchBytesTooLarge { .. }
-                | AppendError::NotAMutation
-                | AppendError::InvalidVector { .. }
-                | AppendError::EmptyOpId
-                | AppendError::ReservedOpId
-                | AppendError::EngineRecord
-        ) || matches!(e, AppendError::Failed(f) if matches!(**f, LogError::WriterPanicked));
-        if halts {
-            let _ = self.applying.halted.set(format!("entry {entry}: {e}"));
-        }
-        io::Error::other(what)
-    }
-
-    /// The error that stops this Replica's application on `panic`, raised while it applied
-    /// committed entries, its Engine's synchronous part and its own checks included: halted, as
-    /// on a refusal ([`Self::failed`]), never taken for its storage. One that repeats on an entry
-    /// repeats on every Replica applying it, and stopping their Nodes would stop every Shard they
-    /// hold; a Node restart applies the entry again, so a panic that does not repeat clears.
-    fn panicked(&self, panic: Box<dyn std::any::Any + Send>) -> io::Error {
-        let what = (panic.downcast_ref::<&str>().map(|s| s.to_string()))
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        tracing::error!(panic = %what, "Replication group: a panic applying committed entries");
-        let what = format!("a panic applying committed entries, and no later one is: {what}");
-        let _ = self.applying.halted.set(what.clone());
-        io::Error::other(what)
-    }
-
     /// `e`, which stops this Replica's group at a Shard snapshot's `what`: kept as why it
     /// halted ([`Replica::halted`]) unless its storage failed ([`storage_failed`]).
     fn snapshot_failed(&self, what: &str, e: io::Error) -> io::Error {
@@ -1538,7 +1540,7 @@ impl StateMachine {
                 }
             }
             Err(e) if conflict(&e) => Outcome::OpIdConflict,
-            Err(e) => return Err(self.failed(&entry.entry, &e)),
+            Err(e) => return Err(self.applying.failed(&entry.entry, &e)),
         };
         if let Some(responder) = entry.responder {
             responder.send(Response {
@@ -1648,7 +1650,7 @@ impl StateMachine {
             };
             let answer = match (&mut answer).now_or_never() {
                 // Refused at once, before the writer: no later entry may reach it.
-                Some(Err(e)) if !conflict(&e) => return Err(self.failed(&log_id, &e)),
+                Some(Err(e)) if !conflict(&e) => return Err(self.applying.failed(&log_id, &e)),
                 // Answered already: a future that ended is not polled again.
                 Some(answered) => Box::pin(std::future::ready(answered)) as Answer,
                 None => answer,
@@ -1964,7 +1966,7 @@ impl RaftStateMachine<Types> for StateMachine {
     /// its PK and document state (`Shard::apply_committed`): openraft counts the range applied
     /// only then, and a get's wait for its Read barrier ([`Replica::get`], RS3) ends no sooner.
     ///
-    /// A panic while it applies halts this Replica as a refusal does ([`Self::panicked`]).
+    /// A panic while it applies halts this Replica as a refusal does ([`Applying::panicked`]).
     async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
     where
         S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
@@ -1986,7 +1988,7 @@ impl RaftStateMachine<Types> for StateMachine {
                     .await
             }
         };
-        applied.unwrap_or_else(|panic| Err(self.panicked(panic)))?;
+        applied.unwrap_or_else(|panic| Err(self.applying.panicked(panic)))?;
         // A purge held back for the durable Replication checkpoint, if one now covers more.
         self.wal.purge_deferred().await
     }
@@ -2096,6 +2098,28 @@ impl RaftStateMachine<Types> for StateMachine {
 #[cfg(test)]
 mod tests {
     use super::elsewhere;
+
+    /// thoth-ng-5eyq.26.19: an entry its Engine's writer panicked on halts the Replica, as one
+    /// its Engine refuses does, where one its writer stopped on, as on a disk, does not; and a
+    /// panic raised applying halts it too. Fails without `WriterPanicked` among the halts.
+    #[test]
+    fn a_writer_panicking_on_an_entry_halts_the_replica_and_a_writer_stopped_does_not() {
+        use super::{AppendError, Applying, LogError, LogId};
+        use std::sync::Arc;
+        let entry = LogId::new_term_index(1, 3);
+        let stopped = AppendError::Failed(Arc::new(LogError::WriterStopped("its sync".into())));
+        let applying = Applying::default();
+        applying.failed(&entry, &stopped);
+        assert_eq!(applying.halted.get(), None, "its disk");
+        let panicked = AppendError::Failed(Arc::new(LogError::WriterPanicked));
+        applying.failed(&entry, &panicked);
+        let halted = applying.halted.get().expect("halted");
+        assert!(halted.contains("entry 1.3"), "{halted}");
+        let applying = Applying::default();
+        applying.panicked(Box::new("an Engine bug"));
+        let halted = applying.halted.get().expect("halted");
+        assert!(halted.contains("an Engine bug"), "{halted}");
+    }
 
     /// A Shard snapshot's capture, build or install that fails on a disk stops its Replica's
     /// Node, so whether it did is read down the error's causes; one a check refused halts the
