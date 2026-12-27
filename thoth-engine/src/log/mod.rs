@@ -1566,6 +1566,23 @@ impl Shard {
         Ok((batch, refused))
     }
 
+    /// [`Self::prepare_replicated`] for the engine's own Batch `name` (a Delete job's command,
+    /// chunk or completion), under [`RESERVED_OP_ID_PREFIX`], which client Batches may not take:
+    /// what a Shard with a Replication group's Primary Replica proposes in place of the Batch a
+    /// Shard without one appends itself (INVARIANTS.md RS11).
+    pub fn prepare_engine_replicated(
+        &self,
+        name: &str,
+        records: Vec<RecordBody>,
+    ) -> Result<ReplicatedBatch, AppendError> {
+        let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
+        let prepared = prepare(op_id, records, true, &[])?;
+        Ok(ReplicatedBatch {
+            op_id: prepared.op_id,
+            frames: prepared.frames,
+        })
+    }
+
     /// The Ack of the live Batch `op_id` names in this Replica's Operation directory, looked up
     /// as an entry proposed at `proposed_at_ms` under `op_id_retention_ms` would be applied now,
     /// past this Replica's Applied position (RS1); `None` if none is, or on a Shard without a

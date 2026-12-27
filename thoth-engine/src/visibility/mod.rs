@@ -510,6 +510,18 @@ pub async fn submit_delete_job_within(
         .await?)
 }
 
+/// The engine Batch that submits a Delete job, by name (after the reserved Op id prefix) and
+/// records, as [`submit_delete_job`] appends it: what a Shard with a Replication group's Primary
+/// Replica proposes to its group instead (RS11).
+pub fn delete_job_batch(
+    config: &EngineConfig,
+    job_id: u64,
+    filter: &Filter,
+) -> Result<(String, Vec<RecordBody>), VisibilityError> {
+    let command = delete_job_command(config, job_id, filter)?;
+    Ok((job_op_name(job_id), vec![command]))
+}
+
 /// The `DeleteByFilter` command of `job_id`, its filter checked against the configured limits.
 fn delete_job_command(
     config: &EngineConfig,
@@ -775,7 +787,9 @@ impl VisibilityWorker {
         let committed = shared.committed_seq();
         self.job_waited = false;
         // Only the Primary Replica appends a job's records (CL7); elsewhere they are shipped.
-        let resolves = m.replica.role == ReplicaRole::PrimaryReplica;
+        // A Shard with a Replication group appends none: its Primary Replica proposes them to
+        // its group ([`Self::next_job_batch`], INVARIANTS.md RS11).
+        let resolves = m.replica.role == ReplicaRole::PrimaryReplica && !m.replicated;
         // Before any apply: under steady ingest the log is never all consumed, and the runs
         // piled up, each walked by every search's liveness check (thoth-ng-fotu).
         let limit = self.config.visibility.consolidate_at_runs as usize;
@@ -1179,7 +1193,24 @@ impl VisibilityWorker {
         job: &PendingJob,
         stopped: &dyn Fn() -> bool,
     ) -> Result<VisibilityStep, VisibilityError> {
-        let shared = &*h.shared;
+        let (batch, step) = self.resolution(&h.shared, m, job, stopped)?;
+        if let Some((op, records)) = batch {
+            self.appended = block_on(h.append_engine_batch(&op, records))?.last_seq;
+        }
+        Ok(step)
+    }
+
+    /// The engine Batch that resolves `job` next, by its name and records, and the step it
+    /// makes: a chunk of its resolved keys, its completion, both, or its abort; none while it
+    /// waits for the Segments.
+    #[allow(clippy::type_complexity)]
+    fn resolution(
+        &mut self,
+        shared: &Shared,
+        m: &crate::manifest::Manifest,
+        job: &PendingJob,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(Option<(String, Vec<RecordBody>)>, VisibilityStep), VisibilityError> {
         let fail = |reason: String| VisibilityError::Job {
             job_id: job.job_id,
             reason,
@@ -1203,11 +1234,11 @@ impl VisibilityWorker {
                     outcome_digest: [0; 32],
                 });
                 let op = format!("delete-job-{}-done", job.job_id);
-                self.appended = block_on(h.append_engine_batch(&op, vec![done]))?.last_seq;
-                return Ok(VisibilityStep::Aborted {
+                let step = VisibilityStep::Aborted {
                     job_id: job.job_id,
                     reason,
-                });
+                };
+                return Ok((Some((op, vec![done])), step));
             }
         };
         let cut = job.snapshot_cut;
@@ -1226,7 +1257,7 @@ impl VisibilityWorker {
                 .wait
                 .is_some_and(|w| w.job_id == job.job_id && w.drained && w.covered == indexed_to);
             if drained && indexed_to < cut && self.keeps_waiting(shared, job.job_id, indexed_to) {
-                return Ok(VisibilityStep::Waiting { job_id: job.job_id });
+                return Ok((None, VisibilityStep::Waiting { job_id: job.job_id }));
             }
             // shortcut: each chunk evaluates the filter on every Segment again; resuming
             // within the matches is thoth-ng-ds2.36.
@@ -1265,7 +1296,7 @@ impl VisibilityWorker {
             if let Some(w) = &mut self.wait {
                 w.drained = true;
             }
-            return Ok(VisibilityStep::Waiting { job_id: job.job_id });
+            return Ok((None, VisibilityStep::Waiting { job_id: job.job_id }));
         }
         if keys.len() < limit && uncovered && !wait {
             // The Seqs no Segment covers, with no filter index to wait for or a Deriver that
@@ -1318,13 +1349,59 @@ impl VisibilityWorker {
                     .map_err(|_| fail("digest of other length".into()))?,
             }));
         }
-        self.appended = block_on(h.append_engine_batch(&op, records))?.last_seq;
         let job_id = job.job_id;
-        Ok(match last {
+        let step = match last {
             true => VisibilityStep::Resolving { job_id, keys: n },
             false => VisibilityStep::Resolved { job_id, keys: n },
-        })
+        };
+        Ok((Some((op, records)), step))
     }
+
+    /// A worker that only resolves Delete jobs, for [`Self::next_job_batch`]: its filter
+    /// definitions are the Shard's schema's, as the Shard's own worker's are.
+    pub fn for_jobs(shard: &Shard, config: EngineConfig) -> Result<Self, VisibilityError> {
+        let h = shard.handle();
+        let searcher = Arc::new(Searcher::of_schema(&h.shared, &config));
+        Self::open(&h, Some(searcher), config)
+    }
+
+    /// On a Shard with a Replication group, whose Replicas append no job record of their own
+    /// (CL7, RS11): the engine Batch its Primary Replica proposes to the group next for its
+    /// first pending Delete job, by name (after [`RESERVED_OP_ID_PREFIX`]) and records, as
+    /// [`Self::step`] would append it on a Shard without one; none while the Visibility
+    /// generation has not consumed Seq `consumed` (every job record the caller knows of), no
+    /// job is pending, or the job waits for the Segments. Appends nothing and publishes
+    /// nothing; stops at `stopped` as a step does.
+    ///
+    /// [`RESERVED_OP_ID_PREFIX`]: crate::log::RESERVED_OP_ID_PREFIX
+    pub fn next_job_batch(
+        &mut self,
+        shard: &Shard,
+        consumed: u64,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<(String, Vec<RecordBody>)>, VisibilityError> {
+        let shared = shard.shared();
+        let _turn = lock(&shared.visibility_turn);
+        if !Arc::ptr_eq(&shared.manifests, &self.store) {
+            return Err(VisibilityError::OtherShard);
+        }
+        let pin = shard.pin();
+        let m = pin.manifest();
+        // `vis` as the generation has it, for the counts (`live_at_cut`).
+        self.recover(shared, m)?;
+        let Some(job) = m.visibility.pending_jobs.first() else {
+            return Ok(None);
+        };
+        if m.derived_checkpoints.visibility_seq < consumed {
+            return Ok(None);
+        }
+        Ok(self.resolution(shared, m, job, stopped)?.0)
+    }
+}
+
+/// Whether `shard`'s committed manifest lists a pending Delete job: in memory, no read.
+pub fn delete_jobs_pending(shard: &Shard) -> bool {
+    (shard.shared().manifests.current()).is_some_and(|m| !m.visibility.pending_jobs.is_empty())
 }
 
 fn lock(m: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {

@@ -3047,3 +3047,161 @@ fn overlapping_jobs_count_the_same_whichever_vis_apply_is_lost() {
         assert_eq!((counts, left), (clean, 0), "publish {n} lost its vis apply");
     }
 }
+
+// A Shard with a Replication group (INVARIANTS.md RS11): its Replicas append no job record; its
+// Primary Replica proposes each Batch `next_job_batch` gives to the group, and every Replica
+// applies the committed ones (`apply_committed`).
+
+/// A Shard opened with a Replication group, entries handed to it as its group commits them.
+struct Group {
+    _h: Harness,
+    config: EngineConfig,
+    shard: Shard,
+    index: std::cell::Cell<u64>,
+}
+
+impl Group {
+    fn new() -> Self {
+        let h = harness_with(config());
+        let directories = h.root.join("derived").join("directories");
+        let engine = thoth_engine::log::Engine::open(&directories, h.config.clone()).unwrap();
+        let fs: Arc<dyn thoth_engine::fs::Fs> = Arc::new(thoth_engine::fs::RealFs);
+        let shard = (engine.open_replicated_shard(fs, &h.root, IDENTITY, h.clock.clone())).unwrap();
+        Group {
+            config: h.config.clone(),
+            _h: h,
+            shard,
+            index: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Commits `batch` as the group's next entry and applies it.
+    fn commit(
+        &self,
+        batch: thoth_engine::log::ReplicatedBatch,
+    ) -> Result<thoth_engine::log::Appended, AppendError> {
+        self.index.set(self.index.get() + 1);
+        let committed = thoth_engine::log::CommittedBatch {
+            entry: thoth_format::EntryId {
+                primary_term: 1,
+                index: self.index.get(),
+            },
+            proposed_at_ms: 1_000,
+            op_id_retention_ms: 3_600_000,
+            batch,
+        };
+        block_on(self.shard.apply_committed(committed))
+    }
+
+    fn write(&self, op: &str, mutations: Vec<RecordBody>) -> u64 {
+        let prepared = (self.shard).prepare_replicated(op.into(), mutations, 1_000, 3_600_000);
+        self.commit(prepared.unwrap().0).unwrap().ack.last_seq
+    }
+
+    /// Commits the engine Batch `name`; its last Seq.
+    fn engine(&self, name: &str, records: Vec<RecordBody>) -> Result<u64, AppendError> {
+        let batch = self.shard.prepare_engine_replicated(name, records).unwrap();
+        self.commit(batch).map(|a| a.ack.last_seq)
+    }
+
+    fn submit(&self, job_id: u64) -> u64 {
+        let (name, records) =
+            thoth_engine::visibility::delete_job_batch(&self.config, job_id, &red()).unwrap();
+        self.engine(&name, records).unwrap()
+    }
+
+    fn job(&self, job_id: u64) -> Option<DeleteJobStatus> {
+        self.shard.pin().manifest().visibility.delete_job(job_id)
+    }
+}
+
+/// pk-0..9, the even ones red; then pk-1 put red and pk-2 deleted, all before the cut. Red and
+/// live at the cut: pk-0, pk-1, pk-4, pk-6, pk-8.
+fn group_with_reds() -> Group {
+    let g = Group::new();
+    let docs = (0..10).map(|i| doc(&format!("pk-{i}"), if i % 2 == 0 { "red" } else { "blue" }));
+    g.write("a", docs.collect());
+    g.write("b", vec![doc("pk-1", "red"), delete("pk-2")]);
+    g
+}
+
+#[test]
+fn a_replicated_shards_own_worker_appends_no_job_record_and_leaves_the_job_pending() {
+    let g = group_with_reds();
+    g.submit(7);
+    let committed = g.shard.committed_seq();
+    let mut w = VisibilityWorker::new(&g.shard, None, g.config.clone()).unwrap();
+    // Before thoth-ng-5eyq.26.12 the worker resolved here, and its append was refused
+    // `Replicated`: every step with the job pending failed.
+    let steps = run(&mut w, &g.shard);
+    assert_eq!(steps.last(), Some(&VisibilityStep::Idle), "{steps:?}");
+    assert_eq!(g.shard.committed_seq(), committed, "nothing appended");
+    assert_eq!(g.job(7).map(|j| j.state), Some(DeleteJobState::Pending));
+    assert!(thoth_engine::visibility::delete_jobs_pending(&g.shard));
+}
+
+#[test]
+fn a_replicated_shards_job_resolves_through_its_group_alike_and_holds_back_until_consumed() {
+    let g = group_with_reds();
+    g.submit(7);
+    // After the cut: pk-11 is new and red, pk-4 put blue (its red Revision live at the cut).
+    g.write("c", vec![doc("pk-11", "red"), doc("pk-4", "blue")]);
+    let mut own = VisibilityWorker::new(&g.shard, None, g.config.clone()).unwrap();
+    let mut jobs = VisibilityWorker::for_jobs(&g.shard, g.config.clone()).unwrap();
+    // Nothing until the generation holds the job.
+    assert_eq!(jobs.next_job_batch(&g.shard, 0, &|| false).unwrap(), None);
+    run(&mut own, &g.shard);
+    let mut consumed = 0;
+    let mut batches = Vec::new();
+    while let Some((name, records)) = jobs.next_job_batch(&g.shard, consumed, &|| false).unwrap() {
+        consumed = g.engine(&name, records.clone()).unwrap();
+        // The next waits for the generation to consume this one: computed now, it would be
+        // this one again.
+        assert_eq!(
+            jobs.next_job_batch(&g.shard, consumed, &|| false).unwrap(),
+            None
+        );
+        // Proposed again under its name, by another Primary Replica that computed it from the
+        // same agreed chunks: deduplicated; with other keys: refused, nothing written.
+        assert_eq!(g.engine(&name, records.clone()).unwrap(), consumed);
+        let mut other = records.clone();
+        if let Some(RecordBody::DeleteDocKeys(c)) = other.first_mut() {
+            c.live_count = c.live_count.map(|n| n + 1);
+            let refused = g.engine(&name, other);
+            assert!(
+                matches!(refused, Err(AppendError::OpIdConflict)),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(g.shard.committed_seq(), consumed);
+        batches.push(name);
+        run(&mut own, &g.shard);
+        assert!(batches.len() < 10, "{batches:?}");
+    }
+    // Five matches, three a chunk, then the job's completion.
+    let chunks = [
+        "delete-job-7-chunk-0",
+        "delete-job-7-chunk-1",
+        "delete-job-7-done",
+    ];
+    assert_eq!(batches, chunks);
+    let job = g.job(7).unwrap();
+    assert_eq!(
+        (job.state, job.resolved),
+        (DeleteJobState::Completed, Some(5))
+    );
+    for pk in ["pk-0", "pk-1", "pk-6", "pk-8"] {
+        assert!(g.shard.get(pk.as_bytes()).unwrap().is_none(), "{pk}");
+    }
+    for pk in ["pk-4", "pk-11", "pk-3"] {
+        assert!(g.shard.get(pk.as_bytes()).unwrap().is_some(), "{pk}");
+    }
+    assert!(!thoth_engine::visibility::delete_jobs_pending(&g.shard));
+    // The submit sent again: deduplicated, the job not run again.
+    let (name, records) = thoth_engine::visibility::delete_job_batch(&g.config, 7, &red()).unwrap();
+    let before = g.shard.committed_seq();
+    g.engine(&name, records).unwrap();
+    assert_eq!(g.shard.committed_seq(), before);
+    run(&mut own, &g.shard);
+    assert_eq!(jobs.next_job_batch(&g.shard, 0, &|| false).unwrap(), None);
+}
