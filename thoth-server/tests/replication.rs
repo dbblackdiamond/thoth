@@ -1502,6 +1502,9 @@ struct HeldFs {
     failing: Mutex<Option<PathBuf>>,
     /// The directory under which every sync takes this long, as a loaded disk.
     slow: Mutex<Option<(PathBuf, Duration)>>,
+    /// The Op id whose Batch panics as it is appended to a Canonical log, as an Engine bug
+    /// applying it would: in its writer, past the Replica's state machine.
+    panicking: Mutex<Option<Vec<u8>>>,
 }
 
 /// Releases its disk once dropped: declared after the Nodes, a test that fails while it holds
@@ -1530,6 +1533,10 @@ impl HeldFs {
 
     fn slow(&self, dir: &Path, by: Duration) {
         *self.slow.lock().unwrap() = Some((dir.to_owned(), by));
+    }
+
+    fn panic_appending(&self, op_id: &[u8]) {
+        *self.panicking.lock().unwrap() = Some(op_id.to_vec());
     }
 
     /// Waits while `path` is under the held directory, and its time under the slow one; fails
@@ -1604,6 +1611,13 @@ impl FsFile for HeldFile {
         self.file.len()
     }
     fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        // A Canonical log, the active one or the next, never the Replication WAL.
+        let log =
+            (self.path.file_name()).is_some_and(|n| n.to_string_lossy().starts_with("active.log"));
+        let panicking = self.fs.panicking.lock().unwrap().clone();
+        if let Some(op_id) = panicking.filter(|o| log && buf.windows(o.len()).any(|w| w == o)) {
+            panic!("injected: appending the Batch of Op id {op_id:?} to a Canonical log");
+        }
         self.file.append(buf)
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
@@ -2476,6 +2490,248 @@ fn a_shard_whose_replicas_halt_at_an_entry_their_engines_refuse_answers_503_and_
         assert_eq!(node.coordinator.not_open(), vec![], "Node {k}");
         assert_eq!(readyz(node).0, StatusCode::OK, "Node {k}");
     }
+}
+
+/// Three Nodes, each on a [`HeldFs`], holding Collections "halting" and "serving" of one Shard of
+/// three Data Replicas, one document written to each, with a Freshness bound short enough to wait
+/// out (RS9): the Nodes, their disks and configurations, and the halting Shard. A test binds
+/// `_dirs`, or its directories go as it destructures the rest.
+struct Halting {
+    network: Arc<InMemoryNetwork>,
+    nodes: Vec<Node>,
+    disks: Vec<Arc<HeldFs>>,
+    configs: Vec<Config>,
+    identity: ShardIdentity,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+const HALTING_BOUND: Duration = Duration::from_secs(2);
+
+fn halting() -> Halting {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| {
+            let mut config = node_config(d.path(), Duration::from_secs(5));
+            config.server.search_freshness_bound = HALTING_BOUND;
+            config.server.search_probe_interval = Duration::from_millis(200);
+            config.validate().unwrap();
+            config
+        })
+        .collect();
+    let disks: Vec<_> = (0..3).map(|_| Arc::new(HeldFs::default())).collect();
+    let held = disks.clone();
+    let nodes = cluster_on(&network, &configs, move |i| {
+        Arc::new(Held(Arc::clone(&held[i])))
+    });
+    create(&nodes[0], &decl("halting", 1, 3));
+    create(&nodes[0], &decl("serving", 1, 3));
+    let identity = same(&nodes).collection(1, "halting").unwrap().identity(0);
+    runtime().block_on(async {
+        for name in ["halting", "serving"] {
+            let (status, written) =
+                until_ok(Duration::from_secs(30), || put(&nodes[0], name, 0, "")).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    Halting {
+        network,
+        nodes,
+        disks,
+        configs,
+        identity,
+        _dirs: dirs,
+    }
+}
+
+/// Through each of `nodes`, Collection "serving" answers a write, a get and a search, and no Node
+/// stops, lists a Shard not open or stops being ready.
+fn serving_and_ready(nodes: &[Node], i: u64) {
+    let query = json!({ "text": { "query": "replicated" }, "top_k": 5 });
+    for (k, node) in nodes.iter().enumerate() {
+        runtime().block_on(async {
+            let (status, written) = put(node, "serving", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{k}: {written}");
+            let (status, got) = get(node, "serving", i).await;
+            assert_eq!(status, StatusCode::OK, "{k}: {got}");
+        });
+        let (status, found) = search(node, "serving", &query);
+        assert_eq!(status, StatusCode::OK, "{k}: {found}");
+        assert_eq!(node.coordinator.stopping(), None, "Node {k}");
+        assert_eq!(node.coordinator.not_open(), vec![], "Node {k}");
+        assert_eq!(readyz(node).0, StatusCode::OK, "Node {k}");
+    }
+}
+
+/// thoth-ng-5eyq.26.19: every Replica of a Shard panics applying one committed entry, in its
+/// Engine's writer, as an Engine bug on that entry would. Each halts that Shard (RS2), as on an
+/// entry its Engine refuses: the Shard answers 503 to a write, the write sent again under the
+/// entry's Op id included, which no Replica applies, a get and a search through every Node; no
+/// Node stops, lists a Shard not open or stops being ready; another Collection serves throughout.
+/// Fails without the writer's answer on a panic (`LogError::WriterPanicked`): the entry reads as
+/// failed on its disk, and every Node stops.
+#[test]
+fn a_shard_whose_replicas_each_panic_applying_an_entry_halts_and_stops_no_node() {
+    let Halting {
+        nodes,
+        disks,
+        identity,
+        _dirs,
+        ..
+    } = halting();
+    for disk in &disks {
+        disk.panic_appending(b"poison");
+    }
+    runtime().block_on(async {
+        let (status, written) = put(&nodes[0], "halting", 1, "poison").await;
+        assert_ne!(status, StatusCode::OK, "{written}");
+    });
+    // Every Replica halted, or holding no Confirmation within the Freshness bound: one whose
+    // Primary Replica halted before telling it the entry committed never applies it (RS9).
+    until(Duration::from_secs(30), "halted", || {
+        (nodes.iter()).all(|n| {
+            let replica = replica_on(n, identity);
+            let expired = replica.freshness().age().is_none_or(|a| a > HALTING_BOUND);
+            replica.halted().is_some() || expired
+        })
+    });
+    let halted = (nodes.iter())
+        .filter(|n| replica_on(n, identity).halted().is_some())
+        .count();
+    assert!(halted >= 2, "{halted} halted");
+    let query = json!({ "text": { "query": "replicated" }, "top_k": 5 });
+    for (k, node) in nodes.iter().enumerate() {
+        runtime().block_on(async {
+            let (status, written) = put(node, "halting", 1, "poison").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{k}: {written}");
+            let (status, got) = get(node, "halting", 0).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{k}: {got}");
+        });
+        let (status, found) = search(node, "halting", &query);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{k}: {found}");
+    }
+    for (k, node) in nodes.iter().enumerate() {
+        let shard = replica_on(node, identity).shard().unwrap();
+        let record = shard.op_id_record(b"poison").unwrap();
+        assert_eq!(record, None, "Node {k} applied the entry");
+        assert_eq!(shard.get(b"pk-1").unwrap(), None, "Node {k}");
+    }
+    serving_and_ready(&nodes, 1);
+}
+
+/// thoth-ng-5eyq.26.19: a Shard's Primary Replica alone panics applying one committed entry, in
+/// its state machine, as an Engine bug only its Node's state sets off would. It halts that Shard
+/// there at once, its Raft stopped with no later entry; the other two Data Replicas elect, apply
+/// the entry, which its write sent again under its Op id finds, and serve the Shard through every
+/// Node; its Node serves its other Collection, reads and writes, and no Node stops. Fails without
+/// the catch around the state machine's apply: the panic ends openraft's state machine task, and
+/// the Primary Replica leads on, applying nothing.
+#[test]
+fn a_primary_replica_that_alone_panics_applying_an_entry_halts_and_the_others_serve_its_shard() {
+    let Halting {
+        nodes,
+        identity,
+        _dirs,
+        ..
+    } = halting();
+    let p = led(&nodes, identity);
+    let replica = replica_on(&nodes[p], identity);
+    replica.panic_applying(b"poison");
+    let written = runtime().block_on(replica.write(b"poison".to_vec(), Vec::new()));
+    assert!(written.is_err(), "{written:?}");
+    // No later entry: nothing but the panic stops its Raft.
+    until(
+        Duration::from_secs(15),
+        "the Primary Replica runs on",
+        || {
+            let stopped = (replica.raft().metrics().borrow_watched().running_state).is_err();
+            replica.halted().is_some() && stopped
+        },
+    );
+    let leads = |k: usize| {
+        let m = replica_on(&nodes[k], identity)
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .clone();
+        m.running_state.is_ok() && m.current_leader == Some(m.id)
+    };
+    until(Duration::from_secs(30), "no other Primary Replica", || {
+        (0..3).any(|k| k != p && leads(k))
+    });
+    let q = (0..3).find(|&k| k != p && leads(k)).unwrap();
+    let primary = replica_on(&nodes[q], identity);
+    let again = runtime().block_on(primary.write(b"poison".to_vec(), Vec::new()));
+    let again = again.expect("written again");
+    assert!(again.appended.deduped, "{again:?}");
+    // Through the halted Replica's Node first: it routes as a Node holding no Replica, though
+    // its stopped Raft's metrics name it still. Whether a route would hold the op on it otherwise
+    // depends on earlier refusals, so `groups::tests::a_node_whose_replica_halted_routes_as_one_
+    // holding_none` pins that.
+    runtime().block_on(async {
+        for k in (0..3).map(|i| (p + i) % 3) {
+            let node = &nodes[k];
+            let put = || put(node, "halting", 1 + k as u64, "");
+            let (status, written) = until_ok(Duration::from_secs(30), put).await;
+            assert_eq!(status, StatusCode::OK, "{k}: {written}");
+            let (status, got) = get(node, "halting", 0).await;
+            assert_eq!(status, StatusCode::OK, "{k}: {got}");
+        }
+    });
+    assert!(replica.halted().is_some());
+    serving_and_ready(&nodes, 1);
+}
+
+/// thoth-ng-5eyq.26.19: a Data Replica, not the Primary Replica, panics applying one committed
+/// entry in its Engine's writer, as a fault of its Node alone would (bad memory, a transient
+/// state). It halts that Shard there, its Node serving its other Collection, and the Shard serves
+/// on the other two. Once its Node restarts it applies the entry again, the halt held in memory
+/// only, and serves it. Fails without the writer's answer on a panic: the Node stops before its
+/// restart.
+#[test]
+fn a_data_replica_halted_by_a_panic_applying_an_entry_applies_it_once_its_node_restarts() {
+    let Halting {
+        network,
+        mut nodes,
+        disks,
+        configs,
+        identity,
+        _dirs,
+        ..
+    } = halting();
+    let p = led(&nodes, identity);
+    let k = (p + 1) % 3;
+    disks[k].panic_appending(b"poison");
+    runtime().block_on(async {
+        let (status, written) = put(&nodes[p], "halting", 1, "poison").await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+    });
+    let replica = replica_on(&nodes[k], identity);
+    until(Duration::from_secs(30), "not halted", || {
+        replica.halted().is_some()
+    });
+    drop(replica);
+    serving_and_ready(&nodes, 1);
+    runtime().block_on(async {
+        let (status, got) = get(&nodes[k], "halting", 1).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+    });
+    let down = nodes.remove(k);
+    network.stop(&down.id().to_string());
+    stop(down);
+    let back = up(Arc::new(RealFs), &configs[k], &network);
+    let replica = replica_on(&back, identity);
+    until(
+        Duration::from_secs(60),
+        "the entry not applied again",
+        || {
+            let shard = replica.shard();
+            let held = shard.is_some_and(|s| s.get(b"pk-1").unwrap().is_some());
+            replica.halted().is_none() && held
+        },
+    );
+    let shard = replica.shard().unwrap();
+    assert!(shard.op_id_record(b"poison").unwrap().is_some());
 }
 
 #[test]

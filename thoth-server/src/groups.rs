@@ -2001,14 +2001,12 @@ impl Groups {
     }
 
     /// The Raft term of this Node's Replica of `identity` and the Primary Replica it knows, by
-    /// openraft's metrics: `(0, None)` with none running here.
+    /// openraft's metrics: `(0, None)` with none running here, or its Raft stopped.
     fn known(&self, identity: ShardIdentity) -> (u64, Option<Uuid>) {
         let Ok(replica) = self.replica(identity) else {
             return (0, None);
         };
-        let metrics = replica.raft().metrics();
-        let m = metrics.borrow_watched();
-        (m.current_term, m.current_leader.map(Uuid::from_u128))
+        known_by(&replica.raft().metrics().borrow_watched())
     }
 
     /// This Node's running Replica of `identity` by openraft's metrics, a hint only: its id in
@@ -2714,11 +2712,22 @@ async fn leave(
     Some(false)
 }
 
+/// [`Groups::known`] by a Replica's metrics `m`. Its Raft stopped, as when it halted
+/// (`Replica::halted`), it knows none, as a Node holding no Replica: its metrics stay as they
+/// were, naming itself if it led, which would hold the route on it (thoth-ng-5eyq.26.19).
+fn known_by(m: &openraft::RaftMetrics<Types>) -> (u64, Option<Uuid>) {
+    if m.running_state.is_err() {
+        return (0, None);
+    }
+    (m.current_term, m.current_leader.map(Uuid::from_u128))
+}
+
 /// Why `replica`'s group stopped, if by its storage (its Replication WAL or its Engine) or a
-/// panic: not shut down, as its Node stops or its Collection is dropped, nor halted at an entry
-/// its Engine refuses or a Shard snapshot a check refuses ([`Replica::halted`]), which stop no
-/// Node ([`stopped`]). A panic counts as its storage does: the group does not run again on this
-/// Replica until its Node restarts, whatever stopped it.
+/// panic of its Raft: not shut down, as its Node stops or its Collection is dropped, nor halted
+/// at an entry its Engine refuses or panics applying, or a Shard snapshot a check refuses
+/// ([`Replica::halted`]), which stop no Node ([`stopped`]). A panic not tied to applying an entry
+/// counts as its storage does: the group does not run again on this Replica until its Node
+/// restarts, whatever stopped it.
 fn failure(replica: &Replica) -> Option<String> {
     let state = (replica.raft().metrics().borrow_watched().running_state).clone();
     match state {
@@ -3588,20 +3597,21 @@ pub(crate) fn not_primary(
 
 /// `replica`, of Shard `identity`, whose group stopped, for `why`: shut down, as its Node stops
 /// or its Collection is dropped here, it is unavailable, and the routing Node asks the next Data
-/// Replica, as when it halted other than on its storage (`Replica::halted`); stopped by its
-/// storage (its Replication WAL or its Engine) or a panic, its Shard failed, which stops its
-/// Node as on a Shard of one copy (`Coordinator::failed`), and the group elects among the other
-/// Data Replicas. A Replica behind its group's purge does not stop: it is sent a Shard snapshot,
-/// which it installs over its state (INVARIANTS.md RS7).
+/// Replica, as when it halted other than on its storage (`Replica::halted`), a panic applying an
+/// entry included; stopped by its storage (its Replication WAL or its Engine) or another panic
+/// ([`failure`]), its Shard failed, which stops its Node as on a Shard of one copy
+/// (`Coordinator::failed`), and the group elects among the other Data Replicas. A Replica behind
+/// its group's purge does not stop: it is sent a Shard snapshot, which it installs over its state
+/// (INVARIANTS.md RS7).
 pub(crate) fn stopped(replica: &Replica, identity: ShardIdentity, why: impl Display) -> ApiError {
     if let Some(failed) = failure(replica) {
         return ApiError::ShardFailed(failed);
     }
     match replica.halted() {
-        // Halted, not by its storage: an entry its Engine refuses (RS2), or a Shard snapshot a
-        // check refused (RS6). The entry, not this Node, is at fault, and every Replica of its
-        // release halts on it alike; stopping their Nodes would stop the cluster for one Shard
-        // (INVARIANTS RS2).
+        // Halted, not by its storage: an entry its Engine refuses or panics applying (RS2), or a
+        // Shard snapshot a check refused (RS6). The entry, not this Node, is at fault, and every
+        // Replica of its release halts on it alike; stopping their Nodes would stop the cluster
+        // for one Shard (INVARIANTS RS2).
         Some(halted) => {
             crate::host::shard_open_gauge(identity).set(0.0);
             tracing::error!(shard = %identity.label(), halted, "the Replica halted, not on its storage: its Shard is unavailable here");
@@ -4942,6 +4952,42 @@ mod tests {
         groups.refused_by(identity, &replicas, (n(1), 6), Some(n(3)), itself);
         assert!(!given_up((n(3), 6), beat * 30, itself));
         assert!(!given_up((n(3), 6), beat, (0, None)), "no Replica here");
+    }
+
+    /// thoth-ng-5eyq.26.19: this Node's Replica halted, its Raft stopped, names no Primary
+    /// Replica, though its metrics still name it at the term it led; so a route moved off it
+    /// before, at term 0, as by a call given up, holds, and is not taken back to it each op, the
+    /// halted Replica's refusals then moving nothing. Fails without the stopped check in
+    /// `known_by`: the route goes to the halted Replica.
+    #[test]
+    fn a_node_whose_replica_halted_routes_as_one_holding_none() {
+        let n = Uuid::from_u128;
+        let network = crate::transport::InMemoryNetwork::new(1, Default::default());
+        let groups = Groups::new(
+            n(2),
+            Arc::new(thoth_engine::fs::RealFs),
+            network.transport("2"),
+            Weak::new(),
+            &EngineConfig::default(),
+            Arc::default(),
+        );
+        let identity = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 7,
+            shard_id: 0,
+        };
+        let replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        let mut m = openraft::RaftMetrics::<Types>::new_initial(2);
+        (m.current_term, m.current_leader) = (1, Some(2));
+        assert_eq!(known_by(&m), (1, Some(n(2))), "leading");
+        // Halted, it stopped on a storage error; any way it stopped is alike here.
+        m.running_state = Err(openraft::errors::Fatal::Panicked);
+        let halted = known_by(&m);
+        lock(&groups.routes).insert(identity, (0, n(3)));
+        assert_eq!(groups.route_by(identity, &replicas, halted), (n(3), 0));
+        // Node 3 names the Primary Replica of term 2: it goes there.
+        groups.refused_by(identity, &replicas, (n(3), 2), Some(n(1)), halted);
+        assert_eq!(groups.route_by(identity, &replicas, halted), (n(1), 2));
     }
 
     /// thoth-ng-5eyq.26.3: a Node holding no Replica of the Shard, which hears of the next
