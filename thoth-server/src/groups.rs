@@ -3642,8 +3642,9 @@ pub(crate) fn write_error(
 /// the Primary Replica, then, for [`GET_WITHIN`] in all, its Visibility generation consumed
 /// every Delete job record applied by then, which the manifest's job states come from
 /// (`Shard::job_records_applied_through`), so not the writes after the last of them. So a job's
-/// state reads no lower than one any Primary Replica answered before, unless this Replica's
-/// Visibility worker is stalled, when it reads as it stands. Refused as a get is.
+/// state reads no lower than one any Primary Replica answered before. Refused as a get is, and
+/// as a get not applied in time is, to be asked again, while the Visibility generation is
+/// behind at the end of the wait.
 pub(crate) async fn jobs_read(
     replica: &Replica,
     here: (ShardIdentity, Uuid),
@@ -3659,7 +3660,10 @@ pub(crate) async fn jobs_read(
     let applied = shard.applied().map_or(0, |a| a.seq);
     let through = applied.min(shard.job_records_applied_through());
     let consumed = || shard.pin().manifest().derived_checkpoints.visibility_seq;
-    while consumed() < through && tokio::time::Instant::now() < deadline {
+    while consumed() < through {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(get_error(replica, here, GetError::Behind));
+        }
         tokio::time::sleep(POLL).await;
     }
     Ok(())

@@ -1250,28 +1250,26 @@ fn the_primary_replica_s_node_killed_in_the_middle_of_a_delete_job_the_next_resu
 }
 
 /// thoth-ng-5eyq.26.12: a Delete job's state read through its Primary Replica right after the
-/// role moves to another Replica reads no lower than the last read before, though that
-/// Replica's Visibility worker steps only every half second, far behind the job's chunks: the
-/// read waits for it to consume the job's records it applied. Read as the Replica's manifest
-/// stood, it would read a few chunks back.
+/// role moves to another Replica, whose Visibility worker is held on its disk chunks behind the
+/// last read, reads no lower than that read: the read waits for the worker to consume the job's
+/// records the Replica applied, and is asked again past its wait, until the disk is released
+/// 5 s later. Read as the Replica's manifest stood, now or at the end of its wait, it would
+/// read chunks back.
 #[test]
 fn a_delete_job_s_state_read_after_its_primary_replica_moves_reads_no_lower_than_before() {
     const MATCHES: u64 = 120;
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let configs: Vec<Config> = (dirs.iter().enumerate())
-        .map(|(i, d)| {
-            let mut config = one_key_chunks(d.path());
-            if i > 0 {
-                config.engine.visibility.interval = Duration::from_millis(500);
-                config.engine.visibility.apply_interval = Duration::from_millis(500);
-            }
-            config
-        })
-        .collect();
-    let nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    let configs: Vec<Config> = dirs.iter().map(|d| one_key_chunks(d.path())).collect();
+    let disk = Arc::new(HeldFs::default());
+    let fs = Arc::clone(&disk);
+    let nodes = cluster_on(&network, &configs, move |i| match i {
+        1 => Arc::new(Held(Arc::clone(&fs))),
+        _ => Arc::new(RealFs),
+    });
     create(&nodes[0], &decl("jobs", 1, 3));
-    let identity = same(&nodes).collection(1, "jobs").unwrap().identity(0);
+    let c = same(&nodes).collection(1, "jobs").unwrap().clone();
+    let identity = c.identity(0);
     hand_to(&nodes, 0, identity);
     runtime().block_on(async {
         for i in 0..MATCHES {
@@ -1285,26 +1283,41 @@ fn a_delete_job_s_state_read_after_its_primary_replica_moves_reads_no_lower_than
         Some("completed") => u64::MAX,
         _ => state["resolved"].as_u64().unwrap(),
     };
-    let mut seen = Vec::new();
-    for _ in 0..3 {
-        hand_to(&nodes, 0, identity);
-        // Some chunks on, through Node 0, whose worker keeps up.
-        let before = runtime().block_on(async {
-            let from: u64 = seen.last().map_or(0, |(_, after)| *after);
+    // Some chunks on, through Node 0, whose worker keeps up.
+    let past = |from: u64| {
+        runtime().block_on(async {
             loop {
                 let state = job_state(&nodes[0], "jobs", &job).await;
-                if resolved(&state) >= from.saturating_add(5) {
+                if resolved(&state) >= from {
                     return resolved(&state);
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        });
-        assert!(before < MATCHES, "the job ended before the role moved");
-        hand_to(&nodes, 1, identity);
-        let after = resolved(&runtime().block_on(job_state(&nodes[1], "jobs", &job)));
-        seen.push((before, after));
-        assert!(after >= before, "read lower after the role moved: {seen:?}");
-    }
+        })
+    };
+    let held = past(5);
+    let visibility = (dirs[1].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1")
+        .join("visibility");
+    assert!(visibility.is_dir(), "{visibility:?}");
+    disk.hold(visibility);
+    until(Duration::from_secs(30), "Node 1's worker not held", || {
+        !disk.waited.lock().unwrap().is_empty()
+    });
+    let before = past(held + 10);
+    assert!(before < MATCHES, "the job ended before the role moved");
+    hand_to(&nodes, 1, identity);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        disk.release();
+    });
+    let after = resolved(&runtime().block_on(job_state(&nodes[1], "jobs", &job)));
+    release.join().unwrap();
+    assert!(
+        after >= before,
+        "read lower after the role moved: {after} after {before}"
+    );
     hand_to(&nodes, 0, identity);
     let done = runtime().block_on(job_finished(&nodes[2], "jobs", &job));
     assert_eq!(done["resolved"], json!(MATCHES), "{done}");
