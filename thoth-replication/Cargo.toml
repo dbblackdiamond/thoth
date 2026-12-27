@@ -15,7 +15,8 @@ openraft.workspace = true
 openraft-rt.workspace = true
 openraft-rt-tokio.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
-futures-util.workspace = true
+# `std` for `FutureExt::catch_unwind`: a panic applying committed entries halts the Replica.
+futures-util = { workspace = true, features = ["std"] }
 serde.workspace = true
 ciborium.workspace = true
 crc32c.workspace = true

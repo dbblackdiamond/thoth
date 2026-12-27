@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::future::{poll_fn, Future};
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
@@ -458,6 +459,8 @@ struct Applying {
     bytes: AtomicU64,
     /// Why the Replica's group stopped, if not on its storage ([`Replica::halted`]).
     halted: OnceLock<String>,
+    /// Tests only: the Op id whose Batch panics as it is handed over ([`Replica::panic_applying`]).
+    panic_on: OnceLock<Vec<u8>>,
 }
 
 /// A Replica's Engine Shard, once it has one: a Replica brought up from a Shard snapshot has none
@@ -848,13 +851,22 @@ impl Replica {
         })
     }
 
-    /// Why this Replica's group stopped, if neither its storage nor a panic stopped it: its
-    /// Engine refused a committed entry for the entry itself (RS2), or a Shard snapshot's
-    /// capture, build or install failed a check, not on its disk (RS6). Within one release no
-    /// entry [`Self::write`] proposes is refused so, as every check runs before it proposes; an
-    /// entry a Replica of another release decodes or limits otherwise may be.
+    /// Why this Replica's group stopped, if its storage did not stop it: its Engine refused a
+    /// committed entry for the entry itself, or it panicked applying committed entries, in its
+    /// state machine or its Engine's writer (RS2); or a Shard snapshot's capture, build or install
+    /// failed a check, not on its disk (RS6). Within one release no entry [`Self::write`] proposes
+    /// is refused so, as every check runs before it proposes; an entry a Replica of another
+    /// release decodes or limits otherwise may be. Held in memory only: a Node restart applies
+    /// the entry again.
     pub fn halted(&self) -> Option<&str> {
         self.applying.halted.get().map(String::as_str)
+    }
+
+    /// Tests only: this Replica's state machine panics as it hands its Engine the committed
+    /// Batch of Op id `op_id`, as an Engine bug would, until the Replica is dropped.
+    #[doc(hidden)]
+    pub fn panic_applying(&self, op_id: &[u8]) {
+        let _ = self.applying.panic_on.set(op_id.to_vec());
     }
 
     /// The entries this Replica's state machine has handed its Engine and not yet seen
@@ -1468,11 +1480,12 @@ impl StateMachine {
 
     /// The error that stops this Replica's application at committed entry `entry`, which its
     /// Engine failed to apply for `e` (RS2); a refusal of the entry itself, one its Engine
-    /// decides from the entry alone, not its storage failing, is kept ([`Replica::halted`]).
+    /// decides from the entry alone, or its writer panicking on it, not its storage failing, is
+    /// kept ([`Replica::halted`]).
     fn failed(&self, entry: &LogId, e: &AppendError) -> io::Error {
         let what = format!("committed entry {entry} failed to apply, and no later one is: {e}");
         tracing::error!(%entry, error = %e, "Replication group: a committed entry failed to apply");
-        let refusal = matches!(
+        let halts = matches!(
             e,
             AppendError::Refused(_)
                 | AppendError::BatchBytesTooLarge { .. }
@@ -1481,10 +1494,25 @@ impl StateMachine {
                 | AppendError::EmptyOpId
                 | AppendError::ReservedOpId
                 | AppendError::EngineRecord
-        );
-        if refusal {
+        ) || matches!(e, AppendError::Failed(f) if matches!(**f, LogError::WriterPanicked));
+        if halts {
             let _ = self.applying.halted.set(format!("entry {entry}: {e}"));
         }
+        io::Error::other(what)
+    }
+
+    /// The error that stops this Replica's application on `panic`, raised while it applied
+    /// committed entries, its Engine's synchronous part and its own checks included: halted, as
+    /// on a refusal ([`Self::failed`]), never taken for its storage. One that repeats on an entry
+    /// repeats on every Replica applying it, and stopping their Nodes would stop every Shard they
+    /// hold; a Node restart applies the entry again, so a panic that does not repeat clears.
+    fn panicked(&self, panic: Box<dyn std::any::Any + Send>) -> io::Error {
+        let what = (panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        tracing::error!(panic = %what, "Replication group: a panic applying committed entries");
+        let what = format!("a panic applying committed entries, and no later one is: {what}");
+        let _ = self.applying.halted.set(what.clone());
         io::Error::other(what)
     }
 
@@ -1594,6 +1622,9 @@ impl StateMachine {
             let id = entry_id(&log_id);
             let mut answer: Answer = match entry.payload {
                 EntryPayload::Normal(p) => {
+                    if self.applying.panic_on.get() == Some(&p.op_id) {
+                        panic!("injected: a panic handing over entry {log_id}");
+                    }
                     let committed = CommittedBatch {
                         entry: id,
                         proposed_at_ms: p.proposed_at_ms,
@@ -1932,17 +1963,30 @@ impl RaftStateMachine<Types> for StateMachine {
     /// Returns only once the Engine has answered every entry handed over, each after publishing
     /// its PK and document state (`Shard::apply_committed`): openraft counts the range applied
     /// only then, and a get's wait for its Read barrier ([`Replica::get`], RS3) ends no sooner.
+    ///
+    /// A panic while it applies halts this Replica as a refusal does ([`Self::panicked`]).
     async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
     where
         S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
     {
-        match self.blocking {
+        // Unwind safe as nothing of this state machine is used past a panic: openraft stops the
+        // group on the error and drops it; the entries handed over and their counts go with the
+        // `Flight` unwound.
+        let applied = match self.blocking {
             // This task blocks its thread and never yields, so it never takes tokio's
             // cooperative budget, which only a yield refills: a poll past it would wait for
             // that yield, for ever.
-            true => tokio::task::coop::unconstrained(self.apply_all(&mut entries)).await?,
-            false => self.apply_all(&mut entries).await?,
-        }
+            true => {
+                let all = tokio::task::coop::unconstrained(self.apply_all(&mut entries));
+                AssertUnwindSafe(all).catch_unwind().await
+            }
+            false => {
+                AssertUnwindSafe(self.apply_all(&mut entries))
+                    .catch_unwind()
+                    .await
+            }
+        };
+        applied.unwrap_or_else(|panic| Err(self.panicked(panic)))?;
         // A purge held back for the durable Replication checkpoint, if one now covers more.
         self.wal.purge_deferred().await
     }
