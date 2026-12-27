@@ -380,6 +380,10 @@ pub(crate) struct Shared {
     pub(crate) vis_applied: std::sync::atomic::AtomicU64,
     /// Held across each visibility worker step, so a Shard's workers take turns.
     pub(crate) visibility_turn: Mutex<()>,
+    /// On a Shard with a Replication group, the last Seq of the last engine Batch (a Delete
+    /// job's record) it applied, or its committed Seq at open if none since
+    /// ([`Shard::job_records_applied_through`]).
+    job_records: std::sync::atomic::AtomicU64,
     /// Committed Seq minus `visibility_seq`, and minus the compaction horizon (per `shard`).
     visibility_lag: [::metrics::Gauge; 5],
     /// Rate limits client appends while the indexing lag is over the freshness target.
@@ -1223,6 +1227,7 @@ impl Shard {
             None => (None, None),
         };
         let vis_applied = crate::visibility::applied_at_open(&slot.keyspaces.vis)?;
+        let job_records = committed.seq.into();
         let shared = Arc::new(Shared {
             fs,
             paths,
@@ -1243,6 +1248,7 @@ impl Shard {
             vis_durable: 0.into(),
             vis_applied: vis_applied.into(),
             visibility_turn: Mutex::default(),
+            job_records,
             visibility_lag: metrics.visibility_lag.clone(),
             throttle: throttle::Throttle::new(&config, &metrics, &engine.backlogged),
             manifests: Arc::new(manifests),
@@ -1645,6 +1651,7 @@ impl Shard {
                 op_id_retention_ms,
                 batch,
             } = committed;
+            let engine = batch.op_id.starts_with(RESERVED_OP_ID_PREFIX);
             let (mut records, mut at) = (Vec::new(), 0);
             while at < batch.frames.len() {
                 let (record, len) =
@@ -1658,12 +1665,29 @@ impl Shard {
                 proposed_at_ms,
                 retention_ms: op_id_retention_ms,
             };
-            self.send_apply(entry, Some(batch), None)
+            Ok((engine, self.send_apply(entry, Some(batch), None)?))
         })();
+        let shared = Arc::clone(&self.shared);
         async move {
-            let answer = sent?.await.unwrap_or_else(|_| Err(writer_gone()))?;
-            Ok(answer.expect("an entry with a Batch is answered with it"))
+            let (engine, sent) = sent?;
+            let answer = sent.await.unwrap_or_else(|_| Err(writer_gone()))?;
+            let appended = answer.expect("an entry with a Batch is answered with it");
+            if engine {
+                // Before the apply answers, so a Read barrier waited out finds it.
+                (shared.job_records)
+                    .fetch_max(appended.ack.last_seq, std::sync::atomic::Ordering::Release);
+            }
+            Ok(appended)
         }
+    }
+
+    /// On a Shard with a Replication group, the last Seq of the last engine Batch, a Delete
+    /// job's command, chunk or completion, it applied, or its committed Seq at open if it applied
+    /// none since: once the Visibility generation consumed it, the committed manifest holds each
+    /// Delete job's state as every entry applied by then left it, as only those Batches change
+    /// one (INVARIANTS.md RS11).
+    pub fn job_records_applied_through(&self) -> u64 {
+        (self.shared.job_records).load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Applies a committed entry that carries no Batch, a Membership change (`membership`, its

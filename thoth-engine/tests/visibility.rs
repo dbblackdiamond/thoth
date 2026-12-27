@@ -3143,9 +3143,11 @@ fn a_replicated_shards_own_worker_appends_no_job_record_and_leaves_the_job_pendi
 #[test]
 fn a_replicated_shards_job_resolves_through_its_group_alike_and_holds_back_until_consumed() {
     let g = group_with_reds();
-    g.submit(7);
+    let submitted = g.submit(7);
     // After the cut: pk-11 is new and red, pk-4 put blue (its red Revision live at the cut).
     g.write("c", vec![doc("pk-11", "red"), doc("pk-4", "blue")]);
+    // What a job's state read waits for: the job's records, not the writes after them.
+    assert_eq!(g.shard.job_records_applied_through(), submitted);
     let mut own = VisibilityWorker::new(&g.shard, None, g.config.clone()).unwrap();
     let mut jobs = VisibilityWorker::for_jobs(&g.shard, g.config.clone()).unwrap();
     // Nothing until the generation holds the job.
@@ -3155,6 +3157,7 @@ fn a_replicated_shards_job_resolves_through_its_group_alike_and_holds_back_until
     let mut batches = Vec::new();
     while let Some((name, records)) = jobs.next_job_batch(&g.shard, consumed, &|| false).unwrap() {
         consumed = g.engine(&name, records.clone()).unwrap();
+        assert_eq!(g.shard.job_records_applied_through(), consumed);
         // The next waits for the generation to consume this one: computed now, it would be
         // this one again.
         assert_eq!(

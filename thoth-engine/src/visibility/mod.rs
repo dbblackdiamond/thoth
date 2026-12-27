@@ -1464,7 +1464,9 @@ pub(crate) fn background(
                     // Caught up with the log: let more gather, so the next step's flushes
                     // serve more records. A full step leaves a backlog: no wait. Nor does a
                     // Delete job pending, resolved next, else each of its records would cost
-                    // a wait; unless it waits for the Segments.
+                    // a wait; unless it waits for the Segments. A Shard with a Replication
+                    // group resolves through its Primary Replica's resolver, which this worker
+                    // does not know: every Replica skips the wait while a job is pending (VG9).
                     VisibilityStep::Applied { through }
                         if through < from + step_records
                             && (!jobs_pending(h)
