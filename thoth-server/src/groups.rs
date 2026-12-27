@@ -45,7 +45,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::{Clock, SystemClock};
@@ -110,6 +110,10 @@ pub(crate) enum GroupMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ready: Option<(Uuid, Ready)>,
     },
+    /// Asks a Data Replica, before its Primary Replica hands it the role as its Node stops
+    /// ([`leave`]), whether it takes it: refused once its own Node began its planned stop
+    /// ([`Groups::refuses_hand_over`]), and where it does not run (thoth-ng-5eyq.26.14).
+    TakesRole,
 }
 
 /// The answer to a [`GroupMessage::Probe`].
@@ -357,7 +361,16 @@ where
                 ),
                 GroupMessage::Vote(rpc) => answer(raft.vote(rpc).await),
                 GroupMessage::PreVote(rpc) => answer(raft.pre_vote(rpc).await),
-                GroupMessage::TransferLeader(rpc) => answer(raft.handle_transfer_leader(rpc).await),
+                GroupMessage::TransferLeader(rpc) => {
+                    // Even one its Node answered `TakesRole` to before its stop began: only the
+                    // message naming it, so the others still drop their lease for the target.
+                    let leaving = (*rpc.to_node_id() == to).then(|| groups.refuses_hand_over());
+                    match leaving.flatten() {
+                        Some(why) => answer::<TransferLeaderResponse<Types>>(Err(why)),
+                        None => answer(raft.handle_transfer_leader(rpc).await),
+                    }
+                }
+                GroupMessage::TakesRole => answer(groups.refuses_hand_over().map_or(Ok(()), Err)),
                 GroupMessage::SnapshotChunk {
                     transfer,
                     n,
@@ -730,6 +743,13 @@ pub struct Groups {
     not_open: Arc<Mutex<Vec<NotOpen>>>,
     /// The hand-overs of this Node's planned stop, once begun ([`Self::leave_all`]).
     leaving: Mutex<Option<tokio::task::JoinHandle<Vec<Option<bool>>>>>,
+    /// Whether this Node's planned stop began, from then on: it takes no hand-over
+    /// ([`Self::refuses_hand_over`]).
+    left: AtomicBool,
+    /// Where each Replica's watch tells of its group stopped by its storage or a panic
+    /// ([`watch`]), and the end the Coordinator takes once ([`Self::failures`]).
+    failures: std::sync::mpsc::Sender<(ShardIdentity, String)>,
+    failed: Mutex<Option<std::sync::mpsc::Receiver<(ShardIdentity, String)>>>,
     /// The Primary Replicas held here as the planned stop began, and those handed over.
     handed_over: OnceLock<(usize, usize)>,
     /// Numbers each start, so that an open a stop overtook knows it.
@@ -1279,9 +1299,13 @@ impl Groups {
         config: &EngineConfig,
         not_open: Arc<Mutex<Vec<NotOpen>>>,
     ) -> Self {
+        let (failures, failed) = std::sync::mpsc::channel();
         Self {
             node,
             running: OnceLock::new(),
+            left: AtomicBool::new(false),
+            failures,
+            failed: Mutex::new(Some(failed)),
             fs,
             transport,
             catalog,
@@ -1428,6 +1452,36 @@ impl Groups {
         self.node
     }
 
+    /// The messages of this Node's Replica of Shard `shard` to the others of its group.
+    fn network(&self, shard: ShardIdentity) -> Network {
+        Network {
+            shard,
+            transport: Arc::clone(&self.transport),
+            catalog: self.catalog.clone(),
+            chunk_bytes: self.chunk_bytes,
+        }
+    }
+
+    /// Whether this Node is at [`Level::REPLICATION`] or above, where a planned stop asks each
+    /// Data Replica whether it takes the role before handing it over ([`leave`]).
+    fn at_replication_level(&self) -> bool {
+        (self.catalog.upgrade()).is_some_and(|c| c.snapshot().at_least(Level::REPLICATION))
+    }
+
+    /// Why this Node takes no hand-over of a Primary Replica's role, once its planned stop began
+    /// ([`Self::leave_all`]): so two Nodes stopping at once never hand the role to each other
+    /// (thoth-ng-5eyq.26.14). Below [`Level::REPLICATION`] it takes one as before.
+    fn refuses_hand_over(&self) -> Option<String> {
+        let leaving = self.left.load(Ordering::SeqCst) && self.at_replication_level();
+        leaving.then(|| format!("Node {} is leaving: it takes no hand-over", self.node))
+    }
+
+    /// The end of the channel each Replica's watch tells of its group stopped by its storage or
+    /// a panic ([`watch`]), for the Coordinator to stop the Node: once, `None` after.
+    pub(crate) fn failures(&self) -> Option<std::sync::mpsc::Receiver<(ShardIdentity, String)>> {
+        lock(&self.failed).take()
+    }
+
     /// The runtime and syncer of the groups, made at the first call.
     fn running(&self) -> std::io::Result<&Running> {
         if let Some(running) = self.running.get() {
@@ -1497,12 +1551,7 @@ impl Groups {
             id == self.node.as_u128() && initializes(identity, voters) == Some(self.node);
         let voters: BTreeSet<NodeId> = voters.iter().map(Uuid::as_u128).collect();
         let (fs, syncer) = (Arc::clone(&self.fs), running.syncer.clone());
-        let network = Network {
-            shard: identity,
-            transport: Arc::clone(&self.transport),
-            catalog: self.catalog.clone(),
-            chunk_bytes: self.chunk_bytes,
-        };
+        let network = self.network(identity);
         let options = Options {
             // Decided as it opens.
             raft: Arc::clone(&self.raft),
@@ -1513,12 +1562,8 @@ impl Groups {
             freshness_clock: Arc::clone(&self.freshness.clock),
             published: Some(published),
         };
-        let prober = Network {
-            shard: identity,
-            transport: Arc::clone(&self.transport),
-            catalog: self.catalog.clone(),
-            chunk_bytes: self.chunk_bytes,
-        };
+        let prober = self.network(identity);
+        let failures = self.failures.clone();
         let (rule, node, hints) = (self.freshness.clone(), self.node, Arc::clone(&self.hints));
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
@@ -1590,6 +1635,7 @@ impl Groups {
                             let raft = replica.raft().clone();
                             let held = Arc::downgrade(&replica);
                             tokio::spawn(keep_membership(raft, held, identity, kept));
+                            tokio::spawn(watch(Arc::downgrade(&replica), identity, failures));
                             Member::Running(replica)
                         }
                         Err(why) => {
@@ -2308,7 +2354,9 @@ impl Groups {
     /// and each Primary Replica here hands its role to another Data Replica ([`leave`]), all at
     /// once on the groups' runtime, so no group waits out an election timeout. Returns at once:
     /// called as the Node stops serving, the hand-overs run while its calls in flight drain.
+    /// From then on this Node takes no hand-over itself ([`Self::refuses_hand_over`]).
     pub fn leave_all(&self) {
+        self.left.store(true, Ordering::SeqCst);
         let Some(running) = self.running.get() else {
             return;
         };
@@ -2318,7 +2366,11 @@ impl Groups {
             // that starts meanwhile stops with the rest, its group electing.
             let replicas = self.running_replicas().into_iter();
             let by = tokio::time::Instant::now() + LEAVE_WITHIN;
-            let all = futures_util::future::join_all(replicas.map(|(i, r)| leave(i, r, by)));
+            // Below 0.0.4 no Data Replica is asked, as a Node of an earlier release reads no
+            // `TakesRole`: each is handed the role as before.
+            let ask = self.at_replication_level();
+            let leave = |(i, r)| leave(i, r, by, ask.then(|| self.network(i)));
+            let all = futures_util::future::join_all(replicas.map(leave));
             *leaving = Some(running.runtime.spawn(all));
         }
     }
@@ -2330,10 +2382,9 @@ impl Groups {
         self.leave_all();
         let leaving = lock(&self.leaving).take();
         if let (Some(running), Some(leaving)) = (self.running.get(), leaving) {
-            // Each `leave` ends by its bound; this one stands for them all, should one not.
-            // shortcut: the last Node of a full shutdown, no Data Replica left to answer, waits
-            // out the hand-over bound, lifted once a shutdown of the whole cluster is known as
-            // one and skips the hand-overs (thoth-ng-5eyq.26)
+            // Each `leave` ends by its bound; this one stands for them all, should one not. The
+            // last Node of a full shutdown, the others gone or leaving, is refused by each at its
+            // ask, so it waits out no hand-over (thoth-ng-5eyq.26.14).
             let until = by.min(Instant::now() + LEAVE_WITHIN + Duration::from_secs(1));
             let bounded = async { tokio::time::timeout_at(until.into(), leaving).await };
             // Waiting on a runtime may not happen on an async thread: on a thread of its own.
@@ -2369,24 +2420,13 @@ impl Groups {
     }
 
     /// Whether this Node's Replica of Shard `identity` runs a group stopped by its storage or a
-    /// panic ([`stopped`]): its Shard failed here.
+    /// panic ([`failure`]): its Shard failed here. A request may find it before the Replica's
+    /// watch does ([`watch`]).
     pub(crate) fn failed_here(&self, identity: ShardIdentity) -> bool {
-        // shortcut: only a request finds a Shard failed, so a Data Replica whose Replication WAL
-        // fails in the background is noticed by none and its Shard runs on two Data Replicas
-        // unseen, lifted once the Node watches each Replica's group and stops itself
-        // (thoth-ng-5eyq.26)
-        let replica = match lock(&self.members).get(&identity) {
-            Some(Member::Running(replica)) => Arc::clone(replica),
-            _ => return false,
-        };
-        let state = replica
-            .raft()
-            .metrics()
-            .borrow_watched()
-            .running_state
-            .clone();
-        let failed = matches!(state, Err(fatal) if fatal != openraft::errors::Fatal::Stopped);
-        failed && replica.halted().is_none()
+        match lock(&self.members).get(&identity) {
+            Some(Member::Running(replica)) => failure(replica).is_some(),
+            _ => false,
+        }
     }
 
     /// Once a planned stop's hand-overs ended ([`Self::hand_over_by`]): the Primary Replicas held
@@ -2458,15 +2498,24 @@ const HAND_OVER_WITHIN: Duration = Duration::from_secs(5);
 /// so the Replicas' stops and the Shards' closes have 9 s at least.
 const LEAVE_WITHIN: Duration = Duration::from_secs(10);
 
+/// How long a planned stop waits for a Data Replica's answer to whether it takes the role
+/// ([`GroupMessage::TakesRole`]) before it tries the next: an answer from memory, so one not
+/// back by then is from a Node gone, hung, or too loaded to take the role in time.
+const TAKES_ROLE_WITHIN: Duration = Duration::from_secs(1);
+
 /// Takes `replica`, of Shard `identity`, out of its group's elections, as its Node stops, and
 /// if it is the Primary Replica hands its role to another Data Replica, the most caught up
 /// first, the next if one does not answer in time ([`Replica::hand_over`]). Within
 /// [`HAND_OVER_WITHIN`] for each, and by `by` for all; a hand-over that does not complete is
-/// logged, and the Replica stops all the same. Whether it handed the role over, if it held it.
+/// logged, and the Replica stops all the same. Through `asking`, at [`Level::REPLICATION`] and
+/// above, each is first asked whether it takes the role, within [`TAKES_ROLE_WITHIN`] and by
+/// `by`, and passed over at once unless it does: one whose Node is leaving too, gone or hung
+/// (thoth-ng-5eyq.26.14). Whether it handed the role over, if it held it.
 async fn leave(
     identity: ShardIdentity,
     replica: Arc<Replica>,
     by: tokio::time::Instant,
+    asking: Option<Network>,
 ) -> Option<bool> {
     let raft = replica.raft();
     // Taken back, the role would cost its group an election once this Replica stops.
@@ -2482,13 +2531,24 @@ async fn leave(
     let voters = m.membership_config.membership().voter_ids();
     let mut others: Vec<NodeId> = voters.filter(|v| *v != m.id).collect();
     others.sort_by_key(|to| std::cmp::Reverse(matched(to)));
-    // shortcut: two Nodes stopping at once can hand the Primary Replica to a Node that is also
-    // leaving, lifted once a leaving Node tells the others, which then take no hand-over
-    // (thoth-ng-5eyq.26)
+    let left = || by.saturating_duration_since(tokio::time::Instant::now());
     for to in others {
-        let within =
-            HAND_OVER_WITHIN.min(by.saturating_duration_since(tokio::time::Instant::now()));
-        match replica.hand_over(to, within).await {
+        // shortcut: a Node that begins to leave after it answered refuses the hand-over that
+        // follows (`Groups::refuses_hand_over`), which this Replica waits out to the end of its
+        // `within` before it stops and its group elects; try the next at once once a refused
+        // hand-over is told from one slow to be taken (thoth-ng-5eyq.78)
+        if let Some(asking) = &asking {
+            let within = TAKES_ROLE_WITHIN.min(left());
+            if let Err(e) = (asking.to(to))
+                .call_within::<()>(GroupMessage::TakesRole, within)
+                .await
+            {
+                let to = Uuid::from_u128(to);
+                tracing::info!(shard = %identity.label(), %to, error = %e, "a Data Replica takes no hand-over, leaving too or not reached: the next is tried");
+                continue;
+            }
+        }
+        match replica.hand_over(to, HAND_OVER_WITHIN.min(left())).await {
             Ok(()) => {
                 let to = Uuid::from_u128(to);
                 tracing::info!(shard = %identity.label(), %to, "the Primary Replica here is handed over: this Node stops");
@@ -2501,8 +2561,49 @@ async fn leave(
             }
         }
     }
-    tracing::warn!(shard = %identity.label(), "no Data Replica answered the hand-over of the Primary Replica here: this Node stops all the same, and its group elects");
+    tracing::warn!(shard = %identity.label(), "no Data Replica took the hand-over of the Primary Replica here, none answering or each leaving too: this Node stops all the same, and its group elects");
     Some(false)
+}
+
+/// Why `replica`'s group stopped, if by its storage (its Replication WAL or its Engine) or a
+/// panic: not shut down, as its Node stops or its Collection is dropped, nor halted at an entry
+/// its Engine refuses or a Shard snapshot a check refuses ([`Replica::halted`]), which stop no
+/// Node ([`stopped`]). A panic counts as its storage does: the group does not run again on this
+/// Replica until its Node restarts, whatever stopped it.
+fn failure(replica: &Replica) -> Option<String> {
+    let state = (replica.raft().metrics().borrow_watched().running_state).clone();
+    match state {
+        Err(fatal) if fatal != openraft::errors::Fatal::Stopped && replica.halted().is_none() => {
+            Some(format!("its Replication group stopped: {fatal}"))
+        }
+        _ => None,
+    }
+}
+
+/// Watches `replica`'s group, Shard `identity`'s, until it stops: stopped by its storage or a
+/// panic ([`failure`]), it tells `failures`, and the Coordinator stops the Node as on a Shard of
+/// one copy that failed (`Coordinator::failed`), with no call to find it: else a Data Replica
+/// failing in the background leaves its Shard on the others unseen (thoth-ng-5eyq.26.14).
+async fn watch(
+    replica: Weak<Replica>,
+    identity: ShardIdentity,
+    failures: std::sync::mpsc::Sender<(ShardIdentity, String)>,
+) {
+    let Some(mut metrics) = replica.upgrade().map(|r| r.raft().metrics()) else {
+        return;
+    };
+    // A change sent as the Raft ends is still seen once its sender is gone.
+    while metrics.borrow_watched().running_state.is_ok() {
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+    // Halted, it was told so before its group stopped.
+    let Some(why) = replica.upgrade().and_then(|r| failure(&r)) else {
+        return;
+    };
+    tracing::error!(shard = %identity.label(), why, "a Replica's group stopped on its storage or a panic, with no call to find it: its Node stops");
+    let _ = failures.send((identity, why));
 }
 
 /// How long a Primary Replica waits for the Search-only Replica it added last to take the entry

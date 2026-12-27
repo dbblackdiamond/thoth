@@ -835,6 +835,31 @@ impl Coordinator {
             .join(format!("shard-{shard}"))
     }
 
+    /// Fails each Shard whose Replica's group here stopped on its storage or a panic, as each
+    /// Replica's watch tells (`groups::watch`), as a call that found it would
+    /// ([`Coordinator::failed`]): the Node stops, so a Data Replica failing in the background is
+    /// not left unseen (thoth-ng-5eyq.26.14). On a thread of its own, holding the Coordinator only
+    /// while it fails one, until the groups are dropped; a failure told before it runs waits.
+    fn watch_failures(self: &Arc<Self>) {
+        let Some(failures) = self.groups.failures() else {
+            return;
+        };
+        let this = Arc::downgrade(self);
+        let watch = move || {
+            while let Ok((identity, why)) = failures.recv() {
+                let Some(this) = this.upgrade() else { return };
+                let catalog = this.catalog.snapshot();
+                if let Some((c, at)) = locate(&catalog, identity) {
+                    this.failed(c, at, ApiError::ShardFailed(why));
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("thoth-group-failures".into());
+        thread
+            .spawn(watch)
+            .expect("a thread for the groups' failures");
+    }
+
     /// Reconciles what the Catalog places on this Node after each change it applies, on a
     /// thread of its own, until the Coordinator is dropped or stops
     /// ([`Coordinator::reconcile_placed`]), and starts the drop task of each `dropping`
@@ -845,14 +870,16 @@ impl Coordinator {
     /// definition its Replicas are building is not active for its Collection, every
     /// [`REPORT_EVERY`] too, to report it once built. It starts the Codebook thread too, which
     /// it wakes after each change applied (`coordinator::codebooks`). It stops the Server once
-    /// the Node cannot follow its Catalog ([`CatalogStore::cannot_follow`]). A Server whose Node is
-    /// alone for good ([`Coordinator::open`]) starts it once in an `Arc`.
+    /// the Node cannot follow its Catalog ([`CatalogStore::cannot_follow`]), and once a Replica's
+    /// group here stops on its storage or a panic ([`Coordinator::watch_failures`]). A Server
+    /// whose Node is alone for good ([`Coordinator::open`]) starts it once in an `Arc`.
     pub fn follow(self: &Arc<Self>) {
         let Some(applied) = self.catalog.watch_applied() else {
             return;
         };
         self.start_codebooks();
         self.watch_stalls();
+        self.watch_failures();
         let this = Arc::downgrade(self);
         // Holds the Coordinator only while it reconciles, not while a change made here holds
         // `changes`, so a Coordinator dropped meanwhile is dropped by its owner.

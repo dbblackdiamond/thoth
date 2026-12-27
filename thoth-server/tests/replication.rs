@@ -296,8 +296,8 @@ fn shard_op(request: &[u8]) -> Option<String> {
     }
 }
 
-/// The kind of a Shard's Replication group's Raft message `request` carries, if it is one:
-/// `Append`, `Vote`, `PreVote` or `TransferLeader`.
+/// The kind of a Shard's Replication group's message `request` carries, if it is one: `Append`,
+/// `Vote`, `PreVote`, `TransferLeader`, `TakesRole`...
 fn group_message(request: &[u8]) -> Option<String> {
     use ciborium::Value;
     let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
@@ -311,6 +311,8 @@ fn group_message(request: &[u8]) -> Option<String> {
         ("ShardGroup", Some((_, Value::Map(message)))) => {
             message.first()?.0.as_text().map(str::to_owned)
         }
+        // A message without fields.
+        ("ShardGroup", Some((_, Value::Text(message)))) => Some(message.clone()),
         _ => None,
     }
 }
@@ -1768,12 +1770,88 @@ fn a_shard_whose_replica_s_disk_fails_stops_its_node_and_its_group_elects_among_
     });
 }
 
+/// thoth-ng-5eyq.26.14: Node 2, of three, holds a Data Replica of a Collection of one Shard, not
+/// its Primary Replica, and the disk under its Replication WAL fails. Writes go through Node 0 to
+/// the Primary Replica there, and no shard op reaches Node 2, so no call finds its Replica failed.
+/// Node 2 stops all the same, as a Node whose Shard of one copy failed does, the Shard listed not
+/// open, and the others write on. Fails without the Replica's watch: Node 2 serves on, the
+/// Shard's writes held by two Data Replicas unseen.
+#[test]
+fn a_data_replica_whose_replication_wal_fails_with_no_call_to_find_it_stops_its_node() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let disk = Arc::new(HeldFs::default());
+    let fs = Arc::clone(&disk);
+    let nodes = cluster_on(&network, &configs, move |i| match i {
+        2 => Arc::new(Held(Arc::clone(&fs))),
+        _ => Arc::new(RealFs),
+    });
+    create(&nodes[0], &decl("failing", 1, 3));
+    let c = same(&nodes).collection(1, "failing").unwrap().clone();
+    let identity = c.identity(0);
+    hand_to(&nodes, 0, identity);
+    runtime().block_on(async {
+        let (status, written) =
+            until_ok(Duration::from_secs(30), || put(&nodes[0], "failing", 0, "")).await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+    });
+    // Each shard op Node 2 is sent, counted from now on.
+    let ops = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&ops);
+    wrap(&network, nodes[2].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if shard_op(&request).is_some() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            handler(request)
+        })
+    });
+    let wal = (dirs[2].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1")
+        .join("wal");
+    assert!(wal.is_dir(), "{wal:?}");
+    disk.fail(wal);
+    let start = Instant::now();
+    let mut i = 1;
+    while nodes[2].coordinator.stopping().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "Node 2 serves on"
+        );
+        runtime().block_on(async {
+            let (status, written) = put(&nodes[0], "failing", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        });
+        i += 1;
+    }
+    assert_eq!(nodes[2].coordinator.stopping(), Some(Stop::ShardFailed));
+    assert_eq!(ops.load(Ordering::SeqCst), 0, "a call reached Node 2");
+    let listed = nodes[2].coordinator.not_open();
+    assert_eq!(
+        (listed.len(), listed[0].collection_id),
+        (1, c.id),
+        "{listed:?}"
+    );
+    assert_eq!(readyz(&nodes[2]).0, StatusCode::SERVICE_UNAVAILABLE);
+    runtime().block_on(async {
+        let (status, written) = put(&nodes[1], "failing", i, "").await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        let (status, got) = get(&nodes[1], "failing", i).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+    });
+}
+
 /// Node 2, of three, holds the Primary Replica of a Collection of one Shard, whose group fails
-/// there on its disk with no call that finds it; then a search's round on Node 2 finds it failed:
-/// through Node 2, a search it serves on its own Replica; through Node 0, a round sent to Node 2,
-/// as a Node routing a search there sends it (any Replica serves a search, so Node 0 serves its
-/// own: thoth-ng-5eyq.11). Node 2 stops as a Node whose Shard of one copy failed does, and the
-/// others elect: a search through Node 0 is answered.
+/// there on its disk; then a search's round on Node 2 finds it failed: through Node 2, a search
+/// it serves on its own Replica; through Node 0, a round sent to Node 2, as a Node routing a
+/// search there sends it (any Replica serves a search, so Node 0 serves its own:
+/// thoth-ng-5eyq.11). Node 2 stops as a Node whose Shard of one copy failed does, its Replica's
+/// watch or the search finding it first (thoth-ng-5eyq.26.14), and the others elect: a search
+/// through Node 0 is answered.
 fn a_search_finds_a_replica_s_group_failed(through: usize) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1821,7 +1899,6 @@ fn a_search_finds_a_replica_s_group_failed(through: usize) {
             .running_state
             .is_err()
     });
-    assert_eq!(nodes[2].coordinator.stopping(), None);
     if through != 2 {
         let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
         let transport = network
@@ -3880,6 +3957,148 @@ fn a_planned_stop_whose_hand_over_no_data_replica_answers_stops_all_the_same_in_
             StatusCode::OK
         );
     });
+}
+
+/// thoth-ng-5eyq.26.14: the last Node of a full shutdown. Of three Nodes, the two that do not hold
+/// the Primary Replica stop as planned, then the one holding it: no Data Replica is left to take
+/// the role, and each, asked first whether it takes it, is passed over at once, so the close
+/// waits out no hand-over. Fails without the ask: each Data Replica tried for 5 s, 10 s in all.
+#[test]
+fn the_last_node_of_a_full_shutdown_waits_out_no_hand_over() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let identity = same(&nodes)
+        .collection(1, "replicated")
+        .unwrap()
+        .identity(0);
+    hand_to(&nodes, 0, identity);
+    runtime().block_on(async {
+        let put = || put(&nodes[0], "replicated", 0, "");
+        assert_eq!(
+            until_ok(Duration::from_secs(30), put).await.0,
+            StatusCode::OK
+        );
+    });
+    for _ in 1..3 {
+        planned_stop(&network, nodes.remove(1));
+    }
+    let (closed, handed_over) = planned_stop(&network, nodes.remove(0));
+    assert_eq!(handed_over, Some((1, 0)));
+    // The hand-overs alone take 10 s without the ask: what is left is the Replica's stop.
+    assert!(closed < Duration::from_secs(8), "{closed:?}");
+}
+
+/// The Node of `nodes` whose Replica of Shard `identity` the Primary Replica on `nodes[p]` hands
+/// its role to first as its Node stops, each Data Replica holding every entry it holds: the one
+/// of the lowest id. Waits until each does.
+fn first_handed(nodes: &[Node], p: usize, identity: ShardIdentity) -> usize {
+    until(Duration::from_secs(60), "every entry held", || {
+        let m = replica_on(&nodes[p], identity)
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .clone();
+        let mut matched = m.replication.unwrap_or_default().into_values();
+        matched.all(|l| l.map(|l| l.index) == m.last_log_index)
+    });
+    let others = (0..nodes.len()).filter(|k| *k != p);
+    others.min_by_key(|k| nodes[*k].id()).unwrap()
+}
+
+/// Three Nodes, the Primary Replica of a Collection of one Shard on Node 0 and a write applied
+/// everywhere; the Node Node 0 hands the role to first ([`first_handed`]), which leaves, and the
+/// other, which stays, by id.
+fn two_stopping(network: &Arc<InMemoryNetwork>, dirs: &[tempfile::TempDir]) -> TwoStopping {
+    let nodes = cluster(network, dirs, Duration::from_secs(30));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let identity = same(&nodes)
+        .collection(1, "replicated")
+        .unwrap()
+        .identity(0);
+    hand_to(&nodes, 0, identity);
+    runtime().block_on(async {
+        let put = || put(&nodes[0], "replicated", 0, "");
+        assert_eq!(
+            until_ok(Duration::from_secs(30), put).await.0,
+            StatusCode::OK
+        );
+    });
+    let leaving = first_handed(&nodes, 0, identity);
+    let staying = 3 - leaving;
+    let ids = (nodes[leaving].id(), nodes[staying].id());
+    TwoStopping {
+        nodes,
+        identity,
+        leaving,
+        ids,
+    }
+}
+
+struct TwoStopping {
+    nodes: Vec<Node>,
+    identity: ShardIdentity,
+    /// The index of the Node that leaves.
+    leaving: usize,
+    /// The ids of the Node that leaves and of the one that stays.
+    ids: (Uuid, Uuid),
+}
+
+/// The id of the Node of `nodes` whose Replica of Shard `identity` leads its group, once one does.
+fn led_by(nodes: &[Node], identity: ShardIdentity) -> Uuid {
+    nodes[led(nodes, identity)].id()
+}
+
+/// thoth-ng-5eyq.26.14: two Nodes stopping at once. The Data Replica the Primary Replica would
+/// hand its role to first began its planned stop as the Primary Replica's Node stops as planned:
+/// asked, it takes no hand-over, and the role goes to the other. Fails without the ask and the
+/// refusal: the Node leaving takes it, and its group elects once it stops.
+#[test]
+fn a_planned_stop_hands_the_primary_replica_to_no_node_leaving_too() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let TwoStopping {
+        mut nodes,
+        identity,
+        leaving,
+        ids: (_, staying),
+    } = two_stopping(&network, &dirs);
+    nodes[leaving].coordinator.stop(Stop::Terminated);
+    let (_, handed_over) = planned_stop(&network, nodes.remove(0));
+    assert_eq!(handed_over, Some((1, 1)));
+    assert_eq!(led_by(&nodes, identity), staying);
+}
+
+/// thoth-ng-5eyq.26.14: a Node that began its planned stop after it answered whether it takes the
+/// role, as two Nodes stopping at once may, answered for here by a handler that takes every ask:
+/// it refuses the hand-over that follows, so it never leads, and the Primary Replica's Node stops
+/// once it waited it out, its group electing the Data Replica that stays. Fails without the
+/// refusal: the Node leaving takes the role.
+#[test]
+fn a_node_leaving_refuses_a_hand_over_it_said_it_would_take() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let TwoStopping {
+        mut nodes,
+        identity,
+        leaving,
+        ids: (gone, staying),
+    } = two_stopping(&network, &dirs);
+    let mut takes = Vec::new();
+    ciborium::into_writer(&Ok::<(), String>(()), &mut takes).unwrap();
+    wrap(&network, gone, move |handler| {
+        Arc::new(
+            move |request: Vec<u8>| match group_message(&request).as_deref() {
+                Some("TakesRole") => Box::pin(std::future::ready(takes.clone())),
+                _ => handler(request),
+            },
+        )
+    });
+    nodes[leaving].coordinator.stop(Stop::Terminated);
+    let (_, handed_over) = planned_stop(&network, nodes.remove(0));
+    assert_eq!(handed_over, Some((1, 0)));
+    assert_eq!(led_by(&nodes, identity), staying);
 }
 
 /// thoth-ng-5eyq.75: a planned stop hands its Primary Replica over to a Data Replica whose disk

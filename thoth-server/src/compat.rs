@@ -861,6 +861,9 @@ fn group_messages() -> Vec<GroupCall> {
             },
             ready: Some((node(2), ready())),
         },
+        // Whether a Data Replica takes the role as its Primary Replica's Node stops
+        // (thoth-ng-5eyq.26.14), answered as `chunk` is.
+        GroupMessage::TakesRole,
     ];
     let call = |message| GroupCall::ShardGroup {
         shard: group_shard(),
