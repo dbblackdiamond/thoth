@@ -750,6 +750,8 @@ pub struct Groups {
     /// ([`watch`]), and the end the Coordinator takes once ([`Self::failures`]).
     failures: std::sync::mpsc::Sender<(ShardIdentity, String)>,
     failed: Mutex<Option<std::sync::mpsc::Receiver<(ShardIdentity, String)>>>,
+    /// Tests only: Replicas started from now on run no watch ([`Self::hold_watch`]).
+    unwatched: AtomicBool,
     /// The Primary Replicas held here as the planned stop began, and those handed over.
     handed_over: OnceLock<(usize, usize)>,
     /// Numbers each start, so that an open a stop overtook knows it.
@@ -1306,6 +1308,7 @@ impl Groups {
             left: AtomicBool::new(false),
             failures,
             failed: Mutex::new(Some(failed)),
+            unwatched: AtomicBool::new(false),
             fs,
             transport,
             catalog,
@@ -1482,6 +1485,13 @@ impl Groups {
         lock(&self.failed).take()
     }
 
+    /// Tests only: the Replicas started from now on run no watch ([`watch`]), so only a call
+    /// finds a group failed ([`Self::failed_here`]).
+    #[doc(hidden)]
+    pub fn hold_watch(&self) {
+        self.unwatched.store(true, Ordering::SeqCst);
+    }
+
     /// The runtime and syncer of the groups, made at the first call.
     fn running(&self) -> std::io::Result<&Running> {
         if let Some(running) = self.running.get() {
@@ -1563,7 +1573,7 @@ impl Groups {
             published: Some(published),
         };
         let prober = self.network(identity);
-        let failures = self.failures.clone();
+        let failures = (!self.unwatched.load(Ordering::SeqCst)).then(|| self.failures.clone());
         let (rule, node, hints) = (self.freshness.clone(), self.node, Arc::clone(&self.hints));
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
@@ -1635,7 +1645,11 @@ impl Groups {
                             let raft = replica.raft().clone();
                             let held = Arc::downgrade(&replica);
                             tokio::spawn(keep_membership(raft, held, identity, kept));
-                            tokio::spawn(watch(Arc::downgrade(&replica), identity, failures));
+                            // By a `Weak`: a Replica started again, or stopped while its stop was
+                            // cut short, is let go of, and its watch then tells nothing.
+                            if let Some(failures) = failures {
+                                tokio::spawn(watch(Arc::downgrade(&replica), identity, failures));
+                            }
                             Member::Running(replica)
                         }
                         Err(why) => {
@@ -2533,10 +2547,9 @@ async fn leave(
     others.sort_by_key(|to| std::cmp::Reverse(matched(to)));
     let left = || by.saturating_duration_since(tokio::time::Instant::now());
     for to in others {
-        // shortcut: a Node that begins to leave after it answered refuses the hand-over that
-        // follows (`Groups::refuses_hand_over`), which this Replica waits out to the end of its
-        // `within` before it stops and its group elects; try the next at once once a refused
-        // hand-over is told from one slow to be taken (thoth-ng-5eyq.78)
+        // shortcut: a target that starts leaving after its answer refuses the hand-over, waited
+        // out to `within`, try the next at once once a refusal is told from a slow take
+        // (thoth-ng-5eyq.78)
         if let Some(asking) = &asking {
             let within = TAKES_ROLE_WITHIN.min(left());
             if let Err(e) = (asking.to(to))
@@ -3142,29 +3155,23 @@ pub(crate) fn not_primary(
 /// Data Replicas. A Replica behind its group's purge does not stop: it is sent a Shard snapshot,
 /// which it installs over its state (INVARIANTS.md RS7).
 pub(crate) fn stopped(replica: &Replica, identity: ShardIdentity, why: impl Display) -> ApiError {
-    let state = replica
-        .raft()
-        .metrics()
-        .borrow_watched()
-        .running_state
-        .clone();
-    match state {
-        Ok(()) | Err(openraft::errors::Fatal::Stopped) => {
-            tracing::warn!(shard = %identity.label(), %why, "the Replication group stopped on this Replica");
-            ApiError::ShardUnavailable
-        }
-        // Halted, not by its storage (`Replica::halted`): an entry its Engine refuses (RS2), or a
-        // Shard snapshot a check refused (RS6). The entry, not this Node, is at fault, and every
-        // Replica of its release halts on it alike; stopping their Nodes would stop the cluster
-        // for one Shard (INVARIANTS RS2).
-        Err(_) if replica.halted().is_some() => {
-            let halted = replica.halted().unwrap_or_default();
+    if let Some(failed) = failure(replica) {
+        return ApiError::ShardFailed(failed);
+    }
+    match replica.halted() {
+        // Halted, not by its storage: an entry its Engine refuses (RS2), or a Shard snapshot a
+        // check refused (RS6). The entry, not this Node, is at fault, and every Replica of its
+        // release halts on it alike; stopping their Nodes would stop the cluster for one Shard
+        // (INVARIANTS RS2).
+        Some(halted) => {
             crate::host::shard_open_gauge(identity).set(0.0);
             tracing::error!(shard = %identity.label(), halted, "the Replica halted, not on its storage: its Shard is unavailable here");
-            ApiError::ShardUnavailable
         }
-        Err(fatal) => ApiError::ShardFailed(format!("its Replication group stopped: {fatal}")),
+        None => {
+            tracing::warn!(shard = %identity.label(), %why, "the Replication group stopped on this Replica");
+        }
     }
+    ApiError::ShardUnavailable
 }
 
 /// A write's refusal by `replica`, Node `here`'s Replica of Shard `identity`, as the routing

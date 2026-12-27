@@ -838,8 +838,11 @@ impl Coordinator {
     /// Fails each Shard whose Replica's group here stopped on its storage or a panic, as each
     /// Replica's watch tells (`groups::watch`), as a call that found it would
     /// ([`Coordinator::failed`]): the Node stops, so a Data Replica failing in the background is
-    /// not left unseen (thoth-ng-5eyq.26.14). On a thread of its own, holding the Coordinator only
-    /// while it fails one, until the groups are dropped; a failure told before it runs waits.
+    /// not left unseen (thoth-ng-5eyq.26.14). A Shard of a Collection its Catalog lists as
+    /// dropping is let be, as its drop stops the Replica and removes its files; one its Catalog
+    /// does not list as active otherwise still stops the Node, as its group did fail, though it
+    /// names no Shard not open. On a thread of its own, holding the Coordinator only while it
+    /// fails one, until the groups are dropped; a failure told before it runs waits.
     fn watch_failures(self: &Arc<Self>) {
         let Some(failures) = self.groups.failures() else {
             return;
@@ -849,8 +852,18 @@ impl Coordinator {
             while let Ok((identity, why)) = failures.recv() {
                 let Some(this) = this.upgrade() else { return };
                 let catalog = this.catalog.snapshot();
-                if let Some((c, at)) = locate(&catalog, identity) {
-                    this.failed(c, at, ApiError::ShardFailed(why));
+                let dropping = |c: &Collection| {
+                    c.id.as_u128() == identity.collection_id && c.state == CollectionState::Dropping
+                };
+                match locate(&catalog, identity) {
+                    Some((c, at)) => {
+                        this.failed(c, at, ApiError::ShardFailed(why));
+                    }
+                    None if catalog.collections.iter().any(dropping) => {}
+                    None => {
+                        tracing::error!(shard = %identity.label(), why, "a Replica's group failed, of a Collection this Node's Catalog does not list as active: the Server stops");
+                        this.stop(Stop::ShardFailed);
+                    }
                 }
             }
         };

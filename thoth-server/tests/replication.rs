@@ -1846,12 +1846,12 @@ fn a_data_replica_whose_replication_wal_fails_with_no_call_to_find_it_stops_its_
 }
 
 /// Node 2, of three, holds the Primary Replica of a Collection of one Shard, whose group fails
-/// there on its disk; then a search's round on Node 2 finds it failed: through Node 2, a search
-/// it serves on its own Replica; through Node 0, a round sent to Node 2, as a Node routing a
-/// search there sends it (any Replica serves a search, so Node 0 serves its own:
-/// thoth-ng-5eyq.11). Node 2 stops as a Node whose Shard of one copy failed does, its Replica's
-/// watch or the search finding it first (thoth-ng-5eyq.26.14), and the others elect: a search
-/// through Node 0 is answered.
+/// there on its disk with no call that finds it, its Replica's watch held back
+/// (`Groups::hold_watch`, thoth-ng-5eyq.26.14); then a search's round on Node 2 finds it failed:
+/// through Node 2, a search it serves on its own Replica; through Node 0, a round sent to Node 2,
+/// as a Node routing a search there sends it (any Replica serves a search, so Node 0 serves its
+/// own: thoth-ng-5eyq.11). Node 2 stops as a Node whose Shard of one copy failed does, and the
+/// others elect: a search through Node 0 is answered.
 fn a_search_finds_a_replica_s_group_failed(through: usize) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1864,6 +1864,7 @@ fn a_search_finds_a_replica_s_group_failed(through: usize) {
         2 => Arc::new(Held(Arc::clone(&fs))),
         _ => Arc::new(RealFs),
     });
+    nodes[2].coordinator.groups().hold_watch();
     create(&nodes[0], &decl("failing", 1, 3));
     let c = same(&nodes).collection(1, "failing").unwrap().clone();
     let identity = c.identity(0);
@@ -1899,6 +1900,7 @@ fn a_search_finds_a_replica_s_group_failed(through: usize) {
             .running_state
             .is_err()
     });
+    assert_eq!(nodes[2].coordinator.stopping(), None);
     if through != 2 {
         let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
         let transport = network
@@ -3960,9 +3962,11 @@ fn a_planned_stop_whose_hand_over_no_data_replica_answers_stops_all_the_same_in_
 }
 
 /// thoth-ng-5eyq.26.14: the last Node of a full shutdown. Of three Nodes, the two that do not hold
-/// the Primary Replica stop as planned, then the one holding it: no Data Replica is left to take
-/// the role, and each, asked first whether it takes it, is passed over at once, so the close
-/// waits out no hand-over. Fails without the ask: each Data Replica tried for 5 s, 10 s in all.
+/// the Primary Replica stop as planned, then the one holding it. Their addresses take each call
+/// and never answer, as a host gone whose connection hangs, counting the messages they are sent:
+/// each is asked once whether it takes the role, passed over once its ask goes unanswered for
+/// 1 s, and sent no hand-over, so the close waits out none. Fails without the ask: neither is
+/// asked, and each is tried for 5 s, 10 s in all.
 #[test]
 fn the_last_node_of_a_full_shutdown_waits_out_no_hand_over() {
     let network = InMemoryNetwork::new(0, Faults::default());
@@ -3981,13 +3985,35 @@ fn the_last_node_of_a_full_shutdown_waits_out_no_hand_over() {
             StatusCode::OK
         );
     });
+    let (asked, handed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let cluster = network.keyed(Some(blake3::hash(CLUSTER_KEY.as_bytes())));
     for _ in 1..3 {
-        planned_stop(&network, nodes.remove(1));
+        let leaving = nodes.remove(1);
+        let gone = leaving.id();
+        planned_stop(&network, leaving);
+        let (asked, handed) = (Arc::clone(&asked), Arc::clone(&handed));
+        cluster.serve(
+            &gone.to_string(),
+            Arc::new(move |request: Vec<u8>| {
+                match group_message(&request).as_deref() {
+                    Some("TakesRole") => asked.fetch_add(1, Ordering::SeqCst),
+                    Some("TransferLeader") => handed.fetch_add(1, Ordering::SeqCst),
+                    _ => 0,
+                };
+                Box::pin(std::future::pending())
+            }),
+        );
     }
     let (closed, handed_over) = planned_stop(&network, nodes.remove(0));
     assert_eq!(handed_over, Some((1, 0)));
-    // The hand-overs alone take 10 s without the ask: what is left is the Replica's stop.
-    assert!(closed < Duration::from_secs(8), "{closed:?}");
+    let counts = (asked.load(Ordering::SeqCst), handed.load(Ordering::SeqCst));
+    assert_eq!(
+        counts,
+        (2, 0),
+        "asked whether they take the role, and handed it"
+    );
+    // A backstop: the hand-overs alone take 10 s without the ask, 2 s with it.
+    assert!(closed < Duration::from_secs(9), "{closed:?}");
 }
 
 /// The Node of `nodes` whose Replica of Shard `identity` the Primary Replica on `nodes[p]` hands
