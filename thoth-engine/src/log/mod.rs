@@ -210,6 +210,12 @@ pub enum LogError {
     /// The writer stopped (it panicked, or the Shard is closing).
     #[error("{0}")]
     WriterStopped(String),
+    /// The writer panicked while it held this committed entry, applying it or a group with it
+    /// (`Shard::apply_committed`, `Shard::apply_without_batch`): not its disk failing, so its
+    /// Replica halts the Shard rather than stop its Node (INVARIANTS.md RS2). The writer then
+    /// fails every later request, as after any panic.
+    #[error("the canonical log writer panicked applying the entry")]
+    WriterPanicked,
     /// Compaction inputs that are not listed, not seq-adjacent, or past `pk_directory_seq`.
     #[error("compaction refused: {0}")]
     CompactionRefused(String),

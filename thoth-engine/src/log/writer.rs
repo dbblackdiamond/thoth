@@ -51,6 +51,30 @@ pub(crate) struct EntryBatch {
 /// An [`Apply`]'s answer: its Batch's, `None` for an entry without one.
 pub(crate) type Answer = tokio::sync::oneshot::Receiver<Result<Option<Appended>, AppendError>>;
 
+type Reply = tokio::sync::oneshot::Sender<Result<Option<Appended>, AppendError>>;
+
+/// The replies of the committed entries a group applies: if the writer panics holding them, each
+/// is answered [`LogError::WriterPanicked`] as it unwinds, not dropped, which would read as the
+/// writer stopped on its disk, so its Replica halts the Shard and its Node serves on (RS2).
+struct Holding(Vec<Reply>);
+
+impl Holding {
+    fn take(&mut self) -> Vec<Reply> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let panicked = AppendError::Failed(Arc::new(LogError::WriterPanicked));
+            for reply in self.take() {
+                let _ = reply.send(Err(panicked.clone()));
+            }
+        }
+    }
+}
+
 /// What the writer serves. Compaction's requests go through it so they never race a seal.
 pub(crate) enum Message {
     Batch(Box<Request>),
@@ -413,18 +437,14 @@ impl Writer {
             return answer_all(applies, AppendError::NotReplicated);
         };
         let mut batches = Vec::new();
-        let (mut replies, mut decided) = (Vec::new(), Vec::new());
+        let mut decided = Vec::new();
+        let (replies, applies): (Vec<_>, Vec<_>) = (applies.into_iter())
+            .map(|a| (a.reply, (a.entry, a.batch, a.membership)))
+            .unzip();
+        let mut replies = Holding(replies);
         // Op id -> (payload hash, Batch, commit time) of each Batch this group writes.
         let mut written: HashMap<Vec<u8>, ([u8; 32], usize, u64)> = HashMap::new();
-        let mut applies = applies.into_iter();
-        while let Some(a) = applies.next() {
-            let Apply {
-                entry,
-                batch,
-                membership,
-                reply,
-            } = a;
-            replies.push(reply);
+        for (entry, batch, membership) in applies {
             // Indexes alone order a committed history: a later entry's Primary term is never
             // lower.
             if let Some(applied) = position.entry.filter(|last| entry.index <= last.index) {
@@ -474,7 +494,7 @@ impl Writer {
                 Err(e) => {
                     self.fail(LogError::OpDirectory(e));
                     let e = AppendError::Failed(Arc::clone(self.failure.as_ref().unwrap()));
-                    for reply in replies.into_iter().chain(applies.map(|a| a.reply)) {
+                    for reply in replies.take() {
                         let _ = reply.send(Err(e.clone()));
                     }
                     return;
@@ -494,7 +514,7 @@ impl Writer {
             position.seq = self.next_seq - 1;
             self.shared.set_live_checkpoint(position);
         }
-        for (reply, d) in replies.into_iter().zip(decided) {
+        for (reply, d) in replies.take().into_iter().zip(decided) {
             let outcome = match (d, &acks) {
                 (_, Err(e)) => Err(e.clone()),
                 (Decided::Written { i, deduped }, Ok(acks)) => Ok(Some(Appended {

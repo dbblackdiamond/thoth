@@ -759,6 +759,56 @@ fn a_shard_with_a_group_opens_only_with_one_and_one_with_batches_is_not_given_on
     append(&s, "op-2", vec![put("pk", b"w")]).unwrap();
 }
 
+/// thoth-ng-5eyq.26.19: the writer panics as it applies a group of committed entries, here at the
+/// group's Canonical sync, as an Engine bug would. It answers every entry of the group
+/// `LogError::WriterPanicked`, never drops one, so its Replica halts the Shard rather than take
+/// the entry for a failed disk and stop its Node (RS2); and it holds nothing another Shard of its
+/// Engine takes: a Shard beside it writes on. Fails without the writer's guard on the group's
+/// replies: each entry is answered `WriterStopped`, as on a failed disk.
+#[test]
+fn a_writer_panicking_on_committed_entries_answers_each_panicked_and_its_engine_writes_on() {
+    let h = harness();
+    let engine = Engine::open(
+        &h.root.join("derived").join("directories"),
+        h.config.clone(),
+    );
+    let engine = engine.unwrap();
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let shard = engine.open_replicated_shard(gate_fs, &h.root, IDENTITY, h.clock.clone());
+    let shard = Arc::new(shard.unwrap());
+    let other = thoth_engine::log::ShardIdentity {
+        shard_id: IDENTITY.shard_id + 1,
+        ..IDENTITY
+    };
+    let beside = h.root.with_file_name("beside");
+    let beside = engine.open_shard(Arc::new(RealFs), &beside, other, h.clock.clone());
+    let beside = beside.unwrap();
+    append(&beside, "before", vec![put("pk", b"before")]).unwrap();
+    // The first entry holds the writer at its sync; three more queue behind it, and the writer
+    // takes them as one group, which panics at its own sync.
+    gate.close();
+    let held = shard.apply_committed(committed(&shard, 1, 10_000, 1, 0));
+    gate.wait_for_blocked(1);
+    let group: Vec<_> = (2..5)
+        .map(|i| shard.apply_committed(committed(&shard, i, 10_000, i as u16, 0)))
+        .collect();
+    gate.allow(1);
+    block_on(held).unwrap();
+    gate.wait_for_blocked(1);
+    gate.open_panicking();
+    for (i, answer) in group.into_iter().enumerate() {
+        let answer = block_on(answer);
+        let panicked = matches!(&answer, Err(AppendError::Failed(e)) if matches!(**e, LogError::WriterPanicked));
+        assert!(panicked, "entry {}: {answer:?}", i + 2);
+    }
+    for i in 0..3 {
+        append(&beside, &format!("after-{i}"), vec![put("pk", b"after")]).unwrap();
+    }
+    assert!(beside.get(b"pk").unwrap().is_some());
+    let closing = std::thread::spawn(move || drop(shard));
+    join_within(closing, "closing the panicked Shard");
+}
+
 fn dead(shard: &Shard, index: u64, at: u64, op: &str, retention_ms: u64) -> CommittedBatch {
     CommittedBatch {
         entry: entry(index),
