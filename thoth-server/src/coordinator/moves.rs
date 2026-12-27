@@ -8,7 +8,7 @@
 //! (`hand_over.rs`).
 use super::{holds_primary, lock, ApiError, Coordinator, NotOpen};
 use crate::catalog::{
-    Catalog, CatalogError, Change, Collection, CollectionState, Move, ShardRange,
+    Catalog, CatalogError, Change, Collection, CollectionState, Level, Move, ShardRange, REPLICATED,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -33,16 +33,36 @@ impl Coordinator {
         shard: u32,
         destination: Uuid,
     ) -> Result<(), ApiError> {
+        self.start_move_from(collection, shard, None, destination)
+            .await
+    }
+
+    /// [`Self::start_move`], of the Replica on `source` if given (`POST /cluster/moves`'s
+    /// `source`): for a Shard of one Replica, it must be its Primary Replica, and is not proposed,
+    /// so Stage 1b's change is as before; for a replicated Shard it is required, and the call
+    /// returns once the Move is listed, its group's Primary Replica bringing its Membership to
+    /// it (replication design section 9). [`ApiError::MoveRefused`] for a source the Shard does
+    /// not place there, or none for a replicated Shard, and as the change's apply refuses it.
+    pub async fn start_move_from(
+        self: &Arc<Self>,
+        collection: Uuid,
+        shard: u32,
+        source: Option<Uuid>,
+        destination: Uuid,
+    ) -> Result<(), ApiError> {
         let until = Instant::now() + self.server.request_deadline * 9 / 10;
         let this = Arc::clone(self);
         // Commits the change and pins a Shard's Manifest: blocking.
         let started = tokio::task::spawn_blocking(move || {
-            let m = {
+            let (m, replicated) = {
                 let _change = lock(&this.changes);
-                let m = this.listed_move(collection, shard, destination)?;
+                let listed = this.listed_move(collection, shard, source, destination)?;
                 this.reconcile_placed();
-                m
+                listed
             };
+            if replicated {
+                return Ok(());
+            }
             // A Collection of before's Replicas open, their pins taken, at the reconcile of the
             // version that records its field dictionary, none before (thoth-ng-5eyq.79).
             let c = this.applied_collection(collection).ok();
@@ -69,9 +89,16 @@ impl Coordinator {
             .map_err(|e| ApiError::Internal(e.to_string()))?
     }
 
-    /// The Move of Shard `shard` of Collection `id` to `destination` the Catalog lists: listed
-    /// already, or started by a change this commits.
-    fn listed_move(&self, id: Uuid, shard: u32, destination: Uuid) -> Result<Move, ApiError> {
+    /// The Move of Shard `shard` of Collection `id` from `source`, if given, to `destination` the
+    /// Catalog lists, listed already or started by a change this commits, and whether the Shard
+    /// is replicated.
+    fn listed_move(
+        &self,
+        id: Uuid,
+        shard: u32,
+        source: Option<Uuid>,
+        destination: Uuid,
+    ) -> Result<(Move, bool), ApiError> {
         let listed = |catalog: &Catalog| {
             let c = (catalog.collections.iter())
                 .find(|c| c.id == id && c.state == CollectionState::Active)
@@ -83,24 +110,45 @@ impl Coordinator {
                 let why = format!("no Node {destination} in the cluster");
                 return Err(ApiError::NotFound(why));
             }
-            Ok(s.moving.clone().filter(|m| m.destination == destination))
+            let from = |m: &Move| source.is_none_or(|n| n == m.source);
+            let m = (s.moving.clone()).filter(|m| m.destination == destination && from(m));
+            Ok((m, s.replicated(), s.primary_replica))
         };
-        if let Some(m) = listed(&self.catalog.snapshot())? {
-            return Ok(m);
+        let catalog = self.catalog.snapshot();
+        let (m, replicated, primary) = listed(&catalog)?;
+        if let Some(m) = m {
+            return Ok((m, replicated));
         }
+        // A Shard of one Replica moves from its Primary Replica: its change names no source, as
+        // before, which a Node of an earlier release reads.
+        let source = match (replicated, source) {
+            (false, Some(n)) if Some(n) != primary => {
+                return Err(ApiError::MoveRefused(format!("the Primary Replica of Shard {shard} of {id} is on Node {primary:?}, not {n}: a Shard of one Replica moves from it")));
+            }
+            (false, _) => None,
+            (true, source) => {
+                let below = catalog.refuses_below_level(Level::REPLICATION, REPLICATED);
+                if let Some(why) = below {
+                    return Err(ApiError::MoveRefused(why));
+                }
+                source
+            }
+        };
         // Applying the change checks the rest, against the Catalog it is applied to.
         let change = Change::StartMove {
             id,
             shard,
             destination,
+            source,
         };
         self.commit_held(change).map_err(|e| match e {
             CatalogError::Refused(why) => ApiError::MoveRefused(why),
             CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
             e => ApiError::Internal(format!("starting a Move: {e}")),
         })?;
-        let m = listed(&self.catalog.snapshot())?;
-        m.ok_or_else(|| ApiError::Internal("the Move started is not listed".into()))
+        let (m, ..) = listed(&self.catalog.snapshot())?;
+        let m = m.ok_or_else(|| ApiError::Internal("the Move started is not listed".into()))?;
+        Ok((m, replicated))
     }
 
     /// Holds each Shard of `c` hosted here as the Catalog's Moves ask ([`Self::hold_move`]).
@@ -112,8 +160,8 @@ impl Coordinator {
         };
         for shard in &host.shards {
             let shard_id = shard.identity.shard_id;
-            // A replicated Shard is never moved, and its group, not the Catalog, names its
-            // Primary Replica: nothing to hold, and no pin of a Move to release.
+            // A replicated Shard's Move is a change of its group's Membership, and its group, not
+            // the Catalog, names its Primary Replica: nothing to hold, and no pin to release.
             let Some(s) = (c.shards.iter()).find(|s| s.shard_id == shard_id && !s.replicated())
             else {
                 continue;
@@ -2751,9 +2799,16 @@ mod tests {
             what,
         );
 
-        // Moved back to A, which it left: it finishes.
+        // Moved back to A, which it left: it finishes. A source named that is not its Primary
+        // Replica is refused (thoth-ng-5eyq.26.7); its Primary Replica, B, is the Move's as before.
         let (c, before, through) = now(&b);
-        rt.block_on(a.start_move(c.id, shard_id, a.node_id()))
+        let wrong = a.start_move_from(c.id, shard_id, Some(a.node_id()), a.node_id());
+        let refused = rt.block_on(wrong);
+        assert!(
+            matches!(&refused, Err(ApiError::MoveRefused(why)) if why.contains("Primary Replica")),
+            "{refused:?}"
+        );
+        rt.block_on(a.start_move_from(c.id, shard_id, Some(b.node_id()), a.node_id()))
             .unwrap();
         let what = "moved back to A";
         ended_on_b(

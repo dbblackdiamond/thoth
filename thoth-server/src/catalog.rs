@@ -320,10 +320,25 @@ pub enum Change {
     /// makes. Refused for a destination out of the cluster, draining or holding a Replica of the
     /// Shard, for a Shard with no Primary Replica or moving already, and between Nodes whose
     /// releases do not allow it ([`Catalog::refuses_move`], clustering design section 13.5).
+    ///
+    /// Of a replicated Shard, `source` names the Node whose Replica it replaces (replication
+    /// design section 9, "Placement, Moves and Collection-wide gates"): a Data Replica's is
+    /// replaced as a drained one is ([`ShardRange::replacements`]), the Move listed beside it, at
+    /// its bootstrap until the destination holds no state of the Shard
+    /// ([`Change::ReplacementEmpty`]), at its catch-up at once where the destination holds the
+    /// Shard's Search-only Replica, promoted in place, which the Catalog then places no more; a
+    /// Search-only Replica's is placed on the destination under a new Replica incarnation, the
+    /// source's kept until its group's Primary Replica takes it out ([`Change::SearchOnlyRemoved`]).
+    /// Refused below [`Level::REPLICATION`]; without `source`; for a source holding no Replica of
+    /// the Shard; for a destination holding a Data Replica of it, or its Search-only Replica for
+    /// a Search-only source; and while the Shard lists a Move or a replacement. Never set for a
+    /// Shard of one Replica, which refuses it: its source is its Primary Replica.
     StartMove {
         id: Uuid,
         shard: u32,
         destination: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<Uuid>,
     },
     /// The Codebook version the Replicas of the active Collection `id` install for its vector
     /// definition `definition`, proposed by the Node that trained it (clustering design section
@@ -344,7 +359,10 @@ pub enum Change {
     /// Move `move_id` of Shard `shard` of the active Collection `id` hands over: its destination
     /// is the Shard's Primary Replica under the next Primary term, and its In-sync set alone. Its
     /// source keeps its Replica, serving nothing, until the retire. Refused for a Move not
-    /// listed, or not at its catch-up.
+    /// listed, or not at its catch-up. Of a replicated Shard's Data Replica, proposed by its
+    /// group's Primary Replica once the destination caught up: the Move only finishes from then
+    /// on, its group making the destination a Data Replica in the source's place next; refused
+    /// below [`Level::REPLICATION`], and unless the destination is placed.
     MoveHandedOver { id: Uuid, shard: u32, move_id: u64 },
     /// Move `move_id` of Shard `shard` of the active Collection `id` retires its source: the
     /// source leaves the Shard's Placement, whose Node then removes its Replica, and the Move
@@ -354,7 +372,10 @@ pub enum Change {
     /// or for making no progress (clustering design section 8): its destination leaves the
     /// Placement, whose Node then removes what it copied, and the source is the Primary Replica
     /// again, at its catch-up under a Primary term two above, past the one its hand-over may
-    /// have taken. Refused for a Move not listed, or handed over, which only finishes.
+    /// have taken. Refused for a Move not listed, or handed over, which only finishes. Of a
+    /// replicated Shard, by an operator, or by its group's Primary Replica once the destination
+    /// drains or leaves the cluster: the destination leaves the Placement, and the source's
+    /// replacement, if any, ends; no Primary term changes. Refused below [`Level::REPLICATION`].
     AbortMove { id: Uuid, shard: u32, move_id: u64 },
     /// Move `move_id` of Shard `shard` of the active Collection `id`, at its catch-up, its source
     /// lost, has its destination's copy promoted, by an operator (clustering design section
@@ -399,12 +420,13 @@ pub enum Change {
         replica: Uuid,
     },
     /// The Primary Replica of Shard `shard` of the active Collection `id` took the Search-only
-    /// Replica `replica` of the draining Node `node` out of its Replication group's Membership,
-    /// and the change committed: the Replica leaves the Shard's Placement, and its Node
-    /// reclaims its state once its group's committed Membership no longer holds it either
-    /// (replication design section 9, "Intent in the Catalog, Membership in the Replication group").
-    /// Refused unless the Node is draining and the Shard places that Replica there, and below
-    /// [`Level::REPLICATION`].
+    /// Replica `replica` of Node `node` out of its Replication group's Membership, and the change
+    /// committed: the Replica leaves the Shard's Placement, and its Node reclaims its state once
+    /// its group's committed Membership no longer holds it either (replication design section 9,
+    /// "Intent in the Catalog, Membership in the Replication group"). A Move from or to that
+    /// Replica ends. Refused unless the Shard places that Replica there and the Node drains, is
+    /// out of the cluster, or is the source or the destination of the Search-only Replica's Move
+    /// the Shard lists; and below [`Level::REPLICATION`].
     SearchOnlyRemoved {
         id: Uuid,
         shard: u32,
@@ -429,12 +451,14 @@ pub enum Change {
     /// the Shard lists the Node replacing it ([`ShardRange::replacements`]), chosen here alike on
     /// every Node, of the Nodes not draining: one holding no Replica of the Shard, the fewest
     /// Replicas first, the lowest id breaking ties; else one holding a Search-only Replica of
-    /// it, which is placed there no more. That Node joins the Placement only once it holds no
-    /// state of the Shard ([`Change::ReplacementEmpty`]). Proposed again once the Node replacing
-    /// it drains or leaves the cluster before the change of the Membership: it leaves the
-    /// Placement, and another is chosen. `supersedes` is the Node the proposer read as replacing
-    /// it, none for a first proposal. Refused below [`Level::REPLICATION`]; unless `node` holds
-    /// a Data Replica of the Shard and drains or left the cluster; unless the Shard still lists
+    /// it, promoted in place: no longer a Search-only Replica, it stays in the Placement. Another
+    /// joins the Placement only once it holds no state of the Shard ([`Change::ReplacementEmpty`]).
+    /// Proposed again once the Node replacing it drains or leaves the cluster before the change of
+    /// the Membership: it leaves the Placement, and another is chosen; a Move handed over to it
+    /// ends so too. `supersedes` is the Node the proposer read as replacing it, none for a first
+    /// proposal. Refused below [`Level::REPLICATION`]; unless `node` holds a Data Replica of the
+    /// Shard and drains, left the cluster, or is the source of a Move handed over that the Shard
+    /// lists to `supersedes`; unless the Shard still lists
     /// `supersedes` as replacing it, so a proposal read from an earlier Catalog never chooses
     /// another in place of a Node chosen since; while another of its Data Replicas, or this one
     /// by a Node not draining, is being replaced; and when no Node can replace it.
@@ -456,8 +480,8 @@ pub enum Change {
     /// its Node reclaiming its state once the committed Membership no longer holds it either.
     /// `by` is placed, if it was not: a Primary Replica adds only a Node placed, but a recovery of
     /// the Catalog may lose the change that placed it, and the group's committed Membership is
-    /// what the Catalog follows. Refused below [`Level::REPLICATION`], and unless the Shard lists
-    /// `by` as replacing `node`.
+    /// what the Catalog follows. A Move from `node` to `by` ends. Refused below
+    /// [`Level::REPLICATION`], and unless the Shard lists `by` as replacing `node`.
     DataReplicaReplaced {
         id: Uuid,
         shard: u32,
@@ -485,6 +509,16 @@ pub enum Change {
         primary_term: Option<u64>,
         definitions: BTreeSet<u64>,
     },
+    /// Shard `shard` of the active Collection `id`, holding fewer Search-only Replicas on Nodes in
+    /// the cluster and not draining than its Collection asks, is placed one anew, as its group's
+    /// Primary Replica proposes: on the first of the fewest Nodes not draining that hold no
+    /// Replica of it, by id, as a create places one ([`Catalog::search_only_free`]), under the
+    /// Replica incarnation this change gives it. A drained or lost Node's is so placed first,
+    /// then taken out once the new one caught up ([`Change::SearchOnlyRemoved`]). Refused below
+    /// [`Level::REPLICATION`]; while the Shard lists a Move or replaces a Data Replica, so a
+    /// Search-only Replica promoted in place is placed anew only once its promotion is reported;
+    /// and when it holds as many as asked, or no Node is free.
+    SearchOnlyPlaced { id: Uuid, shard: u32 },
 }
 
 /// openraft logs a change by it.
@@ -506,7 +540,11 @@ impl Display for Change {
                 id,
                 shard,
                 destination,
-            } => write!(f, "move {id} Shard {shard} to {destination}"),
+                source,
+            } => match source {
+                None => write!(f, "move {id} Shard {shard} to {destination}"),
+                Some(from) => write!(f, "move {id} Shard {shard} from {from} to {destination}"),
+            },
             Change::Codebook {
                 id,
                 definition,
@@ -588,6 +626,9 @@ impl Display for Change {
                 f,
                 "definitions of {id} Shard {shard} active on Replica {replica}"
             ),
+            Change::SearchOnlyPlaced { id, shard } => {
+                write!(f, "{id} Shard {shard}'s Search-only Replica placed anew")
+            }
         }
     }
 }
@@ -1190,7 +1231,16 @@ impl Catalog {
                 id,
                 shard,
                 destination,
+                source,
             } => {
+                let replicated = (self.collections.iter())
+                    .find(|c| c.id == id && c.state == CollectionState::Active)
+                    .is_some_and(|c| c.data_replicas > 1);
+                if replicated || source.is_some() {
+                    self.start_replicated_move((id, shard), source, destination, version)?;
+                    self.version = version;
+                    return Ok(version);
+                }
                 let state = self.nodes.get(&destination).map(|n| n.state);
                 // A Move copies files, keyspaces and log records its destination's release may
                 // not read; checked when applied, so every Node of a release refuses it alike.
@@ -1272,6 +1322,9 @@ impl Catalog {
             }
             Change::MoveBootstrapped { id, shard, move_id } => {
                 let (c, s, m) = self.listed_move(id, shard, move_id)?;
+                if s.replicated() {
+                    return Err(format!("Shard {shard} of {id} is replicated: its Move's destination joins the Placement once it holds no state of it"));
+                }
                 if m.step != MoveStep::Bootstrap {
                     return Err(format!("Move {move_id} is past its bootstrap"));
                 }
@@ -1282,9 +1335,28 @@ impl Catalog {
                 *c = version;
             }
             Change::MoveHandedOver { id, shard, move_id } => {
+                let below = self.refuses_below_level(Level::REPLICATION, REPLICATED);
                 let (c, s, m) = self.listed_move(id, shard, move_id)?;
                 if m.step != MoveStep::CatchUp {
                     return Err(format!("Move {move_id} is not at its catch-up"));
+                }
+                // A replicated Shard's: past it the Move only finishes, its group making the
+                // destination a Data Replica; the Catalog names no Primary Replica for it.
+                if s.replicated() {
+                    if let Some(why) = below {
+                        return Err(why);
+                    }
+                    let replacing = s.replacements.get(&m.source) == Some(&m.destination);
+                    if !replacing || !s.placement.contains(&m.destination) {
+                        return Err(format!("Move {move_id} replaces no Data Replica by a Replica placed: nothing to hand over"));
+                    }
+                    s.moving = Some(Move {
+                        step: MoveStep::HandedOver,
+                        ..m
+                    });
+                    *c = version;
+                    self.version = version;
+                    return Ok(version);
                 }
                 s.primary_replica = Some(m.destination);
                 s.primary_term += 1;
@@ -1297,6 +1369,9 @@ impl Catalog {
             }
             Change::MoveRetired { id, shard, move_id } => {
                 let (c, s, m) = self.listed_move(id, shard, move_id)?;
+                if s.replicated() {
+                    return Err(format!("Shard {shard} of {id} is replicated: its Move ends as its group reports the change of its Membership"));
+                }
                 if m.step != MoveStep::HandedOver {
                     return Err(format!("Move {move_id} is not handed over"));
                 }
@@ -1306,9 +1381,32 @@ impl Catalog {
                 *c = version;
             }
             Change::AbortMove { id, shard, move_id } => {
+                let below = self.refuses_below_level(Level::REPLICATION, REPLICATED);
                 let (c, s, m) = self.listed_move(id, shard, move_id)?;
                 if m.step == MoveStep::HandedOver {
                     return Err(format!("Move {move_id} is handed over: it only finishes"));
+                }
+                // Before its hand-over the destination of a replicated Shard's Move holds no vote:
+                // out of the Placement, its group's Primary Replica takes it out of the Membership,
+                // and its Node reclaims its state once it is out (INVARIANTS.md RS8).
+                if s.replicated() {
+                    if let Some(why) = below {
+                        return Err(why);
+                    }
+                    if s.replacements.get(&m.source) == Some(&m.destination) {
+                        s.replacements.remove(&m.source);
+                    }
+                    if let Some(incarnation) = s.search_only_replicas.remove(&m.destination) {
+                        s.forget(incarnation);
+                    }
+                    s.placement.remove(&m.destination);
+                    s.moving = None;
+                    *c = version;
+                    // The Replicas left may be all a pending definition waits for.
+                    self.find(id, CollectionState::Active)?
+                        .activate(&BTreeSet::new());
+                    self.version = version;
+                    return Ok(version);
                 }
                 // At its catch-up the source may have taken the next Primary term, and the
                 // destination too, as the Primary Replica no Catalog names: the one after both.
@@ -1322,6 +1420,9 @@ impl Catalog {
             }
             Change::PromoteMove { id, shard, move_id } => {
                 let (c, s, m) = self.listed_move(id, shard, move_id)?;
+                if s.replicated() {
+                    return Err(format!("Shard {shard} of {id} is replicated: its group, not an operator, makes a Move's destination a Data Replica"));
+                }
                 if m.step != MoveStep::CatchUp {
                     return Err(format!("Move {move_id} is not at its catch-up"));
                 }
@@ -1414,16 +1515,24 @@ impl Catalog {
                 if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
                     return Err(why);
                 }
-                if (self.nodes.get(&node)).is_none_or(|n| n.state != NodeState::Draining) {
-                    return Err(format!(
-                        "Node {node} is not draining: its Search-only Replica stays"
-                    ));
-                }
+                let leaving =
+                    (self.nodes.get(&node)).is_none_or(|n| n.state == NodeState::Draining);
                 let c = self.find(id, CollectionState::Active)?;
                 let s = search_only(c, shard, node, replica)?;
-                // shortcut: removed, not placed on another Node, so the Shard holds fewer
-                // Replicas than its `search_replicas` until it is created again; place one
-                // anew with the membership changes of stage 4 (thoth-ng-5eyq.26).
+                // A Search-only Replica's Move: its source once its destination caught up, or
+                // its destination, draining or lost before.
+                let moving =
+                    (s.moving.as_ref()).is_some_and(|m| m.source == node || m.destination == node);
+                if !leaving && !moving {
+                    return Err(format!(
+                        "Node {node} is in the cluster, not draining, and moves no Search-only Replica of Shard {shard} of {id}: its Search-only Replica stays"
+                    ));
+                }
+                if moving {
+                    s.moving = None;
+                }
+                // Placed anew elsewhere as its group's Primary Replica proposes
+                // (`Change::SearchOnlyPlaced`), before this where a Node is free.
                 s.search_only_replicas.remove(&node);
                 s.placement.remove(&node);
                 s.forget(replica);
@@ -1488,9 +1597,22 @@ impl Catalog {
                         "Shard {shard} of {id} has no Data Replica on {node}"
                     ));
                 }
-                if held.contains_key(&node) {
+                // A Move handed over only finishes: another Node takes the place of a destination
+                // that drains or left the cluster, as for a drain.
+                let handed = (s.moving.as_ref()).is_some_and(|m| {
+                    m.source == node
+                        && m.step == MoveStep::HandedOver
+                        && Some(m.destination) == supersedes
+                });
+                if held.contains_key(&node) && !handed {
                     return Err(format!(
                         "Node {node} is in the cluster and not draining: its Data Replica stays"
+                    ));
+                }
+                if let Some(m) = s.moving.as_ref().filter(|m| m.source != node) {
+                    return Err(format!(
+                        "Shard {shard} of {id} lists Move {} from Node {}: one at a time",
+                        m.id, m.source
                     ));
                 }
                 match s.replacements.first_key_value() {
@@ -1522,15 +1644,12 @@ impl Catalog {
                 if let Some((_, gone)) = s.replacements.pop_first() {
                     s.placement.remove(&gone);
                 }
-                // Its Search-only Replica goes first, reclaimed by its Node, which then holds no
-                // state of the Shard and opens its Replica again empty, as a Data Replica's.
-                //
-                // shortcut: a caught-up Search-only Replica is reclaimed and its Node's Replica
-                // sent the Shard again, not promoted in place under its Node's id, and none is
-                // placed anew after it; promote it at once, then place another, with Moves of a
-                // replicated Shard (thoth-ng-5eyq.26.7 C7b).
+                // The Move from it, if any, is now a replacement as a drain's.
+                s.moving = None;
+                // Its Search-only Replica is promoted in place: placed still, its Node reopens it
+                // under its own id over the same state (`coordinator::search_only`), and another
+                // is placed once the promotion is reported (`Change::SearchOnlyPlaced`).
                 if let Some(incarnation) = s.search_only_replicas.remove(&by) {
-                    s.placement.remove(&by);
                     s.forget(incarnation);
                 }
                 s.replacements.insert(node, by);
@@ -1550,6 +1669,9 @@ impl Catalog {
                     ));
                 }
                 s.placement.insert(node);
+                if let Some(m) = s.moving.as_mut().filter(|m| m.destination == node) {
+                    m.step = MoveStep::CatchUp;
+                }
                 c.version = version;
             }
             Change::DataReplicaReplaced {
@@ -1573,6 +1695,9 @@ impl Catalog {
                 s.data_replicas.insert(by);
                 s.placement.remove(&node);
                 s.placement.insert(by);
+                if s.moving.as_ref().is_some_and(|m| m.source == node) {
+                    s.moving = None;
+                }
                 // Its Node may replace a Data Replica of the Shard again, its Replica empty.
                 s.forget(node);
                 c.version = version;
@@ -1627,9 +1752,134 @@ impl Catalog {
                 }
                 *c = reported;
             }
+            Change::SearchOnlyPlaced { id, shard } => {
+                if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
+                    return Err(why);
+                }
+                let held = self.held();
+                let c = self.find(id, CollectionState::Active)?;
+                let wanted = c.search_only_wanted();
+                let s = shard_of(c, shard)?;
+                if let Some(m) = &s.moving {
+                    return Err(format!(
+                        "Shard {shard} of {id} lists Move {}: one change at a time",
+                        m.id
+                    ));
+                }
+                if let Some((x, y)) = s.replacements.first_key_value() {
+                    return Err(format!("Shard {shard} of {id} replaces its Data Replica on {x} by {y}: one change at a time"));
+                }
+                let staying = (s.search_only_replicas.keys()).filter(|n| held.contains_key(n));
+                if staying.count() >= wanted {
+                    return Err(format!("Shard {shard} of {id} holds the {wanted} Search-only Replicas its Collection asks on Nodes not draining"));
+                }
+                let node = Self::free_for(&held, s).ok_or_else(|| format!("no Node not draining is free to hold a Search-only Replica of Shard {shard} of {id}: each holds a Replica of it"))?;
+                s.placement.insert(node);
+                (s.search_only_replicas).insert(node, incarnation(id, shard, node, version));
+                c.version = version;
+            }
         }
         self.version = version;
         Ok(version)
+    }
+
+    /// Places Move `(id, shard)`'s replicated Shard's Replica on `source` on `destination`
+    /// ([`Change::StartMove`]), the Move listed under `version`.
+    fn start_replicated_move(
+        &mut self,
+        (id, shard): (Uuid, u32),
+        source: Option<Uuid>,
+        destination: Uuid,
+        version: u64,
+    ) -> Result<(), String> {
+        if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
+            return Err(why);
+        }
+        let state = self.nodes.get(&destination).map(|n| n.state);
+        let c = self.find(id, CollectionState::Active)?;
+        let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
+            .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
+        let named = format!("Shard {shard} of Collection {id}");
+        if !s.replicated() {
+            return Err(format!(
+                "{named} has one Replica: its Move is from its Primary Replica, naming no source"
+            ));
+        }
+        let Some(source) = source else {
+            return Err(format!("{named} is replicated: a Move of it names its source, the Node whose Replica it replaces"));
+        };
+        // shortcut: no check of the releases of its source and destination, as a Move of a Shard
+        // of one Replica has (`Catalog::refuses_move`): a new Replica joins a group whose Nodes
+        // may run another release already; check them with the hardening (thoth-ng-5eyq.26.21).
+        match state {
+            None => return Err(format!("no Node {destination} in the cluster")),
+            Some(NodeState::Draining) => return Err(format!("Node {destination} is draining")),
+            Some(NodeState::Active) => {}
+        }
+        if let Some(m) = &s.moving {
+            return Err(format!(
+                "{named} is moving already: Move {} to Node {}",
+                m.id, m.destination
+            ));
+        }
+        if let Some((x, y)) = s.replacements.first_key_value() {
+            return Err(format!(
+                "{named} replaces its Data Replica on {x} by {y}: one at a time"
+            ));
+        }
+        if source == destination || s.data_replicas.contains(&destination) {
+            return Err(format!(
+                "Node {destination} holds a Data Replica of {named}"
+            ));
+        }
+        let step = if s.data_replicas.contains(&source) {
+            s.replacements.insert(source, destination);
+            // Promoted in place, as a drained one's replacement may be: its Node reopens it under
+            // its own id over the same state.
+            match s.search_only_replicas.remove(&destination) {
+                Some(incarnation) => {
+                    s.forget(incarnation);
+                    MoveStep::CatchUp
+                }
+                None => MoveStep::Bootstrap,
+            }
+        } else if s.search_only_replicas.contains_key(&source) {
+            if s.placement.contains(&destination) {
+                return Err(format!("Node {destination} holds a Replica of {named}"));
+            }
+            s.placement.insert(destination);
+            let replica = incarnation(id, shard, destination, version);
+            s.search_only_replicas.insert(destination, replica);
+            MoveStep::CatchUp
+        } else {
+            return Err(format!("Node {source} holds no Replica of {named}"));
+        };
+        s.moving = Some(Move {
+            id: version,
+            source,
+            destination,
+            step,
+        });
+        // A Search-only Replica promoted in place may be one a pending definition waited for.
+        c.activate(&BTreeSet::new());
+        c.version = version;
+        Ok(())
+    }
+
+    /// The Node a Search-only Replica of Shard `s` is placed on anew
+    /// ([`Change::SearchOnlyPlaced`]): the first of the fewest, by id, of the Nodes not draining
+    /// that hold no Replica of it and replace none of its Data Replicas, as a create places one.
+    pub fn search_only_free(&self, s: &ShardRange) -> Option<Uuid> {
+        Self::free_for(&self.held(), s)
+    }
+
+    /// [`Catalog::search_only_free`], of the Nodes `held` ([`Catalog::held`]).
+    fn free_for(held: &BTreeMap<Uuid, usize>, s: &ShardRange) -> Option<Uuid> {
+        let replacing = |n: &Uuid| s.replacements.values().any(|y| y == n);
+        let free = held
+            .iter()
+            .filter(|(n, _)| !s.placement.contains(n) && !replacing(n));
+        free.min_by_key(|(_, k)| **k).map(|(n, _)| *n)
     }
 
     /// By Node not draining, the Replicas the Placements place on it.
@@ -2158,15 +2408,15 @@ pub const REPLICATED: &str =
 
 impl Collection {
     /// Why this Collection refuses `what` ([`MOVE`], [`RESET`], [`DELETE_JOB`]), if it does: one
-    /// whose Shards run Replication groups serves only writes, gets, searches, alters and
-    /// Codebooks for now (alters since thoth-ng-5eyq.26.11).
+    /// whose Shards run Replication groups serves only writes, gets, searches, alters, Moves and
+    /// Codebooks for now (alters since thoth-ng-5eyq.26.11, Moves since thoth-ng-5eyq.26.7).
     ///
-    /// shortcut: a replicated Collection takes no Move, reset or Delete job by filter
+    /// shortcut: a replicated Collection takes no reset or Delete job by filter
     /// (thoth-ng-5eyq.26 owes them).
     pub fn refuses(&self, what: &str) -> Option<String> {
-        (self.data_replicas > 1).then(|| {
+        (self.data_replicas > 1 && what != MOVE).then(|| {
             format!(
-                "Collection `{}` has {} Data Replicas per Shard, each Shard a Replication group: {what} is refused for it, as only writes, gets, searches and alters are served for such a Collection yet",
+                "Collection `{}` has {} Data Replicas per Shard, each Shard a Replication group: {what} is refused for it, as only writes, gets, searches, alters and Moves are served for such a Collection yet",
                 self.name, self.data_replicas
             )
         })
@@ -2263,9 +2513,16 @@ impl Collection {
 
     /// How many of replicated Shard `s`'s Replicas, its Primary Replica among them, hold a
     /// definition `Active` before it activates: [`Self::activation_count`], at most the Replicas
-    /// it places now, as a drained Node's Search-only Replica is removed, not placed anew.
+    /// it places now, as one may be removed before another is placed anew.
     pub fn activation_minimum(&self, s: &ShardRange) -> usize {
         (self.activation_count() as usize).min(s.replica_ids().len())
+    }
+
+    /// How many Search-only Replicas each of its Shards holds beside its Data Replicas: its
+    /// `search_replicas` less its `data_replicas`, none when not set.
+    pub fn search_only_wanted(&self) -> usize {
+        let replicas = self.search_replicas.unwrap_or(self.data_replicas);
+        replicas.saturating_sub(self.data_replicas) as usize
     }
 
     /// Its `activation_replicas`, or, not set, a majority of its Data Replicas: the same failure
@@ -4656,13 +4913,13 @@ mod tests {
         assert_eq!(s.placement, BTreeSet::from([n(2), n(3), n(4), n(5)]));
         assert_eq!(catalog.removable(n(1)), Ok(()));
         // A Node out of the cluster, as after a recovery: replaced too, by Node 4 now, the one
-        // left, whose Search-only Replica is placed there no more.
+        // left, whose Search-only Replica is promoted in place: placed still, no longer as one.
         catalog.nodes.remove(&n(3));
         catalog.apply(replace(n(3))).unwrap();
         let s = &catalog.collections[0].shards[0];
         assert_eq!(s.replacements, BTreeMap::from([(n(3), n(4))]));
         assert!(s.search_only_replicas.is_empty());
-        assert_eq!(s.placement, BTreeSet::from([n(2), n(3), n(5)]));
+        assert_eq!(s.placement, BTreeSet::from([n(2), n(3), n(4), n(5)]));
         // A Shard that replaces none writes nothing new.
         let mut bytes = Vec::new();
         ciborium::into_writer(&other.collections[0].shards[0], &mut bytes).unwrap();
@@ -4673,9 +4930,9 @@ mod tests {
     }
 
     /// thoth-ng-5eyq.26.7: with no Node free, a Node holding the Shard's Search-only Replica
-    /// replaces the Data Replica, its Search-only Replica placed there no more, and it out of
-    /// the Placement until it holds no state of the Shard; once it drains before it is a Data
-    /// Replica, the change proposed again chooses another, refused while none is free.
+    /// replaces the Data Replica, its Search-only Replica promoted in place: placed still, no
+    /// longer as a Search-only Replica; once it drains before it is a Data Replica, the change
+    /// proposed again chooses another, refused while none is free, and it leaves the Placement.
     #[test]
     fn a_node_holding_a_search_only_replica_replaces_a_data_replica_once_none_is_free_and_one_draining_is_chosen_again(
     ) {
@@ -4697,8 +4954,17 @@ mod tests {
         let s = &catalog.collections[0].shards[0];
         assert_eq!(s.replacements, BTreeMap::from([(n(1), n(4))]));
         assert!(s.search_only_replicas.is_empty());
-        assert_eq!(s.placement, BTreeSet::from([n(1), n(2), n(3)]));
-        // It drains before it holds no state: chosen again, none free.
+        assert_eq!(s.placement, BTreeSet::from([n(1), n(2), n(3), n(4)]));
+        let why = catalog.apply(Change::ReplacementEmpty {
+            id,
+            shard: 1,
+            node: n(4),
+        });
+        assert!(
+            why.unwrap_err().contains("not placed yet"),
+            "placed already"
+        );
+        // It drains before it is a Data Replica: chosen again, none free.
         catalog.apply(drain(n(4))).unwrap();
         let why = catalog.removable(n(4)).unwrap_err();
         assert!(why.contains("replaces Data Replicas"), "{why}");
@@ -4710,6 +4976,7 @@ mod tests {
         catalog.apply(replace(Some(4))).unwrap();
         let s = &catalog.collections[0].shards[0];
         assert_eq!(s.replacements, BTreeMap::from([(n(1), n(5))]));
+        assert_eq!(s.placement, BTreeSet::from([n(1), n(2), n(3)]));
         assert_eq!(catalog.removable(n(4)), Ok(()));
         // Placed, then draining: it leaves the Placement as another is chosen.
         let empty = Change::ReplacementEmpty {
@@ -4798,6 +5065,327 @@ mod tests {
         let why = catalog.apply(replace(Some(5))).unwrap_err();
         assert!(why.contains("earlier Catalog"), "{why}");
         assert_eq!(replacements(&catalog), BTreeMap::from([(n(1), n(4))]));
+    }
+
+    /// The changes of a replicated Shard's Move of its Replica on `source` (Shard 1 of
+    /// [`replicated_on`]'s Collection `id`), by Move id where they need one.
+    fn move_changes(id: Uuid) -> impl Fn(&str, u64) -> Change {
+        let n = Uuid::from_u128;
+        move |what, at| match what {
+            "empty" => Change::ReplacementEmpty {
+                id,
+                shard: 1,
+                node: n(at.into()),
+            },
+            "handed" => Change::MoveHandedOver {
+                id,
+                shard: 1,
+                move_id: at,
+            },
+            "abort" => Change::AbortMove {
+                id,
+                shard: 1,
+                move_id: at,
+            },
+            "placed" => Change::SearchOnlyPlaced { id, shard: 1 },
+            _ => unreachable!("{what}"),
+        }
+    }
+
+    /// A Move of Shard 1 of Collection `id` from `source` to `destination`.
+    fn replicated_move(id: Uuid, source: Option<u128>, destination: u128) -> Change {
+        Change::StartMove {
+            id,
+            shard: 1,
+            destination: Uuid::from_u128(destination),
+            source: source.map(Uuid::from_u128),
+        }
+    }
+
+    /// thoth-ng-5eyq.26.7: a replicated Shard's Move names its source, a Node holding a Replica
+    /// of it, and goes to an active Node holding no Data Replica of it, one change at a time:
+    /// from a Data Replica, it replaces that one as a drain does, its destination placed once
+    /// empty, handed over once caught up, past which it is not cancelled, and ends as its
+    /// replacement is reported. Alike on every Node.
+    #[test]
+    fn a_replicated_shard_s_move_names_its_source_and_replaces_its_data_replica_alike_on_every_node(
+    ) {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(6);
+        let id = catalog.collections[0].id;
+        let change = move_changes(id);
+        catalog
+            .apply(Change::Drain {
+                node: n(6),
+                draining: true,
+            })
+            .unwrap();
+        let mut other = catalog.clone();
+        let refusals = [
+            (replicated_move(id, None, 5), "names its source"),
+            (replicated_move(id, Some(5), 6), "draining"),
+            (replicated_move(id, Some(1), 9), "no Node"),
+            (replicated_move(id, Some(5), 1), "holds a Data Replica"),
+            (replicated_move(id, Some(1), 2), "holds a Data Replica"),
+            (replicated_move(id, Some(5), 4), "holds no Replica"),
+            (replicated_move(id, Some(4), 1), "holds a Data Replica"),
+        ];
+        for (start, why) in &refusals {
+            let refused = catalog.apply(start.clone()).unwrap_err();
+            assert!(refused.contains(why), "{start}: {refused}");
+        }
+        let unchanged = catalog.clone();
+        let move_id = catalog.apply(replicated_move(id, Some(1), 5)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        let listed = s.moving.clone().unwrap();
+        assert_eq!(
+            (listed.id, listed.source, listed.destination),
+            (move_id, n(1), n(5))
+        );
+        assert_eq!(listed.step, MoveStep::Bootstrap);
+        assert_eq!(s.replacements, BTreeMap::from([(n(1), n(5))]));
+        assert_eq!(s.placement, unchanged.collections[0].shards[0].placement);
+        let after = [
+            replicated_move(id, Some(2), 5),
+            change("placed", 0),
+            change("handed", move_id),
+            change("empty", 5),
+            change("handed", move_id),
+            change("abort", move_id),
+            Change::MoveBootstrapped {
+                id,
+                shard: 1,
+                move_id,
+            },
+            Change::PromoteMove {
+                id,
+                shard: 1,
+                move_id,
+            },
+            Change::MoveRetired {
+                id,
+                shard: 1,
+                move_id,
+            },
+        ];
+        let outcomes: Vec<Outcome> = (after.iter().cloned()).map(|c| catalog.apply(c)).collect();
+        let why = |i: usize| outcomes[i].clone().unwrap_err();
+        assert!(why(0).contains("moving already"), "{}", why(0));
+        assert!(why(1).contains("one change at a time"), "{}", why(1));
+        assert!(why(2).contains("not at its catch-up"), "{}", why(2));
+        assert!(outcomes[3].is_ok() && outcomes[4].is_ok(), "{outcomes:?}");
+        assert!(why(5).contains("handed over"), "{}", why(5));
+        for i in 6..9 {
+            assert!(why(i).contains("is replicated"), "{}", why(i));
+        }
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(
+            s.moving.as_ref().map(|m| m.step),
+            Some(MoveStep::HandedOver)
+        );
+        assert!(s.placement.contains(&n(5)));
+        let replaced = Change::DataReplicaReplaced {
+            id,
+            shard: 1,
+            node: n(1),
+            by: n(5),
+        };
+        catalog.apply(replaced.clone()).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.moving.is_none() && s.replacements.is_empty(), "{s:?}");
+        assert_eq!(s.data_replicas, BTreeSet::from([n(2), n(3), n(5)]));
+        assert_eq!(s.placement, BTreeSet::from([n(2), n(3), n(4), n(5)]));
+        for change in refusals.into_iter().map(|(c, _)| c) {
+            let _ = other.apply(change);
+        }
+        let _ = other.apply(replicated_move(id, Some(1), 5));
+        for change in after.into_iter().chain([replaced]) {
+            let _ = other.apply(change);
+        }
+        assert_eq!(catalog, other, "every Node moves and refuses alike");
+    }
+
+    /// thoth-ng-5eyq.26.7: a Move of a Data Replica to the Node of the Shard's Search-only
+    /// Replica promotes that one in place: placed still, no longer as a Search-only Replica, and
+    /// at its catch-up at once, holding the Shard's state. Once it is a Data Replica, a
+    /// Search-only Replica is placed anew, on the one Node free, the source, under a new Replica
+    /// incarnation, and only while the Shard holds fewer than its Collection asks.
+    #[test]
+    fn a_move_to_the_search_only_replica_s_node_promotes_it_in_place_then_one_is_placed_anew() {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(4);
+        let id = catalog.collections[0].id;
+        let change = move_changes(id);
+        let before = catalog.collections[0].shards[0].clone();
+        let move_id = catalog.apply(replicated_move(id, Some(1), 4)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.search_only_replicas.is_empty(), "{s:?}");
+        assert_eq!(s.placement, before.placement);
+        assert_eq!(s.replacements, BTreeMap::from([(n(1), n(4))]));
+        assert_eq!(s.moving.as_ref().map(|m| m.step), Some(MoveStep::CatchUp));
+        let why = catalog.apply(change("empty", 4)).unwrap_err();
+        assert!(why.contains("not placed yet"), "{why}");
+        catalog.apply(change("handed", move_id)).unwrap();
+        let replaced = Change::DataReplicaReplaced {
+            id,
+            shard: 1,
+            node: n(1),
+            by: n(4),
+        };
+        catalog.apply(replaced).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(s.placement, BTreeSet::from([n(2), n(3), n(4)]));
+        assert_eq!(catalog.search_only_free(s), Some(n(1)));
+        catalog.apply(change("placed", 0)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        let incarnation = s.search_only_replicas[&n(1)];
+        assert_ne!(incarnation, before.search_only_replicas[&n(4)]);
+        assert_ne!(
+            incarnation,
+            n(1),
+            "a Replica incarnation, not its Node's id"
+        );
+        assert_eq!(s.placement, BTreeSet::from([n(1), n(2), n(3), n(4)]));
+        let why = catalog.apply(change("placed", 0)).unwrap_err();
+        assert!(why.contains("holds the 1 Search-only"), "{why}");
+    }
+
+    /// thoth-ng-5eyq.26.7: a Search-only Replica's Move places its destination at once, under a
+    /// Replica incarnation of its own; it has no hand-over, and ends as its source's removal is
+    /// reported, which only its Move allows of a Node active and not draining.
+    #[test]
+    fn a_search_only_replica_s_move_places_its_destination_and_ends_as_its_source_is_removed() {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(5);
+        let id = catalog.collections[0].id;
+        let change = move_changes(id);
+        let r4 = catalog.collections[0].shards[0].search_only_replicas[&n(4)];
+        let removed = |node, replica| Change::SearchOnlyRemoved {
+            id,
+            shard: 1,
+            node,
+            replica,
+        };
+        let why = catalog.clone().apply(removed(n(4), r4)).unwrap_err();
+        assert!(why.contains("its Search-only Replica stays"), "{why}");
+        let move_id = catalog.apply(replicated_move(id, Some(4), 5)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        let r5 = s.search_only_replicas[&n(5)];
+        assert_ne!(r5, r4);
+        assert_eq!(s.placement, BTreeSet::from([n(1), n(2), n(3), n(4), n(5)]));
+        assert!(s.replacements.is_empty());
+        assert_eq!(s.moving.as_ref().map(|m| m.step), Some(MoveStep::CatchUp));
+        let why = catalog.apply(change("handed", move_id)).unwrap_err();
+        assert!(why.contains("nothing to hand over"), "{why}");
+        catalog.apply(removed(n(4), r4)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.moving.is_none(), "{s:?}");
+        assert_eq!(s.search_only_replicas, BTreeMap::from([(n(5), r5)]));
+        assert_eq!(s.placement, BTreeSet::from([n(1), n(2), n(3), n(5)]));
+    }
+
+    /// thoth-ng-5eyq.26.7: a replicated Shard's Move cancelled before its hand-over takes its
+    /// destination out of the Placement, and the Data Replica it was to replace stays one; a
+    /// Search-only Replica's Move cancelled leaves its source placed as it was.
+    #[test]
+    fn a_replicated_move_cancelled_before_its_hand_over_takes_its_destination_out() {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(5);
+        let id = catalog.collections[0].id;
+        let change = move_changes(id);
+        let before = catalog.collections[0].shards[0].clone();
+        let move_id = catalog.apply(replicated_move(id, Some(1), 5)).unwrap();
+        catalog.apply(change("empty", 5)).unwrap();
+        catalog.apply(change("abort", move_id)).unwrap();
+        assert_eq!(catalog.collections[0].shards[0], before);
+        let move_id = catalog.apply(replicated_move(id, Some(4), 5)).unwrap();
+        catalog.apply(change("abort", move_id)).unwrap();
+        assert_eq!(catalog.collections[0].shards[0], before);
+        // In place: the Search-only Replica's Node leaves the Placement, to be placed anew.
+        let move_id = catalog.apply(replicated_move(id, Some(1), 4)).unwrap();
+        catalog.apply(change("abort", move_id)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(s.placement, BTreeSet::from([n(1), n(2), n(3)]));
+        assert!(s.search_only_replicas.is_empty() && s.replacements.is_empty());
+        catalog.apply(change("placed", 0)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(s.search_only_replicas.len(), 1, "{s:?}");
+    }
+
+    /// thoth-ng-5eyq.26.7: a Move handed over only finishes: once its destination drains, its
+    /// source, active and not draining, is replaced as a drained Node's is, by another Node, and
+    /// the Move ends. Before its hand-over the same proposal is refused: the Move is abandoned
+    /// instead.
+    #[test]
+    fn a_handed_over_move_whose_destination_drains_is_finished_by_another_node() {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(6);
+        let id = catalog.collections[0].id;
+        let change = move_changes(id);
+        let move_id = catalog.apply(replicated_move(id, Some(1), 5)).unwrap();
+        catalog.apply(change("empty", 5)).unwrap();
+        catalog
+            .apply(Change::Drain {
+                node: n(5),
+                draining: true,
+            })
+            .unwrap();
+        let replace = Change::ReplaceDataReplica {
+            id,
+            shard: 1,
+            node: n(1),
+            supersedes: Some(n(5)),
+        };
+        let why = catalog.clone().apply(replace.clone()).unwrap_err();
+        assert!(why.contains("not draining"), "{why}");
+        catalog.apply(change("handed", move_id)).unwrap();
+        catalog.apply(replace).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.moving.is_none(), "{s:?}");
+        assert_eq!(s.replacements, BTreeMap::from([(n(1), n(6))]));
+        assert!(!s.placement.contains(&n(5)));
+    }
+
+    /// thoth-ng-5eyq.26.7: a Search-only Replica removed as its Node drains is placed anew on the
+    /// active Node free that holds the fewest Replicas, refused while none is free, while the
+    /// Shard holds the Search-only Replicas its Collection asks, and while it replaces or moves
+    /// a Replica.
+    #[test]
+    fn a_search_only_replica_removed_is_placed_anew_on_a_free_node_once_one_is() {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(4);
+        let id = catalog.collections[0].id;
+        let change = move_changes(id);
+        let r4 = catalog.collections[0].shards[0].search_only_replicas[&n(4)];
+        let why = catalog.clone().apply(change("placed", 0)).unwrap_err();
+        assert!(why.contains("holds the 1 Search-only"), "{why}");
+        let drain = |node, draining| Change::Drain { node, draining };
+        catalog.apply(drain(n(4), true)).unwrap();
+        let removed = Change::SearchOnlyRemoved {
+            id,
+            shard: 1,
+            node: n(4),
+            replica: r4,
+        };
+        catalog.apply(removed).unwrap();
+        let why = catalog.clone().apply(change("placed", 0)).unwrap_err();
+        assert!(why.contains("no Node not draining is free"), "{why}");
+        catalog.apply(drain(n(4), false)).unwrap();
+        let mut other = catalog.clone();
+        let mut moving = catalog.clone();
+        catalog.apply(change("placed", 0)).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(
+            s.search_only_replicas.get(&n(4)).is_some_and(|r| *r != r4),
+            "{s:?}"
+        );
+        other.apply(change("placed", 0)).unwrap();
+        assert_eq!(catalog, other, "every Node places alike");
+        // Moving a Replica: one change at a time.
+        moving.nodes.insert(n(5), moving.nodes[&n(1)].clone());
+        moving.apply(replicated_move(id, Some(1), 5)).unwrap();
+        let why = moving.apply(change("placed", 0)).unwrap_err();
+        assert!(why.contains("one change at a time"), "{why}");
     }
 
     #[test]
@@ -4926,6 +5514,7 @@ mod tests {
             id: a.id,
             shard: s.shard_id,
             destination,
+            source: None,
         };
         // The destination of a later release, of none recorded, or the source of none.
         for (at, release, named) in [
@@ -4973,6 +5562,7 @@ mod tests {
             id: a.id,
             shard: s.shard_id,
             destination,
+            source: None,
         };
         // The destination of a later release.
         let at = catalog.nodes.get_mut(&destination).unwrap();
@@ -5391,13 +5981,17 @@ mod tests {
     /// release that adds them.
     #[test]
     fn below_the_replication_level_a_data_replica_s_replacement_is_refused_when_applied() {
-        let (mut catalog, node, _) = search_only_below();
+        let (mut catalog, search_only, _) = search_only_below();
         let id = catalog.collections[0].id;
         let first = *catalog.collections[0].shards[0]
             .data_replicas
             .first()
             .unwrap();
         catalog.nodes.get_mut(&first).unwrap().state = NodeState::Draining;
+        // A Node free, chosen before the Search-only Replica's, which is promoted in place.
+        let node = Uuid::from_u128(99);
+        let free = catalog.nodes[&search_only].clone();
+        catalog.nodes.insert(node, free);
         let changes = [
             Change::ReplaceDataReplica {
                 id,
@@ -5419,6 +6013,88 @@ mod tests {
             catalog.level = Some(Level::REPLICATION);
             assert!(catalog.apply(change.clone()).is_ok(), "{change}");
         }
+    }
+
+    /// thoth-ng-5eyq.26.7: a replicated Shard's Move, its hand-over and its cancel, and a
+    /// Search-only Replica placed anew are each recorded only at the level of the release that
+    /// adds them, as is a Move naming its source, refused at any level for a Shard of one
+    /// Replica.
+    #[test]
+    fn below_the_replication_level_a_replicated_move_and_a_search_only_replica_placed_anew_are_refused_when_applied(
+    ) {
+        let (mut catalog, search_only, replica) = search_only_below();
+        let id = catalog.collections[0].id;
+        let s = catalog.collections[0].shards[0].clone();
+        let first = *s.data_replicas.first().unwrap();
+        let free = Uuid::from_u128(99);
+        catalog
+            .nodes
+            .insert(free, catalog.nodes[&search_only].clone());
+        let below = |c: &Catalog, change: &Change| {
+            let mut c = c.clone();
+            c.level = Some(Level(0, 0, 3));
+            assert_eq!(c.apply(change.clone()), Err(BELOW.into()), "{change}");
+        };
+        let start = Change::StartMove {
+            id,
+            shard: 1,
+            destination: free,
+            source: Some(first),
+        };
+        below(&catalog, &start);
+        catalog.level = Some(Level::REPLICATION);
+        let move_id = catalog.apply(start).unwrap();
+        let empty = Change::ReplacementEmpty {
+            id,
+            shard: 1,
+            node: free,
+        };
+        catalog.apply(empty).unwrap();
+        let abort = Change::AbortMove {
+            id,
+            shard: 1,
+            move_id,
+        };
+        below(&catalog, &abort);
+        let handed = Change::MoveHandedOver {
+            id,
+            shard: 1,
+            move_id,
+        };
+        below(&catalog, &handed);
+        catalog.apply(abort).unwrap();
+        // The Search-only Replica's Node drains, and its Replica is removed: placed anew.
+        catalog.nodes.get_mut(&search_only).unwrap().state = NodeState::Draining;
+        let removed = Change::SearchOnlyRemoved {
+            id,
+            shard: 1,
+            node: search_only,
+            replica,
+        };
+        catalog.apply(removed).unwrap();
+        let placed = Change::SearchOnlyPlaced { id, shard: 1 };
+        below(&catalog, &placed);
+        catalog.apply(placed).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.search_only_replicas.contains_key(&free), "{s:?}");
+        // A Shard of one Replica moves from its Primary Replica, naming no source.
+        let mut one = below_replication();
+        one.apply(creating(collection("one"))).unwrap();
+        let s = &one.collections[0].shards[0];
+        let (on, to) = (
+            s.primary_replica.unwrap(),
+            *one.nodes.keys().next().unwrap(),
+        );
+        let named = Change::StartMove {
+            id: one.collections[0].id,
+            shard: s.shard_id,
+            destination: to,
+            source: Some(on),
+        };
+        assert_eq!(one.clone().apply(named.clone()), Err(BELOW.into()));
+        one.level = Some(Level::REPLICATION);
+        let why = one.apply(named).unwrap_err();
+        assert!(why.contains("naming no source"), "{why}");
     }
 
     /// The Replication groups' heartbeat and each Node's timing in use are recorded only at the
@@ -5590,6 +6266,7 @@ mod tests {
             id,
             shard,
             destination,
+            source: None,
         };
         let unchanged = catalog.clone();
         for (change, why) in [
@@ -5745,6 +6422,7 @@ mod tests {
             id: a,
             shard: 1,
             destination,
+            source: None,
         };
         let aborted = |move_id| Change::AbortMove {
             id: a,
@@ -5828,6 +6506,7 @@ mod tests {
             id: a,
             shard: 1,
             destination,
+            source: None,
         };
         // At its bootstrap, or not listed: refused, nothing changed.
         let move_id = catalog.apply(start.clone()).unwrap();
@@ -5860,6 +6539,7 @@ mod tests {
             id: a,
             shard: 1,
             destination: source,
+            source: None,
         };
         let move_id = catalog.apply(start).unwrap();
         catalog.apply(bootstrapped(move_id)).unwrap();
@@ -5913,6 +6593,7 @@ mod tests {
             id: a,
             shard: 1,
             destination: onto,
+            source: None,
         };
         let move_id = catalog.apply(start).unwrap();
         let moving = catalog.clone();

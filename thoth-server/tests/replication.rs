@@ -951,10 +951,11 @@ fn what_a_replicated_collection_does_not_serve_yet_is_refused_saying_so() {
         let one = decl("replicated", 1, 1).to_string();
         let (status, refused) = call(&nodes[0].api, "POST", COLLECTIONS, &one).await;
         assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-        // A Move and a reset.
+        // A Move naming no source, which a replicated Shard's names (thoth-ng-5eyq.26.7), and a
+        // reset.
         let (id, shard, to) = (c.id, c.shards[0].shard_id, nodes[1].id());
         match nodes[0].coordinator.start_move(id, shard, to).await {
-            Err(ApiError::MoveRefused(why)) => says(&why, "a Move"),
+            Err(ApiError::MoveRefused(why)) => assert!(why.contains("names its source"), "{why}"),
             other => panic!("{other:?}"),
         }
         match nodes[0].coordinator.reset_shard(id, shard, to, true).await {

@@ -18,8 +18,8 @@
 //! enough that its view covers ([`Groups::fresh`]; design section 6, INVARIANTS.md RS9). A search
 //! of a replicated Shard goes to any of its Replicas ([`Groups::search_copy`]).
 use crate::catalog::{
-    Catalog, CatalogError, CatalogStore, Change, Collection, Level, NodeState, ShardRange, Timing,
-    REPLICATED,
+    Catalog, CatalogError, CatalogStore, Change, Collection, Level, MoveStep, NodeState,
+    ShardRange, Timing, REPLICATED,
 };
 use crate::config::ServerConfig;
 use crate::coordinator::{ApiError, NotOpen};
@@ -712,8 +712,8 @@ fn seed() -> u64 {
 enum Member {
     /// For the start numbered so, over its Shard: deciding its group's timing, or waiting for
     /// another Replica's open to, then opening its Replication WAL and Raft under its Shard's
-    /// gate, holding its Shard only from there ([`Groups::start`]).
-    Starting(u64, Weak<Shard>),
+    /// gate, holding its Shard only from there ([`Groups::start`]), under its id in its group.
+    Starting(u64, Weak<Shard>, NodeId),
     Running(Arc<Replica>),
     /// Did not open, logged with why then.
     Failed,
@@ -1436,7 +1436,7 @@ impl Groups {
     /// Replica yet ([`Self::replica`]).
     #[cfg(test)]
     pub(crate) fn starting(&self, identity: ShardIdentity) {
-        lock(&self.members).insert(identity, Member::Starting(0, Weak::new()));
+        lock(&self.members).insert(identity, Member::Starting(0, Weak::new(), 0));
     }
 
     /// The configuration every group of this Node runs with, [`beat`] at the timing [`decide`]
@@ -1604,7 +1604,10 @@ impl Groups {
             ) {
                 return;
             }
-            members.insert(identity, Member::Starting(start, Arc::downgrade(&shard)));
+            members.insert(
+                identity,
+                Member::Starting(start, Arc::downgrade(&shard), id),
+            );
         }
         let running = match self.running() {
             Ok(running) => running,
@@ -1664,7 +1667,7 @@ impl Groups {
         };
         running.runtime.spawn(async move {
             let current = move |members: &HashMap<ShardIdentity, Member>| {
-                matches!(members.get(&identity), Some(Member::Starting(s, _)) if *s == start)
+                matches!(members.get(&identity), Some(Member::Starting(s, ..)) if *s == start)
             };
             // Its timing first, out of its gate, so a stop does not wait for the Catalog: it
             // overtakes the decision, which decides nothing then.
@@ -1741,6 +1744,17 @@ impl Groups {
             // Unavailable here, as one not reached: the routing Node asks the next Data
             // Replica. One that did not open is listed among the Shards not open ([`Self::start`]).
             Some(Member::Failed) | None => Err(ApiError::ShardUnavailable),
+        }
+    }
+
+    /// The id in its group of this Node's Replica of Shard `identity`, running or starting: none
+    /// for one that is neither. A Replica whose Catalog gives it another, a Search-only Replica
+    /// promoted in place, is reopened under it (`coordinator::search_only`).
+    pub(crate) fn member_id(&self, identity: ShardIdentity) -> Option<NodeId> {
+        match lock(&self.members).get(&identity)? {
+            Member::Running(replica) => Some(replica.raft().metrics().borrow_watched().id),
+            Member::Starting(.., id) => Some(*id),
+            Member::Failed => None,
         }
     }
 
@@ -2426,7 +2440,7 @@ impl Groups {
                 let shard = r.shard().as_ref().map_or_else(Weak::new, Arc::downgrade);
                 (Some(Arc::clone(&r)), shard)
             }
-            Some(Member::Starting(_, shard)) => (None, shard),
+            Some(Member::Starting(_, shard, _)) => (None, shard),
             Some(Member::Failed) | None => (None, Weak::new()),
         };
         let Some(running) = self.running.get() else {
@@ -2804,9 +2818,19 @@ impl Backoff {
 enum Step {
     /// Takes these Search-only Replicas out of the Membership.
     Remove(BTreeSet<NodeId>),
-    /// Reports to the Catalog that the Search-only Replica of this incarnation, on this
-    /// draining Node, is out of the committed Membership (`Change::SearchOnlyRemoved`).
+    /// Reports to the Catalog that the Search-only Replica of this incarnation, on this Node,
+    /// draining, out of the cluster or the source of its Move, is out of the committed Membership
+    /// (`Change::SearchOnlyRemoved`).
     Report(Uuid, Uuid),
+    /// Has the Catalog record that the Move of this id, of a Data Replica, is handed over, its
+    /// destination caught up: it only finishes from then on (`Change::MoveHandedOver`).
+    HandOver(u64),
+    /// Has the Catalog abandon the Move of this id, before its hand-over, as its destination
+    /// drains or left the cluster (`Change::AbortMove`).
+    Abandon(u64),
+    /// Has the Catalog place a Search-only Replica anew, the Shard holding fewer on Nodes not
+    /// draining than asked and a Node being free (`Change::SearchOnlyPlaced`).
+    Place,
     /// Adds this Search-only Replica (`Raft::add_learner`): a Search-only Replica the Catalog
     /// places, or the Replica of a Node replacing a Data Replica, under its Node's id.
     Add(NodeId),
@@ -2827,26 +2851,38 @@ enum Step {
 }
 
 /// The next change a Primary Replica whose openraft metrics are `m` makes to bring its group's
-/// Membership to what its Catalog asks of Shard `s`, the Nodes `draining` draining and those not
-/// `active` draining or out of the cluster, one at a time, the one before committed
+/// Membership to what its Catalog asks of Shard `s`, the Nodes not `active` draining or out of
+/// the cluster, its Collection asking `want` Search-only Replicas per Shard and a Node being
+/// `free` to hold one ([`Catalog::search_only_free`]), one at a time, the one before committed
 /// (replication design section 9, "Intent in the Catalog, Membership in the Replication group"):
 ///
-/// 1. It takes out each Search-only Replica the Catalog does not place, a draining Node's, or
-///    one of an incarnation no longer placed, rebuilt since, or one replacing a Data Replica no
-///    longer; then reports each draining Node's taken out, for the Catalog to stop placing it.
+/// 0. It has the Catalog abandon a Move before its hand-over whose destination drains or left
+///    the cluster.
+/// 1. It takes out each Search-only Replica the Catalog does not place, one of an incarnation no
+///    longer placed, rebuilt since or promoted in place, or one replacing a Data Replica no
+///    longer; and each leaving, on a Node not active or the source of its Move, unless it serves
+///    in place of one not serving yet: placed and catching up, or to be placed, a Node being
+///    free. Where none is free it goes first, placed anew once one is. Then it reports each
+///    leaving taken out, for the Catalog to stop placing it, which ends a Search-only Replica's
+///    Move.
 /// 2. It replaces a Data Replica as `s.replacements` lists it, never removing it first: once the
-///    Node replacing it is placed, so holds no state of the Shard, it adds that Node's Replica
-///    as a Search-only Replica; once that one holds the entry of the last change of the
-///    Membership and is within [`CAUGHT_UP_WITHIN`] of the last entry, one change makes it a
-///    Data Replica in place of the other, which leaves the group; once that commits, it reports
-///    it. A replacing Node that drains or leaves the cluster first is replaced in turn: proposed
-///    again, naming it, the Catalog chooses another. Where the group replaced that Data Replica
-///    already by one the Catalog does not list, as after a recovery of the Catalog lost the
-///    changes that chose and reported it, the Node the Catalog lists replaces that one instead,
-///    never added beside it as a fourth.
+///    Node replacing it is placed, so holds no state of the Shard or holds a Search-only Replica
+///    of it promoted in place, it adds that Node's Replica as a Search-only Replica; once that
+///    one holds the entry of the last change of the Membership and is within
+///    [`CAUGHT_UP_WITHIN`] of the last entry, one change makes it a Data Replica in place of the
+///    other, which leaves the group; once that commits, it reports it. The replacement of a
+///    Move is first recorded handed over, once caught up so: from then on it only finishes. A
+///    replacing Node that drains or leaves the cluster first is replaced in turn: proposed
+///    again, naming it, the Catalog chooses another, or abandoned, a Move before its hand-over.
+///    Where the group replaced that Data Replica already by one the Catalog does not list, as
+///    after a recovery of the Catalog lost the changes that chose and reported it, the Node the
+///    Catalog lists replaces that one instead, never added beside it as a fourth.
 /// 3. It adds the first Search-only Replica placed and missing.
 /// 4. It has the Catalog replace a Data Replica whose Node drains or left the cluster, while none
-///    is being replaced.
+///    is being replaced or moved.
+/// 5. It has the Catalog place a Search-only Replica anew, the Shard holding fewer than `want`
+///    on Nodes active and not the source of a Move, a Node being free, while none is being
+///    replaced or moved.
 ///
 /// An add waits while a Search-only Replica it holds has not taken the entry that added the
 /// last, up to [`BOOTSTRAP_PACE`] after `added`, when it added the last or became the Primary
@@ -2854,47 +2890,65 @@ enum Step {
 /// hands the Primary Replica's role over first where it takes this Replica out
 /// (thoth-ng-5eyq.29).
 ///
-/// shortcut: a replacing Node that is down, but neither draining nor out of the cluster, holds
-/// its replacement until it returns, as nothing tells it from one slow to catch up; choose
-/// another once it misses a bound (thoth-ng-5eyq.26.7).
+/// shortcut: a replacing Node, or the destination of a Move, that is down, but neither draining
+/// nor out of the cluster, holds its replacement or Move until it returns, as nothing tells it
+/// from one slow to catch up; an operator drains it, and another is chosen, or cancels the Move
+/// before its hand-over; choose another once it misses a bound (thoth-ng-5eyq.26.21).
 fn membership_step(
     m: &openraft::RaftMetrics<Types>,
     s: &ShardRange,
-    draining: impl Fn(&Uuid) -> bool,
     active: impl Fn(&Uuid) -> bool,
+    (want, free): (usize, bool),
     added: Instant,
 ) -> Option<Step> {
     let stored = &m.membership_config;
     if stored.log_id() != m.committed_membership_config.log_id() {
         return None;
     }
+    let pending = (s.moving.as_ref()).filter(|mv| mv.step != MoveStep::HandedOver);
+    if let Some(mv) = pending.filter(|mv| !active(&mv.destination)) {
+        return Some(Step::Abandon(mv.id));
+    }
     let placed = &s.search_only_replicas;
     let voters: BTreeSet<NodeId> = stored.membership().voter_ids().collect();
     let held: BTreeSet<NodeId> = stored.membership().non_write_voter_ids().collect();
+    let entry = stored.log_id().as_ref().map(|l| l.index);
+    let matched = |to: &NodeId| {
+        let replication = m.replication.as_ref();
+        replication.and_then(|r| r.get(to).cloned().flatten().map(|l| l.index))
+    };
+    let caught_up = |to: &NodeId| {
+        let at = matched(to);
+        at >= entry && at.map(|i| i.saturating_add(CAUGHT_UP_WITHIN)) >= m.last_log_index
+    };
+    // A Search-only Replica's Move: its source leaves once its destination serves.
+    let source = (s.moving.as_ref()).filter(|mv| placed.contains_key(&mv.source));
+    let leaving = |n: &Uuid| !active(n) || source.is_some_and(|mv| mv.source == *n);
+    let staying: BTreeSet<NodeId> = (placed.iter())
+        .filter(|(n, _)| !leaving(n))
+        .map(|(_, r)| r.as_u128())
+        .collect();
+    let serving = (staying.iter()).filter(|r| held.contains(r) && caught_up(r));
+    let keep = serving.count() < want && (staying.len() >= want || free);
     // The Replica replacing a Data Replica, once its Node holds no state of the Shard.
     let replacing = (s.replacements.iter().next())
         .map(|(x, y)| (*x, *y))
         .filter(|(_, y)| s.placement.contains(y) && active(y));
+    let kept = |n: &Uuid, r: NodeId| !leaving(n) || (keep && held.contains(&r));
     let wanted: BTreeSet<NodeId> = (placed.iter())
-        .filter(|(n, _)| !draining(n))
-        .map(|(_, r)| r.as_u128())
+        .map(|(n, r)| (n, r.as_u128()))
+        .filter(|(n, r)| kept(n, *r))
+        .map(|(_, r)| r)
         .chain(replacing.map(|(_, y)| y.as_u128()))
         .collect();
     let stale: BTreeSet<NodeId> = held.difference(&wanted).copied().collect();
     if !stale.is_empty() {
         return Some(Step::Remove(stale));
     }
-    let mut gone = placed
-        .iter()
-        .filter(|(n, r)| draining(n) && !held.contains(&r.as_u128()));
+    let mut gone = (placed.iter()).filter(|(n, r)| leaving(n) && !held.contains(&r.as_u128()));
     if let Some((node, replica)) = gone.next() {
         return Some(Step::Report(*node, *replica));
     }
-    let entry = stored.log_id().as_ref().map(|l| l.index);
-    let matched = |to: &NodeId| {
-        let replication = m.replication.as_ref();
-        replication.and_then(|r| r.get(to).cloned().flatten().map(|l| l.index))
-    };
     if let Some((&x, &y)) = s.replacements.iter().next() {
         let (xi, yi) = (x.as_u128(), y.as_u128());
         // The Data Replica Y takes the place of: X, or one the Catalog does not list.
@@ -2911,17 +2965,19 @@ fn membership_step(
                 .chain([yi])
                 .collect()
         };
-        let at = matched(&yi);
-        let caught_up =
-            at >= entry && at.map(|i| i.saturating_add(CAUGHT_UP_WITHIN)) >= m.last_log_index;
+        // A Move's, not handed over yet: recorded so first, past which it only finishes.
+        let moving = pending.filter(|mv| mv.source == x && mv.destination == y);
         match (voters.contains(&yi), out) {
             (true, Some(out)) if out == xi => return Some(Step::Promote(promoted(out))),
             (true, _) => return Some(Step::Replaced(x, y)),
             (false, None) => return Some(Step::Disagree(x, y)),
             // Never a Data Replica: the Catalog chooses another, then it is taken out.
             (false, Some(_)) if !active(&y) => return Some(Step::Replace(x, Some(y))),
-            (false, Some(out)) if held.contains(&yi) && caught_up => {
-                return Some(Step::Promote(promoted(out)))
+            (false, Some(out)) if held.contains(&yi) && caught_up(&yi) => {
+                return Some(match moving {
+                    Some(mv) => Step::HandOver(mv.id),
+                    None => Step::Promote(promoted(out)),
+                })
             }
             _ => {}
         }
@@ -2939,10 +2995,12 @@ fn membership_step(
             return Some(Step::Add(missing));
         }
     }
+    let quiet = s.replacements.is_empty() && s.moving.is_none();
     let leaving = s.data_replicas.iter().find(|n| !active(n));
-    leaving
-        .filter(|_| s.replacements.is_empty())
-        .map(|x| Step::Replace(*x, None))
+    if let Some(x) = leaving.filter(|_| quiet) {
+        return Some(Step::Replace(*x, None));
+    }
+    (quiet && free && staying.len() < want).then_some(Step::Place)
 }
 
 /// `step`, a Catalog change [`membership_step`] asked of this Replica at metrics read before:
@@ -3042,10 +3100,12 @@ async fn keep_membership(
         let Some((c, at)) = crate::coordinator::locate(&catalog, identity) else {
             continue;
         };
-        let state = |n: &Uuid| catalog.nodes.get(n).map(|r| r.state);
-        let draining = |n: &Uuid| state(n) == Some(NodeState::Draining);
-        let active = |n: &Uuid| state(n) == Some(NodeState::Active);
-        let step = membership_step(&m, &c.shards[at], draining, active, since);
+        let active = |n: &Uuid| catalog.nodes.get(n).map(|r| r.state) == Some(NodeState::Active);
+        let room = (
+            c.search_only_wanted(),
+            catalog.search_only_free(&c.shards[at]).is_some(),
+        );
+        let step = membership_step(&m, &c.shards[at], active, room, since);
         let (shard, stepped) = (identity.label(), step.is_some());
         let (id, shard_id) = (Uuid::from_u128(identity.collection_id), identity.shard_id);
         let failed = match step {
@@ -3087,10 +3147,48 @@ async fn keep_membership(
                 };
                 match report(store, change).await {
                     Ok(()) => {
-                        tracing::info!(%shard, %node, "a draining Node's Search-only Replica is out of its Replication group: the Catalog places it no more");
+                        tracing::info!(%shard, %node, "a Search-only Replica leaving its Node is out of its Replication group: the Catalog places it no more");
                         None
                     }
-                    Err(e) => Some(format!("the removal of a draining Node's Search-only Replica is not recorded yet: {e}")),
+                    Err(e) => Some(format!("the removal of a Search-only Replica leaving its Node is not recorded yet: {e}")),
+                }
+            }
+            Some(Step::HandOver(move_id)) => {
+                let change = Change::MoveHandedOver {
+                    id,
+                    shard: shard_id,
+                    move_id,
+                };
+                match report(store, change).await {
+                    Ok(()) => {
+                        tracing::info!(%shard, move_id, "the destination of a Move caught up: the Move is handed over, and only finishes");
+                        None
+                    }
+                    Err(e) => Some(format!("a Move's hand-over is not recorded yet: {e}")),
+                }
+            }
+            Some(Step::Abandon(move_id)) => {
+                let change = Change::AbortMove {
+                    id,
+                    shard: shard_id,
+                    move_id,
+                };
+                match report(store, change).await {
+                    Ok(()) => {
+                        tracing::warn!(%shard, move_id, "the destination of a Move drains or left the cluster before its hand-over: the Move is abandoned");
+                        None
+                    }
+                    Err(e) => Some(format!("the abandon of a Move is not recorded yet: {e}")),
+                }
+            }
+            Some(Step::Place) => {
+                let change = Change::SearchOnlyPlaced { id, shard: shard_id };
+                match report(store, change).await {
+                    Ok(()) => {
+                        tracing::info!(%shard, "a Search-only Replica is placed anew, the Shard holding fewer than its Collection asks");
+                        None
+                    }
+                    Err(e) => Some(format!("no Search-only Replica is placed anew yet: {e}")),
                 }
             }
             Some(Step::Replace(node, supersedes)) => {
@@ -3100,7 +3198,7 @@ async fn keep_membership(
                 let confirmed = leading(&r, identity, Uuid::from_u128(m.id)).await.is_ok();
                 drop(r);
                 let fresh = metrics.borrow_watched().clone();
-                let again = |m: &_| membership_step(m, &c.shards[at], draining, active, since);
+                let again = |m: &_| membership_step(m, &c.shards[at], active, room, since);
                 let step = Step::Replace(node, supersedes);
                 let change = Change::ReplaceDataReplica {
                     id,
@@ -3753,7 +3851,7 @@ mod tests {
         let (now, long_ago) = (Instant::now(), Instant::now() - BOOTSTRAP_PACE);
         let step = |m, placed: &BTreeMap<Uuid, Uuid>, draining: &dyn Fn(&Uuid) -> bool, added| {
             let s = shard([1, 2, 3], placed, None);
-            membership_step(&m, &s, draining, |n: &Uuid| !draining(n), added)
+            membership_step(&m, &s, |n: &Uuid| !draining(n), (2, false), added)
         };
         let metrics = |so: &[u128], at: (u64, u64), matched: &[(u128, u64)]| {
             metrics(&[1, 2, 3], so, at, matched)
@@ -3867,10 +3965,11 @@ mod tests {
     ) {
         let n = Uuid::from_u128;
         let none = BTreeMap::new();
-        let draining = |node: &Uuid| *node == n(3);
         let active = |node: &Uuid| *node != n(3);
         let now = Instant::now();
-        let step = |m, s: &ShardRange| membership_step(&m, s, draining, active, now);
+        let step = |m, s: &ShardRange| {
+            membership_step(&m, s, active, (s.search_only_replicas.len(), false), now)
+        };
         let alone = shard([1, 2, 3], &none, None);
         let full = metrics(&[1, 2, 3], &[], (1, 1), &[(2, 1), (3, 1)]);
         assert_eq!(step(full.clone(), &alone), Some(Step::Replace(n(3), None)));
@@ -3912,7 +4011,7 @@ mod tests {
         let out_of_cluster = |node: &Uuid| *node != n(2);
         let s = shard([1, 2, 3], &none, None);
         let m = metrics(&[1, 2, 3], &[], (1, 1), &[]);
-        let out = membership_step(&m, &s, |_: &Uuid| false, out_of_cluster, now);
+        let out = membership_step(&m, &s, out_of_cluster, (0, false), now);
         assert_eq!(out, Some(Step::Replace(n(2), None)));
     }
 
@@ -3927,7 +4026,7 @@ mod tests {
         let none = BTreeMap::new();
         let now = Instant::now();
         let lost = |node: &Uuid| *node == n(3) || *node == n(4);
-        let step = |m, s: &ShardRange| membership_step(&m, s, lost, |n: &Uuid| !lost(n), now);
+        let step = |m, s: &ShardRange| membership_step(&m, s, |n: &Uuid| !lost(n), (0, false), now);
         // Added: taken out, then chosen again.
         let added = shard([1, 2, 3], &none, Some((3, 4, true)));
         let m = metrics(&[1, 2, 3], &[4], (2, 2), &[(4, 2)]);
@@ -3950,9 +4049,8 @@ mod tests {
     fn the_replica_replacing_a_data_replica_is_made_one_only_near_the_last_entry() {
         let n = Uuid::from_u128;
         let now = Instant::now();
-        let step = |m, s: &ShardRange| {
-            membership_step(&m, s, |v: &Uuid| *v == n(3), |v: &Uuid| *v != n(3), now)
-        };
+        let step =
+            |m, s: &ShardRange| membership_step(&m, s, |v: &Uuid| *v != n(3), (0, false), now);
         let empty = shard([1, 2, 3], &BTreeMap::new(), Some((3, 4, true)));
         let mut m = metrics(&[1, 2, 3], &[4], (2, 2), &[(2, 400), (4, 2)]);
         m.last_log_index = Some(2 + CAUGHT_UP_WITHIN + 1);
@@ -3976,7 +4074,7 @@ mod tests {
         // Node 4 replaced Node 3's Data Replica; the Catalog lists Node 5.
         let listed = shard([1, 2, 3], &none, Some((3, 5, true)));
         let lost = |v: &Uuid| *v == n(3);
-        let step = |m, s: &ShardRange| membership_step(&m, s, lost, |v: &Uuid| !lost(v), now);
+        let step = |m, s: &ShardRange| membership_step(&m, s, |v: &Uuid| !lost(v), (0, false), now);
         let m = metrics(&[1, 2, 4], &[5], (5, 5), &[(2, 5), (4, 5), (5, 5)]);
         assert_eq!(
             step(m, &listed),
@@ -3987,7 +4085,7 @@ mod tests {
         // Node 5 drains before: proposed again, naming it.
         let lost = |v: &Uuid| [3, 5].map(n).contains(v);
         let m = metrics(&[1, 2, 4], &[], (6, 6), &[]);
-        let out = membership_step(&m, &listed, lost, |v: &Uuid| !lost(v), now);
+        let out = membership_step(&m, &listed, |v: &Uuid| !lost(v), (0, false), now);
         assert_eq!(out, Some(Step::Replace(n(3), Some(n(5)))));
         // Fewer Data Replicas than listed, which never removing one first rules out: nothing.
         let m = metrics(&[1, 2], &[5], (6, 6), &[(5, 6)]);
@@ -4005,7 +4103,7 @@ mod tests {
         let lost = |v: &Uuid| [3, 4].map(n).contains(v);
         let chosen = shard([1, 2, 3], &BTreeMap::new(), Some((3, 4, true)));
         let look = |m: &openraft::RaftMetrics<Types>| {
-            membership_step(m, &chosen, lost, |v: &Uuid| !lost(v), now)
+            membership_step(m, &chosen, |v: &Uuid| !lost(v), (0, false), now)
         };
         let replace = || Step::Replace(n(3), Some(n(4)));
         // Read before: Node 4, not a Data Replica, drains.
@@ -4019,6 +4117,151 @@ mod tests {
         assert_eq!(confirmed_step(replace(), true, &deposed, look), None);
         let out = confirmed_step(replace(), true, &before, look);
         assert_eq!(out, Some(replace()));
+    }
+
+    /// [`shard`], listing Move 7 from Node `source` to Node `destination` at `step`.
+    fn moving(mut s: ShardRange, source: u128, destination: u128, step: MoveStep) -> ShardRange {
+        s.moving = Some(crate::catalog::Move {
+            id: 7,
+            source: Uuid::from_u128(source),
+            destination: Uuid::from_u128(destination),
+            step,
+        });
+        s
+    }
+
+    /// thoth-ng-5eyq.26.7: the Data Replica a Move replaces is replaced as a drained one is, but
+    /// its destination, caught up, is first recorded handed over, and made a Data Replica only
+    /// then; a destination that drains before is abandoned, after replaced in turn.
+    #[test]
+    fn a_move_s_destination_is_handed_over_once_caught_up_and_made_a_data_replica_only_then() {
+        let n = Uuid::from_u128;
+        let now = Instant::now();
+        let all = |_: &Uuid| true;
+        let placed = shard([1, 2, 3], &BTreeMap::new(), Some((1, 4, true)));
+        let at = |step| moving(placed.clone(), 1, 4, step);
+        let caught_up = metrics(&[1, 2, 3], &[4], (2, 2), &[(2, 2), (4, 2)]);
+        let behind = metrics(&[1, 2, 3], &[4], (2, 2), &[(2, 2), (4, 1)]);
+        let step = |m: &_, s: &ShardRange, active: &dyn Fn(&Uuid) -> bool| {
+            membership_step(m, s, active, (0, false), now)
+        };
+        let catch_up = at(MoveStep::CatchUp);
+        assert_eq!(step(&behind, &catch_up, &all), None);
+        let handed = Some(Step::HandOver(7));
+        assert_eq!(step(&caught_up, &catch_up, &all), handed);
+        let handed_over = at(MoveStep::HandedOver);
+        let promoted = Some(Step::Promote(BTreeSet::from([2, 3, 4])));
+        assert_eq!(step(&caught_up, &handed_over, &all), promoted);
+        // Its destination drains: abandoned before its hand-over, at its bootstrap too ...
+        let drains = |v: &Uuid| *v != n(4);
+        assert_eq!(step(&caught_up, &catch_up, &drains), Some(Step::Abandon(7)));
+        let unplaced = moving(
+            shard([1, 2, 3], &BTreeMap::new(), Some((1, 4, false))),
+            1,
+            4,
+            MoveStep::Bootstrap,
+        );
+        let none = metrics(&[1, 2, 3], &[], (1, 1), &[]);
+        assert_eq!(step(&none, &unplaced, &drains), Some(Step::Abandon(7)));
+        // ... after it, taken out, then replaced by another the Catalog chooses.
+        let out = Some(Step::Remove(BTreeSet::from([4])));
+        assert_eq!(step(&caught_up, &handed_over, &drains), out);
+        let again = Some(Step::Replace(n(1), Some(n(4))));
+        assert_eq!(step(&none, &handed_over, &drains), again);
+    }
+
+    /// thoth-ng-5eyq.26.7: a Search-only Replica promoted in place, its Node the destination of a
+    /// Move of a Data Replica, leaves the Membership under its Replica incarnation before it is
+    /// added under its Node's id, never in it under both.
+    #[test]
+    fn a_search_only_replica_promoted_in_place_leaves_under_its_incarnation_before_its_node_s_id_is_added(
+    ) {
+        let now = Instant::now();
+        let all = |_: &Uuid| true;
+        let s = moving(
+            shard([1, 2, 3], &BTreeMap::new(), Some((1, 4, true))),
+            1,
+            4,
+            MoveStep::CatchUp,
+        );
+        for free in [false, true] {
+            let step = |m: &_| membership_step(m, &s, all, (1, free), now);
+            let old = metrics(&[1, 2, 3], &[40], (2, 2), &[(2, 2), (40, 2)]);
+            assert_eq!(step(&old), Some(Step::Remove(BTreeSet::from([40]))));
+            assert_eq!(
+                step(&metrics(&[1, 2, 3], &[], (3, 3), &[])),
+                Some(Step::Add(4))
+            );
+            let caught_up = metrics(&[1, 2, 3], &[4], (4, 4), &[(4, 4)]);
+            assert_eq!(step(&caught_up), Some(Step::HandOver(7)));
+        }
+    }
+
+    /// thoth-ng-5eyq.26.7: a Search-only Replica's Move adds its destination, then takes its
+    /// source out once the destination serves, then reports it; abandoned if its destination
+    /// drains first.
+    #[test]
+    fn a_search_only_replica_s_move_takes_its_source_out_once_its_destination_serves() {
+        let n = Uuid::from_u128;
+        let now = Instant::now();
+        let all = |_: &Uuid| true;
+        let placed = BTreeMap::from([(n(4), n(40)), (n(5), n(50))]);
+        let s = moving(shard([1, 2, 3], &placed, None), 4, 5, MoveStep::CatchUp);
+        let step =
+            |m: &_, active: &dyn Fn(&Uuid) -> bool| membership_step(m, &s, active, (1, false), now);
+        let source = metrics(&[1, 2, 3], &[40], (2, 2), &[(40, 2)]);
+        assert_eq!(step(&source, &all), Some(Step::Add(50)));
+        let behind = metrics(&[1, 2, 3], &[40, 50], (3, 3), &[(40, 3), (50, 1)]);
+        assert_eq!(step(&behind, &all), None);
+        let serving = metrics(&[1, 2, 3], &[40, 50], (3, 3), &[(40, 3), (50, 3)]);
+        let out = Some(Step::Remove(BTreeSet::from([40])));
+        assert_eq!(step(&serving, &all), out);
+        let taken_out = metrics(&[1, 2, 3], &[50], (4, 4), &[(50, 4)]);
+        assert_eq!(step(&taken_out, &all), Some(Step::Report(n(4), n(40))));
+        let drains = |v: &Uuid| *v != n(5);
+        assert_eq!(step(&behind, &drains), Some(Step::Abandon(7)));
+    }
+
+    /// thoth-ng-5eyq.26.7: the Search-only Replica of a Node draining or out of the cluster (not
+    /// active, alike) is kept while another is placed anew, on a Node free, and catches up; taken
+    /// out first where none is free, and placed anew once one is. Nothing is placed while a
+    /// Replica is replaced or moved, nor while the Shard holds what its Collection asks.
+    #[test]
+    fn a_leaving_node_s_search_only_replica_is_placed_anew_first_where_a_node_is_free() {
+        let n = Uuid::from_u128;
+        let now = Instant::now();
+        let leaving = BTreeMap::from([(n(4), n(40))]);
+        let s = shard([1, 2, 3], &leaving, None);
+        let held = metrics(&[1, 2, 3], &[40], (2, 2), &[(40, 2)]);
+        let draining = |v: &Uuid| *v != n(4);
+        let step = |m: &_, s: &ShardRange, free| membership_step(m, s, draining, (1, free), now);
+        assert_eq!(step(&held, &s, true), Some(Step::Place));
+        let out = Some(Step::Remove(BTreeSet::from([40])));
+        assert_eq!(step(&held, &s, false), out);
+        let none = metrics(&[1, 2, 3], &[], (3, 3), &[]);
+        assert_eq!(step(&none, &s, false), Some(Step::Report(n(4), n(40))));
+        // Placed anew on Node 5: added, then Node 4's taken out once Node 5's serves.
+        let placed = shard(
+            [1, 2, 3],
+            &BTreeMap::from([(n(4), n(40)), (n(5), n(50))]),
+            None,
+        );
+        assert_eq!(step(&held, &placed, false), Some(Step::Add(50)));
+        let behind = metrics(&[1, 2, 3], &[40, 50], (3, 3), &[(40, 3), (50, 1)]);
+        assert_eq!(step(&behind, &placed, false), None);
+        let serving = metrics(&[1, 2, 3], &[40, 50], (3, 3), &[(40, 3), (50, 3)]);
+        assert_eq!(step(&serving, &placed, false), out);
+        // Removed first, none free then: placed anew once one is, never while a Replica is
+        // replaced or moved, nor once the Shard holds what its Collection asks.
+        let removed = shard([1, 2, 3], &BTreeMap::new(), None);
+        assert_eq!(step(&none, &removed, false), None);
+        assert_eq!(step(&none, &removed, true), Some(Step::Place));
+        let replacing = shard([1, 2, 3], &BTreeMap::new(), Some((1, 5, false)));
+        assert_eq!(step(&none, &replacing, true), None);
+        let moved = moving(removed.clone(), 1, 5, MoveStep::Bootstrap);
+        assert_eq!(step(&none, &moved, true), None);
+        let full = membership_step(&none, &removed, draining, (0, true), now);
+        assert_eq!(full, None);
     }
 
     /// A Replication WAL's directory is looked for through the Node's `Fs`, as every other file

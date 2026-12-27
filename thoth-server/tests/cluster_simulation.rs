@@ -11,8 +11,11 @@
 //! 10 s later, stall the Engine writer of a Shard's Primary Replica or of its Search-only Replica,
 //! hold a Replica's indexing or its Visibility, hold the answers to the probes its Primary Replica
 //! serves, drop a Collection and create it again, drain a Node, each Data Replica on it replaced
-//! by another Node's and each Search-only Replica on it taken out while Nodes go down and the
-//! network is cut, and keep a Data Replica or the Search-only Replica away while its group
+//! by another Node's and each Search-only Replica on it moved to a free Node or taken out, then
+//! placed anew once a Node is free, move a Shard's Data Replica or Search-only Replica to another
+//! Node (a Data Replica to the Search-only Replica's, promoted in place, then a Search-only
+//! Replica placed anew), each while Nodes go down and the network is cut, and keep a Data Replica
+//! or the Search-only Replica away while its group
 //! commits past the retained Replication WAL (16 entries here), so it catches up through a Shard
 //! snapshot over the Node transport, its install maybe cut short by a power cut at one of its
 //! steps. Each loss of a Primary Replica starts a probe: a write and a get of a key of its Shard
@@ -89,7 +92,7 @@ use thoth_engine::vector::kmeans::Rng;
 use thoth_replication::group::Replica;
 use thoth_server::catalog::Collection;
 use thoth_server::config::Config;
-use thoth_server::coordinator::{Coordinator, Stop};
+use thoth_server::coordinator::{ApiError, Coordinator, Stop};
 use thoth_server::transport::{Faults, InMemoryNetwork};
 use uuid::Uuid;
 
@@ -187,6 +190,16 @@ const INSTALL_WITHIN: Duration = Duration::from_secs(60);
 /// on a loaded machine (seed 6 took 117 s): the run checks that a drain ends, not how fast.
 const DRAIN_WITHIN: Duration = Duration::from_secs(240);
 const DRAIN_HOLD: Duration = Duration::from_secs(30);
+/// A Move of a replicated Shard's Replica ended, and the Shard back at the Search-only Replicas
+/// its Collection asks, each in its group's committed Membership, within this long, or it is a
+/// violation ([`Step::Move`]); the plan holds it as it holds a drain, for [`DRAIN_HOLD`].
+const MOVE_WITHIN: Duration = Duration::from_secs(240);
+/// The steps counted: of the Moves of a Data Replica, those to the Search-only Replica's Node,
+/// which promote it in place.
+const IN_PLACE: &str = "Move of a Data Replica in place";
+/// The steps counted: of the Shards a drain or a Move left short of a Search-only Replica, those
+/// placed one anew and back in their group's committed Membership.
+const PLACED_ANEW: &str = "Search-only Replica placed anew";
 /// A Replica put behind the purge that has not caught up this long after it was brought back,
 /// other steps under way all along, is logged, not a violation (one that never catches up fails
 /// the end's comparison).
@@ -377,9 +390,17 @@ enum Step {
     /// The Collection is dropped and created again.
     Recreate(usize),
     /// The Node drains (thoth-ng-5eyq.26.7): each group replaces its Data Replica there by
-    /// another Node's and takes out its Search-only Replica there, which the Catalog then places
-    /// no more; then it is active again.
+    /// another Node's and moves its Search-only Replica there to a free Node, or takes it out
+    /// where none is free, which the Catalog then places no more; then it is active again, and
+    /// each Shard short of a Search-only Replica is placed one anew.
     Drain(usize),
+    /// Of Shard `shard`'s Replicas, the `pick`th (0 its Primary Replica's, 1 another Data
+    /// Replica, 2 its Search-only Replica) is moved (thoth-ng-5eyq.26.7), to a Node holding none
+    /// of the Shard (five Nodes), else, a Data Replica, to the Search-only Replica's Node.
+    Move {
+        shard: usize,
+        pick: usize,
+    },
     /// Of Shard `shard`'s Replicas but its Primary Replica, the `pick`th (0 and 1 its Data
     /// Replicas, 2 its Search-only Replica) is kept away while its group commits past the
     /// retained Replication WAL; with `interrupt`, the power of its Node is cut at that step of
@@ -430,6 +451,8 @@ impl Step {
             Step::DelayProbes { .. } => "probes' answers delayed",
             Step::Recreate(_) => "drop and create again",
             Step::Drain(_) => "drain",
+            Step::Move { pick: 2, .. } => "Move of the Search-only Replica",
+            Step::Move { .. } => "Move of a Data Replica",
             Step::Behind { pick: 2, .. } => "Search-only Replica behind the purge",
             Step::Behind { .. } => "Data Replica behind the purge",
         }
@@ -446,9 +469,10 @@ struct Planned {
 
 /// The steps of `seed` on `nodes` Nodes: one every 200 to 800 ms, some slots left quiet. At most
 /// one Node is down (or kept away for a Replica to fall behind the purge) at a time, at most two
-/// network cuts hold at once, and one message loss, one cut of the voters, one drain and one
-/// recreate of each Collection at a time; a drain begins with no Node down, and while it holds
-/// no recreate and no Replica kept away begins, though Nodes go down and cuts hold.
+/// network cuts hold at once, and one message loss, one cut of the voters, one drain or Move and
+/// one recreate of each Collection at a time; a drain or a Move begins with no Node down, and
+/// while it holds no recreate and no Replica kept away begins, though Nodes go down and cuts
+/// hold. On four Nodes no Node is free of a Shard, so only Data Replicas move, in place.
 fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
     let mut rng = Rng::new(seed);
     let zero = Duration::ZERO;
@@ -472,7 +496,7 @@ fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
         let (drop_permille, max_delay_ms) = (10 + rng.below(190), 5 + rng.below(195));
         cuts.retain(|end| *end > at);
         let cut_free = cuts.len() < 2;
-        let kind = rng.below(120);
+        let kind = rng.below(124);
         let (step, hold) = match kind {
             0..10 if cut_free => (Step::Partition(a, b), hold),
             10..20 if cut_free => (Step::OneWay(a, b), hold),
@@ -537,13 +561,22 @@ fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
                 let delay_ms = 500 + rng.below(2_000);
                 (Step::DelayProbes { shard, delay_ms }, hold)
             }
-            118..120
+            118..121
                 if at >= down_free.max(drain_free)
                     && recreate_free.iter().all(|free| at >= *free) =>
             {
                 drain_free = at + DRAIN_HOLD;
                 recreate_free = [drain_free; NAMES.len()];
                 (Step::Drain(a), DRAIN_HOLD)
+            }
+            121..124
+                if at >= down_free.max(drain_free)
+                    && recreate_free.iter().all(|free| at >= *free) =>
+            {
+                drain_free = at + DRAIN_HOLD;
+                recreate_free = [drain_free; NAMES.len()];
+                let pick = rng.below(2 + (nodes > NODES) as u64) as usize;
+                (Step::Move { shard, pick }, DRAIN_HOLD)
             }
             _ => continue,
         };
@@ -3379,13 +3412,16 @@ impl Sim {
     }
 
     /// Step `i`: Node `n` drains (thoth-ng-5eyq.26.7). Each group replaces its Data Replica
-    /// there by another Node's, added first, and takes out its Search-only Replica there, which
-    /// the Catalog then places no more (and does not place anew: thoth-ng-5eyq.26.7 C7b). Within
-    /// [`DRAIN_WITHIN`] no Shard is placed on it, and each group's committed Data Replicas are the
-    /// Catalog's; then it is active again, and each Collection is read again from the Catalog,
-    /// for the steps and the comparisons after it. It begins with no Node down or kept away,
-    /// then lets go of the one Node down, so that a Node, the draining one or a Primary
-    /// Replica's, may go down while it runs, mid-replacement; it holds the recreates throughout.
+    /// there by another Node's, added first, and moves its Search-only Replica there to a free
+    /// Node, placed and caught up first, or, none free, takes it out, which the Catalog then
+    /// places no more. Within [`DRAIN_WITHIN`] no Shard is placed on it, and each group's
+    /// committed Data Replicas are the Catalog's; then it is active again, so free, and within
+    /// [`DRAIN_WITHIN`] each Shard holds the Search-only Replicas its Collection asks, each in its
+    /// group's committed Membership ([`Sim::settled_of`]): one taken out, or its Node promoted in
+    /// place, is placed anew. Then each Collection is read again from the Catalog, for the steps
+    /// and the comparisons after it. It begins with no Node down or kept away, then lets go of
+    /// the one Node down, so that a Node, the draining one or a Primary Replica's, may go down
+    /// while it runs, mid-replacement; it holds the recreates throughout.
     fn drain_step(self: &Arc<Self>, i: usize, n: usize) {
         let _recreating = lock(&self.recreating);
         if !self.claim_down(i) {
@@ -3417,9 +3453,263 @@ impl Sim {
                 }
             }
         };
+        let before = self.search_only_held();
+        let undrained = self.set_draining(i, node, false);
+        let settled = drained && undrained && self.settled(i, &before);
         self.read_held_again();
-        if self.set_draining(i, node, false) && drained {
+        if settled {
             self.count(Step::Drain(n).kind(), true);
+        }
+    }
+
+    /// The Search-only Replicas of each Shard of the Collections held, as last read: by
+    /// Collection id and Shard position.
+    fn search_only_held(&self) -> BTreeMap<(Uuid, usize), BTreeMap<Uuid, Uuid>> {
+        let held = lock(&self.held);
+        let shards = held.iter().flat_map(|h| {
+            let c = &h.collection;
+            (c.shards.iter().enumerate())
+                .map(|(at, s)| ((c.id, at), s.search_only_replicas.clone()))
+        });
+        shards.collect()
+    }
+
+    /// Whether, for step `i`, each Shard of the Collections held settled ([`Self::settled_of`])
+    /// within [`MOVE_WITHIN`]: a violation if not. Each whose Search-only Replicas are not those
+    /// of `before` is counted as one placed anew ([`PLACED_ANEW`]).
+    fn settled(&self, i: usize, before: &BTreeMap<(Uuid, usize), BTreeMap<Uuid, Uuid>>) -> bool {
+        let began = Instant::now();
+        let mut after = BTreeMap::new();
+        for (&(id, at), was) in before {
+            loop {
+                match self.settled_of(id, at) {
+                    Ok(now) => {
+                        after.insert((id, at), now);
+                        break;
+                    }
+                    Err(_) if self.aborted() => return false,
+                    Err(why) if began.elapsed() > MOVE_WITHIN => {
+                        if self.search_only_moved(was, id, at) {
+                            self.count(PLACED_ANEW, false);
+                        }
+                        self.violation(format!(
+                            "step {i}: {id} Shard {} not back at its Replicas within {MOVE_WITHIN:?}: {why}",
+                            at + 1
+                        ));
+                        return false;
+                    }
+                    Err(_) => std::thread::sleep(ms(100)),
+                }
+            }
+        }
+        for (key, now) in &after {
+            if before.get(key) != Some(now) {
+                self.count(PLACED_ANEW, false);
+                self.count(PLACED_ANEW, true);
+            }
+        }
+        self.line(format!(
+            "step {i}: each Shard back at its Replicas after {:?}",
+            began.elapsed()
+        ));
+        true
+    }
+
+    /// Whether Shard `at` of Collection `id`, as a Node up reads its Catalog, no longer holds the
+    /// Search-only Replicas `was`.
+    fn search_only_moved(&self, was: &BTreeMap<Uuid, Uuid>, id: Uuid, at: usize) -> bool {
+        let up = self
+            .up_from(0, None)
+            .and_then(|n| self.slots[n].coordinator());
+        let Some((c, _)) = up else {
+            return false;
+        };
+        let catalog = c.catalog();
+        let c = catalog.collections.iter().find(|c| c.id == id);
+        c.is_some_and(|c| c.shards[at].search_only_replicas != *was)
+    }
+
+    /// Whether, as a Node up reads its Catalog, Shard `at` of Collection `id` lists no Move and
+    /// replaces no Data Replica, holds the Search-only Replicas its Collection asks, and its
+    /// group's committed Membership, as its Primary Replica has it, holds the Catalog's Data
+    /// Replicas as voters and its Search-only Replicas, no other, beside them: its Search-only
+    /// Replicas, or why not. Records the Nodes it places ([`Sim::placed_since`]).
+    fn settled_of(&self, id: Uuid, at: usize) -> Result<BTreeMap<Uuid, Uuid>, String> {
+        let up = self
+            .up_from(0, None)
+            .and_then(|n| self.slots[n].coordinator());
+        let catalog = up.ok_or("no Node up")?.0.catalog();
+        let c = (catalog.collections.iter())
+            .find(|c| c.id == id)
+            .ok_or("the Collection is not in the Catalog")?;
+        let s = &c.shards[at];
+        let on = s.placement.iter().chain(s.replacements.values());
+        let mut since = lock(&self.placed_since);
+        since.entry(id).or_default().extend(on.map(Uuid::to_string));
+        drop(since);
+        if s.moving.is_some() || !s.replacements.is_empty() {
+            return Err(format!(
+                "moving {:?}, replacing {:?}",
+                s.moving, s.replacements
+            ));
+        }
+        let wanted = c.search_only_wanted();
+        if s.search_only_replicas.len() != wanted {
+            return Err(format!(
+                "{} Search-only Replicas of {wanted}: {:?}",
+                s.search_only_replicas.len(),
+                s.search_only_replicas
+            ));
+        }
+        let identity = c.identity(at);
+        let committed = (0..self.nodes).find_map(|n| {
+            let r = self.replica_on(n, identity)?;
+            let m = r.raft().metrics().borrow_watched().clone();
+            let held = m.committed_membership_config.membership();
+            let data = held
+                .voter_ids()
+                .map(Uuid::from_u128)
+                .collect::<BTreeSet<_>>();
+            let others = held.non_write_voter_ids().map(Uuid::from_u128).collect();
+            (m.current_leader == Some(m.id)).then_some((data, others))
+        });
+        let search_only: BTreeSet<Uuid> = s.search_only_replicas.values().copied().collect();
+        if committed.as_ref() != Some(&(s.data_replicas.clone(), search_only)) {
+            return Err(format!(
+                "its committed Membership {committed:?}, the Catalog's {:?} and {:?}",
+                s.data_replicas, s.search_only_replicas
+            ));
+        }
+        Ok(s.search_only_replicas.clone())
+    }
+
+    /// Step `i`: of Shard `shard`'s Replicas, the `pick`th (0 its Primary Replica's, 1 another
+    /// Data Replica, 2 its Search-only Replica) moved (thoth-ng-5eyq.26.7) through the
+    /// Coordinator's call behind `POST /cluster/moves`, naming its source: to the Node holding no
+    /// Replica of the Shard (five Nodes), or, none free, a Data Replica to the Search-only
+    /// Replica's Node, which promotes it in place ([`IN_PLACE`]); a Search-only Replica with no
+    /// Node free is not moved.
+    /// Within [`MOVE_WITHIN`] the Move ends and the Shard settles ([`Sim::settled_of`]): after a
+    /// Move in place, a Search-only Replica is placed anew, on the source ([`PLACED_ANEW`]). Then
+    /// each Collection is read again. It begins with no Node down, then lets go of the one Node
+    /// down, so Nodes go down and cuts hold while it runs; it holds the recreates throughout. A
+    /// Move the Catalog refuses, the Shard's Replicas changed since they were read, is logged.
+    fn move_step(self: &Arc<Self>, i: usize, shard: usize, pick: usize) {
+        let _recreating = lock(&self.recreating);
+        if !self.claim_down(i) {
+            return;
+        }
+        let (coll, _, at, identity) = self.shard(shard);
+        let id = lock(&self.held)[coll].collection.id;
+        let primary = self
+            .primary_within(identity)
+            .map(|(_, n)| self.slots[n].addr.clone());
+        let up = self
+            .up_from(0, None)
+            .and_then(|n| self.slots[n].coordinator());
+        let Some(catalog) = up.map(|(c, _)| c.catalog()) else {
+            self.release_down(i);
+            return;
+        };
+        let Some(c) = catalog.collections.iter().find(|c| c.id == id) else {
+            self.release_down(i);
+            return;
+        };
+        let s = &c.shards[at];
+        let search_only = s.search_only_replicas.keys().next().copied();
+        let primary = primary.and_then(|p| p.parse::<Uuid>().ok());
+        let source = match pick {
+            0 => primary.filter(|p| s.data_replicas.contains(p)),
+            1 => s
+                .data_replicas
+                .iter()
+                .find(|d| Some(**d) != primary)
+                .copied(),
+            _ => search_only,
+        };
+        let active = |n: &&Uuid| {
+            (catalog.nodes.get(*n))
+                .is_some_and(|r| r.state == thoth_server::catalog::NodeState::Active)
+        };
+        let free = catalog
+            .nodes
+            .keys()
+            .filter(active)
+            .find(|n| !s.placement.contains(n));
+        let destination = match (pick, free) {
+            (_, Some(free)) => Some(*free),
+            (0 | 1, None) => search_only,
+            _ => None,
+        };
+        let in_place = destination.is_some() && destination == search_only && pick < 2;
+        let (Some(source), Some(destination)) = (source, destination) else {
+            self.line(format!(
+                "step {i}: nothing to move of {} (pick {pick}): source {source:?}, destination {destination:?}",
+                self.name(identity)
+            ));
+            self.release_down(i);
+            return;
+        };
+        let before = BTreeMap::from([((id, at), s.search_only_replicas.clone())]);
+        let started = self.start_move(i, id, s.shard_id, source, destination);
+        self.release_down(i);
+        if !started {
+            return;
+        }
+        if in_place {
+            self.count(IN_PLACE, false);
+        }
+        self.line(format!(
+            "step {i}: {} moves from {source} to {destination}{}",
+            self.name(identity),
+            if in_place { ", in place" } else { "" }
+        ));
+        let settled = self.settled(i, &before);
+        self.read_held_again();
+        if settled {
+            let kind = Step::Move { shard, pick }.kind();
+            self.count(kind, true);
+            if in_place {
+                self.count(IN_PLACE, true);
+            }
+        }
+    }
+
+    /// Shard `shard` of Collection `id` moved from Node `source` to `destination`, as
+    /// `POST /cluster/moves` does, through any Node up, again while it fails for want of a quorum
+    /// or an answer, within [`CATALOG_WITHIN`]: whether it started. One refused
+    /// ([`ApiError::MoveRefused`]), as the Shard's Replicas changed since they were read, is
+    /// logged.
+    fn start_move(&self, i: usize, id: Uuid, shard: u32, source: Uuid, destination: Uuid) -> bool {
+        let rt = client_runtime();
+        let began = Instant::now();
+        let mut k = 0;
+        loop {
+            k += 1;
+            let up = self.up_from(k % self.nodes, None);
+            let why = match up.and_then(|n| self.slots[n].coordinator()) {
+                Some((c, _)) => {
+                    match rt.block_on(c.start_move_from(id, shard, Some(source), destination)) {
+                        Ok(()) => return true,
+                        Err(ApiError::MoveRefused(why)) => {
+                            self.line(format!("step {i}: the Move refused: {why}"));
+                            return false;
+                        }
+                        Err(e) => format!("{e:?}"),
+                    }
+                }
+                None => "no Node up".into(),
+            };
+            if self.aborted() {
+                return false;
+            }
+            if began.elapsed() > CATALOG_WITHIN {
+                self.violation(format!(
+                    "step {i}: no Move started within {CATALOG_WITHIN:?}: {why}"
+                ));
+                return false;
+            }
+            std::thread::sleep(ms(100));
         }
     }
 
@@ -3889,6 +4179,9 @@ fn execute(sim: &Arc<Sim>, plan: &[Planned]) -> Vec<JoinHandle<()>> {
             }
             Step::Drain(n) => {
                 workers.push(worker(s, move |s| s.drain_step(i, n)));
+            }
+            Step::Move { shard, pick } => {
+                workers.push(worker(s, move |s| s.move_step(i, shard, pick)));
             }
             Step::Behind {
                 shard,
@@ -5314,6 +5607,47 @@ fn a_drain_is_planned_with_no_replica_kept_away_and_no_recreate_while_nodes_go_d
         primaries >= 10 && downs > primaries && cuts >= 10,
         "{downs} {primaries} {cuts}"
     );
+}
+
+/// thoth-ng-5eyq.26.7: some seeds' plans move a Replica, each with no drain, no other Move, no
+/// Node kept away and no recreate beginning for [`DRAIN_HOLD`] after it, Nodes going down and the
+/// network cut during some; on four Nodes only Data Replicas, on five the Search-only Replica too.
+#[test]
+fn a_move_is_planned_with_no_drain_and_no_recreate_while_nodes_go_down_and_cuts_hold() {
+    for (nodes, picks) in [(NODES, 2), (FIVE_VOTERS, 3)] {
+        let (mut moves, mut downs, mut cuts, mut picked) = (0, 0, 0, BTreeSet::new());
+        for seed in 1..=100 {
+            let plan = plan(seed, 40, nodes);
+            for m in plan.iter() {
+                let Step::Move { pick, .. } = m.step else {
+                    continue;
+                };
+                moves += 1;
+                picked.insert(pick);
+                let within = |p: &&Planned| p.at > m.at && p.at < m.at + DRAIN_HOLD;
+                let overlapping = (plan.iter().filter(within)).find(|p| {
+                    matches!(
+                        p.step,
+                        Step::Drain(_)
+                            | Step::Move { .. }
+                            | Step::Behind { .. }
+                            | Step::Recreate(_)
+                    )
+                });
+                assert!(overlapping.is_none(), "seed {seed}: {overlapping:?}");
+                let down = |p: &&Planned| matches!(p.step, Step::Down(..));
+                downs += plan.iter().filter(within).filter(down).count();
+                cuts += (plan.iter().filter(within))
+                    .filter(|p| p.step.network())
+                    .count();
+            }
+        }
+        assert!(
+            moves >= 10 && downs >= 10 && cuts >= 10,
+            "{moves} {downs} {cuts}"
+        );
+        assert_eq!(picked, (0..picks).collect(), "{nodes} Nodes");
+    }
 }
 
 /// The cluster simulation over `THOTH_CLUSTER_SIM_SEEDS` seeds (1 by default, the short run of

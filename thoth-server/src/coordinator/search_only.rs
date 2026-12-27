@@ -22,6 +22,9 @@ enum Task {
     Reclaim,
     /// Reports that this Node, replacing a Data Replica, holds no state of the Shard.
     Empty,
+    /// Reopens a Replica placed here that runs under another id than the Catalog gives it: a
+    /// Search-only Replica promoted in place.
+    Reopen,
 }
 
 /// Lets go of a claim in `search_only`, the task ended or not (a panic included).
@@ -76,11 +79,21 @@ impl Coordinator {
             for (at, s) in (c.shards.iter().enumerate()).filter(|(_, s)| s.replicated()) {
                 let identity = c.identity(at);
                 let placement = self.placement(c.id, s.shard_id, identity);
+                let given = (s.search_only_replicas.get(&here))
+                    .unwrap_or(&here)
+                    .as_u128();
                 let task = match s.placement.contains(&here) {
                     true if s.search_only_replicas.contains_key(&here)
                         && crate::groups::lost_state(&*self.fs, &placement) =>
                     {
                         Task::Rebuild
+                    }
+                    true if self
+                        .groups
+                        .member_id(identity)
+                        .is_some_and(|id| id != given) =>
+                    {
+                        Task::Reopen
                     }
                     false if self.holds_state(c.id, identity, &placement) => Task::Reclaim,
                     false if replacing(s, here) => Task::Empty,
@@ -95,6 +108,7 @@ impl Coordinator {
                         Task::Rebuild => Self::rebuild(&claim.0, identity),
                         Task::Reclaim => Self::reclaim(&claim.0, identity),
                         Task::Empty => Self::empty(&claim.0, identity),
+                        Task::Reopen => Self::reopen(&claim.0, identity),
                     }
                     drop(claim);
                 };
@@ -208,33 +222,14 @@ impl Coordinator {
     /// and the Search-only Replicas the Catalog places on other Nodes (replication design section
     /// 9, "A copy removed while cut off"), asking again until one does; then, replacing a Data
     /// Replica, reports it holds no state of the Shard ([`Self::empty`]). One whose Shard is
-    /// placed here again, or whose Collection is dropped, which its drop removes, is left.
+    /// placed here again, or whose Collection is dropped, which its drop removes, is left: placed
+    /// again before its removal began, a Search-only Replica placed anew or the destination of a
+    /// Move, its Replica opens over the state left, under the id placed, as a reopen does
+    /// ([`Self::reopen`]); after, empty ([`Self::closing`]).
     fn reclaim(this: &Weak<Self>, identity: ShardIdentity) {
         if let Some(this) = this.upgrade() {
-            let mut hosts = lock(&this.hosts);
-            let id = Uuid::from_u128(identity.collection_id);
-            let host = hosts.get(&id).cloned();
-            let (leaving, staying): (Vec<_>, Vec<_>) =
-                (host.iter().flat_map(|h| h.shards.clone())).partition(|s| s.identity == identity);
-            if let Some(host) = host.filter(|_| !leaving.is_empty()) {
-                let kept = CollectionHost {
-                    fields: Arc::clone(&host.fields),
-                    codec: Arc::clone(&host.codec),
-                    shards: staying,
-                };
-                match kept.shards.is_empty() {
-                    true => drop(hosts.remove(&id)),
-                    false => drop(hosts.insert(id, Arc::new(kept))),
-                }
-            }
-            drop(hosts);
-            this.groups.stop(identity);
-            for shard in leaving {
-                // Fails only as the Server stops, which ends this task too.
-                if let Err(cause) = this.close_shard(shard) {
-                    tracing::warn!(shard = %identity.label(), cause, "a Replica no longer placed here did not close");
-                    return;
-                }
+            if !this.closing(identity, || this.take_out(identity)) {
+                return;
             }
         }
         let mut backoff = Backoff::default();
@@ -255,11 +250,21 @@ impl Coordinator {
                     .groups
                     .out_of_membership(identity, &s.data_replicas, &kept(s, here))
                 {
-                    Ok(()) => this.remove_state(c, identity).map(|()| true),
+                    Ok(()) => this.closing(identity, || {
+                        let catalog = this.catalog.snapshot();
+                        let placed = locate(&catalog, identity)
+                            .is_some_and(|(c, at)| c.shards[at].placement.contains(&here));
+                        match placed {
+                            true => Ok(false),
+                            false => this.remove_state(c, identity).map(|()| true),
+                        }
+                    }),
                     Err(why) => Err(why),
                 };
             match out {
-                Ok(_) => {
+                // Placed here again: its state stays, for the Replica placed to open over.
+                Ok(false) => return,
+                Ok(true) => {
                     this.remove_collection_if_unplaced(c);
                     tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, "the state of a Replica no longer placed here, out of its group's committed Membership, is reclaimed");
                     let weak = Arc::downgrade(&this);
@@ -275,6 +280,96 @@ impl Coordinator {
             drop(this);
             std::thread::sleep(backoff.wait());
         }
+    }
+
+    /// Runs `step`, which closes or removes this Node's Replica of Shard `identity`, out of the
+    /// reconcile's opens: an open meanwhile would find the Shard still open, or open it over a
+    /// removal under way. Then, under `changes`, has the reconcile open it, if placed here: a
+    /// Replica reopening under another id ([`Self::reopen`]), or one placed again meanwhile.
+    fn closing<T>(self: &Arc<Self>, identity: ShardIdentity, step: impl FnOnce() -> T) -> T {
+        lock(&self.closing).insert(identity);
+        let out = step();
+        let _change = lock(&self.changes);
+        lock(&self.closing).remove(&identity);
+        let catalog = self.catalog.snapshot();
+        let placed = locate(&catalog, identity)
+            .filter(|(c, at)| c.shards[*at].placement.contains(&self.node_id()));
+        if let Some((c, _)) = placed {
+            self.reconcile(c);
+        }
+        out
+    }
+
+    /// Takes this Node's Replica of Shard `identity` out of its host, stops it, which fences it:
+    /// no message for it finds it here, and closes its Shard. Whether it closed: it fails only as
+    /// the Server stops, which ends the task calling it too.
+    fn take_out(&self, identity: ShardIdentity) -> bool {
+        let mut hosts = lock(&self.hosts);
+        let id = Uuid::from_u128(identity.collection_id);
+        let host = hosts.get(&id).cloned();
+        let (leaving, staying): (Vec<_>, Vec<_>) =
+            (host.iter().flat_map(|h| h.shards.clone())).partition(|s| s.identity == identity);
+        if let Some(host) = host.filter(|_| !leaving.is_empty()) {
+            let kept = CollectionHost {
+                fields: Arc::clone(&host.fields),
+                codec: Arc::clone(&host.codec),
+                shards: staying,
+            };
+            match kept.shards.is_empty() {
+                true => drop(hosts.remove(&id)),
+                false => drop(hosts.insert(id, Arc::new(kept))),
+            }
+        }
+        drop(hosts);
+        self.groups.stop(identity);
+        for shard in leaving {
+            if let Err(cause) = self.close_shard(shard) {
+                tracing::warn!(shard = %identity.label(), cause, "a Replica taken out here did not close");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reopens this Node's Replica of Shard `identity`, placed here, under the id the Catalog
+    /// gives it now, over the same state: a Search-only Replica promoted in place, which reopens
+    /// under its Node's id ([`Change::StartMove`], [`Change::ReplaceDataReplica`]). Takes it out
+    /// first, then the reconcile opens it under the new id; its group's Primary Replica took the
+    /// old incarnation out of its Membership, or does so before it adds the new id
+    /// (`groups::membership_step`), and sends it the entries it misses, no Shard snapshot while
+    /// its log reaches its own.
+    ///
+    /// Safe over the same state (replication design section 9, "A Search-only Replica promoted
+    /// in place"): a Replica's state holds only entries a Primary Replica sent it, applied only
+    /// once committed, and openraft's log matching truncates any tail the group did not commit
+    /// before it appends; its stored vote was never counted under the old id, never a voter's in
+    /// the Membership, and under the new one only makes it refuse a second candidate of a term,
+    /// as any Replica's; a message to the old id finds no Replica running under it here, fenced
+    /// as a Replica taken out is (`Groups::running_replica`). A Data Replica out of the committed
+    /// Membership reopened under an incarnation is so too: its uncommitted tail is truncated the
+    /// same way. One no longer placed here, or already under the id given, is left.
+    fn reopen(this: &Weak<Self>, identity: ShardIdentity) {
+        let Some(this) = this.upgrade().filter(|t| t.stopping().is_none()) else {
+            return;
+        };
+        let (catalog, here) = (this.catalog.snapshot(), this.node_id());
+        let Some((c, at)) = locate(&catalog, identity) else {
+            return;
+        };
+        let s = &c.shards[at];
+        let given = (s.search_only_replicas.get(&here))
+            .unwrap_or(&here)
+            .as_u128();
+        let under = this.groups.member_id(identity);
+        if !s.placement.contains(&here) || under.is_none_or(|id| id == given) {
+            return;
+        }
+        let (from, to) = (
+            Uuid::from_u128(under.unwrap_or_default()),
+            Uuid::from_u128(given),
+        );
+        tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, %from, %to, "a Replica here reopens under the id its Catalog gives it now, over the same state");
+        this.closing(identity, || this.take_out(identity));
     }
 
     /// Reports that this Node, which replaces a Data Replica of Shard `identity`, holds no state

@@ -133,7 +133,11 @@ impl Coordinator {
         let active = active.filter(|c| c.state == CollectionState::Active);
         let moves = active.flat_map(|c| (0..c.shards.len()).map(move |at| (c, at)));
         let asks = moves.filter_map(|(c, at)| {
-            let m = c.shards[at].moving.as_ref();
+            // A replicated Shard's destination leads nothing: no wait to answer.
+            let m = c.shards[at]
+                .moving
+                .as_ref()
+                .filter(|_| !c.shards[at].replicated());
             let m = m.filter(|m| m.step != MoveStep::HandedOver)?;
             Some(async move {
                 let identity = c.identity(at);

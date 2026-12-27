@@ -475,11 +475,16 @@ struct MoveIn {
     shard: u32,
     /// The Node it moves to.
     destination: Uuid,
+    /// The Node whose Replica it replaces: required for a replicated Shard; for a Shard of one
+    /// Replica, its Primary Replica's if given.
+    #[serde(default)]
+    source: Option<Uuid>,
 }
 
 /// `POST /cluster/moves`, with a management key: starts a Move of the Shard to `destination`,
 /// which joins its Placement, catching up, while its source refuses the Shard's writes. Answers
-/// the Placement once the source holds the Move.
+/// the Placement once the source holds the Move; for a replicated Shard, a Move of its Replica
+/// on `source`, once the Move is listed.
 async fn start_move(
     State(started): State<Started>,
     headers: HeaderMap,
@@ -494,8 +499,9 @@ async fn start_move(
             collection,
             shard,
             destination,
+            source,
         } = crate::http::parse(body)?;
-        coordinator.start_move(collection, shard, destination).await
+        (coordinator.start_move_from(collection, shard, source, destination)).await
     };
     match moved.await {
         Ok(()) => placed(coordinator).await,
@@ -505,7 +511,8 @@ async fn start_move(
 
 /// `DELETE /cluster/moves/{id}`, with a management key: abandons Move `id` before its
 /// hand-over; its destination leaves the Shard's Placement and removes what it copied, and its
-/// source takes the Shard's writes again. Answers the Placement once the source holds the abort.
+/// source takes the Shard's writes again. Answers the Placement once the source holds the abort;
+/// for a replicated Shard, once the abort is committed, its group then taking the destination out.
 async fn abort_move(
     State(started): State<Started>,
     ApiPath(id): ApiPath<u64>,

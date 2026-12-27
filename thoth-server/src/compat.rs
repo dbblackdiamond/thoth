@@ -515,6 +515,7 @@ fn changes() -> Vec<Change> {
             id,
             shard: 2,
             destination: n2,
+            source: None,
         },
         Change::Codebook {
             id,
@@ -634,6 +635,15 @@ fn changes_0_0_4() -> Vec<Change> {
             primary_term: None,
             definitions: BTreeSet::new(),
         },
+        // A replicated Shard's Move, which names its source, and a Search-only Replica placed
+        // anew (thoth-ng-5eyq.26.7).
+        Change::StartMove {
+            id,
+            shard: 1,
+            destination: node(5),
+            source: Some(node(3)),
+        },
+        Change::SearchOnlyPlaced { id, shard: 2 },
     ]
 }
 
@@ -708,7 +718,8 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::ReplaceDataReplica { .. }
         | Change::ReplacementEmpty { .. }
         | Change::DataReplicaReplaced { .. }
-        | Change::ShardIndexesActive { .. } => {}
+        | Change::ShardIndexesActive { .. }
+        | Change::SearchOnlyPlaced { .. } => {}
     }
 }
 

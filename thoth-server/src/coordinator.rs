@@ -455,6 +455,10 @@ pub struct Coordinator {
     /// The Shards whose Search-only Replica here is rebuilt or reclaimed by a thread of its own
     /// ([`Coordinator::search_only_upkeep`]).
     search_only: Mutex<HashSet<ShardIdentity>>,
+    /// The Shards whose Replica here is being closed or its state removed by a thread of its
+    /// own, to reopen under another id or reclaimed: the reconcile opens none of them, that
+    /// thread does once it is done, if placed here (`Coordinator::closing`).
+    closing: Mutex<HashSet<ShardIdentity>>,
     /// Wakes the thread that looks at this Node's Search-only Replicas, once it runs
     /// ([`Coordinator::search_only_upkeep`]).
     search_only_wake: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
@@ -807,6 +811,7 @@ impl Coordinator {
             drops: Mutex::default(),
             dictionaries: Mutex::default(),
             search_only: Mutex::default(),
+            closing: Mutex::default(),
             search_only_wake: Mutex::default(),
             codebooks: Mutex::default(),
             bootstraps: Mutex::default(),
@@ -1657,8 +1662,10 @@ impl Coordinator {
             s.search_only_replicas.contains_key(&self.node_id())
                 && crate::groups::lost_state(&*self.fs, &placement())
         };
+        let closing = |at: usize| lock(&self.closing).contains(&c.identity(at));
         let placed: Vec<_> = (c.shards.iter().enumerate())
             .filter(|(at, s)| s.hosted_on(self.node_id()) && !open(s) && !lost(*at, s))
+            .filter(|(at, _)| !closing(*at))
             .collect();
         if placed.is_empty() {
             return;

@@ -89,6 +89,11 @@ impl Coordinator {
                 let abort = Change::AbortMove { id, shard, move_id };
                 let version = this.commit_held(abort).map_err(commit_error)?;
                 this.reconcile_placed();
+                // A replicated Shard's source holds nothing for its Move: its group's Primary
+                // Replica takes the destination out of its Membership.
+                if c.shards[at].replicated() {
+                    return Ok(());
+                }
                 (m.source, version)
             };
             match this.holds(source, version, until) {
@@ -134,6 +139,9 @@ impl Coordinator {
         let (c, at, m) = listed(&catalog, move_id).ok_or_else(|| unlisted(move_id))?;
         let (id, shard, identity) = (c.id, c.shards[at].shard_id, c.identity(at));
         let refused = |why| ApiError::MoveRefused(format!("Move {move_id} is not promoted: {why}"));
+        if c.shards[at].replicated() {
+            return Err(refused("its Shard is replicated: its Replication group, not an operator, makes its destination a Data Replica".into()));
+        }
         if m.step != MoveStep::CatchUp {
             return Err(refused("it is not at its catch-up".into()));
         }
@@ -332,6 +340,10 @@ impl Coordinator {
         for (c, at) in active.flat_map(|c| (0..c.shards.len()).map(move |at| (c, at))) {
             let (id, shard) = (c.id, c.shards[at].shard_id);
             let m = c.shards[at].moving.as_ref();
+            // shortcut: a replicated Shard's Move has no stall timeout: one whose destination is
+            // down holds until it returns or an operator cancels it, before its hand-over
+            // (thoth-ng-5eyq.26.21).
+            let m = m.filter(|_| !c.shards[at].replicated());
             let Some(m) = m.filter(|m| m.step != MoveStep::HandedOver) else {
                 continue;
             };

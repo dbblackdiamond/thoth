@@ -260,7 +260,9 @@ impl Coordinator {
         let (here, mut running) = (self.node_id(), lock(&self.bootstraps));
         let mut claimed = Vec::new();
         for c in (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active) {
-            for s in &c.shards {
+            // A replicated Shard's Move copies nothing here: its group sends the destination a
+            // Shard snapshot as to any Replica it adds.
+            for s in c.shards.iter().filter(|s| !s.replicated()) {
                 let m = s.moving.as_ref();
                 let m = m.filter(|m| m.destination == here);
                 let busy = |r: &MoveClaim| r.collection == c.id && r.shard == s.shard_id;
