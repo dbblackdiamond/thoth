@@ -1436,7 +1436,9 @@ impl Groups {
     /// Replica yet ([`Self::replica`]).
     #[cfg(test)]
     pub(crate) fn starting(&self, identity: ShardIdentity) {
-        lock(&self.members).insert(identity, Member::Starting(0, Weak::new(), 0));
+        // Start 0 over no Shard; under id 0, which no Replica's id in its group is.
+        let (start, id) = (0, 0);
+        lock(&self.members).insert(identity, Member::Starting(start, Weak::new(), id));
     }
 
     /// The configuration every group of this Node runs with, [`beat`] at the timing [`decide`]
@@ -2850,6 +2852,36 @@ enum Step {
     Disagree(Uuid, Uuid),
 }
 
+impl Step {
+    /// Whether it is proposed only once a lease read confirms the role and the metrics read
+    /// after ask it still ([`confirmed_step`]): a Catalog change a deposed Primary Replica's
+    /// metrics could ask past what its successor did, as choosing a Node the group no longer
+    /// needs, or recording a Move handed over, past which it only finishes, before the group's
+    /// own destination caught up; an abandon too, though the Catalog alone asks it and refuses
+    /// it once handed over. A Placement anew is checked when applied, a report follows the
+    /// committed Membership, and a change of the Membership is refused to one that does not lead.
+    fn confirmed_first(&self) -> bool {
+        matches!(
+            self,
+            Step::Replace(..) | Step::HandOver(_) | Step::Abandon(_)
+        )
+    }
+}
+
+/// What [`membership_step`] reads of Shard `s`'s Search-only Replicas, its Collection asking
+/// `want`: `want`, and whether a Node is `free` for one, asked only of a Shard short of one or
+/// holding one on a Node not `active`, as it reads every Placement in the Catalog.
+fn room(
+    want: usize,
+    s: &ShardRange,
+    active: impl Fn(&Uuid) -> bool,
+    free: impl FnOnce() -> bool,
+) -> (usize, bool) {
+    let held = &s.search_only_replicas;
+    let short = held.len() < want || held.keys().any(|n| !active(n));
+    (want, want > 0 && short && free())
+}
+
 /// The next change a Primary Replica whose openraft metrics are `m` makes to bring its group's
 /// Membership to what its Catalog asks of Shard `s`, the Nodes not `active` draining or out of
 /// the cluster, its Collection asking `want` Search-only Replicas per Shard and a Node being
@@ -2893,7 +2925,12 @@ enum Step {
 /// shortcut: a replacing Node, or the destination of a Move, that is down, but neither draining
 /// nor out of the cluster, holds its replacement or Move until it returns, as nothing tells it
 /// from one slow to catch up; an operator drains it, and another is chosen, or cancels the Move
-/// before its hand-over; choose another once it misses a bound (thoth-ng-5eyq.26.21).
+/// before its hand-over; choose another once it misses a bound (thoth-ng-5eyq.26.21). So too a
+/// Search-only Replica's Move whose destination is down, neither draining nor out of the cluster,
+/// holds back the Placement anew and the replacement of a lost Data Replica of its Shard until it
+/// is cancelled; and a drain that places a Search-only Replica first waits on the Node chosen
+/// for it while that Node is down but neither draining nor out of the cluster, the leaving one
+/// kept meanwhile.
 fn membership_step(
     m: &openraft::RaftMetrics<Types>,
     s: &ShardRange,
@@ -3101,11 +3138,26 @@ async fn keep_membership(
             continue;
         };
         let active = |n: &Uuid| catalog.nodes.get(n).map(|r| r.state) == Some(NodeState::Active);
-        let room = (
-            c.search_only_wanted(),
-            catalog.search_only_free(&c.shards[at]).is_some(),
-        );
-        let step = membership_step(&m, &c.shards[at], active, room, since);
+        let s = &c.shards[at];
+        let free = || catalog.search_only_free(s).is_some();
+        let room = room(c.search_only_wanted(), s, active, free);
+        let step = membership_step(&m, s, active, room, since);
+        // A Catalog change read from metrics a Primary Replica deposed and not told yet may
+        // hold: proposed only once its role is confirmed and its metrics after ask it still.
+        let step = match step {
+            Some(step) if step.confirmed_first() => {
+                let Some(r) = replica.upgrade() else {
+                    return;
+                };
+                let confirmed = leading(&r, identity, Uuid::from_u128(m.id)).await.is_ok();
+                drop(r);
+                let fresh = metrics.borrow_watched().clone();
+                let again = |m: &_| membership_step(m, s, active, room, since);
+                // None: looked at again at the next change of its metrics or half a second on.
+                confirmed_step(step, confirmed, &fresh, again)
+            }
+            step => step,
+        };
         let (shard, stepped) = (identity.label(), step.is_some());
         let (id, shard_id) = (Uuid::from_u128(identity.collection_id), identity.shard_id);
         let failed = match step {
@@ -3192,30 +3244,18 @@ async fn keep_membership(
                 }
             }
             Some(Step::Replace(node, supersedes)) => {
-                let Some(r) = replica.upgrade() else {
-                    return;
-                };
-                let confirmed = leading(&r, identity, Uuid::from_u128(m.id)).await.is_ok();
-                drop(r);
-                let fresh = metrics.borrow_watched().clone();
-                let again = |m: &_| membership_step(m, &c.shards[at], active, room, since);
-                let step = Step::Replace(node, supersedes);
                 let change = Change::ReplaceDataReplica {
                     id,
                     shard: shard_id,
                     node,
                     supersedes,
                 };
-                match confirmed_step(step, confirmed, &fresh, again) {
-                    // Looked at again at the next change of its metrics or half a second on.
-                    None => None,
-                    Some(_) => match report(store, change).await {
+                match report(store, change).await {
                     Ok(()) => {
                         tracing::info!(%shard, %node, "the Data Replica of a Node draining or out of the cluster is to be replaced");
                         None
                     }
                     Err(e) => Some(format!("no Node is chosen yet to replace a Data Replica on a Node draining or out of the cluster: {e}")),
-                    },
                 }
             }
             Some(Step::Promote(voters)) => match replica.upgrade() {
@@ -4117,6 +4157,76 @@ mod tests {
         assert_eq!(confirmed_step(replace(), true, &deposed, look), None);
         let out = confirmed_step(replace(), true, &before, look);
         assert_eq!(out, Some(replace()));
+    }
+
+    /// thoth-ng-5eyq.26.7: a Move's hand-over and its abandon are proposed, as a replacement is,
+    /// only once the role is confirmed and the metrics read after ask them still: one deposed and
+    /// not told yet, its metrics showing the destination caught up, records no hand-over, past
+    /// which the Move only finishes. A Placement anew, a report and a change of the Membership
+    /// are not confirmed first.
+    #[test]
+    fn a_move_s_hand_over_and_abandon_are_proposed_only_by_a_confirmed_primary_replica() {
+        let n = Uuid::from_u128;
+        let confirmed = [
+            Step::Replace(n(3), None),
+            Step::HandOver(7),
+            Step::Abandon(7),
+        ];
+        for step in confirmed {
+            assert!(step.confirmed_first(), "{step:?}");
+        }
+        let unconfirmed = [
+            Step::Remove(BTreeSet::from([40])),
+            Step::Report(n(4), n(40)),
+            Step::Place,
+            Step::Add(4),
+            Step::Promote(BTreeSet::from([2, 3, 4])),
+            Step::Replaced(n(1), n(4)),
+            Step::Disagree(n(1), n(4)),
+        ];
+        for step in unconfirmed {
+            assert!(!step.confirmed_first(), "{step:?}");
+        }
+        let now = Instant::now();
+        let s = moving(
+            shard([1, 2, 3], &BTreeMap::new(), Some((1, 4, true))),
+            1,
+            4,
+            MoveStep::CatchUp,
+        );
+        let look = |m: &_| membership_step(m, &s, |_: &Uuid| true, (0, false), now);
+        let caught_up = metrics(&[1, 2, 3], &[4], (2, 2), &[(2, 2), (4, 2)]);
+        assert_eq!(look(&caught_up), Some(Step::HandOver(7)));
+        let mut deposed = caught_up.clone();
+        deposed.current_leader = Some(2);
+        assert_eq!(
+            confirmed_step(Step::HandOver(7), true, &deposed, look),
+            None
+        );
+        assert_eq!(
+            confirmed_step(Step::HandOver(7), false, &caught_up, look),
+            None
+        );
+        let handed = confirmed_step(Step::HandOver(7), true, &caught_up, look);
+        assert_eq!(handed, Some(Step::HandOver(7)));
+    }
+
+    /// thoth-ng-5eyq.26.7: whether a Node is free for a Search-only Replica, which reads every
+    /// Placement in the Catalog, is asked only of a Shard short of one or holding one on a Node
+    /// not active, never at each look at a Shard holding what its Collection asks.
+    #[test]
+    fn a_node_free_for_a_search_only_replica_is_looked_for_only_where_one_is_wanted() {
+        let n = Uuid::from_u128;
+        let all = |_: &Uuid| true;
+        let held = shard([1, 2, 3], &BTreeMap::from([(n(4), n(40))]), None);
+        let unasked = || -> bool { panic!("a Node free looked for") };
+        assert_eq!(room(1, &held, all, unasked), (1, false));
+        assert_eq!(room(0, &held, |v: &Uuid| *v != n(4), unasked), (0, false));
+        let none = shard([1, 2, 3], &BTreeMap::new(), None);
+        assert_eq!(room(0, &none, all, unasked), (0, false));
+        assert_eq!(room(1, &none, all, || true), (1, true));
+        assert_eq!(room(1, &held, |v: &Uuid| *v != n(4), || true), (1, true));
+        assert_eq!(room(1, &held, |v: &Uuid| *v != n(4), || false), (1, false));
     }
 
     /// [`shard`], listing Move 7 from Node `source` to Node `destination` at `step`.

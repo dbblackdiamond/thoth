@@ -501,7 +501,9 @@ async fn start_move(
             destination,
             source,
         } = crate::http::parse(body)?;
-        (coordinator.start_move_from(collection, shard, source, destination)).await
+        coordinator
+            .start_move_from(collection, shard, source, destination)
+            .await
     };
     match moved.await {
         Ok(()) => placed(coordinator).await,

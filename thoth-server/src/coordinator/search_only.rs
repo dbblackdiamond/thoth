@@ -38,6 +38,19 @@ impl Drop for Claim {
     }
 }
 
+/// A Shard whose Replica here a thread closes or whose state it removes, kept from the
+/// reconcile's opens until dropped, however that thread's step ends, a panic included, which
+/// would otherwise keep it from them for good ([`Coordinator::closing`]).
+struct Closing(Weak<Coordinator>, ShardIdentity);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Some(this) = self.0.upgrade() {
+            lock(&this.closing).remove(&self.1);
+        }
+    }
+}
+
 impl Coordinator {
     /// From the reconcile, under `changes`: wakes the thread that looks at this Node's
     /// Search-only Replicas ([`Self::look_at_search_only`]), started at the first call. Waits on
@@ -286,11 +299,14 @@ impl Coordinator {
     /// reconcile's opens: an open meanwhile would find the Shard still open, or open it over a
     /// removal under way. Then, under `changes`, has the reconcile open it, if placed here: a
     /// Replica reopening under another id ([`Self::reopen`]), or one placed again meanwhile.
+    /// A `step` that panics leaves it out of the set all the same ([`Closing`]), to the next
+    /// reconcile.
     fn closing<T>(self: &Arc<Self>, identity: ShardIdentity, step: impl FnOnce() -> T) -> T {
         lock(&self.closing).insert(identity);
+        let closed = Closing(Arc::downgrade(self), identity);
         let out = step();
         let _change = lock(&self.changes);
-        lock(&self.closing).remove(&identity);
+        drop(closed);
         let catalog = self.catalog.snapshot();
         let placed = locate(&catalog, identity)
             .filter(|(c, at)| c.shards[*at].placement.contains(&self.node_id()));
@@ -527,5 +543,59 @@ mod tests {
         };
         assert_eq!(kept(&s, n(4)), BTreeSet::from([1, 2, 3]));
         assert_eq!(kept(&s, n(5)), BTreeSet::from([1, 2, 3, 4]));
+    }
+
+    /// thoth-ng-5eyq.26.7: while a thread closes this Node's Replica of a Shard placed here, or
+    /// removes its state, a reconcile opens none of it; that thread has it opened once done. A
+    /// step that panics leaves it to the next reconcile, never kept from the opens for good.
+    #[test]
+    fn a_reconcile_opens_no_replica_of_a_shard_its_node_closes_and_one_after_a_close_that_panicked()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.server.data_dir = dir.path().to_owned();
+        for (file, name) in [
+            (&mut config.server.management_key_file, "management.keys"),
+            (&mut config.server.document_key_file, "document.keys"),
+        ] {
+            *file = dir.path().join(name);
+            std::fs::write(&*file, "").unwrap();
+        }
+        config.validate().unwrap();
+        let fs = Arc::new(thoth_engine::fs::RealFs);
+        let c = Arc::new(Coordinator::open(fs, &config).unwrap());
+        let decl = serde_json::json!({ "name": "notes", "fields": { "title": {} } });
+        let notes = c.create("default", serde_json::from_value(decl).unwrap());
+        let notes = notes.unwrap();
+        let identity = notes.identity(0);
+        let open = || {
+            let hosts = lock(&c.hosts);
+            let shards = hosts.get(&notes.id).map(|h| h.shards.clone());
+            (shards.unwrap_or_default().iter()).any(|s| s.identity == identity)
+        };
+        let reconcile = || {
+            let _change = lock(&c.changes);
+            c.reconcile(&notes);
+        };
+        assert!(open());
+        c.closing(identity, || {
+            assert!(c.take_out(identity));
+            reconcile();
+            assert!(!open(), "opened while its Node closes it");
+        });
+        assert!(open(), "not opened once closed");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.closing(identity, || {
+                c.take_out(identity);
+                panic!("a close that panics");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(!open());
+        reconcile();
+        assert!(
+            open(),
+            "kept from the reconcile's opens after a close that panicked"
+        );
     }
 }
