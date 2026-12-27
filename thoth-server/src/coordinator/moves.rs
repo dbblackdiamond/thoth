@@ -4925,7 +4925,7 @@ mod tests {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let nodes = three_voters(&dirs, &network);
         let third = &nodes[2];
-        // A replicated Collection's alter is refused before it waits for anything.
+        // The Collection of one copy the Node cut off alters.
         created(&nodes, "other", 1, Some(Default::default()));
         // Its reconcile takes the replicated Collection up only once it is cut off.
         let held = lock(&third.changes);

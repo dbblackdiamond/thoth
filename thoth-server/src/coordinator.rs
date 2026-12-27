@@ -1091,6 +1091,13 @@ impl Coordinator {
             let Some(host) = host.filter(|h| !pending.is_empty() && !h.shards.is_empty()) else {
                 continue;
             };
+            if c.shards.iter().any(ShardRange::replicated) {
+                self.report_replicas(c, &host, &pending);
+                // Looked at again while any is pending: a Primary Replica newly elected here,
+                // or a Replica generation installed since, reports again.
+                building = true;
+                continue;
+            }
             let states: Vec<_> = host
                 .shards
                 .iter()
@@ -1120,6 +1127,59 @@ impl Coordinator {
             }
         }
         building
+    }
+
+    /// Reports to the Catalog, for each Replica here of replicated Collection `c`, hosted as
+    /// `host`, the definitions of `pending` it holds `Active` ([`Change::ShardIndexesActive`])
+    /// where the Catalog's record of it falls short: a later Replica generation, a definition it
+    /// does not list, or, while this Replica leads by its metrics, a Raft term later than the
+    /// Primary Replica's the Catalog records. Each report is made off this thread, a claim to be
+    /// the Primary Replica only once its lease confirms it (`Groups::report_indexes`).
+    ///
+    /// shortcut: the Catalog may activate a definition from the report of a Primary Replica
+    /// deposed since, until its successor reports, and count a Replica's report of a Replica
+    /// generation it replaced since, until it reports the new one, each within a look of this
+    /// thread and a commit; searches still pass over a Replica that has not built a definition
+    /// they read (RS9); recheck them at activation if serving capacity right after it must be
+    /// exact (thoth-ng-5eyq.26)
+    fn report_replicas(&self, c: &Collection, host: &CollectionHost, pending: &[u64]) {
+        for shard in &host.shards {
+            let identity = shard.identity;
+            let Some(s) = c.shards.iter().find(|s| s.shard_id == identity.shard_id) else {
+                continue;
+            };
+            let Some((replica, term, leads)) = self.groups.standing(identity) else {
+                continue;
+            };
+            // A Node replacing a Data Replica reports once it is one.
+            if !s.replica_ids().contains(&replica) {
+                continue;
+            }
+            let states = shard_ops::index_states(shard);
+            let built: BTreeSet<u64> = (pending.iter().copied())
+                .filter(|id| states.contains(&(*id, IndexState::Active)))
+                .collect();
+            let generation = shard.shard.generation();
+            let later = s.reported_primary.is_none_or(|(t, _)| term > t);
+            let primary_term =
+                (leads && later && s.data_replicas.contains(&replica)).then_some(term);
+            let new = match s.indexed.get(&replica) {
+                Some((g, held)) => *g < generation || (*g == generation && !built.is_subset(held)),
+                None => !built.is_empty(),
+            };
+            if !new && primary_term.is_none() {
+                continue;
+            }
+            let change = Change::ShardIndexesActive {
+                id: c.id,
+                shard: s.shard_id,
+                replica,
+                generation,
+                primary_term,
+                definitions: built,
+            };
+            self.groups.report_indexes(identity, primary_term, change);
+        }
     }
 
     /// Reports to the Catalog the timing this Node's Replication groups run with where the

@@ -937,11 +937,10 @@ fn what_a_replicated_collection_does_not_serve_yet_is_refused_saying_so() {
     let message = |answer: &Value| answer["error"]["message"].as_str().unwrap().to_owned();
     runtime().block_on(async {
         let base = format!("{COLLECTIONS}/replicated");
-        // An alter.
+        // An alter is served (thoth-ng-5eyq.26.11).
         let alter = json!({ "put_fields": { "author": {} } }).to_string();
-        let (status, refused) = call(&nodes[1].api, "PATCH", &base, &alter).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
-        says(&message(&refused), "an alter");
+        let (status, altered) = call(&nodes[1].api, "PATCH", &base, &alter).await;
+        assert_eq!(status, StatusCode::OK, "{altered}");
         // A Delete job by filter.
         let job = json!({ "filter": { "eq": { "field": "year", "value": 2001 } } }).to_string();
         let jobs = format!("{base}/delete-jobs");
@@ -3531,6 +3530,114 @@ fn a_report_held_from_its_node_holds_back_no_create_drop_or_alter_sent_through_i
     let alter = ("PATCH", path.as_str(), alter.as_str());
     through_third(report_held("third"), alter, StatusCode::OK);
     restore(&network, third, sent);
+    restore(&network, nodes[0].id(), leader);
+    for node in nodes {
+        stop(node);
+    }
+}
+
+/// thoth-ng-5eyq.26.11: an alter of a replicated Collection is accepted, and its new definition
+/// activates only once the Shard's Primary Replica reports it `Active` beside a majority of its
+/// Replicas, rechecked across a failover. The Primary Replica's reports held from the Catalog,
+/// the two other Data Replicas' reports leave it pending, and a search reading it answers 503
+/// `index_not_ready`; once the Primary Replica's Node is lost, the Replica elected in its place
+/// reports at its later Raft term, and the definition activates: the search is answered.
+#[test]
+fn a_replicated_definition_waits_for_its_primary_replica_and_activates_once_the_next_one_reports_it(
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // The first Node leads the Catalog, the others joined to it.
+    let nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    create(&nodes[0], &decl("activated", 1, 3));
+    let identity = same(&nodes).collection(1, "activated").unwrap().identity(0);
+    // The Primary Replica on the second Node, whose Catalog changes go to the first.
+    hand_to(&nodes, 1, identity);
+    runtime().block_on(async {
+        for i in 0..10 {
+            let (status, written) = until_ok(Duration::from_secs(30), || {
+                put(&nodes[0], "activated", i, "")
+            })
+            .await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    let held = Arc::new(AtomicU64::new(0));
+    let (counted, primary) = (Arc::clone(&held), nodes[1].id().as_u128());
+    let leader = wrap(&network, nodes[0].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let report = carries(&request, "Change", "ShardIndexesActive", |_| true);
+            if change_from(&request) == Some(primary) && report {
+                counted.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(std::future::pending());
+            }
+            handler(request)
+        })
+    });
+    let base = format!("{COLLECTIONS}/activated");
+    let alter = json!({ "put_fields": { "author": { "text": {} } } }).to_string();
+    let (status, altered) = runtime().block_on(call(&nodes[0].api, "PATCH", &base, &alter));
+    assert_eq!(status, StatusCode::OK, "{altered}");
+    let pending = |node: &Node| {
+        let c = node
+            .coordinator
+            .catalog()
+            .collection(1, "activated")
+            .cloned()
+            .unwrap();
+        let declared = c.definitions(&c.declared_ids().unwrap());
+        let new = declared.iter().find(|d| !c.active.contains(d)).cloned();
+        (c, new)
+    };
+    let (_, new) = pending(&nodes[0]);
+    let d = new.expect("pending").definition_id();
+    let (first, third) = (nodes[0].id(), nodes[2].id());
+    // Or activated without it, as it must not be.
+    until(
+        Duration::from_secs(60),
+        "the two other Data Replicas report it",
+        || {
+            let (c, new) = pending(&nodes[0]);
+            let holds = |r: &Uuid| {
+                c.shards[0]
+                    .indexed
+                    .get(r)
+                    .is_some_and(|(_, held)| held.contains(&d))
+            };
+            new.is_none() || (holds(&first) && holds(&third) && held.load(Ordering::SeqCst) > 0)
+        },
+    );
+    let (c, new) = pending(&nodes[0]);
+    assert!(new.is_some(), "active without its Primary Replica: {c:?}");
+    assert_eq!(c.shards[0].reported_primary, None, "{c:?}");
+    let by_author = json!({ "text": { "query": "replicated", "fields": [{ "field": "author" }] }, "top_k": 10 });
+    let (status, refused) = search(&nodes[0], "activated", &by_author);
+    let said = (status, refused["error"]["code"].as_str());
+    assert_eq!(
+        said,
+        (StatusCode::SERVICE_UNAVAILABLE, Some("index_not_ready")),
+        "{refused}"
+    );
+    // The Primary Replica's Node cut off: another Data Replica is elected and reports it.
+    let lost = nodes[1].id().to_string();
+    for other in [&nodes[0], &nodes[2]] {
+        network.partition(&lost, &other.id().to_string());
+    }
+    until(
+        Duration::from_secs(60),
+        "the next Primary Replica reports it",
+        || pending(&nodes[0]).1.is_none() && pending(&nodes[2]).1.is_none(),
+    );
+    let (_, known) = term_on(&nodes[0], identity);
+    assert!(known.is_some_and(|k| k != nodes[1].id()), "{known:?}");
+    let c = pending(&nodes[0]).0;
+    assert!(c.active_ids().contains(&d), "{c:?}");
+    assert_eq!(
+        (&c.shards[0].indexed, c.shards[0].reported_primary),
+        (&Default::default(), None)
+    );
+    let (status, found) = search(&nodes[2], "activated", &by_author);
+    assert_eq!(status, StatusCode::OK, "{found}");
     restore(&network, nodes[0].id(), leader);
     for node in nodes {
         stop(node);

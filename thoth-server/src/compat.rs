@@ -616,6 +616,22 @@ fn changes_0_0_4() -> Vec<Change> {
             node: node(3),
             by: n4,
         },
+        Change::ShardIndexesActive {
+            id,
+            shard: 1,
+            replica: node(1),
+            generation: 2,
+            primary_term: Some(7),
+            definitions: BTreeSet::from([11, 12]),
+        },
+        Change::ShardIndexesActive {
+            id,
+            shard: 1,
+            replica: search_only(1),
+            generation: 0,
+            primary_term: None,
+            definitions: BTreeSet::new(),
+        },
     ]
 }
 
@@ -688,7 +704,8 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::HeartbeatInUse { .. }
         | Change::ReplaceDataReplica { .. }
         | Change::ReplacementEmpty { .. }
-        | Change::DataReplicaReplaced { .. } => {}
+        | Change::DataReplicaReplaced { .. }
+        | Change::ShardIndexesActive { .. } => {}
     }
 }
 
@@ -759,6 +776,17 @@ fn applied_0_0_4() -> Applied {
     s.placement.remove(&node(4));
     s.replacements = BTreeMap::from([(node(3), node(4))]);
     catalog.collections.push(c);
+    // Beside it, one whose first Shard's Replicas report a definition pending
+    // (thoth-ng-5eyq.26.11): its Primary Replica at Raft term 7, and its Search-only Replica.
+    let mut activating = replicated();
+    (activating.name, activating.id) = ("activating".into(), collection_id(4));
+    let s = &mut activating.shards[0];
+    s.indexed = BTreeMap::from([
+        (node(1), (2, BTreeSet::from([11]))),
+        (search_only(1), (0, BTreeSet::new())),
+    ]);
+    s.reported_primary = Some((7, node(1)));
+    catalog.collections.push(activating);
     Applied {
         catalog: Arc::new(catalog),
         ..applied()

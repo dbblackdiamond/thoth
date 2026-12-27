@@ -2,7 +2,9 @@
 //! write to the Catalog's log; each Node's reconcile then applies it to the Schema of each
 //! Replica it holds and swaps the Collection's host for one whose codec knows the new fields.
 //! A new definition serves once the Catalog activates it: when every Node holding a Replica has
-//! reported it `Active` on each (clustering design section 7.2).
+//! reported it `Active` on each (clustering design section 7.2), or, for a replicated
+//! Collection, when each Shard's Primary Replica and enough of its Replicas have (replication
+//! design section 9, "Schema activation").
 use super::{lock, ApiError, CollectionDecl, CollectionInfo, Coordinator, NotOpen};
 use crate::catalog::{Change, Collection, CollectionState, FieldDecl};
 use crate::codec::Codec;
@@ -92,9 +94,6 @@ impl Coordinator {
         let current = (catalog.collection(tenant_id, name))
             .filter(|c| c.state == CollectionState::Active)
             .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?;
-        if let Some(why) = current.refuses(crate::catalog::ALTER) {
-            return Err(ApiError::InvalidRequest(why));
-        }
         let refuse = |why: String| Err(ApiError::InvalidRequest(why));
         let mut altered = current.clone();
         for field in &alter.drop_fields {

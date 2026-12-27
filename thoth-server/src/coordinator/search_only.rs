@@ -427,6 +427,8 @@ mod tests {
             data_replicas: BTreeSet::from([n(1), n(2), n(3)]),
             search_only_replicas: BTreeMap::new(),
             replacements: BTreeMap::from([(n(3), n(4))]),
+            indexed: BTreeMap::new(),
+            reported_primary: None,
         };
         assert_eq!(kept(&s, n(4)), BTreeSet::from([1, 2, 3]));
         assert_eq!(kept(&s, n(5)), BTreeSet::from([1, 2, 3, 4]));

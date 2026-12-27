@@ -464,6 +464,27 @@ pub enum Change {
         node: Uuid,
         by: Uuid,
     },
+    /// The Replica `replica` (its id in its Replication group: its Node's for a Data Replica, its
+    /// Replica incarnation for a Search-only Replica) of Shard `shard` of the active replicated
+    /// Collection `id` holds `definitions` `Active` in its Replica generation `generation`; with
+    /// `primary_term`, it is the Shard's Primary Replica at that Raft term, as its lease confirmed
+    /// before its Node proposed it ([`ShardRange::indexed`], [`ShardRange::reported_primary`]). A
+    /// pending definition every Shard's Primary Replica and enough of its placed Replicas report
+    /// is active from this change on ([`Collection::activation_minimum`], replication design
+    /// section 9, "Schema activation"). Refused below [`Level::REPLICATION`]; for a Collection or
+    /// Shard without a Replication group; for a Replica the Shard does not place; for a Replica
+    /// generation older than the one recorded for that Replica; for `primary_term` from a
+    /// Search-only Replica, or lower than the one recorded, or equal to it from another Replica;
+    /// and when it reports nothing new.
+    ShardIndexesActive {
+        id: Uuid,
+        shard: u32,
+        replica: Uuid,
+        generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        primary_term: Option<u64>,
+        definitions: BTreeSet<u64>,
+    },
 }
 
 /// openraft logs a change by it.
@@ -560,6 +581,12 @@ impl Display for Change {
             } => write!(
                 f,
                 "{id} Shard {shard}'s Data Replica on {node} replaced by {by}"
+            ),
+            Change::ShardIndexesActive {
+                id, shard, replica, ..
+            } => write!(
+                f,
+                "definitions of {id} Shard {shard} active on Replica {replica}"
             ),
         }
     }
@@ -703,6 +730,20 @@ pub struct ShardRange {
     /// the Replication group"). Empty, and not written, otherwise.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub replacements: BTreeMap<Uuid, Uuid>,
+    /// While its Collection has pending definitions, by Replica (its id in the Replication group),
+    /// the Replica generation it last reported and the pending definitions it holds `Active` in
+    /// it ([`Change::ShardIndexesActive`]). Empty, and not written, once none is pending.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub indexed: BTreeMap<Uuid, (u64, BTreeSet<u64>)>,
+    /// While its Collection has pending definitions, the Raft term and the Replica of the latest
+    /// report from its Primary Replica: its Raft term never goes down here, so a report from a
+    /// Primary Replica deposed since its successor reported is refused. None, and not written,
+    /// once none is pending. Nothing starts a group's Raft terms again under the same Collection
+    /// id and Shard meanwhile: a replicated Shard takes no reset, a Collection created again has
+    /// another id, and a Shard snapshot's install keeps its group's terms; a group started anew
+    /// under a new Shard incarnation (thoth-ng-5eyq.26.12) is to clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_primary: Option<(u64, Uuid)>,
 }
 
 /// The Replica incarnation of a Search-only Replica of Shard `shard` of Collection `id` that
@@ -786,6 +827,15 @@ impl ShardRange {
         self.data_replicas
             .iter()
             .copied()
+            .chain(search_only)
+            .collect()
+    }
+
+    /// The ids in its Replication group of the Replicas it places: its Data Replicas' Nodes and
+    /// its Search-only Replicas' incarnations.
+    pub fn replica_ids(&self) -> BTreeSet<Uuid> {
+        let search_only = self.search_only_replicas.values().copied();
+        (self.data_replicas.iter().copied())
             .chain(search_only)
             .collect()
     }
@@ -1016,9 +1066,6 @@ impl Catalog {
                 dropped_fields,
             } => {
                 let c = self.find(id, CollectionState::Active)?;
-                if let Some(why) = c.refuses(ALTER) {
-                    return Err(why);
-                }
                 let mut altered = c.clone();
                 (altered.fields, altered.dropped_fields) = (fields, dropped_fields);
                 altered.assign_field_ids()?;
@@ -1091,6 +1138,11 @@ impl Catalog {
                 definitions,
             } => {
                 let c = self.find(id, CollectionState::Active)?;
+                if c.shards.iter().any(ShardRange::replicated) {
+                    return Err(format!(
+                        "Collection {id} is replicated: each of its Replicas reports per Shard"
+                    ));
+                }
                 let mut reported = c.clone();
                 reported
                     .reported
@@ -1488,6 +1540,56 @@ impl Catalog {
                 s.placement.remove(&node);
                 s.placement.insert(by);
                 c.version = version;
+            }
+            Change::ShardIndexesActive {
+                id,
+                shard,
+                replica,
+                generation,
+                primary_term,
+                definitions,
+            } => {
+                if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
+                    return Err(why);
+                }
+                let c = self.find(id, CollectionState::Active)?;
+                let mut reported = c.clone();
+                let s = shard_of(&mut reported, shard)?;
+                if !s.replica_ids().contains(&replica) {
+                    return Err(format!("Shard {shard} of {id} places no Replica {replica}"));
+                }
+                let held = match s.indexed.get(&replica) {
+                    Some((g, _)) if *g > generation => {
+                        return Err(format!("Replica {replica} of Shard {shard} of {id} reported its Replica generation {g}, not {generation}"));
+                    }
+                    Some((g, held)) if *g == generation => held.clone(),
+                    _ => BTreeSet::new(),
+                };
+                s.indexed
+                    .insert(replica, (generation, &held | &definitions));
+                if let Some(term) = primary_term {
+                    let data = s.data_replicas.contains(&replica);
+                    match s.reported_primary {
+                        _ if !data => {
+                            return Err(format!("Replica {replica} of Shard {shard} of {id} is no Data Replica: never its Primary Replica"));
+                        }
+                        Some((t, p)) if t > term || (t == term && p != replica) => {
+                            return Err(format!("Shard {shard} of {id} had Replica {p} report as its Primary Replica at Raft term {t}: Replica {replica} at {term} is not"));
+                        }
+                        _ => s.reported_primary = Some((term, replica)),
+                    }
+                }
+                let activated = reported.activate(&BTreeSet::new());
+                if !activated && reported == *c {
+                    return Err(format!(
+                        "Replica {replica} of Shard {shard} of {id} reports nothing new"
+                    ));
+                }
+                // Only an activation is for the Nodes to act on: they retire the predecessor.
+                if activated {
+                    reported.version = version;
+                }
+                *c = reported;
             }
         }
         self.version = version;
@@ -1955,6 +2057,8 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
             data_replicas: BTreeSet::new(),
             search_only_replicas: BTreeMap::new(),
             replacements: BTreeMap::new(),
+            indexed: BTreeMap::new(),
+            reported_primary: None,
         })
         .collect()
 }
@@ -1984,7 +2088,6 @@ fn search_only(
 }
 
 /// What a Collection whose Shards run Replication groups refuses ([`Collection::refuses`]).
-pub const ALTER: &str = "an alter";
 pub const MOVE: &str = "a Move of one of its Shards";
 pub const RESET: &str = "a reset of one of its Shards";
 pub const DELETE_JOB: &str = "a Delete job by filter";
@@ -1997,16 +2100,16 @@ pub const REPLICATED: &str =
     "replicated Collections (`data_replicas` above 1, or `search_replicas` above it)";
 
 impl Collection {
-    /// Why this Collection refuses `what` ([`ALTER`], [`MOVE`], [`RESET`], [`DELETE_JOB`]), if it
-    /// does: one whose Shards run Replication groups serves only writes, gets, searches and
-    /// Codebooks for now.
+    /// Why this Collection refuses `what` ([`MOVE`], [`RESET`], [`DELETE_JOB`]), if it does: one
+    /// whose Shards run Replication groups serves only writes, gets, searches, alters and
+    /// Codebooks for now (alters since thoth-ng-5eyq.26.11).
     ///
-    /// shortcut: a replicated Collection takes no alter, Move, reset or Delete job by filter
+    /// shortcut: a replicated Collection takes no Move, reset or Delete job by filter
     /// (thoth-ng-5eyq.26 owes them).
     pub fn refuses(&self, what: &str) -> Option<String> {
         (self.data_replicas > 1).then(|| {
             format!(
-                "Collection `{}` has {} Data Replicas per Shard, each Shard a Replication group: {what} is refused for it, as only writes, gets and searches are served for such a Collection yet",
+                "Collection `{}` has {} Data Replicas per Shard, each Shard a Replication group: {what} is refused for it, as only writes, gets, searches and alters are served for such a Collection yet",
                 self.name, self.data_replicas
             )
         })
@@ -2031,17 +2134,19 @@ impl Collection {
 
     /// Brings `active` and `reported` into line with the declared definitions: a definition
     /// every Node of an In-sync set has reported becomes active, in place of the one of its
-    /// field and kind; an active definition neither declared nor serving in place of a
-    /// declared one goes, and so do the reports of what is not pending. Whether a definition
-    /// became active. A Collection whose Shards are placed nowhere yet (a Server of before) is
-    /// held by the Node alone, `alone`.
+    /// field and kind, or, for a replicated Collection, one every Shard holds as
+    /// [`Self::shard_holds`] has it; an active definition neither declared nor serving in place
+    /// of a declared one goes, and so do the reports of what is not pending, a replicated
+    /// Shard's records with them once none is. Whether a definition became active. A Collection
+    /// whose Shards are placed nowhere yet (a Server of before) is held by the Node alone,
+    /// `alone`.
     fn activate(&mut self, alone: &BTreeSet<Uuid>) -> bool {
         let declared = self
             .declared_ids()
             .map_or_else(Vec::new, |ids| self.definitions(&ids));
-        // A replicated Shard's every Data Replica serves its searches' definitions.
+        let replicated = self.shards.iter().any(ShardRange::replicated);
         let mut holders: BTreeSet<Uuid> = (self.shards.iter())
-            .flat_map(|s| s.in_sync.iter().chain(&s.data_replicas).copied())
+            .flat_map(|s| s.in_sync.iter().copied())
             .collect();
         if holders.is_empty() {
             holders.clone_from(alone);
@@ -2050,9 +2155,13 @@ impl Collection {
         let mut activated = false;
         for d in &declared {
             let id = d.definition_id();
-            let everywhere =
-                (holders.iter()).all(|n| self.reported.get(n).is_some_and(|r| r.contains(&id)));
-            if !self.active.contains(d) && everywhere && !holders.is_empty() {
+            let everywhere = match replicated {
+                true => self.shards.iter().all(|s| self.shard_holds(s, id)),
+                false => {
+                    (holders.iter()).all(|n| self.reported.get(n).is_some_and(|r| r.contains(&id)))
+                }
+            };
+            if !self.active.contains(d) && everywhere && (replicated || !holders.is_empty()) {
                 self.active.retain(|a| kind(a) != kind(d));
                 self.active.push(d.clone());
                 activated = true;
@@ -2071,7 +2180,35 @@ impl Collection {
             r.retain(|id| pending.contains(id));
         }
         self.reported.retain(|_, r| !r.is_empty());
+        for s in &mut self.shards {
+            match pending.is_empty() {
+                true => (s.indexed, s.reported_primary) = (BTreeMap::new(), None),
+                false => {
+                    (s.indexed.values_mut()).for_each(|(_, d)| d.retain(|d| pending.contains(d)))
+                }
+            }
+        }
         activated
+    }
+
+    /// Whether replicated Shard `s` holds definition `id` `Active` enough to activate it
+    /// (replication design section 9, "Schema activation"): its Primary Replica as last reported
+    /// is one of its Data Replicas and holds it, and so do at least
+    /// [`Self::activation_minimum`] of the Replicas it places now, that one among them. A Replica
+    /// it no longer places, or under an incarnation it no longer places, counts for nothing.
+    fn shard_holds(&self, s: &ShardRange, id: u64) -> bool {
+        let holds = |r: &Uuid| s.indexed.get(r).is_some_and(|(_, d)| d.contains(&id));
+        let primary =
+            (s.reported_primary).is_some_and(|(_, p)| s.data_replicas.contains(&p) && holds(&p));
+        let placed = s.replica_ids();
+        primary && placed.iter().filter(|r| holds(r)).count() >= self.activation_minimum(s)
+    }
+
+    /// How many of replicated Shard `s`'s Replicas, its Primary Replica among them, hold a
+    /// definition `Active` before it activates: a majority of the Data Replicas, at most the
+    /// Replicas it places.
+    pub fn activation_minimum(&self, s: &ShardRange) -> usize {
+        (self.data_replicas as usize / 2 + 1).min(s.replica_ids().len())
     }
 
     /// Its declared vector definitions: each has a Codebook.
@@ -3962,6 +4099,238 @@ mod tests {
             }))
             .unwrap();
         catalog
+    }
+
+    /// [`replicated_on`] 4 with a field dictionary, then altered to declare a text field `body`:
+    /// the Catalog, the Collection's id, the pending definition's id and the Search-only Replica's
+    /// incarnation.
+    fn activating() -> (Catalog, Uuid, u64, Uuid) {
+        let mut catalog = replicated_on(4);
+        let c = &mut catalog.collections[0];
+        (c.field_ids, c.dropped_fields) = (Some(BTreeMap::new()), BTreeSet::new());
+        let id = c.id;
+        let body = FieldDecl {
+            text: Some(AnalyzerConfig::default()),
+            ..Default::default()
+        };
+        let fields = BTreeMap::from([("body".to_string(), body)]);
+        let dropped_fields = BTreeSet::new();
+        (catalog.apply(Change::Alter {
+            id,
+            fields,
+            dropped_fields,
+        }))
+        .unwrap();
+        let c = &catalog.collections[0];
+        let declared = c.definitions(&c.declared_ids().unwrap());
+        assert_eq!((declared.len(), c.active.len()), (1, 0));
+        let search_only = *c.shards[0].search_only_replicas.values().next().unwrap();
+        (
+            catalog.clone(),
+            id,
+            declared[0].definition_id(),
+            search_only,
+        )
+    }
+
+    /// Replica `replica` of Shard 1 of `id` holds `definitions` in Replica generation
+    /// `generation`, the Primary Replica at Raft term `term` if any.
+    fn indexed(
+        id: Uuid,
+        replica: Uuid,
+        generation: u64,
+        term: Option<u64>,
+        definitions: &[u64],
+    ) -> Change {
+        Change::ShardIndexesActive {
+            id,
+            shard: 1,
+            replica,
+            generation,
+            primary_term: term,
+            definitions: definitions.iter().copied().collect(),
+        }
+    }
+
+    /// thoth-ng-5eyq.26.11: a pending definition of a replicated Collection activates once each
+    /// Shard's Primary Replica and a majority of its Data Replicas' count of its placed Replicas,
+    /// the Primary Replica among them, report it; neither a majority without the Primary Replica
+    /// nor the Primary Replica alone does. Its Shards' records go with the activation.
+    #[test]
+    fn a_replicated_definition_activates_once_its_primary_replica_and_a_majority_of_replicas_report_it(
+    ) {
+        let n = Uuid::from_u128;
+        let (mut catalog, id, d, search_only) = activating();
+        let altered = catalog.collections[0].version;
+        assert_eq!(
+            catalog.collections[0].activation_minimum(&catalog.collections[0].shards[0]),
+            2
+        );
+        let mut other = catalog.clone();
+        // Two Replicas, neither the Primary Replica; then the Primary Replica without it.
+        let log = [
+            indexed(id, n(2), 0, None, &[d]),
+            indexed(id, search_only, 0, None, &[d]),
+            indexed(id, n(1), 0, Some(3), &[]),
+        ];
+        for change in log.iter().cloned() {
+            catalog.apply(change).unwrap();
+            assert!(catalog.collections[0].active.is_empty());
+            assert_eq!(catalog.collections[0].version, altered, "nothing activated");
+        }
+        // Reported again, nothing new: refused, changing nothing.
+        let held = catalog.clone();
+        assert!(catalog.apply(log[1].clone()).is_err());
+        assert_eq!(catalog, held);
+        let activated = catalog.apply(indexed(id, n(1), 0, Some(3), &[d])).unwrap();
+        let c = &catalog.collections[0];
+        assert_eq!((c.active_ids(), c.version), (vec![d], activated));
+        assert_eq!(
+            (&c.shards[0].indexed, c.shards[0].reported_primary),
+            (&BTreeMap::new(), None)
+        );
+        assert!(
+            catalog.apply(indexed(id, n(3), 0, None, &[d])).is_err(),
+            "active already"
+        );
+        // Every Node applying the log reaches the same Catalog.
+        for change in log.into_iter().chain([indexed(id, n(1), 0, Some(3), &[d])]) {
+            other.apply(change).unwrap();
+        }
+        assert_eq!(other.collections, catalog.collections);
+
+        // The Primary Replica counts once within the minimum: alone, it activates nothing.
+        let (mut catalog, id, d, _) = activating();
+        catalog.apply(indexed(id, n(1), 0, Some(3), &[d])).unwrap();
+        assert!(catalog.collections[0].active.is_empty());
+        catalog.apply(indexed(id, n(3), 0, None, &[d])).unwrap();
+        assert_eq!(catalog.collections[0].active_ids(), [d]);
+    }
+
+    /// thoth-ng-5eyq.26.11: what a report of a replicated Shard's Replica cannot claim is refused,
+    /// changing nothing: a Search-only Replica as the Primary Replica, a Replica the Shard does not
+    /// place, a Collection without Replication groups, and any of it below the cluster level.
+    #[test]
+    fn a_replicated_shard_s_report_claiming_what_its_replica_is_not_is_refused() {
+        let n = Uuid::from_u128;
+        let (mut catalog, id, d, search_only) = activating();
+        let held = catalog.clone();
+        let refused = catalog
+            .apply(indexed(id, search_only, 0, Some(3), &[d]))
+            .unwrap_err();
+        assert!(refused.contains("no Data Replica"), "{refused}");
+        let refused = catalog.apply(indexed(id, n(9), 0, None, &[d])).unwrap_err();
+        assert!(refused.contains("places no Replica"), "{refused}");
+        assert_eq!(catalog, held);
+        let one = catalog.collections[0].clone();
+        let mut below = holding_below(Collection {
+            shards: shard_ranges(1),
+            data_replicas: 3,
+            ..collection("below")
+        });
+        let below_id = below.collections[0].id;
+        assert_eq!(
+            below.apply(indexed(below_id, n(1), 0, None, &[d])),
+            Err(BELOW.into())
+        );
+        let mut single = Catalog {
+            level: Some(Level::REPLICATION),
+            ..Default::default()
+        };
+        let c = Collection {
+            shards: shard_ranges(1),
+            ..collection("one")
+        };
+        let single_id = c.id;
+        single.apply(creating(c)).unwrap();
+        let refused = single
+            .apply(indexed(single_id, n(1), 0, None, &[d]))
+            .unwrap_err();
+        assert!(refused.contains("no replicated Shard"), "{refused}");
+        // A replicated Collection takes no per-Node report.
+        let per_node = Change::IndexesActive {
+            id: one.id,
+            node: n(1),
+            definitions: BTreeSet::from([d]),
+        };
+        assert!(catalog.apply(per_node).is_err());
+    }
+
+    /// thoth-ng-5eyq.26.11: a change of a replicated Shard's Primary Replica during an activation
+    /// is rechecked: once a later Raft term's Primary Replica reports, the definition waits for it
+    /// to hold it, and a report of the one deposed, or of another at that term, is refused; a
+    /// report of a later Replica generation replaces what that Replica reported, and one of an
+    /// earlier generation is refused.
+    #[test]
+    fn a_change_of_primary_replica_or_replica_generation_during_an_activation_is_rechecked() {
+        let n = Uuid::from_u128;
+        let (mut catalog, id, d, search_only) = activating();
+        catalog.apply(indexed(id, n(1), 0, Some(3), &[d])).unwrap();
+        // Node 2's Replica elected at term 4, the definition not built there yet.
+        catalog.apply(indexed(id, n(2), 0, Some(4), &[])).unwrap();
+        catalog
+            .apply(indexed(id, search_only, 0, None, &[d]))
+            .unwrap();
+        assert!(
+            catalog.collections[0].active.is_empty(),
+            "its Primary Replica lacks it"
+        );
+        let held = catalog.clone();
+        let refused = catalog
+            .apply(indexed(id, n(1), 0, Some(3), &[d]))
+            .unwrap_err();
+        assert!(refused.contains("Raft term 4"), "{refused}");
+        assert!(catalog.apply(indexed(id, n(3), 0, Some(4), &[d])).is_err());
+        assert_eq!(catalog, held);
+        // The Search-only Replica installs a Shard snapshot: its next generation holds nothing yet.
+        catalog
+            .apply(indexed(id, search_only, 1, None, &[]))
+            .unwrap();
+        let refused = catalog
+            .apply(indexed(id, search_only, 0, None, &[d]))
+            .unwrap_err();
+        assert!(refused.contains("Replica generation 1"), "{refused}");
+        assert_eq!(
+            catalog.collections[0].shards[0].indexed[&search_only],
+            (1, BTreeSet::new())
+        );
+        // The new Primary Replica holds it: with Node 1's, two of four.
+        catalog.apply(indexed(id, n(2), 0, Some(4), &[d])).unwrap();
+        assert_eq!(catalog.collections[0].active_ids(), [d]);
+    }
+
+    /// thoth-ng-5eyq.26.11: a Replica taken out of its Shard during an activation counts no more,
+    /// and the definition still activates on the Replicas placed: a Search-only Replica whose
+    /// state is lost, under a new Replica incarnation, which reports anew from generation 0.
+    #[test]
+    fn a_replica_taken_out_of_its_shard_during_an_activation_counts_no_more_and_the_definition_still_activates(
+    ) {
+        let n = Uuid::from_u128;
+        let (mut catalog, id, d, search_only) = activating();
+        catalog
+            .apply(indexed(id, search_only, 3, None, &[d]))
+            .unwrap();
+        let on = *catalog.collections[0].shards[0]
+            .search_only_replicas
+            .keys()
+            .next()
+            .unwrap();
+        let lost = Change::SearchOnlyLost {
+            id,
+            shard: 1,
+            node: on,
+            replica: search_only,
+        };
+        catalog.apply(lost).unwrap();
+        let anew = catalog.collections[0].shards[0].search_only_replicas[&on];
+        catalog.apply(indexed(id, n(1), 0, Some(3), &[d])).unwrap();
+        assert!(
+            catalog.collections[0].active.is_empty(),
+            "the lost incarnation counts no more"
+        );
+        catalog.apply(indexed(id, anew, 0, None, &[])).unwrap();
+        catalog.apply(indexed(id, n(3), 0, None, &[d])).unwrap();
+        assert_eq!(catalog.collections[0].active_ids(), [d]);
     }
 
     /// thoth-ng-5eyq.26.7: a Data Replica on a draining Node, or on one out of the cluster, is

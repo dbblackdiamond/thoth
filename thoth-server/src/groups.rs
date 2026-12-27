@@ -786,6 +786,9 @@ pub struct Groups {
     probing: Arc<Mutex<HashSet<(ShardIdentity, u64)>>>,
     /// What each Replica of the replicated Shards this Node hears of last said of its readiness.
     pub(crate) hints: Arc<Hints>,
+    /// The Shards whose Replica here has a report of the definitions it holds Active in flight
+    /// ([`Self::report_indexes`]).
+    reporting: Arc<Mutex<HashSet<ShardIdentity>>>,
 }
 
 /// The timing every group of a Node runs with, and the configuration it makes, decided as the
@@ -1330,6 +1333,7 @@ impl Groups {
             search_avoided: Mutex::default(),
             probing: Arc::default(),
             hints: Arc::default(),
+            reporting: Arc::default(),
         }
     }
 
@@ -1927,6 +1931,56 @@ impl Groups {
         let metrics = replica.raft().metrics();
         let m = metrics.borrow_watched();
         (m.current_term, m.current_leader.map(Uuid::from_u128))
+    }
+
+    /// This Node's running Replica of `identity` by openraft's metrics, a hint only: its id in
+    /// the group, its Raft term and whether it leads at that term.
+    pub(crate) fn standing(&self, identity: ShardIdentity) -> Option<(Uuid, u64, bool)> {
+        let replica = self.replica(identity).ok()?;
+        let metrics = replica.raft().metrics();
+        let m = metrics.borrow_watched();
+        let leads = m.current_leader == Some(m.id);
+        Some((Uuid::from_u128(m.id), m.current_term, leads))
+    }
+
+    /// Proposes `change`, this Node's Replica of `identity` reporting the definitions it holds
+    /// `Active` ([`Change::ShardIndexesActive`]), on the groups' runtime, one report per Shard in
+    /// flight, so neither a lease read nor a Catalog commit waits on the reconcile thread. With
+    /// `primary_term`, it claims to be the Primary Replica at that Raft term, so only once its
+    /// lease confirms it is ([`leading`]) and its metrics still show it leading at that term;
+    /// dropped otherwise, for the reconcile's next look to make again.
+    pub(crate) fn report_indexes(
+        &self,
+        identity: ShardIdentity,
+        primary_term: Option<u64>,
+        change: Change,
+    ) {
+        let (Ok(running), Ok(replica)) = (self.running(), self.replica(identity)) else {
+            return;
+        };
+        if !lock(&self.reporting).insert(identity) {
+            return;
+        }
+        let (reporting, catalog, node) =
+            (Arc::clone(&self.reporting), self.catalog.clone(), self.node);
+        running.runtime.spawn(async move {
+            let leads = |term| {
+                let metrics = replica.raft().metrics();
+                let m = metrics.borrow_watched();
+                m.current_term == term && m.current_leader == Some(m.id)
+            };
+            let confirmed = match primary_term {
+                None => true,
+                Some(term) => leading(&replica, identity, node).await.is_ok() && leads(term),
+            };
+            drop(replica);
+            if let (true, Some(store)) = (confirmed, catalog.upgrade()) {
+                if let Err(why) = report(store, change).await {
+                    tracing::warn!(shard = %identity.label(), why, "the definitions this Replica holds Active are not reported yet");
+                }
+            }
+            lock(&reporting).remove(&identity);
+        });
     }
 
     /// How old a readiness hint may be and still steer a route ([`Hints`]): two probe intervals
@@ -3699,6 +3753,8 @@ mod tests {
             data_replicas: data,
             search_only_replicas: placed.clone(),
             replacements,
+            indexed: BTreeMap::new(),
+            reported_primary: None,
         }
     }
 

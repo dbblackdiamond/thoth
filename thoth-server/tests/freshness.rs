@@ -2207,6 +2207,24 @@ fn a_search_passes_over_a_replica_that_has_not_built_a_definition_yet_for_anothe
     );
 }
 
+/// thoth-ng-5eyq.26.11: a search passes over a Replica that holds no definition of a field the
+/// routing Node's Catalog declares (`NotIndexed`, as one whose Node has not aligned an alter yet
+/// answers) for another Replica of its Shard, by the default policy and with `allow_stale` alike,
+/// refused inside its answer or whole. Before, it failed the search 400 `not_indexed`, as the
+/// request's own fault, though two other Replicas would answer.
+#[test]
+fn a_search_passes_over_a_replica_holding_no_definition_of_a_declared_field_for_another() {
+    let error = ApiError::NotIndexed("injected: field `title` has no text definition".into());
+    one_replica_refusing(
+        error,
+        &[
+            ("Search", false, &[]),
+            ("Search", true, &[]),
+            ("Search", false, &["allow_stale"]),
+        ],
+    );
+}
+
 /// The first Replica of Shard `s` a search through Node `d`, which holds none of `s`, calls
 /// refuses each of `cases`, a call (`Search`, `Fetch`), inside its answer or whole, under the
 /// options given, with `error`: the search is answered whole, 200, by another Replica of `s`.

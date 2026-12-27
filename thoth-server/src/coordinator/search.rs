@@ -968,6 +968,13 @@ impl Coordinator {
             .filter(|at| c.shards[*at].replicated())
             .filter_map(|at| Some((at, copies[at]?)))
             .collect();
+        let e = match e {
+            // Safe: this Node checked the field against its own Catalog before the round, so a
+            // Replica holding no definition of it is behind that Catalog (its Node has not
+            // aligned the alter yet), not the request at fault (thoth-ng-5eyq.26.11).
+            ApiError::NotIndexed(why) if !replicated.is_empty() => ApiError::IndexNotReady(why),
+            e => e,
+        };
         let passed_over = match e {
             ApiError::ShardUnavailable
             | ApiError::ShardFailed(_)
@@ -2042,6 +2049,48 @@ mod tests {
         assert_eq!(hints_of(&catalog, (&c, n(1)), &ats), [false, true, false]);
         assert_eq!(hints_of(&catalog, (&c, n(2)), &ats), Vec::<bool>::new());
         assert_eq!(hints_of(&catalog, (&c, n(1)), &[0]), Vec::<bool>::new());
+    }
+
+    /// thoth-ng-5eyq.26.11: a Replica of a replicated Shard that holds no definition of a field
+    /// this Node's Catalog declares (`NotIndexed`: its Node has not aligned the alter yet) is
+    /// passed over as one that has not built it, recorded as `index_not_ready`; a Shard of one
+    /// copy still answers it as the request's own, 400.
+    #[test]
+    fn a_replica_holding_no_definition_of_a_declared_field_is_passed_over_and_a_shard_of_one_copy_answers_400(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = open(dir.path());
+        let n = Uuid::from_u128;
+        let mut shards = crate::catalog::shard_ranges(2);
+        shards[0].data_replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        shards[1].place(n(1));
+        let c = Collection {
+            tenant_id: 1,
+            name: "behind".into(),
+            id: n(9),
+            state: crate::catalog::CollectionState::Active,
+            shards,
+            fields: BTreeMap::new(),
+            dropped_fields: BTreeSet::new(),
+            field_ids: None,
+            active: Vec::new(),
+            reported: BTreeMap::new(),
+            codebooks: BTreeMap::new(),
+            version: 1,
+            data_replicas: 3,
+            search_replicas: None,
+        };
+        let not_indexed = || ApiError::NotIndexed("field `title` has no text definition".into());
+        let (copies, why): ([Option<Uuid>; 2], Refusals) = ([Some(n(2)), None], Default::default());
+        let passed = coordinator.unrouted(&c, ((&copies, &why), &[0]), false, not_indexed());
+        assert!(matches!(passed, ApiError::NotPrimaryReplica { from, .. } if from == n(2)));
+        let recorded = why.lock().unwrap().get(&(c.identity(0), n(2))).cloned();
+        assert!(
+            matches!(recorded, Some(ApiError::IndexNotReady(_))),
+            "{recorded:?}"
+        );
+        let one_copy = coordinator.unrouted(&c, ((&copies, &why), &[1]), false, not_indexed());
+        assert!(matches!(one_copy, ApiError::NotIndexed(_)), "{one_copy:?}");
     }
 
     /// thoth-ng-5eyq.26.3: a readiness hint is judged on the text and filter definitions a search
