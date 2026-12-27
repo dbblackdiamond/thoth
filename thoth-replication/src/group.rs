@@ -1052,16 +1052,33 @@ impl Replica {
     pub async fn settle(&self, within: Duration) -> Result<(u64, u64), GetError> {
         let deadline = tokio::time::Instant::now() + within;
         self.barrier(Some(within)).await?;
-        let (id, (term, last)) = (self.id, {
-            let m = self.raft.metrics().borrow_watched().clone();
-            (m.current_term, m.last_log_index)
+        let id = self.id;
+        // From the Raft core's own state, which the metrics may lag: the term it leads in and
+        // the last entry its log holds, so every proposal before the call.
+        let state = self.raft.with_raft_state(move |st| {
+            let leader = *st.vote_ref().leader_id();
+            let led = st.server_state == openraft::ServerState::Leader && leader.voted_for == id;
+            (led, leader.term, st.log_ids.last().map(|l| l.index))
         });
+        let (term, last) = match tokio::time::timeout_at(deadline, state).await {
+            Ok(Ok((true, term, last))) => (term, last),
+            Ok(Ok((false, ..))) => {
+                let leader = self.raft.metrics().borrow_watched().current_leader;
+                return Err(GetError::NotPrimaryReplica {
+                    leader: elsewhere(id, leader),
+                });
+            }
+            Ok(Err(e)) => return Err(GetError::Stopped(e.to_string())),
+            Err(_) => return Err(GetError::Behind),
+        };
         let led =
             move |m: &RaftMetrics<Types>| m.current_leader == Some(id) && m.current_term == term;
         let applied = move |m: &RaftMetrics<Types>| m.last_applied.map(|l| l.index) >= last;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let wait = self.raft.wait(Some(left));
-        let settled = wait.metrics(move |m| !led(m) || applied(m), "its own log applied");
+        // The metrics may lag the core's term: only a later one ends the wait early.
+        let done = move |m: &RaftMetrics<Types>| m.current_term > term || (led(m) && applied(m));
+        let settled = wait.metrics(done, "its own log applied");
         match settled.await {
             Ok(m) if led(&m) => {}
             Ok(m) => {
