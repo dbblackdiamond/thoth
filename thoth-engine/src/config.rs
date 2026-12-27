@@ -954,6 +954,21 @@ impl EngineConfig {
         )?;
         positive(vis.step_records.into(), "visibility.step_records")?;
         positive(vis.delete_chunk_keys.into(), "visibility.delete_chunk_keys")?;
+        // A chunk is one Batch, which a Shard with a Replication group proposes whole against a
+        // write budget of at least one maximal Batch (`memory.ingest_bytes`): one past it would
+        // be refused every time and hold its job pending. Each key is a DocKey and a Primary
+        // key; 64 KiB covers the Batch's other frames.
+        require(
+            u64::from(vis.delete_chunk_keys) * (limits::MAX_PK_BYTES as u64 + 64) + 64 * 1024
+                <= limits::MAX_BATCH_BYTES as u64,
+            "visibility.delete_chunk_keys",
+            || {
+                format!(
+                    "a chunk of that many keys must fit one batch of {} bytes",
+                    limits::MAX_BATCH_BYTES
+                )
+            },
+        )?;
         require(
             (1..=limits::MAX_INDEX_BLOCK_ENTRIES).contains(&vis.run_block_keys),
             "visibility.run_block_keys",

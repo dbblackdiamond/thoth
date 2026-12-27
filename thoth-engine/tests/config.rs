@@ -377,6 +377,23 @@ fn a_seal_age_at_the_resume_point_is_refused_with_the_reason() {
     c.validate().unwrap();
 }
 
+/// thoth-ng-5eyq.26.12: a Delete job chunk of more keys than one maximal Batch holds is refused,
+/// as a Replication group would refuse it every time and hold its job pending; the most that
+/// fit pass, the memory pool raised to hold them.
+#[test]
+fn a_delete_job_chunk_past_one_maximal_batch_is_refused() {
+    let mut c = EngineConfig::default();
+    c.memory.delete_worker_bytes = 4 * 64 * MIB;
+    c.memory.engine_budget_bytes *= 2;
+    let fits = (64 * MIB - 64 * 1024) / (512 + 64);
+    c.visibility.delete_chunk_keys = fits as u32;
+    c.validate().unwrap();
+    c.visibility.delete_chunk_keys += 1;
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("visibility.delete_chunk_keys"), "{err}");
+    assert!(err.contains("one batch"), "{err}");
+}
+
 #[test]
 fn the_pool_sum_counts_frozen_memtables_and_every_index_worker() {
     let mut c = EngineConfig::default();
