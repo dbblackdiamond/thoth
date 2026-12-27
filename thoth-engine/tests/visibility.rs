@@ -3048,55 +3048,112 @@ fn overlapping_jobs_count_the_same_whichever_vis_apply_is_lost() {
     }
 }
 
-/// A job of red on a one-copy Shard over pk-a (`a_at_cut` at the cut) and pk-b (red), indexed;
-/// pk-a put red again after the cut, applied in the step that takes in the job, then indexed,
-/// merged with the first Segment if `merge`. Its count, and the Revisions merges dropped.
-fn one_copy_count_after_a_put_over(merge: bool, a_at_cut: &str) -> (Option<u64>, u64) {
+/// A one-copy Shard whose apply step takes in every job and every put after their cuts before
+/// any job resolves, with `chunk_keys` keys a chunk, merging two Segments into one if `merge`.
+fn one_copy(chunk_keys: u32, merge: bool, tweak: impl FnOnce(&mut EngineConfig)) -> Setup {
     let mut c = config();
-    // One apply step takes in the job and the put after its cut, before the job resolves.
     c.visibility.step_records = 1000;
+    c.visibility.delete_chunk_keys = chunk_keys;
     if merge {
         c.segments.merge_fan_in = 2;
     }
+    tweak(&mut c);
+    c.validate().unwrap();
     let h = harness_with(c);
     let shard = h.open_real();
     let searcher = Arc::new(searcher(&h, &shard));
-    let t = Setup { h, shard, searcher };
-    let index = || {
-        seal_now(&t.h, &t.shard);
-        let mut d = deriver_for(&t.h, &t.shard, &t.searcher);
-        let mut dropped = 0;
-        loop {
-            match d.step().unwrap() {
-                thoth_engine::derived::Step::Idle => return dropped,
-                thoth_engine::derived::Step::Merged { dropped: n, .. } => dropped += n,
-                _ => {}
-            }
+    Setup { h, shard, searcher }
+}
+
+/// Seals and builds Segments, merging as the config says; the Revisions merges dropped.
+fn index_merging(t: &Setup) -> u64 {
+    seal_now(&t.h, &t.shard);
+    let mut d = deriver_for(&t.h, &t.shard, &t.searcher);
+    let mut dropped = 0;
+    loop {
+        match d.step().unwrap() {
+            thoth_engine::derived::Step::Idle => return dropped,
+            thoth_engine::derived::Step::Merged { dropped: n, .. } => dropped += n,
+            _ => {}
         }
-    };
+    }
+}
+
+/// Runs one step of `w`, which must apply the log.
+fn apply_step(t: &Setup, w: &mut VisibilityWorker) {
+    let step = w.step(&t.shard).unwrap();
+    assert!(matches!(step, VisibilityStep::Applied { .. }), "{step:?}");
+}
+
+/// The put_seqs of the keys of `job`'s chunks, in log order.
+fn chunk_keys_of(shard: &Shard, job: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    shard
+        .replay(1, |r| match &r.body {
+            RecordBody::DeleteDocKeys(c) if c.job_id == job => {
+                out.extend(c.doc_keys.iter().map(|k| k.put_seq))
+            }
+            _ => {}
+        })
+        .unwrap();
+    out
+}
+
+fn resolved(t: &Setup, job: u64) -> Option<u64> {
+    let job = t.shard.pin().manifest().visibility.delete_job(job).unwrap();
+    assert_eq!(job.state, DeleteJobState::Completed);
+    job.resolved
+}
+
+/// A job of red on a one-copy Shard over pk-a (`a_at_cut` at the cut) and pk-b (red), indexed;
+/// pk-a put red again after the cut, applied in the step that takes in the job, then indexed,
+/// merged with the first Segment if `merge`; then, if `compact`, every Pack and every Projection
+/// chunk compacted that can be. Its count, and the Revisions merges dropped.
+fn one_copy_count_after_a_put_over(
+    merge: bool,
+    a_at_cut: &str,
+    compact: bool,
+) -> (Option<u64>, u64) {
+    let t = one_copy(3, merge, |_| {});
     append(
         &t.shard,
         "a",
         vec![doc("pk-a", a_at_cut), doc("pk-b", "red")],
     )
     .unwrap();
-    index();
+    index_merging(&t);
     t.submit(7, &red());
     append(&t.shard, "b", vec![doc("pk-a", "red")]).unwrap();
     let mut w = t.worker();
-    assert!(matches!(
-        w.step(&t.shard).unwrap(),
-        VisibilityStep::Applied { .. }
-    ));
-    let dropped = index();
+    apply_step(&t, &mut w);
+    let dropped = index_merging(&t);
     assert_eq!(
         t.shard.pin().manifest().segments.len(),
         if merge { 1 } else { 2 }
     );
+    if compact {
+        t.shard.flush_pk_directory().unwrap();
+        let packs = pack_ids(&t.shard);
+        let outcome = t.shard.compact_packs(&packs).unwrap();
+        assert!(
+            matches!(outcome, CompactionOutcome::Compacted(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            puts_of(&t.shard, "pk-a"),
+            2,
+            "the Put live at the cut is held"
+        );
+        let mut chunks = 0;
+        while let CompactionOutcome::ProjectionCompacted { .. } =
+            t.shard.compact_projections().unwrap()
+        {
+            chunks += 1;
+        }
+        assert!(chunks > 0, "a Projection chunk compacted");
+    }
     t.finish(&mut w);
-    let job = t.shard.pin().manifest().visibility.delete_job(7).unwrap();
-    assert_eq!(job.state, DeleteJobState::Completed);
-    (job.resolved, dropped)
+    (resolved(&t, 7), dropped)
 }
 
 /// thoth-ng-5eyq.89: pk-a's red Revision, live at the cut and put over after it, which a merge
@@ -3104,15 +3161,136 @@ fn one_copy_count_after_a_put_over(merge: bool, a_at_cut: &str) -> (Option<u64>,
 /// counts once, though the indexes and the `vis` keyspace both list it.
 #[test]
 fn a_one_copy_shards_job_counts_a_revision_killed_after_its_cut_once_merged_away_or_not() {
-    assert_eq!(one_copy_count_after_a_put_over(true, "red"), (Some(2), 1));
-    assert_eq!(one_copy_count_after_a_put_over(false, "red"), (Some(2), 0));
+    assert_eq!(
+        one_copy_count_after_a_put_over(true, "red", false),
+        (Some(2), 1)
+    );
+    assert_eq!(
+        one_copy_count_after_a_put_over(false, "red", false),
+        (Some(2), 0)
+    );
 }
 
 /// thoth-ng-5eyq.89: pk-a blue at the cut and put red after it: its blue Revision, merged away,
 /// is matched on its Put and not counted.
 #[test]
 fn a_job_does_not_count_a_merged_away_revision_killed_after_its_cut_that_did_not_match() {
-    assert_eq!(one_copy_count_after_a_put_over(true, "blue"), (Some(1), 1));
+    assert_eq!(
+        one_copy_count_after_a_put_over(true, "blue", false),
+        (Some(1), 1)
+    );
+}
+
+/// thoth-ng-5eyq.89 review: Pack compaction and Projection compaction run while the job is
+/// pending, after the merge: the Put of pk-a's Revision live at the cut is held (`job_floor`),
+/// read back and counted.
+#[test]
+fn a_put_killed_after_a_pending_jobs_cut_survives_pack_and_projection_compaction_and_counts() {
+    assert_eq!(
+        one_copy_count_after_a_put_over(true, "red", true),
+        (Some(2), 1)
+    );
+}
+
+/// thoth-ng-5eyq.89 review: Revisions killed after the cut whose rows a merge dropped come out
+/// among the index matches in put_seq order (before one, between two, two in a row, after the
+/// last), each once whatever the chunk size, chunks ending inside that walk included.
+#[test]
+fn killed_revisions_merge_with_the_index_matches_in_order_across_chunk_boundaries() {
+    for chunk_keys in [1, 2, 3] {
+        let t = one_copy(chunk_keys, true, |_| {});
+        let pks: Vec<String> = (0..7).map(|i| format!("pk-{i}")).collect();
+        append(&t.shard, "a", pks.iter().map(|pk| doc(pk, "red")).collect()).unwrap();
+        let at_cut: Vec<u64> = pks.iter().map(|pk| t.key(pk).put_seq).collect();
+        index_merging(&t);
+        t.submit(7, &red());
+        // Killed after the cut, the indexes keeping pk-0, pk-2 and pk-5: pk-1 between two of
+        // them, pk-3 and pk-4 in a row between two, pk-6 after the last.
+        let over = [1, 3, 4, 6].map(|i| doc(&pks[i], "red"));
+        append(&t.shard, "b", over.into_iter().collect()).unwrap();
+        let mut w = t.worker();
+        apply_step(&t, &mut w);
+        assert_eq!(index_merging(&t), 4, "chunk_keys {chunk_keys}");
+        t.finish(&mut w);
+        assert_eq!(resolved(&t, 7), Some(7), "chunk_keys {chunk_keys}");
+        assert_eq!(
+            chunk_keys_of(&t.shard, 7),
+            at_cut,
+            "chunk_keys {chunk_keys}"
+        );
+    }
+}
+
+/// thoth-ng-5eyq.89 review: two jobs pending at once, each counting from the same `vis` entries.
+/// pk-1 is put blue by the last Put before job 2's cut, the nearest a kill gets to it (the cut
+/// is its command Batch's BatchStart): its red Revision counts for job 1 and is no key of job 2.
+/// pk-3, put red between the cuts, is put again by the first Put after job 2's cut, the nearest
+/// a kill gets above it: job 2 counts it. pk-0, put again after both cuts, is deleted by job 1,
+/// queued ahead, at a Seq above job 2's cut: job 2 counts it not, nor pk-2.
+#[test]
+fn two_pending_jobs_count_revisions_killed_around_their_cuts_once_merged_away() {
+    let t = one_copy(3, true, |_| {});
+    let reds = (0..3).map(|i| doc(&format!("pk-{i}"), "red")).collect();
+    append(&t.shard, "a", reds).unwrap();
+    let (p0, p1, p2) = (t.key("pk-0"), t.key("pk-1"), t.key("pk-2"));
+    index_merging(&t);
+    t.submit(1, &red());
+    let between = append(&t.shard, "b", vec![doc("pk-3", "red"), doc("pk-1", "blue")]).unwrap();
+    let p3 = DocKey {
+        origin_shard_id: IDENTITY.shard_id,
+        put_seq: between.first_seq + 1,
+    };
+    t.submit(2, &red());
+    let after = append(&t.shard, "c", vec![doc("pk-3", "red"), doc("pk-0", "red")]).unwrap();
+    let mut w = t.worker();
+    apply_step(&t, &mut w);
+    let cut = |job| {
+        let m = t.shard.pin().manifest().clone();
+        let j = m.visibility.pending_jobs.iter().find(|j| j.job_id == job);
+        j.unwrap().snapshot_cut
+    };
+    let (pk1_killed, pk3_killed) = (between.last_seq - 1, after.first_seq + 1);
+    assert_eq!(
+        pk1_killed + 2,
+        cut(2),
+        "pk-1's kill, then a BatchCommit, then the cut"
+    );
+    assert_eq!(
+        pk3_killed,
+        cut(2) + 4,
+        "the command, a BatchCommit, a BatchStart"
+    );
+    assert_eq!(
+        index_merging(&t),
+        3,
+        "pk-0's, pk-1's and pk-3's first Revisions"
+    );
+    t.finish(&mut w);
+    assert_eq!(resolved(&t, 1), Some(3));
+    assert_eq!(chunk_keys_of(&t.shard, 1), [p0, p1, p2].map(|k| k.put_seq));
+    assert_eq!(resolved(&t, 2), Some(1));
+    assert_eq!(chunk_keys_of(&t.shard, 2), [p0, p2, p3].map(|k| k.put_seq));
+}
+
+/// thoth-ng-5eyq.89 review: a Revision killed after the cut and put above what the Segments
+/// cover is the payload replay's, not the killed walk's: counted once.
+#[test]
+fn a_revision_killed_after_the_cut_above_the_segments_counts_once_from_the_payloads() {
+    let t = one_copy(3, false, |c| {
+        c.visibility.index_wait = std::time::Duration::ZERO;
+    });
+    append(&t.shard, "a", vec![doc("pk-a", "red")]).unwrap();
+    t.index();
+    append(&t.shard, "b", vec![doc("pk-b", "red")]).unwrap();
+    let (pa, pb) = (t.key("pk-a"), t.key("pk-b"));
+    t.submit(7, &red());
+    append(&t.shard, "c", vec![doc("pk-b", "red")]).unwrap();
+    let mut w = t.worker();
+    apply_step(&t, &mut w);
+    assert!(t.shard.pin().manifest().segment_coverage() < pb.put_seq);
+    t.finish(&mut w);
+    assert_eq!(resolved(&t, 7), Some(2));
+    assert_eq!(chunk_keys_of(&t.shard, 7), [pa.put_seq, pb.put_seq]);
 }
 
 // A Shard with a Replication group (INVARIANTS.md RS11): its Replicas append no job record; its
@@ -3314,5 +3492,55 @@ fn a_replicated_shards_job_counts_a_revision_killed_after_its_cut_that_a_merge_d
     assert_eq!(
         (job.state, job.resolved),
         (DeleteJobState::Completed, Some(2))
+    );
+}
+
+/// thoth-ng-5eyq.89 review: the walk over the Revisions killed after a job's cut reads each
+/// once over the whole job, not once a chunk. Ten matches, then forty Revisions killed after
+/// the cut that do not match, a key a chunk: the resolver asks whether to stop once per index
+/// match and per entry walked, and reads a Put only for an entry walked, so about fifty asks,
+/// where a walk that ran ahead of each chunk's last key asked ten times forty.
+#[test]
+fn a_jobs_walk_over_revisions_killed_after_its_cut_is_linear_over_its_chunks() {
+    let mut config = config();
+    config.visibility.delete_chunk_keys = 1;
+    config.validate().unwrap();
+    let g = Group::with(config);
+    let s = Arc::new(searcher(&g._h, &g.shard));
+    let index = || {
+        seal_now(&g._h, &g.shard);
+        derive_all(&mut deriver_for(&g._h, &g.shard, &s), &g.shard);
+    };
+    let (matches, killed) = (10u64, 40u64);
+    let reds = (0..matches).map(|i| doc(&format!("pk-r{i}"), "red"));
+    let blues = (0..killed).map(|i| doc(&format!("pk-b{i}"), "blue"));
+    g.write("a", reds.chain(blues).collect());
+    index();
+    g.submit(7);
+    let greens = (0..killed).map(|i| doc(&format!("pk-b{i}"), "green"));
+    g.write("b", greens.collect());
+    index();
+    let mut own = VisibilityWorker::new(&g.shard, None, g.config.clone()).unwrap();
+    run(&mut own, &g.shard);
+    let mut jobs = VisibilityWorker::new(&g.shard, Some(Arc::clone(&s)), g.config.clone()).unwrap();
+    let asks = std::cell::Cell::new(0u64);
+    let stopped = || {
+        asks.set(asks.get() + 1);
+        false
+    };
+    let mut consumed = 0;
+    while let Some((name, records)) = jobs.next_job_batch(&g.shard, consumed, &stopped).unwrap() {
+        consumed = g.engine(&name, records).unwrap();
+        run(&mut own, &g.shard);
+    }
+    let job = g.job(7).unwrap();
+    assert_eq!(
+        (job.state, job.resolved),
+        (DeleteJobState::Completed, Some(matches))
+    );
+    assert!(
+        asks.get() <= 2 * (matches + killed),
+        "{} asks to stop for {matches} matches and {killed} entries",
+        asks.get()
     );
 }

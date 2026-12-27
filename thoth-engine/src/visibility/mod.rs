@@ -1289,16 +1289,22 @@ impl VisibilityWorker {
             // are excluded, so a merge or a Projection compaction may have dropped their rows
             // and the indexes miss them (thoth-ng-5eyq.89). Merged with the indexes' matches
             // in put_seq order, one held at a time; one the indexes found too counts once.
+            // `killed(bound)` walks no entry past `bound`, the index match about to be taken,
+            // and none once the chunk is full: every entry walked is at or below the chunk's
+            // last key, where the next chunk resumes, so a job walks each once.
             let origin_shard_id = self.header.origin_shard_id;
-            let mut entries = cut_kills_in(shared, after + 1, indexed_to);
-            let mut killed = || -> Result<Option<(DocKey, Vec<u8>)>, VisibilityError> {
-                for entry in entries.by_ref() {
+            let mut entries = cut_kills_in(shared, after + 1, indexed_to).peekable();
+            let mut missing = 0u64;
+            let mut killed = |bound: u64| -> Result<Option<(DocKey, Vec<u8>)>, VisibilityError> {
+                let within =
+                    |e: &Result<(u64, u64), LogError>| e.as_ref().map_or(true, |e| e.0 <= bound);
+                while let Some(entry) = entries.next_if(within) {
+                    if stopped() {
+                        return Err(VisibilityError::Interrupted);
+                    }
                     let (put_seq, kill) = entry?;
                     if kill <= cut {
                         continue;
-                    }
-                    if stopped() {
-                        return Err(VisibilityError::Interrupted);
                     }
                     let key = DocKey {
                         origin_shard_id,
@@ -1307,6 +1313,7 @@ impl VisibilityWorker {
                     // shortcut: a Revision whose key was deleted by id after the cut has lost
                     // its Put to compaction, and its match is unknown; thoth-ng-5eyq.91.
                     let Some(r) = shared.read_put_in(m, key)? else {
+                        missing += 1;
                         continue;
                     };
                     let put = Put {
@@ -1321,7 +1328,6 @@ impl VisibilityWorker {
                 }
                 Ok(None)
             };
-            let mut next_killed = killed()?;
             // shortcut: each chunk evaluates the filter on every Segment again; resuming
             // within the matches is thoth-ng-ds2.36.
             'segments: for s in searcher.segment_matches(m, &filter)? {
@@ -1339,14 +1345,13 @@ impl VisibilityWorker {
                     if stopped() {
                         return Err(VisibilityError::Interrupted);
                     }
-                    while let Some(k) = next_killed.take_if(|k| k.0.put_seq <= key.put_seq) {
+                    while let Some(k) = killed(key.put_seq)? {
                         if k.0 != key {
                             keys.push(k);
                             if keys.len() == limit {
                                 break 'segments;
                             }
                         }
-                        next_killed = killed()?;
                     }
                     // Its pk lets the writer retire it (ds2.39); a Put compaction dropped is
                     // dead already, and has nothing to retire.
@@ -1361,9 +1366,15 @@ impl VisibilityWorker {
                 }
             }
             while keys.len() < limit {
-                let Some(k) = next_killed.take() else { break };
+                let Some(k) = killed(indexed_to)? else { break };
                 keys.push(k);
-                next_killed = killed()?;
+            }
+            if missing > 0 {
+                tracing::debug!(
+                    job_id = job.job_id,
+                    missing,
+                    "Revisions killed after a Delete job's cut skipped: their Puts are gone"
+                );
             }
         }
         let uncovered = indexed_to < cut;
@@ -1397,6 +1408,13 @@ impl VisibilityWorker {
                 return Err(VisibilityError::Interrupted);
             }
         }
+        // A chunk's keys ascend past the last one resolved, which is where the next resumes.
+        debug_assert!(
+            keys.iter()
+                .try_fold(after, |prev, k| (k.0.put_seq > prev).then_some(k.0.put_seq))
+                .is_some(),
+            "a Delete job chunk's keys do not ascend past {after}"
+        );
         // Every match is read: the job's last chunk and its DeleteJobDone go in one Batch, so
         // the job costs one apply step less (z90).
         let (n, last) = (keys.len(), keys.len() < limit && !wait);
