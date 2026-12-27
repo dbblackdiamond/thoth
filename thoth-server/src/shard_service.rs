@@ -721,23 +721,23 @@ impl ShardService {
         }
     }
 
-    /// The hosted Shard `identity`, when this Node's Catalog places its Primary Replica here at
-    /// `primary_term`, its Collection active, and the Replica has not taken a later Primary term
-    /// ([`fenced`]); refused otherwise, naming the Catalog's version (clustering design sections
-    /// 6.1 and 8).
-    fn primary(
+    /// The hosted Shard `identity` whose Delete jobs a job's state, the list or the pending ones
+    /// read: where [`Self::served`] serves it; for a replicated Shard, this Node's host of it
+    /// once its Replica answered as the Primary Replica and its Visibility generation caught up
+    /// ([`groups::jobs_read`]), over the Replica generation the Replica serves ([`groups::hosted`]).
+    async fn jobs_of(
         &self,
         identity: ShardIdentity,
         primary_term: u64,
     ) -> Result<Arc<ShardHost>, ApiError> {
-        // Asked only once refused: a Shard of one copy pays nothing for it.
-        let shard = (self.placed(identity, primary_term, holds_primary)).map_err(|e| match self
-            .replicated(identity)
-        {
-            true => crate::coordinator::not_for_replicated(identity),
-            false => e,
-        })?;
-        self.unfenced(shard, primary_term)
+        let replica = match self.served(identity, primary_term)? {
+            Ok(host) => return Ok(host),
+            Err(replica) => replica,
+        };
+        groups::jobs_read(&replica, (identity, self.groups.node())).await?;
+        let host = self.shard(identity)?;
+        groups::hosted(&host, &replica)?;
+        Ok(host)
     }
 
     /// `shard`, unless its Replica has taken a Primary term later than `primary_term`
@@ -784,17 +784,18 @@ impl ShardService {
         self.shard(identity).is_ok_and(|s| s.replicated)
     }
 
-    /// Where a write or a get of Shard `identity` is served here: by the hosted Shard of one
-    /// copy when this Node's Catalog places its Primary Replica here at `primary_term`
-    /// ([`Self::primary`]); else by this Node's Replica of it if it is replicated and hosted
-    /// here, which serves while it is the Primary Replica its group elected; refused otherwise,
-    /// naming the Catalog's version.
+    /// Where a write, a get or a Delete job's op of Shard `identity` is served here: by the
+    /// hosted Shard of one copy when this Node's Catalog places its Primary Replica here at
+    /// `primary_term`, its Collection active, and the Replica has not taken a later Primary term
+    /// ([`fenced`]); else by this Node's Replica of it if it is replicated and hosted here, which
+    /// serves while it is the Primary Replica its group elected; refused otherwise, naming the
+    /// Catalog's version (clustering design sections 6.1 and 8).
     fn served(
         &self,
         identity: ShardIdentity,
         primary_term: u64,
     ) -> Result<Result<Arc<ShardHost>, Arc<Replica>>, ApiError> {
-        // As `primary`: the Catalog's check first, all a Shard of one copy pays.
+        // The Catalog's check first, all a Shard of one copy pays.
         let refused = match self.placed(identity, primary_term, holds_primary) {
             Ok(shard) => return self.unfenced(shard, primary_term).map(Ok),
             Err(e) => e,
@@ -1105,10 +1106,21 @@ impl ShardService {
                 filter,
                 wait,
             } => {
-                let shard = self.primary(shard, primary_term)?;
                 let config = &self.config;
-                let submitted = shard_ops::submit_delete_job(&shard, config, job_id, &filter, wait);
-                submitted.await.map_err(|e| self.stale(e))?;
+                match self.served(shard, primary_term)? {
+                    Ok(host) => {
+                        let submitted =
+                            shard_ops::submit_delete_job(&host, config, job_id, &filter, wait);
+                        submitted.await.map_err(|e| self.stale(e))?;
+                    }
+                    // Its command through the group's history, as a write (INVARIANTS.md RS11).
+                    Err(replica) => {
+                        let (name, records) = shard_ops::delete_job_batch(config, job_id, &filter)?;
+                        let written = replica.write_engine(&name, records).await;
+                        let here = (shard, self.groups.node());
+                        written.map_err(|e| groups::write_error(&replica, here, e))?;
+                    }
+                }
                 A::SubmitDeleteJob {}
             }
             Q::DeleteJobState {
@@ -1116,7 +1128,7 @@ impl ShardService {
                 primary_term,
                 job_id,
             } => {
-                let shard = self.primary(shard, primary_term)?;
+                let shard = self.jobs_of(shard, primary_term).await?;
                 let read = blocking(move || shard_ops::delete_job_state(&shard, job_id));
                 A::DeleteJobState {
                     status: read.await??,
@@ -1126,13 +1138,13 @@ impl ShardService {
                 shard,
                 primary_term,
             } => A::DeleteJobs {
-                jobs: shard_ops::delete_jobs(&*self.primary(shard, primary_term)?),
+                jobs: shard_ops::delete_jobs(&*self.jobs_of(shard, primary_term).await?),
             },
             Q::PendingDeleteJobs {
                 shard,
                 primary_term,
             } => A::PendingDeleteJobs {
-                job_ids: shard_ops::pending_delete_jobs(&*self.primary(shard, primary_term)?),
+                job_ids: shard_ops::pending_delete_jobs(&*self.jobs_of(shard, primary_term).await?),
             },
             Q::IndexStates { shard } => A::IndexStates {
                 states: shard_ops::index_states(&*self.shard(shard)?),

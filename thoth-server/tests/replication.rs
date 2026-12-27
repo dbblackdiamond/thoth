@@ -934,19 +934,16 @@ fn what_a_replicated_collection_does_not_serve_yet_is_refused_saying_so() {
         assert!(message.contains(what), "{message}");
         assert!(message.contains("Data Replicas per Shard"), "{message}");
     };
-    let message = |answer: &Value| answer["error"]["message"].as_str().unwrap().to_owned();
     runtime().block_on(async {
         let base = format!("{COLLECTIONS}/replicated");
-        // An alter is served (thoth-ng-5eyq.26.11).
+        // An alter is served (thoth-ng-5eyq.26.11), and so is a Delete job by filter (.26.12).
         let alter = json!({ "put_fields": { "author": {} } }).to_string();
         let (status, altered) = call(&nodes[1].api, "PATCH", &base, &alter).await;
         assert_eq!(status, StatusCode::OK, "{altered}");
-        // A Delete job by filter.
         let job = json!({ "filter": { "eq": { "field": "year", "value": 2001 } } }).to_string();
         let jobs = format!("{base}/delete-jobs");
-        let (status, refused) = call(&nodes[2].api, "POST", &jobs, &job).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
-        says(&message(&refused), "a Delete job by filter");
+        let (status, job) = call(&nodes[2].api, "POST", &jobs, &job).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{job}");
         // A change of `data_replicas`: a create of the same name with another count.
         let one = decl("replicated", 1, 1).to_string();
         let (status, refused) = call(&nodes[0].api, "POST", COLLECTIONS, &one).await;
@@ -963,8 +960,8 @@ fn what_a_replicated_collection_does_not_serve_yet_is_refused_saying_so() {
             other => panic!("{other:?}"),
         }
         // A search's round on a Data Replica that is not the Primary Replica, asked directly, is
-        // answered: any Replica serves searches (thoth-ng-5eyq.11). A Delete job's op on any is
-        // refused.
+        // answered: any Replica serves searches (thoth-ng-5eyq.11). A Delete job's op is refused
+        // there naming the Primary Replica, as a get is (thoth-ng-5eyq.26.12).
         let p = led(&nodes, identity);
         let other = &nodes[(p + 1) % 3];
         // Once its Replica runs: a create returns once a majority of the Data Replicas elected,
@@ -982,10 +979,335 @@ fn what_a_replicated_collection_does_not_serve_yet_is_refused_saying_so() {
             primary_term: 0,
         };
         match client.call(&jobs).await {
-            Err(ApiError::InvalidRequest(why)) => assert!(why.contains("replicated"), "{why}"),
+            Err(ApiError::NotPrimaryReplica { leader, .. }) => {
+                assert_eq!(leader, Some(nodes[p].id()))
+            }
             refused => panic!("{refused:?}"),
         }
     });
+}
+
+/// `filter`, a Delete job of `collection`'s documents, through `node` under Op id `op`, until it
+/// is accepted, as a client sends it again after a 503: its job id.
+async fn submit_job(node: &Node, collection: &str, op: &str, filter: &Value) -> String {
+    let path = format!("{COLLECTIONS}/{collection}/delete-jobs");
+    let body = json!({ "filter": filter }).to_string();
+    let start = Instant::now();
+    loop {
+        let (status, job) = call_with(&node.api, "POST", &path, &[("Op-Id", op)], &body).await;
+        if status == StatusCode::ACCEPTED {
+            assert_eq!(job["state"], "pending", "{job}");
+            return job["job_id"].as_str().unwrap().to_owned();
+        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{job}");
+        assert!(start.elapsed() < Duration::from_secs(60), "{job}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Delete job `job` of `collection` as read through `node`, until answered 200.
+async fn job_state(node: &Node, collection: &str, job: &str) -> Value {
+    let path = format!("{COLLECTIONS}/{collection}/delete-jobs/{job}");
+    let read = || call(&node.api, "GET", &path, "");
+    let (status, job) = until_ok(Duration::from_secs(60), read).await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    job
+}
+
+/// Delete job `job` of `collection` once it is no longer pending, as read through `node`.
+async fn job_finished(node: &Node, collection: &str, job: &str) -> Value {
+    let start = Instant::now();
+    loop {
+        let state = job_state(node, collection, job).await;
+        if state["state"] != "pending" {
+            return state;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "{state}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The years below `year`: the filter of the Delete jobs below.
+fn years_below(year: u64) -> Value {
+    json!({ "range": { "field": "year", "lt": year } })
+}
+
+/// Waits until each of `nodes`' Replicas of each Shard of `c` holds Delete job `job` completed,
+/// and returns the count each Shard's Replicas agree on.
+fn completed_everywhere(nodes: &[Node], c: &Collection, job: &str) -> Vec<u64> {
+    use thoth_engine::manifest::DeleteJobState;
+    let id = u64::from_str_radix(job, 16).unwrap();
+    let state = |n: &Node, at: usize| {
+        let replica = replica_on(n, c.identity(at));
+        let shard = replica.shard().expect("a Replica holds its Shard");
+        let status = shard.pin().manifest().visibility.delete_job(id);
+        status.filter(|s| s.state == DeleteJobState::Completed)
+    };
+    (0..c.shards.len())
+        .map(|at| {
+            until(Duration::from_secs(60), "not completed everywhere", || {
+                nodes.iter().all(|n| state(n, at).is_some())
+            });
+            let counts: BTreeSet<Option<u64>> = nodes
+                .iter()
+                .map(|n| state(n, at).unwrap().resolved)
+                .collect();
+            assert_eq!(counts.len(), 1, "Shard {at}: {counts:?}");
+            counts.into_iter().next().unwrap().unwrap()
+        })
+        .collect()
+}
+
+/// Whether each of `nodes`' Replicas of `c`'s Shards holds `pk-{i}`, by its own Engine.
+fn held_everywhere(nodes: &[Node], c: &Collection, i: u64) -> Vec<bool> {
+    let pk = format!("pk-{i}");
+    let at = c.shard_of(pk.as_bytes());
+    (nodes.iter())
+        .map(|n| {
+            let shard = replica_on(n, c.identity(at)).shard().unwrap();
+            shard.get(pk.as_bytes()).unwrap().is_some()
+        })
+        .collect()
+}
+
+/// thoth-ng-5eyq.26.12: a Delete job on a replicated Collection, 2 Shards of 3 Data Replicas
+/// and a Search-only Replica each on 4 Nodes, deletes on every Replica the same documents, those
+/// matching and live at its cut: not one deleted by id before it, nor a Revision put after it;
+/// each Shard's Replicas count it alike. Its state and the list read alike through every Node,
+/// and a retry under its Op id names the same job and deletes nothing more.
+#[test]
+fn a_delete_job_on_a_replicated_collection_deletes_the_same_documents_on_every_replica() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| {
+            let mut config = node_config(d.path(), Duration::from_secs(30));
+            // A few chunks each Shard; resolved from the payloads at once.
+            config.engine.visibility.delete_chunk_keys = 4;
+            config.engine.visibility.index_wait = Duration::ZERO;
+            config
+        })
+        .collect();
+    let nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    let mut body = decl("jobs", 2, 3);
+    body["search_replicas"] = json!(4);
+    create(&nodes[0], &body);
+    let c = same(&nodes).collection(1, "jobs").unwrap().clone();
+    let job = runtime().block_on(async {
+        for i in 0..40 {
+            let (status, written) = put(&nodes[i as usize % 4], "jobs", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+        // Deleted before the job: not counted.
+        let (status, _) = call(&nodes[1].api, "DELETE", &path("jobs", "pk-5"), "").await;
+        assert_eq!(status, StatusCode::OK);
+        let job = submit_job(&nodes[3], "jobs", "job-a", &years_below(2030)).await;
+        assert_eq!(job, blake3::hash(b"job-a").to_hex()[..16]);
+        // Put again after its cut: kept, its Revision of before deleted and counted.
+        let (status, written) = put(&nodes[2], "jobs", 7, "").await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        let done = job_finished(&nodes[0], "jobs", &job).await;
+        assert_eq!(
+            (&done["state"], &done["resolved"]),
+            (&json!("completed"), &json!(29))
+        );
+        job
+    });
+    let counts = completed_everywhere(&nodes, &c, &job);
+    assert_eq!(counts.iter().sum::<u64>(), 29, "{counts:?}");
+    for i in 0..40 {
+        let kept = i == 7 || i >= 30;
+        let held = held_everywhere(&nodes, &c, i);
+        assert!(held.iter().all(|h| *h == kept), "pk-{i}: {held:?}");
+    }
+    runtime().block_on(async {
+        for node in &nodes {
+            let state = job_state(node, "jobs", &job).await;
+            assert_eq!(
+                (&state["state"], &state["resolved"]),
+                (&json!("completed"), &json!(29))
+            );
+            let path = format!("{COLLECTIONS}/jobs/delete-jobs");
+            let (status, list) = call(&node.api, "GET", &path, "").await;
+            assert_eq!(status, StatusCode::OK, "{list}");
+            let listed = list["jobs"].as_array().expect("a list");
+            assert_eq!(listed.len(), 1, "{list}");
+            assert_eq!(
+                (&listed[0]["job_id"], &listed[0]["resolved"]),
+                (&json!(job), &json!(29))
+            );
+            let (status, _) = get(node, "jobs", 8).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let (status, got) = get(node, "jobs", 7).await;
+            assert_eq!(
+                (status, &got["fields"]),
+                (StatusCode::OK, &doc(7)["fields"])
+            );
+        }
+        // A retry names the same job and deletes nothing more: pk-7, put again, stays.
+        assert_eq!(
+            submit_job(&nodes[1], "jobs", "job-a", &years_below(2030)).await,
+            job
+        );
+        let state = job_state(&nodes[2], "jobs", &job).await;
+        assert_eq!(
+            (&state["state"], &state["resolved"]),
+            (&json!("completed"), &json!(29))
+        );
+        // The same Op id with another filter: a conflict, on whichever Shard it reaches first.
+        let path = format!("{COLLECTIONS}/jobs/delete-jobs");
+        let other = json!({ "filter": years_below(2010) }).to_string();
+        let (status, conflict) =
+            call_with(&nodes[0].api, "POST", &path, &[("Op-Id", "job-a")], &other).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    });
+    assert_eq!(completed_everywhere(&nodes, &c, &job), counts);
+    assert!(held_everywhere(&nodes, &c, 7).iter().all(|h| *h));
+}
+
+/// The configuration of Nodes whose Delete jobs resolve one document a chunk, from the payloads
+/// at once, so a job of a few hundred documents runs long enough to fail over under it.
+fn one_key_chunks(dir: &Path) -> Config {
+    let mut config = node_config(dir, Duration::from_secs(30));
+    config.engine.visibility.delete_chunk_keys = 1;
+    config.engine.visibility.index_wait = Duration::ZERO;
+    config
+}
+
+/// thoth-ng-5eyq.26.12: the Primary Replica's Node killed in the middle of a Delete job, one
+/// document a chunk, the Primary Replica the others elect resumes the job from the chunks the
+/// group committed: it completes with each matching document counted once, the documents put
+/// after its cut kept, and a retry under its Op id has no other effect. The Node restarted holds
+/// the job completed alike.
+#[test]
+fn the_primary_replica_s_node_killed_in_the_middle_of_a_delete_job_the_next_resumes_it_once() {
+    const MATCHES: u64 = 120;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = dirs.iter().map(|d| one_key_chunks(d.path())).collect();
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("jobs", 1, 3));
+    let c = same(&nodes).collection(1, "jobs").unwrap().clone();
+    let identity = c.identity(0);
+    let p = led(&nodes, identity);
+    let (job, before) = runtime().block_on(async {
+        for i in 0..MATCHES + 20 {
+            let (status, written) = put(&nodes[i as usize % 3], "jobs", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+        let through = &nodes[(p + 1) % 3];
+        let job = submit_job(through, "jobs", "job-f", &years_below(2000 + MATCHES)).await;
+        // Put again after its cut: kept.
+        let (status, written) = put(through, "jobs", 3, "").await;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        // A few chunks in, the job well short of its end.
+        loop {
+            let state = job_state(&nodes[p], "jobs", &job).await;
+            assert_eq!(state["state"], "pending", "{state}");
+            if state["resolved"].as_u64().unwrap() >= 5 {
+                return (job, state);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    // The Primary Replica's Node stops, as a process killed.
+    assert_eq!(led(&nodes, identity), p, "handed over under the job");
+    let killed = nodes.remove(p);
+    network.stop(&killed.id().to_string());
+    for node in &nodes {
+        network.partition(&killed.id().to_string(), &node.id().to_string());
+    }
+    let stopped = std::thread::spawn(move || stop(killed));
+    runtime().block_on(async {
+        let done = job_finished(&nodes[0], "jobs", &job).await;
+        let resolved = done["resolved"].as_u64().unwrap();
+        assert_eq!(
+            (&done["state"], resolved),
+            (&json!("completed"), MATCHES),
+            "{before}"
+        );
+        // A retry names the same job and deletes nothing more.
+        let filter = years_below(2000 + MATCHES);
+        assert_eq!(submit_job(&nodes[1], "jobs", "job-f", &filter).await, job);
+        let state = job_state(&nodes[1], "jobs", &job).await;
+        assert_eq!(state["resolved"], json!(MATCHES), "{state}");
+    });
+    stopped.join().unwrap();
+    network.heal();
+    assert_eq!(completed_everywhere(&nodes, &c, &job), [MATCHES]);
+    let kept = |i: u64| i == 3 || i >= MATCHES;
+    for i in 0..MATCHES + 20 {
+        let held = held_everywhere(&nodes, &c, i);
+        assert!(held.iter().all(|h| *h == kept(i)), "pk-{i}: {held:?}");
+    }
+    // Restarted, the Node catches up: the job completed alike, the same documents deleted.
+    let restarted = up(Arc::new(RealFs), &configs[p], &network);
+    nodes.push(restarted);
+    assert_eq!(completed_everywhere(&nodes, &c, &job), [MATCHES]);
+    until(Duration::from_secs(60), "not caught up", || {
+        (0..MATCHES + 20).all(|i| held_everywhere(&nodes, &c, i).iter().all(|h| *h == kept(i)))
+    });
+}
+
+/// thoth-ng-5eyq.26.12: a Delete job's state read through its Primary Replica right after the
+/// role moves to another Replica reads no lower than the last read before, though that
+/// Replica's Visibility worker steps only every half second, far behind the job's chunks: the
+/// read waits for it to consume the job's records it applied. Read as the Replica's manifest
+/// stood, it would read a few chunks back.
+#[test]
+fn a_delete_job_s_state_read_after_its_primary_replica_moves_reads_no_lower_than_before() {
+    const MATCHES: u64 = 120;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter().enumerate())
+        .map(|(i, d)| {
+            let mut config = one_key_chunks(d.path());
+            if i > 0 {
+                config.engine.visibility.interval = Duration::from_millis(500);
+                config.engine.visibility.apply_interval = Duration::from_millis(500);
+            }
+            config
+        })
+        .collect();
+    let nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("jobs", 1, 3));
+    let identity = same(&nodes).collection(1, "jobs").unwrap().identity(0);
+    hand_to(&nodes, 0, identity);
+    runtime().block_on(async {
+        for i in 0..MATCHES {
+            let (status, written) = put(&nodes[i as usize % 3], "jobs", i, "").await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    });
+    let filter = years_below(2000 + MATCHES);
+    let job = runtime().block_on(submit_job(&nodes[0], "jobs", "job-m", &filter));
+    let resolved = |state: &Value| match state["state"].as_str() {
+        Some("completed") => u64::MAX,
+        _ => state["resolved"].as_u64().unwrap(),
+    };
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        hand_to(&nodes, 0, identity);
+        // Some chunks on, through Node 0, whose worker keeps up.
+        let before = runtime().block_on(async {
+            let from: u64 = seen.last().map_or(0, |(_, after)| *after);
+            loop {
+                let state = job_state(&nodes[0], "jobs", &job).await;
+                if resolved(&state) >= from.saturating_add(5) {
+                    return resolved(&state);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(before < MATCHES, "the job ended before the role moved");
+        hand_to(&nodes, 1, identity);
+        let after = resolved(&runtime().block_on(job_state(&nodes[1], "jobs", &job)));
+        seen.push((before, after));
+        assert!(after >= before, "read lower after the role moved: {seen:?}");
+    }
+    hand_to(&nodes, 0, identity);
+    let done = runtime().block_on(job_finished(&nodes[2], "jobs", &job));
+    assert_eq!(done["resolved"], json!(MATCHES), "{done}");
 }
 
 #[test]

@@ -2397,7 +2397,6 @@ fn search_only(
 /// What a Collection whose Shards run Replication groups refuses ([`Collection::refuses`]).
 pub const MOVE: &str = "a Move of one of its Shards";
 pub const RESET: &str = "a reset of one of its Shards";
-pub const DELETE_JOB: &str = "a Delete job by filter";
 
 /// What [`Level::HEARTBEAT`] adds, as its refusals name it.
 pub const HEARTBEAT: &str = "the Replication groups' heartbeat";
@@ -2407,16 +2406,16 @@ pub const REPLICATED: &str =
     "replicated Collections (`data_replicas` above 1, or `search_replicas` above it)";
 
 impl Collection {
-    /// Why this Collection refuses `what` ([`MOVE`], [`RESET`], [`DELETE_JOB`]), if it does: one
-    /// whose Shards run Replication groups serves only writes, gets, searches, alters, Moves and
-    /// Codebooks for now (alters since thoth-ng-5eyq.26.11, Moves since thoth-ng-5eyq.26.7).
+    /// Why this Collection refuses `what` ([`MOVE`], [`RESET`]), if it does: one whose Shards
+    /// run Replication groups serves only writes, gets, searches, alters, Moves, Delete jobs and
+    /// Codebooks for now (alters since thoth-ng-5eyq.26.11, Moves since thoth-ng-5eyq.26.7,
+    /// Delete jobs since thoth-ng-5eyq.26.12).
     ///
-    /// shortcut: a replicated Collection takes no reset or Delete job by filter
-    /// (thoth-ng-5eyq.26 owes them).
+    /// shortcut: a replicated Collection takes no reset (thoth-ng-5eyq.26 owes it).
     pub fn refuses(&self, what: &str) -> Option<String> {
         (self.data_replicas > 1 && what != MOVE).then(|| {
             format!(
-                "Collection `{}` has {} Data Replicas per Shard, each Shard a Replication group: {what} is refused for it, as only writes, gets, searches, alters and Moves are served for such a Collection yet",
+                "Collection `{}` has {} Data Replicas per Shard, each Shard a Replication group: {what} is refused for it, as only writes, gets, searches, alters, Moves and Delete jobs are served for such a Collection yet",
                 self.name, self.data_replicas
             )
         })

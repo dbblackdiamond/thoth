@@ -1,8 +1,12 @@
 //! Delete jobs (sections 6.6 and 9.4): one job per Shard, all under the same job id, derived
 //! from the Op id, each Shard's op sent to its Primary Replica on whichever Node holds it
-//! (clustering design section 6.4). A Shard's job state is read from its manifest, then from its
-//! Operation directory; the Collection's state is combined from its Shards', a Shard reset since
-//! the submit counted done ([`combine`]) and skipped by a retry ([`lost_at_reset`]).
+//! (clustering design section 6.4); a replicated Shard's to the Primary Replica its group
+//! elected, which proposes the job's command and each Batch that resolves it through the group's
+//! history, and reads its state once its Visibility generation caught up with a Read barrier
+//! (replication design section 9, "Background mutations"; INVARIANTS.md RS11). A Shard's job
+//! state is read from its manifest, then from its Operation directory; the Collection's state is
+//! combined from its Shards', a Shard reset since the submit counted done ([`combine`]) and
+//! skipped by a retry ([`lost_at_reset`]).
 use super::{client_op_id, lock, ApiError, Coordinator};
 use crate::catalog::{Catalog, Collection, ShardRange};
 use crate::filter::FilterIn;
@@ -149,9 +153,6 @@ impl Coordinator {
     ) -> Result<DeleteJob, ApiError> {
         let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let c = self.active(&catalog, tenant, collection)?;
-        if let Some(why) = c.refuses(crate::catalog::DELETE_JOB) {
-            return Err(ApiError::InvalidRequest(why));
-        }
         let filter = match filter {
             FilterIn::All(true) => Filter::And(vec![]),
             FilterIn::All(false) => {
@@ -225,9 +226,6 @@ impl Coordinator {
     ) -> Result<DeleteJob, ApiError> {
         let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let c = self.active(&catalog, tenant, collection)?;
-        if let Some(why) = c.refuses(crate::catalog::DELETE_JOB) {
-            return Err(ApiError::InvalidRequest(why));
-        }
         let not_found = || ApiError::NotFound(format!("no Delete job `{job_id}`"));
         let id = parse_job_id(job_id).ok_or_else(not_found)?;
         let shards = self.job_states(&catalog, c, id, start).await?;
@@ -267,9 +265,6 @@ impl Coordinator {
     ) -> Result<Vec<DeleteJob>, ApiError> {
         let (start, catalog) = (Instant::now(), self.catalog.snapshot());
         let c = self.active(&catalog, tenant, collection)?;
-        if let Some(why) = c.refuses(crate::catalog::DELETE_JOB) {
-            return Err(ApiError::InvalidRequest(why));
-        }
         // Each job, in the order first seen, with its state on each Shard and its encoded
         // filter if a Shard has it pending.
         let mut jobs = Vec::new();

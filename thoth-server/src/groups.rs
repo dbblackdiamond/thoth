@@ -57,7 +57,7 @@ use thoth_format::EntryId;
 use thoth_replication::freshness::{BootClock, ProbeId, Stale};
 use thoth_replication::group::{
     self, Budget, GetError, HandOverError, MembershipError, NodeId, Options, Published, Replica,
-    Types, WriteError,
+    Types, WriteError, Written,
 };
 use thoth_replication::snapshot::{self, Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
@@ -789,6 +789,9 @@ pub struct Groups {
     /// The Shards whose Replica here has a report of the definitions it holds Active in flight,
     /// and how long each waits after one failed ([`Self::report_indexes`]).
     reporting: Arc<Mutex<Reporting>>,
+    /// The Engine's configuration, which each Replica's Delete job resolver works under
+    /// ([`resolve_jobs`]), as the Shard's own Visibility worker does.
+    engine: EngineConfig,
 }
 
 /// At most this many reports of the definitions a Replica holds Active in flight on a Node, each
@@ -1389,6 +1392,7 @@ impl Groups {
             probing: Arc::default(),
             hints: Arc::default(),
             reporting: Arc::default(),
+            engine: config.clone(),
         }
     }
 
@@ -1646,6 +1650,7 @@ impl Groups {
             self.decision(),
             Arc::clone(&self.timed),
         );
+        let engine = self.engine.clone();
         // Not held before its gate: a stop overtaking the start lets it go at once.
         let shard = Arc::downgrade(&shard);
         let open = move |raft| async move {
@@ -1709,6 +1714,8 @@ impl Groups {
                             let raft = replica.raft().clone();
                             let held = Arc::downgrade(&replica);
                             tokio::spawn(keep_membership(raft, held, identity, kept));
+                            let held = Arc::downgrade(&replica);
+                            tokio::spawn(resolve_jobs(held, identity, engine));
                             // By a `Weak`: a Replica started again, or stopped while its stop was
                             // cut short, is let go of, and its watch then tells nothing.
                             if let Some(failures) = failures {
@@ -3308,6 +3315,186 @@ async fn keep_membership(
     }
 }
 
+/// How often a Replica's Delete job resolver looks for a job to resolve while it has none: in
+/// memory only, whether the Replica leads and its Shard's committed manifest lists a pending
+/// job ([`resolve_jobs`]).
+const JOBS_IDLE: Duration = Duration::from_secs(1);
+
+/// A Primary Replica's progress through its Shard's Delete jobs in one Primary term
+/// ([`resolve_jobs`]; INVARIANTS.md RS11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Session {
+    /// The Primary term it resolves in.
+    term: u64,
+    /// The Seq this Replica's Engine applied through once it applied every entry its log held
+    /// as the session began (`Replica::settle`): no proposal of the term made before the
+    /// session, one whose answer was lost among them, commits past it.
+    from: u64,
+    /// The last Seq of the session's last Batch committed, 0 before one.
+    last: u64,
+}
+
+impl Session {
+    /// The Seq the Visibility generation has consumed before the session's next Batch is
+    /// computed, so that it is computed from every job record committed before it: those of the
+    /// session's last Batch and of every proposal before the session.
+    fn consumed(&self) -> u64 {
+        self.from.max(self.last)
+    }
+
+    /// The session after its Batch's `outcome`: on past the Batch once committed, deduplicated
+    /// or not; on as it was when nothing was proposed; ended otherwise, as a Batch whose outcome
+    /// is unknown may still commit past where it would read on, and a refused one took another's
+    /// place: the next session begins from this Replica's log.
+    fn after(self, outcome: &Result<Written, WriteError>) -> Option<Session> {
+        match outcome {
+            Ok(written) => Some(Session {
+                last: written.appended.ack.last_seq,
+                ..self
+            }),
+            Err(
+                WriteError::Backpressure | WriteError::Refused(_) | WriteError::TooLarge { .. },
+            ) => Some(self),
+            Err(
+                WriteError::OpIdConflict { .. }
+                | WriteError::NotPrimaryReplica { .. }
+                | WriteError::Unknown { .. }
+                | WriteError::Stopped(_),
+            ) => None,
+        }
+    }
+}
+
+/// Node's Replica `replica` of Shard `identity` resolves the Shard's Delete jobs while it is
+/// its Primary Replica (replication design section 9, "Background mutations"; INVARIANTS.md
+/// RS11): it computes from its Engine's Shard each Batch a Shard without a group appends itself,
+/// a chunk of the DocKeys a job resolved at its cut, the job's completion or its abort
+/// (`VisibilityWorker::next_job_batch`), and proposes it to the group under its name, so every
+/// Replica applies it alike and a later Primary Replica resumes from the progress the group
+/// committed. Each Primary term begins a [`Session`] once this Replica applied its own log
+/// (`Replica::settle`); a Batch is computed only once the Visibility generation consumed all the
+/// session proposed or found, so from every chunk committed before it, and the same Batch
+/// proposed again, by a retry or a later Primary Replica, is deduplicated by its name, while one
+/// of other content is refused and writes nothing. Idle, it reads memory only, every
+/// [`JOBS_IDLE`]: the Replica's metrics and, leading, the Shard's committed manifest. Ends once
+/// the Replica is let go of.
+async fn resolve_jobs(replica: Weak<Replica>, identity: ShardIdentity, config: EngineConfig) {
+    let busy = config.visibility.interval.max(Duration::from_millis(10));
+    let (mut session, mut worker) = (None, None);
+    let mut backoff = Backoff::default();
+    loop {
+        let turn = {
+            let Some(r) = replica.upgrade() else {
+                return;
+            };
+            resolve_next(&r, &config, busy, &mut session, &mut worker).await
+        };
+        let pause = match turn {
+            Ok(pause) => {
+                backoff = Backoff::default();
+                pause
+            }
+            Err(why) => {
+                (session, worker) = (None, None);
+                if backoff.failed() {
+                    tracing::warn!(shard = %identity.label(), why, "a Delete job's next Batch was not proposed: tried again later");
+                }
+                backoff.wait()
+            }
+        };
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// One turn of [`resolve_jobs`]: how long until the next, or why it failed.
+async fn resolve_next(
+    r: &Arc<Replica>,
+    config: &EngineConfig,
+    busy: Duration,
+    session: &mut Option<Session>,
+    worker: &mut Option<(Arc<Shard>, thoth_engine::visibility::VisibilityWorker)>,
+) -> Result<Duration, String> {
+    use thoth_engine::visibility::{self, VisibilityError, VisibilityWorker};
+    let (id, term) = {
+        let metrics = r.raft().metrics();
+        let m = metrics.borrow_watched();
+        (
+            m.id,
+            (m.current_leader == Some(m.id)).then_some(m.current_term),
+        )
+    };
+    let shard = term.and_then(|_| r.shard());
+    let (Some(term), Some(shard)) = (term, shard.filter(|s| visibility::delete_jobs_pending(s)))
+    else {
+        (*session, *worker) = (None, None);
+        return Ok(JOBS_IDLE);
+    };
+    let s = match session.filter(|s| s.term == term) {
+        Some(s) => s,
+        // Not settled within its wait, or no longer leading: looked at again.
+        None => match r.settle(GET_WITHIN).await {
+            Ok((term, from)) => *session.insert(Session {
+                term,
+                from,
+                last: 0,
+            }),
+            Err(_) => {
+                *session = None;
+                return Ok(busy);
+            }
+        },
+    };
+    if worker
+        .as_ref()
+        .is_none_or(|(held, _)| !Arc::ptr_eq(held, &shard))
+    {
+        let (opened, config) = (Arc::clone(&shard), config.clone());
+        let opened =
+            tokio::task::spawn_blocking(move || VisibilityWorker::for_jobs(&opened, config));
+        let opened = opened.await.map_err(|e| e.to_string())?;
+        *worker = Some((Arc::clone(&shard), opened.map_err(|e| e.to_string())?));
+    }
+    let (held, mut w) = worker.take().expect("set above");
+    let (consumed, of) = (s.consumed(), Arc::clone(r));
+    let computed = tokio::task::spawn_blocking(move || {
+        // Deposed, or its Shard another Replica generation's: stops at once.
+        let stopped = || {
+            let m = of.raft().metrics();
+            let led = (m.borrow_watched().current_leader == Some(id))
+                && m.borrow_watched().current_term == term;
+            !led || !of.shard().is_some_and(|s| Arc::ptr_eq(&s, &held))
+        };
+        let batch = w.next_job_batch(&held, consumed, &stopped);
+        (held, w, batch)
+    });
+    let (held, w, batch) = computed.await.map_err(|e| e.to_string())?;
+    let batch = match batch {
+        Ok(batch) => batch,
+        Err(VisibilityError::Interrupted) => return Ok(busy),
+        Err(e) => return Err(e.to_string()),
+    };
+    *worker = Some((held, w));
+    let Some((name, records)) = batch else {
+        return Ok(busy);
+    };
+    let outcome = r.write_engine(&name, records).await;
+    *session = s.after(&outcome);
+    match outcome {
+        Ok(_) => Ok(Duration::ZERO),
+        // shortcut: past the group's budget, a job's Batch is refused at once and tried again
+        // a Visibility interval on, so ingest that keeps the budget full holds the job back;
+        // queue it for the budget once a Node's groups share the Engine's (thoth-ng-5eyq.26.4).
+        Err(WriteError::Backpressure) => Ok(busy),
+        // Its next session decides.
+        Err(
+            WriteError::NotPrimaryReplica { .. }
+            | WriteError::Unknown { .. }
+            | WriteError::OpIdConflict { .. },
+        ) => Ok(busy),
+        Err(e) => Err(format!("{name}: {e}")),
+    }
+}
+
 /// Whether `replica`, Node `here`'s Replica of Shard `identity`, is its Primary Replica, as its
 /// leader lease says, never as openraft's metrics do (thoth-ng-5eyq.28): a lease run out is
 /// confirmed by a majority within [`LEADING_WAIT`]. Refused otherwise, naming the Primary
@@ -3437,7 +3624,7 @@ pub(crate) fn write_error(
         WriteError::Refused(e) => crate::shard_ops::append_error(e),
         WriteError::OpIdConflict { .. } => ApiError::OpIdConflict,
         // shortcut: refused at once, where `main` waits the ingest wait for its budget; wait as
-        // it does once a Node's groups share the Engine's budget (thoth-ng-5eyq.15).
+        // it does once a Node's groups share the Engine's budget (thoth-ng-5eyq.26.4).
         WriteError::Backpressure => ApiError::Backpressure {
             retry_after_secs: 1,
         },
@@ -3447,6 +3634,35 @@ pub(crate) fn write_error(
         }
         WriteError::Stopped(why) => stopped(replica, identity, why),
     }
+}
+
+/// What a read of a replicated Shard's Delete jobs (a job's state, the list, the pending ones)
+/// through `replica`, Node `here`'s Replica of Shard `identity`, waits for before it reads the
+/// hosted Shard's manifest (INVARIANTS.md RS11): a Read barrier, as a get's, so it answers as
+/// the Primary Replica, then, for [`GET_WITHIN`] in all, its Visibility generation consumed
+/// every Delete job record applied by then, which the manifest's job states come from
+/// (`Shard::job_records_applied_through`), so not the writes after the last of them. So a job's
+/// state reads no lower than one any Primary Replica answered before, unless this Replica's
+/// Visibility worker is stalled, when it reads as it stands. Refused as a get is.
+pub(crate) async fn jobs_read(
+    replica: &Replica,
+    here: (ShardIdentity, Uuid),
+) -> Result<(), ApiError> {
+    const POLL: Duration = Duration::from_millis(10);
+    let deadline = tokio::time::Instant::now() + GET_WITHIN;
+    let barrier = replica.read_barrier(GET_WITHIN).await;
+    barrier.map_err(|e| get_error(replica, here, e))?;
+    // None: not hosted, which the read refuses next ([`hosted`]).
+    let Some(shard) = replica.shard() else {
+        return Ok(());
+    };
+    let applied = shard.applied().map_or(0, |a| a.seq);
+    let through = applied.min(shard.job_records_applied_through());
+    let consumed = || shard.pin().manifest().derived_checkpoints.visibility_seq;
+    while consumed() < through && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
+    }
+    Ok(())
 }
 
 /// A get's refusal by `replica`, Node `here`'s Replica of Shard `identity`, as the routing Node
@@ -3470,6 +3686,67 @@ pub(crate) fn get_error(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// A Delete job's resolver goes on past each Batch committed, holds where nothing was
+    /// proposed, and begins again from its Replica's log after an outcome it does not know or
+    /// that took another's place, so a Batch whose answer was lost never commits past where it
+    /// reads on (INVARIANTS.md RS11).
+    #[test]
+    fn a_job_resolver_s_session_goes_on_past_what_committed_and_ends_at_what_it_does_not_know() {
+        let s = Session {
+            term: 3,
+            from: 40,
+            last: 0,
+        };
+        assert_eq!(s.consumed(), 40);
+        let written = |last_seq| {
+            Ok(Written {
+                appended: thoth_engine::log::Appended {
+                    ack: thoth_engine::log::Ack {
+                        first_seq: last_seq,
+                        last_seq,
+                    },
+                    deduped: false,
+                },
+                entry: EntryId {
+                    primary_term: 3,
+                    index: 9,
+                },
+                wal_commit: Duration::ZERO,
+                canonical_commit: Duration::ZERO,
+            })
+        };
+        let on = s.after(&written(57)).expect("goes on");
+        assert_eq!((on.term, on.last, on.consumed()), (3, 57, 57));
+        // Deduplicated against a Batch an earlier Primary term committed, before the session.
+        assert_eq!(on.after(&written(12)).map(|s| s.consumed()), Some(40));
+        let nothing_proposed = [
+            WriteError::Backpressure,
+            WriteError::Refused(thoth_engine::log::AppendError::EmptyOpId),
+            WriteError::TooLarge {
+                bytes: 9,
+                budget: 1,
+            },
+        ];
+        for e in nothing_proposed {
+            assert_eq!(on.after(&Err(e)), Some(on));
+        }
+        let unknown_or_refused = [
+            WriteError::Unknown { leader: None },
+            WriteError::NotPrimaryReplica { leader: Some(2) },
+            WriteError::OpIdConflict {
+                entry: EntryId {
+                    primary_term: 3,
+                    index: 10,
+                },
+            },
+            WriteError::Stopped("shut down".into()),
+        ];
+        for e in unknown_or_refused {
+            let why = e.to_string();
+            assert_eq!(on.after(&Err(e)), None, "{why}");
+        }
+    }
 
     /// `server.replication_heartbeat` at its default, 1 s, builds `group::config` as it is, and
     /// the step-down margin stays 12 s; at 5 s, the election timeout, the margin and the lease

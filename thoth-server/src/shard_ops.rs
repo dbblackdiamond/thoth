@@ -332,6 +332,19 @@ pub async fn submit_delete_job(
     })
 }
 
+/// Delete job `job_id`'s command, by name and records, for a replicated Shard's Primary Replica
+/// to propose to its group (`Replica::write_engine`), its filter checked as
+/// [`submit_delete_job`] checks it.
+pub fn delete_job_batch(
+    config: &EngineConfig,
+    job_id: u64,
+    filter: &Filter,
+) -> Result<(String, Vec<RecordBody>), ApiError> {
+    // The coordinator checks the filter against the same limits first.
+    visibility::delete_job_batch(config, job_id, filter)
+        .map_err(|e| ApiError::Internal(e.to_string()))
+}
+
 /// Delete job `job_id`'s state on the Shard, `None` if the Shard does not know it. A job whose
 /// command the visibility worker has not consumed is pending, with nothing deleted yet. Reads
 /// the Operation directory: blocking.

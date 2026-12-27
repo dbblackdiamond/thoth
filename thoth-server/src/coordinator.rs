@@ -57,7 +57,7 @@ pub use alter::CollectionAlter;
 pub use delete_jobs::{DeleteJob, DeleteJobIn};
 pub use reset::Reset;
 use route::To;
-pub(crate) use route::{fenced, holds_in_sync, holds_primary, locate, not_for_replicated};
+pub(crate) use route::{fenced, holds_in_sync, holds_primary, locate};
 pub use search::{SearchRequest, SearchResults};
 
 /// 1 for a Shard that is open and hosted, 0 for one that is not.

@@ -45,10 +45,11 @@ pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
 }
 
 /// The refusal of an op served by the Primary Replica the Catalog names, for the replicated
-/// Shard `identity`, whose Catalog names none: its writes and gets go through its Replication
-/// group ([`Coordinator::on_group`]), a Codebook's go to its Data Replicas
-/// (`coordinator::codebooks`), and its other such ops (a Delete job's) are not served for a
-/// replicated Collection yet.
+/// Shard `identity`, whose Catalog names none: a backstop. Its writes, gets and Delete jobs' ops
+/// go through its Replication group ([`Coordinator::on_group`]; a Delete job's since
+/// thoth-ng-5eyq.26.12), a Codebook's go to its Data Replicas (`coordinator::codebooks`), a
+/// Move of it is a change of its group's Membership (`coordinator::moves`, thoth-ng-5eyq.26.7),
+/// and a reset of it is refused before it routes (`Collection::refuses`): no op reaches this.
 pub(crate) fn not_for_replicated(identity: ShardIdentity) -> ApiError {
     ApiError::InvalidRequest(format!(
         "Shard {} is replicated: its Primary Replica is its Replication group's, which the Catalog does not name, and this op is not served for a replicated Collection yet",
@@ -302,8 +303,10 @@ impl Coordinator {
 
     /// The answer to the op `request` makes for Shard `at` of `c` under the Primary term
     /// `catalog` gives, from the Node `catalog` places its Primary Replica on, sent again on a
-    /// stale route ([`Coordinator::served`]), for a request begun at `start`. A Delete job's ops
-    /// go this way (clustering design section 6.4).
+    /// stale route ([`Coordinator::served`]), for a request begun at `start`; a replicated
+    /// Shard's, under none, from the Primary Replica its group elected
+    /// ([`Coordinator::on_group`]). A Delete job's ops go this way (clustering design section
+    /// 6.4; replication design section 9, "Background mutations").
     pub(crate) async fn on_primary(
         &self,
         catalog: &Catalog,
@@ -312,6 +315,9 @@ impl Coordinator {
         start: Instant,
         request: impl FnOnce(ShardIdentity, u64) -> ShardRequest,
     ) -> Result<ShardResponse, ApiError> {
+        if c.shards[at].replicated() {
+            return (self.on_group(catalog, (c, at), request(c.identity(at), 0), start)).await;
+        }
         let (to, primary_term) = self.primary(catalog, c, at)?;
         let request = request(c.identity(at), primary_term);
         self.served((c, at), to, request, start).await

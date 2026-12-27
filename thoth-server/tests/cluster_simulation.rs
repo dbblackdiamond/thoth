@@ -72,6 +72,14 @@
 //! drop and at the end, every Replica's view shows the revisions the writes left live, no
 //! other, and its own text and vector indexes find them as their puts' fields say
 //! ([`read_alike`]).
+//!
+//! **What a Delete job does** (thoth-ng-5eyq.26.12). A third Collection, [`JOBS`], replicated
+//! like the others but never dropped, takes a Delete job a round from its own client
+//! ([`Sim::jobs`]), its chunks two DocKeys each so the faults land in the middle of a job: each
+//! job must complete within [`JOB_WITHIN`] of its submit counting each of its matches once, a
+//! submit sent again must name the same job, and a get must read the document put again after
+//! the job's cut and no other match. At the end, every Replica of its Shards holds each job seen
+//! completed, completed and counted alike, and the documents it left, no other ([`check_jobs`]).
 mod common;
 
 use axum::http::StatusCode;
@@ -107,6 +115,15 @@ const SHARD_COUNT: usize = NAMES.len() * SHARDS;
 /// Each Collection's keys `k0` to `k7`: few, so writes to one key race.
 const KEYS: u64 = 8;
 const CLIENTS: usize = 5;
+/// The Collection of the Delete job client ([`Sim::jobs`]), of [`SHARDS`] Shards of three Data
+/// Replicas and a Search-only Replica: no other client writes to it and no step names its
+/// Shards, so what its jobs delete leaves the other judges alone.
+const JOBS: &str = "gamma";
+/// The documents each round's Delete job matches, two a chunk ([`node_config`]).
+const JOB_MATCHES: u64 = 12;
+/// How long a Delete job client's call may go unanswered as it asks, through one Node after
+/// another, and its job stay pending from its submit, faults and all.
+const JOB_WITHIN: Duration = Duration::from_secs(120);
 const CLUSTER_KEY: &str = "cluster-key-for-tests";
 /// Each Node's request deadline.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -807,9 +824,14 @@ fn delay_probes(network: &InMemoryNetwork, addr: &str, delay: Arc<AtomicU64>) {
 fn node_config(dir: &Path) -> Config {
     let mut config = config(dir);
     config.server.request_deadline = DEADLINE;
-    config.server.max_collections_per_tenant = 3;
+    // The two the clients write to, [`JOBS`], and one dropped while created again.
+    config.server.max_collections_per_tenant = 4;
     config.engine.log.seal_age = ms(100);
     config.engine.log.maintenance_interval = ms(50);
+    // A Delete job of a few chunks, so a fault lands in the middle of one; its unindexed tail
+    // read from the payloads soon.
+    config.engine.visibility.delete_chunk_keys = 2;
+    config.engine.visibility.index_wait = ms(2_000);
     config.engine.compaction.interval = ms(500);
     config.engine.compaction.small_pack_count_trigger = 4;
     config.engine.compaction.dead_fraction_trigger = 0.3;
@@ -1180,6 +1202,14 @@ struct PairCut {
     until: Option<Duration>,
 }
 
+/// A round of the Delete job client whose job it saw completed ([`Sim::jobs`]): checked again on
+/// every Replica at the end ([`check_jobs`]).
+#[derive(Debug, Clone)]
+struct JobRound {
+    round: u64,
+    job: String,
+}
+
 /// A Collection's incarnation the clients write to.
 struct Held {
     epoch: u32,
@@ -1289,6 +1319,8 @@ struct Sim {
     /// A bound was passed that the run cannot go on from.
     aborted: AtomicBool,
     probes: Mutex<Vec<JoinHandle<()>>>,
+    /// The Delete job client's rounds whose job completed ([`Sim::jobs`]).
+    rounds: Mutex<Vec<JobRound>>,
 }
 
 impl Sim {
@@ -1905,6 +1937,181 @@ impl Sim {
                 self.violation(format!("client {me}'s turn {n} panicked: {why}"));
             }
             std::thread::sleep(ms(think));
+        }
+    }
+
+    // --- the Delete job client -----------------------------------------------------------------
+
+    /// thoth-ng-5eyq.26.12: Delete jobs on [`JOBS`], round after round until the run stops, its
+    /// draws stream 4000's. A round puts [`JOB_MATCHES`] documents of the round's year and one of
+    /// another, submits a job of the round's year, puts its first document again after the
+    /// job's cut, and waits for the job, each call sent through a Node drawn and again through
+    /// another until answered ([`Self::job_call`]). Then the job must have completed within
+    /// [`JOB_WITHIN`] of its submit, counting each match once; a retry under its Op id names the
+    /// same job and counts as many; and a get reads the document put after the cut and the
+    /// other year's, and no other. The round's last call ends once the run stops, so a job may
+    /// be pending as the steps end; one seen completed is checked on every Replica at the end
+    /// ([`check_jobs`]).
+    fn jobs(self: &Arc<Self>) {
+        let mut rng = Rng::new(stream(self.seed, 4_000));
+        let rt = client_runtime();
+        let mut round = 0;
+        while !self.stop.load(Ordering::SeqCst) && !self.aborted() {
+            round += 1;
+            let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.job_round(&rt, &mut rng, round)
+            }));
+            if let Err(panic) = turn {
+                let why = panicked(panic);
+                self.violation(format!(
+                    "the Delete job client's round {round} panicked: {why}"
+                ));
+            }
+        }
+    }
+
+    /// One round of [`Self::jobs`].
+    fn job_round(&self, rt: &tokio::runtime::Runtime, rng: &mut Rng, round: u64) {
+        let (year, other) = (3_000 + round, 9_000 + round);
+        let docs = format!("{COLLECTIONS}/{JOBS}/documents");
+        let jobs = format!("{COLLECTIONS}/{JOBS}/delete-jobs");
+        let put = |rng: &mut Rng, key: &str, year: u64, op: &str| {
+            let body = json!({ "fields": { "title": format!("deleted {key}"), "year": year } });
+            let (path, body) = (format!("{docs}/{key}"), body.to_string());
+            let request = ("PUT", path.as_str(), &[("Op-Id", op)][..], body.as_str());
+            self.job_call(rt, rng, request, &[StatusCode::OK]).is_some()
+        };
+        for i in 0..JOB_MATCHES {
+            let key = format!("r{round}-m{i}");
+            if !put(rng, &key, year, &format!("{key}-put")) {
+                return;
+            }
+        }
+        if !put(
+            rng,
+            &format!("r{round}-o"),
+            other,
+            &format!("r{round}-o-put"),
+        ) {
+            return;
+        }
+        self.count("delete job round", false);
+        let submitted = Instant::now();
+        let filter = json!({ "filter": { "eq": { "field": "year", "value": year } } }).to_string();
+        let op = format!("job-{round}");
+        let submit = (
+            "POST",
+            jobs.as_str(),
+            &[("Op-Id", op.as_str())][..],
+            filter.as_str(),
+        );
+        let Some((_, job)) = self.job_call(rt, rng, submit, &[StatusCode::ACCEPTED]) else {
+            return;
+        };
+        let job = job["job_id"].as_str().unwrap_or_default().to_owned();
+        let state_path = format!("{jobs}/{job}");
+        // Past its cut: kept.
+        let again = format!("r{round}-m0");
+        if !put(rng, &again, year, &format!("{again}-again")) {
+            return;
+        }
+        let state = loop {
+            let read = ("GET", state_path.as_str(), &[][..], "");
+            let Some((_, state)) = self.job_call(rt, rng, read, &[StatusCode::OK]) else {
+                return;
+            };
+            if state["state"] != "pending" {
+                break state;
+            }
+            if submitted.elapsed() > JOB_WITHIN {
+                let at = self.at().as_secs_f64();
+                self.violation(format!("{JOBS}'s Delete job {job} of round {round} still pending {JOB_WITHIN:?} after its submit, at {at:.3}s: {state}"));
+                return;
+            }
+            std::thread::sleep(ms(100));
+        };
+        let took = submitted.elapsed();
+        let counted = |state: &Value| (state["state"].clone(), state["resolved"].as_u64());
+        if counted(&state) != (json!("completed"), Some(JOB_MATCHES)) {
+            self.violation(format!("{JOBS}'s Delete job {job} of round {round} ended {state}, not completed counting {JOB_MATCHES}"));
+        }
+        self.line(format!(
+            "{JOBS}: Delete job {job} of round {round} ended within {took:?}: {state}"
+        ));
+        self.count("delete job round", true);
+        let Some((_, retried)) = self.job_call(rt, rng, submit, &[StatusCode::ACCEPTED]) else {
+            return;
+        };
+        if retried["job_id"] != json!(job) {
+            self.violation(format!(
+                "{JOBS}'s Delete job {job} of round {round}, submitted again, names {retried}"
+            ));
+        }
+        let read = ("GET", state_path.as_str(), &[][..], "");
+        let Some((_, state)) = self.job_call(rt, rng, read, &[StatusCode::OK]) else {
+            return;
+        };
+        if counted(&state) != (json!("completed"), Some(JOB_MATCHES)) {
+            self.violation(format!(
+                "{JOBS}'s Delete job {job} of round {round}, submitted again, reads {state}"
+            ));
+        }
+        let keys = (0..JOB_MATCHES).map(|i| (format!("r{round}-m{i}"), i == 0));
+        for (key, kept) in keys.chain([(format!("r{round}-o"), true)]) {
+            let path = format!("{docs}/{key}");
+            let ok = [StatusCode::OK, StatusCode::NOT_FOUND];
+            let Some((status, got)) = self.job_call(rt, rng, ("GET", &path, &[], ""), &ok) else {
+                return;
+            };
+            if (status == StatusCode::OK) != kept {
+                self.violation(format!("{JOBS}'s Delete job {job} of round {round} completed: a get of {key} answers {status}: {got}"));
+            }
+        }
+        lock(&self.rounds).push(JobRound { round, job });
+    }
+
+    /// `request` through a Node drawn from `rng`, then through another after each failure (a
+    /// Node down, an answer 503, 504 or 429), until answered one of `ok`: the answer. `None` if
+    /// answered otherwise or not within [`JOB_WITHIN`], each a violation, or once the run
+    /// aborts.
+    fn job_call(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        rng: &mut Rng,
+        (method, path, headers, body): (&str, &str, &[(&str, &str)], &str),
+        ok: &[StatusCode],
+    ) -> Option<(StatusCode, Value)> {
+        let began = Instant::now();
+        loop {
+            if self.aborted() {
+                return None;
+            }
+            if began.elapsed() > JOB_WITHIN {
+                self.violation(format!(
+                    "{method} {path} was not answered {ok:?} within {JOB_WITHIN:?}"
+                ));
+                return None;
+            }
+            let drawn = rng.below(self.nodes as u64) as usize;
+            if let Some(node) = self.up_from(drawn, None) {
+                match self.call(rt, node, (method, path, headers, body)) {
+                    Ok((status, answer)) if ok.contains(&status) => return Some((status, answer)),
+                    Ok((
+                        StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                        | StatusCode::TOO_MANY_REQUESTS,
+                        _,
+                    ))
+                    | Err(_) => {}
+                    Ok((status, answer)) => {
+                        self.violation(format!(
+                            "{method} {path} through n{node} answered {status}: {answer}"
+                        ));
+                        return None;
+                    }
+                }
+            }
+            std::thread::sleep(ms(100));
         }
     }
 
@@ -4059,6 +4266,17 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
             in_flight: 0,
         });
     }
+    let began = Instant::now();
+    loop {
+        let mut body = decl(JOBS);
+        body["fields"].as_object_mut().unwrap().remove("embedding");
+        let created = runtime().block_on(call(&ups[0].api, "POST", COLLECTIONS, &body.to_string()));
+        match created {
+            (StatusCode::CREATED, _) => break,
+            (StatusCode::SERVICE_UNAVAILABLE, _) if began.elapsed() < CATALOG_WITHIN => {}
+            other => panic!("{JOBS} is not created: {other:?}"),
+        }
+    }
     let slots = (ups.into_iter().zip(delays))
         .map(|(up, probe_delay)| Slot {
             addr: up.coordinator.node_id().to_string(),
@@ -4099,11 +4317,24 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
         done: AtomicBool::new(false),
         aborted: AtomicBool::new(false),
         probes: Mutex::default(),
+        rounds: Mutex::default(),
     });
     for (coll, held) in lock(&sim.held).iter().enumerate() {
         sim.named(coll, held.epoch, &held.collection);
     }
+    let jobs = jobs_collection(&sim).expect("created above");
+    for at in 0..SHARDS {
+        let label = format!("{JOBS} Shard {}", at + 1);
+        lock(&sim.names).insert(jobs.identity(at), label);
+    }
     sim
+}
+
+/// [`JOBS`] as the Catalog of the first Node up holds it.
+fn jobs_collection(sim: &Sim) -> Option<Collection> {
+    let n = sim.up_from(0, None)?;
+    let catalog = sim.slots[n].coordinator()?.0.catalog();
+    catalog.collection(1, JOBS).cloned()
 }
 
 /// Runs `plan` on `sim`: each step at its time, a network step undone at its hold's end; the
@@ -4288,6 +4519,10 @@ fn run_seed(seed: u64, steps: usize, nodes: usize, running: &Mutex<Option<Arc<Si
             std::thread::spawn(move || s.client(me))
         })
         .collect();
+    let jobs = {
+        let s = Arc::clone(&sim);
+        std::thread::spawn(move || s.jobs())
+    };
     let workers = execute(&sim, &plan);
     for worker in workers {
         let bound = PROBE_WITHIN + OPEN_WITHIN + CATALOG_WITHIN * 3 + SETTLE_WITHIN;
@@ -4301,6 +4536,10 @@ fn run_seed(seed: u64, steps: usize, nodes: usize, running: &Mutex<Option<Arc<Si
         if let Err(why) = join_within(client, ANSWER_WITHIN * 2 + Duration::from_secs(10)) {
             sim.fatal(format!("client {me}'s last turn {why}"));
         }
+    }
+    // Its round's last call each sent until answered, its job waited for.
+    if let Err(why) = join_within(jobs, JOB_WITHIN * 4 + ANSWER_WITHIN) {
+        sim.fatal(format!("the Delete job client's last round {why}"));
     }
     let probes = std::mem::take(&mut *lock(&sim.probes));
     for probe in probes {
@@ -4346,6 +4585,7 @@ fn finish(sim: &Arc<Sim>) {
     }
     sim.line("resolved: each Shard's Replicas checked");
     check_replicas(sim);
+    check_jobs(sim);
     check_gets(sim);
     check_searches(sim);
     check_answered(sim);
@@ -4427,6 +4667,103 @@ fn check_replicas(sim: &Arc<Sim>) {
     for (coll, epoch, collection) in held {
         compare_incarnation(sim, coll, epoch, &collection);
     }
+}
+
+/// thoth-ng-5eyq.26.12: each Delete job the job client saw completed ([`Sim::jobs`]) holds
+/// completed on every Replica of [`JOBS`], once its Shards' Replicas settle, each Shard's alike
+/// and its matches counted once over its Shards; and every Replica holds of the job's round the
+/// document put again after its cut and the other year's, and no other.
+fn check_jobs(sim: &Arc<Sim>) {
+    use thoth_engine::manifest::DeleteJobState;
+    let Some(c) = jobs_collection(sim) else {
+        return sim.violation(format!("no Node up holds {JOBS}"));
+    };
+    let rounds = lock(&sim.rounds).clone();
+    sim.line(format!(
+        "{JOBS}: {} Delete job rounds completed",
+        rounds.len()
+    ));
+    for at in 0..SHARDS {
+        let identity = c.identity(at);
+        let placed = c.shards[at].replicas().len();
+        let state = |r: &Replica, id: u64| {
+            let shard = r.shard()?;
+            let status = shard.pin().manifest().visibility.delete_job(id)?;
+            (status.state == DeleteJobState::Completed).then_some(status.resolved)
+        };
+        let began = Instant::now();
+        let settled = loop {
+            let rs = replicas_of(sim, identity);
+            let applied: BTreeSet<_> = (rs.iter())
+                .map(|(_, r)| r.raft().metrics().borrow_watched().last_applied)
+                .collect();
+            // Each round's job completed in each Replica's manifest: its Visibility generation
+            // consumed the job's records.
+            let consumed = (rs.iter()).all(|(_, r)| {
+                let id = |j: &JobRound| u64::from_str_radix(&j.job, 16).unwrap_or_default();
+                rounds.iter().all(|j| state(r, id(j)).is_some())
+            });
+            if rs.len() == placed && applied.len() == 1 && consumed {
+                break rs;
+            }
+            if began.elapsed() > SETTLE_WITHIN || sim.aborted() {
+                let nodes: Vec<usize> = rs.iter().map(|(n, _)| *n).collect();
+                return sim.violation(format!("{JOBS} Shard {}'s Replicas, on {nodes:?} of {placed}, do not settle with each Delete job completed within {SETTLE_WITHIN:?}: applied {applied:?}", at + 1));
+            }
+            std::thread::sleep(ms(50));
+        };
+        for j in &rounds {
+            let id = u64::from_str_radix(&j.job, 16).unwrap_or_default();
+            let counts: BTreeSet<Option<u64>> = (settled.iter())
+                .map(|(_, r)| state(r, id).flatten())
+                .collect();
+            if counts.len() != 1 {
+                sim.violation(format!(
+                    "{JOBS} Shard {}'s Replicas count Delete job {} of round {} unlike: {counts:?}",
+                    at + 1,
+                    j.job,
+                    j.round
+                ));
+            }
+        }
+    }
+    for j in &rounds {
+        let id = u64::from_str_radix(&j.job, 16).unwrap_or_default();
+        let mut counted = 0;
+        for at in 0..SHARDS {
+            let r = replicas_of(sim, c.identity(at)).into_iter().next();
+            let shard = r.and_then(|(_, r)| r.shard());
+            let status = shard.and_then(|s| s.pin().manifest().visibility.delete_job(id));
+            counted += status.and_then(|s| s.resolved).unwrap_or_default();
+        }
+        if counted != JOB_MATCHES {
+            sim.violation(format!("{JOBS}'s Delete job {} of round {} counts {counted} over its Shards, not {JOB_MATCHES}", j.job, j.round));
+        }
+        let keys = (0..JOB_MATCHES).map(|i| (format!("r{}-m{i}", j.round), i == 0));
+        for (key, kept) in keys.chain([(format!("r{}-o", j.round), true)]) {
+            let identity = c.identity(c.shard_of(key.as_bytes()));
+            for (n, r) in replicas_of(sim, identity) {
+                let held = r
+                    .shard()
+                    .map(|s| s.get(key.as_bytes()).map(|r| r.is_some()));
+                if !matches!(held, Some(Ok(h)) if h == kept) {
+                    sim.violation(format!("{JOBS}'s Replica on n{n}, Delete job {} of round {} completed, holds {key}: {held:?}", j.job, j.round));
+                }
+            }
+        }
+    }
+}
+
+/// Each running Replica of Shard `identity`, by its Node.
+fn replicas_of(sim: &Sim, identity: ShardIdentity) -> Vec<(usize, Arc<Replica>)> {
+    (0..sim.nodes)
+        .filter_map(|n| {
+            let (coordinator, _) = sim.slots[n].coordinator()?;
+            let running = coordinator.groups().running_replicas();
+            let (_, r) = running.into_iter().find(|(i, _)| *i == identity)?;
+            Some((n, r))
+        })
+        .collect()
 }
 
 /// Incarnation `epoch` of Collection `coll`, its writes resolved: each Shard's Replicas, once
