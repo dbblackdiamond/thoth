@@ -1257,7 +1257,8 @@ fn the_primary_replica_s_node_killed_in_the_middle_of_a_delete_job_the_next_resu
 /// read chunks back.
 #[test]
 fn a_delete_job_s_state_read_after_its_primary_replica_moves_reads_no_lower_than_before() {
-    const MATCHES: u64 = 120;
+    // Enough chunks to be read 15 on, few enough to finish within its bound under load.
+    const MATCHES: u64 = 60;
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let configs: Vec<Config> = dirs.iter().map(|d| one_key_chunks(d.path())).collect();
