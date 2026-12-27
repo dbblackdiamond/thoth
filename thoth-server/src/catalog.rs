@@ -646,6 +646,14 @@ pub struct Collection {
     /// one without Search-only Replicas, so it is refused below [`Level::REPLICATION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_replicas: Option<u32>,
+    /// How many of each Shard's Replicas, its Primary Replica among them, hold a definition
+    /// `Active` before it activates, as its create set it, for a replicated Collection only
+    /// ([`Collection::activation_minimum`], [`Catalog::refuses_activation_replicas`]); a majority
+    /// of its Data Replicas when not set, and not written then.
+    ///
+    /// shortcut: set at the create only, no alter changes it (thoth-ng-5eyq.26)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_replicas: Option<u32>,
 }
 
 fn one() -> u32 {
@@ -1054,6 +1062,12 @@ impl Catalog {
                 {
                     return Err(why);
                 }
+                let (data, activation) = (c.data_replicas, c.activation_replicas);
+                if let Some(why) =
+                    Self::refuses_activation_replicas(data, c.search_replicas, activation)
+                {
+                    return Err(why);
+                }
                 // As many as its Data Replicas is none beside them: written as before.
                 c.search_replicas = c.search_replicas.filter(|s| *s != c.data_replicas);
                 self.place(&mut c);
@@ -1398,6 +1412,8 @@ impl Catalog {
                 // anew with the membership changes of stage 4 (thoth-ng-5eyq.26).
                 s.search_only_replicas.remove(&node);
                 s.placement.remove(&node);
+                // The Replicas left may be all a pending definition waits for.
+                c.activate(&BTreeSet::new());
                 c.version = version;
             }
             Change::ReplicationHeartbeat { ms } => {
@@ -1989,6 +2005,27 @@ impl Catalog {
         }
     }
 
+    /// Why a create's `activation_replicas` is refused, if it is: set for a Collection of one
+    /// Data Replica per Shard, which activates a definition once every Node holding a Replica
+    /// reports it, or not 1 to its Replicas per Shard (`search_replicas`, else `data_replicas`).
+    pub fn refuses_activation_replicas(
+        data_replicas: u32,
+        search_replicas: Option<u32>,
+        activation_replicas: Option<u32>,
+    ) -> Option<String> {
+        let replicas = search_replicas.unwrap_or(data_replicas);
+        match activation_replicas? {
+            _ if data_replicas <= 1 => Some(
+                "`activation_replicas` is for a replicated Collection (`data_replicas` above 1): a Collection of one Data Replica per Shard activates a definition once every Node holding a Replica reports it"
+                    .into(),
+            ),
+            n if n == 0 || n > replicas => Some(format!(
+                "`activation_replicas` is {n}: 1 to the {replicas} Replicas of each Shard"
+            )),
+            _ => None,
+        }
+    }
+
     /// How many Nodes vote: the largest odd number the voter count and the Nodes allow
     /// (clustering design section 13).
     pub fn seats(&self) -> usize {
@@ -2205,10 +2242,17 @@ impl Collection {
     }
 
     /// How many of replicated Shard `s`'s Replicas, its Primary Replica among them, hold a
-    /// definition `Active` before it activates: a majority of the Data Replicas, at most the
-    /// Replicas it places.
+    /// definition `Active` before it activates: [`Self::activation_count`], at most the Replicas
+    /// it places now, as a drained Node's Search-only Replica is removed, not placed anew.
     pub fn activation_minimum(&self, s: &ShardRange) -> usize {
-        (self.data_replicas as usize / 2 + 1).min(s.replica_ids().len())
+        (self.activation_count() as usize).min(s.replica_ids().len())
+    }
+
+    /// Its `activation_replicas`, or, not set, a majority of its Data Replicas: the same failure
+    /// budget as its writes, and at least two Replicas serving a definition once it activates
+    /// (owner, thoth-ng-5eyq.26.11).
+    pub fn activation_count(&self) -> u32 {
+        (self.activation_replicas).unwrap_or(self.data_replicas / 2 + 1)
     }
 
     /// Its declared vector definitions: each has a Codebook.
@@ -3131,6 +3175,7 @@ mod tests {
             version: 0,
             data_replicas: 1,
             search_replicas: None,
+            activation_replicas: None,
         }
     }
 
@@ -3220,6 +3265,7 @@ mod tests {
             version: 1,
             data_replicas: 1,
             search_replicas: None,
+            activation_replicas: None,
         };
         let keys = ["", "a", "doc-1", "doc-2", "é", "another key", "k7", "k8"];
         let at = |shards| -> Vec<usize> {
@@ -4331,6 +4377,78 @@ mod tests {
         catalog.apply(indexed(id, anew, 0, None, &[])).unwrap();
         catalog.apply(indexed(id, n(3), 0, None, &[d])).unwrap();
         assert_eq!(catalog.collections[0].active_ids(), [d]);
+    }
+
+    /// A create's `activation_replicas` is refused on a Collection of one Data Replica per Shard
+    /// and outside 1 to its Replicas per Shard. Set, it is how many of each Shard's Replicas, its
+    /// Primary Replica among them, hold a definition before it activates: 1 is the Primary
+    /// Replica alone; every Replica waits for each, but a Search-only Replica removed meanwhile
+    /// is waited for no more.
+    #[test]
+    fn a_replicated_collection_s_activation_replicas_is_how_many_of_a_shard_s_replicas_activate_a_definition(
+    ) {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(4);
+        let with = |name: &str, data_replicas: u32, activation_replicas| {
+            creating(Collection {
+                shards: shard_ranges(1),
+                data_replicas,
+                search_replicas: (data_replicas > 1).then_some(4),
+                activation_replicas,
+                ..collection(name)
+            })
+        };
+        for (name, data, count, why) in [
+            ("none", 3, 0, "is 0: 1 to the 4 Replicas"),
+            ("over", 3, 5, "is 5: 1 to the 4 Replicas"),
+            ("alone", 1, 1, "is for a replicated Collection"),
+        ] {
+            let refused = catalog.apply(with(name, data, Some(count))).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+        catalog.apply(with("every", 3, Some(4))).unwrap();
+        assert_eq!(
+            catalog.collection(1, "every").unwrap().activation_count(),
+            4
+        );
+        assert_eq!(catalog.collections[0].activation_count(), 2, "a majority");
+
+        let (mut alone, id, d, _) = activating();
+        alone.collections[0].activation_replicas = Some(1);
+        alone.apply(indexed(id, n(1), 0, Some(3), &[d])).unwrap();
+        assert_eq!(
+            alone.collections[0].active_ids(),
+            [d],
+            "its Primary Replica"
+        );
+
+        let (mut every, id, d, search_only) = activating();
+        every.collections[0].activation_replicas = Some(4);
+        for (replica, term) in [(n(1), Some(3)), (n(2), None), (n(3), None)] {
+            every.apply(indexed(id, replica, 0, term, &[d])).unwrap();
+        }
+        assert!(
+            every.collections[0].active.is_empty(),
+            "its Search-only Replica"
+        );
+        let on = *every.collections[0].shards[0]
+            .search_only_replicas
+            .keys()
+            .next()
+            .unwrap();
+        every.nodes.get_mut(&on).unwrap().state = NodeState::Draining;
+        let removed = Change::SearchOnlyRemoved {
+            id,
+            shard: 1,
+            node: on,
+            replica: search_only,
+        };
+        every.apply(removed).unwrap();
+        assert_eq!(
+            every.collections[0].active_ids(),
+            [d],
+            "three Replicas placed"
+        );
     }
 
     /// thoth-ng-5eyq.26.7: a Data Replica on a draining Node, or on one out of the cluster, is

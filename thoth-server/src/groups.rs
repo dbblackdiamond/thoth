@@ -4284,6 +4284,7 @@ mod tests {
             version: 1,
             data_replicas: 3,
             search_replicas: None,
+            activation_replicas: None,
         }
     }
 

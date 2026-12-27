@@ -628,8 +628,8 @@ components:
           description: >
             The Data Replicas of each Shard, its Replication group, each on its own Node, at
             most the Nodes not draining. Above 1, refused below the cluster level 0.0.4
-            (`level_refused`). Prototype: a Collection of more than 1 refuses alters, Moves,
-            resets and Delete jobs. Fixed at the create.
+            (`level_refused`). Prototype: a Collection of more than 1 refuses Moves, resets and
+            Delete jobs. Fixed at the create.
         search_replicas:
           type: integer
           description: >
@@ -639,6 +639,15 @@ components:
             not draining; above a `data_replicas` of 1 refused; above `data_replicas`, refused
             below the cluster level 0.0.4 (`level_refused`). As many as `data_replicas` when not
             given. Fixed at the create.
+        activation_replicas:
+          type: integer
+          description: >
+            For a replicated Collection, how many of each Shard's Replicas, its Primary Replica
+            among them, hold a field's new index definition built before searches read it, from
+            1 (the Primary Replica alone) to its Replicas per Shard; at most the Replicas a
+            Shard holds, as a drained Node's Search-only Replica is removed. A majority of
+            `data_replicas` when not given. Refused (400) for a `data_replicas` of 1. Fixed at
+            the create.
         fields:
           type: object
           additionalProperties:
@@ -740,6 +749,12 @@ components:
           description: >
             The Replicas of each Shard, its Data Replicas and its Search-only Replicas; absent
             when it holds no Search-only Replica.
+        activation_replicas:
+          type: integer
+          description: >
+            How many of each Shard's Replicas, its Primary Replica among them, hold a new index
+            definition built before it serves, as given at the create or its default; absent
+            for a `data_replicas` of 1.
         fields:
           type: object
           additionalProperties:

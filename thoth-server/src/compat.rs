@@ -420,6 +420,7 @@ fn collection() -> Collection {
         version: 38,
         data_replicas: 1,
         search_replicas: None,
+        activation_replicas: None,
     }
 }
 
@@ -442,6 +443,7 @@ fn dropping() -> Collection {
         version: 39,
         data_replicas: 1,
         search_replicas: None,
+        activation_replicas: None,
     }
 }
 
@@ -667,6 +669,7 @@ fn replicated() -> Collection {
         version: 41,
         data_replicas: 3,
         search_replicas: Some(4),
+        activation_replicas: None,
     }
 }
 
@@ -776,10 +779,12 @@ fn applied_0_0_4() -> Applied {
     s.placement.remove(&node(4));
     s.replacements = BTreeMap::from([(node(3), node(4))]);
     catalog.collections.push(c);
-    // Beside it, one whose first Shard's Replicas report a definition pending
-    // (thoth-ng-5eyq.26.11): its Primary Replica at Raft term 7, and its Search-only Replica.
+    // Beside it, one whose first Shard's Replicas report a definition pending, three of them to
+    // activate it (thoth-ng-5eyq.26.11): its Primary Replica at Raft term 7, and its Search-only
+    // Replica.
     let mut activating = replicated();
     (activating.name, activating.id) = ("activating".into(), collection_id(4));
+    activating.activation_replicas = Some(3);
     let s = &mut activating.shards[0];
     s.indexed = BTreeMap::from([
         (node(1), (2, BTreeSet::from([11]))),

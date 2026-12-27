@@ -74,6 +74,7 @@ fn create(value: u64) -> Change {
         version: 0,
         data_replicas: 1,
         search_replicas: None,
+        activation_replicas: None,
     };
     Change::Create {
         collection,

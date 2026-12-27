@@ -1136,6 +1136,35 @@ fn a_create_of_search_replicas_below_its_data_replicas_is_refused() {
     let c = same(&nodes).collection(1, "same").unwrap().clone();
     assert_eq!(c.search_replicas, None);
     assert!(c.shards[0].search_only_replicas.is_empty());
+
+    // thoth-ng-5eyq.26.11: `activation_replicas` is for a replicated Collection, 1 to its
+    // Replicas per Shard; not given, it reads as a majority of its Data Replicas, not stored.
+    assert_eq!(created["activation_replicas"], 2, "{created}");
+    assert_eq!(c.activation_replicas, None);
+    let with = |mut body: Value, count: u32| {
+        body["activation_replicas"] = count.into();
+        body.to_string()
+    };
+    let one_copy = json!({ "name": "one-copy" });
+    for (body, status, why) in [
+        (with(one_copy, 1), 400, "is for a replicated Collection"),
+        (
+            with(decl("over", 3, 3), 4),
+            400,
+            "is 4: 1 to the 3 Replicas",
+        ),
+        (with(decl("same", 3, 3), 3), 409, ""),
+        (
+            with(decl("same", 3, 3), 2),
+            201,
+            "\"activation_replicas\":2",
+        ),
+    ] {
+        let (answered, answer) =
+            runtime().block_on(call(&nodes[1].api, "POST", COLLECTIONS, &body));
+        assert_eq!(answered.as_u16(), status, "{body}: {answer}");
+        assert!(answer.to_string().contains(why), "{answer}");
+    }
 }
 
 /// `get` of `pk-{i}` through `node` until it answers 200, for at most a minute, a group electing

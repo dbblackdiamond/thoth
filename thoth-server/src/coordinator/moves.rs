@@ -4813,6 +4813,7 @@ mod tests {
             version: 0,
             data_replicas,
             search_replicas: None,
+            activation_replicas: None,
         };
         let max_collections = u32::MAX;
         let create = Change::Create {

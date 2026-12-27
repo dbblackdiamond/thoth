@@ -1940,6 +1940,7 @@ mod tests {
             version: 0,
             data_replicas: 1,
             search_replicas: None,
+            activation_replicas: None,
         }
     }
 
@@ -2083,6 +2084,7 @@ mod tests {
                     version: 0,
                     data_replicas: 1,
                     search_replicas: None,
+                    activation_replicas: None,
                 },
                 max_collections: u32::MAX,
             }),

@@ -34,6 +34,7 @@ fn collection(i: usize) -> Collection {
         version: i as u64 + 1,
         data_replicas: 1,
         search_replicas: None,
+        activation_replicas: None,
     }
 }
 
@@ -411,6 +412,7 @@ fn articles_of_before(dir: &Path) {
         version: 1,
         data_replicas: 1,
         search_replicas: None,
+        activation_replicas: None,
     };
     let fields = dir.join("collections").join(articles.id.to_string());
     let local = FieldDictionaryStore::open(

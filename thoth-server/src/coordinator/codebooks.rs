@@ -787,6 +787,7 @@ mod tests {
             version: 1,
             data_replicas: 3,
             search_replicas: None,
+            activation_replicas: None,
         };
         assert_eq!(data_replicas(&groups, &c, 0), [n(2), n(1), n(3)]);
         let applied = |seq| Ready {

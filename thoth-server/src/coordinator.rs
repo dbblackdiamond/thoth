@@ -127,6 +127,11 @@ pub struct CollectionDecl {
     /// As many as its Data Replicas when not given.
     #[serde(default)]
     pub search_replicas: Option<u32>,
+    /// For a replicated Collection, how many of each Shard's Replicas, its Primary Replica among
+    /// them, hold a new definition `Active` before it serves (thoth-ng-5eyq.26.11): 1 to its
+    /// Replicas per Shard; a majority of its Data Replicas when not given.
+    #[serde(default)]
+    pub activation_replicas: Option<u32>,
 }
 
 fn one() -> u32 {
@@ -150,6 +155,10 @@ pub struct CollectionInfo {
     /// before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_replicas: Option<u32>,
+    /// A replicated Collection's, set or its default; not written for a Collection of one Data
+    /// Replica per Shard, which reads as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_replicas: Option<u32>,
 }
 
 fn is_one(n: &u32) -> bool {
@@ -1973,6 +1982,7 @@ impl Coordinator {
             fields: c.fields.iter().map(field).collect(),
             data_replicas: c.data_replicas,
             search_replicas: c.search_replicas,
+            activation_replicas: (c.data_replicas > 1).then(|| c.activation_count()),
         })
     }
 
@@ -2069,6 +2079,12 @@ impl Coordinator {
         if let Some(why) = catalog.refuses_search_replicas(decl.data_replicas, search_replicas) {
             return Err(ApiError::InvalidRequest(why));
         }
+        let activation = decl.activation_replicas;
+        let refused =
+            Catalog::refuses_activation_replicas(decl.data_replicas, search_replicas, activation);
+        if let Some(why) = refused {
+            return Err(ApiError::InvalidRequest(why));
+        }
         let id = Uuid::now_v7();
         let collection = Collection {
             tenant_id,
@@ -2086,6 +2102,7 @@ impl Coordinator {
             version: 0,
             data_replicas: decl.data_replicas,
             search_replicas: search_replicas.filter(|s| *s != decl.data_replicas),
+            activation_replicas: activation,
         };
         let change = Change::Create {
             collection,
@@ -2126,7 +2143,9 @@ impl Coordinator {
                 && existing.fields == decl.fields
                 && existing.data_replicas == decl.data_replicas
                 && search(existing.search_replicas, existing.data_replicas)
-                    == search(decl.search_replicas, decl.data_replicas);
+                    == search(decl.search_replicas, decl.data_replicas)
+                && existing.activation_count()
+                    == (decl.activation_replicas).unwrap_or(decl.data_replicas / 2 + 1);
             return match same {
                 true => Ok(Some(existing.clone())),
                 false => Err(ApiError::CollectionExists(decl.name.clone())),

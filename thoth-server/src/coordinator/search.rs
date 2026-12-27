@@ -2042,6 +2042,7 @@ mod tests {
             version: 1,
             data_replicas: 3,
             search_replicas: None,
+            activation_replicas: None,
         };
         let ats = [0, 1, 2];
         assert_eq!(hints_of(&catalog, (&c, n(1)), &ats), Vec::<bool>::new());
@@ -2079,6 +2080,7 @@ mod tests {
             version: 1,
             data_replicas: 3,
             search_replicas: None,
+            activation_replicas: None,
         };
         let not_indexed = || ApiError::NotIndexed("field `title` has no text definition".into());
         let (copies, why): ([Option<Uuid>; 2], Refusals) = ([Some(n(2)), None], Default::default());
@@ -2127,6 +2129,7 @@ mod tests {
             version: 1,
             data_replicas: 3,
             search_replicas: None,
+            activation_replicas: None,
         };
         let eq = Filter::Eq {
             field_id: 2,
