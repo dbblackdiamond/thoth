@@ -330,6 +330,9 @@ The visibility worker applies deletes and upserts' predecessors to search, per S
 - `step_records` and `delete_chunk_keys` together must fit `memory.delete_worker_bytes`: the
   check is (`step_records` + `delete_chunk_keys`) x 576 bytes (a 512-byte Primary key plus 64).
   At the defaults that is 11,520,000 bytes (about 11 MiB) of the 32 MiB pool.
+- A chunk of `delete_chunk_keys` keys must fit one maximal batch, as a replicated Shard proposes
+  each chunk whole to its Replication group: `delete_chunk_keys` x 576 bytes, plus 64 KiB for
+  the batch's other frames, must be at most 64 MiB, so `delete_chunk_keys` at most 116,394.
 - `interval: 0s` is for embedders and tests (the caller then runs `VisibilityWorker`). Without
   a worker, Snapshot search never excludes a delete or an upsert's predecessor, Delete jobs
   never resolve and compaction never drops anything. Do not use it in the Server.
