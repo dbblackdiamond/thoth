@@ -2055,6 +2055,14 @@ impl Coordinator {
     fn create(&self, tenant: &str, decl: CollectionDecl) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
         decl.validate(self.server.max_shards_per_collection)?;
+        // Before a create of the same name is compared, so a setting refused is never answered
+        // by the Collection that exists.
+        let (search_replicas, activation) = (decl.search_replicas, decl.activation_replicas);
+        let refused =
+            Catalog::refuses_activation_replicas(decl.data_replicas, search_replicas, activation);
+        if let Some(why) = refused {
+            return Err(ApiError::InvalidRequest(why));
+        }
         let _change = lock(&self.changes);
         if let Some(existing) = self.existing(tenant_id, &decl)? {
             // Its Replicas here may wait for this Node's reconcile of a change another made.
@@ -2069,7 +2077,6 @@ impl Coordinator {
             let why = "every Node is draining: no Node can hold a Shard".into();
             return Err(ApiError::ClusterUnavailable(why));
         }
-        let search_replicas = decl.search_replicas;
         if let Some(why) = catalog.refuses_replicated(decl.data_replicas, search_replicas) {
             return Err(ApiError::LevelRefused(why));
         }
@@ -2077,12 +2084,6 @@ impl Coordinator {
             return Err(ApiError::InvalidRequest(why));
         }
         if let Some(why) = catalog.refuses_search_replicas(decl.data_replicas, search_replicas) {
-            return Err(ApiError::InvalidRequest(why));
-        }
-        let activation = decl.activation_replicas;
-        let refused =
-            Catalog::refuses_activation_replicas(decl.data_replicas, search_replicas, activation);
-        if let Some(why) = refused {
             return Err(ApiError::InvalidRequest(why));
         }
         let id = Uuid::now_v7();

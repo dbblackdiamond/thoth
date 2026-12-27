@@ -3551,8 +3551,18 @@ fn a_replicated_definition_waits_for_its_primary_replica_and_activates_once_the_
     let nodes = cluster(&network, &dirs, Duration::from_secs(30));
     create(&nodes[0], &decl("activated", 1, 3));
     let identity = same(&nodes).collection(1, "activated").unwrap().identity(0);
-    // The Primary Replica on the second Node, whose Catalog changes go to the first.
+    // The Primary Replica on the second Node, whose Catalog changes go to the first, and kept
+    // there until it is cut off: the others elect none meanwhile, however loaded the host.
     hand_to(&nodes, 1, identity);
+    let elect = |on: bool| {
+        for other in [&nodes[0], &nodes[2]] {
+            replica_on(other, identity)
+                .raft()
+                .runtime_config()
+                .elect(on);
+        }
+    };
+    elect(false);
     runtime().block_on(async {
         for i in 0..10 {
             let (status, written) = until_ok(Duration::from_secs(30), || {
@@ -3618,7 +3628,9 @@ fn a_replicated_definition_waits_for_its_primary_replica_and_activates_once_the_
         (StatusCode::SERVICE_UNAVAILABLE, Some("index_not_ready")),
         "{refused}"
     );
+    assert_eq!(term_on(&nodes[0], identity).1, Some(nodes[1].id()));
     // The Primary Replica's Node cut off: another Data Replica is elected and reports it.
+    elect(true);
     let lost = nodes[1].id().to_string();
     for other in [&nodes[0], &nodes[2]] {
         network.partition(&lost, &other.id().to_string());

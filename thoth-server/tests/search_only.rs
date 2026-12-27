@@ -1145,7 +1145,9 @@ fn a_create_of_search_replicas_below_its_data_replicas_is_refused() {
         body["activation_replicas"] = count.into();
         body.to_string()
     };
+    // Refused for a Collection of one copy that exists too, never answered by it.
     let one_copy = json!({ "name": "one-copy" });
+    create(&nodes[1], &one_copy);
     for (body, status, why) in [
         (with(one_copy, 1), 400, "is for a replicated Collection"),
         (

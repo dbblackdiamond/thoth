@@ -786,9 +786,64 @@ pub struct Groups {
     probing: Arc<Mutex<HashSet<(ShardIdentity, u64)>>>,
     /// What each Replica of the replicated Shards this Node hears of last said of its readiness.
     pub(crate) hints: Arc<Hints>,
-    /// The Shards whose Replica here has a report of the definitions it holds Active in flight
-    /// ([`Self::report_indexes`]).
-    reporting: Arc<Mutex<HashSet<ShardIdentity>>>,
+    /// The Shards whose Replica here has a report of the definitions it holds Active in flight,
+    /// and how long each waits after one failed ([`Self::report_indexes`]).
+    reporting: Arc<Mutex<Reporting>>,
+}
+
+/// At most this many reports of the definitions a Replica holds Active in flight on a Node, each
+/// holding one of the blocking pool's threads up to its Catalog commit's 30 s.
+const REPORTS_IN_FLIGHT: usize = 4;
+
+/// The Shards whose Replica on this Node has a report in flight ([`Groups::report_indexes`]), at
+/// most [`REPORTS_IN_FLIGHT`], and the wait after each Shard's last failed one.
+#[derive(Default)]
+struct Reporting {
+    in_flight: HashSet<ShardIdentity>,
+    // shortcut: a Shard whose report failed and that is reported no more (its Collection dropped,
+    // its Replica moved) keeps its entry, a few bytes, until the Node restarts; drop it with the
+    // Shard's Replica (thoth-ng-5eyq.26).
+    backoff: HashMap<ShardIdentity, Backoff>,
+}
+
+/// A Shard's report in flight: taken out of those in flight once dropped, so also when its task
+/// panics or is cancelled.
+struct InFlight {
+    reporting: Arc<Mutex<Reporting>>,
+    identity: ShardIdentity,
+}
+
+impl InFlight {
+    /// Shard `identity`'s report let in flight, unless one is, [`REPORTS_IN_FLIGHT`] are, or its
+    /// last failed and the wait after it is not over.
+    fn start(reporting: &Arc<Mutex<Reporting>>, identity: ShardIdentity) -> Option<Self> {
+        let mut r = lock(reporting);
+        let waits = r.backoff.get(&identity).is_some_and(|b| !b.due());
+        if waits || r.in_flight.len() >= REPORTS_IN_FLIGHT || !r.in_flight.insert(identity) {
+            return None;
+        }
+        let reporting = Arc::clone(reporting);
+        Some(Self {
+            reporting,
+            identity,
+        })
+    }
+
+    /// Records how it ended: after a failure the next waits ([`Backoff`]); whether to warn.
+    fn ended(&self, ok: bool) -> bool {
+        let mut r = lock(&self.reporting);
+        if ok {
+            r.backoff.remove(&self.identity);
+            return false;
+        }
+        r.backoff.entry(self.identity).or_default().failed()
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        lock(&self.reporting).in_flight.remove(&self.identity);
+    }
 }
 
 /// The timing every group of a Node runs with, and the configuration it makes, decided as the
@@ -1944,11 +1999,12 @@ impl Groups {
     }
 
     /// Proposes `change`, this Node's Replica of `identity` reporting the definitions it holds
-    /// `Active` ([`Change::ShardIndexesActive`]), on the groups' runtime, one report per Shard in
-    /// flight, so neither a lease read nor a Catalog commit waits on the reconcile thread. With
-    /// `primary_term`, it claims to be the Primary Replica at that Raft term, so only once its
-    /// lease confirms it is ([`leading`]) and its metrics still show it leading at that term;
-    /// dropped otherwise, for the reconcile's next look to make again.
+    /// `Active` ([`Change::ShardIndexesActive`]), on the groups' runtime, so neither a lease read
+    /// nor a Catalog commit waits on the reconcile thread: one per Shard in flight and
+    /// [`REPORTS_IN_FLIGHT`] per Node, and after one failed, none until the wait after it is over
+    /// ([`InFlight`]). With `primary_term`, it claims to be the Primary Replica at that Raft term,
+    /// so only once its lease confirms it is ([`leading`]) and its metrics still show it leading
+    /// at that term; dropped otherwise, for the reconcile's next look to make again.
     pub(crate) fn report_indexes(
         &self,
         identity: ShardIdentity,
@@ -1958,11 +2014,10 @@ impl Groups {
         let (Ok(running), Ok(replica)) = (self.running(), self.replica(identity)) else {
             return;
         };
-        if !lock(&self.reporting).insert(identity) {
+        let Some(flight) = InFlight::start(&self.reporting, identity) else {
             return;
-        }
-        let (reporting, catalog, node) =
-            (Arc::clone(&self.reporting), self.catalog.clone(), self.node);
+        };
+        let (catalog, node) = (self.catalog.clone(), self.node);
         running.runtime.spawn(async move {
             let leads = |term| {
                 let metrics = replica.raft().metrics();
@@ -1974,12 +2029,16 @@ impl Groups {
                 Some(term) => leading(&replica, identity, node).await.is_ok() && leads(term),
             };
             drop(replica);
-            if let (true, Some(store)) = (confirmed, catalog.upgrade()) {
-                if let Err(why) = report(store, change).await {
-                    tracing::warn!(shard = %identity.label(), why, "the definitions this Replica holds Active are not reported yet");
-                }
+            let Some(store) = catalog.upgrade() else {
+                return;
+            };
+            let reported = match confirmed {
+                true => report(store, change).await,
+                false => Err("its lease did not confirm it the Primary Replica".into()),
+            };
+            if let (true, Err(why)) = (flight.ended(reported.is_ok()), reported) {
+                tracing::warn!(shard = %identity.label(), why, "the definitions this Replica holds Active are not reported yet");
             }
-            lock(&reporting).remove(&identity);
         });
     }
 
@@ -3640,6 +3699,44 @@ mod tests {
             [true, false, false, false, false, false, false, false]
         );
         assert!(!backoff.due());
+    }
+
+    /// thoth-ng-5eyq.26.11: a Node has one report of a Replica's definitions in flight per Shard
+    /// and [`REPORTS_IN_FLIGHT`] in all; a Shard's next waits after one failed, warned of once;
+    /// one whose task panics is out of flight all the same.
+    #[test]
+    fn a_node_s_reports_of_definitions_active_are_bounded_wait_after_a_failure_and_end_with_a_panic(
+    ) {
+        let reporting = Arc::new(Mutex::new(Reporting::default()));
+        let start = |shard| InFlight::start(&reporting, shard_of(shard));
+        let flights: Vec<InFlight> = (1..=REPORTS_IN_FLIGHT as u32).filter_map(start).collect();
+        assert_eq!(flights.len(), REPORTS_IN_FLIGHT);
+        assert!(start(1).is_none(), "one per Shard");
+        assert!(start(99).is_none(), "{REPORTS_IN_FLIGHT} per Node");
+        let mut flights = flights.into_iter();
+        let first = flights.next().unwrap();
+        assert!(first.ended(false), "warned of");
+        drop(first);
+        assert!(start(1).is_none(), "its wait not over");
+        let next = start(99).unwrap();
+        assert!(!next.ended(true));
+        drop(next);
+        // Its wait over: one more failure is not warned of again within a minute.
+        lock(&reporting)
+            .backoff
+            .get_mut(&shard_of(1))
+            .unwrap()
+            .retry_at = None;
+        let again = start(1).unwrap();
+        assert!(!again.ended(false));
+        drop(again);
+        let second = flights.next().unwrap();
+        let panicked = std::thread::spawn(move || {
+            let _held = second;
+            panic!("a report's task panics");
+        });
+        assert!(panicked.join().is_err());
+        assert!(start(2).is_some(), "out of flight after its panic");
     }
 
     /// The Primary Replica brings its group's Membership to the Search-only Replicas its Catalog

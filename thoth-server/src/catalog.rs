@@ -749,7 +749,8 @@ pub struct ShardRange {
     /// once none is pending. Nothing starts a group's Raft terms again under the same Collection
     /// id and Shard meanwhile: a replicated Shard takes no reset, a Collection created again has
     /// another id, and a Shard snapshot's install keeps its group's terms; a group started anew
-    /// under a new Shard incarnation (thoth-ng-5eyq.26.12) is to clear it.
+    /// under a new Shard incarnation (thoth-ng-5eyq.26.12) is to clear it. Its Replica is the nil
+    /// id once that Replica left the Shard ([`ShardRange::forget`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_primary: Option<(u64, Uuid)>,
 }
@@ -846,6 +847,18 @@ impl ShardRange {
         (self.data_replicas.iter().copied())
             .chain(search_only)
             .collect()
+    }
+
+    /// Drops what Replica `replica`, leaving the Shard, reported: a Data Replica's id is its
+    /// Node's, which may come back under a Replica holding none of it. A Primary Replica claim
+    /// of it keeps its term and names no Replica, so the next claim is still at a later term.
+    fn forget(&mut self, replica: Uuid) {
+        self.indexed.remove(&replica);
+        if let Some((term, p)) = self.reported_primary {
+            if p == replica {
+                self.reported_primary = Some((term, Uuid::nil()));
+            }
+        }
     }
 
     /// The Nodes that train its Collection's Codebooks through it, in turn ([`Catalog::trainer`],
@@ -1389,6 +1402,7 @@ impl Catalog {
                 let c = self.find(id, CollectionState::Active)?;
                 let s = search_only(c, shard, node, replica)?;
                 (s.search_only_replicas).insert(node, incarnation(id, shard, node, version));
+                s.forget(replica);
                 c.version = version;
             }
             Change::SearchOnlyRemoved {
@@ -1412,6 +1426,7 @@ impl Catalog {
                 // anew with the membership changes of stage 4 (thoth-ng-5eyq.26).
                 s.search_only_replicas.remove(&node);
                 s.placement.remove(&node);
+                s.forget(replica);
                 // The Replicas left may be all a pending definition waits for.
                 c.activate(&BTreeSet::new());
                 c.version = version;
@@ -1514,10 +1529,13 @@ impl Catalog {
                 // sent the Shard again, not promoted in place under its Node's id, and none is
                 // placed anew after it; promote it at once, then place another, with Moves of a
                 // replicated Shard (thoth-ng-5eyq.26.7 C7b).
-                if s.search_only_replicas.remove(&by).is_some() {
+                if let Some(incarnation) = s.search_only_replicas.remove(&by) {
                     s.placement.remove(&by);
+                    s.forget(incarnation);
                 }
                 s.replacements.insert(node, by);
+                // As for a Search-only Replica removed.
+                c.activate(&BTreeSet::new());
                 c.version = version;
             }
             Change::ReplacementEmpty { id, shard, node } => {
@@ -1555,6 +1573,8 @@ impl Catalog {
                 s.data_replicas.insert(by);
                 s.placement.remove(&node);
                 s.placement.insert(by);
+                // Its Node may replace a Data Replica of the Shard again, its Replica empty.
+                s.forget(node);
                 c.version = version;
             }
             Change::ShardIndexesActive {
@@ -4147,11 +4167,16 @@ mod tests {
         catalog
     }
 
-    /// [`replicated_on`] 4 with a field dictionary, then altered to declare a text field `body`:
-    /// the Catalog, the Collection's id, the pending definition's id and the Search-only Replica's
-    /// incarnation.
+    /// [`activating_on`] 4 Nodes.
     fn activating() -> (Catalog, Uuid, u64, Uuid) {
-        let mut catalog = replicated_on(4);
+        activating_on(4)
+    }
+
+    /// [`replicated_on`] `count` with a field dictionary, then altered to declare a text field
+    /// `body`: the Catalog, the Collection's id, the pending definition's id and the Search-only
+    /// Replica's incarnation.
+    fn activating_on(count: u128) -> (Catalog, Uuid, u64, Uuid) {
+        let mut catalog = replicated_on(count);
         let c = &mut catalog.collections[0];
         (c.field_ids, c.dropped_fields) = (Some(BTreeMap::new()), BTreeSet::new());
         let id = c.id;
@@ -4368,6 +4393,8 @@ mod tests {
             replica: search_only,
         };
         catalog.apply(lost).unwrap();
+        let indexed_now = &catalog.collections[0].shards[0].indexed;
+        assert!(!indexed_now.contains_key(&search_only), "{indexed_now:?}");
         let anew = catalog.collections[0].shards[0].search_only_replicas[&on];
         catalog.apply(indexed(id, n(1), 0, Some(3), &[d])).unwrap();
         assert!(
@@ -4446,6 +4473,89 @@ mod tests {
         every.apply(removed).unwrap();
         assert_eq!(
             every.collections[0].active_ids(),
+            [d],
+            "three Replicas placed"
+        );
+    }
+
+    /// What a Data Replica reported goes with it once it is replaced, its id being its Node's:
+    /// Node 1, the Primary Replica, replaced by Node 5, then replacing Node 5, its Replica empty.
+    /// Its report before counts for nothing, neither as a holder nor as the Primary Replica, and
+    /// its Replica anew reports from Replica generation 0, below its old one.
+    #[test]
+    fn a_data_replica_s_report_counts_for_nothing_once_it_is_replaced_and_its_node_comes_back() {
+        let n = Uuid::from_u128;
+        let (mut catalog, id, d, _) = activating_on(5);
+        catalog.apply(indexed(id, n(1), 5, Some(3), &[d])).unwrap();
+        let drain = |node, draining| Change::Drain { node, draining };
+        let replace = |node| Change::ReplaceDataReplica {
+            id,
+            shard: 1,
+            node,
+            supersedes: None,
+        };
+        let empty = |node| Change::ReplacementEmpty { id, shard: 1, node };
+        let replaced = |node, by| Change::DataReplicaReplaced {
+            id,
+            shard: 1,
+            node,
+            by,
+        };
+        let there_and_back = [
+            drain(n(1), true),
+            replace(n(1)),
+            empty(n(5)),
+            replaced(n(1), n(5)),
+            drain(n(1), false),
+            drain(n(5), true),
+            replace(n(5)),
+            empty(n(1)),
+            replaced(n(5), n(1)),
+        ];
+        for change in there_and_back {
+            catalog.apply(change).unwrap();
+        }
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.data_replicas.contains(&n(1)), "{s:?}");
+        catalog.apply(indexed(id, n(2), 0, None, &[d])).unwrap();
+        assert!(
+            catalog.collections[0].active.is_empty(),
+            "Node 1's report before"
+        );
+        catalog.apply(indexed(id, n(1), 0, Some(4), &[d])).unwrap();
+        assert_eq!(catalog.collections[0].active_ids(), [d]);
+    }
+
+    /// A Node holding a Search-only Replica chosen to replace a Data Replica holds it no more,
+    /// so a definition each of the Shard's Replicas is to hold activates once those left do.
+    #[test]
+    fn a_search_only_replica_given_up_to_replace_a_data_replica_is_waited_for_no_more() {
+        let n = Uuid::from_u128;
+        let (mut catalog, id, d, _) = activating();
+        catalog.collections[0].activation_replicas = Some(4);
+        for (replica, term) in [(n(1), Some(3)), (n(2), None), (n(3), None)] {
+            catalog.apply(indexed(id, replica, 0, term, &[d])).unwrap();
+        }
+        assert!(
+            catalog.collections[0].active.is_empty(),
+            "its Search-only Replica"
+        );
+        let drain = Change::Drain {
+            node: n(3),
+            draining: true,
+        };
+        catalog.apply(drain).unwrap();
+        let replace = Change::ReplaceDataReplica {
+            id,
+            shard: 1,
+            node: n(3),
+            supersedes: None,
+        };
+        catalog.apply(replace).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert!(s.search_only_replicas.is_empty(), "{s:?}");
+        assert_eq!(
+            catalog.collections[0].active_ids(),
             [d],
             "three Replicas placed"
         );
