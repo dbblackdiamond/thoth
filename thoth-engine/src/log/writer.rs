@@ -55,12 +55,13 @@ type Reply = tokio::sync::oneshot::Sender<Result<Option<Appended>, AppendError>>
 
 /// The replies of the committed entries a group applies: if the writer panics holding them, each
 /// is answered [`LogError::WriterPanicked`] as it unwinds, not dropped, which would read as the
-/// writer stopped on its disk, so its Replica halts the Shard and its Node serves on (RS2).
-struct Holding(Vec<Reply>);
+/// writer stopped on its disk, so its Replica halts the Shard and its Node serves on (RS2). Each
+/// is taken out only as it is sent, so none is answered twice.
+struct Holding(std::collections::VecDeque<Reply>);
 
 impl Holding {
     fn take(&mut self) -> Vec<Reply> {
-        std::mem::take(&mut self.0)
+        self.0.drain(..).collect()
     }
 }
 
@@ -438,7 +439,7 @@ impl Writer {
         };
         let mut batches = Vec::new();
         let mut decided = Vec::new();
-        let (replies, applies): (Vec<_>, Vec<_>) = (applies.into_iter())
+        let (replies, applies): (std::collections::VecDeque<_>, Vec<_>) = (applies.into_iter())
             .map(|a| (a.reply, (a.entry, a.batch, a.membership)))
             .unzip();
         let mut replies = Holding(replies);
@@ -514,7 +515,11 @@ impl Writer {
             position.seq = self.next_seq - 1;
             self.shared.set_live_checkpoint(position);
         }
-        for (reply, d) in replies.take().into_iter().zip(decided) {
+        for (i, d) in decided.into_iter().enumerate() {
+            if i as u64 == (self.shared.panic_answering).load(std::sync::atomic::Ordering::Relaxed)
+            {
+                panic!("injected: a panic answering committed entry {i} of a group");
+            }
             let outcome = match (d, &acks) {
                 (_, Err(e)) => Err(e.clone()),
                 (Decided::Written { i, deduped }, Ok(acks)) => Ok(Some(Appended {
@@ -525,7 +530,9 @@ impl Writer {
                 (Decided::Refused(e), Ok(_)) => Err(e),
                 (Decided::NoBatch, Ok(_)) => Ok(None),
             };
-            let _ = reply.send(outcome);
+            if let Some(reply) = replies.0.pop_front() {
+                let _ = reply.send(outcome);
+            }
         }
     }
 

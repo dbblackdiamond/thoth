@@ -809,6 +809,39 @@ fn a_writer_panicking_on_committed_entries_answers_each_panicked_and_its_engine_
     join_within(closing, "closing the panicked Shard");
 }
 
+/// thoth-ng-5eyq.26.19: the writer panics as it answers a group of committed entries, past their
+/// Canonical sync, as a bug there would (`Shard::panic_answering_committed`, a test-only hook).
+/// The entry it answered before the panic keeps its answer, and each after it is answered
+/// `LogError::WriterPanicked`: none dropped, none answered twice. Fails with the replies taken
+/// out of the writer's guard before it answers them: those after the panic are answered
+/// `WriterStopped`, as on a failed disk.
+#[test]
+fn a_writer_panicking_as_it_answers_committed_entries_answers_the_rest_panicked() {
+    let h = harness();
+    let (gate_fs, gate) = GateFs::new(Arc::new(RealFs));
+    let shard = Arc::new(open_replicated(&h, gate_fs).unwrap());
+    // As in the test above, three entries queue behind a first held at its sync: one group.
+    gate.close();
+    let held = shard.apply_committed(committed(&shard, 1, 10_000, 1, 0));
+    gate.wait_for_blocked(1);
+    let group: Vec<_> = (2..5)
+        .map(|i| shard.apply_committed(committed(&shard, i, 10_000, i as u16, 0)))
+        .collect();
+    shard.panic_answering_committed(1);
+    gate.allow(1);
+    block_on(held).unwrap();
+    gate.wait_for_blocked(1);
+    gate.open(false);
+    let answers: Vec<_> = group.into_iter().map(block_on).collect();
+    assert!(answers[0].is_ok(), "{:?}", answers[0]);
+    for (i, answer) in answers.iter().enumerate().skip(1) {
+        let panicked = matches!(answer, Err(AppendError::Failed(e)) if matches!(**e, LogError::WriterPanicked));
+        assert!(panicked, "entry {}: {answer:?}", i + 2);
+    }
+    let closing = std::thread::spawn(move || drop(shard));
+    join_within(closing, "closing the panicked Shard");
+}
+
 fn dead(shard: &Shard, index: u64, at: u64, op: &str, retention_ms: u64) -> CommittedBatch {
     CommittedBatch {
         entry: entry(index),

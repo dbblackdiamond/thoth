@@ -406,6 +406,9 @@ pub(crate) struct Shared {
     /// entries, its live Replication checkpoint. Set at open, then moved by the writer alone,
     /// after each group it applies; read by every manifest publish (RS4).
     applied: Applied,
+    /// Tests only: the writer panics as it answers the reply of this index in a group of
+    /// committed entries ([`Shard::panic_answering_committed`]); `u64::MAX`, none.
+    pub(crate) panic_answering: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for Shared {
@@ -1262,6 +1265,7 @@ impl Shard {
             clock,
             engine: Arc::clone(&engine),
             install_locks: Mutex::default(),
+            panic_answering: u64::MAX.into(),
             applied: Arc::default(),
         });
         // A Shard with a Replication group skips a Pack only if expired at its durable Replication
@@ -2085,6 +2089,13 @@ impl Shard {
         let hold = PoolHold::new(&self.shared.engine.compaction);
         hold.set_seal(bytes);
         hold
+    }
+
+    /// Tests only: the writer panics as it answers the `index`th entry of a group of committed
+    /// entries it applied, once those before it are answered, as a bug there would.
+    #[doc(hidden)]
+    pub fn panic_answering_committed(&self, index: u64) {
+        (self.shared.panic_answering).store(index, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn compactor(&self) -> &compaction::Compactor {
