@@ -749,7 +749,7 @@ pub struct ShardRange {
     /// once none is pending. Nothing starts a group's Raft terms again under the same Collection
     /// id and Shard meanwhile: a replicated Shard takes no reset, a Collection created again has
     /// another id, and a Shard snapshot's install keeps its group's terms; a group started anew
-    /// under a new Shard incarnation (thoth-ng-5eyq.26.12) is to clear it. Its Replica is the nil
+    /// under a new Shard incarnation (thoth-ng-5eyq.26.10) is to clear it. Its Replica is the nil
     /// id once that Replica left the Shard ([`ShardRange::forget`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_primary: Option<(u64, Uuid)>,
