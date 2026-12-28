@@ -49,7 +49,7 @@ pub(crate) fn holds_in_sync(s: &ShardRange, node: Uuid) -> bool {
 /// go through its Replication group ([`Coordinator::on_group`]; a Delete job's since
 /// thoth-ng-5eyq.26.12), a Codebook's go to its Data Replicas (`coordinator::codebooks`), a
 /// Move of it is a change of its group's Membership (`coordinator::moves`, thoth-ng-5eyq.26.7),
-/// and a reset of it is refused before it routes (`Collection::refuses`): no op reaches this.
+/// and a reset of it starts its group anew (`coordinator::reset`): no op reaches this.
 pub(crate) fn not_for_replicated(identity: ShardIdentity) -> ApiError {
     ApiError::InvalidRequest(format!(
         "Shard {} is replicated: its Primary Replica is its Replication group's, which the Catalog does not name, and this op is not served for a replicated Collection yet",
@@ -670,6 +670,10 @@ impl Coordinator {
                 node: Some(self.node_id()),
                 waiting: self.waits_to_lead(shard, move_id),
             });
+        }
+        if let ShardRequest::ReplicaHeld { shard } = request {
+            let (node, held) = (self.node_id(), self.replica_held(shard).await);
+            return Ok(ShardResponse::ReplicaHeld { node, held });
         }
         let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());
         let _slot = match named.is_empty() {

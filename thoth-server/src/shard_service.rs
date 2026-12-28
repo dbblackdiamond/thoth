@@ -190,6 +190,34 @@ pub enum ShardRequest {
         #[serde(default)]
         held: u64,
     },
+    /// What a Node holds of a replicated Shard, placed there or not, for an operator's call that
+    /// starts its Replication group anew (INVARIANTS.md RS12). Answered by the Coordinator of the
+    /// Node, whatever its Catalog says; never sent below [`Level::REPLICATION`].
+    ReplicaHeld {
+        shard: ShardIdentity,
+    },
+}
+
+/// What a Node holds of a replicated Shard ([`ShardRequest::ReplicaHeld`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Holding {
+    /// No entry of it: no Replica, or one that holds none yet.
+    Nothing {},
+    /// A Replica whose state is lost there, or that its Engine refuses for what its files hold,
+    /// and why: nothing opens it again.
+    Lost { why: String },
+    /// A Replica that does not run, and why: its disk failed as it opened, or it opens still. It
+    /// may hold the Shard.
+    NotOpen { why: String },
+    /// A Replica's state, running, or kept there though the Catalog places it no more: the Shard
+    /// incarnation it is of, the term and index of the last entry its Replication WAL holds, if
+    /// any, and why its Replica halted, if it did, which it does again each time it opens
+    /// (INVARIANTS.md RS2).
+    State {
+        shard_incarnation: u64,
+        last: Option<(u64, u64)>,
+        halted: Option<String>,
+    },
 }
 
 /// A part of a Move's copy streamed from its source (`coordinator/bootstrap.rs`), up to about
@@ -320,6 +348,12 @@ pub enum ShardResponse {
         hash: [u8; 32],
         end: u64,
     },
+    /// With the Node answering, as `MoveProgress`: another at the asked Node's address answers
+    /// for itself.
+    ReplicaHeld {
+        node: Uuid,
+        held: Holding,
+    },
 }
 
 impl ShardRequest {
@@ -414,6 +448,7 @@ impl ShardRequest {
             Self::MoveProgress { .. } => "MoveProgress",
             Self::ExportPart { .. } => "ExportPart",
             Self::ShipLog { .. } => "ShipLog",
+            Self::ReplicaHeld { .. } => "ReplicaHeld",
         }
     }
 }
@@ -1186,6 +1221,11 @@ impl ShardService {
                     "a Move's op is the Coordinator's".into(),
                 ))
             }
+            Q::ReplicaHeld { .. } => {
+                return Err(ApiError::Internal(
+                    "what a Node holds of a Shard is its Coordinator's to say".into(),
+                ))
+            }
         })
     }
 }
@@ -1405,6 +1445,15 @@ impl ShardClient {
                 waiting,
                 ..
             } => Ok((progress, held, appended_at_ms, waiting)),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// What the Node reached holds of replicated Shard `shard` ([`ShardRequest::ReplicaHeld`]),
+    /// and its id.
+    pub async fn replica_held(&self, shard: ShardIdentity) -> Result<(Uuid, Holding), ApiError> {
+        match self.call(&ShardRequest::ReplicaHeld { shard }).await? {
+            ShardResponse::ReplicaHeld { node, held } => Ok((node, held)),
             _ => Err(unexpected()),
         }
     }

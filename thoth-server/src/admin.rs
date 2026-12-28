@@ -609,7 +609,8 @@ struct ResetIn {
 /// `shard_id` of Collection `id`, whose Replicas are lost with their Nodes, is placed on `node`
 /// alone, which opens it empty; every document it held is lost. Without `confirm`, nothing
 /// changes: the same checks, the same refusal. Answers the Placement, `lost`, the Nodes its
-/// Placement named, `node`, and `reset`, once `node` holds it.
+/// Placement named, `node`, and `reset`, once `node` holds it. A replicated Shard's group starts
+/// anew from nothing on `node`, and then has the other Replicas its Collection asks placed.
 async fn reset_shard(
     State(started): State<Started>,
     ApiPath((id, shard)): ApiPath<(Uuid, u32)>,

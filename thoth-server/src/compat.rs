@@ -23,7 +23,8 @@ use crate::raft::{
 };
 use crate::shard_ops::{Clauses, ShardJob};
 use crate::shard_service::{
-    Call, ExportPart, RevisionFrame, SampleRows, ShardExported, ShardRequest, ShardResponse,
+    Call, ExportPart, Holding, RevisionFrame, SampleRows, ShardExported, ShardRequest,
+    ShardResponse,
 };
 use ciborium::Value;
 use openraft::raft::{
@@ -1117,6 +1118,10 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
             stale: vec![true],
             hints: vec![true],
         },
+        // What a Node holds of a Shard whose group is to start anew (thoth-ng-5eyq.26.10).
+        ShardRequest::ReplicaHeld {
+            shard: replicated(1),
+        },
     ];
     requests.into_iter().map(Call::ShardOp).collect()
 }
@@ -1164,6 +1169,38 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
             hints: vec![Vec::new(), hints()],
         }),
     ]
+    .into_iter()
+    .chain(holdings())
+    .collect()
+}
+
+/// What a Node answers it holds of a replicated Shard (thoth-ng-5eyq.26.10).
+fn holdings() -> impl Iterator<Item = Result<ShardResponse, ApiError>> {
+    let held = [
+        Holding::Nothing {},
+        Holding::Lost {
+            why: "its Replication WAL is missing".into(),
+        },
+        Holding::NotOpen {
+            why: "it opens still".into(),
+        },
+        Holding::State {
+            shard_incarnation: 1,
+            last: Some((1 << 40, 102)),
+            halted: None,
+        },
+        Holding::State {
+            shard_incarnation: 0,
+            last: None,
+            halted: Some("entry T4-102: refused".into()),
+        },
+    ];
+    held.into_iter().map(|held| {
+        Ok(ShardResponse::ReplicaHeld {
+            node: node(2),
+            held,
+        })
+    })
 }
 
 /// The Replication checkpoint [`manifest_0_0_4`] holds: its Membership is [`group_membership`],
