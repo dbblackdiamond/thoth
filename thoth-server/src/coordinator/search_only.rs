@@ -362,8 +362,12 @@ impl Coordinator {
                 true => Ok(()),
                 false => groups.out_of_membership(identity, data, &kept(s, here), under),
             };
-            let placement = this.placement(c.id, s.shard_id, identity);
-            let known = |()| no_later(groups.held_on_disk(identity, &placement), under);
+            // A placement holds the Engine: not kept over the wait below, which would keep its
+            // directory locked past this Coordinator's end.
+            let known = |()| {
+                let placement = this.placement(c.id, s.shard_id, identity);
+                no_later(groups.held_on_disk(identity, &placement), under)
+            };
             let out = confirmed.and_then(known).and_then(|()| {
                 this.closing(identity, || {
                     let catalog = this.catalog.snapshot();
@@ -530,10 +534,10 @@ impl Coordinator {
                 return;
             };
             let s = &c.shards[at];
-            let placement = this.placement(c.id, s.shard_id, identity);
+            // Its placement not kept over the wait below, as in the reclaim.
             if s.placement.contains(&here)
                 || !replacing(s, here)
-                || this.holds_state(c.id, identity, &placement)
+                || this.holds_state(c.id, identity, &this.placement(c.id, s.shard_id, identity))
             {
                 return;
             }
