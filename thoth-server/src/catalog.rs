@@ -42,6 +42,7 @@ use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::search::{AnalyzerConfig, IndexDefinition, IndexKind};
 use thoth_format::limits::MAX_FIELD_IDS;
+use thoth_replication::group::INCARNATION_SHIFT;
 use uuid::Uuid;
 
 /// The version of the catalog the Server serves (gauge).
@@ -165,7 +166,7 @@ impl Level {
     /// a Collection (its Codebooks, [`Change::SearchOnlyLost`], [`Change::SearchOnlyRemoved`],
     /// [`Change::ReplaceDataReplica`], [`Change::ReplacementEmpty`],
     /// [`Change::DataReplicaReplaced`], [`Change::GroupStartedAnew`],
-    /// [`Change::DataReplicaPlaced`]),
+    /// [`Change::GroupStarted`], [`Change::DataReplicaPlaced`]),
     /// and what Nodes send each other for it: the Replication groups' messages
     /// (`groups::GroupCall`), the refusals `NotPrimaryReplica` and `NotEligible`, and a search's
     /// `stale`, `confirmed` and `failover`. The same release as [`Level::HEARTBEAT`], named apart
@@ -562,6 +563,21 @@ pub enum Change {
         shard_incarnation: u64,
         from: StartedFrom,
     },
+    /// Node `node` holds the state its Replica of Shard `shard` of the active Collection `id`
+    /// started the group from nothing with, under Shard incarnation `shard_incarnation`, every
+    /// write acknowledged since included, though the Catalog lists the start as still to come: a
+    /// recovery took the Catalog back to before the Node's report that it held nothing
+    /// ([`Change::ReplacementEmpty`]), as one made on a former Leader cut off before that report,
+    /// which holds as many changes no majority took (`recover.rs` compares versions alone). The Node joins the Placement with that state,
+    /// nothing removed: reported empty instead, it would remove the only copy. Refused below
+    /// [`Level::REPLICATION`], and unless the Shard awaits that very start there
+    /// ([`ShardRange::starts_empty`]).
+    GroupStarted {
+        id: Uuid,
+        shard: u32,
+        node: Uuid,
+        shard_incarnation: u64,
+    },
     /// Shard `shard` of the active Collection `id`, whose group started anew with one Data
     /// Replica, is given one more, on Node `node`, as its Primary Replica proposes, having asked
     /// which Nodes are down: one of the Shard's Data Replicas from this change on, listed as
@@ -695,6 +711,9 @@ impl Display for Change {
                 f,
                 "{id} Shard {shard}'s group anew under Shard incarnation {shard_incarnation}, from {from:?}"
             ),
+            Change::GroupStarted {
+                id, shard, node, ..
+            } => write!(f, "{id} Shard {shard}'s group started already on {node}"),
             Change::DataReplicaPlaced { id, shard, node } => {
                 write!(f, "{id} Shard {shard}'s Data Replica placed on {node}")
             }
@@ -999,7 +1018,9 @@ impl ShardRange {
     /// Whether Node `node` is to remove whatever it holds of this Shard with no Primary Replica to
     /// confirm that its group let go of it, as no group is left: the group starts anew there from
     /// nothing, by this record alone, and the Node did not report yet that it holds none
-    /// ([`Change::ReplacementEmpty`]), which places it.
+    /// ([`Change::ReplacementEmpty`]), which places it. A Catalog taken back to before that report
+    /// says so again of a Node whose group started since: state of this very Shard incarnation
+    /// there is that group's, and never goes by this record ([`Change::GroupStarted`]).
     pub fn starts_empty(&self, node: Uuid) -> bool {
         matches!(self.starts_anew(node), Some(StartedFrom::Nothing { .. }))
             && !self.placement.contains(&node)
@@ -1974,6 +1995,11 @@ impl Catalog {
                         s.shard_incarnation
                     ));
                 }
+                if shard_incarnation > u64::MAX >> INCARNATION_SHIFT {
+                    return Err(format!(
+                        "Shard incarnation {shard_incarnation} is past the last whose terms fit"
+                    ));
+                }
                 match (state, from) {
                     (None, _) => return Err(format!("no Node {node} in the cluster")),
                     (Some(NodeState::Draining), StartedFrom::Nothing { .. }) => {
@@ -1999,6 +2025,25 @@ impl Catalog {
                     s.reset = Some(version);
                 }
                 c.activate(&BTreeSet::new());
+                c.version = version;
+            }
+            Change::GroupStarted {
+                id,
+                shard,
+                node,
+                shard_incarnation,
+            } => {
+                if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
+                    return Err(why);
+                }
+                let c = self.find(id, CollectionState::Active)?;
+                let s = shard_of(c, shard)?;
+                if !s.starts_empty(node) || s.shard_incarnation != shard_incarnation {
+                    return Err(format!(
+                        "Shard {shard} of {id} awaits no start of its group from nothing on Node {node} under Shard incarnation {shard_incarnation}"
+                    ));
+                }
+                s.placement.insert(node);
                 c.version = version;
             }
             Change::DataReplicaPlaced { id, shard, node } => {
@@ -5433,6 +5478,26 @@ mod tests {
             assert_eq!(c, *catalog);
             why
         };
+        // Its Node telling that its group started already is placed too, by the very start the
+        // Catalog awaits alone.
+        let started = |node, shard_incarnation| Change::GroupStarted {
+            id,
+            shard: 1,
+            node,
+            shard_incarnation,
+        };
+        let mut awaited = catalog.clone();
+        awaited.apply(anew(4, nothing)).unwrap();
+        for other in [started(n(3), 3), started(n(3), 5), started(n(4), 4)] {
+            assert!(refused(&awaited, other).contains("awaits no start"));
+        }
+        assert!(refused(&kept, started(n(4), 1)).contains("awaits no start"));
+        assert!(refused(&empty, started(n(3), 4)).contains("awaits no start"));
+        awaited.apply(started(n(3), 4)).unwrap();
+        assert_eq!(shard(&awaited), shard(&empty));
+        let last = u64::MAX >> INCARNATION_SHIFT;
+        assert!(catalog.clone().apply(anew(last, survivor)).is_ok());
+        assert!(refused(&catalog, anew(last + 1, survivor)).contains("terms fit"));
         assert!(refused(&kept, anew(2, survivor)).contains("changed at version"));
         assert!(refused(&catalog, anew(0, survivor)).contains("does not start anew under 0"));
         let gone = StartedFrom::Survivor { node: n(9) };

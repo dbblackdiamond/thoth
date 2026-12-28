@@ -10,7 +10,7 @@
 use super::dropping::remove_tree;
 use super::*;
 use crate::catalog::ShardRange;
-use crate::groups::Backoff;
+use crate::groups::{Backoff, MEMBERSHIP_WITHIN};
 use std::sync::mpsc::sync_channel;
 use std::sync::Weak;
 use thoth_format::EntryId;
@@ -156,7 +156,7 @@ impl Coordinator {
                             }
                         }
                         Task::Reclaim => Self::reclaim(&claim.0, identity),
-                        Task::Empty => Self::empty(&claim.0, identity),
+                        Task::Empty => Self::empty(&claim.0, identity, None),
                         Task::Reopen => Self::reopen(&claim.0, identity),
                     }
                     // Its Shard, passed over by any look while claimed, is looked at again: one
@@ -334,9 +334,13 @@ impl Coordinator {
     ///
     /// On the Node of a Shard whose group starts anew from nothing, no group is left to confirm
     /// anything: the state goes by the Catalog's record of that alone
-    /// ([`ShardRange::starts_empty`]), read again as it goes. No state of a later Shard incarnation
-    /// than the Catalog names goes at all: a Catalog of before a start anew, or one a recovery
-    /// took back past it, does not know that group (INVARIANTS.md RS12).
+    /// ([`ShardRange::starts_empty`]), read past a barrier, then again as it goes, as a Node that
+    /// started with no Leader reached may hold a Catalog of before its group started. A recovery
+    /// may take every Catalog back there: state of the very Shard incarnation the record names is
+    /// of the group that started, and stays, reported as such ([`Change::GroupStarted`]). No state
+    /// of a later one than the Catalog names goes at all, whoever confirms: a Catalog of before a
+    /// start anew, or one a recovery took back past it, does not know that group (INVARIANTS.md
+    /// RS12).
     fn reclaim(this: &Weak<Self>, identity: ShardIdentity) {
         if let Some(this) = this.upgrade() {
             if !this.closing(identity, || this.take_out(identity)) {
@@ -359,16 +363,24 @@ impl Coordinator {
             let (empties, under) = (s.starts_empty(here), s.shard_incarnation);
             let (groups, data) = (&this.groups, &s.data_replicas);
             let confirmed = match empties {
-                true => Ok(()),
+                true => (this.catalog.read_fresh(MEMBERSHIP_WITHIN).map(drop))
+                    .map_err(|e| format!("reading its Catalog past a barrier: {e}")),
                 false => groups.out_of_membership(identity, data, &kept(s, here), under),
             };
             // A placement holds the Engine: not kept over the wait below, which would keep its
             // directory locked past this Coordinator's end.
             let known = |()| {
                 let placement = this.placement(c.id, s.shard_id, identity);
-                no_later(groups.held_on_disk(identity, &placement), under)
+                removable(groups.held_on_disk(identity, &placement), under, empties)
             };
-            let out = confirmed.and_then(known).and_then(|()| {
+            let known = confirmed.and_then(known);
+            if known == Ok(false) {
+                tracing::warn!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, shard_incarnation = under, "the Catalog names this Node to start a Replication group from nothing that its Replica here started already: its state is kept");
+                let weak = Arc::downgrade(&this);
+                drop(this);
+                return Self::empty(&weak, identity, Some(under));
+            }
+            let out = known.and_then(|_| {
                 this.closing(identity, || {
                     let catalog = this.catalog.snapshot();
                     let now = locate(&catalog, identity).map(|(c, at)| &c.shards[at]);
@@ -391,7 +403,7 @@ impl Coordinator {
                     tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, "the state of a Replica no longer placed here, out of its group's committed Membership, is reclaimed");
                     let weak = Arc::downgrade(&this);
                     drop(this);
-                    return Self::empty(&weak, identity);
+                    return Self::empty(&weak, identity, None);
                 }
                 Err(why) => {
                     if backoff.failed() {
@@ -523,7 +535,11 @@ impl Coordinator {
     /// which opens nothing for a Shard not placed here. Asked again, after a longer wait each
     /// time, until it commits; left once the Shard is placed here, or this Node replaces no Data
     /// Replica of it.
-    fn empty(this: &Weak<Self>, identity: ShardIdentity) {
+    ///
+    /// Or, `started`, that it holds the state its group started from nothing with here, under that
+    /// Shard incarnation ([`Change::GroupStarted`]), over which its Replica opens; left too once
+    /// the Catalog awaits that start no more.
+    fn empty(this: &Weak<Self>, identity: ShardIdentity, started: Option<u64>) {
         let mut backoff = Backoff::default();
         loop {
             let Some(this) = this.upgrade().filter(|t| t.stopping().is_none()) else {
@@ -535,16 +551,26 @@ impl Coordinator {
             };
             let s = &c.shards[at];
             // Its placement not kept over the wait below, as in the reclaim.
-            if s.placement.contains(&here)
-                || !replacing(s, here)
-                || this.holds_state(c.id, identity, &this.placement(c.id, s.shard_id, identity))
-            {
-                return;
-            }
-            let change = Change::ReplacementEmpty {
-                id: c.id,
-                shard: s.shard_id,
-                node: here,
+            let holds =
+                || this.holds_state(c.id, identity, &this.placement(c.id, s.shard_id, identity));
+            let (id, shard, node) = (c.id, s.shard_id, here);
+            let change = match started {
+                None if !s.placement.contains(&here) && replacing(s, here) && !holds() => {
+                    Change::ReplacementEmpty { id, shard, node }
+                }
+                Some(under) if s.starts_empty(here) && s.shard_incarnation == under => {
+                    Change::GroupStarted {
+                        id,
+                        shard,
+                        node,
+                        shard_incarnation: under,
+                    }
+                }
+                _ => return,
+            };
+            let holds = match started {
+                None => "none of its state",
+                Some(_) => "the state its group started from nothing with",
             };
             // Applying it refuses it too below the level; asked again until it is raised.
             let committed = (catalog.refuses_below_level(Level::REPLICATION, REPLICATED))
@@ -554,12 +580,12 @@ impl Coordinator {
                 );
             match committed {
                 Ok(_) => {
-                    tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, "this Node, replacing a Data Replica, holds no state of its Shard: it opens its Replica empty");
+                    tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, holds, "this Node, holding no Replica of the Shard the Catalog awaits one of here, reported what it holds: it opens its Replica");
                     return;
                 }
                 Err(e) => {
                     if backoff.failed() {
-                        tracing::warn!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, error = %e, "this Node, replacing a Data Replica, holds no state of its Shard, which the Catalog does not record yet");
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, error = %e, holds, "this Node reports what it holds of a Shard the Catalog awaits its Replica of, which the Catalog does not record yet");
                     }
                 }
             }
@@ -698,20 +724,25 @@ impl Coordinator {
 }
 
 /// Whether the state of a Replica whose Replication WAL holds `held` may be removed on the word of
-/// a Catalog that names Shard incarnation `under`: not where it is of a later one, which that
-/// Catalog does not know, nor while its Replication WAL does not read for its disk; why not.
-fn no_later(
+/// a Catalog that names Shard incarnation `under`. Not, and why, where it is of a later one, which
+/// that Catalog does not know, nor while its Replication WAL does not read for its disk. `false`
+/// where the Catalog has the Replica's group start from nothing here (`empties`) and it is of that
+/// very Shard incarnation: the group started already, and no other Replica may hold what it does.
+/// Its vote tells, durable before the first entry it writes.
+fn removable(
     held: std::io::Result<Option<(u64, Option<EntryId>)>>,
     under: u64,
-) -> Result<(), String> {
+    empties: bool,
+) -> Result<bool, String> {
     match held {
+        Ok(Some((held, _))) if held == under && empties => Ok(false),
         Ok(Some((held, _))) if held > under => Err(format!(
             "its Replica here holds Shard incarnation {held}, later than its Catalog's {under}"
         )),
         Err(e) if !thoth_replication::state_lost(&e) => {
             Err(format!("reading its Replication WAL: {e}"))
         }
-        _ => Ok(()),
+        _ => Ok(true),
     }
 }
 
@@ -817,7 +848,9 @@ mod tests {
 
     /// thoth-ng-5eyq.26.10: a state of a later Shard incarnation than the Catalog names is never
     /// removed on that Catalog's word, as one of before its group started anew; nor is one whose
-    /// Replication WAL its disk does not give, which may say so. One damaged says nothing.
+    /// Replication WAL its disk does not give, which may say so. One damaged says nothing. One of
+    /// the very Shard incarnation the Catalog names goes on its group's word, and never on the
+    /// Catalog's alone, that its group is to start here from nothing: it started already.
     #[test]
     fn a_state_of_a_later_shard_incarnation_than_the_catalog_s_is_kept() {
         let last = |term| {
@@ -826,13 +859,19 @@ mod tests {
                 index: 7,
             })
         };
-        assert_eq!(no_later(Ok(None), 0), Ok(()));
-        assert_eq!(no_later(Ok(Some((1, last(1 << 40)))), 1), Ok(()));
-        assert_eq!(no_later(Ok(Some((0, None))), 1), Ok(()));
-        let later = no_later(Ok(Some((2, last(2 << 40)))), 1).unwrap_err();
-        assert!(later.contains("later than its Catalog's 1"), "{later}");
-        let disk = std::io::Error::from_raw_os_error(5);
-        assert!(no_later(Err(disk), 1).is_err());
+        for empties in [false, true] {
+            assert_eq!(removable(Ok(None), 0, empties), Ok(true));
+            assert_eq!(removable(Ok(Some((0, last(4)))), 1, empties), Ok(true));
+            // A start cut after its vote holds no entry yet.
+            for entry in [None, last(1 << 40)] {
+                let same = removable(Ok(Some((1, entry))), 1, empties);
+                assert_eq!(same, Ok(!empties));
+            }
+            let later = removable(Ok(Some((2, last(2 << 40)))), 1, empties).unwrap_err();
+            assert!(later.contains("later than its Catalog's 1"), "{later}");
+            let disk = std::io::Error::from_raw_os_error(5);
+            assert!(removable(Err(disk), 1, empties).is_err());
+        }
     }
 
     /// thoth-ng-5eyq.26.7: while a thread closes this Node's Replica of a Shard placed here, or

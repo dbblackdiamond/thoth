@@ -672,6 +672,12 @@ fn changes_0_0_4() -> Vec<Change> {
             shard: 1,
             node: node(5),
         },
+        Change::GroupStarted {
+            id,
+            shard: 2,
+            node: n4,
+            shard_incarnation: 3,
+        },
     ]
 }
 
@@ -750,6 +756,7 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::SearchOnlyPlaced { .. }
         | Change::DataReplicaLost { .. }
         | Change::GroupStartedAnew { .. }
+        | Change::GroupStarted { .. }
         | Change::DataReplicaPlaced { .. } => {}
     }
 }

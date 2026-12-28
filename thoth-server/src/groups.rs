@@ -3251,7 +3251,7 @@ const CAUGHT_UP_WITHIN: u64 = 256;
 
 /// How long a membership change [`keep_membership`] proposes waits for its commit before the
 /// Primary Replica looks again.
-const MEMBERSHIP_WITHIN: Duration = Duration::from_secs(10);
+pub(crate) const MEMBERSHIP_WITHIN: Duration = Duration::from_secs(10);
 
 /// How long a step tried again after a failure waits the first time ([`Backoff`]).
 const RETRY_FIRST: Duration = Duration::from_millis(500);
@@ -3581,7 +3581,7 @@ fn confirmed_step(
 ///
 /// shortcut: from one Data Replica to three the group passes through two, both of which it needs
 /// for every commit, for as long as the third takes to catch up; add both before one change makes
-/// them Data Replicas, if that wait matters at the sizes run (thoth-ng-5eyq.26.23)
+/// them Data Replicas, if that wait matters at the sizes run (thoth-ng-5eyq.26.27)
 fn step_of(
     catalog: &Catalog,
     (identity, under): (ShardIdentity, u64),

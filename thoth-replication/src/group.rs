@@ -89,7 +89,7 @@ type LogId = LogIdOf<Types>;
 /// Shard incarnation `k`, as a recovery of the Catalog has it (`raft::RECOVERY_SHIFT` in
 /// `thoth-server`). So every term and entry of a Shard incarnation is above any of an earlier one,
 /// and a Replica's durable vote says the one it last ran under.
-const INCARNATION_SHIFT: u32 = 40;
+pub const INCARNATION_SHIFT: u32 = 40;
 
 /// The Shard incarnation Primary term `term` belongs to.
 pub fn incarnation_of(term: u64) -> u64 {
