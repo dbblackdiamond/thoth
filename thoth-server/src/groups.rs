@@ -690,16 +690,18 @@ struct ToReplica {
     transport: Arc<dyn Transport>,
     catalog: Weak<CatalogStore>,
     chunk_bytes: usize,
-    /// The Shard snapshots its import refused, in a row but for those not answered.
+    /// The Shard snapshots that failed in a way that lasts ([`NotInstalled::lasting`]).
     refusals: Backoff,
     /// How long after the last message that failed openraft sends the next ([`Self::backoff`]).
     wait: Arc<Mutex<Duration>>,
 }
 
-/// Why a Shard snapshot was not installed, and whether the receiving Replica's import refused it.
+/// Why a Shard snapshot was not installed.
 struct NotInstalled {
     why: String,
-    refused: bool,
+    /// The next is likely to fail alike: the receiving Replica's import refused it, or its sender
+    /// could not read it.
+    lasting: bool,
 }
 
 impl ToReplica {
@@ -758,7 +760,7 @@ impl ToReplica {
         loop {
             let left = by.saturating_duration_since(Instant::now());
             let ttl = SNAPSHOT_ANSWER_WITHIN.min(left);
-            let (why, refused) = match self.ask::<Imported<T>>(message(), ttl).await {
+            let (why, lasting) = match self.ask::<Imported<T>>(message(), ttl).await {
                 Ok(Ok(Ok(taken))) => return Ok(taken),
                 Ok(Ok(Err(why))) => (why, true),
                 Ok(Err(why)) => (why, false),
@@ -768,19 +770,19 @@ impl ToReplica {
                 }
                 Err(e) => (format!("sent for {within:?}: {e}"), false),
             };
-            return Err(NotInstalled { why, refused });
+            return Err(NotInstalled { why, lasting });
         }
     }
 
     /// A Shard snapshot, begun `took` ago, was not installed: openraft sends the next after
-    /// [`SNAPSHOT_AGAIN_AFTER`] where it was not `refused` by the receiver's import, as a Node
-    /// that starts again or a link cut is back at any moment; after a longer wait at each refusal
-    /// ([`Backoff`]), as a disk short of room or a file damaged on this one refuses the next alike,
-    /// and no shorter than the transfer refused took, so refused ones take half the time at most.
-    /// Whether to warn of it.
-    fn failed(&mut self, refused: bool, took: Duration) -> bool {
-        let warn = refused && self.refusals.failed();
-        *lock(&self.wait) = match refused {
+    /// [`SNAPSHOT_AGAIN_AFTER`] where why is not `lasting`, as a Node that starts again or a link
+    /// cut is back at any moment; after a longer wait each time where it is ([`Backoff`]), as a
+    /// disk short of room or a file damaged on this one fails the next alike, and no shorter than
+    /// the transfer that failed took, so such transfers take half the time at most. Whether to
+    /// warn of it.
+    fn failed(&mut self, lasting: bool, took: Duration) -> bool {
+        let warn = lasting && self.refusals.failed();
+        *lock(&self.wait) = match lasting {
             true => self.refusals.wait().max(took),
             false => SNAPSHOT_AGAIN_AFTER,
         };
@@ -866,7 +868,7 @@ impl RaftNetworkV2<Types> for ToReplica {
             while let Some(records) = chunks.recv().await {
                 let records = records.map_err(|e| NotInstalled {
                     why: format!("reading its chunk {n}: {e}"),
-                    refused: false,
+                    lasting: true,
                 })?;
                 let message = || GroupMessage::SnapshotChunk {
                     transfer,
@@ -884,11 +886,11 @@ impl RaftNetworkV2<Types> for ToReplica {
             sent = send => sent,
             closed = cancel => return Err(StreamingError::Closed(closed)),
         };
-        let NotInstalled { why, refused } = match sent {
+        let NotInstalled { why, lasting } = match sent {
             Ok(installed) => return Ok(installed),
             Err(e) => e,
         };
-        let warn = self.failed(refused, began.elapsed());
+        let warn = self.failed(lasting, began.elapsed());
         let (shard, wait) = (self.shard.label(), *lock(&self.wait));
         let why = format!(
             "a Shard snapshot to Node {}: {why}",
@@ -896,7 +898,7 @@ impl RaftNetworkV2<Types> for ToReplica {
         );
         match warn {
             true => {
-                tracing::warn!(%shard, why, ?wait, "Shard snapshot refused by the Replica it was sent to: sent again after a longer wait each time")
+                tracing::warn!(%shard, why, ?wait, "Shard snapshot refused by the Replica it is for, or not read here: sent again after a longer wait each time")
             }
             false => tracing::info!(%shard, why, ?wait, "Shard snapshot not installed yet"),
         }
@@ -3109,7 +3111,8 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 /// How a step tried until it succeeds waits after each failure: [`RETRY_FIRST`], then twice as
 /// long each time, up to [`RETRY_CAP`]; and which of its failures are worth a warning: the first,
 /// then one per [`WARN_EVERY`] at most. For the Search-only Replicas' membership changes
-/// ([`keep_membership`]) and their Nodes' rebuilds and reclaims (`coordinator::search_only`).
+/// ([`keep_membership`]), their Nodes' rebuilds and reclaims (`coordinator::search_only`) and the
+/// Shard snapshots refused ([`ToReplica::failed`]).
 #[derive(Default)]
 pub(crate) struct Backoff {
     failures: u32,

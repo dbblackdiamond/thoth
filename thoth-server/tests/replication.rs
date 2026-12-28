@@ -5748,9 +5748,13 @@ fn a_large_shard_s_snapshot_to_a_slow_disk_over_a_poor_link_installs_in_one_tran
     let d = cluster.nodes[cluster.d].id().to_string();
     let others = cluster.nodes.iter().map(|n| n.id().to_string());
     let others: Vec<String> = others.filter(|n| *n != d).collect();
-    let (network, cut) = (Arc::clone(&cluster.network), AtomicBool::new(false));
+    let (network, cut) = (
+        Arc::clone(&cluster.network),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let cut_off = Arc::clone(&cut);
     let begun = cluster.transfers(move |_, n| {
-        if n == Some(6) && !cut.swap(true, Ordering::SeqCst) {
+        if n == Some(6) && !cut_off.swap(true, Ordering::SeqCst) {
             for other in &others {
                 network.partition(&d, other);
             }
@@ -5765,8 +5769,9 @@ fn a_large_shard_s_snapshot_to_a_slow_disk_over_a_poor_link_installs_in_one_tran
     cluster.network.heal();
     cluster.installed_and_caught_up();
     println!("installed {:?} after it was reached", sent.elapsed());
-    assert!(!disk.holds(), "never held at one");
-    assert!(sent.elapsed() > Duration::from_secs(12 + 12 + 5), "cut");
+    assert!(!disk.holds(), "never held at one of the two");
+    assert!(cut.load(Ordering::SeqCst), "never cut off");
+    assert!(sent.elapsed() > Duration::from_secs(12 + 12), "held apart");
     assert_eq!(begun.lock().unwrap().len(), 1, "transfers begun");
     assert_eq!(cluster.generation(), Some(1));
     let shard = replica_on(&cluster.nodes[cluster.d], cluster.identity).shard();
