@@ -478,7 +478,7 @@ pub struct Coordinator {
     closing: Mutex<HashSet<ShardIdentity>>,
     /// Wakes the thread that looks at this Node's Search-only Replicas, once it runs
     /// ([`Coordinator::search_only_upkeep`]).
-    search_only_wake: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    search_only_wake: Mutex<Option<Arc<std::sync::mpsc::SyncSender<()>>>>,
     /// Wakes the Codebook thread, once it runs ([`Coordinator::follow`]).
     codebooks: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     /// The Moves to this Node whose thread runs here, by id ([`Coordinator::bootstraps`]).
@@ -791,6 +791,8 @@ impl Coordinator {
         thoth_engine::telemetry::record_pool_budgets(&config.engine);
         let keys = read_keys(&config.server)?;
         let dir = &config.server.data_dir;
+        // A Node that ran here, its id kept, whose store of keyspaces is gone.
+        let store_lost = dir.join("node-id").exists() && !dir.join("directories").exists();
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
         let addr = NodeAddr {
             api: Some(config.server.api_bind),
@@ -890,6 +892,12 @@ impl Coordinator {
         };
         // Every Collection: one no longer placed here may have left a Replica to remove.
         let catalog = coordinator.catalog.snapshot();
+        if store_lost {
+            tracing::error!(
+                "this Node's store of keyspaces is lost: each of its Replicas is rebuilt"
+            );
+            coordinator.store_lost(&catalog);
+        }
         for collection in &catalog.collections {
             coordinator.reconcile(collection);
         }
@@ -1756,12 +1764,16 @@ impl Coordinator {
         let open = |s: &ShardRange| {
             (hosted.iter().flat_map(|h| &h.shards)).any(|h| h.identity.shard_id == s.shard_id)
         };
-        // A Search-only Replica here that lost its state is rebuilt, under a new Replica
-        // incarnation, not opened (`coordinator::search_only`).
+        // A Replica here that lost its state is rebuilt where its group takes it back, not
+        // opened (`coordinator::search_only`); else it is refused as it opens (`groups::wal_dir`).
         let lost = |at: usize, s: &ShardRange| {
             let placement = || self.placement(c.id, s.shard_id, c.identity(at));
-            s.search_only_replicas.contains_key(&self.node_id())
-                && crate::groups::lost_state(&*self.fs, &placement())
+            s.replicated()
+                && s.rebuilds(self.node_id())
+                && matches!(
+                    crate::groups::lost_state(&*self.fs, &placement()),
+                    Ok(Some(_))
+                )
         };
         let closing = |at: usize| lock(&self.closing).contains(&c.identity(at));
         let placed: Vec<_> = (c.shards.iter().enumerate())
@@ -1808,12 +1820,13 @@ impl Coordinator {
                 Err(cause) => Err(cause.clone()),
                 Ok((_, ids)) => self.make_way(c, range, identity).and_then(|()| {
                     // A replicated Shard opens in the Replica generation its selection record
-                    // names, unless its Replica lost what it voted (INVARIANTS.md RS7).
+                    // names, or the one it holds, unless its Replica lost what it voted
+                    // (INVARIANTS.md RS7).
                     let generation = match range.replicated() {
                         false => 0,
                         true => {
                             crate::groups::wal_dir(&*self.fs, &placement)?;
-                            let selected = placement.selected();
+                            let selected = placement.to_open();
                             selected.map_err(|e| format!("its selection record: {e}"))?
                         }
                         .unwrap_or(0),
@@ -1832,7 +1845,14 @@ impl Coordinator {
                 Ok(host) => {
                     if range.replicated() {
                         let (shard, wal) = (Arc::clone(&host.shard), placement.root.join("wal"));
-                        let voters = range.data_replicas.clone();
+                        // A Data Replica rejoining as a new member, its state lost here, never
+                        // initializes a group (INVARIANTS.md RS7).
+                        let rejoins =
+                            range.replacements.get(&self.node_id()) == Some(&self.node_id());
+                        let voters = match rejoins {
+                            true => BTreeSet::new(),
+                            false => range.data_replicas.clone(),
+                        };
                         // A Search-only Replica's id in its group is its Replica incarnation.
                         let here = self.node_id();
                         let id = range.search_only_replicas.get(&here).unwrap_or(&here);
@@ -1840,6 +1860,10 @@ impl Coordinator {
                     }
                     shards.push(Arc::new(host))
                 }
+                // shortcut: an Engine Shard refused for no consistent Applied position (its
+                // Canonical log's own, `LogError::NoAppliedPosition`) is listed not open, not
+                // rebuilt as a Replica whose state is lost, lift with lossy recovery
+                // (thoth-ng-5eyq.26.10).
                 Err(cause) => {
                     crate::host::shard_open_gauge(identity).set(0.0);
                     tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard did not open");

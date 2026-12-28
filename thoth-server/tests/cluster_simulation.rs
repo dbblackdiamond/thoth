@@ -211,6 +211,11 @@ const DRAIN_HOLD: Duration = Duration::from_secs(30);
 /// its Collection asks, each in its group's committed Membership, within this long, or it is a
 /// violation ([`Step::Move`]); the plan holds it as it holds a drain, for [`DRAIN_HOLD`].
 const MOVE_WITHIN: Duration = Duration::from_secs(240);
+/// A Replica whose state a step lost is rebuilt, and its Shard back at its full committed
+/// Membership, within [`MOVE_WITHIN`] of its Node's restart, or it is a violation
+/// ([`Step::LoseState`]); the plan keeps other Nodes up, and the Collection standing, for this
+/// long after the step begins: the Node's restart and the rebuild's first Membership change.
+const LOSE_HOLD: Duration = Duration::from_secs(30);
 /// The steps counted: of the Moves of a Data Replica, those to the Search-only Replica's Node,
 /// which promote it in place.
 const IN_PLACE: &str = "Move of a Data Replica in place";
@@ -428,6 +433,15 @@ enum Step {
         pick: usize,
         interrupt: Option<usize>,
     },
+    /// Of Shard `shard`'s Replicas, the `pick`th (0 its Primary Replica's, 1 another Data
+    /// Replica, 2 its Search-only Replica) loses `what` of its state while its Node is down,
+    /// crashed (0 its Replication WAL, 1 its Shard directory, 2 that and its selection record),
+    /// its keyspaces kept; started again, its Node rebuilds it (thoth-ng-5eyq.26.8).
+    LoseState {
+        shard: usize,
+        pick: usize,
+        what: usize,
+    },
 }
 
 impl Step {
@@ -472,6 +486,8 @@ impl Step {
             Step::Move { .. } => "Move of a Data Replica",
             Step::Behind { pick: 2, .. } => "Search-only Replica behind the purge",
             Step::Behind { .. } => "Data Replica behind the purge",
+            Step::LoseState { pick: 2, .. } => "Search-only Replica's state lost",
+            Step::LoseState { .. } => "Data Replica's state lost",
         }
     }
 }
@@ -485,7 +501,8 @@ struct Planned {
 }
 
 /// The steps of `seed` on `nodes` Nodes: one every 200 to 800 ms, some slots left quiet. At most
-/// one Node is down (or kept away for a Replica to fall behind the purge) at a time, at most two
+/// one Node is down (or kept away for a Replica to fall behind the purge, or to lose a Replica's
+/// state) at a time, at most two
 /// network cuts hold at once, and one message loss, one cut of the voters, one drain or Move and
 /// one recreate of each Collection at a time; a drain or a Move begins with no Node down, and
 /// while it holds no recreate and no Replica kept away begins, though Nodes go down and cuts
@@ -513,7 +530,7 @@ fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
         let (drop_permille, max_delay_ms) = (10 + rng.below(190), 5 + rng.below(195));
         cuts.retain(|end| *end > at);
         let cut_free = cuts.len() < 2;
-        let kind = rng.below(124);
+        let kind = rng.below(128);
         let (step, hold) = match kind {
             0..10 if cut_free => (Step::Partition(a, b), hold),
             10..20 if cut_free => (Step::OneWay(a, b), hold),
@@ -594,6 +611,12 @@ fn plan(seed: u64, steps: usize, nodes: usize) -> Vec<Planned> {
                 recreate_free = [drain_free; NAMES.len()];
                 let pick = rng.below(2 + (nodes > NODES) as u64) as usize;
                 (Step::Move { shard, pick }, DRAIN_HOLD)
+            }
+            // A Node down, as a Node down is, and its Collection left standing meanwhile.
+            124..128 if at >= down_free.max(drain_free) && at >= recreate_free[shard / SHARDS] => {
+                (down_free, recreate_free[shard / SHARDS]) = (at + LOSE_HOLD, at + LOSE_HOLD);
+                let (pick, what) = (rng.below(3) as usize, rng.below(3) as usize);
+                (Step::LoseState { shard, pick, what }, LOSE_HOLD)
             }
             _ => continue,
         };
@@ -1230,6 +1253,18 @@ struct Back {
     generation: Option<u64>,
     /// The entry the Data Replica its Primary Replica moved to purged through, past it.
     through: u64,
+}
+
+/// A Replica whose state a step lost, its Node up again: what [`Sim::lose_state_step`] waits on.
+struct Rebuilt {
+    /// Its Node.
+    n: usize,
+    identity: ShardIdentity,
+    /// Its Shard's position in its Collection.
+    at: usize,
+    label: String,
+    /// The Collection and incarnation of its Shard.
+    of: (usize, u32),
 }
 
 /// A Shard's Primary Replica lost, and how long writes and gets took to be answered again.
@@ -3415,6 +3450,137 @@ impl Sim {
         })
     }
 
+    /// Step `i`: of Shard `s`'s Replicas, the `pick`th (0 its Primary Replica's, 1 another Data
+    /// Replica, 2 its Search-only Replica), its Node crashed, loses `what` of its state (0 its
+    /// Replication WAL, 1 its Shard directory, 2 that and its selection record), its keyspaces
+    /// kept; then its Node is started again. Its Replica is rebuilt (thoth-ng-5eyq.26.8): a Data
+    /// Replica rejoins its group as a new member, a Search-only Replica is placed anew under a
+    /// new Replica incarnation, each sent a Shard snapshot. Within [`MOVE_WITHIN`] the Shard is
+    /// back at its full committed Membership ([`Self::settled_of`]), a Replica of it running on
+    /// the Node again, which ran none while its state was lost. Every write acknowledged is
+    /// checked at the end as any other: the rebuild loses none.
+    fn lose_state_step(self: &Arc<Self>, i: usize, s: usize, pick: usize, what: usize) {
+        if !self.claim_down(i) {
+            return;
+        }
+        let lost = self.lose_state(i, s, pick, what);
+        self.release_down(i);
+        let Some(Rebuilt {
+            n,
+            identity,
+            at,
+            label,
+            of: (coll, epoch),
+        }) = lost
+        else {
+            return;
+        };
+        let id = Uuid::from_u128(identity.collection_id);
+        let began = Instant::now();
+        loop {
+            let runs = self.replica_on(n, identity).and_then(|r| r.shard());
+            let settled = self.settled_of(id, at);
+            match (runs, settled) {
+                (Some(shard), Ok(_)) => {
+                    let generation = shard.generation();
+                    self.line(format!(
+                        "step {i}: n{n}'s Replica of {label} rebuilt after {:?}, at Replica generation {generation}",
+                        began.elapsed()
+                    ));
+                    break;
+                }
+                _ if self.aborted() || lock(&self.held)[coll].epoch != epoch => return,
+                (runs, settled) if began.elapsed() > MOVE_WITHIN => {
+                    let runs = runs.map(|s| s.generation());
+                    self.violation(format!(
+                        "step {i}: n{n}'s Replica of {label} not rebuilt within {MOVE_WITHIN:?}: running at Replica generation {runs:?}, the Shard {settled:?}"
+                    ));
+                    return;
+                }
+                _ => std::thread::sleep(ms(100)),
+            }
+        }
+        self.read_held_again();
+        self.count(
+            Step::LoseState {
+                shard: s,
+                pick,
+                what,
+            }
+            .kind(),
+            true,
+        );
+    }
+
+    /// [`Self::lose_state_step`] while step `i` holds the one Node down: the Replica that lost
+    /// its state, once its Node is up again.
+    fn lose_state(
+        self: &Arc<Self>,
+        i: usize,
+        s: usize,
+        pick: usize,
+        what: usize,
+    ) -> Option<Rebuilt> {
+        let (coll, epoch, at, identity) = self.shard(s);
+        let label = self.label(coll, epoch, at);
+        let collection = Arc::clone(&lock(&self.held)[coll].collection);
+        let primary = self.primary_within(identity).map(|(_, n)| n);
+        let index = |id: &Uuid| self.slots.iter().position(|s| s.addr == id.to_string());
+        let data: Vec<usize> = (collection.shards[at].data_replicas.iter())
+            .filter_map(index)
+            .collect();
+        let n = match pick {
+            0 => primary,
+            1 => data.iter().copied().find(|d| Some(*d) != primary),
+            _ => self.search_only_of(coll, at),
+        };
+        let runs = n.filter(|n| self.replica_on(*n, identity).is_some());
+        let held = collection.identity(at) == identity && data.len() == 3;
+        let Some(n) = runs.filter(|_| held) else {
+            self.line(format!(
+                "step {i}: {label}'s Replica {pick}, of Data Replicas on {data:?} and its Primary Replica on {primary:?}, runs on no Node up: no state lost"
+            ));
+            return None;
+        };
+        let lost = [
+            "its Replication WAL",
+            "its Shard directory",
+            "its Shard directory and selection record",
+        ][what];
+        self.line(format!(
+            "step {i}: n{n}'s Replica of {label} to lose {lost}"
+        ));
+        self.lost(n, "crashed");
+        if !self.take_down(n, Down::Crash) {
+            return None;
+        }
+        let dir = self.shard_dir(n, coll, at, identity);
+        let record = (self.dirs[n].path().join("replicas"))
+            .join(collection.id.to_string())
+            .join(dir.file_name().unwrap());
+        let removed = match what {
+            0 => std::fs::remove_dir_all(dir.join("wal")),
+            1 => std::fs::remove_dir_all(&dir),
+            _ => std::fs::remove_dir_all(&dir).and_then(|()| std::fs::remove_file(&record)),
+        };
+        if let Err(e) = &removed {
+            self.line(format!(
+                "step {i}: n{n}'s Replica of {label} did not lose {lost}: {e}"
+            ));
+        }
+        if self.aborted() || !self.bring_up(n, Some(i)) {
+            return None;
+        }
+        removed.ok()?;
+        Some(Rebuilt {
+            n,
+            identity,
+            at,
+            label,
+            of: (coll, epoch),
+        })
+    }
+
     /// Step `i`'s Replica put behind the purge, `back`, installs a Shard snapshot within
     /// [`INSTALL_WITHIN`] of no other step under way and every Node up, or catches up through the
     /// Replication WAL.
@@ -4422,6 +4588,9 @@ fn execute(sim: &Arc<Sim>, plan: &[Planned]) -> Vec<JoinHandle<()>> {
             } => {
                 let behind = move |s: &Arc<Sim>| s.behind_step(i, shard, away, pick, interrupt);
                 workers.push(worker(s, behind));
+            }
+            Step::LoseState { shard, pick, what } => {
+                workers.push(worker(s, move |s| s.lose_state_step(i, shard, pick, what)));
             }
             _ => unreachable!(),
         }
@@ -5926,7 +6095,10 @@ fn a_drain_is_planned_with_no_replica_kept_away_and_no_recreate_while_nodes_go_d
             let overlapping = (plan.iter().filter(within)).find(|p| {
                 matches!(
                     p.step,
-                    Step::Drain(_) | Step::Behind { .. } | Step::Recreate(_)
+                    Step::Drain(_)
+                        | Step::Behind { .. }
+                        | Step::LoseState { .. }
+                        | Step::Recreate(_)
                 )
             });
             assert!(overlapping.is_none(), "seed {seed}: {overlapping:?}");
@@ -5953,7 +6125,7 @@ fn a_drain_is_planned_with_no_replica_kept_away_and_no_recreate_while_nodes_go_d
 fn a_move_is_planned_with_no_drain_and_no_recreate_while_nodes_go_down_and_cuts_hold() {
     for (nodes, picks) in [(NODES, 2), (FIVE_VOTERS, 3)] {
         let (mut moves, mut downs, mut cuts, mut picked) = (0, 0, 0, BTreeSet::new());
-        for seed in 1..=100 {
+        for seed in 1..=150 {
             let plan = plan(seed, 40, nodes);
             for m in plan.iter() {
                 let Step::Move { pick, .. } = m.step else {
@@ -5968,6 +6140,7 @@ fn a_move_is_planned_with_no_drain_and_no_recreate_while_nodes_go_down_and_cuts_
                         Step::Drain(_)
                             | Step::Move { .. }
                             | Step::Behind { .. }
+                            | Step::LoseState { .. }
                             | Step::Recreate(_)
                     )
                 });
@@ -5985,6 +6158,38 @@ fn a_move_is_planned_with_no_drain_and_no_recreate_while_nodes_go_down_and_cuts_
         );
         assert_eq!(picked, (0..picks).collect(), "{nodes} Nodes");
     }
+}
+
+/// thoth-ng-5eyq.26.8: some seeds' plans lose a Replica's state, each of the three Replicas of a
+/// Shard and each of the three losses, with no other Node down, no drain or Move and no recreate
+/// of its Collection beginning for [`LOSE_HOLD`] after it.
+#[test]
+fn a_loss_of_state_is_planned_of_each_replica_with_no_other_node_down_and_no_recreate() {
+    let (mut losses, mut picked) = (0, BTreeSet::new());
+    for seed in 1..=100 {
+        let plan = plan(seed, 40, NODES);
+        for l in plan.iter() {
+            let Step::LoseState { shard, pick, what } = l.step else {
+                continue;
+            };
+            losses += 1;
+            picked.insert((pick, what));
+            let within = |p: &&Planned| p.at > l.at && p.at < l.at + LOSE_HOLD;
+            let overlapping = (plan.iter().filter(within)).find(|p| match p.step {
+                Step::Recreate(c) => c == shard / SHARDS,
+                Step::Down(..)
+                | Step::Behind { .. }
+                | Step::LoseState { .. }
+                | Step::Drain(_)
+                | Step::Move { .. } => true,
+                _ => false,
+            });
+            assert!(overlapping.is_none(), "seed {seed}: {overlapping:?}");
+        }
+    }
+    assert!(losses >= 20, "{losses}");
+    let all: BTreeSet<_> = (0..3).flat_map(|p| (0..3).map(move |w| (p, w))).collect();
+    assert_eq!(picked, all);
 }
 
 /// The cluster simulation over `THOTH_CLUSTER_SIM_SEEDS` seeds (1 by default, the short run of

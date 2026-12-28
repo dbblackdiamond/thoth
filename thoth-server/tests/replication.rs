@@ -1923,10 +1923,12 @@ fn a_node_moves_on_from_a_data_replica_whose_catalog_lags() {
     });
 }
 
-/// A filesystem on the real one on which no Replication WAL opens: its directory is never made.
+/// A filesystem on the real one on which no Replication WAL opens, its directory never made,
+/// until `made`.
 #[derive(Default)]
 struct NoWal {
     refused: AtomicU64,
+    made: AtomicBool,
 }
 
 impl Fs for NoWal {
@@ -1949,7 +1951,7 @@ impl Fs for NoWal {
         RealFs.list(dir)
     }
     fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
-        if path.file_name().is_some_and(|n| n == "wal") {
+        if path.file_name().is_some_and(|n| n == "wal") && !self.made.load(Ordering::SeqCst) {
             self.refused.fetch_add(1, Ordering::SeqCst);
             return Err(FsError::Io(std::io::Error::other(
                 "no Replication WAL here",
@@ -1974,7 +1976,8 @@ fn readyz(node: &Node) -> (StatusCode, Value) {
 /// The Shard's Primary Replica's Node, of three holding a Collection of one Shard written
 /// `writes` times, is stopped, `damage` done to its Replication WAL directory, and restarted
 /// on `fs`, each Node configured by `configure`: its Replica does not start, saying one of
-/// `causes`. The Node lists the Shard not open, is not ready and refuses calls; it neither
+/// `causes`, a failure of its disk, not its state lost ([`rebuilt_at_its_restart`]). The Node
+/// lists the Shard not open, is not ready and refuses calls; it neither
 /// stands for election nor initializes a group, though it initialized this one; the two others
 /// go on serving. The two others, the one restarted, its index among them and directories,
 /// and the Collection.
@@ -2083,42 +2086,263 @@ struct Refused {
     c: Collection,
 }
 
+/// Node `node` of `network` refuses each Replication group message sent to it whose kind
+/// `refused` picks; returns the handler it served with before, to serve with again
+/// ([`restore`]).
+fn refusing(network: &InMemoryNetwork, node: Uuid, refused: fn(&str) -> bool) -> Handler {
+    wrap(network, node, |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if !group_message(&request).is_some_and(|m| refused(&m)) {
+                return handler(request);
+            }
+            let mut refused = Vec::new();
+            let answer = Err::<(), String>("cut off by the test".into());
+            ciborium::into_writer(&answer, &mut refused).unwrap();
+            Box::pin(async move { refused })
+        })
+    })
+}
+
+/// The Data Replicas and the Search-only Replicas of the committed Membership of the group of
+/// Shard `identity`, as `node`'s Replica holds it.
+fn membership_on(node: &Node, identity: ShardIdentity) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
+    let replica = replica_on(node, identity);
+    let m = replica.raft().metrics().borrow_watched().clone();
+    let held = m.committed_membership_config.membership();
+    let data = held.voter_ids().map(Uuid::from_u128).collect();
+    let others = held.non_write_voter_ids().map(Uuid::from_u128).collect();
+    (data, others)
+}
+
+/// The Shard's Primary Replica's Node, of three holding a Collection of one Shard written
+/// `writes` times, is stopped, `damage` done to its Replication WAL directory, and restarted
+/// on `fs`, each Node configured by `configure` and keeping little of its Replication WAL: its
+/// Replica's state is lost, saying one of `causes` (thoth-ng-5eyq.26.8). Its Node is ready all
+/// along, naming the Shard among those it rebuilds. The group's Primary Replica takes the
+/// Replica out of the Membership first, the two others committing every write meanwhile; once
+/// its Node reclaimed what was left of it, it is placed again, empty, and added back as a new
+/// member, its group messages refused: held so, it has cast no vote and initialized no group,
+/// though it initialized this one. Let through, it is sent a Shard snapshot, serves Replica
+/// generation 1 or later and is a Data Replica again, the Collection never dropped and no Node
+/// restarted by hand; it holds every write as the others do, its Node serves the Collection, and
+/// names the Shard among those it rebuilds no more. With `restart`, the Data Replicas refuse to
+/// confirm the Membership until its Node, out of the Placement and its state not reclaimed, is
+/// restarted: it opens nothing of the Shard and is not placed meanwhile, then resumes the
+/// rebuild. The three Nodes and the Collection.
+fn rebuilt_at_its_restart(
+    writes: u64,
+    damage: fn(&Path),
+    (fs, configure): (Arc<dyn Fs>, fn(&mut Config)),
+    causes: &[&str],
+    restart: bool,
+) -> (Vec<Node>, Collection) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let configs = retaining(dirs.iter().map(|d| {
+        let mut config = node_config(d.path(), deadline);
+        configure(&mut config);
+        config
+    }));
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let identity = c.identity(0);
+    // With no write, the Data Replica that initialized the group.
+    let k = led(&nodes, identity);
+    let write = |node: &Node, i: u64| {
+        runtime().block_on(async {
+            let put = || put(node, "replicated", i, "");
+            let (status, written) = until_ok(Duration::from_secs(60), put).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        })
+    };
+    for i in 0..writes {
+        write(&nodes[k], i);
+    }
+    let down = nodes.remove(k);
+    let lost = down.id();
+    network.stop(&lost.to_string());
+    stop(down);
+    // The two others elect, and serve.
+    write(&nodes[0], 100);
+    let wal = (dirs[k].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1")
+        .join("wal");
+    damage(&wal);
+    // From now on, any vote or Pre-Vote is the restarted Node's.
+    let votes = Arc::new(AtomicU64::new(0));
+    for node in &nodes {
+        wrap(&network, node.id(), |handler| {
+            let counted = counting("Vote", &votes, handler);
+            counting("PreVote", &votes, counted)
+        });
+    }
+    // Its reclaim held: no Primary Replica confirms the Membership to its Node.
+    let unconfirmed: Vec<(Uuid, Handler)> = (nodes.iter().filter(|_| restart))
+        .map(|n| (n.id(), refusing(&network, n.id(), |m| m == "Membership")))
+        .collect();
+    let mut back = up(Arc::clone(&fs), &configs[k], &network);
+    let mut cut = refusing(&network, lost, |_| true);
+    let others: BTreeSet<Uuid> = nodes.iter().map(Node::id).collect();
+    until(Duration::from_secs(120), "out of the Membership", || {
+        membership_on(&nodes[0], identity).0 == others
+    });
+    let (status, ready) = readyz(&back);
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    let listed = &ready["rebuilding"];
+    assert_eq!(listed[0]["collection_id"], json!(c.id), "{ready}");
+    let cause = listed[0]["cause"].as_str().unwrap_or_default();
+    assert!(causes.iter().any(|c| cause.contains(c)), "{ready}");
+    assert_eq!(ready["not_open"], json!([]), "{ready}");
+    // The two others commit meanwhile, past what they retain.
+    for i in 200..240 {
+        write(&nodes[i as usize % 2], i);
+    }
+    let placed = |back: &Node| {
+        let catalog = back.coordinator.catalog();
+        let c = catalog.collection(1, "replicated").unwrap();
+        c.shards[0].placement.contains(&lost)
+    };
+    if restart {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            assert!(!placed(&back), "placed before its state was reclaimed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        network.stop(&lost.to_string());
+        stop(back);
+        back = up(Arc::clone(&fs), &configs[k], &network);
+        cut = refusing(&network, lost, |_| true);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            assert!(!placed(&back), "placed before its state was reclaimed");
+            let running = back.coordinator.groups().running_replicas();
+            assert!(running.is_empty(), "opened before it was placed again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (status, ready) = readyz(&back);
+        assert_eq!(status, StatusCode::OK, "{ready}");
+        assert_eq!(
+            ready["rebuilding"][0]["collection_id"],
+            json!(c.id),
+            "{ready}"
+        );
+    }
+    for (node, handler) in unconfirmed {
+        restore(&network, node, handler);
+    }
+    until(
+        Duration::from_secs(120),
+        "placed again and added back",
+        || placed(&back) && membership_on(&nodes[0], identity).1 == BTreeSet::from([lost]),
+    );
+    let (status, ready) = readyz(&back);
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["rebuilding"][0]["shard"], json!(1), "{ready}");
+    assert_eq!(votes.load(Ordering::SeqCst), 0);
+    let held = replica_on(&back, identity)
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .clone();
+    assert_eq!(held.current_leader, None, "it holds no group of its own");
+    restore(&network, lost, cut);
+    until(Duration::from_secs(120), "a Data Replica again", || {
+        let catalog = back.coordinator.catalog();
+        let s = &catalog.collection(1, "replicated").unwrap().shards[0];
+        let mut all = others.clone();
+        all.insert(lost);
+        s.replacements.is_empty()
+            && membership_on(&nodes[0], identity).0 == all
+            && generation_on(&back, identity).is_some_and(|g| g >= 1)
+    });
+    until(Duration::from_secs(30), "named as rebuilt", || {
+        readyz(&back).1["rebuilding"] == json!([])
+    });
+    assert_eq!(readyz(&back).0, StatusCode::OK);
+    write(&back, 300);
+    nodes.insert(k, back);
+    let written = (0..writes).chain([100]).chain(200..240).chain([300]);
+    until(
+        Duration::from_secs(60),
+        "every write held everywhere",
+        || {
+            written
+                .clone()
+                .all(|i| held_everywhere(&nodes, &c, i) == [true; 3])
+        },
+    );
+    (nodes, c)
+}
+
+/// thoth-ng-5eyq.26.8: a Data Replica whose Replication WAL was removed while its Node was down,
+/// its selection record saying it ran there, rejoins its group as a new member, sent a Shard
+/// snapshot, its Node ready all along (INVARIANTS.md RS7).
 #[test]
-fn a_replica_whose_replication_wal_was_removed_while_its_node_was_down_does_not_start() {
+fn a_data_replica_whose_replication_wal_was_removed_while_its_node_was_down_is_rebuilt() {
     let removed: fn(&Path) = |wal| std::fs::remove_dir_all(wal).unwrap();
     let cause = "its Replication WAL is missing";
-    refused_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause]);
+    rebuilt_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause], false);
 }
 
-/// The Shard directory of a Replica that ran, its Replication WAL inside it, removed whole while
-/// its Node was down, nothing written: the Replica's selection record, outside the Shard
-/// directory, says it ran here, so it does not start, casts no vote and initializes no group,
-/// though it initialized this one, while the group goes on (INVARIANTS.md RS7).
+/// thoth-ng-5eyq.26.8: a Data Replica whose Replication WAL was removed while its Node was down,
+/// its Node restarted again while the rebuild is held after the Replica left its group: the
+/// rebuild resumes, the Replica opened only once placed again.
 #[test]
-fn a_replica_whose_shard_directory_was_removed_while_its_node_was_down_does_not_start() {
+fn a_data_replica_s_rebuild_resumes_after_its_node_restarts_partway() {
+    let removed: fn(&Path) = |wal| std::fs::remove_dir_all(wal).unwrap();
+    let cause = "its Replication WAL is missing";
+    rebuilt_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause], true);
+}
+
+/// thoth-ng-5eyq.26.8: a Data Replica's Shard directory and selection record both removed while
+/// its Node was down, its keyspaces kept: its Engine Shard's keyspaces in its Node's store, where
+/// no Replication WAL is, tell its state lost, and it is rebuilt.
+#[test]
+fn a_data_replica_whose_shard_directory_and_selection_record_were_removed_is_rebuilt() {
+    let removed: fn(&Path) = |wal| {
+        let shard = wal.parent().unwrap();
+        std::fs::remove_dir_all(shard).unwrap();
+        let collection = shard.parent().unwrap();
+        let data = collection.parent().unwrap().parent().unwrap();
+        let replicas = data.join("replicas").join(collection.file_name().unwrap());
+        std::fs::remove_file(replicas.join(shard.file_name().unwrap())).unwrap();
+    };
+    let cause = "where its Engine Shard opened here";
+    rebuilt_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause], false);
+}
+
+/// thoth-ng-5eyq.26.8: the Shard directory of a Data Replica that ran, its Replication WAL
+/// inside it, removed whole while its Node was down: its selection record, outside the Shard
+/// directory, says it ran there, so it is rebuilt as a new member, never started empty under its
+/// old identity.
+#[test]
+fn a_data_replica_whose_shard_directory_was_removed_while_its_node_was_down_is_rebuilt() {
     let removed: fn(&Path) = |wal| std::fs::remove_dir_all(wal.parent().unwrap()).unwrap();
     let cause = "its selection record";
-    let refused = refused_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause]);
-    let shard = refused.dirs[refused.k].path().join("collections");
-    let shard = shard.join(refused.c.id.to_string()).join("shard-1");
-    assert!(!shard.exists(), "a Shard directory made again for it");
+    rebuilt_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause], false);
 }
 
-/// A Replica's Replication WAL left without a segment while its Node was down, nothing written
-/// or applied: it does not start either, as its selection record says it ran here.
+/// thoth-ng-5eyq.26.8: a Data Replica's Replication WAL left without a segment while its Node was
+/// down is rebuilt too, as its selection record says it ran there.
 #[test]
-fn a_replica_whose_replication_wal_was_emptied_while_its_node_was_down_does_not_start() {
+fn a_data_replica_whose_replication_wal_was_emptied_while_its_node_was_down_is_rebuilt() {
     let emptied: fn(&Path) = |wal| {
         for segment in std::fs::read_dir(wal).unwrap() {
             std::fs::remove_file(segment.unwrap().path()).unwrap();
         }
     };
     let cause = "its selection record";
-    refused_at_its_restart(0, emptied, (Arc::new(RealFs), |_| ()), &[cause]);
+    rebuilt_at_its_restart(0, emptied, (Arc::new(RealFs), |_| ()), &[cause], false);
 }
 
+/// thoth-ng-5eyq.26.8: a Data Replica whose Replication WAL lost entries its Engine applied does
+/// not open, as no Applied position is consistent: told from a disk that failed, its state is
+/// lost, and it is rebuilt.
 #[test]
-fn a_replica_whose_replication_wal_lost_entries_its_engine_applied_does_not_start() {
+fn a_data_replica_whose_replication_wal_lost_entries_its_engine_applied_is_rebuilt() {
     // The last record, the last write's entry, torn.
     let torn: fn(&Path) = |wal| {
         let mut segments: Vec<_> = (std::fs::read_dir(wal).unwrap())
@@ -2138,27 +2362,35 @@ fn a_replica_whose_replication_wal_lost_entries_its_engine_applied_does_not_star
     let unsealed: fn(&mut Config) = |c| c.engine.log.seal_age = Duration::from_secs(3600);
     let cause = "no consistent Applied position, the Replica does not serve: the Replication \
                  WAL lacks entry";
-    refused_at_its_restart(5, torn, (Arc::new(RealFs), unsealed), &[cause]);
+    rebuilt_at_its_restart(5, torn, (Arc::new(RealFs), unsealed), &[cause], false);
 }
 
+/// A Replica whose Replication WAL does not open, its disk refusing it, is not taken for one
+/// whose state is lost: its Node lists its Shard not open and is not ready, and nothing asks the
+/// Catalog to rebuild it (thoth-ng-5eyq.26.8).
 #[test]
 fn a_replica_whose_replication_wal_does_not_open_does_not_start() {
     let fs = Arc::new(NoWal::default());
     let on: (Arc<dyn Fs>, fn(&mut Config)) = (fs.clone(), |_| ());
-    refused_at_its_restart(2, |_| (), on, &["no Replication WAL here"]);
+    let refused = refused_at_its_restart(2, |_| (), on, &["no Replication WAL here"]);
     assert!(fs.refused.load(Ordering::SeqCst) >= 1);
+    let catalog = refused.back.coordinator.catalog();
+    let s = &catalog.collection(1, "replicated").unwrap().shards[0];
+    assert!(s.replacements.is_empty() && s.placement.contains(&refused.back.id()));
+    assert_eq!(readyz(&refused.back).1["rebuilding"], json!([]));
 }
 
-/// A Node whose Replica did not start lists its Shard not open until its Collection is
-/// dropped; then the drop removes what the Node holds, the Shard is listed no more, and the
-/// Node is ready again and opens what the Catalog places on it next, with no restart. So does
-/// a Node restarted mid-drop on a Catalog, its last snapshot's, that still holds the
-/// Collection Active: it opens the Shard the drop half removed, which does not open.
+/// A Node whose Replica did not start, its disk refusing its Replication WAL, lists its Shard
+/// not open until its Collection is dropped; then the drop removes what the Node holds, the
+/// Shard is listed no more, and the Node is ready again and opens what the Catalog places on it
+/// next, with no restart. So does a Node restarted mid-drop on a Catalog, its last snapshot's,
+/// that still holds the Collection Active: it opens the Shard the drop half removed, which does
+/// not open.
 #[test]
 fn a_node_whose_replica_did_not_start_is_ready_again_once_its_collection_is_dropped() {
-    let removed: fn(&Path) = |wal| std::fs::remove_dir_all(wal).unwrap();
-    let cause = "its Replication WAL is missing";
-    let refused = refused_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause]);
+    let fs = Arc::new(NoWal::default());
+    let on: (Arc<dyn Fs>, fn(&mut Config)) = (fs.clone(), |_| ());
+    let refused = refused_at_its_restart(2, |_| (), on, &["no Replication WAL here"]);
     let Refused {
         nodes,
         back,
@@ -2176,6 +2408,7 @@ fn a_node_whose_replica_did_not_start_is_ready_again_once_its_collection_is_drop
         back.coordinator.not_open().is_empty()
     });
     assert_eq!(readyz(&back).0, StatusCode::OK);
+    fs.made.store(true, Ordering::SeqCst);
     create(&nodes[0], &decl("next", 1, 3));
     let catalog = || back.coordinator.catalog();
     until(Duration::from_secs(60), "not in its Catalog", || {

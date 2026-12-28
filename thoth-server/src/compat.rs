@@ -644,6 +644,12 @@ fn changes_0_0_4() -> Vec<Change> {
             source: Some(node(3)),
         },
         Change::SearchOnlyPlaced { id, shard: 2 },
+        // A Data Replica whose state is lost, rebuilt as a new member (thoth-ng-5eyq.26.8).
+        Change::DataReplicaLost {
+            id,
+            shard: 1,
+            node: node(2),
+        },
     ]
 }
 
@@ -719,7 +725,8 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::ReplacementEmpty { .. }
         | Change::DataReplicaReplaced { .. }
         | Change::ShardIndexesActive { .. }
-        | Change::SearchOnlyPlaced { .. } => {}
+        | Change::SearchOnlyPlaced { .. }
+        | Change::DataReplicaLost { .. } => {}
     }
 }
 

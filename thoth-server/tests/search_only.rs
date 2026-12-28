@@ -694,6 +694,88 @@ fn a_search_only_replica_whose_shard_directory_was_lost_is_rebuilt_from_a_shard_
     searches_find(&nodes, "searched", 100);
 }
 
+/// A Search-only Replica whose Replication WAL was damaged while its Node was down, a segment
+/// missing between two it holds: its open tells its state lost, not its disk failed, and its
+/// Node, ready, rebuilds it under a new Replica incarnation, which its Primary Replica adds in its
+/// stead and sends a Shard snapshot; it holds every write, the Data Replicas as they were
+/// (thoth-ng-5eyq.26.8).
+#[test]
+fn a_search_only_replica_whose_replication_wal_is_damaged_is_rebuilt_under_a_new_incarnation() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| retaining(node_config(d.path(), Duration::from_secs(30))))
+        .collect();
+    let mut nodes = cluster(&network, &configs);
+    create(&nodes[0], &decl("searched", 3, 4));
+    let (c, identity, on, replica) = search_only(&nodes, "searched");
+    let data = c.shards[0].data_replicas.clone();
+    for i in 0..10 {
+        write(&nodes[i as usize % 4], "searched", i);
+    }
+    let s_at = at(&nodes, on);
+    until(Duration::from_secs(60), "caught up", || {
+        caught_up(&nodes, &nodes[s_at], identity)
+    });
+    let k = (dirs.iter())
+        .position(|d| configs_dir_of(&nodes[s_at]) == d.path())
+        .unwrap();
+    stop(kill(&network, &mut nodes, s_at));
+    for i in 10..100 {
+        write(&nodes[i as usize % 3], "searched", i);
+    }
+    let wal = (dirs[k].path().join("collections").join(c.id.to_string()))
+        .join("shard-1")
+        .join("wal");
+    let mut segments: Vec<String> = (std::fs::read_dir(&wal).unwrap())
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    segments.sort();
+    let last = segments.last().unwrap();
+    let (n, suffix) = last.split_at(20);
+    let past = format!("{:020}{suffix}", n.parse::<u64>().unwrap() + 2);
+    std::fs::copy(wal.join(last), wal.join(past)).unwrap();
+    network.heal();
+    nodes.insert(s_at, up(&configs[k], &network));
+    until(
+        Duration::from_secs(120),
+        "rebuilt under a new incarnation",
+        || {
+            let anew = search_only(&nodes, "searched").3;
+            anew != replica
+                && membership(&nodes, identity) == (data.clone(), BTreeSet::from([anew]))
+                && running(&nodes[s_at], identity)
+                    .and_then(|r| r.shard())
+                    .is_some_and(|s| s.generation() >= 1)
+                && caught_up(&nodes, &nodes[s_at], identity)
+        },
+    );
+    let readyz = {
+        let started = thoth_server::admin::Started::default();
+        let _ = started.set(Arc::clone(&nodes[s_at].coordinator));
+        let admin = thoth_server::admin::router(started, thoth_engine::telemetry::Telemetry::new());
+        runtime().block_on(call(&admin, "GET", "/readyz", ""))
+    };
+    assert_eq!(readyz.0, StatusCode::OK, "{}", readyz.1);
+    let d = at(&nodes, *data.first().unwrap());
+    // One outside the majority that acknowledged may apply later.
+    until(Duration::from_secs(30), "a Data Replica caught up", || {
+        caught_up(&nodes, &nodes[d], identity)
+    });
+    for i in 0..100 {
+        assert!(held(&nodes[d], identity, i).is_some(), "pk-{i}");
+        assert_eq!(
+            held(&nodes[s_at], identity, i),
+            held(&nodes[d], identity, i),
+            "pk-{i}"
+        );
+    }
+    assert_eq!(
+        same(&nodes).collection(1, "searched").unwrap().shards[0].data_replicas,
+        data
+    );
+}
+
 /// A Search-only Replica cut off from its group, its Node drained: its Primary Replica takes it
 /// out of its group's Membership, then the Catalog stops placing it, and the Node may leave. Its
 /// Node, which no Primary Replica confirms the committed Membership to meanwhile, stops its
@@ -1010,14 +1092,15 @@ impl Drop for Release {
     }
 }
 
-/// A Search-only Replica whose Shard directory, selection record and keyspaces (its Node's whole
-/// store of them) were all lost while its Node was down, which leaves nothing to tell it from one
-/// never started: it starts empty under the Replica incarnation it ran under, and its Primary
-/// Replica, which lets a Search-only Replica's log revert, sends it a Shard snapshot and the
-/// Replication WAL. The group serves on. (With its keyspaces kept, its Shard refuses to open, as
-/// they hold what it acknowledged.)
-#[test]
-fn a_search_only_replica_that_lost_all_its_state_is_sent_it_again_under_its_incarnation() {
+/// A Replica whose Shard directory, selection record and keyspaces (its Node's whole store of
+/// them) were all lost while its Node was down, its Node id kept: its Node tells the store lost
+/// at its start, so that it is not taken for one never started, and the Replica is rebuilt
+/// (thoth-ng-5eyq.26.8). A Search-only Replica is so under a new Replica incarnation, which its
+/// Primary Replica adds in its stead; a Data Replica leaves its group's Membership, its group
+/// messages refused meanwhile, then rejoins as a new member. Either
+/// is sent a Shard snapshot and the Replication WAL, and holds every write; the group serves on,
+/// its Membership what it was but for the incarnation.
+fn all_its_state_lost(pick: usize) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let configs: Vec<Config> = (dirs.iter())
@@ -1030,7 +1113,15 @@ fn a_search_only_replica_that_lost_all_its_state_is_sent_it_again_under_its_inca
     for i in 0..10 {
         write(&nodes[i as usize % 4], "searched", i);
     }
-    let s_at = at(&nodes, on);
+    // The Search-only Replica's Node, or a Data Replica's but the Primary Replica's.
+    let lost = match pick {
+        2 => on,
+        _ => {
+            let primary = nodes[led(&nodes, identity)].id();
+            *data.iter().find(|d| **d != primary).unwrap()
+        }
+    };
+    let s_at = at(&nodes, lost);
     until(Duration::from_secs(60), "caught up", || {
         caught_up(&nodes, &nodes[s_at], identity)
     });
@@ -1041,23 +1132,46 @@ fn a_search_only_replica_that_lost_all_its_state_is_sent_it_again_under_its_inca
     for i in 10..100 {
         write(&nodes[i as usize % 3], "searched", i);
     }
-    let lost = |dir: &str| (dirs[k].path().join(dir).join(c.id.to_string())).join("shard-1");
-    std::fs::remove_dir_all(lost("collections")).unwrap();
-    std::fs::remove_file(lost("replicas")).unwrap();
+    let dir = |dir: &str| (dirs[k].path().join(dir).join(c.id.to_string())).join("shard-1");
+    std::fs::remove_dir_all(dir("collections")).unwrap();
+    std::fs::remove_file(dir("replicas")).unwrap();
     std::fs::remove_dir_all(dirs[k].path().join("directories")).unwrap();
     network.heal();
     nodes.insert(s_at, up(&configs[k], &network));
-    until(Duration::from_secs(120), "sent a Shard snapshot", || {
+    let (_, _, _, anew) = match pick {
+        2 => {
+            until(Duration::from_secs(120), "placed anew", || {
+                search_only(&nodes, "searched").3 != replica
+            });
+            search_only(&nodes, "searched")
+        }
+        _ => {
+            // Its group messages refused meanwhile: out of the Membership first, never back
+            // under the id it ran under with what it lost.
+            let cut = refusing(&network, lost, |_| true);
+            let others: BTreeSet<Uuid> = data.iter().copied().filter(|d| *d != lost).collect();
+            until(Duration::from_secs(120), "out of the Membership", || {
+                membership(&nodes, identity).0 == others
+            });
+            restore(&network, lost, cut);
+            (c.clone(), identity, on, replica)
+        }
+    };
+    until(Duration::from_secs(180), "sent a Shard snapshot", || {
         running(&nodes[s_at], identity)
             .and_then(|r| r.shard())
             .is_some_and(|s| s.generation() >= 1)
+            && membership(&nodes, identity) == (data.clone(), BTreeSet::from([anew]))
+            && same(&nodes).collection(1, "searched").unwrap().shards[0]
+                .replacements
+                .is_empty()
             && caught_up(&nodes, &nodes[s_at], identity)
     });
     write(&nodes[0], "searched", 100);
     until(Duration::from_secs(30), "caught up again", || {
         caught_up(&nodes, &nodes[s_at], identity)
     });
-    let d = at(&nodes, *data.first().unwrap());
+    let d = at(&nodes, *data.iter().find(|d| **d != lost).unwrap());
     // One outside the majority that acknowledged may apply later.
     until(Duration::from_secs(30), "a Data Replica caught up", || {
         caught_up(&nodes, &nodes[d], identity)
@@ -1070,16 +1184,25 @@ fn a_search_only_replica_that_lost_all_its_state_is_sent_it_again_under_its_inca
             "pk-{i}"
         );
     }
-    assert_eq!(
-        membership(&nodes, identity),
-        (data, BTreeSet::from([replica]))
-    );
+    assert_eq!(membership(&nodes, identity), (data, BTreeSet::from([anew])));
+    searches_find(&nodes, "searched", 101);
+}
+
+#[test]
+fn a_search_only_replica_that_lost_all_its_state_is_rebuilt_under_a_new_incarnation() {
+    all_its_state_lost(2);
+}
+
+#[test]
+fn a_data_replica_that_lost_all_its_state_rejoins_its_group_as_a_new_member() {
+    all_its_state_lost(1);
 }
 
 /// A group idle with a Search-only Replica: its Primary Replica's Raft publishes its metrics a
 /// few times a heartbeat, not in a loop (thoth-ng-5eyq.54). openraft publishes them at each
 /// turn of its core, so an `allow_next_revert` at each change of them woke the task that sent
-/// it, which sent another, a core busy for good and a log line each turn.
+/// it, which sent another, a core busy for good and a log line each turn. No Replica's log is
+/// let revert since (thoth-ng-5eyq.26.8); the test guards any task that waits on the metrics.
 #[test]
 fn an_idle_group_with_a_search_only_replica_does_not_keep_its_primary_replica_busy() {
     let network = InMemoryNetwork::new(0, Faults::default());

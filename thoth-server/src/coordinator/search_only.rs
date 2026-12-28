@@ -5,7 +5,8 @@
 //! rebuild of one whose state is lost, which waits on the Catalog's majority, and the reclaim of
 //! one the Catalog no longer places, which waits for its group's committed Membership to no
 //! longer hold it (INVARIANTS.md RS8). A step that fails is tried again on the same thread, each
-//! time after a longer wait ([`Backoff`]).
+//! time after a longer wait ([`Backoff`]). So too for a Data Replica here whose state is lost,
+//! rebuilt as a new member of its group (INVARIANTS.md RS7, thoth-ng-5eyq.26.8).
 use super::dropping::remove_tree;
 use super::*;
 use crate::catalog::ShardRange;
@@ -16,7 +17,7 @@ use std::sync::Weak;
 /// What a Node does for one of its Replicas of a replicated Shard ([`Coordinator::search_only`]).
 #[derive(Clone, Copy)]
 enum Task {
-    /// Rebuilds a Search-only Replica placed here that lost its state.
+    /// Rebuilds a Replica placed here that lost its state, why.
     Rebuild,
     /// Reclaims the state of a Replica the Catalog no longer places here.
     Reclaim,
@@ -59,6 +60,8 @@ impl Coordinator {
         let mut wake = lock(&self.search_only_wake);
         let wake = wake.get_or_insert_with(|| {
             let (wake, woken) = sync_channel(1);
+            let wake = Arc::new(wake);
+            self.groups.on_lost(Arc::downgrade(&wake));
             let this = Arc::downgrade(self);
             // Ends once the Coordinator, which holds `wake`, is dropped.
             let looks = move || {
@@ -78,15 +81,21 @@ impl Coordinator {
         let _ = wake.try_send(());
     }
 
-    /// One look: starts, on a thread of its own, the rebuild of each Search-only Replica placed
-    /// here that lost its state ([`Self::rebuild`]), the reclaim of each Replica of an active
-    /// replicated Shard no longer placed here whose state remains ([`Self::reclaim`]): a
-    /// Search-only Replica removed as its Node drains, or as this Node replaces a Data Replica
-    /// of its Shard; and the report of each Shard this Node replaces a Data Replica of, not placed
-    /// here yet, of which it holds no state ([`Self::empty`]). One task at a time per Shard,
-    /// claimed in `search_only`.
+    /// One look: starts, on a thread of its own, the rebuild of each Replica placed here that
+    /// lost its state and that its group takes back ([`Self::rebuild`], `ShardRange::rebuilds`),
+    /// told so by its files before it opens (`groups::lost_state`) or by its open
+    /// (`Groups::lost`); the reclaim of each Replica of an active replicated Shard no longer placed
+    /// here whose state remains ([`Self::reclaim`]): a Search-only Replica removed as its Node
+    /// drains, or as this Node replaces a Data Replica of its Shard, or a Data Replica lost here;
+    /// and the report of each Shard this Node replaces a Data Replica of, not placed here yet, of
+    /// which it holds no state ([`Self::empty`]). One task at a time per Shard, claimed in
+    /// `search_only`. Only a Replica that does not run is looked for a state lost.
     fn look_at_search_only(self: &Arc<Self>) {
         let (catalog, here) = (self.catalog.snapshot(), self.node_id());
+        let told: Vec<_> = lock(&self.groups.rebuilding).keys().copied().collect();
+        let claimed = lock(&self.search_only).clone();
+        let idle: Vec<_> = told.into_iter().filter(|i| !claimed.contains(i)).collect();
+        self.told_rebuilt(&idle);
         let active = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active);
         for c in active {
             for (at, s) in (c.shards.iter().enumerate()).filter(|(_, s)| s.replicated()) {
@@ -95,30 +104,48 @@ impl Coordinator {
                 let given = (s.search_only_replicas.get(&here))
                     .unwrap_or(&here)
                     .as_u128();
-                let task = match s.placement.contains(&here) {
-                    true if s.search_only_replicas.contains_key(&here)
-                        && crate::groups::lost_state(&*self.fs, &placement) =>
-                    {
-                        Task::Rebuild
-                    }
-                    true if self
-                        .groups
-                        .member_id(identity)
-                        .is_some_and(|id| id != given) =>
+                let lost = || match self.groups.lost(identity) {
+                    Some(why) => Some(why),
+                    None if self.groups.member_id(identity).is_some() => None,
+                    None => crate::groups::lost_state(&*self.fs, &placement).ok()?,
+                };
+                let placed = s.placement.contains(&here);
+                let cause = (placed && s.rebuilds(here)).then(lost).flatten();
+                let task = match (placed, &cause) {
+                    (true, Some(_)) => Task::Rebuild,
+                    (true, None)
+                        if self
+                            .groups
+                            .member_id(identity)
+                            .is_some_and(|id| id != given) =>
                     {
                         Task::Reopen
                     }
-                    false if self.holds_state(c.id, identity, &placement) => Task::Reclaim,
-                    false if replacing(s, here) => Task::Empty,
+                    // A Data Replica lost here is reclaimed, its state or none, only once out
+                    // of its group's committed Membership.
+                    (false, _)
+                        if self.holds_state(c.id, identity, &placement) || rejoins(s, here) =>
+                    {
+                        Task::Reclaim
+                    }
+                    (false, _) if replacing(s, here) => Task::Empty,
                     _ => continue,
                 };
                 if !lock(&self.search_only).insert(identity) {
                     continue;
                 }
+                if let Some(why) = &cause {
+                    lock(&self.groups.rebuilding).insert(identity, why.clone());
+                }
                 let claim = Claim(Arc::downgrade(self), identity);
                 let run = move || {
                     match task {
-                        Task::Rebuild => Self::rebuild(&claim.0, identity),
+                        Task::Rebuild => {
+                            Self::rebuild(&claim.0, identity, cause.unwrap_or_default());
+                            if let Some(this) = claim.0.upgrade() {
+                                this.told_rebuilt(&[identity]);
+                            }
+                        }
                         Task::Reclaim => Self::reclaim(&claim.0, identity),
                         Task::Empty => Self::empty(&claim.0, identity),
                         Task::Reopen => Self::reopen(&claim.0, identity),
@@ -134,23 +161,37 @@ impl Coordinator {
     }
 
     /// Whether this Node holds anything of its Replica of Shard `identity` of Collection `id`,
-    /// kept at `placement`: its host, its Shard directory or its selection record.
+    /// kept at `placement`: its host, its Shard directory, its selection record or its keyspaces.
     fn holds_state(&self, id: Uuid, identity: ShardIdentity, placement: &Placement) -> bool {
         let hosted = lock(&self.hosts).get(&id).cloned();
         (hosted.iter().flat_map(|h| &h.shards)).any(|s| s.identity == identity)
             || placement.root.exists()
             || placement.record.exists()
+            || !self.engine.generations(identity).is_empty()
     }
 
-    /// Rebuilds this Node's Search-only Replica of Shard `identity`, whose state is lost: has the
-    /// Catalog place it anew under a new Replica incarnation ([`Change::SearchOnlyLost`]), then
-    /// removes what is left of its state, then opens it empty under the new one, which its
-    /// Primary Replica adds and sends a Shard snapshot and the Replication WAL. The commit comes
-    /// first: a cut after the removal finds no Replica to open under the incarnation lost, which
-    /// its group holds entries for. One whose Shard is no longer placed here is left.
-    fn rebuild(this: &Weak<Self>, identity: ShardIdentity) {
+    /// Rebuilds this Node's Replica of Shard `identity`, whose state is lost for `cause`, logged
+    /// first, as what is left of it is deleted after (replication design section 9, "A Replica
+    /// that cannot open").
+    ///
+    /// A Search-only Replica: has the Catalog place it anew under a new Replica incarnation
+    /// ([`Change::SearchOnlyLost`]), then closes it, if open, and removes what is left of its
+    /// state, then opens it empty under the new one, which its Primary Replica adds and sends a
+    /// Shard snapshot and the Replication WAL. The commit comes first: a cut after the removal
+    /// finds no Replica to open under the incarnation lost, which its group holds entries for.
+    ///
+    /// A Data Replica, or the Replica of a Node replacing one: has the Catalog take it out of the
+    /// Placement ([`Change::DataReplicaLost`]); then reclaims what is left of it once its group's
+    /// committed Membership no longer holds it, and reports it holds none, which places it again,
+    /// empty ([`Self::reclaim`]), in this task: a look meanwhile passes over the Shard it claims,
+    /// and none may follow. It never opens under its Node's id while the Membership
+    /// holds that id, so never votes or initializes a group under it with what it lost
+    /// (INVARIANTS.md RS7). One whose Shard is no longer placed here, or that its group does not
+    /// take back (`ShardRange::rebuilds`), is left.
+    fn rebuild(this: &Weak<Self>, identity: ShardIdentity, cause: String) {
+        tracing::error!(shard = %identity.label(), cause, "a Replica here lost its state: what is left of it is deleted, and it is rebuilt from its Replication group");
         let mut backoff = Backoff::default();
-        loop {
+        let search_only = loop {
             let Some(this) = this.upgrade().filter(|t| t.stopping().is_none()) else {
                 return;
             };
@@ -158,15 +199,24 @@ impl Coordinator {
             let Some((c, at)) = locate(&catalog, identity) else {
                 return;
             };
-            let Some(&replica) = c.shards[at].search_only_replicas.get(&here) else {
+            let s = &c.shards[at];
+            if !s.rebuilds(here) {
                 return;
-            };
-            let shard = identity.shard_id;
-            let change = Change::SearchOnlyLost {
-                id: c.id,
-                shard,
-                node: here,
-                replica,
+            }
+            let (id, shard) = (c.id, identity.shard_id);
+            let replica = s.search_only_replicas.get(&here).copied();
+            let change = match replica {
+                Some(replica) => Change::SearchOnlyLost {
+                    id,
+                    shard,
+                    node: here,
+                    replica,
+                },
+                None => Change::DataReplicaLost {
+                    id,
+                    shard,
+                    node: here,
+                },
             };
             // Applying it refuses it too below the level; asked again until it is raised.
             let committed = (catalog.refuses_below_level(Level::REPLICATION, REPLICATED))
@@ -176,17 +226,27 @@ impl Coordinator {
                 );
             match committed {
                 Ok(_) => {
-                    tracing::warn!(collection = %c.name, collection_id = %c.id, shard, %replica, "a Search-only Replica here lost its state: it is rebuilt under a new Replica incarnation");
-                    break;
+                    match replica {
+                        Some(replica) => {
+                            tracing::warn!(collection = %c.name, collection_id = %c.id, shard, %replica, "a Search-only Replica here lost its state: it is rebuilt under a new Replica incarnation")
+                        }
+                        None => {
+                            tracing::warn!(collection = %c.name, collection_id = %c.id, shard, "a Replica here under its Node's id lost its state: it is rebuilt as a new member of its group, once out of its committed Membership")
+                        }
+                    }
+                    break replica.is_some();
                 }
                 Err(e) => {
                     if backoff.failed() {
-                        tracing::warn!(collection = %c.name, collection_id = %c.id, shard, error = %e, "a Search-only Replica here lost its state, and its rebuild is not recorded yet");
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, shard, error = %e, "a Replica here lost its state, and its rebuild is not recorded yet");
                     }
                 }
             }
             drop(this);
             std::thread::sleep(backoff.wait());
+        };
+        if !search_only {
+            return Self::reclaim(this, identity);
         }
         let mut backoff = Backoff::default();
         loop {
@@ -203,17 +263,14 @@ impl Coordinator {
             {
                 return;
             }
-            match this.remove_state(c, identity) {
-                Ok(()) => {
-                    // Opens it under the incarnation the Catalog now places: a Replica opening
-                    // waits on no group ([`Groups::start`]).
-                    let _change = lock(&this.changes);
-                    let catalog = this.catalog.snapshot();
-                    if let Some((c, _)) = locate(&catalog, identity) {
-                        this.reconcile(c);
-                    }
-                    return;
-                }
+            // Out of the reconcile's opens, which then opens it under the incarnation the
+            // Catalog now places: a Replica opening waits on no group ([`Groups::start`]).
+            let removed = this.closing(identity, || match this.take_out(identity) {
+                true => this.remove_state(c, identity),
+                false => Err("its Replica here did not close".into()),
+            });
+            match removed {
+                Ok(()) => return,
                 Err(cause) => {
                     if backoff.failed() {
                         tracing::error!(collection = %c.name, collection_id = %c.id, shard = identity.shard_id, cause, "what a Search-only Replica here left of its lost state is not removed yet");
@@ -228,8 +285,9 @@ impl Coordinator {
     /// Reclaims this Node's state of its Replica of Shard `identity`, which the Catalog no longer
     /// places here: a Search-only Replica its Primary Replica took out of its group as its Node
     /// drained ([`Change::SearchOnlyRemoved`]) or as this Node replaces a Data Replica of the
-    /// Shard ([`Change::ReplaceDataReplica`]), or a Data Replica replaced
-    /// ([`Change::DataReplicaReplaced`]). Stops it first, which fences it: no message for it
+    /// Shard ([`Change::ReplaceDataReplica`]), a Data Replica replaced
+    /// ([`Change::DataReplicaReplaced`]), or a Replica under its Node's id that lost its state
+    /// here ([`Change::DataReplicaLost`]). Stops it first, which fences it: no message for it
     /// finds it here. Then removes its state only once a Primary Replica confirms that its
     /// group's committed Membership holds none but the Data Replicas, the Nodes replacing them
     /// and the Search-only Replicas the Catalog places on other Nodes (replication design section
@@ -441,6 +499,75 @@ impl Coordinator {
         }
     }
 
+    /// Forgets why each Replica of the Shards `rebuilt` here was rebuilt, unless it is a Data
+    /// Replica still rejoining its group ([`Self::rebuilding`]).
+    fn told_rebuilt(&self, rebuilt: &[ShardIdentity]) {
+        let (catalog, here) = (self.catalog.snapshot(), self.node_id());
+        let rejoining = |identity: &ShardIdentity| {
+            let placed = locate(&catalog, *identity);
+            placed.is_some_and(|(c, at)| rejoins(&c.shards[at], here))
+        };
+        let mut told = lock(&self.groups.rebuilding);
+        for identity in rebuilt.iter().filter(|i| !rejoining(i)) {
+            told.remove(identity);
+        }
+    }
+
+    /// The Shards whose Replica here is rebuilt as its state is lost, and why: from the look that
+    /// tells it lost until its Search-only Replica reopens under a new Replica incarnation, or its
+    /// Data Replica is one of its group's again (`Change::DataReplicaReplaced`). This Node stays
+    /// ready meanwhile: `/readyz` lists them beside its other Shards, never among those not open.
+    pub fn rebuilding(&self) -> Vec<NotOpen> {
+        let (catalog, here) = (self.catalog.snapshot(), self.node_id());
+        let told = lock(&self.groups.rebuilding).clone();
+        let active = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active);
+        let mut listed = Vec::new();
+        for c in active {
+            for (at, s) in c.shards.iter().enumerate() {
+                let rejoining = || {
+                    rejoins(s, here).then(|| {
+                        "its Data Replica here, its state lost, rejoins its Replication group as a \
+                         new member"
+                            .to_owned()
+                    })
+                };
+                let told = told.get(&c.identity(at)).cloned();
+                if let Some(cause) = told.or_else(rejoining) {
+                    listed.push(NotOpen {
+                        collection: c.name.clone(),
+                        collection_id: c.id,
+                        shard: s.shard_id,
+                        cause,
+                    });
+                }
+            }
+        }
+        listed
+    }
+
+    /// At its start, for a Node that ran (its id kept) whose store of keyspaces is gone: writes
+    /// the selection record that each Replica `catalog` places here lacks, naming Replica
+    /// generation 0, so each is told lost (`groups::lost_state`) and rebuilt, never opened empty
+    /// under the id it ran under, which may have voted (INVARIANTS.md RS7). Before any opens.
+    pub(super) fn store_lost(&self, catalog: &Catalog) {
+        let here = self.node_id();
+        let active = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active);
+        for c in active {
+            let placed = (c.shards.iter().enumerate())
+                .filter(|(_, s)| s.replicated() && s.placement.contains(&here));
+            for (at, s) in placed {
+                let placement = self.placement(c.id, s.shard_id, c.identity(at));
+                let recorded = placement.selected().map(|g| g.is_some());
+                if let Err(e) = recorded.and_then(|held| match held {
+                    true => Ok(()),
+                    false => placement.select(0),
+                }) {
+                    tracing::error!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, error = %e, "this Node's store of keyspaces is lost, and the selection record of its Replica here is not written: it may open empty");
+                }
+            }
+        }
+    }
+
     /// Removes this Node's state of its Replica of Shard `identity` of `c`, closed: its
     /// keyspaces, every generation's, then its Shard directory, then its selection record, last,
     /// so a removal cut short is met again (`groups::lost_state`), and a Replica opens there
@@ -497,14 +624,15 @@ impl Coordinator {
 }
 
 /// The ids of the Replicas Shard `s`'s group keeps once this Node's, on `here`, is out: its Data
-/// Replicas, the Node replacing one but this one, and the Search-only Replicas the Catalog
-/// places on other Nodes. This Node's own id is never kept: a Node replacing a Data Replica that
-/// holds state of the Shard reclaims it only once the Membership holds no Replica under its id,
-/// so never a Data Replica's, which a recovery of the Catalog losing the change that placed it
-/// leaves listed as replacing, unplaced.
+/// Replicas, the Node replacing one, and the Search-only Replicas the Catalog places on other
+/// Nodes, none on this one. This Node's own id is never kept: a Node replacing a Data Replica
+/// that holds state of the Shard reclaims it only once the Membership holds no Replica under its
+/// id, so never a Data Replica's, which a recovery of the Catalog losing the change that placed it
+/// leaves listed as replacing, unplaced; nor does a Data Replica lost here, listed as replacing
+/// itself, before its group's Primary Replica took it out (`Change::DataReplicaLost`).
 fn kept(s: &ShardRange, here: Uuid) -> BTreeSet<u128> {
-    let replacing = s.replacements.values().filter(|y| **y != here);
-    let data = s.data_replicas.iter().chain(replacing);
+    let replacing = s.replacements.values();
+    let data = (s.data_replicas.iter().chain(replacing)).filter(|n| **n != here);
     let search_only = (s.search_only_replicas.iter()).filter(|(n, _)| **n != here);
     let search_only = search_only.map(|(_, r)| r.as_u128());
     data.map(Uuid::as_u128).chain(search_only).collect()
@@ -513,6 +641,12 @@ fn kept(s: &ShardRange, here: Uuid) -> BTreeSet<u128> {
 /// Whether Node `here` replaces a Data Replica of Shard `s` ([`ShardRange::replacements`]).
 fn replacing(s: &ShardRange, here: Uuid) -> bool {
     s.replacements.values().any(|y| *y == here)
+}
+
+/// Whether the Data Replica of Shard `s` on Node `here` lost its state there and rejoins its
+/// group ([`Change::DataReplicaLost`]).
+fn rejoins(s: &ShardRange, here: Uuid) -> bool {
+    s.replacements.get(&here) == Some(&here)
 }
 
 #[cfg(test)]
@@ -544,6 +678,17 @@ mod tests {
         };
         assert_eq!(kept(&s, n(4)), BTreeSet::from([1, 2, 3]));
         assert_eq!(kept(&s, n(5)), BTreeSet::from([1, 2, 3, 4]));
+        // thoth-ng-5eyq.26.8: a Data Replica lost on its Node, listed as replacing itself, is
+        // not kept by its own Node's reclaim, so its state goes only once the Membership holds
+        // it no more; another Node's keeps it.
+        let lost = ShardRange {
+            placement: BTreeSet::from([n(1), n(2)]),
+            replacements: BTreeMap::from([(n(3), n(3))]),
+            ..s
+        };
+        assert_eq!(kept(&lost, n(3)), BTreeSet::from([1, 2]));
+        assert_eq!(kept(&lost, n(5)), BTreeSet::from([1, 2, 3]));
+        assert!(rejoins(&lost, n(3)) && !rejoins(&lost, n(1)));
     }
 
     /// thoth-ng-5eyq.26.7: while a thread closes this Node's Replica of a Shard placed here, or

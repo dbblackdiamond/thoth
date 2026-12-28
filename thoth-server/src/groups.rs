@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -717,6 +717,9 @@ enum Member {
     Running(Arc<Replica>),
     /// Did not open, logged with why then.
     Failed,
+    /// Did not open, as its state is lost here, why: its Node rebuilds it
+    /// (`coordinator::search_only`).
+    Lost(String),
 }
 
 /// What runs the groups, made at the first group's start, so a Node of no replicated Shard
@@ -741,6 +744,12 @@ pub struct Groups {
     members: Arc<Mutex<HashMap<ShardIdentity, Member>>>,
     /// The Coordinator's Shards not open: a Replica that does not start is listed there.
     not_open: Arc<Mutex<Vec<NotOpen>>>,
+    /// What wakes the look at this Node's Replicas once one does not open as its state is lost
+    /// ([`Self::on_lost`]): a `Weak`, so it ends with the Coordinator holding it.
+    lost_wake: Arc<Mutex<Option<std::sync::Weak<std::sync::mpsc::SyncSender<()>>>>>,
+    /// The Shards whose Replica here is rebuilt as its state is lost, and why, from the look that
+    /// tells it lost to the end of its rebuild's task (`coordinator::search_only`).
+    pub(crate) rebuilding: Mutex<HashMap<ShardIdentity, String>>,
     /// The hand-overs of this Node's planned stop, once begun ([`Self::leave_all`]).
     leaving: Mutex<Option<tokio::task::JoinHandle<Vec<Option<bool>>>>>,
     /// Whether this Node's planned stop began, from then on: it takes no hand-over
@@ -1149,41 +1158,20 @@ fn not_open(
 }
 
 /// The Replication WAL directory of the replicated Shard kept at `placement`, made, and made
-/// durable, before its Engine Shard first opens there (`docs`): so one whose Replica ran here,
-/// as its durable selection record outside the Shard directory says (`Placement::lost`), or
-/// whose Engine Shard opened before, and whose Replication WAL is gone or empty lost it, the
-/// Shard directory with it or not, while the Node was down, and with it what its Replica voted
-/// and acknowledged. Such a Replica does not start, never voting or initializing a group again
-/// from nothing: refused, saying why, and listed not open.
-///
-/// shortcut: such a Replica stays listed not open, and its Node not ready, until its Collection
-/// is dropped; rejoin it under a new Replica generation, sent a Shard snapshot, once its group can
-/// take it back as a new member (thoth-ng-5eyq.26). A Replica that ran before selection records
-/// were written has none, and is refused only by its `docs`: no migration on this prototype
-/// branch.
+/// durable, before its Engine Shard first opens there (`docs`): so one whose Replica lost its
+/// state while its Node was down ([`lost_state`]), and with it what it voted and acknowledged,
+/// does not start, never voting or initializing a group again from nothing: refused, saying
+/// why. Its Node rebuilds such a Replica where its group takes it back (`ShardRange::rebuilds`,
+/// `coordinator::search_only`), and opens nothing of it meanwhile; one its group cannot take back
+/// is listed not open. A Replica that ran before selection records were written has none, and is
+/// told lost only by its `docs` or its keyspaces: no migration on this prototype branch.
 pub(crate) fn wal_dir(fs: &dyn Fs, placement: &Placement) -> Result<PathBuf, String> {
-    let root = &placement.root;
-    let wal = root.join("wal");
-    let lost = placement.lost(&wal);
-    if let Some(why) = lost.map_err(|e| format!("reading its selection record: {e}"))? {
+    if let Some(why) = lost_state(fs, placement)? {
         return Err(why);
     }
-    let held = match fs.list(root) {
-        Ok(names) => names,
-        Err(thoth_engine::fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            Vec::new()
-        }
-        Err(e) => return Err(format!("listing its Shard's directory: {e}")),
-    };
-    if held.iter().any(|n| n == "wal") {
+    let (root, wal) = (&placement.root, placement.root.join("wal"));
+    if listed(fs, root)?.iter().any(|n| n == "wal") {
         return Ok(wal);
-    }
-    if held.iter().any(|n| n == "docs") {
-        return Err(format!(
-            "its Replication WAL is missing ({}): its Replica does not start, as it may have \
-             voted or acknowledged entries it no longer holds",
-            wal.display()
-        ));
     }
     let made = (fs.create_dir_all(&wal)).and_then(|()| {
         // Each directory made, durable in its parent, up to `collections`.
@@ -1195,24 +1183,88 @@ pub(crate) fn wal_dir(fs: &dyn Fs, placement: &Placement) -> Result<PathBuf, Str
     Ok(wal)
 }
 
-/// Whether the Replica kept at `placement` lost its state while its Node was down, as
-/// [`wal_dir`] refuses it for: its selection record says it ran here, or its Engine Shard opened
-/// here, and its Replication WAL is gone or empty. A Search-only Replica so is rebuilt under a
-/// new Replica incarnation (`coordinator::search_only`). One that lost its keyspaces too (its
-/// Node's store of them) leaves nothing that tells it from one never started: it starts empty
-/// under its old incarnation, and its Primary Replica, which lets a Search-only Replica's log
-/// revert ([`keep_membership`]), sends it its state again.
-///
-/// shortcut: one whose selection record is lost with its Shard directory but whose keyspaces
-/// are kept is not told lost here, and its Shard refuses to open, as its keyspaces hold Seqs it
-/// acknowledged: it is listed not open and never runs; tell it lost from its keyspaces and
-/// rebuild it with thoth-ng-5eyq.26.
-pub(crate) fn lost_state(fs: &dyn Fs, placement: &Placement) -> bool {
-    if matches!(placement.lost(&placement.root.join("wal")), Ok(Some(_))) {
-        return true;
+/// The names in the Shard directory `root`; none if it is not there.
+fn listed(fs: &dyn Fs, root: &Path) -> Result<Vec<String>, String> {
+    match fs.list(root) {
+        Ok(names) => Ok(names),
+        Err(thoth_engine::fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Vec::new())
+        }
+        Err(e) => Err(format!("listing its Shard's directory: {e}")),
     }
-    let held = fs.list(&placement.root).unwrap_or_default();
-    held.iter().any(|n| n == "docs") && !held.iter().any(|n| n == "wal")
+}
+
+/// Whether this Node `node`'s Replica of Shard `identity`, its state lost, is rebuilt, as its
+/// Catalog `catalog` places it ([`ShardRange::rebuilds`]).
+fn takes_back(catalog: &Weak<CatalogStore>, identity: ShardIdentity, node: Uuid) -> bool {
+    let Some(store) = catalog.upgrade() else {
+        return false;
+    };
+    let catalog = store.snapshot();
+    crate::coordinator::locate(&catalog, identity)
+        .is_some_and(|(c, at)| c.shards[at].rebuilds(node))
+}
+
+/// Why the Replica kept at `placement` lost its state while its Node was down, if it did, as
+/// what its Node holds of it says before it opens (INVARIANTS.md RS7):
+///
+/// - its selection record says it ran here, and its Replication WAL holds no segment
+///   (`Placement::lost`);
+/// - its Engine Shard opened here, as its `docs` or its keyspaces in its Node's store show,
+///   and its Replication WAL is gone;
+/// - its Node's store holds no keyspaces of the Replica generation its selection record names,
+///   or marks them retired: the store lost, or a removal of its state cut short (a Node that
+///   finds its store lost writes the record each Replica placed lacks, `Coordinator::start`);
+/// - its selection record does not read, or there is none and it holds several generations, so
+///   which one it served is unknown.
+///
+/// Such a Replica is rebuilt, never opened (`coordinator::search_only`). One whose files say
+/// none of this, as one whose selection record alone was lost, opens in the one generation it
+/// holds (`Placement::to_open`): its Replication WAL holds what it voted. `Err` where its files do
+/// not read.
+pub(crate) fn lost_state(fs: &dyn Fs, placement: &Placement) -> Result<Option<String>, String> {
+    let reading = |e: std::io::Error| format!("reading its selection record: {e}");
+    let selected = match placement.selected() {
+        Err(e) if thoth_replication::state_lost(&e) => {
+            return Ok(Some(format!("its selection record: {e}")))
+        }
+        selected => selected.map_err(reading)?,
+    };
+    let (root, wal) = (&placement.root, placement.root.join("wal"));
+    if let Some(why) = placement.lost(&wal).map_err(reading)? {
+        return Ok(Some(why));
+    }
+    let held = listed(fs, root)?;
+    let (engine, identity) = (&placement.engine, placement.identity);
+    let keyspaces = engine.generations(identity);
+    let opened = held.iter().any(|n| n == "docs") || !keyspaces.is_empty();
+    if opened && !held.iter().any(|n| n == "wal") {
+        return Ok(Some(format!(
+            "its Replication WAL is missing ({}), where its Engine Shard opened here: it may have \
+             voted or acknowledged entries it no longer holds",
+            wal.display()
+        )));
+    }
+    let retired = engine.retired(identity);
+    if retired.map_err(|e| format!("reading its Node's store: {e}"))? {
+        return Ok(Some(
+            "its Node's store marks its keyspaces retired: a removal of its state was cut short"
+                .into(),
+        ));
+    }
+    let record = placement.record.display();
+    match selected {
+        Some(g) if !keyspaces.contains(&g) => Ok(Some(format!(
+            "its selection record ({record}) names Replica generation {g}, of which its Node's \
+             store holds no keyspaces"
+        ))),
+        None if placement.to_open().map_err(reading)?.is_none() => Ok(Some(format!(
+            "it has no selection record ({record}) and holds Replica generations {:?}: which \
+             one it served is unknown",
+            placement.held().unwrap_or_default()
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// How long a search's check that a Replica is its Shard's Primary Replica waits for a majority
@@ -1377,6 +1429,8 @@ impl Groups {
             op_id_retention: config.log.op_id_retention,
             members: Arc::default(),
             not_open,
+            lost_wake: Arc::default(),
+            rebuilding: Mutex::default(),
             leaving: Mutex::default(),
             handed_over: OnceLock::new(),
             starts: AtomicU64::new(0),
@@ -1585,11 +1639,11 @@ impl Groups {
     /// initializes one, and waits for its Primary Replica to add it ([`keep_membership`]). A
     /// Replica that does not open is logged and listed among the Shards not open, so its Node is
     /// not ready and serves no call until it is restarted, as for a Shard that did not open; it
-    /// refuses its Shard's ops from other Nodes, which ask the next Data Replica.
-    ///
-    /// shortcut: a Search-only Replica that does not open is listed so too, where it could be
-    /// rebuilt as one whose state is lost is (`coordinator::search_only`); rebuild it so once a
-    /// Replica's open failures are told apart from its disk's (thoth-ng-5eyq.26).
+    /// refuses its Shard's ops from other Nodes, which ask the next Data Replica. One that does
+    /// not open as its state is lost (`thoth_replication::state_lost`: its Replication WAL or its
+    /// selection record damaged, or no Applied position), not as its disk failed, is not listed
+    /// where its group takes it back (`ShardRange::rebuilds`): its Node rebuilds it, waking the
+    /// look at its Replicas ([`Self::on_lost`]), and stays ready meanwhile.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
@@ -1653,25 +1707,35 @@ impl Groups {
         let engine = self.engine.clone();
         // Not held before its gate: a stop overtaking the start lets it go at once.
         let shard = Arc::downgrade(&shard);
+        // Why it did not open, and whether as its state is lost.
+        let other = |e: String| (e, false);
+        let lost = |what: &str, e: std::io::Error| {
+            (format!("{what}{e}"), thoth_replication::state_lost(&e))
+        };
         let open = move |raft| async move {
-            let shard = shard.upgrade().ok_or("its Shard closed before it opened")?;
+            let closed = || other("its Shard closed before it opened".into());
+            let shard = shard.upgrade().ok_or_else(closed)?;
             let opened = tokio::task::spawn_blocking(move || {
                 LogStore::open(fs, &wal, &syncer, SEGMENT_BYTES)
             });
-            let wal = opened.await.map_err(|e| e.to_string())?;
-            let wal = wal.map_err(|e| format!("its Replication WAL: {e}"))?;
+            let wal = opened.await.map_err(|e| other(e.to_string()))?;
+            let wal = wal.map_err(|e| lost("its Replication WAL: ", e))?;
             let options = Options { raft, ..options };
             let replica = Replica::open(id, Some(shard), placement, wal, network, options).await;
-            let replica = replica.map_err(|e| e.to_string())?;
+            let replica = replica.map_err(|e| lost("", e))?;
             let raft = replica.raft();
-            let held = raft.is_initialized().await.map_err(|e| e.to_string())?;
+            let held = raft
+                .is_initialized()
+                .await
+                .map_err(|e| other(e.to_string()))?;
             if initialize && !held {
                 let initialized = raft.initialize(voters).await;
-                initialized.map_err(|e| format!("initializing its group: {e}"))?;
+                initialized.map_err(|e| other(format!("initializing its group: {e}")))?;
             }
             tokio::spawn(replica.step_down(quorum_lost_after(raft.config())));
-            Ok::<_, String>(replica)
+            Ok::<_, (String, bool)>(replica)
         };
+        let lost_wake = Arc::clone(&self.lost_wake);
         running.runtime.spawn(async move {
             let current = move |members: &HashMap<ShardIdentity, Member>| {
                 matches!(members.get(&identity), Some(Member::Starting(s, ..)) if *s == start)
@@ -1687,7 +1751,7 @@ impl Groups {
             let raft = match decided {
                 Ok(Some(raft)) => Ok(raft),
                 Ok(None) => return,
-                Err(e) => Err(format!("deciding its timing: {e}")),
+                Err(e) => Err((format!("deciding its timing: {e}"), false)),
             };
             // Held until its Replica runs, or, overtaken by a stop, has stopped.
             let _one = gate.lock_owned().await;
@@ -1723,7 +1787,16 @@ impl Groups {
                             }
                             Member::Running(replica)
                         }
-                        Err(why) => {
+                        Err((why, true)) if takes_back(&catalog, identity, node) => {
+                            tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start: its state is lost here, and it is rebuilt");
+                            // Read now: the look may have begun since the start.
+                            let wake = lock(&lost_wake).as_ref().and_then(std::sync::Weak::upgrade);
+                            if let Some(wake) = wake {
+                                let _ = wake.try_send(());
+                            }
+                            Member::Lost(why)
+                        }
+                        Err((why, _)) => {
                             tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
                             not_open(&listed, &catalog, identity, why);
                             Member::Failed
@@ -1751,8 +1824,9 @@ impl Groups {
                 term: 0,
             }),
             // Unavailable here, as one not reached: the routing Node asks the next Data
-            // Replica. One that did not open is listed among the Shards not open ([`Self::start`]).
-            Some(Member::Failed) | None => Err(ApiError::ShardUnavailable),
+            // Replica. One that did not open is listed among the Shards not open, or rebuilt
+            // ([`Self::start`]).
+            Some(Member::Failed | Member::Lost(_)) | None => Err(ApiError::ShardUnavailable),
         }
     }
 
@@ -1763,8 +1837,23 @@ impl Groups {
         match lock(&self.members).get(&identity)? {
             Member::Running(replica) => Some(replica.raft().metrics().borrow_watched().id),
             Member::Starting(.., id) => Some(*id),
-            Member::Failed => None,
+            Member::Failed | Member::Lost(_) => None,
         }
+    }
+
+    /// Why this Node's Replica of Shard `identity` did not open, if it did not as its state is
+    /// lost here ([`Self::start`]): its Node rebuilds it.
+    pub(crate) fn lost(&self, identity: ShardIdentity) -> Option<String> {
+        match lock(&self.members).get(&identity)? {
+            Member::Lost(why) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    /// Has a Replica that does not open as its state is lost wake the look at this Node's
+    /// Replicas through `wake`, from now on ([`Self::start`]).
+    pub(crate) fn on_lost(&self, wake: std::sync::Weak<std::sync::mpsc::SyncSender<()>>) {
+        *lock(&self.lost_wake) = Some(wake);
     }
 
     /// This Node's running Replica of Shard `identity`, for a message to the Replica `to`: its
@@ -2448,7 +2537,7 @@ impl Groups {
                 (Some(Arc::clone(&r)), shard)
             }
             Some(Member::Starting(_, shard, _)) => (None, shard),
-            Some(Member::Failed) | None => (None, Weak::new()),
+            Some(Member::Failed | Member::Lost(_)) | None => (None, Weak::new()),
         };
         let Some(running) = self.running.get() else {
             return;
@@ -2872,15 +2961,17 @@ enum Step {
     /// left the cluster, in place of the second if any (`Change::ReplaceDataReplica`).
     Replace(Uuid, Option<Uuid>),
     /// Makes these the Data Replicas, in one change (`Replica::change_data_replicas`): the one
-    /// replacing a Data Replica in place of it.
+    /// replacing a Data Replica in place of it, or beside the others where it was taken out
+    /// first; or the others without one lost on its Node (`Change::DataReplicaLost`).
     Promote(BTreeSet<NodeId>),
     /// Reports to the Catalog that the Data Replica on the first Node is out of the committed
-    /// Membership, the second's in its place (`Change::DataReplicaReplaced`).
+    /// Membership, the second's in its place (`Change::DataReplicaReplaced`): the same Node for
+    /// one lost and rebuilt, a Data Replica again.
     Replaced(Uuid, Uuid),
     /// Nothing: the Catalog replaces the Data Replica on the first Node by the second's, and the
-    /// committed Membership holds neither, nor any Data Replica the Catalog does not list, so
-    /// fewer Data Replicas than the Catalog's, which never removing one first rules out. Warned
-    /// of.
+    /// committed Membership holds neither, nor any Data Replica the Catalog does not list, though
+    /// as many Data Replicas as the Catalog's, which only removing one first and adding another
+    /// beside them rules out. Warned of.
     Disagree(Uuid, Uuid),
 }
 
@@ -2892,11 +2983,15 @@ impl Step {
     /// own destination caught up; an abandon too, though the Catalog alone asks it and refuses
     /// it once handed over. A Placement anew is checked when applied, a report follows the
     /// committed Membership, and a change of the Membership is refused to one that does not lead.
+    ///
+    /// A Data Replica lost and rebuilt reported a Data Replica again is so too: metrics from
+    /// before it was taken out show it one already.
     fn confirmed_first(&self) -> bool {
-        matches!(
-            self,
-            Step::Replace(..) | Step::HandOver(_) | Step::Abandon(_)
-        )
+        match self {
+            Step::Replace(..) | Step::HandOver(_) | Step::Abandon(_) => true,
+            Step::Replaced(x, y) => x == y,
+            _ => false,
+        }
     }
 }
 
@@ -2934,7 +3029,13 @@ fn room(
 ///    of it promoted in place, it adds that Node's Replica as a Search-only Replica; once that
 ///    one holds the entry of the last change of the Membership and is within
 ///    [`CAUGHT_UP_WITHIN`] of the last entry, one change makes it a Data Replica in place of the
-///    other, which leaves the group; once that commits, it reports it. The replacement of a
+///    other, which leaves the group; once that commits, it reports it. A Data Replica lost on its
+///    own Node, listed as replacing itself (`Change::DataReplicaLost`), is the exception: it is
+///    taken out first, as one lost costs the group no tolerance, then, its Node placing it again
+///    once it reclaimed what was left of its state, added and caught up as any replacing Node's,
+///    one change makes it a Data Replica again beside the others, and once that commits it is
+///    reported so. A group short of a Data Replica so gets the Node replacing it beside the
+///    others too, never in place of one. The replacement of a
 ///    Move is first recorded handed over, once caught up so: from then on it only finishes. A
 ///    replacing Node that drains or leaves the cluster first is replaced in turn: proposed
 ///    again, naming it, the Catalog chooses another, or abandoned, a Move before its hand-over.
@@ -3020,6 +3121,13 @@ fn membership_step(
     }
     if let Some((&x, &y)) = s.replacements.iter().next() {
         let (xi, yi) = (x.as_u128(), y.as_u128());
+        // A Data Replica lost on its Node: out first, then a Data Replica again once rebuilt.
+        if x == y && voters.contains(&xi) {
+            return Some(match s.placement.contains(&x) {
+                false => Step::Promote(voters.iter().copied().filter(|v| *v != xi).collect()),
+                true => Step::Replaced(x, y),
+            });
+        }
         // The Data Replica Y takes the place of: X, or one the Catalog does not list.
         let unlisted = |v: &&NodeId| !s.data_replicas.contains(&Uuid::from_u128(**v));
         let out = match voters.contains(&xi) {
@@ -3036,17 +3144,20 @@ fn membership_step(
         };
         // A Move's, not handed over yet: recorded so first, past which it only finishes.
         let moving = pending.filter(|mv| mv.source == x && mv.destination == y);
+        // Short of a Data Replica, one lost taken out first: Y comes beside the others.
+        let short = voters.len() < s.data_replicas.len();
         match (voters.contains(&yi), out) {
             (true, Some(out)) if out == xi => return Some(Step::Promote(promoted(out))),
             (true, _) => return Some(Step::Replaced(x, y)),
-            (false, None) => return Some(Step::Disagree(x, y)),
             // Never a Data Replica: the Catalog chooses another, then it is taken out.
-            (false, Some(_)) if !active(&y) => return Some(Step::Replace(x, Some(y))),
-            (false, Some(out)) if held.contains(&yi) && caught_up(&yi) => {
+            (false, _) if !active(&y) => return Some(Step::Replace(x, Some(y))),
+            (false, None) if !short => return Some(Step::Disagree(x, y)),
+            (false, out) if held.contains(&yi) && caught_up(&yi) => {
+                let beside = || voters.iter().copied().chain([yi]).collect();
                 return Some(match moving {
                     Some(mv) => Step::HandOver(mv.id),
-                    None => Step::Promote(promoted(out)),
-                })
+                    None => Step::Promote(out.map_or_else(beside, promoted)),
+                });
             }
             _ => {}
         }
@@ -3113,29 +3224,20 @@ async fn report(store: Arc<CatalogStore>, change: Change) -> Result<(), String> 
 /// under the Coordinator's `changes`; a report to the Catalog commits off it. A change that
 /// fails is tried again after a longer wait each time ([`Backoff`]). A change of the Data
 /// Replicas that takes this Replica out hands the Primary Replica's role over and proposes
-/// nothing: the next Primary Replica's look proposes it. It lets each Search-only Replica's
-/// log revert, which a Data Replica's never may: one that restarts empty under the Replica
-/// incarnation it ran under (`lost_state`) is sent its state again, and its Primary Replica's
-/// Raft does not fail openraft's check of a Replica's log reverting. Runs until the group
-/// stops; spawned beside each Replica.
-///
-/// shortcut: a Search-only Replica's log may revert only once this Replica, newly the Primary
-/// Replica, looked at its metrics, and again half a second at most after a reversion spent that;
-/// one that restarts empty within that half second still fails the check (a panic of this Raft
-/// in a debug build, a Replica that never catches up in a release one); let openraft allow it
-/// from the election on with the hardening (thoth-ng-5eyq.26).
+/// nothing: the next Primary Replica's look proposes it. No Replica's log may revert: one whose
+/// state is lost is rebuilt under an id out of the committed Membership first, a Search-only
+/// Replica's under a new Replica incarnation, a Data Replica's under its Node's id once taken out
+/// (`lost_state`), so openraft's record of what a member holds never runs past what it does.
+/// Runs until the group stops; spawned beside each Replica.
 async fn keep_membership(
     raft: group::Raft,
     replica: Weak<Replica>,
     identity: ShardIdentity,
     catalog: Weak<CatalogStore>,
 ) {
-    const REALLOW_EVERY: Duration = Duration::from_millis(500);
     let mut metrics = raft.metrics();
     let mut added = None;
     let mut backoff = Backoff::default();
-    // When this Replica, leading, last let its Search-only Replicas' logs revert.
-    let mut allowed: Option<Instant> = None;
     loop {
         let changed = match added {
             Some(_) => tokio::time::timeout(Duration::from_millis(500), metrics.changed()).await,
@@ -3146,17 +3248,8 @@ async fn keep_membership(
         }
         let m = metrics.borrow_watched().clone();
         if m.current_leader != Some(m.id) {
-            (added, backoff, allowed) = (None, Backoff::default(), None);
+            (added, backoff) = (None, Backoff::default());
             continue;
-        }
-        // One-shot each, so allowed again, none being spent but by a reversion; each half second
-        // at most, as openraft sends its metrics at every turn of its core, changed or not: each
-        // allow woke this loop again, to allow again, a core kept busy for good (thoth-ng-5eyq.54).
-        if allowed.is_none_or(|at| at.elapsed() >= REALLOW_EVERY) {
-            allowed = Some(Instant::now());
-            for to in m.membership_config.membership().non_write_voter_ids() {
-                let _ = raft.trigger().allow_next_revert(&to, true).await;
-            }
         }
         let Some(store) = catalog.upgrade() else {
             return;
@@ -4412,7 +4505,8 @@ mod tests {
     /// another, which the Catalog does not list, as after a recovery of the Catalog lost the
     /// changes that chose and reported it: the Node listed replaces that one, never made a Data
     /// Replica beside it, and is reported once it has; proposed again if it drains first. A
-    /// group holding fewer Data Replicas than listed proposes nothing.
+    /// group holding fewer Data Replicas than listed, as after one lost was taken out first,
+    /// gets the Node listed beside the others (thoth-ng-5eyq.26.8).
     #[test]
     fn a_replacement_the_group_made_already_by_a_node_the_catalog_does_not_list_replaces_that_one()
     {
@@ -4435,9 +4529,62 @@ mod tests {
         let m = metrics(&[1, 2, 4], &[], (6, 6), &[]);
         let out = membership_step(&m, &listed, |v: &Uuid| !lost(v), (0, false), now);
         assert_eq!(out, Some(Step::Replace(n(3), Some(n(5)))));
-        // Fewer Data Replicas than listed, which never removing one first rules out: nothing.
+        // Fewer Data Replicas than listed: Node 5 comes beside the others.
         let m = metrics(&[1, 2], &[5], (6, 6), &[(5, 6)]);
-        assert_eq!(step(m, &listed), Some(Step::Disagree(n(3), n(5))));
+        let beside = Some(Step::Promote(BTreeSet::from([1, 2, 5])));
+        assert_eq!(step(m, &listed), beside);
+        // As many as listed, neither Node 3 nor Node 5 among them: nothing.
+        let m = metrics(&[1, 2, 4], &[5], (6, 6), &[(5, 6)]);
+        let unlisted = shard([1, 2, 4], &none, Some((3, 5, true)));
+        assert_eq!(step(m, &unlisted), Some(Step::Disagree(n(3), n(5))));
+    }
+
+    /// thoth-ng-5eyq.26.8: a Data Replica lost on its own Node, listed as replacing itself, is
+    /// taken out of the Membership first, as one lost costs the group no tolerance: no change
+    /// needs more than the two others to commit. Nothing while its Node does not place it again;
+    /// then it is added, made a Data Replica again beside the others once caught up, and reported
+    /// so by a confirmed Primary Replica only. Its Node draining first, the Catalog chooses
+    /// another, which comes beside the others.
+    #[test]
+    fn a_data_replica_lost_on_its_node_is_taken_out_first_then_added_back_and_reported() {
+        let n = Uuid::from_u128;
+        let none = BTreeMap::new();
+        let now = Instant::now();
+        let step = |m, s: &ShardRange| membership_step(&m, s, |_: &Uuid| true, (0, false), now);
+        let mut lost = shard([1, 2, 3], &none, Some((3, 3, false)));
+        lost.placement.remove(&n(3));
+        let full = metrics(&[1, 2, 3], &[], (1, 1), &[(2, 1)]);
+        let out = Some(Step::Promote(BTreeSet::from([1, 2])));
+        assert_eq!(step(full, &lost), out);
+        // Out: nothing, neither a disagreement nor an add, while its Node is not placed again.
+        let out = metrics(&[1, 2], &[], (3, 3), &[(2, 3)]);
+        assert_eq!(step(out.clone(), &lost), None);
+        let placed = shard([1, 2, 3], &none, Some((3, 3, true)));
+        assert_eq!(step(out, &placed), Some(Step::Add(3)));
+        let behind = metrics(&[1, 2], &[3], (4, 4), &[(2, 4), (3, 1)]);
+        assert_eq!(step(behind, &placed), None);
+        let caught_up = metrics(&[1, 2], &[3], (4, 4), &[(2, 4), (3, 4)]);
+        let back = Some(Step::Promote(BTreeSet::from([1, 2, 3])));
+        assert_eq!(step(caught_up, &placed), back);
+        let joint = metrics(&[1, 2, 3], &[], (5, 4), &[]);
+        assert_eq!(step(joint, &placed), None);
+        let replaced = step(metrics(&[1, 2, 3], &[], (6, 6), &[]), &placed);
+        assert_eq!(replaced, Some(Step::Replaced(n(3), n(3))));
+        assert!(replaced.is_some_and(|r| r.confirmed_first()));
+        assert!(!Step::Replaced(n(3), n(4)).confirmed_first());
+        // Its Node drains: out first all the same, then the Catalog chooses another.
+        let draining = |v: &Uuid| *v != n(3);
+        let m = metrics(&[1, 2, 3], &[], (1, 1), &[]);
+        let out = membership_step(&m, &lost, draining, (0, false), now);
+        assert_eq!(out, Some(Step::Promote(BTreeSet::from([1, 2]))));
+        let m = metrics(&[1, 2], &[], (3, 3), &[]);
+        let again = membership_step(&m, &lost, draining, (0, false), now);
+        assert_eq!(again, Some(Step::Replace(n(3), Some(n(3)))));
+        let mut chosen = shard([1, 2, 3], &none, Some((3, 4, true)));
+        chosen.placement.remove(&n(3));
+        let m = metrics(&[1, 2], &[4], (5, 5), &[(2, 5), (4, 5)]);
+        let beside = membership_step(&m, &chosen, draining, (0, false), now);
+        assert_eq!(beside, Some(Step::Promote(BTreeSet::from([1, 2, 4]))));
     }
 
     /// A replacement is proposed only once a majority confirmed the Primary Replica's role and its
@@ -4686,7 +4833,11 @@ mod tests {
     /// is: made on a Shard's first open, kept after, refused once gone beside the Engine's files,
     /// and a Shard directory that does not list is refused, not taken for a new one. Once the
     /// Replica's selection record says it ran here, a Replication WAL gone, or left without a
-    /// segment, is refused, the Shard directory gone with it or not (INVARIANTS.md RS7).
+    /// segment, is refused, the Shard directory gone with it or not (INVARIANTS.md RS7). So too,
+    /// as a state lost (thoth-ng-5eyq.26.8), one whose keyspaces outlived its Replication WAL, one
+    /// whose selection record names a generation its Node's store holds no keyspaces of, one whose
+    /// record is damaged, and one with no record and several generations; never one whose record
+    /// alone is lost, which opens in the one generation it holds.
     #[test]
     fn a_replication_wal_directory_is_looked_for_through_the_node_s_fs() {
         use thoth_engine::fs::{FaultFs, OpKind, RealFs};
@@ -4720,14 +4871,44 @@ mod tests {
         fs.fail_at(OpKind::List, fs.op_count(OpKind::List) + 1);
         let unlisted = wal_dir(&*fs, &placement).unwrap_err();
         assert!(unlisted.contains("listing"), "{unlisted}");
-        // The Replica ran here: its Replication WAL holds a segment.
+        // The Replica ran here: its Engine Shard opened, its Replication WAL holds a segment.
+        std::fs::remove_dir(root.join("docs")).unwrap();
+        let (at, clock) = ((placement.identity, 0), Arc::new(SystemClock));
+        let opened = Arc::clone(&fs) as Arc<dyn Fs>;
+        let shard = (placement.engine).open_replica_generation(opened, &root, at, clock);
+        drop(shard.unwrap());
         let segment = root.join("wal").join(format!("{:020}.segment", 1));
         std::fs::write(&segment, b"BEGIN").unwrap();
-        std::fs::create_dir_all(placement.record.parent().unwrap()).unwrap();
-        let body = 0u64.to_le_bytes();
-        let crc = crc32c::crc32c(&body).to_le_bytes();
-        std::fs::write(&placement.record, [&body[..], &crc].concat()).unwrap();
+        // Its selection record alone lost: not lost, it opens in the generation it holds.
         assert_eq!(wal_dir(&*fs, &placement), Ok(root.join("wal")));
+        assert_eq!(placement.to_open().unwrap(), Some(0));
+        std::fs::create_dir(root.join("gen-1")).unwrap();
+        let unknown = wal_dir(&*fs, &placement).unwrap_err();
+        assert!(
+            unknown.contains("which one it served is unknown"),
+            "{unknown}"
+        );
+        std::fs::remove_dir(root.join("gen-1")).unwrap();
+        let record = |bytes: &[u8]| {
+            std::fs::create_dir_all(placement.record.parent().unwrap()).unwrap();
+            std::fs::write(&placement.record, bytes).unwrap();
+        };
+        let selecting = |g: u64| {
+            let body = g.to_le_bytes();
+            [&body[..], &crc32c::crc32c(&body).to_le_bytes()].concat()
+        };
+        record(&selecting(0));
+        assert_eq!(wal_dir(&*fs, &placement), Ok(root.join("wal")));
+        record(&selecting(1));
+        let no_keyspaces = wal_dir(&*fs, &placement).unwrap_err();
+        assert!(
+            no_keyspaces.contains("holds no keyspaces"),
+            "{no_keyspaces}"
+        );
+        record(&selecting(0)[..5]);
+        let damaged = wal_dir(&*fs, &placement).unwrap_err();
+        assert!(damaged.contains("damaged"), "{damaged}");
+        record(&selecting(0));
         std::fs::remove_file(&segment).unwrap();
         let emptied = wal_dir(&*fs, &placement).unwrap_err();
         assert!(emptied.contains("selection record"), "{emptied}");
@@ -4738,6 +4919,11 @@ mod tests {
             !root.exists(),
             "a Shard directory made for a Replica that lost it"
         );
+        // Its keyspaces outlive its Replication WAL, its record gone too.
+        std::fs::remove_file(&placement.record).unwrap();
+        let kept = wal_dir(&*fs, &placement).unwrap_err();
+        assert!(kept.contains("Replication WAL is missing"), "{kept}");
+        assert!(!root.exists());
     }
 
     /// Each Shard's group is initialized by one of its Data Replicas, Shard by Shard in turn, and

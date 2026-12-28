@@ -100,19 +100,32 @@ fn metrics(telemetry: &Telemetry, started: &Started) -> impl IntoResponse {
 
 /// 200 once start is done, every Shard is open and nothing is waited for, until the Server
 /// stops; otherwise 503, naming each Collection and Shard that is not open and why, and what
-/// is `waiting` ([`Coordinator::waiting`](crate::coordinator::Coordinator::waiting)).
+/// is `waiting` ([`Coordinator::waiting`](crate::coordinator::Coordinator::waiting)). Each Shard
+/// whose Replica here is `rebuilding`, its state lost, is named too, and keeps no Node from
+/// being ready ([`Coordinator::rebuilding`](crate::coordinator::Coordinator::rebuilding)).
 async fn ready(State(started): State<Started>) -> (StatusCode, Json<Value>) {
-    let (starting, not_open, waiting, stopping) = match started.get() {
-        None => (true, Vec::new(), Vec::new(), false),
-        Some(c) => (false, c.not_open(), c.waiting(), c.stopping().is_some()),
+    let (starting, not_open, waiting, stopping, rebuilding) = match started.get() {
+        None => (true, Vec::new(), Vec::new(), false, Vec::new()),
+        Some(c) => (
+            false,
+            c.not_open(),
+            c.waiting(),
+            c.stopping().is_some(),
+            c.rebuilding(),
+        ),
     };
     let ready = !starting && not_open.is_empty() && waiting.is_empty() && !stopping;
     let status = match ready {
         true => StatusCode::OK,
         false => StatusCode::SERVICE_UNAVAILABLE,
     };
-    let body =
-        json!({ "ready": ready, "starting": starting, "not_open": not_open, "waiting": waiting });
+    let body = json!({
+        "ready": ready,
+        "starting": starting,
+        "not_open": not_open,
+        "waiting": waiting,
+        "rebuilding": rebuilding,
+    });
     (status, Json(body))
 }
 

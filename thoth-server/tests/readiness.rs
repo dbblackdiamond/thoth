@@ -58,7 +58,7 @@ fn a_shard_that_cannot_open_at_start_leaves_the_server_alive_and_never_ready() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             body,
-            json!({ "ready": false, "starting": true, "not_open": [], "waiting": [] })
+            json!({ "ready": false, "starting": true, "not_open": [], "waiting": [], "rebuilding": [] })
         );
 
         let _ = started.set(Arc::clone(&coordinator));
@@ -169,7 +169,7 @@ fn both_listeners_serve_on_loopback_and_the_server_becomes_ready() {
     wait_ready(admin);
     assert_eq!(
         request(admin, "GET", "/readyz", "").1,
-        json!({ "ready": true, "starting": false, "not_open": [], "waiting": [] })
+        json!({ "ready": true, "starting": false, "not_open": [], "waiting": [], "rebuilding": [] })
     );
     let collections = "/v1/tenants/default/collections";
     let (status, created) = request(api, "POST", collections, r#"{"name":"notes"}"#);
