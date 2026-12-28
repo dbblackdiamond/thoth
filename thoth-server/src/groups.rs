@@ -123,10 +123,10 @@ pub(crate) enum GroupMessage {
 /// The answer to a chunk or the end of a Shard snapshot, inside the `Result<_, String>` every
 /// group message is answered with. The two layers say different things:
 ///
-/// - outside, `Err`: not taken here, as no such Replica runs on the Node or its transfer is
-///   another; nothing says that the next transfer fares so;
+/// - outside, `Err`: not taken here, as no such Replica runs on the Node, it stops, or its transfer
+///   is another; nothing says that the next transfer fares so;
 /// - inside, `Err`: the receiving Replica's import refused it, short of room or failing a check:
-///   the transfer is over, and one sent again may be refused alike, so it waits longer each time
+///   the transfer is over, and the next is likely to be refused alike, so it waits longer each time
 ///   ([`ToReplica::failed`]); `Ok`: imported, or installed.
 pub(crate) type Imported<T> = Result<T, String>;
 
@@ -330,6 +330,11 @@ const SNAPSHOT_ANSWER_WITHIN: Duration = Duration::from_secs(10);
 /// Replica the Shard snapshot: openraft's own backoff.
 const SNAPSHOT_AGAIN_AFTER: Duration = Duration::from_millis(200);
 
+/// How long a Shard snapshot refused waits at most before it is sent again, however long it took
+/// ([`ToReplica::failed`]): its group is one Replica short meanwhile, and what refused it, a disk
+/// short of room above all, may be put right minutes later.
+const SNAPSHOT_REFUSED_AT_MOST: Duration = Duration::from_secs(600);
+
 /// How long a chunk of a Shard snapshot is sent for, again while it is not answered, before its
 /// sender gives the transfer up; and how long a transfer to a Replica here waits to hear of its
 /// sender before what it imported is dropped ([`Groups::prune`]). A receiver cut off, or whose
@@ -414,13 +419,11 @@ where
                 }
                 GroupMessage::SnapshotEnd { transfer, vote } => {
                     let taking = groups.taking(shard, &replica, transfer, None);
-                    let running = groups.running.get().map(|r| r.runtime.handle().clone());
                     let raft = raft.clone();
                     drop((groups, replica));
-                    answer(match (taking, running) {
-                        (Ok(taking), Some(on)) => taking.end((shard, raft, vote), on).await,
-                        (Err(why), _) => Err(why),
-                        (_, None) => Err("no group runs here".to_owned()),
+                    answer(match taking {
+                        Ok(taking) => taking.end(shard, raft, vote).await,
+                        Err(why) => Err(why),
                     })
                 }
                 GroupMessage::Membership => {
@@ -493,8 +496,8 @@ enum Transfer {
     Next(u64, Box<snapshot::Receiver>),
     /// Its end came and was answered so.
     Installed(SnapshotResponse<Types>),
-    /// Refused by its import, why.
-    Over(String),
+    /// Not installed, and answered so.
+    Over(NotInstalled),
     /// Given up here: the import on its way out, if one began.
     GivenUp(Option<std::thread::JoinHandle<()>>),
 }
@@ -543,12 +546,23 @@ const GIVEN_UP: &str = "the transfer was given up here";
 /// What a chunk or the end of a Shard snapshot in transfer to a Replica here is taken with
 /// ([`Groups::taking`]).
 struct Taking {
+    replica: Weak<Replica>,
+    /// The runtime of its Node's groups, which its import runs on: over the in-memory transport
+    /// this future runs on the sender's, whose end would wait for this Node's disk.
+    on: tokio::runtime::Handle,
     state: Arc<tokio::sync::Mutex<Transfer>>,
     /// The transfer to the same Replica that this one's first chunk ends.
     replaced: Option<Incoming>,
 }
 
 impl Taking {
+    /// Its import into `replica` refused it, for `why`: lasting, unless the Replica stops, its
+    /// import given up so.
+    fn refused(replica: &Weak<Replica>, why: String) -> NotInstalled {
+        let lasting = replica.upgrade().is_some_and(|r| !r.stopping());
+        NotInstalled { why, lasting }
+    }
+
     /// Takes the transfer's chunk `n`, `records`: each record checked and imported as it comes
     /// (`snapshot::Receiver`), off the runtime. It must be the next, or one taken already, sent
     /// again as its answer was lost. A chunk refused ends its transfer.
@@ -556,79 +570,101 @@ impl Taking {
         let ciborium::Value::Bytes(records) = records else {
             return Err(format!("chunk {n} is not a byte string"));
         };
-        let (replaced, state) = (self.replaced, self.state);
-        let mut state = state.lock_owned().await;
+        let mut state = self.state.lock_owned().await;
         match &*state {
             Transfer::Next(next, _) if *next == n => {}
             Transfer::Next(next, _) if *next < n => {
                 return Err(format!("chunk {n}, where chunk {next} comes next"))
             }
             Transfer::Next(..) | Transfer::Installed(_) => return Ok(Ok(())),
-            Transfer::Over(why) => return Ok(Err(why.clone())),
+            Transfer::Over(why) => return why.clone().answer(),
             Transfer::GivenUp(_) => return Err(GIVEN_UP.to_owned()),
         }
-        let taken = tokio::task::spawn_blocking(move || {
-            // The disk holds one import of a Shard at a time: the transfer before goes first.
-            if let Some(replaced) = replaced {
-                tokio::runtime::Handle::current().block_on(replaced.ended());
-            }
-            let panicked = Transfer::Over(format!("taking chunk {n} panicked"));
-            let Transfer::Next(_, mut receiver) = std::mem::replace(&mut *state, panicked) else {
+        let (replica, replaced) = (self.replica, self.replaced);
+        let take = move || {
+            let panicked = NotInstalled {
+                why: format!("taking chunk {n} panicked"),
+                lasting: true,
+            };
+            let before = std::mem::replace(&mut *state, Transfer::Over(panicked));
+            let Transfer::Next(_, mut receiver) = before else {
                 return Err("not its turn".to_owned());
             };
             if let Err(e) = receive(&mut receiver, &records) {
                 // Its generation removed first: the next transfer needs the room.
                 let _ = receiver.give_up().map(std::thread::JoinHandle::join);
-                let why = format!("chunk {n}: {e}");
-                *state = Transfer::Over(why.clone());
-                return Err(why);
+                let refused = Self::refused(&replica, format!("chunk {n}: {e}"));
+                *state = Transfer::Over(refused.clone());
+                return refused.answer();
             }
             *state = Transfer::Next(n + 1, receiver);
-            Ok(())
+            Ok(Ok(()))
+        };
+        let taken = self.on.spawn(async move {
+            // The disk holds one import of a Shard at a time: the transfer before goes first.
+            if let Some(replaced) = replaced {
+                replaced.ended().await;
+            }
+            tokio::task::spawn_blocking(take).await
         });
-        taken.await.map_err(|e| e.to_string())
+        let taken = taken.await.and_then(|taken| taken);
+        taken.unwrap_or_else(|e| Err(e.to_string()))
     }
 
     /// Ends the transfer to the Replica of Shard `shard` whose Raft is `raft`, every chunk taken:
     /// what it imported is opened as a new Replica generation and checked
     /// (`snapshot::Receiver::finish`), then installed by `raft` under `vote`, which selects it
     /// (INVARIANTS.md RS7). A failed import, its disk full among them, refuses the transfer, the
-    /// generation the Replica serves untouched. On its Node's runtime, `on`: it goes on whatever
+    /// generation the Replica serves untouched. On its Node's groups' runtime: it goes on whatever
     /// becomes of this future, and one sent again is answered as it ended.
     async fn end(
         self,
-        (shard, raft, vote): (ShardIdentity, group::Raft, VoteOf<Types>),
-        on: tokio::runtime::Handle,
+        shard: ShardIdentity,
+        raft: group::Raft,
+        vote: VoteOf<Types>,
     ) -> Result<Imported<SnapshotResponse<Types>>, String> {
         let mut state = self.state.lock_owned().await;
         match &*state {
             Transfer::Next(..) => {}
             Transfer::Installed(answer) => return Ok(Ok(answer.clone())),
-            Transfer::Over(why) => return Ok(Err(why.clone())),
+            Transfer::Over(why) => return why.clone().answer(),
             Transfer::GivenUp(_) => return Err(GIVEN_UP.to_owned()),
         }
-        let ended = on.spawn(async move {
-            let cut = Transfer::Over("its end was cut short".to_owned());
-            let Transfer::Next(_, receiver) = std::mem::replace(&mut *state, cut) else {
+        let replica = self.replica;
+        let ended = self.on.spawn(async move {
+            let cut = NotInstalled {
+                why: "its end was cut short".to_owned(),
+                lasting: false,
+            };
+            let before = std::mem::replace(&mut *state, Transfer::Over(cut));
+            let Transfer::Next(_, receiver) = before else {
                 return Err("not its turn".to_owned());
             };
             let installed = async {
                 let (meta, snapshot) = receiver.finish().await.map_err(|e| {
                     tracing::warn!(shard = %shard.label(), error = %e, "a Shard snapshot not imported: the Replica serves the Replica generation it served");
-                    format!("its import: {e}")
+                    Self::refused(&replica, format!("its import: {e}"))
                 })?;
                 let snapshot = SnapshotOf::<Types, ShardSnapshot> { meta, snapshot };
                 let installed = raft.install_full_snapshot(vote, snapshot).await;
-                installed.map_err(|e| format!("its install: {e}"))
+                // Its Raft stopped: one under a vote behind its own is answered that vote.
+                installed.map_err(|e| NotInstalled {
+                    why: format!("its install: {e}"),
+                    lasting: false,
+                })
             };
-            let installed = installed.await;
-            *state = match &installed {
-                Ok(answer) => Transfer::Installed(answer.clone()),
-                Err(why) => Transfer::Over(why.clone()),
-            };
-            installed
+            match installed.await {
+                Ok(answer) => {
+                    *state = Transfer::Installed(answer.clone());
+                    Ok(Ok(answer))
+                }
+                Err(why) => {
+                    *state = Transfer::Over(why.clone());
+                    why.answer()
+                }
+            }
         });
-        ended.await.map_err(|e| e.to_string())
+        ended.await.unwrap_or_else(|e| Err(e.to_string()))
     }
 }
 
@@ -697,11 +733,23 @@ struct ToReplica {
 }
 
 /// Why a Shard snapshot was not installed.
+#[derive(Clone)]
 struct NotInstalled {
     why: String,
-    /// The next is likely to fail alike: the receiving Replica's import refused it, or its sender
-    /// could not read it.
+    /// The next is likely to fail alike: the receiving Replica's import refused it, short of room
+    /// or failing a check, or its sender could not read it whole. Not one whose Replica stops, or
+    /// whose transfer was replaced.
     lasting: bool,
+}
+
+impl NotInstalled {
+    /// As its receiver answers it ([`Imported`]).
+    fn answer<T>(self) -> Result<Imported<T>, String> {
+        match self.lasting {
+            true => Ok(Err(self.why)),
+            false => Err(self.why),
+        }
+    }
 }
 
 impl ToReplica {
@@ -778,12 +826,12 @@ impl ToReplica {
     /// [`SNAPSHOT_AGAIN_AFTER`] where why is not `lasting`, as a Node that starts again or a link
     /// cut is back at any moment; after a longer wait each time where it is ([`Backoff`]), as a
     /// disk short of room or a file damaged on this one fails the next alike, and no shorter than
-    /// the transfer that failed took, so such transfers take half the time at most. Whether to
-    /// warn of it.
+    /// the transfer that failed took, up to [`SNAPSHOT_REFUSED_AT_MOST`], so those no longer than
+    /// that take half the time at most. Whether to warn of it.
     fn failed(&mut self, lasting: bool, took: Duration) -> bool {
         let warn = lasting && self.refusals.failed();
         *lock(&self.wait) = match lasting {
-            true => self.refusals.wait().max(took),
+            true => self.refusals.wait().max(took.min(SNAPSHOT_REFUSED_AT_MOST)),
             false => SNAPSHOT_AGAIN_AFTER,
         };
         warn
@@ -2181,16 +2229,20 @@ impl Groups {
                 "transfer {transfer} under vote {vote}, behind this Replica's {own}"
             ));
         }
+        let running = self.running.get().ok_or("no group runs here")?;
+        let taking = |state, replaced| Taking {
+            replica: Arc::downgrade(replica),
+            on: running.runtime.handle().clone(),
+            state,
+            replaced,
+        };
         let mut incoming = lock(&self.incoming);
         let ours = |i: &&mut Incoming| {
             i.transfer == transfer && std::ptr::eq(i.replica.as_ptr(), Arc::as_ptr(replica))
         };
         if let Some(i) = incoming.get_mut(&shard).filter(ours) {
             i.heard = Instant::now();
-            return Ok(Taking {
-                state: Arc::clone(&i.state),
-                replaced: None,
-            });
+            return Ok(taking(Arc::clone(&i.state), None));
         }
         if first.is_none() {
             return Err(format!("transfer {transfer}, not begun here"));
@@ -2208,8 +2260,7 @@ impl Groups {
             heard: Instant::now(),
             state: Arc::clone(&state),
         };
-        let replaced = incoming.insert(shard, begun);
-        Ok(Taking { state, replaced })
+        Ok(taking(state, incoming.insert(shard, begun)))
     }
 
     /// The Node the next op of replicated Shard `identity`, of the Data Replicas `replicas`,
@@ -2897,10 +2948,12 @@ impl Groups {
 }
 
 impl Drop for Groups {
-    /// Stops every Replica, so nothing writes to the data directory once this returns, but a
-    /// Shard snapshot's import its disk holds for longer than [`LET_GO_WITHIN`].
+    /// Stops every Replica, so nothing writes to the data directory once this returns, but what
+    /// its disk holds for longer than [`LET_GO_WITHIN`] once their Rafts stopped: a Shard
+    /// snapshot's import, or another task of the groups' runtime, as a Replica generation's
+    /// removal.
     fn drop(&mut self) {
-        let Some(running) = self.running.take() else {
+        let Some(Running { runtime, syncer }) = self.running.take() else {
             return;
         };
         let replicas: Vec<_> = lock(&self.members)
@@ -2914,17 +2967,20 @@ impl Drop for Groups {
         // Neither waiting on a runtime nor dropping one may happen on an async thread: on a
         // thread of its own.
         let stopped = std::thread::spawn(move || {
-            running.runtime.block_on(async {
+            let by = runtime.block_on(async {
                 for replica in &replicas {
                     replica.shutdown().await;
                 }
-                let by = tokio::time::Instant::now() + LET_GO_WITHIN;
+                let by = Instant::now() + LET_GO_WITHIN;
                 for transfer in transfers.values() {
-                    let _ = tokio::time::timeout_at(by, transfer.ended()).await;
+                    let _ = tokio::time::timeout_at(by.into(), transfer.ended()).await;
                 }
+                by
             });
             drop(replicas);
-            drop(running);
+            // Dropped, it would wait without bound for a task its disk holds.
+            runtime.shutdown_timeout(by.saturating_duration_since(Instant::now()));
+            drop(syncer);
         });
         let _ = stopped.join();
     }
@@ -4503,8 +4559,8 @@ mod tests {
 
     /// thoth-ng-5eyq.26.5: openraft asks a Replica's backoff once a first Shard snapshot to it
     /// failed and takes each later wait from it while they fail, whatever each fails by. One the
-    /// Replica's import refused is waited for longer each time, and no shorter than it took; one
-    /// not answered for openraft's moment, whichever came first.
+    /// Replica's import refused is waited for longer each time, and no shorter than it took, up to
+    /// [`SNAPSHOT_REFUSED_AT_MOST`]; one not answered for openraft's moment, whichever came first.
     #[test]
     fn a_shard_snapshot_refused_is_sent_again_later_each_time_and_one_not_answered_at_once_whichever_came_first(
     ) {
@@ -4530,6 +4586,8 @@ mod tests {
         assert_eq!(waits.next(), Some(ms(500)));
         replica.failed(true, ms(40_000));
         assert_eq!(waits.next(), Some(ms(40_000)), "shorter than it took");
+        replica.failed(true, Duration::from_secs(3 * 3_600));
+        assert_eq!(waits.next(), Some(SNAPSHOT_REFUSED_AT_MOST), "hours more");
         replica.failed(false, quick);
         assert_eq!(waits.next(), Some(SNAPSHOT_AGAIN_AFTER));
     }
@@ -4625,6 +4683,31 @@ mod tests {
         assert_eq!(chunk(9, 1), Ok(Ok(())));
         groups.stop(identity);
         refused(chunk(10, 0), "stopped");
+    }
+
+    /// thoth-ng-5eyq.26.5: a Shard snapshot its import refuses while its Replica runs is answered
+    /// as a lasting refusal, sent again too; one refused as the Replica stops is not, as the next
+    /// goes to the one opened again. Fails with every refusal of an import taken for lasting.
+    #[test]
+    fn a_shard_snapshot_refused_as_its_replica_stops_is_not_refused_lastingly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (groups, replica) = one_replica(dir.path());
+        let vote = || replica.raft().metrics().borrow_watched().vote;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let chunk = |transfer, n: u64, records: &[u8]| {
+            let first = (n == 0).then(vote);
+            let taking = groups.taking(shard_of(1), &replica, transfer, first)?;
+            runtime.block_on(taking.chunk(n, ciborium::Value::Bytes(records.to_vec())))
+        };
+        let damaged = [0; 3];
+        let why = "chunk 1: a record cut short".to_owned();
+        assert_eq!(chunk(7, 0, &[]), Ok(Ok(())));
+        assert_eq!(chunk(7, 1, &damaged), Ok(Err(why.clone())));
+        assert_eq!(chunk(7, 1, &damaged), Ok(Err(why.clone())), "sent again");
+        assert_eq!(chunk(8, 0, &[]), Ok(Ok(())));
+        runtime.block_on(replica.shutdown());
+        assert_eq!(chunk(8, 1, &damaged), Err(why.clone()));
+        assert_eq!(chunk(8, 1, &damaged), Err(why), "sent again");
     }
 
     /// thoth-ng-5eyq.26.11: a Node has one report of a Replica's definitions in flight per Shard

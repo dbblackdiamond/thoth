@@ -5695,6 +5695,27 @@ impl BehindThePurge {
         });
     }
 
+    /// Heals the network, and waits until a fourth Shard snapshot is sent to Node `d`, none
+    /// installed, each longer after the last chunk of the one before: 0.5 s, 1 s, then 2 s at
+    /// least, however slow the machine. The chunks sent, by number.
+    fn sent_again_later_each_time(&self) -> Vec<Option<u64>> {
+        let came = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&came);
+        let begun = self.transfers(move |_, n| seen.lock().unwrap().push((Instant::now(), n)));
+        self.network.heal();
+        until(Duration::from_secs(180), "a fourth transfer", || {
+            begun.lock().unwrap().len() >= 4
+        });
+        assert_eq!(self.generation(), Some(0));
+        let came = came.lock().unwrap().clone();
+        let next = came.windows(2).filter(|w| w[1].1 == Some(0));
+        let waits: Vec<Duration> = next.map(|w| w[1].0 - w[0].0).collect();
+        let least = [500, 1_000, 2_000].map(Duration::from_millis);
+        let longer = waits.iter().zip(least).all(|(wait, least)| *wait >= least);
+        assert!(waits.len() >= 3 && longer, "{waits:?}");
+        came.into_iter().map(|(_, n)| n).collect()
+    }
+
     /// What Node `d` is sent of Shard snapshots from now on: the transfers begun, by number, in
     /// order; `before` is given each chunk and end as it comes, by its name and chunk number.
     fn transfers(
@@ -5865,23 +5886,82 @@ fn a_replica_short_of_room_is_sent_a_shard_snapshot_again_later_each_time_and_in
     let disk = Arc::new(ImportDisk::default());
     let cluster = BehindThePurge::new(&disk, 0);
     *disk.available.lock().unwrap() = Some(1 << 20);
-    let chunks = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&chunks);
-    let begun = cluster.transfers(move |_, _| {
-        counted.fetch_add(1, Ordering::SeqCst);
-    });
-    cluster.network.heal();
-    until(Duration::from_secs(60), "a transfer begun", || {
-        !begun.lock().unwrap().is_empty()
-    });
-    std::thread::sleep(Duration::from_secs(12));
-    // At 0, 0.5, 1.5, 3.5 and 7.5 s.
-    let (sent, chunks) = (begun.lock().unwrap().len(), chunks.load(Ordering::SeqCst));
-    assert!((3..=6).contains(&sent), "{sent} transfers in 12 s");
-    assert_eq!(chunks, sent as u64, "a chunk sent past the first refused");
-    assert_eq!(cluster.generation(), Some(0));
+    let chunks = cluster.sent_again_later_each_time();
+    let first = chunks.iter().all(|n| *n == Some(0));
+    assert!(first, "a chunk sent past the first refused: {chunks:?}");
     *disk.available.lock().unwrap() = None;
     cluster.installed_and_caught_up();
+}
+
+/// thoth-ng-5eyq.26.5: a Shard snapshot whose Primary Replica's disk damaged a file of it is sent
+/// again after a longer wait each time too, and installs once the file is as it was written.
+/// Fails with its read's failure taken for one of the moment.
+#[test]
+fn a_shard_snapshot_its_sender_cannot_read_whole_is_sent_again_later_each_time() {
+    let cluster = BehindThePurge::new(&Arc::default(), 0);
+    let mut written = Vec::new();
+    // On both Nodes one may be sent from, every Pack's block directory: a compaction replaces some.
+    for n in (0..3).filter(|n| *n != cluster.d) {
+        let catalog = cluster.nodes[n].coordinator.catalog();
+        let c = catalog.collection(1, "replicated").unwrap().id;
+        let packs = (cluster.dirs[n].path().join("collections"))
+            .join(c.to_string())
+            .join("shard-1/docs/segments");
+        let files = std::fs::read_dir(packs).unwrap().map(|e| e.unwrap().path());
+        for file in files.filter(|p| p.extension().is_some_and(|e| e == "dir")) {
+            let Ok(bytes) = std::fs::read(&file) else {
+                continue;
+            };
+            let mut damaged = bytes.clone();
+            damaged[70] ^= 1;
+            std::fs::write(&file, damaged).unwrap();
+            written.push((file, bytes));
+        }
+    }
+    assert!(!written.is_empty());
+    cluster.sent_again_later_each_time();
+    for (file, bytes) in written {
+        std::fs::write(file, bytes).unwrap();
+    }
+    cluster.installed_and_caught_up();
+}
+
+/// thoth-ng-5eyq.26.5: a Node dropped while its disk holds a Shard snapshot's import waits for it
+/// no longer than a stop does, and the Node that sends it not at all, though the in-memory
+/// transport runs the one's handlers on the other's runtime. Fails with the import on the runtime
+/// that asked, the sender waiting as long, and with the groups' runtime waited out, the receiver
+/// then not ending until its disk answers.
+#[test]
+fn a_node_dropped_while_its_disk_holds_a_shard_snapshot_s_import_ends_and_so_does_its_sender() {
+    let disk = Arc::new(ImportDisk::default());
+    disk.hold("write", 0, None);
+    let mut cluster = BehindThePurge::new(&disk, 0);
+    cluster.network.heal();
+    until(Duration::from_secs(120), "an import under way", || {
+        disk.reached()
+    });
+    let sender = led(&cluster.nodes, cluster.identity);
+    // `groups::LET_GO_WITHIN`, and a loaded machine's margin, for the Node whose disk it is.
+    let bounds = [(sender, 15), (cluster.d, 30 + 15)];
+    for (id, within) in bounds.map(|(n, within)| (cluster.nodes[n].id(), within)) {
+        let at = cluster.nodes.iter().position(|n| n.id() == id);
+        let node = cluster.nodes.remove(at.unwrap());
+        cluster.network.stop(&id.to_string());
+        let (ended, end) = std::sync::mpsc::channel();
+        let began = Instant::now();
+        std::thread::spawn(move || {
+            stop(node);
+            let _ = ended.send(());
+        });
+        let ended = end.recv_timeout(Duration::from_secs(within));
+        let held = disk.reached();
+        println!("Node {id} dropped in {:?}", began.elapsed());
+        if ended.is_err() {
+            disk.release();
+        }
+        assert!(ended.is_ok() && held, "{ended:?}, its disk held: {held}");
+    }
+    disk.release();
 }
 
 /// thoth-ng-5eyq.68, thoth-ng-5eyq.26.5: a Node stops as planned while its Replica imports a
