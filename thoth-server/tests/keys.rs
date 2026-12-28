@@ -139,12 +139,17 @@ fn every_call_needs_a_key_and_creating_a_collection_a_management_key() {
 fn a_call_still_running_at_the_request_deadline_is_answered_504() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path());
-    config.server.request_deadline = Duration::from_millis(1);
+    config.server.request_deadline = Duration::from_millis(500);
     let rt = runtime();
-    let (_coordinator, router) = open(&config);
-    // Creating a Collection opens and syncs its Shards: far longer than a millisecond.
+    let (fs, gate) = gated_fs();
+    let router = http::router(Arc::new(Coordinator::open(fs, &config).unwrap()));
+    // The create commits, with time enough left to propose it, then its Shards' syncs wait at
+    // the gate past the deadline (a change too near its deadline to propose is answered 503,
+    // thoth-ng-5eyq.26.13).
+    gate.close();
     let decl = articles(2).to_string();
     let (status, _, body) = rt.block_on(send(&router, "POST", COLLECTIONS, &[], &decl));
+    gate.open();
     assert_eq!(
         (status, &body["error"]["code"]),
         (StatusCode::GATEWAY_TIMEOUT, &json!("deadline")),
