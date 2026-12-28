@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
+use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_server::catalog::{Catalog, Collection};
 use thoth_server::config::Config;
@@ -1099,8 +1099,10 @@ impl Drop for Release {
 /// Primary Replica adds in its stead; a Data Replica leaves its group's Membership, its group
 /// messages refused meanwhile, then rejoins as a new member. Either
 /// is sent a Shard snapshot and the Replication WAL, and holds every write; the group serves on,
-/// its Membership what it was but for the incarnation.
-fn all_its_state_lost(pick: usize) {
+/// its Membership what it was but for the incarnation. With `cut`, its Node's first start after
+/// is cut short as it writes the first selection record, past the Engine's open, which made the
+/// store anew: the next start tells the store lost all the same.
+fn all_its_state_lost(pick: usize, cut: bool) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let configs: Vec<Config> = (dirs.iter())
@@ -1137,6 +1139,20 @@ fn all_its_state_lost(pick: usize) {
     std::fs::remove_file(dir("replicas")).unwrap();
     std::fs::remove_dir_all(dirs[k].path().join("directories")).unwrap();
     network.heal();
+    if cut {
+        let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+        fault.arm_crash_point("selection.synced");
+        let fs = Arc::clone(&fault) as Arc<dyn Fs>;
+        let started = Coordinator::open_on(fs, &configs[k], Arc::clone(&network));
+        assert!(fault.crashed(), "no selection record written");
+        network.stop(&lost.to_string());
+        if let Ok(coordinator) = started {
+            let api = thoth_server::http::router(Arc::clone(&coordinator));
+            stop(Node { api, coordinator });
+        }
+        let _ = fault.recover();
+        assert!(dirs[k].path().join("directories").exists());
+    }
     nodes.insert(s_at, up(&configs[k], &network));
     let (_, _, _, anew) = match pick {
         2 => {
@@ -1190,12 +1206,21 @@ fn all_its_state_lost(pick: usize) {
 
 #[test]
 fn a_search_only_replica_that_lost_all_its_state_is_rebuilt_under_a_new_incarnation() {
-    all_its_state_lost(2);
+    all_its_state_lost(2, false);
 }
 
 #[test]
 fn a_data_replica_that_lost_all_its_state_rejoins_its_group_as_a_new_member() {
-    all_its_state_lost(1);
+    all_its_state_lost(1, false);
+}
+
+/// thoth-ng-5eyq.26.8: as above, the Node's first start after cut short past the Engine's open,
+/// which made its store of keyspaces anew, before it wrote a selection record: its next start
+/// tells the store lost all the same, from the mark its first wrote before the open. Fails with
+/// the Replica opened empty under the id it ran under, never out of its group's Membership.
+#[test]
+fn a_data_replica_that_lost_all_its_state_is_rebuilt_after_a_start_cut_short() {
+    all_its_state_lost(1, true);
 }
 
 /// A group idle with a Search-only Replica: its Primary Replica's Raft publishes its metrics a

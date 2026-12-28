@@ -1265,6 +1265,10 @@ struct Rebuilt {
     label: String,
     /// The Collection and incarnation of its Shard.
     of: (usize, u32),
+    /// Whether each other Data Replica's log was purged as it lost its state: none can send it
+    /// the group's first entry, so it is rebuilt from a Shard snapshot, at Replica generation 1
+    /// or later.
+    purged: bool,
 }
 
 /// A Shard's Primary Replica lost, and how long writes and gets took to be answered again.
@@ -3464,17 +3468,37 @@ impl Sim {
             return;
         }
         let lost = self.lose_state(i, s, pick, what);
+        // The one Node down held until the rebuild ends, or its bound passes: another Node down
+        // meanwhile could leave the group no majority to take the Replica back.
+        let rebuilt = lost.is_some_and(|lost| self.rebuilt(i, lost));
         self.release_down(i);
-        let Some(Rebuilt {
+        if !rebuilt {
+            return;
+        }
+        self.read_held_again();
+        self.count(
+            Step::LoseState {
+                shard: s,
+                pick,
+                what,
+            }
+            .kind(),
+            true,
+        );
+    }
+
+    /// Whether step `i`'s Replica that lost its state, `lost`, runs again within [`MOVE_WITHIN`],
+    /// its Shard settled ([`Self::settled_of`]), from a Shard snapshot where its group's logs were
+    /// purged; a violation otherwise, but for a run aborted or a Collection created again.
+    fn rebuilt(self: &Arc<Self>, i: usize, lost: Rebuilt) -> bool {
+        let Rebuilt {
             n,
             identity,
             at,
             label,
             of: (coll, epoch),
-        }) = lost
-        else {
-            return;
-        };
+            purged,
+        } = lost;
         let id = Uuid::from_u128(identity.collection_id);
         let began = Instant::now();
         loop {
@@ -3487,29 +3511,25 @@ impl Sim {
                         "step {i}: n{n}'s Replica of {label} rebuilt after {:?}, at Replica generation {generation}",
                         began.elapsed()
                     ));
-                    break;
+                    if purged && generation == 0 {
+                        self.violation(format!(
+                            "step {i}: n{n}'s Replica of {label} rebuilt at Replica generation 0, though each other Data Replica's log was purged: it was sent no Shard snapshot"
+                        ));
+                        return false;
+                    }
+                    return true;
                 }
-                _ if self.aborted() || lock(&self.held)[coll].epoch != epoch => return,
+                _ if self.aborted() || lock(&self.held)[coll].epoch != epoch => return false,
                 (runs, settled) if began.elapsed() > MOVE_WITHIN => {
                     let runs = runs.map(|s| s.generation());
                     self.violation(format!(
                         "step {i}: n{n}'s Replica of {label} not rebuilt within {MOVE_WITHIN:?}: running at Replica generation {runs:?}, the Shard {settled:?}"
                     ));
-                    return;
+                    return false;
                 }
                 _ => std::thread::sleep(ms(100)),
             }
         }
-        self.read_held_again();
-        self.count(
-            Step::LoseState {
-                shard: s,
-                pick,
-                what,
-            }
-            .kind(),
-            true,
-        );
     }
 
     /// [`Self::lose_state_step`] while step `i` holds the one Node down: the Replica that lost
@@ -3550,6 +3570,12 @@ impl Sim {
         self.line(format!(
             "step {i}: n{n}'s Replica of {label} to lose {lost}"
         ));
+        let purged = (data.iter().filter(|d| **d != n)).all(|d| {
+            let m = self
+                .replica_on(*d, identity)
+                .map(|r| r.raft().metrics().borrow_watched().clone());
+            m.is_some_and(|m| m.purged.is_some())
+        });
         self.lost(n, "crashed");
         if !self.take_down(n, Down::Crash) {
             return None;
@@ -3578,6 +3604,7 @@ impl Sim {
             at,
             label,
             of: (coll, epoch),
+            purged,
         })
     }
 

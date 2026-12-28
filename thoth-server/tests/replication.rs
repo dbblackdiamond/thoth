@@ -2206,9 +2206,11 @@ fn rebuilt_at_its_restart(
         c.shards[0].placement.contains(&lost)
     };
     if restart {
+        // As the other Nodes read the Catalog: the restarted one's may be behind.
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(3) {
-            assert!(!placed(&back), "placed before its state was reclaimed");
+            let placed = nodes.iter().any(placed);
+            assert!(!placed, "placed before its state was reclaimed");
             std::thread::sleep(Duration::from_millis(20));
         }
         network.stop(&lost.to_string());
@@ -2217,7 +2219,8 @@ fn rebuilt_at_its_restart(
         cut = refusing(&network, lost, |_| true);
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(3) {
-            assert!(!placed(&back), "placed before its state was reclaimed");
+            let placed = nodes.iter().any(placed);
+            assert!(!placed, "placed before its state was reclaimed");
             let running = back.coordinator.groups().running_replicas();
             assert!(running.is_empty(), "opened before it was placed again");
             std::thread::sleep(Duration::from_millis(20));
@@ -2295,6 +2298,113 @@ fn a_data_replica_s_rebuild_resumes_after_its_node_restarts_partway() {
     let removed: fn(&Path) = |wal| std::fs::remove_dir_all(wal).unwrap();
     let cause = "its Replication WAL is missing";
     rebuilt_at_its_restart(0, removed, (Arc::new(RealFs), |_| ()), &[cause], true);
+}
+
+/// thoth-ng-5eyq.26.8: a Primary Replica whose Catalog is behind, listing a Data Replica lost on
+/// its own Node and not placed again while its group took it back since, takes it out of the
+/// Data Replicas no more: it reads its Catalog past a barrier first, which a Node behind does not
+/// pass. Its Catalog caught up, it asks nothing of it. Fails with the lost Data Replica taken out
+/// again, its group left two Data Replicas against the three its Catalog lists, and nothing to
+/// add it back.
+#[test]
+fn a_primary_replica_whose_catalog_is_behind_takes_out_no_data_replica_its_group_took_back() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let configs = retaining(dirs.iter().map(|d| node_config(d.path(), deadline)));
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let identity = c.identity(0);
+    // The Catalog's Leader, the first Node, its Primary Replica: its Catalog never behind.
+    lead_on(&nodes, identity, 0);
+    let (x, a) = (nodes[1].id(), nodes[2].id());
+    // X's Replication WAL removed while its Node is down.
+    let down = nodes.remove(1);
+    network.stop(&x.to_string());
+    stop(down);
+    let wal = (dirs[1].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1")
+        .join("wal");
+    std::fs::remove_dir_all(wal).unwrap();
+    // Its reclaim held: its Primary Replica confirms the Membership to its Node no more, and A,
+    // which does not lead, does not.
+    let unconfirmed = refusing(&network, nodes[0].id(), |m| m == "Membership");
+    nodes.insert(1, up(Arc::new(RealFs), &configs[1], &network));
+    let lost_on = |node: &Node| {
+        let catalog = node.coordinator.catalog();
+        let s = &catalog.collection(1, "replicated").unwrap().shards[0];
+        s.replacements.get(&x) == Some(&x) && !s.placement.contains(&x)
+    };
+    let two = BTreeSet::from([nodes[0].id(), a]);
+    until(Duration::from_secs(120), "out of the Membership", || {
+        membership_on(&nodes[0], identity).0 == two && lost_on(&nodes[2])
+    });
+    // A's Catalog held there: it applies nothing more.
+    let held = wrap(&network, a, |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if !catalog_append(&request) {
+                return handler(request);
+            }
+            let mut refused = Vec::new();
+            let answer = Err::<(), String>("cut off by the test".into());
+            ciborium::into_writer(&answer, &mut refused).unwrap();
+            Box::pin(async move { refused })
+        })
+    });
+    restore(&network, nodes[0].id(), unconfirmed);
+    let all: BTreeSet<Uuid> = nodes.iter().map(Node::id).collect();
+    let started = Instant::now();
+    loop {
+        let catalog = nodes[0].coordinator.catalog();
+        let s = &catalog.collection(1, "replicated").unwrap().shards[0];
+        let held = membership_on(&nodes[0], identity);
+        let running = nodes[1].coordinator.groups().running_replicas();
+        let generation = (!running.is_empty()).then(|| generation_on(&nodes[1], identity));
+        let done = s.replacements.is_empty() && held.0 == all && generation.flatten().is_some();
+        if done {
+            break;
+        }
+        let seen = format!(
+            "replacements {:?}, placed {}, membership {held:?}, generation {generation:?}, rebuilding {}",
+            s.replacements,
+            s.placement.contains(&x),
+            readyz(&nodes[1]).1["rebuilding"]
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(180),
+            "a Data Replica again: {seen}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(lost_on(&nodes[2]), "A's Catalog is not behind");
+    // A, its Catalog behind, the Primary Replica.
+    lead_on(&nodes, identity, 2);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        let held = membership_on(&nodes[2], identity).0;
+        assert_eq!(held, all, "taken out of the Data Replicas again");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    restore(&network, a, held);
+    until(Duration::from_secs(60), "A's Catalog caught up", || {
+        !lost_on(&nodes[2])
+    });
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        assert_eq!(membership_on(&nodes[2], identity).0, all);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether `request` is a Catalog append or snapshot, as the Catalog's Leader sends it.
+fn catalog_append(request: &[u8]) -> bool {
+    use ciborium::Value;
+    let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
+        return false;
+    };
+    matches!(call.first(), Some((Value::Text(name), _)) if name == "Append" || name == "Snapshot")
 }
 
 /// thoth-ng-5eyq.26.8: a Data Replica's Shard directory and selection record both removed while

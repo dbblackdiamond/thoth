@@ -646,6 +646,41 @@ fn replace_host<H>(
     drop(replaced);
 }
 
+/// The file in a Node's data directory that says its store of keyspaces was found lost, until a
+/// start wrote the selection record each Replica placed there lacked ([`store_lost`]).
+const STORE_LOST: &str = "store-lost";
+
+/// Whether this Node, which ran in `dir` (its id kept there), lost its store of keyspaces: found
+/// gone now, or so at a start cut short before it wrote the selection record each Replica placed
+/// here lacked (`Coordinator::store_lost`). Found gone, it is marked so durably first
+/// ([`STORE_LOST`]), as the Engine's open makes the store anew, after which nothing tells it.
+/// A store emptied but left in place is not told so here: each Replica's own check tells it
+/// lost from its selection record and the keyspaces its Node holds (`groups::lost_state`).
+///
+/// shortcut: a store emptied in place, a Replica's Shard directory and selection record lost
+/// with it, is not told lost: that Replica opens empty under the id it ran under; lift by
+/// recording the store's own identity beside the Node id (thoth-ng-5eyq.26)
+fn store_lost(fs: &dyn Fs, dir: &std::path::Path) -> Result<bool, thoth_engine::fs::FsError> {
+    let held = match fs.list(dir) {
+        Ok(names) => names,
+        Err(thoth_engine::fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    if held.iter().any(|n| n == STORE_LOST) {
+        return Ok(true);
+    }
+    let lost = held.iter().any(|n| n == "node-id") && !held.iter().any(|n| n == "directories");
+    if lost {
+        let marked = fs.create(&dir.join(STORE_LOST))?;
+        marked.sync_data()?;
+        drop(marked);
+        fs.sync_dir(dir)?;
+    }
+    Ok(lost)
+}
+
 /// Tests only: the deadline of a change a test makes, which `changes` and its commit are free
 /// long before.
 #[cfg(test)]
@@ -791,8 +826,8 @@ impl Coordinator {
         thoth_engine::telemetry::record_pool_budgets(&config.engine);
         let keys = read_keys(&config.server)?;
         let dir = &config.server.data_dir;
-        // A Node that ran here, its id kept, whose store of keyspaces is gone.
-        let store_lost = dir.join("node-id").exists() && !dir.join("directories").exists();
+        // Before the Engine makes the store anew: a start cut short after tells it lost again.
+        let store_lost = store_lost(&*fs, dir).map_err(LogError::from)?;
         let engine = Engine::open(&dir.join("directories"), config.engine.clone())?;
         let addr = NodeAddr {
             api: Some(config.server.api_bind),
@@ -896,7 +931,12 @@ impl Coordinator {
             tracing::error!(
                 "this Node's store of keyspaces is lost: each of its Replicas is rebuilt"
             );
-            coordinator.store_lost(&catalog);
+            if coordinator.store_lost(&catalog) {
+                let marked = dir.join(STORE_LOST);
+                let unmarked =
+                    (coordinator.fs.remove(&marked)).and_then(|()| coordinator.fs.sync_dir(dir));
+                unmarked.map_err(LogError::from)?;
+            }
         }
         for collection in &catalog.collections {
             coordinator.reconcile(collection);

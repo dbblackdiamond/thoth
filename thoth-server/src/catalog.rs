@@ -891,7 +891,11 @@ impl ShardRange {
     ///
     /// shortcut: a lost Data Replica of a group of one or two Data Replicas is not rebuilt, its
     /// group unable to commit the change that takes it out: it stays listed not open, its Node not
-    /// ready, until a lossy recovery of the Shard (thoth-ng-5eyq.26.10).
+    /// ready, until a lossy recovery of the Shard (thoth-ng-5eyq.26.10). Nor is one lost while
+    /// another of its group's is rebuilt where the two are a majority of the Data Replicas, as
+    /// two of three: its rebuild waits for the other's, one change at a time, which its group
+    /// cannot commit; its Node stays ready, listing it rebuilding, and logs the majority lost at
+    /// error, until a lossy recovery of the Shard (thoth-ng-5eyq.26.10).
     pub fn rebuilds(&self, node: Uuid) -> bool {
         let data = self.data_replicas.contains(&node);
         let replacing = self.replacements.values().any(|y| *y == node);
@@ -3253,6 +3257,22 @@ impl CatalogStore {
         let late = || CatalogError::Unavailable("no Leader committed the change in time".into());
         let outcome = (self.local).block_on(async { tokio::time::timeout(wait, committed).await });
         outcome.map_err(|_| late())??.map_err(CatalogError::Refused)
+    }
+
+    /// This Node's Catalog read past a barrier of its own: a change every Node refuses alike,
+    /// the drop report of a Collection no id names, committed through the Leader within `wait`,
+    /// so the Catalog returned, once this Node applied it, holds every change committed before
+    /// the call, as a Read barrier does (INVARIANTS.md RS3). Fails as [`Self::commit_within`]
+    /// does, a Leader cut off or this Node behind past `wait`. Blocking.
+    pub fn read_fresh(&self, wait: Duration) -> Result<Arc<Catalog>, CatalogError> {
+        let barrier = Change::Dropped {
+            id: Uuid::nil(),
+            node: self.local.id,
+        };
+        match self.commit_within(barrier, wait) {
+            Ok(_) | Err(CatalogError::Refused(_)) => Ok(self.snapshot()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The Leader as this Node knows it.

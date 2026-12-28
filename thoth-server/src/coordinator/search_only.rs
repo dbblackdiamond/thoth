@@ -171,8 +171,8 @@ impl Coordinator {
     }
 
     /// Rebuilds this Node's Replica of Shard `identity`, whose state is lost for `cause`, logged
-    /// first, as what is left of it is deleted after (replication design section 9, "A Replica
-    /// that cannot open").
+    /// at error once the Catalog recorded the rebuild, before what is left of it is deleted
+    /// (replication design section 9, "A Replica that cannot open").
     ///
     /// A Search-only Replica: has the Catalog place it anew under a new Replica incarnation
     /// ([`Change::SearchOnlyLost`]), then closes it, if open, and removes what is left of its
@@ -188,9 +188,13 @@ impl Coordinator {
     /// holds that id, so never votes or initializes a group under it with what it lost
     /// (INVARIANTS.md RS7). One whose Shard is no longer placed here, or that its group does not
     /// take back (`ShardRange::rebuilds`), is left.
+    ///
+    /// A Data Replica lost while another of its group's is rebuilt waits for that rebuild to
+    /// end, the Catalog taking one at a time; where the two are a majority of the Data Replicas,
+    /// that one never ends, which it logs at error once each time the Data Replicas lost change.
     fn rebuild(this: &Weak<Self>, identity: ShardIdentity, cause: String) {
-        tracing::error!(shard = %identity.label(), cause, "a Replica here lost its state: what is left of it is deleted, and it is rebuilt from its Replication group");
         let mut backoff = Backoff::default();
+        let mut told = None;
         let search_only = loop {
             let Some(this) = this.upgrade().filter(|t| t.stopping().is_none()) else {
                 return;
@@ -228,17 +232,25 @@ impl Coordinator {
                 Ok(_) => {
                     match replica {
                         Some(replica) => {
-                            tracing::warn!(collection = %c.name, collection_id = %c.id, shard, %replica, "a Search-only Replica here lost its state: it is rebuilt under a new Replica incarnation")
+                            tracing::error!(collection = %c.name, collection_id = %c.id, shard, %replica, cause, "a Search-only Replica here lost its state: what is left of it is deleted, and it is rebuilt under a new Replica incarnation")
                         }
                         None => {
-                            tracing::warn!(collection = %c.name, collection_id = %c.id, shard, "a Replica here under its Node's id lost its state: it is rebuilt as a new member of its group, once out of its committed Membership")
+                            tracing::error!(collection = %c.name, collection_id = %c.id, shard, cause, "a Replica here under its Node's id lost its state: what is left of it is deleted once it is out of its group's committed Membership, and it is rebuilt as a new member of its group")
                         }
                     }
                     break replica.is_some();
                 }
                 Err(e) => {
+                    // shortcut: a group of three Data Replicas that lost two, one rebuilt as the
+                    // other is lost, commits nothing, the rebuild under way included, and the
+                    // second is never rebuilt; lift with lossy recovery (thoth-ng-5eyq.26.10)
+                    let lost = majority_lost(s, here).filter(|lost| told.as_ref() != Some(lost));
+                    if let Some(lost) = lost {
+                        tracing::error!(collection = %c.name, collection_id = %c.id, shard, ?lost, cause, "a Replica here lost its state while its group rebuilds another: its group lost a majority of its Data Replicas, and commits nothing until a lossy recovery of the Shard");
+                        told = Some(lost);
+                    }
                     if backoff.failed() {
-                        tracing::warn!(collection = %c.name, collection_id = %c.id, shard, error = %e, "a Replica here lost its state, and its rebuild is not recorded yet");
+                        tracing::warn!(collection = %c.name, collection_id = %c.id, shard, error = %e, cause, "a Replica here lost its state, and its rebuild is not recorded yet");
                     }
                 }
             }
@@ -549,7 +561,9 @@ impl Coordinator {
     /// the selection record that each Replica `catalog` places here lacks, naming Replica
     /// generation 0, so each is told lost (`groups::lost_state`) and rebuilt, never opened empty
     /// under the id it ran under, which may have voted (INVARIANTS.md RS7). Before any opens.
-    pub(super) fn store_lost(&self, catalog: &Catalog) {
+    /// Whether each is written, durably.
+    pub(super) fn store_lost(&self, catalog: &Catalog) -> bool {
+        let mut written = true;
         let here = self.node_id();
         let active = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active);
         for c in active {
@@ -563,9 +577,11 @@ impl Coordinator {
                     false => placement.select(0),
                 }) {
                     tracing::error!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, error = %e, "this Node's store of keyspaces is lost, and the selection record of its Replica here is not written: it may open empty");
+                    written = false;
                 }
             }
         }
+        written
     }
 
     /// Removes this Node's state of its Replica of Shard `identity` of `c`, closed: its
@@ -638,6 +654,18 @@ fn kept(s: &ShardRange, here: Uuid) -> BTreeSet<u128> {
     data.map(Uuid::as_u128).chain(search_only).collect()
 }
 
+/// The Data Replicas of Shard `s` lost on their own Nodes (`Change::DataReplicaLost`), with Node
+/// `here`'s, a Data Replica that lost its state too, where they are a majority of its Data
+/// Replicas: its group commits nothing then, the rebuild under way included.
+fn majority_lost(s: &ShardRange, here: Uuid) -> Option<BTreeSet<Uuid>> {
+    if !s.data_replicas.contains(&here) {
+        return None;
+    }
+    let rebuilt = (s.replacements.iter()).filter(|(x, y)| x == y && **x != here);
+    let lost: BTreeSet<Uuid> = rebuilt.map(|(x, _)| *x).chain([here]).collect();
+    (lost.len() > 1 && lost.len() * 2 >= s.data_replicas.len()).then_some(lost)
+}
+
 /// Whether Node `here` replaces a Data Replica of Shard `s` ([`ShardRange::replacements`]).
 fn replacing(s: &ShardRange, here: Uuid) -> bool {
     s.replacements.values().any(|y| *y == here)
@@ -689,6 +717,21 @@ mod tests {
         assert_eq!(kept(&lost, n(3)), BTreeSet::from([1, 2]));
         assert_eq!(kept(&lost, n(5)), BTreeSet::from([1, 2, 3]));
         assert!(rejoins(&lost, n(3)) && !rejoins(&lost, n(1)));
+        // A second Data Replica of three lost while the first is rebuilt: a majority lost, told
+        // with both; not of five, nor for a Node holding no Data Replica.
+        let both = Some(BTreeSet::from([n(2), n(3)]));
+        assert_eq!(majority_lost(&lost, n(2)), both);
+        assert_eq!(majority_lost(&lost, n(4)), None);
+        let s = ShardRange {
+            replacements: BTreeMap::new(),
+            ..lost.clone()
+        };
+        assert_eq!(majority_lost(&s, n(2)), None, "one lost alone");
+        let five = ShardRange {
+            data_replicas: (1..=5).map(n).collect(),
+            ..lost
+        };
+        assert_eq!(majority_lost(&five, n(2)), None);
     }
 
     /// thoth-ng-5eyq.26.7: while a thread closes this Node's Replica of a Shard placed here, or

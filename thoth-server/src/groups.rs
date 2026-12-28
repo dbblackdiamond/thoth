@@ -97,10 +97,12 @@ pub(crate) enum GroupMessage {
         transfer: u64,
         vote: VoteOf<Types>,
     },
-    /// Asks a Data Replica for the ids of every Replica its group's committed Membership holds,
-    /// answered only once it confirmed it is the Primary Replica: for a Node whose Search-only
-    /// Replica the Catalog no longer places, before it reclaims its state
-    /// ([`Groups::out_of_membership`]).
+    /// Asks a Data Replica for the ids of every Replica its group's committed or effective
+    /// Membership holds, answered only past a Read barrier of its own, as a get's
+    /// (INVARIANTS.md RS3): it confirmed it is the Primary Replica with a majority in a round
+    /// started after the ask, and applied through every entry committed then, so a Replica its
+    /// group added back since is listed. For a Node whose Replica the Catalog no longer places,
+    /// before it reclaims its state ([`Groups::out_of_membership`]).
     Membership,
     /// A Replica's probe `id` for a Confirmation, answered by the Primary Replica it is sent to
     /// with a [`ProbeAnswer`] (design section 6), with its Node and its readiness then, which
@@ -385,13 +387,20 @@ where
                     answer(groups.install(shard, &replica, transfer, vote).await)
                 }
                 GroupMessage::Membership => {
-                    let led = leading(&replica, shard, groups.node).await;
-                    let committed = |()| {
+                    // Not a lease read: a Primary Replica new in its term, or deposed and not
+                    // told, could answer from a committed Membership of before a Replica's
+                    // return, which its Node would take for leave to delete what it holds.
+                    let barrier = replica.read_barrier(LEADING_WAIT).await;
+                    let held = |()| {
                         let m = replica.raft().metrics().borrow_watched().clone();
-                        let held = m.committed_membership_config.membership().nodes();
-                        held.map(|(id, _)| *id).collect::<Vec<NodeId>>()
+                        let committed = m.committed_membership_config.membership().nodes();
+                        let effective = m.membership_config.membership().nodes();
+                        let held = committed.chain(effective).map(|(id, _)| *id);
+                        held.collect::<BTreeSet<NodeId>>()
+                            .into_iter()
+                            .collect::<Vec<_>>()
                     };
-                    answer(led.map(committed).map_err(|e| format!("{e:?}")))
+                    answer(barrier.map(held).map_err(|e| e.to_string()))
                 }
                 GroupMessage::Probe { id, ready } => {
                     if let Some((node, ready)) = ready {
@@ -2467,9 +2476,10 @@ impl Groups {
     }
 
     /// Whether a Primary Replica of Shard `identity`, asked on each Node of `data_replicas` in
-    /// turn, confirms that its group's committed Membership holds no Replica but those of
-    /// `kept`: why not otherwise, as no Data Replica confirmed it, or one holds another. For a
-    /// Node whose Search-only Replica the Catalog no longer places, before it reclaims its state
+    /// turn, confirms past a Read barrier that its group's committed and effective Membership
+    /// hold no Replica but those of `kept` ([`GroupMessage::Membership`]): why not otherwise, as
+    /// no Data Replica confirmed it, or one holds another. For a Node whose Replica the Catalog
+    /// no longer places, before it reclaims its state
     /// (replication design section 9, "A Replica removed while cut off"). Blocking, for a thread of
     /// its own: it waits on other Nodes, never on the reconcile or under `changes`.
     pub(crate) fn out_of_membership(
@@ -2494,7 +2504,7 @@ impl Groups {
                     Ok(held) => match (held.iter()).find(|id| !kept.contains(id)) {
                         None => return Ok(()),
                         Some(other) => why.push(format!(
-                            "the Primary Replica on Node {node} holds Replica {} in its group's committed Membership",
+                            "the Primary Replica on Node {node} holds Replica {} in its group's Membership",
                             Uuid::from_u128(*other)
                         )),
                     },
@@ -2962,8 +2972,13 @@ enum Step {
     Replace(Uuid, Option<Uuid>),
     /// Makes these the Data Replicas, in one change (`Replica::change_data_replicas`): the one
     /// replacing a Data Replica in place of it, or beside the others where it was taken out
-    /// first; or the others without one lost on its Node (`Change::DataReplicaLost`).
+    /// first.
     Promote(BTreeSet<NodeId>),
+    /// Takes the Data Replica on this Node out of the Data Replicas, the others staying, as it
+    /// lost its state there (`Change::DataReplicaLost`): proposed only once the Catalog, read past
+    /// a barrier of its own ([`CatalogStore::read_fresh`]), asks it still, as a Catalog behind
+    /// could list it lost while its group took it back since, and nothing would add it again.
+    TakeOut(Uuid),
     /// Reports to the Catalog that the Data Replica on the first Node is out of the committed
     /// Membership, the second's in its place (`Change::DataReplicaReplaced`): the same Node for
     /// one lost and rebuilt, a Data Replica again.
@@ -3124,7 +3139,7 @@ fn membership_step(
         // A Data Replica lost on its Node: out first, then a Data Replica again once rebuilt.
         if x == y && voters.contains(&xi) {
             return Some(match s.placement.contains(&x) {
-                false => Step::Promote(voters.iter().copied().filter(|v| *v != xi).collect()),
+                false => Step::TakeOut(x),
                 true => Step::Replaced(x, y),
             });
         }
@@ -3200,6 +3215,30 @@ fn confirmed_step(
     (confirmed && leads && look(fresh).as_ref() == Some(&step)).then_some(step)
 }
 
+/// [`membership_step`] for Shard `identity` as `catalog` places it, its Replica's metrics `m`.
+fn step_of(
+    catalog: &Catalog,
+    identity: ShardIdentity,
+    m: &openraft::RaftMetrics<Types>,
+    since: Instant,
+) -> Option<Step> {
+    let (c, at) = crate::coordinator::locate(catalog, identity)?;
+    let active = |n: &Uuid| catalog.nodes.get(n).map(|r| r.state) == Some(NodeState::Active);
+    let s = &c.shards[at];
+    let free = || catalog.search_only_free(s).is_some();
+    let room = room(c.search_only_wanted(), s, active, free);
+    membership_step(m, s, active, room, since)
+}
+
+/// `store`'s Catalog read past a barrier of its own ([`CatalogStore::read_fresh`]), off the
+/// groups' runtime.
+async fn read_fresh(store: &Arc<CatalogStore>) -> Result<Arc<Catalog>, String> {
+    let store = Arc::clone(store);
+    let read = tokio::task::spawn_blocking(move || store.read_fresh(MEMBERSHIP_WITHIN)).await;
+    let read = read.map_err(|e| format!("the read did not run: {e}"))?;
+    read.map_err(|e| e.to_string())
+}
+
 /// Proposes `change` through `store`, the Catalog, off the groups' runtime: why not if it was
 /// not committed. Refused below [`Level::REPLICATION`], as its apply refuses it too: proposed
 /// again once the level is raised.
@@ -3269,7 +3308,28 @@ async fn keep_membership(
         let step = membership_step(&m, s, active, room, since);
         // A Catalog change read from metrics a Primary Replica deposed and not told yet may
         // hold: proposed only once its role is confirmed and its metrics after ask it still.
+        let mut unread = None;
         let step = match step {
+            // Taken out once the Catalog read past a barrier asks it still: one behind could
+            // list it lost while its group took it back since.
+            Some(Step::TakeOut(x)) => match read_fresh(&store).await {
+                Ok(fresh) => {
+                    let m = metrics.borrow_watched().clone();
+                    match step_of(&fresh, identity, &m, since) {
+                        Some(Step::TakeOut(again)) if again == x => {
+                            let voters = m.membership_config.membership().voter_ids();
+                            Some(Step::Promote(
+                                voters.filter(|v| *v != x.as_u128()).collect(),
+                            ))
+                        }
+                        _ => None,
+                    }
+                }
+                Err(e) => {
+                    unread = Some(format!("a Data Replica lost on its Node is not taken out yet: its Catalog is not read past a barrier: {e}"));
+                    None
+                }
+            },
             Some(step) if step.confirmed_first() => {
                 let Some(r) = replica.upgrade() else {
                     return;
@@ -3421,8 +3481,10 @@ async fn keep_membership(
                 }
             }
             Some(Step::Disagree(node, by)) => Some(format!("the Catalog lists Node {by} as replacing the Data Replica on Node {node}, and the committed Membership holds neither as a Data Replica: nothing proposed")),
+            // Made a Promote above, or nothing.
+            Some(Step::TakeOut(_)) => None,
         };
-        match failed {
+        match failed.or(unread) {
             None if stepped => backoff = Backoff::default(),
             None => {}
             Some(why) if backoff.failed() => {
@@ -4554,8 +4616,7 @@ mod tests {
         let mut lost = shard([1, 2, 3], &none, Some((3, 3, false)));
         lost.placement.remove(&n(3));
         let full = metrics(&[1, 2, 3], &[], (1, 1), &[(2, 1)]);
-        let out = Some(Step::Promote(BTreeSet::from([1, 2])));
-        assert_eq!(step(full, &lost), out);
+        assert_eq!(step(full, &lost), Some(Step::TakeOut(n(3))));
         // Out: nothing, neither a disagreement nor an add, while its Node is not placed again.
         let out = metrics(&[1, 2], &[], (3, 3), &[(2, 3)]);
         assert_eq!(step(out.clone(), &lost), None);
@@ -4576,7 +4637,7 @@ mod tests {
         let draining = |v: &Uuid| *v != n(3);
         let m = metrics(&[1, 2, 3], &[], (1, 1), &[]);
         let out = membership_step(&m, &lost, draining, (0, false), now);
-        assert_eq!(out, Some(Step::Promote(BTreeSet::from([1, 2]))));
+        assert_eq!(out, Some(Step::TakeOut(n(3))));
         let m = metrics(&[1, 2], &[], (3, 3), &[]);
         let again = membership_step(&m, &lost, draining, (0, false), now);
         assert_eq!(again, Some(Step::Replace(n(3), Some(n(3)))));
