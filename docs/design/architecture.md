@@ -305,7 +305,10 @@ changed it.
   the Catalog does not check that every Replica a Node holds has a definition Active; each other
   change made under `changes` waits 10 s at most for its commit (`CHANGE_WAIT`), so a create, an
   alter or a drop sent through a Node never waits behind a report its Node has yet to apply
-  (`thoth-ng-5eyq.69`). A create asks each other Node placed for it (`CatalogStore::unreconciled`, the cluster
+  (`thoth-ng-5eyq.69`); a change a request makes waits for `changes` and for its commit no later
+  than nine tenths of the request deadline either, then answers 503 `cluster_unavailable`, so one
+  queued behind others made through the same Node is answered within its deadline
+  (`Coordinator::changes_by`, `thoth-ng-5eyq.26.13`). A create asks each other Node placed for it (`CatalogStore::unreconciled`, the cluster
   listener's `Reconciled` message) until nine tenths of the request deadline, then answers 503
   `cluster_unavailable` with the change committed. For an active Collection, write the local
   copy of its field dictionary

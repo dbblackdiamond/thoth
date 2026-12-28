@@ -61,12 +61,15 @@ pod, then stops as before. The 5 seconds count in `terminationGracePeriodSeconds
 then up to `server.request_deadline` (30 s) of requests in flight, then the Shards' close: a
 replicated Collection's hand-overs, Replica stops and Shard closes are cut at 20 s from the
 close's start. That is 55 s of the 60, and nothing else bounded is counted: the hand-overs begin
-with the requests' drain and end within the close's 20 s. The 5 s left are all there is for what
-has no bound: a Shard of one copy drains its writes in flight whole, a Move's pin publish under
-way ends, and the process's exit waits for any Shard snapshot import or Engine apply held on its
-disk (a shortcut, `thoth-ng-5eyq.26`). A disk stalled past the grace period gets the pod killed,
-which the Node recovers from at its next start as from a crash. Raising the grace period, or
-lowering `server.request_deadline`, widens that margin.
+with the requests' drain and end within the close's 20 s, and the process's exit waits for what
+its runtime still runs no later than those same 20 s, leaving anything held on a stalled disk, a
+Shard snapshot's import, an Engine apply or a Shard's close, to the process's end with a warning
+(`the Server's end is cut at the planned stop's bound`): the Node recovers it at its next start as
+from a crash, and the exit status still names why the Server stopped (`thoth-ng-5eyq.26.13`). The
+5 s left are all there is for what has no bound: a Shard of one copy drains its writes in flight
+whole, and a Move's pin publish under way ends. A disk that stalls those gets the pod killed past
+the grace period, which the Node recovers from at its next start as from a crash. Raising the grace
+period, or lowering `server.request_deadline`, widens that margin.
 
 - **A rollout takes 5 seconds longer per pod**: 32 seconds for the `cluster/` overlay's three
   pods on kind, against 18 without the hook.
