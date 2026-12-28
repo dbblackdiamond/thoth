@@ -183,7 +183,8 @@ impl Placement {
     }
 
     /// The generation the durable selection record names; `None` where there is none: the
-    /// Replica never started here. A record that does not read is refused, naming it.
+    /// Replica never started here. A record that does not read is refused, naming it, as its
+    /// Replica's state lost ([`crate::state_lost`]).
     pub fn selected(&self) -> io::Result<Option<u64>> {
         let file = match self.fs.open(&self.record) {
             Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -191,7 +192,13 @@ impl Placement {
         };
         let mut bytes = vec![0; file.len() as usize];
         file.read_at(0, &mut bytes).map_err(io)?;
-        let damaged = || invalid(format!("{}: damaged", self.record.display()));
+        let damaged = || {
+            crate::lost(format!(
+                "{}: damaged, {} bytes where a selection record is {RECORD_BYTES} with its checksum",
+                self.record.display(),
+                bytes.len()
+            ))
+        };
         let (body, crc) = (bytes.split_at_checked(8)).ok_or_else(damaged)?;
         if bytes.len() != RECORD_BYTES || crc != crc32c::crc32c(body).to_le_bytes() {
             return Err(damaged());
@@ -202,7 +209,7 @@ impl Placement {
     /// Selects generation `generation`, durably: the record written whole beside, synced,
     /// renamed over the last one, its directory synced, and its directories up to two above, made
     /// at the first selection. A power cut leaves the last record or this one.
-    pub(crate) fn select(&self, generation: u64) -> io::Result<()> {
+    pub fn select(&self, generation: u64) -> io::Result<()> {
         let fs = &*self.fs;
         let dir = self.record.parent().expect("a record in a directory");
         fs.create_dir_all(dir).map_err(io)?;
@@ -246,6 +253,22 @@ impl Placement {
             wal.display(),
             self.record.display()
         )))
+    }
+
+    /// The generation its Replica opens in: the one its selection record names; without one,
+    /// the one generation held here, as after a record lost over a Shard that ran, whose
+    /// Replication WAL holds what its Replica voted (RS7), or generation 0 where none is. `None`
+    /// where several are held and no record says which one its Replica served.
+    pub fn to_open(&self) -> io::Result<Option<u64>> {
+        if let Some(selected) = self.selected()? {
+            return Ok(Some(selected));
+        }
+        let held = self.held()?;
+        Ok(match held.len() {
+            0 => Some(0),
+            1 => held.first().copied(),
+            _ => None,
+        })
     }
 
     /// The selected generation's Shard, opened with a Replication group, if its directory holds

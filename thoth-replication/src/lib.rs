@@ -13,6 +13,31 @@ pub use runtime::Runtime;
 pub use syncer::Syncer;
 pub use wal::{LogStore, SEGMENT_BYTES};
 
+/// Why a Replica's open refused what its own files hold, not its disk failing: its Replication
+/// WAL or its selection record damaged, or no one Applied position its Shard and its Replication
+/// WAL agree on (RS4). Its state is lost on its Node, which rebuilds it ([`state_lost`]).
+#[derive(Debug)]
+struct StateLost(String);
+
+impl std::fmt::Display for StateLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StateLost {}
+
+/// The error of a Replica whose state is lost, for `why` ([`StateLost`]).
+fn lost(why: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, StateLost(why))
+}
+
+/// Whether a Replica's open, its Replication WAL's included, failed for `e` as its state is lost
+/// on its Node ([`StateLost`]), not as its disk failed.
+pub fn state_lost(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<StateLost>())
+}
+
 /// Fixture `rel` of release 0.0.4, among thoth-server's of that release (`compat.rs` there),
 /// which must hold `expected`'s bytes: written from them first when `THOTH_WRITE_FIXTURES=0.0.4`,
 /// until 0.0.4 ships. Its path.

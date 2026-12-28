@@ -123,8 +123,9 @@ fn io(e: FsError) -> io::Error {
     }
 }
 
+/// Damage in the Replication WAL: its Replica's state is lost ([`crate::state_lost`]).
 fn invalid(what: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, what)
+    crate::lost(what)
 }
 
 /// One record of `kind` holding `body`.
@@ -1125,6 +1126,38 @@ mod tests {
     openraft::declare_raft_types!(
         Types: D = String, R = (), AsyncRuntime = openraft_rt_tokio::TokioRuntime,
     );
+
+    /// A Replication WAL whose segments do not replay is its Replica's state lost, which its
+    /// Node rebuilds; one its disk does not read is not, nor an error of the OS (thoth-ng-5eyq.26.8).
+    #[test]
+    fn a_damaged_replication_wal_is_a_state_lost_and_a_disk_s_failure_is_not() {
+        let open = |dir: &Path| {
+            let (fs, syncer) = (Arc::new(RealFs), Syncer::blocking());
+            LogStore::<Types>::open(fs, dir, &syncer, SEGMENT_BYTES).map(drop)
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        open(dir.path()).unwrap();
+        let segment = segment_path(dir.path(), 1);
+        let mut bytes = std::fs::read(&segment).unwrap();
+        // Damage in a segment not the last, which no torn tail explains.
+        std::fs::write(segment_path(dir.path(), 2), &bytes).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(&segment, &bytes).unwrap();
+        let damaged = open(dir.path()).unwrap_err();
+        assert!(crate::state_lost(&damaged), "{damaged}");
+        assert!(damaged.to_string().contains("byte 0"), "{damaged}");
+        let gap = tempfile::TempDir::new().unwrap();
+        std::fs::copy(&segment, segment_path(gap.path(), 1)).unwrap();
+        std::fs::copy(&segment, segment_path(gap.path(), 3)).unwrap();
+        let gap = open(gap.path()).unwrap_err();
+        assert!(crate::state_lost(&gap), "{gap}");
+        assert!(!crate::state_lost(&io::Error::from_raw_os_error(5)));
+        let unreadable = io(FsError::Injected {
+            op: thoth_engine::fs::OpKind::ReadAt,
+            nth: 1,
+        });
+        assert!(!crate::state_lost(&unreadable), "{unreadable}");
+    }
 
     /// A write the Syncer cannot take is answered with the error at once, not left waiting for
     /// a sync that never comes, and the store takes no more.

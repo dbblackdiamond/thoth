@@ -459,6 +459,8 @@ struct Applying {
     bytes: AtomicU64,
     /// Why the Replica's group stopped, if not on its storage ([`Replica::halted`]).
     halted: OnceLock<String>,
+    /// Why its state is lost, if its reopen found it so ([`crate::state_lost`]).
+    lost: OnceLock<String>,
     /// Tests only: the Op id whose Batch panics as it is handed over ([`Replica::panic_applying`]).
     panic_on: OnceLock<Vec<u8>>,
 }
@@ -618,7 +620,7 @@ impl Replica {
                 }
             };
             if given.is_some_and(|g| g != selected) {
-                return Err(io::Error::other(format!(
+                return Err(crate::lost(format!(
                     "the Shard given is Replica generation {given:?}, where its selection record \
                      names generation {selected}"
                 )));
@@ -665,7 +667,14 @@ impl Replica {
             keep,
         };
         let raft = Raft::new(id, config, network, wal, machine);
-        let raft = Runtime::scope(seed, raft).await.map_err(io::Error::other)?;
+        // openraft keeps only the text of what its storage failed for: a state lost is told
+        // from the record its state machine kept of it.
+        let raft = Runtime::scope(seed, raft)
+            .await
+            .map_err(|e| match applying.lost.get() {
+                Some(why) => crate::lost(why.clone()),
+                None => io::Error::other(e),
+            })?;
         serving.store(true, Ordering::Release);
         let bytes = budget.bytes.min(Semaphore::MAX_PERMITS as u64) as usize;
         Ok(Self {
@@ -1363,10 +1372,10 @@ fn decode_membership(bytes: &[u8]) -> io::Result<MembershipOf<Types>> {
 }
 
 /// A Replica that does not serve: its Shard's open and its Replication WAL establish no one
-/// Applied position (RS4).
+/// Applied position (RS4). Its state is lost ([`crate::state_lost`]).
 fn unrecoverable(why: String) -> io::Error {
     tracing::error!(%why, "Replication group: the Replica does not serve");
-    io::Error::other(format!(
+    crate::lost(format!(
         "no consistent Applied position, the Replica does not serve: {why}"
     ))
 }
@@ -1898,10 +1907,7 @@ impl RaftSnapshotBuilder<Types> for Checkpointer {
     }
 }
 
-impl RaftStateMachine<Types> for StateMachine {
-    type SnapshotData = ShardSnapshot;
-    type SnapshotBuilder = Checkpointer;
-
+impl StateMachine {
     /// The Shard's own Applied position and Membership, its live Replication checkpoint's, never
     /// what this state machine keeps (RS4): after a reopen, the entry of the last Batch past its
     /// durable Replication checkpoint, or the Replication checkpoint's own when there is none, so
@@ -1911,7 +1917,7 @@ impl RaftStateMachine<Types> for StateMachine {
     /// that entry; openraft reads the later ones from the Replication WAL itself.
     ///
     /// Without a Shard, none: its Replication WAL is then purged of nothing.
-    async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembershipOf<Types>)> {
+    async fn reopened_state(&mut self) -> io::Result<(Option<LogId>, StoredMembershipOf<Types>)> {
         let purged = self.wal.get_log_state().await?.last_purged_log_id;
         let Some(shard) = self.shard.get() else {
             if let Some(p) = purged {
@@ -1954,6 +1960,23 @@ impl RaftStateMachine<Types> for StateMachine {
             }
         };
         Ok((applied, membership))
+    }
+}
+
+impl RaftStateMachine<Types> for StateMachine {
+    type SnapshotData = ShardSnapshot;
+    type SnapshotBuilder = Checkpointer;
+
+    /// [`StateMachine::reopened_state`]; one that finds its state lost is recorded, for its open
+    /// to tell ([`Replica::open`]).
+    async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembershipOf<Types>)> {
+        let applied = self.reopened_state().await;
+        if let Err(e) = &applied {
+            if crate::state_lost(e) {
+                let _ = self.applying.lost.set(e.to_string());
+            }
+        }
+        applied
     }
 
     /// Hands each committed entry that carries a Batch to the Engine in order, each once this
