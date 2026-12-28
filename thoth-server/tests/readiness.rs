@@ -5,12 +5,13 @@ use common::*;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_engine::log::{Engine, ShardIdentity};
 use thoth_engine::telemetry::Telemetry;
-use thoth_server::coordinator::{Coordinator, Stop, SHARD_OPEN};
+use thoth_server::coordinator::{Coordinator, Stop, CLOSE_WITHIN, SHARD_OPEN};
 use thoth_server::{admin, http, Server, ServerError};
 
 #[test]
@@ -237,6 +238,60 @@ fn a_shard_that_fails_at_run_time_fails_readiness_and_the_server_stops_with_an_e
     );
     let cause = not_open[0]["cause"].as_str().unwrap();
     assert!(cause.contains("canonical log failed"), "{cause}");
+}
+
+/// thoth-ng-5eyq.26.13: a Server's end leaves a task of its runtime held on a stalled disk, as a
+/// Shard snapshot's import or an Engine apply would be, to the process's end: `Server::run`
+/// returns by the planned stop's bound, with the error its stop names, the task still held,
+/// where its runtime's end waited for the disk. Fails with the runtime's end waiting whole.
+#[test]
+fn a_server_s_end_leaves_a_task_held_on_its_stalled_disk_to_the_process_s_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    let deadline = Duration::from_secs(2);
+    config.server.request_deadline = deadline;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let fs = Arc::clone(&fault) as Arc<dyn Fs>;
+    let server = rt.block_on(Server::bind(config, fs, Telemetry::new()));
+    let server = server.unwrap();
+    let (api, admin) = (server.api_addr().unwrap(), server.admin_addr().unwrap());
+    // A task of the Server's runtime that syncs a file on a disk that stalls.
+    let (stalled, disk) = gated_fs();
+    disk.close();
+    let file = stalled.create(&dir.path().join("stalled")).unwrap();
+    let held = Arc::new(AtomicBool::new(true));
+    let synced = Arc::clone(&held);
+    rt.spawn_blocking(move || {
+        let _ = file.sync_data();
+        synced.store(false, Ordering::SeqCst);
+    });
+    let (sent, ran) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sent.send(server.run(rt)));
+    wait_ready(admin);
+    let collections = "/v1/tenants/default/collections";
+    assert_eq!(
+        request(api, "POST", collections, r#"{"name":"notes"}"#).0,
+        201
+    );
+    let document = format!("{collections}/notes/documents/doc-1");
+    assert_eq!(request(api, "PUT", &document, "{}").0, 200);
+    // The power is cut at the next append: the Shard fails, and the Server stops.
+    fault.crash_at(OpKind::Append, fault.op_count(OpKind::Append) + 1);
+    assert_eq!(request(api, "PUT", &document, "{}").0, 503);
+    let ran = ran.recv_timeout(deadline + CLOSE_WITHIN + Duration::from_secs(10));
+    let still_held = held.load(Ordering::SeqCst);
+    disk.open();
+    let served = ran.expect("the Server's end waited for its stalled disk");
+    assert!(
+        matches!(served, Err(ServerError::ShardFailed)),
+        "{served:?}"
+    );
+    assert!(still_held, "the task held on the disk ended first");
 }
 
 #[test]

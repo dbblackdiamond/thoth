@@ -1595,6 +1595,7 @@ impl Coordinator {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::coordinator::far;
     use serde_json::json;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -1689,7 +1690,7 @@ mod tests {
             c.server.replication_heartbeat = Duration::from_millis(300);
         });
         let decl = json!({ "name": "notes", "shards": 1, "fields": { "title": { "text": {} } } });
-        c.create("default", from(decl)).unwrap();
+        c.create("default", from(decl), far()).unwrap();
         let request: SearchRequest = from(json!({ "text": { "query": "note" }, "top_k": 1 }));
         rt.block_on(c.search(("default", "notes"), request))
             .unwrap();
@@ -1754,7 +1755,7 @@ mod tests {
             "embedding": { "vector": { "dims": 2, "metric": "l2" } },
             "tokens": { "multi_vector": tokens }
         }});
-        c.create("default", from(decl)).unwrap();
+        c.create("default", from(decl), far()).unwrap();
         for i in 0..4 {
             let pk = format!("doc-{i}");
             let document = json!({ "fields": { "title": format!("note {i}") },
@@ -1863,7 +1864,7 @@ mod tests {
             .unwrap();
         let c = open(dir.path());
         let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
-        c.create("default", from(decl)).unwrap();
+        c.create("default", from(decl), far()).unwrap();
         for i in 0..8 {
             let (pk, document) = (format!("doc-{i}"), json!({ "fields": { "title": "note" } }));
             rt.block_on(c.put_document(("default", "notes", &pk), None, from(document)))
@@ -1905,7 +1906,7 @@ mod tests {
             .unwrap();
         let c = open(dir.path());
         let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
-        c.create("default", from(decl)).unwrap();
+        c.create("default", from(decl), far()).unwrap();
         for i in 0..8 {
             let (pk, document) = (format!("doc-{i}"), json!({ "fields": { "title": "note" } }));
             rt.block_on(c.put_document(("default", "notes", &pk), None, from(document)))
@@ -2183,7 +2184,7 @@ mod tests {
             c.server.raise_cluster_level = crate::config::RaiseClusterLevel::Manual;
         });
         let decl = json!({ "name": "notes", "shards": 1, "fields": {} });
-        c.create("default", from(decl)).unwrap();
+        c.create("default", from(decl), far()).unwrap();
         let catalog = c.catalog();
         assert_eq!(catalog.level, None);
         let identity = catalog.collections[0].identity(0);

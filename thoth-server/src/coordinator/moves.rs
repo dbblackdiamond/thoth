@@ -55,8 +55,8 @@ impl Coordinator {
         // Commits the change and pins a Shard's Manifest: blocking.
         let started = tokio::task::spawn_blocking(move || {
             let (m, replicated) = {
-                let _change = lock(&this.changes);
-                let listed = this.listed_move(collection, shard, source, destination)?;
+                let _change = this.changes_by(until)?;
+                let listed = this.listed_move(collection, shard, source, destination, until)?;
                 this.reconcile_placed();
                 listed
             };
@@ -90,14 +90,15 @@ impl Coordinator {
     }
 
     /// The Move of Shard `shard` of Collection `id` from `source`, if given, to `destination` the
-    /// Catalog lists, listed already or started by a change this commits, and whether the Shard
-    /// is replicated.
+    /// Catalog lists, listed already or started by a change this commits by `until`, and whether
+    /// the Shard is replicated.
     fn listed_move(
         &self,
         id: Uuid,
         shard: u32,
         source: Option<Uuid>,
         destination: Uuid,
+        until: Instant,
     ) -> Result<(Move, bool), ApiError> {
         let listed = |catalog: &Catalog| {
             let c = (catalog.collections.iter())
@@ -141,7 +142,7 @@ impl Coordinator {
             destination,
             source,
         };
-        self.commit_held(change).map_err(|e| match e {
+        self.commit_by(change, until).map_err(|e| match e {
             CatalogError::Refused(why) => ApiError::MoveRefused(why),
             CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
             e => ApiError::Internal(format!("starting a Move: {e}")),

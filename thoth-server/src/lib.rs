@@ -43,6 +43,7 @@ use coordinator::{Coordinator, StartError, Stop};
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use thoth_engine::fs::Fs;
 use thoth_engine::telemetry::Telemetry;
 use tokio::net::TcpListener;
@@ -145,6 +146,37 @@ impl Server {
     /// Stopping fails readiness, stops accepting requests, lets requests in flight finish up
     /// to the request deadline, then drops the hosts so each Shard's writer drains its queue.
     pub async fn serve(self) -> Result<(), ServerError> {
+        self.serve_closing(&OnceLock::new()).await
+    }
+
+    /// [`Server::serve`] on `runtime`, then ends `runtime`: its tasks are waited for no later
+    /// than the planned stop's bound, [`coordinator::CLOSE_WITHIN`] from the close's start, or
+    /// from now for a Server that stopped before it closed. Those still running then, held on a
+    /// stalled disk, are left to the process's end, logged: the Coordinator's drop among them,
+    /// which waits for the Replication groups' runtime and its tasks, a Shard snapshot's import
+    /// or an Engine apply. Cut short there, what they held is recovered at the next start as
+    /// after a crash (INVARIANTS.md RS4, RS7), where the runtime's end waited for that disk, past
+    /// Kubernetes' grace period if it stalled that long (thoth-ng-5eyq.26.13). Blocking.
+    pub fn run(self, runtime: tokio::runtime::Runtime) -> Result<(), ServerError> {
+        let close_began = OnceLock::new();
+        let served = runtime.block_on(self.serve_closing(&close_began));
+        let began = close_began.get().copied().unwrap_or_else(Instant::now);
+        let bound = (began + coordinator::CLOSE_WITHIN).saturating_duration_since(Instant::now());
+        // Dropping a runtime waits for every task it runs: on a thread of its own, left to the
+        // process's end past the bound.
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            let _ = ended.send(());
+        });
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = end.recv_timeout(bound) {
+            tracing::warn!(?bound, "the Server's end is cut at the planned stop's bound, tasks of its runtime still running, as held on a stalled disk: a Shard snapshot's import, an Engine apply, a Shard's close or a Catalog change; they end with the process, and the next start recovers what they held, as after a crash");
+        }
+        served
+    }
+
+    /// [`Server::serve`], setting `close_began` as its close begins.
+    async fn serve_closing(self, close_began: &OnceLock<Instant>) -> Result<(), ServerError> {
         let cluster = self.cluster.as_ref().map(TcpListener::local_addr);
         tracing::info!(
             api = %self.api.local_addr()?,
@@ -233,16 +265,13 @@ impl Server {
                 Ok(())
             }
         };
-        let (closing, at) = (Arc::clone(&coordinator), std::time::Instant::now());
+        let (closing, at) = (Arc::clone(&coordinator), Instant::now());
+        let _ = close_began.set(at);
         tokio::task::spawn_blocking(move || closing.close())
             .await
             .map_err(std::io::Error::other)?;
-        // A stop that hangs past this line hangs in the runtime's end (thoth-ng-yyyx.96).
-        // shortcut: a runtime's end waits for its blocking tasks, this one's and the Replication
-        // groups', a Shard snapshot's import or an Engine apply held on its disk among them, so
-        // the exit waits for that disk, past Kubernetes' grace period if it stalls that long
-        // (killed then: a crash, which RS4 and RS7 recover from); lift it with an exit that
-        // leaves such tasks to the process's end (thoth-ng-5eyq.26)
+        // Past this line a stop waits in the runtime's end (thoth-ng-yyyx.96), which
+        // [`Server::run`] bounds.
         let seconds = at.elapsed().as_secs_f64();
         tracing::info!(seconds, "the Server closed its Shards");
         match coordinator.stopping() {

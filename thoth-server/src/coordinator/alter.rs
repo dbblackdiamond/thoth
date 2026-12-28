@@ -47,7 +47,7 @@ impl Coordinator {
         // Syncs the catalog, the field dictionary and each Shard's manifest: blocking file work.
         let altered = tokio::task::spawn_blocking(move || {
             span.in_scope(|| {
-                let altered = this.alter(&tenant, &name, alter)?;
+                let altered = this.alter(&tenant, &name, alter, until)?;
                 let altered_changed = ("altered", "changed", "alter");
                 this.placed_open(&altered, until, altered_changed)?;
                 // As the other Nodes' reports left it meanwhile.
@@ -60,19 +60,21 @@ impl Coordinator {
         self.info(&altered).await
     }
 
-    /// The Collection altered, or as it is when the alter changes nothing.
+    /// The Collection altered, or as it is when the alter changes nothing; its waits for
+    /// `changes` and its commit end by `until`.
     fn alter(
         &self,
         tenant: &str,
         name: &str,
         alter: CollectionAlter,
+        until: std::time::Instant,
     ) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
-        let (id, changed) = self.alter_held(tenant_id, name, alter)?;
+        let (id, changed) = self.alter_held(tenant_id, name, alter, until)?;
         // Its Replicas here may wait for this Node's reconcile of a change another made. It
         // reports what they hold Active already, as on a Collection without documents: alone, the
         // Node activates it before the alter returns; out of `changes`, as every report.
-        self.reconcile_reported();
+        self.reconcile_reported(Some(until))?;
         self.serving(tenant)?;
         let altered = self.applied_collection(id)?;
         if changed {
@@ -88,8 +90,9 @@ impl Coordinator {
         tenant_id: u64,
         name: &str,
         alter: CollectionAlter,
+        until: std::time::Instant,
     ) -> Result<(uuid::Uuid, bool), ApiError> {
-        let _change = lock(&self.changes);
+        let _change = self.changes_by(until)?;
         let catalog = self.catalog.snapshot();
         let current = (catalog.collection(tenant_id, name))
             .filter(|c| c.state == CollectionState::Active)
@@ -138,7 +141,7 @@ impl Coordinator {
             fields: altered.fields,
             dropped_fields: altered.dropped_fields,
         };
-        let id = self.applied(altered.id, change)?.id;
+        let id = self.applied(altered.id, change, until)?.id;
         self.reconcile_placed();
         Ok((id, true))
     }
@@ -190,6 +193,7 @@ impl Coordinator {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::coordinator::far;
     use crate::host::ShardHost;
     use serde_json::{json, Value};
     use std::path::Path;
@@ -246,13 +250,18 @@ mod tests {
     }
 
     fn alter(c: &Coordinator, alter: Value) -> Result<Collection, ApiError> {
-        c.alter("default", "notes", serde_json::from_value(alter).unwrap())
+        c.alter(
+            "default",
+            "notes",
+            serde_json::from_value(alter).unwrap(),
+            far(),
+        )
     }
 
     /// What the reconcile thread does at each look, which this Server, made without one, does
     /// not run by itself: reconcile, and report the definitions its Replicas hold Active.
     fn follow(c: &Coordinator) {
-        c.reconcile_reported();
+        c.reconcile_reported(None).unwrap();
     }
 
     fn wait_active(c: &Coordinator, field: &str) {
@@ -305,7 +314,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = open(dir.path());
         let notes = json!({ "name": "notes", "fields": { "body": {}, "kind": {} } });
-        c.create("default", serde_json::from_value(notes).unwrap())
+        c.create("default", serde_json::from_value(notes).unwrap(), far())
             .unwrap();
         // Both fields are stored, not indexed: they take any JSON.
         let stored = [
@@ -422,7 +431,7 @@ mod tests {
         let c = open(dir.path());
         let notes = json!({ "name": "notes", "shards": 2,
             "fields": { "body": { "text": {} }, "kind": {} } });
-        c.create("default", serde_json::from_value(notes).unwrap())
+        c.create("default", serde_json::from_value(notes).unwrap(), far())
             .unwrap();
         // Stemmed, `searching` finds `search` too; unstemmed, only itself.
         let pks: Vec<String> = (0..8).map(|i| format!("doc-{i}")).collect();
@@ -504,7 +513,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = open(dir.path());
         let notes = json!({ "name": "notes", "fields": { "body": {}, "kind": {} } });
-        c.create("default", serde_json::from_value(notes).unwrap())
+        c.create("default", serde_json::from_value(notes).unwrap(), far())
             .unwrap();
         let seq = put(&c, "doc-0", &json!({ "body": "disk first search" })).unwrap();
         wait_indexed(&c, seq);

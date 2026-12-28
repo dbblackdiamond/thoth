@@ -10,7 +10,7 @@
 //! its Replica ([`Coordinator::retire`]). Unconfirmed, the call makes the same checks and stops
 //! before the change, answering what it would make.
 use super::dropping::remove_tree;
-use super::{lock, ApiError, Coordinator};
+use super::{ApiError, Coordinator};
 use crate::catalog::{CatalogError, Change, Collection, CollectionState, NodeState, ShardRange};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -97,13 +97,13 @@ impl Coordinator {
         let made = tokio::task::spawn_blocking(move || {
             let until = Instant::now() + this.server.request_deadline * 9 / 10;
             let version = {
-                let _change = lock(&this.changes);
+                let _change = this.changes_by(until)?;
                 let change = Change::ResetShard {
                     id: collection,
                     shard,
                     node,
                 };
-                let version = this.commit_held(change).map_err(|e| match e {
+                let version = this.commit_by(change, until).map_err(|e| match e {
                     CatalogError::Refused(why) => ApiError::ResetRefused(why),
                     CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
                     e => ApiError::Internal(format!("resetting a Shard: {e}")),

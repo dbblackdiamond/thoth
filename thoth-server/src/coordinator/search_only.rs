@@ -518,6 +518,7 @@ fn replacing(s: &ShardRange, here: Uuid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordinator::far;
 
     /// thoth-ng-5eyq.26.7: a Node replacing a Data Replica never counts its own id as kept, so
     /// the state it reclaims is never a Data Replica's in the Membership under that id; another
@@ -565,7 +566,7 @@ mod tests {
         let fs = Arc::new(thoth_engine::fs::RealFs);
         let c = Arc::new(Coordinator::open(fs, &config).unwrap());
         let decl = serde_json::json!({ "name": "notes", "fields": { "title": {} } });
-        let notes = c.create("default", serde_json::from_value(decl).unwrap());
+        let notes = c.create("default", serde_json::from_value(decl).unwrap(), far());
         let notes = notes.unwrap();
         let identity = notes.identity(0);
         let open = || {

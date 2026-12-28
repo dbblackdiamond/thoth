@@ -77,20 +77,27 @@ const REPORT_EVERY: Duration = Duration::from_millis(200);
 /// and this Node to apply it ([`Coordinator::commit_held`]), not the Catalog's 30 s: a third of
 /// the default request deadline, past a Catalog election (1.5 to 3 s) with room, so a change sent
 /// through this Node behind it is answered within its deadline, 503 if its own commit is late
-/// (thoth-ng-5eyq.69).
-///
-/// shortcut: a change waits for each one made before it under `changes`, this long at most each,
-/// so one behind two or more may still meet its deadline; lift it with a wait for `changes`
-/// bounded by the request's deadline (thoth-ng-5eyq.26)
+/// (thoth-ng-5eyq.69). A change a request makes waits for `changes` and for its commit no later
+/// than nine tenths of the request's deadline either ([`Coordinator::changes_by`],
+/// [`Coordinator::commit_by`]), so one queued behind others made here is answered 503 within its
+/// deadline, not 504 at it (thoth-ng-5eyq.26.13).
 const CHANGE_WAIT: Duration = Duration::from_secs(10);
 /// How long a planned stop's close waits at most for its replicated Shards, from its start
 /// ([`Coordinator::close`], thoth-ng-5eyq.68): their hand-overs (`groups::LEAVE_WITHIN` and a
 /// second at most, 11 s, thoth-ng-5eyq.75), then their Replicas' stops and their Shards'
-/// closes, each Shard's begun as soon as its own Replica let go of it, in the 9 s left at
-/// least. The Shards of one copy and the Moves' pin publishes are not counted: they end whole,
-/// as before. 20 s by the owner's decision of 2026-12-25, where it was 10 s: with Kubernetes'
-/// 5 s `preStop` hook and the 30 s request deadline, 55 s of the default 60 s grace period.
+/// closes, each Shard's begun as soon as its own Replica let go of it and a close worker is
+/// free, in the 9 s left at least. The Shards of one copy and the Moves' pin publishes are not
+/// counted: they end whole, as before. 20 s by the owner's decision of 2026-12-25, where it was
+/// 10 s: with Kubernetes' 5 s `preStop` hook and the 30 s request deadline, 55 s of the default
+/// 60 s grace period. The runtime's end waits no later than this bound either
+/// ([`crate::Server::run`]).
 pub const CLOSE_WITHIN: Duration = Duration::from_secs(20);
+/// How many threads a planned stop stops its Replicas on, and closes its replicated Shards on,
+/// at most, each apart ([`on_workers`], [`close_workers`]; thoth-ng-5eyq.26.13): a thread for
+/// each, as before, could reach a pod's thread limit on a Node of many Shards, where a spawn
+/// fails and panics. A stop or a close mostly waits on its disk, for the last syncs of a
+/// Replication WAL or of a writer, so 16 wait on it together, about a disk's queue.
+pub(crate) const STOP_WORKERS: usize = 16;
 
 /// Adds `amount` to a gauge for as long as it lives, so a call the deadline cancels gives it
 /// back too.
@@ -436,8 +443,9 @@ pub struct Coordinator {
     /// at its catch-up) never meet a reconcile; a change is reconciled here before it is
     /// answered; a drop's task is claimed only once no reconcile that read the Collection active
     /// is opening its Shards; and no create runs while a join or a recovery replaces the
-    /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's;
-    /// the reconcile's reports commit out of it, each made from a Catalog this Node reconciled to
+    /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's,
+    /// and a change a request makes waits for it and its commit until nine tenths of the request's
+    /// deadline at most ([`Coordinator::changes_by`]); the reconcile's reports commit out of it, each made from a Catalog this Node reconciled to
     /// ([`Coordinator::report_placed`], thoth-ng-5eyq.69), and so does the field dictionary of a
     /// Collection of before ([`Coordinator::record_dictionaries`]); a Node's first group's timing
     /// is decided as its Replica opens, on the groups' runtime (`groups::decide`,
@@ -549,22 +557,57 @@ fn put_host(hosts: &Mutex<HashMap<Uuid, Arc<CollectionHost>>>, id: Uuid, mut hos
     });
 }
 
-/// Drops `shard`, a replicated Shard's host, on a thread of its own, which sends its identity on
-/// `closed` once the drop returned: its Shard closed, its writer drained, unless another holder
-/// closes it later. A panic in the drop is logged, and sent all the same.
-fn close_alone(shard: Arc<ShardHost>, closed: std::sync::mpsc::Sender<ShardIdentity>) {
-    // shortcut: a thread for each replicated Shard a planned stop closes; lift it with close
-    // workers of a bounded number (thoth-ng-5eyq.26)
-    std::thread::spawn(move || {
-        let identity = shard.identity;
-        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(shard)));
-        if let Err(panic) = dropped {
-            let what = (panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
-            tracing::error!(shard = %identity.label(), what, "a replicated Shard's close panicked as its Node stopped");
+/// Drops each host sent on the sender returned, a replicated Shard's at a planned stop
+/// ([`Coordinator::close`]), on one of [`STOP_WORKERS`] threads, each taking the next once it
+/// dropped one, and sends its identity on `closed` once the drop returned: its Shard closed, its
+/// writer drained, unless another holder closes it later. A panic in a drop is logged, and sent
+/// all the same. The threads end once the sender is dropped and they dropped every host sent, or
+/// with the process: nothing waits for them, so a Shard still closing past the planned stop's
+/// bound, or queued behind those, is cut short by the process's end, and reopens from its
+/// Replication WAL (INVARIANTS.md RS4).
+fn close_workers<T: Send + 'static>(
+    closed: std::sync::mpsc::Sender<ShardIdentity>,
+) -> std::sync::mpsc::Sender<(ShardIdentity, T)> {
+    let (hosts, queue) = std::sync::mpsc::channel::<(ShardIdentity, T)>();
+    let queue = Arc::new(Mutex::new(queue));
+    for _ in 0..STOP_WORKERS {
+        let (queue, closed) = (Arc::clone(&queue), closed.clone());
+        let worker = move || loop {
+            let Ok((identity, host)) = lock(&queue).recv() else {
+                return;
+            };
+            let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(host)));
+            if let Err(panic) = dropped {
+                let what = (panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                tracing::error!(shard = %identity.label(), what, "a replicated Shard's close panicked as its Node stopped");
+            }
+            let _ = closed.send(identity);
+        };
+        let thread = std::thread::Builder::new().name("thoth-close".into());
+        thread
+            .spawn(worker)
+            .expect("a thread to close replicated Shards on");
+    }
+    hosts
+}
+
+/// Runs `work` on each of `items` on [`STOP_WORKERS`] threads at most, each taking the next item
+/// once it is done with one, so one slow to finish holds up only its own thread; returns once
+/// every item is done. A planned stop's Replicas' stops ([`Groups::stop_all`]).
+pub(crate) fn on_workers<T: Send>(items: Vec<T>, work: impl Fn(T) + Sync) {
+    let workers = STOP_WORKERS.min(items.len());
+    let items = Mutex::new(items.into_iter());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let Some(item) = lock(&items).next() else {
+                    return;
+                };
+                work(item);
+            });
         }
-        let _ = closed.send(identity);
     });
 }
 
@@ -584,6 +627,13 @@ fn replace_host<H>(
     let replaced = held.insert(id, host);
     drop(held);
     drop(replaced);
+}
+
+/// Tests only: the deadline of a change a test makes, which `changes` and its commit are free
+/// long before.
+#[cfg(test)]
+fn far() -> Instant {
+    Instant::now() + Duration::from_secs(60)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -836,7 +886,7 @@ impl Coordinator {
         // A Node alone leads its Catalog: it reports what its Replicas hold Active now. In a
         // cluster the reconcile thread does, once it runs ([`Coordinator::follow`]).
         if catalog.nodes.len() < 2 {
-            coordinator.reconcile_reported();
+            let _ = coordinator.reconcile_reported(None);
         }
         Ok(coordinator)
     }
@@ -1065,22 +1115,26 @@ impl Coordinator {
     /// [`Coordinator::reconcile_placed`] under `changes`, then [`Coordinator::report_placed`] out
     /// of it, again while the Catalog changed meanwhile: the reconcile thread's look, for a caller
     /// that returns once its Replicas' reports are made, as an alter on a Node alone activates
-    /// what its Replicas hold Active already. Whether a definition here is still building.
+    /// what its Replicas hold Active already. Whether a definition here is still building. For a
+    /// request, `changes` is waited for until `until` at most ([`Coordinator::changes_by`]).
     ///
     /// shortcut: a caller waits for the reports' commits, up to the Catalog's 30 s each, so an
     /// alter may still be answered at its deadline, 504, and goes round again for as long as the
     /// Catalog keeps changing;
     /// lift it with reports made on a thread of their own (thoth-ng-5eyq.80)
-    fn reconcile_reported(&self) -> bool {
+    fn reconcile_reported(&self, until: Option<Instant>) -> Result<bool, ApiError> {
         loop {
             let version = {
-                let _change = lock(&self.changes);
+                let _change = match until {
+                    Some(until) => self.changes_by(until)?,
+                    None => lock(&self.changes),
+                };
                 self.reconcile_placed();
                 self.catalog.snapshot().version
             };
             let building = self.report_placed();
             if self.catalog.snapshot().version == version {
-                return building;
+                return Ok(building);
             }
         }
     }
@@ -1523,11 +1577,12 @@ impl Coordinator {
     /// its host until it ends; a Move's pin publish under way ends first, and no other starts
     /// (`catch_up.rs`). What is bounded is the replicated Shards' part (thoth-ng-5eyq.68): their
     /// hand-overs, their Replicas' stops and their Shards' closes are cut at [`CLOSE_WITHIN`]
-    /// from the close's start. Each replicated Shard closes on a thread of its own as soon as
-    /// its own Replica let go of it, so one held costs only itself; one still closing past the
-    /// bound goes on alone, and cut short there by the process's end it reopens from its
-    /// Replication WAL (INVARIANTS.md RS4). The Shards of one copy drain whole and the Moves'
-    /// pin publishes end, unbounded, as before. Blocking.
+    /// from the close's start. Each replicated Shard closes on one of [`STOP_WORKERS`] close
+    /// workers ([`close_workers`]) as soon as its own Replica let go of it, so one held costs
+    /// only its worker; one still closing past the bound, or queued behind those, is left to the
+    /// workers, and cut short there by the process's end it reopens from its Replication WAL
+    /// (INVARIANTS.md RS4). The Shards of one copy drain whole and the Moves' pin publishes end,
+    /// unbounded, as before. Blocking.
     pub fn close(&self) {
         let by = Instant::now() + CLOSE_WITHIN;
         self.groups.hand_over_by(by);
@@ -1550,9 +1605,10 @@ impl Coordinator {
         let shards = replicated();
         let mut closing: Vec<_> = shards.keys().copied().collect();
         let (shards, (tx, closed)) = (Mutex::new(shards), std::sync::mpsc::channel());
+        let workers = close_workers(tx);
         let close = |identity| {
             if let Some(shard) = lock(&shards).remove(&identity) {
-                close_alone(shard, tx.clone());
+                let _ = workers.send((identity, shard));
             }
         };
         self.groups.stop_all(by, &close);
@@ -1561,17 +1617,17 @@ impl Coordinator {
         closing.iter().for_each(|i| close(*i));
         for (identity, shard) in replicated() {
             closing.push(identity);
-            close_alone(shard, tx.clone());
+            let _ = workers.send((identity, shard));
         }
+        // The workers end once they closed what was sent.
+        drop(workers);
         let local = std::mem::take(&mut *lock(&self.hosts));
         let local = std::thread::spawn(move || drop(local));
         while !closing.is_empty() {
             let Ok(identity) = closed.recv_timeout(by.saturating_duration_since(Instant::now()))
             else {
                 let shards: Vec<_> = closing.iter().map(ShardIdentity::label).collect();
-                // shortcut: the thread of each Shard named goes on past the close, until its
-                // Shard closed or the process ends; lift it with close workers the process's
-                // end stops (thoth-ng-5eyq.26)
+                // Left to the close workers, which the process's end stops.
                 tracing::warn!(?shards, "replicated Shards here still close, their writers draining, past the planned stop's bound: it stops all the same, and each reopens from its Replication WAL");
                 break;
             };
@@ -1935,10 +1991,41 @@ impl Coordinator {
         self.catalog.commit_within(change, CHANGE_WAIT)
     }
 
-    /// Commits a change to Collection `id` under `changes`; returns the Collection as applied,
-    /// with the field ids the change assigned.
-    fn applied(&self, id: Uuid, change: Change) -> Result<Collection, ApiError> {
-        self.commit_held(change).map_err(catalog_error)?;
+    /// [`Coordinator::commit_held`] for a change a request makes, waiting no later than `until`,
+    /// nine tenths of its deadline, either.
+    fn commit_by(&self, change: Change, until: Instant) -> Result<u64, CatalogError> {
+        let left = until.saturating_duration_since(Instant::now());
+        self.catalog.commit_within(change, CHANGE_WAIT.min(left))
+    }
+
+    /// `changes`, for a change a request makes, waited for until `until`, nine tenths of its
+    /// deadline: past it, [`ApiError::ClusterUnavailable`], as a commit too late is answered,
+    /// with nothing proposed, so a change queued behind others made here is answered within its
+    /// deadline, not at it (thoth-ng-5eyq.26.13). Tried every 10 ms, as the reconcile thread
+    /// does: a waiter is not served in its turn, and the deadline bounds how long one is passed
+    /// over.
+    fn changes_by(&self, until: Instant) -> Result<std::sync::MutexGuard<'_, ()>, ApiError> {
+        loop {
+            match self.changes.try_lock() {
+                Ok(change) => return Ok(change),
+                Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => {
+                    return Err(ApiError::ClusterUnavailable(
+                        "the changes made through this Node before this one, or its reconcile, still hold it at its deadline; send it again".into(),
+                    ))
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+            }
+        }
+    }
+
+    /// Commits a change a request makes to Collection `id` under `changes`, by `until`
+    /// ([`Coordinator::commit_by`]); returns the Collection as applied, with the field ids the
+    /// change assigned.
+    fn applied(&self, id: Uuid, change: Change, until: Instant) -> Result<Collection, ApiError> {
+        self.commit_by(change, until).map_err(catalog_error)?;
         self.applied_collection(id)
     }
 
@@ -2020,7 +2107,7 @@ impl Coordinator {
         // Syncs the catalog and opens Shards: blocking file work.
         let created = tokio::task::spawn_blocking(move || {
             span.in_scope(|| {
-                let created = this.create(&tenant, decl)?;
+                let created = this.create(&tenant, decl, until)?;
                 let created_open = ("created", "open", "create");
                 this.placed_open(&created, until, created_open)
                     .map(|()| created)
@@ -2065,8 +2152,14 @@ impl Coordinator {
         )))
     }
 
-    /// The Collection created, or the existing one of the same declaration.
-    fn create(&self, tenant: &str, decl: CollectionDecl) -> Result<Collection, ApiError> {
+    /// The Collection created, or the existing one of the same declaration; its change waits for
+    /// `changes` and its commit until `until` at most.
+    fn create(
+        &self,
+        tenant: &str,
+        decl: CollectionDecl,
+        until: Instant,
+    ) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
         decl.validate(self.server.max_shards_per_collection)?;
         // Before a create of the same name is compared, so a setting refused is never answered
@@ -2077,7 +2170,7 @@ impl Coordinator {
         if let Some(why) = refused {
             return Err(ApiError::InvalidRequest(why));
         }
-        let _change = lock(&self.changes);
+        let _change = self.changes_by(until)?;
         if let Some(existing) = self.existing(tenant_id, &decl)? {
             // Its Replicas here may wait for this Node's reconcile of a change another made.
             self.reconcile_placed();
@@ -2127,7 +2220,7 @@ impl Coordinator {
         // the reconcile after it, here and on each Node placed, is finished at the next start
         // if the process stops first. Applying it checks the name and the limit again: a create
         // on another Node may have come first, and this Node holds it once refused.
-        if let Err(e) = self.commit_held(change).map_err(catalog_error) {
+        if let Err(e) = self.commit_by(change, until).map_err(catalog_error) {
             let existing = self.existing(tenant_id, &decl)?.ok_or(e)?;
             self.reconcile_placed();
             self.serving(tenant)?;
@@ -2416,5 +2509,217 @@ mod tests {
         replace_host(&hosts, id, |_| Some(host()));
         replace_host(&hosts, id, |current| current.map(|_| host()));
         assert!(unlocked.load(Ordering::SeqCst));
+    }
+
+    /// What a pool's work ran on: the threads, and the most pieces under way at once.
+    #[derive(Default)]
+    struct Counted {
+        under_way: AtomicUsize,
+        most: AtomicUsize,
+        threads: Mutex<HashSet<std::thread::ThreadId>>,
+    }
+
+    impl Counted {
+        /// Counts a piece of work, which takes `took`.
+        fn work(&self, took: Duration) {
+            let now = self.under_way.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            lock(&self.threads).insert(std::thread::current().id());
+            std::thread::sleep(took);
+            self.under_way.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        /// The threads the work ran on, and the most pieces under way at once.
+        fn counts(&self) -> (usize, usize) {
+            (lock(&self.threads).len(), self.most.load(Ordering::SeqCst))
+        }
+    }
+
+    /// A replicated Shard's host whose close is counted: held while `held` is set, as on a
+    /// stalled disk, and panicking if `panics`.
+    struct Closing {
+        counted: Arc<Counted>,
+        held: Option<Arc<AtomicBool>>,
+        panics: bool,
+    }
+
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            while (self.held.as_ref()).is_some_and(|h| h.load(Ordering::SeqCst)) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.counted.work(Duration::from_millis(20));
+            if self.panics {
+                panic!("injected: a replicated Shard's close panics");
+            }
+        }
+    }
+
+    fn identity(shard_id: u32) -> ShardIdentity {
+        ShardIdentity {
+            tenant_id: 1,
+            collection_id: 1,
+            shard_id,
+        }
+    }
+
+    /// thoth-ng-5eyq.26.13: a planned stop closes its replicated Shards on 16 threads at most,
+    /// however many there are, and sends each identity back once, one whose close panics too;
+    /// one held, as on a stalled disk, holds up neither the stop nor the other closes. Fails with
+    /// a thread for each Shard.
+    #[test]
+    fn a_planned_stop_closes_its_replicated_shards_on_a_bounded_number_of_threads() {
+        let (counted, held) = (
+            Arc::new(Counted::default()),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let host = |held: Option<&Arc<AtomicBool>>, panics| Closing {
+            counted: Arc::clone(&counted),
+            held: held.cloned(),
+            panics,
+        };
+        let (tx, closed) = std::sync::mpsc::channel();
+        let workers = close_workers(tx);
+        workers
+            .send((identity(0), host(Some(&held), false)))
+            .unwrap();
+        let n = 2 * STOP_WORKERS as u32 + 1;
+        for shard_id in 1..=n {
+            workers
+                .send((identity(shard_id), host(None, shard_id == 1)))
+                .unwrap();
+        }
+        drop(workers);
+        let mut seen = BTreeSet::new();
+        for _ in 1..=n {
+            let identity = closed.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert!(seen.insert(identity.shard_id), "{identity:?} sent twice");
+        }
+        assert_eq!(seen, (1..=n).collect());
+        held.store(false, Ordering::SeqCst);
+        let last = closed.recv_timeout(Duration::from_secs(60));
+        assert_eq!(last.unwrap(), identity(0));
+        let (threads, most) = counted.counts();
+        assert!(
+            threads <= STOP_WORKERS && most <= STOP_WORKERS,
+            "{threads} threads, {most} closes at once"
+        );
+    }
+
+    /// thoth-ng-5eyq.26.13: a planned stop stops its Replicas on 16 threads at most, however
+    /// many there are, and one slow to stop holds up only its own thread, never the stops behind
+    /// it (thoth-ng-5eyq.52). Fails with a thread for each Replica.
+    #[test]
+    fn a_planned_stop_stops_its_replicas_on_a_bounded_number_of_threads_one_slow_holding_up_no_other(
+    ) {
+        let counted = Counted::default();
+        let (slow, fast) = (Mutex::new(None), Mutex::new(Vec::new()));
+        let n = 2 * STOP_WORKERS + 1;
+        on_workers((0..n).collect(), |i| match i {
+            0 => {
+                counted.work(Duration::from_secs(1));
+                *lock(&slow) = Some(Instant::now());
+            }
+            _ => {
+                counted.work(Duration::from_millis(20));
+                lock(&fast).push(Instant::now());
+            }
+        });
+        let slow = slow.into_inner().unwrap().expect("the slow one stopped");
+        let fast = fast.into_inner().unwrap();
+        assert_eq!(fast.len(), n - 1);
+        let behind = fast.iter().filter(|at| **at > slow).count();
+        assert_eq!(behind, 0, "stops ended after the slow one");
+        let (threads, most) = counted.counts();
+        assert!(
+            threads <= STOP_WORKERS && most <= STOP_WORKERS,
+            "{threads} threads, {most} stops at once"
+        );
+    }
+
+    /// A Server alone whose request deadline is `deadline`, made without a reconcile thread.
+    fn alone(dir: &std::path::Path, deadline: Duration) -> Arc<Coordinator> {
+        let mut config = Config::default();
+        config.server.data_dir = dir.to_owned();
+        config.server.request_deadline = deadline;
+        // The test calls the coordinator directly, so no key is ever presented.
+        for (file, name) in [
+            (&mut config.server.management_key_file, "management.keys"),
+            (&mut config.server.document_key_file, "document.keys"),
+        ] {
+            *file = dir.join(name);
+            std::fs::write(&*file, "").unwrap();
+        }
+        config.validate().unwrap();
+        let fs = Arc::new(thoth_engine::fs::RealFs);
+        Arc::new(Coordinator::open(fs, &config).unwrap())
+    }
+
+    fn from<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// thoth-ng-5eyq.26.13: a create, an alter and a drop sent through a Node while `changes`
+    /// is held past their deadline, as behind other changes made there whose commits are late,
+    /// are each answered 503 within it, and none is made once `changes` is free, where each
+    /// waited for `changes` past its deadline, answered 504, and was made after. Fails with a
+    /// wait for `changes` the deadline does not bound.
+    #[test]
+    fn a_change_queued_behind_others_past_its_deadline_is_answered_503_within_it_and_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let deadline = Duration::from_secs(2);
+        let c = alone(dir.path(), deadline);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let notes = from(serde_json::json!({ "name": "notes" }));
+        rt.block_on(c.create_collection("default", notes)).unwrap();
+        let version = c.catalog().version;
+        let held = lock(&c.changes);
+        let (sent, answers) = std::sync::mpsc::channel();
+        for what in ["create", "alter", "drop"] {
+            let (c, sent) = (Arc::clone(&c), sent.clone());
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let start = Instant::now();
+                let answer = rt.block_on(async {
+                    match what {
+                        "create" => {
+                            let decl = from(serde_json::json!({ "name": "other" }));
+                            c.create_collection("default", decl).await.map(drop)
+                        }
+                        "alter" => {
+                            let body = serde_json::json!({ "body": { "text": {} } });
+                            let alter = from(serde_json::json!({ "put_fields": body }));
+                            c.alter_collection("default", "notes", alter)
+                                .await
+                                .map(drop)
+                        }
+                        _ => c.drop_collection("default", "notes").await.map(drop),
+                    }
+                });
+                let _ = sent.send((what, answer, start.elapsed()));
+            });
+        }
+        for _ in 0..3 {
+            let answered = answers.recv_timeout(deadline + Duration::from_secs(3));
+            let (what, answer, took) = answered.expect("a change answered within its deadline");
+            assert!(
+                matches!(answer, Err(ApiError::ClusterUnavailable(_))),
+                "{what}: {answer:?}"
+            );
+            assert!(took < deadline + Duration::from_secs(1), "{what}: {took:?}");
+        }
+        drop(held);
+        let catalog = c.catalog();
+        assert_eq!(catalog.version, version);
+        assert!(catalog.collection(1, "other").is_none());
+        let notes = catalog.collection(1, "notes").unwrap();
+        assert_eq!(notes.state, CollectionState::Active);
+        assert!(!notes.fields.contains_key("body"));
     }
 }

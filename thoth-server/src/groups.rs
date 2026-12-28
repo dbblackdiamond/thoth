@@ -2552,18 +2552,15 @@ impl Groups {
     /// Stops every Replica here ([`Self::stop`]), by `by`, the planned stop's bound, once its
     /// hand-overs ended ([`Self::hand_over_by`]), then calls `stopped` with its Shard on the
     /// same thread, so the Shard's close begins as soon as its own Replica let go of it, not
-    /// once the slowest did (thoth-ng-5eyq.68). The Replicas stop together, each on a thread of
-    /// its own, so a planned stop waits on the slowest one's storage, not on the sum of theirs
-    /// (thoth-ng-5eyq.52). Blocking.
+    /// once the slowest did (thoth-ng-5eyq.68). The Replicas stop together, on 16 threads at
+    /// most, each taking the next Replica once it stopped one (`coordinator::on_workers`,
+    /// thoth-ng-5eyq.26.13), so a planned stop waits on the slowest one's storage, not on the
+    /// sum of theirs (thoth-ng-5eyq.52). Blocking.
     pub fn stop_all(&self, by: Instant, stopped: &(dyn Fn(ShardIdentity) + Sync)) {
         let identities: Vec<_> = lock(&self.members).keys().copied().collect();
-        std::thread::scope(|s| {
-            for identity in identities {
-                s.spawn(move || {
-                    self.stop_by(identity, Some(by));
-                    stopped(identity);
-                });
-            }
+        crate::coordinator::on_workers(identities, |identity| {
+            self.stop_by(identity, Some(by));
+            stopped(identity);
         });
     }
 

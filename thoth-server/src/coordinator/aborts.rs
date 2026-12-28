@@ -82,12 +82,12 @@ impl Coordinator {
         let this = Arc::clone(self);
         let aborted = tokio::task::spawn_blocking(move || {
             let (source, version) = {
-                let _change = lock(&this.changes);
+                let _change = this.changes_by(until)?;
                 let catalog = this.catalog.snapshot();
                 let (c, at, m) = listed(&catalog, move_id).ok_or_else(|| unlisted(move_id))?;
                 let (id, shard) = (c.id, c.shards[at].shard_id);
                 let abort = Change::AbortMove { id, shard, move_id };
-                let version = this.commit_held(abort).map_err(commit_error)?;
+                let version = this.commit_by(abort, until).map_err(commit_error)?;
                 this.reconcile_placed();
                 // A replicated Shard's source holds nothing for its Move: its group's Primary
                 // Replica takes the destination out of its Membership.
@@ -174,9 +174,9 @@ impl Coordinator {
         let promoted = tokio::task::spawn_blocking(move || {
             let until = Instant::now() + this.server.request_deadline * 9 / 10;
             let version = {
-                let _change = lock(&this.changes);
+                let _change = this.changes_by(until)?;
                 let promote = Change::PromoteMove { id, shard, move_id };
-                let version = this.commit_held(promote).map_err(commit_error)?;
+                let version = this.commit_by(promote, until).map_err(commit_error)?;
                 this.reconcile_placed();
                 version
             };

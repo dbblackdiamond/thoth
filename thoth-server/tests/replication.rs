@@ -4283,6 +4283,46 @@ fn a_report_held_from_its_node_holds_back_no_create_drop_or_alter_sent_through_i
     }
 }
 
+/// thoth-ng-5eyq.26.13: a change sent through a Node whose proposal the Catalog Leader leaves
+/// unanswered waits for its commit no later than nine tenths of the request deadline, though
+/// that is under the 10 s a change made under `changes` waits at most: an alter is answered 503,
+/// where it was answered 504 at the deadline. Fails with the commit waiting those 10 s.
+#[test]
+fn a_change_whose_commit_is_late_is_answered_503_within_a_request_deadline_under_its_10_s() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // The first Node leads the Catalog, the others joined to it.
+    let nodes = cluster(&network, &dirs, Duration::from_secs(4));
+    create(&nodes[0], &decl("late", 1, 1));
+    same(&nodes);
+    let from = nodes[2].id().as_u128();
+    let leader = wrap(&network, nodes[0].id(), move |handler| {
+        Arc::new(
+            move |request: Vec<u8>| match change_from(&request) == Some(from) {
+                true => Box::pin(std::future::pending()),
+                false => handler(request),
+            },
+        )
+    });
+    let path = format!("{COLLECTIONS}/late");
+    let alter = json!({ "put_fields": { "body": { "text": {} } } }).to_string();
+    let start = Instant::now();
+    let (status, answer) = runtime().block_on(call(&nodes[2].api, "PATCH", &path, &alter));
+    let took = start.elapsed();
+    restore(&network, nodes[0].id(), leader);
+    assert_eq!(
+        (status, &answer["error"]["code"]),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!("cluster_unavailable")
+        ),
+        "{answer} after {took:?}"
+    );
+    for node in nodes {
+        stop(node);
+    }
+}
+
 /// thoth-ng-5eyq.26.11: an alter of a replicated Collection is accepted, and its new definition
 /// activates only once the Shard's Primary Replica reports it `Active` beside a majority of its
 /// Replicas, rechecked across a failover. The Primary Replica's reports held from the Catalog,

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
 use uuid::Uuid;
@@ -38,10 +38,11 @@ impl Coordinator {
             name.to_owned(),
             tracing::Span::current(),
         );
+        let until = Instant::now() + self.server.request_deadline * 9 / 10;
         // Syncs the catalog: blocking file work.
         let marked = span.clone();
         let dropping = tokio::task::spawn_blocking(move || {
-            let dropping = marked.in_scope(|| this.mark_dropping(&tenant, &name))?;
+            let dropping = marked.in_scope(|| this.mark_dropping(&tenant, &name, until))?;
             Ok::<_, ApiError>((this, dropping))
         });
         let (this, dropping) = dropping
@@ -66,9 +67,16 @@ impl Coordinator {
         info
     }
 
-    fn mark_dropping(&self, tenant: &str, name: &str) -> Result<Collection, ApiError> {
+    /// Commits the drop of Collection `name`, its waits for `changes` and its commit ending by
+    /// `until`.
+    fn mark_dropping(
+        &self,
+        tenant: &str,
+        name: &str,
+        until: Instant,
+    ) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
-        let _change = lock(&self.changes);
+        let _change = self.changes_by(until)?;
         let catalog = self.catalog.snapshot();
         let mut dropping = (catalog.collection(tenant_id, name))
             .filter(|c| c.state == CollectionState::Active)
@@ -77,7 +85,7 @@ impl Coordinator {
         // The drop is committed by this write and cannot be cancelled from here on. Refused, the
         // Collection is no longer active in the Leader's Catalog: an earlier drop committed, which
         // this Node has yet to apply, as when a client sends one again after it went unanswered.
-        dropping.version = match self.commit_held(Change::Drop(dropping.id)) {
+        dropping.version = match self.commit_by(Change::Drop(dropping.id), until) {
             Err(CatalogError::Refused(_)) => {
                 return Err(ApiError::NotFound(format!("no Collection `{name}`")))
             }
@@ -424,6 +432,7 @@ pub(super) fn remove_tree(fs: &dyn Fs, dir: &Path) -> Result<(), FsError> {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::coordinator::far;
     use crate::coordinator::CollectionDecl;
     use serde_json::json;
     use std::time::Instant;
@@ -456,7 +465,7 @@ mod tests {
             .build()
             .unwrap();
         let c = open(dir.path());
-        let notes = c.create("default", decl("notes")).unwrap();
+        let notes = c.create("default", decl("notes"), far()).unwrap();
         let at = ("default", "notes", "doc-1");
         let document = serde_json::from_value(json!({ "fields": { "title": "t" } })).unwrap();
         rt.block_on(c.put_document(at, None, document)).unwrap();
@@ -477,11 +486,11 @@ mod tests {
         let again = c.drop_collection("default", "notes");
         assert!(not_found(rt.block_on(again).unwrap_err()));
         assert_eq!(
-            c.create("default", decl("notes")),
+            c.create("default", decl("notes"), far()),
             Err(ApiError::CollectionDropping("notes".into()))
         );
         // The Tenant's limit is 1, and a dropping Collection does not count.
-        assert!(c.create("default", decl("other")).is_ok());
+        assert!(c.create("default", decl("other"), far()).is_ok());
 
         std::thread::sleep(Duration::from_millis(200));
         let got = rt.block_on(c.get_collection("default", "notes")).unwrap();
@@ -512,7 +521,7 @@ mod tests {
             .build()
             .unwrap();
         let c = open(dir.path());
-        c.create("default", decl("notes")).unwrap();
+        c.create("default", decl("notes"), far()).unwrap();
         let notes = c.catalog().collection(1, "notes").unwrap().clone();
         rt.block_on(c.drop_collection("default", "notes")).unwrap();
         let started = Instant::now();

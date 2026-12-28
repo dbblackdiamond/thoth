@@ -40,12 +40,14 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("the tokio runtime builds");
-    let served = runtime.block_on(async {
-        // Counted into `telemetry`, installed above: `thoth_fs_*` by file kind and thread group.
-        let fs = Arc::new(CountingFs::new(Arc::new(RealFs)));
-        let server = Server::bind(config, fs, telemetry).await?;
-        server.serve().await
-    });
+    // Counted into `telemetry`, installed above: `thoth_fs_*` by file kind and thread group.
+    let fs = Arc::new(CountingFs::new(Arc::new(RealFs)));
+    // Its runtime's end is bounded by the planned stop's: nothing held on a stalled disk keeps
+    // the process from exiting.
+    let served = match runtime.block_on(Server::bind(config, fs, telemetry)) {
+        Ok(server) => server.run(runtime),
+        Err(e) => Err(e.into()),
+    };
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
