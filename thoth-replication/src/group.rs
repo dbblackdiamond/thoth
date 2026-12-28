@@ -30,12 +30,15 @@ use futures_util::future::Either;
 use futures_util::stream::FuturesOrdered;
 use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt};
 use openraft::async_runtime::WatchReceiver;
+use openraft::entry::RaftEntry;
 use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
 use openraft::network::NetSnapshot;
 use openraft::raft::responder::Responder;
-use openraft::storage::{ApplyResponder, EntryResponder, RaftLogStorage, RaftStateMachine};
+use openraft::storage::{
+    ApplyResponder, EntryResponder, RaftLogStorage, RaftLogStorageExt, RaftStateMachine,
+};
 use openraft::type_config::alias::{
-    LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
+    EntryOf, LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
 use openraft::{
     EmptyNode, EntryPayload, LinearizerOption, OptionalSend, RaftLogReader, RaftMetrics,
@@ -80,6 +83,39 @@ pub type Raft = openraft::Raft<Types, StateMachine>;
 /// A Replica's id in its Replication group: its Node's id, as the Catalog's group names Nodes.
 pub type NodeId = u128;
 type LogId = LogIdOf<Types>;
+
+/// How many low bits of a Primary term belong to one Shard incarnation (INVARIANTS.md RS12): a
+/// group's terms are below `1 << 40` until it first starts anew, and from `k << 40` on under its
+/// Shard incarnation `k`, as a recovery of the Catalog has it (`raft::RECOVERY_SHIFT` in
+/// `thoth-server`). So every term and entry of a Shard incarnation is above any of an earlier one,
+/// and a Replica's durable vote says the one it last ran under.
+const INCARNATION_SHIFT: u32 = 40;
+
+/// The Shard incarnation Primary term `term` belongs to.
+pub fn incarnation_of(term: u64) -> u64 {
+    term >> INCARNATION_SHIFT
+}
+
+/// Primary term `term`, counted from its Shard incarnation's first.
+pub fn term_within(term: u64) -> u64 {
+    term & ((1 << INCARNATION_SHIFT) - 1)
+}
+
+/// How a Replica opens under a Shard incarnation above the one it holds (INVARIANTS.md RS12), as
+/// its Node's Catalog says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Start {
+    /// As any Replica of its group: it holds no entry yet, or its state, of an earlier Shard
+    /// incarnation, is lost here ([`crate::state_lost`]).
+    #[default]
+    Member,
+    /// As its group's only Data Replica, which starts the group anew from the state it holds:
+    /// refused, its state lost, where it holds none.
+    Survivor,
+    /// As its group's only Data Replica, which starts the group anew from nothing: refused where
+    /// it holds an entry, which its Node was to remove first.
+    Empty,
+}
 
 /// The Raft configuration of a Shard's Replication group: a heartbeat every second and an
 /// election timeout of 3 to 4 s (design section 11, from spike thoth-ng-5eyq.20).
@@ -261,6 +297,10 @@ pub struct Options {
     pub freshness_clock: Arc<dyn Clock>,
     /// What its Node puts over each Replica generation the Replica installs, if anything.
     pub published: Option<Published>,
+    /// The Shard incarnation its Node's Catalog names, and how it opens if it holds a lower one.
+    /// One that holds a higher runs under its own ([`Replica::shard_incarnation`]).
+    pub shard_incarnation: u64,
+    pub start: Start,
 }
 
 /// What a Replica's Node puts over each Replica generation its Replica imports, given its Shard:
@@ -550,6 +590,7 @@ pub struct Replica {
     target: Target,
     /// Its Confirmations since its start, for searches (design section 6).
     freshness: Freshness,
+    shard_incarnation: u64,
 }
 
 /// How long a Primary Replica goes without an answer from a majority of its Data Replicas before
@@ -574,7 +615,8 @@ impl Replica {
     /// Shard given, where there is none: a Replica that finds one ran here, and may have voted
     /// (RS7). Every generation but the selected one is removed first: what an install that did
     /// not finish, or the generation it switched from, left. Refused if the Shard given is not
-    /// the selected generation's.
+    /// the selected generation's. Its Shard incarnation is settled, and its group started anew if
+    /// it is to be, before its Raft starts ([`StateMachine::enter_incarnation`]).
     pub async fn open<N>(
         id: NodeId,
         shard: Option<Arc<Shard>>,
@@ -595,6 +637,8 @@ impl Replica {
             clock,
             freshness_clock,
             published,
+            shard_incarnation,
+            start,
         } = options;
         let applying = Arc::<Applying>::default();
         let blocking = wal.blocking();
@@ -653,7 +697,7 @@ impl Replica {
             checkpoint.entry.map(|e| e.index)
         }));
         let serving = Arc::new(AtomicBool::new(false));
-        let machine = StateMachine {
+        let mut machine = StateMachine {
             shard: Arc::clone(&slot),
             target: target.clone(),
             serving: Arc::clone(&serving),
@@ -664,7 +708,10 @@ impl Replica {
             order: Mutex::default(),
             transfers: Arc::default(),
             keep,
+            shard_incarnation: 0,
         };
+        let entered = machine.enter_incarnation(id, shard_incarnation, start);
+        let shard_incarnation = entered.await?;
         let raft = Raft::new(id, config, network, wal, machine);
         // openraft keeps only the text of what its storage failed for: a state lost is told
         // from the record its state machine kept of it.
@@ -690,7 +737,14 @@ impl Replica {
             stepped_down: tokio::sync::watch::Sender::new(0),
             target,
             freshness: Freshness::new(freshness_clock),
+            shard_incarnation,
         })
+    }
+
+    /// The Shard incarnation it runs under: its Node's Catalog's as it opened, or the one it
+    /// held, if higher. It answers no message sent under another (INVARIANTS.md RS12).
+    pub fn shard_incarnation(&self) -> u64 {
+        self.shard_incarnation
     }
 
     /// Takes a Shard snapshot sent to this Replica, record by record, each imported as it comes
@@ -1403,6 +1457,8 @@ pub struct StateMachine {
     /// openraft's `max_in_snapshot_log_to_keep`: it purges through as many entries before each
     /// snapshot it builds.
     keep: u64,
+    /// The Shard incarnation its Replica runs under, which its Replication checkpoint carries.
+    shard_incarnation: u64,
 }
 
 /// How far a state machine has handed entries to its Engine and seen Batches answered, which a
@@ -1747,6 +1803,7 @@ impl StateMachine {
             generations.selected.load(Ordering::SeqCst),
         );
         let shard = Arc::new(on_disk(self.blocking, move || p.open_empty(selected)).await?);
+        shard.set_shard_incarnation(self.shard_incarnation);
         snapshot::release_on_close(&shard, placement, generations);
         let _ = self.shard.set(Arc::clone(&shard));
         Ok(shard)
@@ -1962,6 +2019,102 @@ impl StateMachine {
             }
         };
         Ok((applied, membership))
+    }
+
+    /// Settles the Shard incarnation Replica `id` runs under, before its Raft starts, and starts
+    /// its group anew there if this Replica is to (INVARIANTS.md RS12): `named`, its Node's
+    /// Catalog's, `start` saying how it opens there if it holds a lower one; or the one it holds,
+    /// if higher, as after a restart on a Catalog of before the change. What it holds is the
+    /// higher of its Replication checkpoint's and its durable vote's ([`incarnation_of`]): any
+    /// Replica votes under a Shard incarnation before it holds an entry of it.
+    ///
+    /// openraft has no call that changes a Membership without a Primary Replica, so a group that
+    /// starts anew is written as a Primary Replica of it would leave it, through the log store's
+    /// own calls: this Replica's committed vote for itself at the Shard incarnation's first term,
+    /// then, after the last entry it holds, a Membership entry of itself alone. openraft then
+    /// starts as after any restart of a Primary Replica: it elects itself at the next term, alone
+    /// a majority of its last Membership, and its first entry commits every one before it, those
+    /// never committed among them.
+    ///
+    /// A cut before the vote leaves the Replica as it was, and one after the entry a group that
+    /// started. A cut between leaves a committed vote for itself and no entry of that Shard
+    /// incarnation, which nothing else does, as a Primary Replica is elected only holding one:
+    /// the next open writes the entry, whatever its Catalog says by then, so the Replica never
+    /// leads alone under the Shard incarnation of before.
+    async fn enter_incarnation(&mut self, id: NodeId, named: u64, start: Start) -> io::Result<u64> {
+        // RS4's checks, before anything is written; its Membership is known from here.
+        let (applied, _) = self.applied_state().await?;
+        let logged = self.wal.get_log_state().await?.last_log_id;
+        let vote = self.wal.read_vote().await?;
+        let last = logged.max(applied);
+        let recorded = (self.shard.get())
+            .and_then(|s| s.replication_checkpoint())
+            .map_or(0, |c| c.shard_incarnation);
+        let voted = vote.map_or(0, |v| incarnation_of(v.leader_id.term));
+        let held = voted.max(recorded);
+        self.shard_incarnation = named.max(held);
+        // The term of the Membership entry still to write.
+        let first = match (named > held, start, last) {
+            (false, ..) => {
+                let entered = last.map_or(0, |l| incarnation_of(l.leader_id.term));
+                let own = vote.filter(|v| v.is_committed() && v.leader_id.voted_for == id);
+                own.filter(|_| entered < voted).map(|v| v.leader_id.term)
+            }
+            (true, Start::Member, None) => None,
+            (true, Start::Member, Some(last)) => {
+                return Err(crate::lost(format!(
+                    "its state, through entry {last}, is of Shard incarnation {held}, and its \
+                     group started anew under {named}"
+                )))
+            }
+            (true, Start::Survivor, None) => {
+                return Err(crate::lost(format!(
+                    "its group starts anew under Shard incarnation {named} from the state it \
+                     holds, and it holds no entry"
+                )))
+            }
+            (true, Start::Empty, Some(last)) => {
+                return Err(io::Error::other(format!(
+                    "its group starts anew under Shard incarnation {named} from nothing, and it \
+                     holds entries through {last}"
+                )))
+            }
+            (true, Start::Survivor, Some(_)) | (true, Start::Empty, None) => {
+                let term = named << INCARNATION_SHIFT;
+                let vote = VoteOf::<Types>::new_committed(term, id);
+                self.wal.save_vote(&vote).await?;
+                self.crash_point("anew.voted")?;
+                Some(term)
+            }
+        };
+        if let Some(term) = first {
+            // After an install cut before its purge, the Applied position is past the Replication
+            // WAL's last entry: purged through first, as openraft does as it starts.
+            if let Some(applied) = applied.filter(|a| logged < Some(*a)) {
+                self.wal.purge(applied).await?;
+            }
+            let at = LogId::new_term_index(term, last.map_or(0, |l| l.index + 1));
+            let alone = BTreeSet::from([id]);
+            let alone = MembershipOf::<Types>::new(vec![alone.clone()], alone);
+            let entry = EntryOf::<Types>::new_membership(at, alone.map_err(io::Error::other)?);
+            let appended = self.wal.blocking_append([entry]).await;
+            appended.map_err(io::Error::other)?;
+            self.crash_point("anew.appended")?;
+            tracing::warn!(
+                shard_incarnation = self.shard_incarnation,
+                ?last,
+                "Replication group: started anew from this Replica alone"
+            );
+        }
+        if let Some(shard) = self.shard.get() {
+            shard.set_shard_incarnation(self.shard_incarnation);
+        }
+        Ok(self.shard_incarnation)
+    }
+
+    fn crash_point(&self, name: &str) -> io::Result<()> {
+        let passed = self.target.placement.fs.crash_point(name);
+        passed.map_err(io::Error::other)
     }
 }
 

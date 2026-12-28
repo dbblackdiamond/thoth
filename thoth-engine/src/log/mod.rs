@@ -1754,6 +1754,15 @@ impl Shard {
         self.shared.live_checkpoint()
     }
 
+    /// The Shard incarnation this Shard's Replica runs under from now on, which its live
+    /// Replication checkpoint carries and the next manifest publishes. Set before its group
+    /// applies anything here: the writer, which moves the live one, has nothing to apply yet.
+    pub fn set_shard_incarnation(&self, incarnation: u64) {
+        if let Some(l) = live(&self.shared.applied).as_mut() {
+            l.checkpoint.shard_incarnation = incarnation;
+        }
+    }
+
     /// The Replication checkpoint of the committed manifest: what a power cut now reopens from,
     /// and the bound of the Replication WAL's purge (RS4).
     pub fn durable_checkpoint(&self) -> Option<ReplicationCheckpoint> {

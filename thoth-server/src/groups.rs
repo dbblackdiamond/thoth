@@ -57,7 +57,7 @@ use thoth_format::EntryId;
 use thoth_replication::freshness::{BootClock, ProbeId, Stale};
 use thoth_replication::group::{
     self, Budget, GetError, HandOverError, MembershipError, NodeId, Options, Published, Replica,
-    Types, WriteError, Written,
+    Start, Types, WriteError, Written,
 };
 use thoth_replication::snapshot::{self, Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
@@ -2028,6 +2028,8 @@ impl Groups {
             clock: Arc::new(SystemClock),
             freshness_clock: Arc::clone(&self.freshness.clock),
             published: Some(published),
+            shard_incarnation: 0,
+            start: Start::Member,
         };
         let prober = self.network(identity);
         let failures = (!self.unwatched.load(Ordering::SeqCst)).then(|| self.failures.clone());

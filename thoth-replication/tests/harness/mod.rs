@@ -27,7 +27,7 @@ use thoth_engine::log::{Engine, LogError, ReplicationCheckpoint, Shard, ShardIde
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
 use thoth_replication::group::{
-    self, Budget, NodeId, Options, Published, Raft, Replica, Types, WriteError, Written,
+    self, Budget, NodeId, Options, Published, Raft, Replica, Start, Types, WriteError, Written,
 };
 use thoth_replication::snapshot::{Placement, Receiver, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
@@ -850,6 +850,10 @@ pub struct Member {
     pub retention: Duration,
     /// A Search-only Replica's, brought up from an empty directory ([`Group::add_member`]).
     pub search_only: bool,
+    /// The Shard incarnation its Catalog names at its next start, how it then opens, and its id
+    /// in its group where that is not its Node's.
+    pub incarnation: (u64, Start),
+    pub runs_as: Option<NodeId>,
     shard: Option<Arc<Shard>>,
     /// Shared with the writes in flight through it.
     pub replica: Option<Arc<Replica>>,
@@ -878,6 +882,8 @@ impl Member {
             skew_ms: Arc::new(AtomicI64::new(skew_ms)),
             retention: RETENTION,
             search_only: false,
+            incarnation: (0, Start::Member),
+            runs_as: None,
             shard: None,
             replica: None,
             wal: None,
@@ -1185,9 +1191,19 @@ impl Group {
                 skew_ms: Arc::new(AtomicI64::new(0)),
             }),
             published: setup.published.clone(),
+            shard_incarnation: member.incarnation.0,
+            start: member.incarnation.1,
         };
         member.starts += 1;
-        let opened = Replica::open(id, shard, placement.clone(), wal.clone(), network, options);
+        let runs_as = member.runs_as.unwrap_or(id);
+        let opened = Replica::open(
+            runs_as,
+            shard,
+            placement.clone(),
+            wal.clone(),
+            network,
+            options,
+        );
         let replica = opened.await.map_err(|e| e.to_string())?;
         member.wal = Some(wal);
         let replica = Arc::new(replica);

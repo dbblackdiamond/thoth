@@ -31,12 +31,9 @@ pub struct MembershipRecord {
 /// next entry alike (GLOSSARY.md, Replication checkpoint).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplicationCheckpoint {
-    /// The Shard incarnation the Replica applied under.
-    ///
-    /// shortcut: always 0, never set nor checked: no Replication group starts anew under a
-    /// new incarnation yet (replication design section 9, lossy recovery); set it there, and
-    /// refuse a reopen under a lower one than it holds, with the Catalog's incarnation
-    /// (thoth-ng-5eyq.26).
+    /// The Shard incarnation the Replica applied under: 0 until its Replication group starts anew
+    /// (replication design section 9, "Lossy recovery under a new Shard incarnation"). A Replica
+    /// never runs under a lower one than it holds (INVARIANTS.md RS12).
     pub shard_incarnation: u64,
     /// The last entry applied: a Batch's, a duplicate's, a conflict's, a Membership change's or
     /// a blank one's. `None` before the first.
