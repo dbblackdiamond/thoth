@@ -28,8 +28,8 @@ users included), fs_used (bytes used on W's filesystem), dw (bytes written to W'
 elsewhere).
 
 --staged DIR: instead, each --interval (0.2 s) one line {"t", "fs_used", "staged": bytes
-allocated under DIR/collections/*/*.snapshot.staged*, "paths": how many}: the Shard snapshots a
-Node stages, cheap to walk.
+allocated under DIR/collections/*/*/gen-*, "paths": how many}, of those marked IMPORTING: the Shard
+snapshots a Node imports as they come, cheap to walk.
 
 Usage: sampler.py W OUT [--interval 1] [--duration S] [--metrics-every S, 0 never] [--du]
        sampler.py --staged DIR OUT [--interval 0.2]
@@ -240,7 +240,8 @@ def staged_main(argv):
     with open(out, "a") as f:
         while not stop:
             now = time.time()
-            paths = glob.glob(os.path.join(d, "collections", "*", "*.snapshot.staged*"))
+            marks = glob.glob(os.path.join(d, "collections", "*", "*", "gen-*", "IMPORTING"))
+            paths = [os.path.dirname(m) for m in marks]
             line = {"t": round(now, 3), "fs_used": fs_used(d), "staged": sum(du(p) for p in paths),
                     "paths": len(paths)}
             f.write(json.dumps(line, separators=(",", ":")) + "\n")

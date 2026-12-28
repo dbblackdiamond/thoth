@@ -508,14 +508,18 @@ most_applied() {
   done
   echo "$best"
 }
-# Whether Node $1 holds a staged Shard snapshot (`<shard root>.snapshot.staged*`).
+# Whether Node $1 holds a Shard snapshot being imported, or left so: a Replica generation marked
+# (`<shard root>/gen-<g>/IMPORTING`), which grows as the transfer comes.
 has_staged() {
   local f
-  for f in "$W/node$1"/data/collections/*/*.snapshot.staged*; do [ ! -e "$f" ] || return 0; done
+  for f in "$W/node$1"/data/collections/*/*/gen-*/IMPORTING; do [ ! -e "$f" ] || return 0; done
   return 1
 }
 installs_since() { tail -n +"$(($2 + 1))" "$W/node$1/server.log" | grep -c 'Shard snapshot installed' || true; }
-staged_du() { du -sk "$W/node$1"/data/collections/*/*.snapshot.staged* 2> /dev/null || true; }
+staged_du() {
+  local f
+  for f in "$W/node$1"/data/collections/*/*/gen-*/IMPORTING; do du -sk "${f%/IMPORTING}" 2> /dev/null || true; done
+}
 
 f4() {
   need_repl f4
