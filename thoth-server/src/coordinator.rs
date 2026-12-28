@@ -659,7 +659,7 @@ const STORE_LOST: &str = "store-lost";
 ///
 /// shortcut: a store emptied in place, a Replica's Shard directory and selection record lost
 /// with it, is not told lost: that Replica opens empty under the id it ran under; lift by
-/// recording the store's own identity beside the Node id (thoth-ng-5eyq.26)
+/// recording the store's own identity beside the Node id (thoth-ng-5eyq.26.23)
 fn store_lost(fs: &dyn Fs, dir: &std::path::Path) -> Result<bool, thoth_engine::fs::FsError> {
     let held = match fs.list(dir) {
         Ok(names) => names,
