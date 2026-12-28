@@ -3877,12 +3877,15 @@ fn check_sums(h: &Harness, shard: &Shard, seen: &mut std::collections::BTreeSet<
 
 /// The manifest of a Shard with a Replication group records the length and CRC32C of every file
 /// it names, whatever wrote it (INVARIANTS.md RS6): a Pack sealed in place, a frame longer than
-/// its largest block in it, and one compacted; Projections built and compacted; Rowsets and
-/// vector lists built, merged and rebuilt for a later Codebook; Codebooks; visibility runs,
-/// consolidated too. A reopen keeps them. A Shard without a group records none, so its manifest
-/// is written as before.
+/// its largest block in it, and one compacted; Projections built and compacted; Rowsets, text and
+/// filter indexes and vector lists built and merged, the lists rebuilt for a later Codebook;
+/// Codebooks; visibility runs, consolidated too: every kind of file a manifest names, so one
+/// added without its sum fails here. A reopen keeps them. A Shard without a group records none,
+/// so its manifest is written as before.
 #[test]
 fn a_replicated_shard_s_manifest_records_the_length_and_crc_of_every_file_it_names() {
+    use common::search::{searcher, NUM, TAG, TITLE};
+    use thoth_engine::fs::{kind_of, KINDS};
     use thoth_engine::log::{CompactionOutcome, Engine};
     use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
     let mut config = vector_config(2, 4, 4);
@@ -3898,14 +3901,27 @@ fn a_replicated_shard_s_manifest_records_the_length_and_crc_of_every_file_it_nam
     let mut seen = std::collections::BTreeSet::new();
     let (mut entry, mut rng) = (0, Rng(7));
     let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
-    let mut d = deriver(&h, &shard, &index);
+    let mut builders = searcher(&h, &shard).builders();
+    builders.push(Arc::new(index.clone()));
+    let pool = IndexBuildPool::new(&h.config);
+    let mut d = Deriver::new(&shard, pool, builders, h.config.clone()).unwrap();
     let mut worker = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
     let (mut steps, mut consolidated, mut compacted) = (Vec::new(), 0, [0; 2]);
     for round in 0..6 {
         // Each round puts most of the last one's documents again.
         for (i, batch) in clustered(&mut rng, 100, 4, 0.05).chunks(25).enumerate() {
             let pk = |j| format!("pk-{}", round * 3 + i * 25 + j);
-            let docs = batch.iter().enumerate().map(|(j, v)| doc(&pk(j), v));
+            let docs = batch.iter().enumerate().map(|(j, v)| {
+                let RecordBody::Put(mut put) = doc(&pk(j), v) else {
+                    unreachable!("a Put")
+                };
+                put.payload = encode_payload(&[
+                    (TITLE, Value::Text(format!("title {}", pk(j)))),
+                    (TAG, Value::Text(format!("tag-{}", j % 3))),
+                    (NUM, Value::Integer(j.into())),
+                ]);
+                RecordBody::Put(put)
+            });
             apply(&shard, &mut entry, docs.collect());
         }
         // Past the largest block, so the seal reads it in pieces.
@@ -3940,8 +3956,22 @@ fn a_replicated_shard_s_manifest_records_the_length_and_crc_of_every_file_it_nam
     assert!(did(|s| matches!(s, Step::Refreshed { .. })), "{steps:?}");
     assert!(consolidated > 0, "no visibility run consolidated");
     assert!(compacted.iter().all(|n| *n > 0), "{compacted:?} compacted");
-    for kind in [".pack", ".dir", ".col", ".map", ".lists", ".cbk", ".tsr"] {
-        assert!(seen.iter().any(|f| f.ends_with(kind)), "{kind}: {seen:?}");
+    // Those no manifest names; a file of a kind not among [`KINDS`] is an "other".
+    let unnamed = [
+        "log",
+        "vector_projection",
+        "manifest",
+        "text_spill",
+        "ivf_spill",
+        "other",
+    ];
+    let named = KINDS.into_iter().filter(|k| !unnamed.contains(k));
+    let kinds = seen.iter().map(|f| kind_of(std::path::Path::new(f)));
+    let kinds: std::collections::BTreeSet<_> = kinds.collect();
+    assert_eq!(kinds, named.collect(), "{seen:?}");
+    // The filter indexes' two.
+    for file in ["eq", "num"] {
+        assert!(seen.iter().any(|f| f.ends_with(file)), "{file}: {seen:?}");
     }
     let kept = shard.pin().manifest().sums.clone();
     drop((d, worker, index, shard));
