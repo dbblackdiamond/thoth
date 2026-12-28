@@ -295,6 +295,13 @@ fn a_node_keeps_or_removes_its_state_as_the_catalog_records_and_its_group_is_res
     ] {
         println!("survivor {survivor}, Search-only {search_only}, down {down}");
         let (network, dirs, mut nodes, c) = kept_on(4, 3, 4);
+        // Its group starts under a Shard incarnation with others below it and above.
+        let under = 3;
+        // A file in each Shard directory of now, gone with it.
+        let of_now = |dir: &tempfile::TempDir| shard_dir(dir, &c).join("of-before");
+        for dir in &dirs {
+            std::fs::write(of_now(dir), "").unwrap();
+        }
         let identity = c.identity(0);
         let p = led(&nodes, identity);
         let holds = |n: &Node| c.shards[0].search_only_replicas.contains_key(&n.id());
@@ -321,7 +328,7 @@ fn a_node_keeps_or_removes_its_state_as_the_catalog_records_and_its_group_is_res
                 .version;
             let asked = through
                 .coordinator
-                .start_group_anew((c.id, 1), read, 1, from);
+                .start_group_anew((c.id, 1), read, under, from);
             match runtime().block_on(asked) {
                 Ok(()) => !down,
                 Err(ApiError::ClusterUnavailable(why)) => down && why.contains("starts anew"),
@@ -335,7 +342,13 @@ fn a_node_keeps_or_removes_its_state_as_the_catalog_records_and_its_group_is_res
         // What a client finds once the Shard answers: from its first answer on.
         assert_eq!(found(&nodes[(k + 1) % 4], 3), survivor);
         write(&nodes[(k + 2) % 4], 20);
-        restored(&nodes, &c, (3, 1), 1);
+        restored(&nodes, &c, (3, 1), under);
+        // Each other Node's state of before is gone from its disk, not only its Replica stopped;
+        // its own only if named to start from nothing.
+        for (n, dir) in dirs.iter().enumerate() {
+            let kept = n == k && survivor;
+            assert_eq!(of_now(dir).exists(), kept, "Node {n}, {k} named");
+        }
         let kept: Vec<u64> = if survivor { (0..10).collect() } else { vec![] };
         until(Duration::from_secs(60), "each Replica holds it", || {
             alike(&nodes, &c, 4, kept.iter().copied().chain([20]))
@@ -348,7 +361,8 @@ fn a_node_keeps_or_removes_its_state_as_the_catalog_records_and_its_group_is_res
         assert_eq!(s.started_from, Some(from));
         assert_eq!(s.reset.is_some(), !survivor);
 
-        // A message as one of the group of before sends it, under no Shard incarnation.
+        // A message of its group sent again as under each other Shard incarnation: the first,
+        // which is not written, one below its own and one above.
         let p = led(&nodes, identity);
         let sent = Arc::new(Mutex::new(None));
         let (keep, serving) = (Arc::clone(&sent), Arc::new(Mutex::new(None)));
@@ -356,7 +370,7 @@ fn a_node_keeps_or_removes_its_state_as_the_catalog_records_and_its_group_is_res
         network.wrap(&nodes[p].id().to_string(), move |handler: Handler| {
             *served.lock().unwrap() = Some(Arc::clone(&handler));
             Arc::new(move |request: Vec<u8>| {
-                if of_before(&request).is_some() {
+                if under_another(&request, 0).is_some() {
                     *keep.lock().unwrap() = Some(request.clone());
                 }
                 handler(request)
@@ -365,31 +379,38 @@ fn a_node_keeps_or_removes_its_state_as_the_catalog_records_and_its_group_is_res
         until(Duration::from_secs(30), "no group message", || {
             sent.lock().unwrap().is_some()
         });
-        let before = of_before(&sent.lock().unwrap().clone().unwrap()).unwrap();
+        let sent = sent.lock().unwrap().clone().unwrap();
         let handler = serving.lock().unwrap().clone().unwrap();
-        let answer = runtime().block_on(handler(before));
-        let answer: Result<Cbor, String> = ciborium::from_reader(&answer[..]).unwrap();
-        let refused = answer.unwrap_err();
-        assert!(refused.contains("Shard incarnation 1, not 0"), "{refused}");
+        for other in [0, under - 1, under + 1] {
+            let answer = runtime().block_on(handler(under_another(&sent, other).unwrap()));
+            let answer: Result<Cbor, String> = ciborium::from_reader(&answer[..]).unwrap();
+            let refused = answer.unwrap_err();
+            let why = format!("Shard incarnation {under}, not {other}");
+            assert!(refused.contains(&why), "{refused}");
+        }
         for node in nodes {
             stop(&network, node);
         }
     }
 }
 
-/// `request`, a Replication group's message sent under a later Shard incarnation than the
-/// first, as one under the first; none for any other request.
-fn of_before(request: &[u8]) -> Option<Vec<u8>> {
+/// `request`, a Replication group's message sent under a later Shard incarnation than the first,
+/// as one under `other`, which 0 leaves unwritten; none for any other request.
+fn under_another(request: &[u8], other: u64) -> Option<Vec<u8>> {
     let Ok(Cbor::Map(mut call)) = ciborium::from_reader::<Cbor, _>(request) else {
         return None;
     };
     let (Cbor::Text(name), Cbor::Map(fields)) = call.first_mut()? else {
         return None;
     };
-    let held = fields.len();
-    fields.retain(|(k, _)| k.as_text() != Some("shard_incarnation"));
-    if name != "ShardGroup" || fields.len() == held {
+    let field = |(k, _): &(Cbor, Cbor)| k.as_text() == Some("shard_incarnation");
+    let at = fields.iter().position(field)?;
+    if name != "ShardGroup" {
         return None;
+    }
+    match other {
+        0 => drop(fields.remove(at)),
+        other => fields[at].1 = Cbor::Integer(other.into()),
     }
     let mut out = Vec::new();
     ciborium::into_writer(&Cbor::Map(call), &mut out).unwrap();
@@ -661,7 +682,7 @@ fn a_node_restarted_on_a_catalog_of_before_its_group_started_anew_keeps_what_it_
         }
         // Long enough for a look and a reclaim's first asks.
         std::thread::sleep(Duration::from_secs(3));
-        assert!(files.join("docs").exists(), "its state removed");
+        assert!(files.join("docs").exists(), "its state is kept");
         assert_eq!(running(behind, identity).is_some(), survivor);
         network.heal();
         write(&nodes[(k + 1) % 4], 71);
@@ -686,16 +707,35 @@ fn a_node_restarted_on_a_catalog_of_before_its_group_started_anew_keeps_what_it_
     }
 }
 
-/// The real filesystem, held at crash point `anew.voted` until released, as a disk that stalls in
-/// the middle of a start anew.
-#[derive(Default)]
+/// The real filesystem, held at one step until released, as a disk that stalls there: crash point
+/// `anew.voted`, in the middle of a start anew, or the directory of a Shard's Replication WAL made,
+/// before its Replica first opens.
 struct Stalled {
+    step: &'static str,
     /// Whether it was reached, and whether it is released.
     at: Mutex<(bool, bool)>,
     changed: Condvar,
 }
 
 impl Stalled {
+    fn at(step: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            step,
+            at: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn reached(&self) -> bool {
+        self.at.lock().unwrap().0
+    }
+
+    fn wait(&self) {
+        let mut at = self.at.lock().unwrap();
+        at.0 = true;
+        let _at = self.changed.wait_while(at, |at| !at.1).unwrap();
+    }
+
     fn release(&self) {
         self.at.lock().unwrap().1 = true;
         self.changed.notify_all();
@@ -722,16 +762,17 @@ impl Fs for Stalled {
         RealFs.list(dir)
     }
     fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        if path.ends_with(self.step) {
+            self.wait();
+        }
         RealFs.create_dir_all(path)
     }
     fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
         RealFs.sync_dir(dir)
     }
     fn crash_point(&self, name: &str) -> Result<(), FsError> {
-        if name == "anew.voted" {
-            let mut at = self.at.lock().unwrap();
-            at.0 = true;
-            let _at = self.changed.wait_while(at, |at| !at.1).unwrap();
+        if name == self.step {
+            self.wait();
         }
         Ok(())
     }
@@ -755,10 +796,10 @@ fn a_planned_stop_does_not_wait_out_a_start_anew_held_on_its_disk() {
         .start_group_anew((c.id, 1), c.version, 1, from);
     let slow = runtime().block_on(asked).unwrap_err();
     assert!(matches!(slow, ApiError::ClusterUnavailable(_)), "{slow:?}");
-    let fs = Arc::new(Stalled::default());
+    let fs = Stalled::at("anew.voted");
     let node = up_on(fs.clone(), dirs[k].path(), &network);
     until(Duration::from_secs(60), "the start anew reached", || {
-        fs.at.lock().unwrap().0
+        fs.reached()
     });
     let began = Instant::now();
     node.coordinator.close();
@@ -772,6 +813,230 @@ fn a_planned_stop_does_not_wait_out_a_start_anew_held_on_its_disk() {
     restored(&nodes, &c, (3, 0), 1);
     until(Duration::from_secs(60), "each Replica holds it", || {
         alike(&nodes, &c, 3, (0..10).chain([60]))
+    });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// A reset asked again as the first call's Node has yet to open its Replica, its disk slow, is
+/// refused naming that Node, though it held a Replica told lost before: what the group started
+/// acknowledges once open is kept, where a second start would drop it.
+#[test]
+fn a_reset_asked_again_before_its_node_opens_its_replica_starts_the_group_once() {
+    let (network, dirs, nodes, c) = kept_on(4, 3, 3);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let k = (0..4).find(|k| c.shards[0].data_replicas.contains(&ids[*k]));
+    let (k, through) = (k.unwrap(), (k.unwrap() + 1) % 4);
+    for node in nodes {
+        stop(&network, node);
+    }
+    for dir in &dirs {
+        let _ = std::fs::remove_dir_all(shard_dir(dir, &c).join("wal"));
+    }
+    let fs = Stalled::at("shard-1/wal");
+    let nodes: Vec<Node> = (dirs.iter().enumerate())
+        .map(|(n, d)| match n == k {
+            true => up_on(fs.clone(), d.path(), &network),
+            false => up(d.path(), &network),
+        })
+        .collect();
+    let reset = |confirm| {
+        let node = &nodes[through].coordinator;
+        runtime().block_on(node.reset_shard(c.id, 1, ids[k], confirm))
+    };
+    until(Duration::from_secs(60), "the reset's dry run", || {
+        reset(false).is_ok()
+    });
+    // Made, and its Node slower to run it than the call waits.
+    until(Duration::from_secs(120), "the reset", || {
+        match reset(true) {
+            Err(ApiError::ResetRefused(why)) if why.contains("changed at version") => false,
+            Err(ApiError::ClusterUnavailable(why)) => why.contains("starts anew"),
+            other => panic!("{other:?}"),
+        }
+    });
+    until(Duration::from_secs(60), "its open reached", || fs.reached());
+    let s = nodes[through].shard();
+    assert!(s.placement.contains(&ids[k]), "{s:?}");
+    for confirm in [false, true] {
+        match reset(confirm) {
+            Err(ApiError::ResetRefused(why)) => {
+                assert!(why.contains(&ids[k].to_string()), "{why}");
+                assert!(why.contains("yet to open"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(nodes[through].shard(), s, "nothing changed");
+    fs.release();
+    write(&nodes[through], 80);
+    restored(&nodes, &c, (3, 0), 1);
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 3, [80])
+    });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// The Catalog change `request` proposes to the Leader, if it does.
+fn change_of(request: &[u8]) -> Option<String> {
+    let Ok(Cbor::Map(call)) = ciborium::from_reader::<Cbor, _>(request) else {
+        return None;
+    };
+    let (Cbor::Text(name), Cbor::Map(fields)) = call.first()? else {
+        return None;
+    };
+    let field = |(k, _): &&(Cbor, Cbor)| k.as_text() == Some("change");
+    let (_, change) = fields.iter().find(field).filter(|_| name == "Change")?;
+    let change = change.as_map()?.first()?.0.as_text()?;
+    Some(change.to_owned())
+}
+
+/// The Catalog changes proposed to the Leader that no Node takes, until taken off the list.
+type HeldBack = Arc<Mutex<Vec<&'static str>>>;
+
+/// Collection `kept` on 4 Nodes, its Shard's group to start anew from nothing on Node 3, which
+/// held a Data Replica of it or not, and does not vote for the Catalog's Leader: every Catalog
+/// holds that change, and none the Node's report that its state of before is gone, which is held
+/// back, as is any further Data Replica's placing.
+fn awaiting_its_start() -> (
+    Arc<InMemoryNetwork>,
+    Vec<tempfile::TempDir>,
+    Vec<Node>,
+    Collection,
+    HeldBack,
+) {
+    let (network, dirs, nodes, c) = kept_on(4, 3, 3);
+    let x = nodes[3].id();
+    assert!(!nodes[0].coordinator.catalog().nodes[&x].voter);
+    let held: HeldBack = Arc::new(Mutex::new(vec!["ReplacementEmpty", "DataReplicaPlaced"]));
+    for node in &nodes[..3] {
+        let held = Arc::clone(&held);
+        network.wrap(&node.id().to_string(), |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let change = change_of(&request).unwrap_or_default();
+                if !held.lock().unwrap().contains(&&*change) {
+                    return handler(request);
+                }
+                let mut refused = Vec::new();
+                let answer = Err::<(), String>("held back by the test".into());
+                ciborium::into_writer(&answer, &mut refused).unwrap();
+                Box::pin(async move { refused })
+            })
+        });
+    }
+    let from = StartedFrom::Nothing { node: x };
+    let asked = nodes[0]
+        .coordinator
+        .start_group_anew((c.id, 1), c.version, 1, from);
+    let slow = runtime().block_on(asked).unwrap_err();
+    assert!(matches!(slow, ApiError::ClusterUnavailable(_)), "{slow:?}");
+    until(Duration::from_secs(60), "its state of before gone", || {
+        !shard_dir(&dirs[3], &c).exists() && nodes.iter().all(|n| n.shard().starts_empty(x))
+    });
+    (network, dirs, nodes, c, held)
+}
+
+/// Node 3's report let through, its group starts there, alone, and acknowledges writes 70 to 75.
+fn started(nodes: &[Node], c: &Collection, held: &HeldBack) {
+    *held.lock().unwrap() = vec!["DataReplicaPlaced"];
+    until(Duration::from_secs(60), "its group started", || {
+        running(&nodes[3], c.identity(0)).is_some_and(|r| r.shard_incarnation() == 1)
+    });
+    for i in 70..76 {
+        write(&nodes[3], i);
+    }
+}
+
+/// A Node that started a group from nothing, alone, and acknowledged writes, restarted with no
+/// Leader reached: it starts on the Catalog of its last snapshot, which has it start that group
+/// from nothing still, with no Placement there, so nothing to confirm a removal but that record.
+/// It removes nothing, and with the others reached again, every write is read back.
+#[test]
+fn a_node_restarted_on_a_catalog_that_awaits_the_start_it_made_keeps_what_it_wrote_since() {
+    let (network, dirs, mut nodes, c, held) = awaiting_its_start();
+    let x = nodes[3].id();
+    // Changes enough for a snapshot taken there.
+    for i in 0..110 {
+        let node = &nodes[0].coordinator;
+        let set = node.set_replication_heartbeat(1_000 + (i + 1) % 2);
+        runtime().block_on(set).unwrap();
+    }
+    until(Duration::from_secs(60), "the Nodes agree", || {
+        nodes[3].coordinator.catalog() == nodes[0].coordinator.catalog()
+    });
+    started(&nodes, &c, &held);
+    let down = nodes.remove(3);
+    for other in &nodes {
+        network.partition(&x.to_string(), &other.id().to_string());
+    }
+    stop(&network, down);
+    nodes.push(up(dirs[3].path(), &network));
+    let s = nodes[3].shard();
+    assert!(s.starts_empty(x) && s.shard_incarnation == 1, "{s:?}");
+    // Long enough for a look and what it finds to remove.
+    std::thread::sleep(Duration::from_secs(3));
+    let docs = shard_dir(&dirs[3], &c).join("docs");
+    assert!(docs.exists(), "its state is kept");
+    network.heal();
+    held.lock().unwrap().clear();
+    write(&nodes[1], 76);
+    restored(&nodes, &c, (3, 0), 1);
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 3, 70..77)
+    });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// The Catalog taken back for good to before a Node's report that it held nothing, its group
+/// started since and writes acknowledged: recovered on a former Leader cut off before it, whose
+/// changes no majority took are as many as those it lacks, so that the recovery's check of
+/// versions passes. The Node keeps its state and is placed with it: every write is read back, and
+/// the group is given its other Replicas.
+#[test]
+fn a_node_whose_start_the_recovered_catalog_awaits_again_is_placed_with_what_it_holds() {
+    let (network, _dirs, mut nodes, c, held) = awaiting_its_start();
+    let x = nodes[3].id();
+    let first = nodes[0].id().to_string();
+    for other in &nodes[1..] {
+        network.partition(&first, &other.id().to_string());
+    }
+    let leader = Arc::clone(&nodes[0].coordinator);
+    let uncommitted = std::thread::spawn(move || {
+        let sets = (0..20).map(|i| leader.set_replication_heartbeat(1_100 + i));
+        runtime().block_on(futures_util::future::join_all(sets))
+    });
+    started(&nodes, &c, &held);
+    let took = nodes[3].coordinator.catalog().version;
+    assert!(uncommitted.join().unwrap().iter().all(Result::is_err));
+    let lost: BTreeSet<Uuid> = nodes[1..3].iter().map(Node::id).collect();
+    for _ in 0..2 {
+        let node = nodes.remove(1);
+        stop(&network, node);
+    }
+    network.heal();
+    let mut told = String::new();
+    until(Duration::from_secs(120), "the recovery", || {
+        let recovered = runtime().block_on(nodes[0].coordinator.recover(lost.clone(), true));
+        let made = recovered.as_ref().is_ok_and(|r| r.made);
+        let saw = format!("{:?}", recovered.map(|r| (r.made, r.held)));
+        if saw != told {
+            println!("Node 3 at version {took}: {saw}");
+            told = saw;
+        }
+        made
+    });
+    let s = nodes[0].shard();
+    assert!(s.starts_empty(x) && s.shard_incarnation == 1, "{s:?}");
+    held.lock().unwrap().clear();
+    write(&nodes[0], 76);
+    restored(&nodes, &c, (2, 0), 1);
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 2, 70..77)
     });
     for node in nodes {
         stop(&network, node);
