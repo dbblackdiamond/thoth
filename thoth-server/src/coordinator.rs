@@ -1943,7 +1943,6 @@ impl Coordinator {
         Placement {
             engine: self.engine.clone(),
             fs: Arc::clone(&self.fs),
-            staging: root.with_extension("snapshot.staged"),
             record: replicas.join(format!("shard-{shard}")),
             root,
             identity,

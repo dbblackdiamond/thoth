@@ -3494,12 +3494,13 @@ fn refusal(answer: &[u8]) -> Option<String> {
 }
 
 /// A Shard snapshot crossing the Node transport in many chunks to a Data Replica behind the
-/// retained Replication WAL, beside which chunks are injected: one sent again, one out of order,
-/// and a first one under a vote behind the Replica's are each refused, and the transfer goes on;
-/// another transfer's first chunk drops it, so its next chunk is refused; the Shard snapshot sent
-/// again installs, as Replica generation 1.
+/// retained Replication WAL, beside which chunks are injected: one sent again is answered as the
+/// first was, and one out of order and a first one under a vote behind the Replica's are each
+/// refused, and the transfer goes on; another transfer's first chunk drops it, so its next chunk
+/// is refused; the Shard snapshot sent again installs, as the third Replica generation begun,
+/// nothing left of the two before.
 #[test]
-fn chunks_of_a_shard_snapshot_sent_again_out_of_order_under_a_stale_vote_or_of_a_replaced_transfer_are_refused(
+fn a_shard_snapshot_s_chunk_sent_again_is_answered_and_one_out_of_order_under_a_stale_vote_or_of_a_replaced_transfer_refused(
 ) {
     use ciborium::Value;
     let network = InMemoryNetwork::new(0, Faults::default());
@@ -3584,20 +3585,25 @@ fn chunks_of_a_shard_snapshot_sent_again_out_of_order_under_a_stale_vote_or_of_a
         })
     });
     network.heal();
-    until(Duration::from_secs(120), "generation 1 served", || {
-        generation_on(&nodes[d], identity) == Some(1)
+    until(Duration::from_secs(120), "generation 3 served", || {
+        generation_on(&nodes[d], identity) == Some(3)
     });
+    let shard = (dirs[d].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1");
+    assert!(shard.join("gen-3").exists());
+    assert!(!shard.join("gen-1").exists() && !shard.join("gen-2").exists());
     let answers = answers.lock().unwrap().clone();
     let refused = |what: &str, why: &str| {
         let answer = answers.iter().find(|(w, _)| *w == what);
         let said = answer.and_then(|(_, r)| r.as_deref());
         assert!(said.is_some_and(|r| r.contains(why)), "{what}: {answers:?}");
     };
-    refused("sent again", "not staged here");
-    refused("out of order", "not staged here");
+    assert!(answers.contains(&("sent again", None)), "{answers:?}");
+    refused("out of order", "where chunk 2 comes next");
     refused("under a stale vote", "behind this Replica's");
     assert!(answers.contains(&("replacing", None)), "{answers:?}");
-    refused("replaced", "not staged here");
+    refused("replaced", "not begun here");
 }
 
 /// [`node_config`], its Codebooks of [`LISTS`] lists, trained once the Shards hold 64 vectors,
@@ -5438,22 +5444,112 @@ fn a_planned_stop_hands_the_primary_replica_over_to_a_data_replica_whose_disk_sy
     assert_eq!(handed_over, Some((1, 1)), "closed in {closed:?}");
 }
 
-/// The real filesystem, where an import into a Replica generation waits at its first directory
-/// loaded while `held` is set, as a slow disk holds it; the crash points it passes, in `seen`.
-struct ImportHeld {
-    held: Arc<AtomicBool>,
-    seen: Arc<Mutex<Vec<String>>>,
+/// The disk of a Replica a Shard snapshot is sent to, as its Replica generations past the first,
+/// under `gen-`, are imported: what is written and read there counted, each write as slow as
+/// `slow`, and the import held at each of `holds`.
+#[derive(Default)]
+struct ImportDisk {
+    slow: Duration,
+    holds: Mutex<Vec<Hold>>,
+    /// The crash points passed, in order.
+    seen: Mutex<Vec<String>>,
+    /// The bytes written and read under a `gen-` directory.
+    io: AtomicU64,
+    /// The bytes said to be free, if not those that are.
+    available: Mutex<Option<u64>>,
 }
 
-impl Fs for ImportHeld {
+/// Where an import is held once: at a crash point, or its next write, `"write"`, once it wrote and
+/// read `after` bytes; for how long from when it comes there, or until [`ImportDisk::release`].
+struct Hold {
+    at: &'static str,
+    after: u64,
+    lasts: Option<Duration>,
+    since: Option<Instant>,
+}
+
+impl ImportDisk {
+    fn hold(&self, at: &'static str, after: u64, lasts: Option<Duration>) {
+        let hold = Hold {
+            at,
+            after,
+            lasts,
+            since: None,
+        };
+        self.holds.lock().unwrap().push(hold);
+    }
+
+    fn release(&self) {
+        self.holds.lock().unwrap().clear();
+    }
+
+    /// Whether it is still to hold an import, or holds one.
+    fn holds(&self) -> bool {
+        !self.holds.lock().unwrap().is_empty()
+    }
+
+    /// Whether the import waits where it is held.
+    fn reached(&self) -> bool {
+        let holds = self.holds.lock().unwrap();
+        holds.iter().any(|h| h.since.is_some())
+    }
+
+    /// The import comes at `at`: it waits there while it is held there.
+    fn come(&self, at: &str) {
+        loop {
+            {
+                let mut holds = self.holds.lock().unwrap();
+                let io = self.io.load(Ordering::SeqCst);
+                let here = |h: &Hold| h.at == at && io >= h.after;
+                let Some(i) = holds.iter().position(here) else {
+                    return;
+                };
+                let since = *holds[i].since.get_or_insert_with(Instant::now);
+                if holds[i].lasts.is_some_and(|lasts| since.elapsed() >= lasts) {
+                    holds.remove(i);
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn seen(&self, point: &str) -> bool {
+        self.seen.lock().unwrap().iter().any(|p| p == point)
+    }
+}
+
+/// [`ImportDisk`] as a filesystem.
+struct OnImportDisk(Arc<ImportDisk>);
+
+struct ImportFile {
+    file: Box<dyn FsFile>,
+    disk: Arc<ImportDisk>,
+}
+
+impl OnImportDisk {
+    fn file(&self, path: &Path, file: Box<dyn FsFile>) -> Box<dyn FsFile> {
+        let imported = path.components().any(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            name.starts_with("gen-")
+        });
+        let disk = Arc::clone(&self.0);
+        match imported {
+            true => Box::new(ImportFile { file, disk }),
+            false => file,
+        }
+    }
+}
+
+impl Fs for OnImportDisk {
     fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        RealFs.create(path)
+        Ok(self.file(path, RealFs.create(path)?))
     }
     fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        RealFs.open(path)
+        Ok(self.file(path, RealFs.open(path)?))
     }
     fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
-        RealFs.open_append(path)
+        Ok(self.file(path, RealFs.open_append(path)?))
     }
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
         RealFs.rename(from, to)
@@ -5471,101 +5567,373 @@ impl Fs for ImportHeld {
         RealFs.sync_dir(dir)
     }
     fn crash_point(&self, name: &str) -> Result<(), FsError> {
-        self.seen.lock().unwrap().push(name.to_owned());
-        while name == "import.directory_loaded" && self.held.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        self.0.seen.lock().unwrap().push(name.to_owned());
+        self.0.come(name);
         Ok(())
+    }
+    fn available(&self, path: &Path) -> Result<u64, FsError> {
+        match *self.0.available.lock().unwrap() {
+            Some(bytes) => Ok(bytes),
+            None => RealFs.available(path),
+        }
     }
 }
 
-/// thoth-ng-5eyq.68: a Node stops as planned while its Replica imports a Shard snapshot, the
-/// import waiting on its disk. Its close ends within the planned stop's bound, where it waited
-/// up to 30 s for the import to let go of the Replica's Shard; once the disk answers, the import
-/// goes no further and the generation it imported into is removed. Back, the Replica is sent a
-/// Shard snapshot again, installs it and catches up. Fails with the close waiting the import
-/// out (30 s), and with the import finishing.
+impl FsFile for ImportFile {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+    fn append(&mut self, buf: &[u8]) -> Result<(), FsError> {
+        self.disk.come("write");
+        std::thread::sleep(self.disk.slow);
+        self.disk.io.fetch_add(buf.len() as u64, Ordering::SeqCst);
+        self.file.append(buf)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.disk.io.fetch_add(buf.len() as u64, Ordering::SeqCst);
+        self.file.read_at(offset, buf)
+    }
+    fn will_need(&self, offset: u64, len: u64) {
+        self.file.will_need(offset, len)
+    }
+    fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.file.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), FsError> {
+        self.file.sync_data()
+    }
+    fn sync_all(&self) -> Result<(), FsError> {
+        self.file.sync_all()
+    }
+}
+
+/// A cluster of three whose Data Replica on Node `d`, its files on `disk`, was down while its
+/// group committed past the retained Replication WAL, and is back, still cut off from the others:
+/// once healed it is sent a Shard snapshot of `large` documents of 64 KiB, sealed and indexed,
+/// and a few small ones.
+struct BehindThePurge {
+    network: Arc<InMemoryNetwork>,
+    dirs: Vec<tempfile::TempDir>,
+    configs: Vec<Config>,
+    nodes: Vec<Node>,
+    identity: ShardIdentity,
+    d: usize,
+}
+
+impl BehindThePurge {
+    fn new(disk: &Arc<ImportDisk>, large: u64) -> Self {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let deadline = Duration::from_secs(30);
+        let configs = retaining(dirs.iter().map(|d| node_config(d.path(), deadline)));
+        let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+        let mut declared = decl("replicated", 1, 3);
+        declared["fields"]["author"] = json!({});
+        create(&nodes[0], &declared);
+        let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+        let identity = c.identity(0);
+        let mut rng = Rng::new(large);
+        for i in 0..large {
+            // Random, so it compresses by half at most.
+            let author: String = (0..4 << 10)
+                .map(|_| format!("{:016x}", rng.below(u64::MAX)))
+                .collect();
+            let body = json!({ "fields": { "title": format!("large {i}"), "author": author } })
+                .to_string();
+            let path = path("replicated", &format!("pk-large-{i}"));
+            let api = &nodes[i as usize % 3].api;
+            let written = || call(api, "PUT", &path, &body);
+            let written = runtime().block_on(until_ok(Duration::from_secs(60), written));
+            assert_eq!(written.0, StatusCode::OK, "{}", written.1);
+        }
+        let write = |node: &Node, i: u64| write_small(node, i);
+        for i in 0..10 {
+            write(&nodes[i as usize % 3], i);
+        }
+        indexed_everywhere(&nodes, identity);
+        let p = led(&nodes, identity);
+        let (d, to) = ((p + 1) % 3, nodes[(p + 2) % 3].id());
+        let at = (d, &configs[d], to);
+        let fs = Arc::new(OnImportDisk(Arc::clone(disk)));
+        behind_the_purge_on(fs, &network, &mut nodes, at, identity, 10..200, write);
+        let served: Vec<_> = (0..3).filter(|n| *n != d).collect();
+        until(Duration::from_secs(60), "not sealed and indexed", || {
+            served.iter().all(|n| {
+                let shard = replica_on(&nodes[*n], identity).shard().unwrap();
+                let view = shard.search_view();
+                view.manifest().segment_coverage() >= shard.applied().map_or(0, |a| a.seq)
+            })
+        });
+        Self {
+            network,
+            dirs,
+            configs,
+            nodes,
+            identity,
+            d,
+        }
+    }
+
+    fn generation(&self) -> Option<u64> {
+        generation_on(&self.nodes[self.d], self.identity)
+    }
+
+    /// Waits until the Replica on Node `d` serves a Replica generation installed and applied what
+    /// the Primary Replica committed.
+    fn installed_and_caught_up(&self) {
+        until(
+            Duration::from_secs(180),
+            "a Shard snapshot installed",
+            || self.generation().is_some_and(|g| g >= 1),
+        );
+        let primary = led(&self.nodes, self.identity);
+        write_small(&self.nodes[primary], 200);
+        let applied = |n: usize| applied_and_held(&self.nodes[n], self.identity).0;
+        let target = applied(primary);
+        until(Duration::from_secs(60), "caught up", || {
+            applied(self.d) >= target
+        });
+    }
+
+    /// What Node `d` is sent of Shard snapshots from now on: the transfers begun, by number, in
+    /// order; `before` is given each chunk and end as it comes, by its name and chunk number.
+    fn transfers(
+        &self,
+        before: impl Fn(&str, Option<u64>) + Send + Sync + 'static,
+    ) -> Arc<Mutex<Vec<u64>>> {
+        let begun = Arc::new(Mutex::new(Vec::new()));
+        let (seen, before) = (Arc::clone(&begun), Arc::new(before));
+        wrap(&self.network, self.nodes[self.d].id(), move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let name = group_message(&request).unwrap_or_default();
+                if name.starts_with("Snapshot") {
+                    let n = chunk_field(&request, "n");
+                    before(&name, n);
+                    let transfer = chunk_field(&request, "transfer").filter(|_| n == Some(0));
+                    let mut seen = seen.lock().unwrap();
+                    if let Some(transfer) = transfer.filter(|t| seen.last() != Some(t)) {
+                        seen.push(transfer);
+                    }
+                }
+                handler(request)
+            })
+        });
+        begun
+    }
+}
+
+/// Writes small document `i` of the Collection `replicated` through `node`.
+fn write_small(node: &Node, i: u64) {
+    let put = || put(node, "replicated", i, "");
+    let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+    assert_eq!(status, StatusCode::OK, "{written}");
+}
+
+/// thoth-ng-5eyq.26.5: a large Shard's snapshot sent to a slow disk over a poor link installs in
+/// the one transfer begun, nothing of it sent anew. Its disk holds a write, then what is left at
+/// its end, for longer than an answer is waited for; and a chunk's answer is lost, the two Nodes
+/// cut off from each other for 5 s from there. Fails with a transfer given up at the first chunk
+/// or end not answered.
+#[test]
+fn a_large_shard_s_snapshot_to_a_slow_disk_over_a_poor_link_installs_in_one_transfer() {
+    // `groups::SNAPSHOT_ANSWER_WITHIN`, and 2 s.
+    const LONGER: Option<Duration> = Some(Duration::from_secs(12));
+    let disk = Arc::new(ImportDisk {
+        slow: Duration::from_millis(5),
+        ..Default::default()
+    });
+    let cluster = BehindThePurge::new(&disk, 160);
+    disk.hold("write", 4 << 20, LONGER);
+    disk.hold("import.files_synced", 0, LONGER);
+    let d = cluster.nodes[cluster.d].id().to_string();
+    let others = cluster.nodes.iter().map(|n| n.id().to_string());
+    let others: Vec<String> = others.filter(|n| *n != d).collect();
+    let (network, cut) = (Arc::clone(&cluster.network), AtomicBool::new(false));
+    let begun = cluster.transfers(move |_, n| {
+        if n == Some(6) && !cut.swap(true, Ordering::SeqCst) {
+            for other in &others {
+                network.partition(&d, other);
+            }
+            let network = Arc::clone(&network);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(5));
+                network.heal();
+            });
+        }
+    });
+    let sent = Instant::now();
+    cluster.network.heal();
+    cluster.installed_and_caught_up();
+    println!("installed {:?} after it was reached", sent.elapsed());
+    assert!(!disk.holds(), "never held at one");
+    assert!(sent.elapsed() > Duration::from_secs(12 + 12 + 5), "cut");
+    assert_eq!(begun.lock().unwrap().len(), 1, "transfers begun");
+    assert_eq!(cluster.generation(), Some(1));
+    let shard = replica_on(&cluster.nodes[cluster.d], cluster.identity).shard();
+    let files = shard.unwrap().pin().manifest().sums.clone();
+    let bytes: u64 = files.iter().flatten().map(|s| s.0).sum();
+    assert!(bytes > 10 << 20, "a Shard of {bytes} bytes");
+    // Through it as the Primary Replica, the large documents read back.
+    let (d, identity) = (cluster.d, cluster.identity);
+    hand_to(&cluster.nodes, d, identity);
+    let path = path("replicated", "pk-large-7");
+    let api = &cluster.nodes[d].api;
+    let got = || call(api, "GET", &path, "");
+    let (status, got) = runtime().block_on(until_ok(Duration::from_secs(60), got));
+    let title = &got["fields"]["title"];
+    assert_eq!((status, title), (StatusCode::OK, &json!("large 7")));
+}
+
+/// What a Shard snapshot of `large` documents of 64 KiB costs its receiver from its end's coming
+/// to its answer: the bytes written and read of what it imported, its Node's host over it
+/// included, and those its Engine's database wrote; and the bytes of its files, and how many.
+fn cost_of_the_end(large: u64) -> (u64, u64, usize) {
+    let disk = Arc::new(ImportDisk::default());
+    let cluster = BehindThePurge::new(&disk, large);
+    let keyspaces = cluster.dirs[cluster.d].path().join("directories/keyspaces");
+    let database = move || {
+        let mut bytes = 0;
+        let mut dirs = vec![keyspaces.clone()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => dirs.push(e.path()),
+                    _ => bytes += e.metadata().map_or(0, |m| m.len()),
+                }
+            }
+        }
+        bytes
+    };
+    assert!(database() > 0, "no database there");
+    let cost = Arc::new(Mutex::new(None));
+    let (io, kept) = (Arc::clone(&disk), Arc::clone(&cost));
+    wrap(&cluster.network, cluster.nodes[cluster.d].id(), |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let end = group_message(&request).as_deref() == Some("SnapshotEnd");
+            let now = end.then(|| (io.io.load(Ordering::SeqCst), database()));
+            let answer = handler(request);
+            let (io, kept, database) = (Arc::clone(&io), Arc::clone(&kept), database.clone());
+            Box::pin(async move {
+                let answer = answer.await;
+                if let Some((files, written)) = now {
+                    let files = io.io.load(Ordering::SeqCst) - files;
+                    let cost = files + database().saturating_sub(written);
+                    kept.lock().unwrap().get_or_insert(cost);
+                }
+                answer
+            })
+        })
+    });
+    cluster.network.heal();
+    cluster.installed_and_caught_up();
+    let shard = replica_on(&cluster.nodes[cluster.d], cluster.identity).shard();
+    let sums = shard.unwrap().pin().manifest().sums.clone();
+    let bytes = sums.iter().flatten().map(|s| s.0).sum();
+    let cost = cost.lock().unwrap().expect("an end");
+    (cost, bytes, sums.len())
+}
+
+/// thoth-ng-5eyq.26.5: what is left of a Shard snapshot once its end came, its Node's host over
+/// what it imported included, does not grow with the Shard's bytes, only with the files its
+/// Manifest names, a few hundred bytes each: under a hundredth of what a Shard five times as
+/// large adds, so one bound holds for every size. Fails with the records imported at its end.
+#[test]
+fn the_end_of_a_shard_snapshot_costs_its_receiver_the_same_whatever_the_shard_s_size() {
+    let (small, small_bytes, small_files) = cost_of_the_end(32);
+    let (large, large_bytes, large_files) = cost_of_the_end(160);
+    let said = format!(
+        "{small} bytes at the end of {small_bytes} in {small_files} files, \
+         {large} bytes at the end of {large_bytes} in {large_files}"
+    );
+    println!("{said}");
+    assert!(large_bytes > 4 * small_bytes, "{said}");
+    let grew = large.saturating_sub(small);
+    assert!(grew < (large_bytes - small_bytes) / 100, "{said}");
+}
+
+/// thoth-ng-5eyq.26.5: a Replica whose disk is short of room refuses each Shard snapshot sent to
+/// it at its first chunk, and is sent the next after a longer wait each time, not several a
+/// second for as long as that lasts; once there is room, one installs.
+#[test]
+fn a_replica_short_of_room_is_sent_a_shard_snapshot_again_later_each_time_and_installs_once_there_is_room(
+) {
+    let disk = Arc::new(ImportDisk::default());
+    let cluster = BehindThePurge::new(&disk, 0);
+    *disk.available.lock().unwrap() = Some(1 << 20);
+    let chunks = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&chunks);
+    let begun = cluster.transfers(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    cluster.network.heal();
+    until(Duration::from_secs(60), "a transfer begun", || {
+        !begun.lock().unwrap().is_empty()
+    });
+    std::thread::sleep(Duration::from_secs(12));
+    // At 0, 0.5, 1.5, 3.5 and 7.5 s.
+    let (sent, chunks) = (begun.lock().unwrap().len(), chunks.load(Ordering::SeqCst));
+    assert!((3..=6).contains(&sent), "{sent} transfers in 12 s");
+    assert_eq!(chunks, sent as u64, "a chunk sent past the first refused");
+    assert_eq!(cluster.generation(), Some(0));
+    *disk.available.lock().unwrap() = None;
+    cluster.installed_and_caught_up();
+}
+
+/// thoth-ng-5eyq.68, thoth-ng-5eyq.26.5: a Node stops as planned while its Replica imports a
+/// Shard snapshot, the import waiting on its disk, at a directory loaded then at a file's write.
+/// Its close does not wait for it: it ends within the planned stop's bound while the disk still
+/// holds, the generation half imported marked so. Once the disk answers, the import goes no
+/// further and the generation is removed. Back, the Replica is sent a Shard snapshot again,
+/// installs it and catches up. Fails with the close waiting the import out, and with the import
+/// finishing.
 #[test]
 fn a_planned_stop_with_a_shard_snapshot_import_under_way_closes_in_its_bound_and_the_replica_catches_up_once_back(
 ) {
-    let network = InMemoryNetwork::new(0, Faults::default());
-    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let configs = retaining(
-        dirs.iter()
-            .map(|d| node_config(d.path(), Duration::from_secs(30))),
-    );
-    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
-    create(&nodes[0], &decl("replicated", 1, 3));
-    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
-    let identity = c.identity(0);
-    let write = |node: &Node, i: u64| {
-        let put = || put(node, "replicated", i, "");
-        let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
-        assert_eq!(status, StatusCode::OK, "{written}");
-    };
-    for i in 0..10 {
-        write(&nodes[i as usize % 3], i);
+    for at in ["import.directory_loaded", "write"] {
+        let disk = Arc::new(ImportDisk::default());
+        disk.hold(at, 0, None);
+        let mut cluster = BehindThePurge::new(&disk, 0);
+        let (d, identity) = (cluster.d, cluster.identity);
+        cluster.network.heal();
+        until(Duration::from_secs(120), "an import under way", || {
+            disk.reached()
+        });
+        let c = same(&cluster.nodes).collection(1, "replicated").unwrap().id;
+        let shard = (cluster.dirs[d].path().join("collections"))
+            .join(c.to_string())
+            .join("shard-1");
+        let generations = || {
+            let names = std::fs::read_dir(&shard).unwrap();
+            let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+            names
+                .filter(|n| n.starts_with("gen-"))
+                .collect::<Vec<String>>()
+        };
+        let leaving = cluster.nodes.remove(d);
+        let (closed, _) = planned_stop_within(&cluster.network, leaving, || {
+            let [imported] = &generations()[..] else {
+                panic!("{at}: {:?}", generations())
+            };
+            assert!(shard.join(imported).join("IMPORTING").exists(), "{at}");
+            // The disk answers again once the close ended: the import goes no further.
+            disk.release();
+        });
+        assert!(closed < CLOSE_BOUND, "{at}: {closed:?}");
+        until(
+            Duration::from_secs(60),
+            "the import's generation removed",
+            || generations().is_empty(),
+        );
+        assert!(!disk.seen("import.unmarked"), "{at}: the import went on");
+        // What the import held of the Engine goes once it gave up.
+        let back = open_again(Arc::new(RealFs), &cluster.configs[d], &cluster.network);
+        cluster.nodes.insert(d, back);
+        until(Duration::from_secs(60), "its Replica runs", || {
+            !(cluster.nodes[d].coordinator.groups().running_replicas()).is_empty()
+        });
+        assert!(replica_on(&cluster.nodes[d], identity).shard().is_some());
+        cluster.installed_and_caught_up();
     }
-    let p = led(&nodes, identity);
-    let (d, to) = ((p + 1) % 3, nodes[(p + 2) % 3].id());
-    let (held, seen) = (Arc::new(AtomicBool::new(true)), Arc::default());
-    let fs = Arc::new(ImportHeld {
-        held: Arc::clone(&held),
-        seen: Arc::clone(&seen),
-    });
-    let at = (d, &configs[d], to);
-    behind_the_purge_on(fs, &network, &mut nodes, at, identity, 10..200, write);
-    network.heal();
-    let reached = || {
-        seen.lock()
-            .unwrap()
-            .iter()
-            .any(|p| p == "import.directory_loaded")
-    };
-    until(Duration::from_secs(120), "an import under way", reached);
-    let leaving = nodes.remove(d);
-    let (closed, _) = planned_stop_within(&network, leaving, || {
-        // The disk answers again once the close ended: the import, its Replica stopped, goes
-        // no further.
-        held.store(false, Ordering::SeqCst);
-    });
-    assert!(closed < CLOSE_BOUND, "{closed:?}");
-    let shard = (dirs[d].path().join("collections"))
-        .join(c.id.to_string())
-        .join("shard-1");
-    let generations = || {
-        let names = std::fs::read_dir(&shard).unwrap();
-        let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
-        names.filter(|n| n.starts_with("gen-")).collect::<Vec<_>>()
-    };
-    until(
-        Duration::from_secs(60),
-        "the import's generation removed",
-        || generations().is_empty(),
-    );
-    let unmarked = seen.lock().unwrap().iter().any(|p| p == "import.unmarked");
-    assert!(!unmarked, "the import went on: {:?}", seen.lock().unwrap());
-    // What the import held of the Engine goes once it gave up.
-    nodes.insert(d, open_again(Arc::new(RealFs), &configs[d], &network));
-    until(
-        Duration::from_secs(120),
-        "a Shard snapshot installed",
-        || generation_on(&nodes[d], identity).is_some_and(|g| g >= 1),
-    );
-    let primary = led(&nodes, identity);
-    write(&nodes[primary], 200);
-    let committed = |n: &Node| {
-        let m = replica_on(n, identity)
-            .raft()
-            .metrics()
-            .borrow_watched()
-            .clone();
-        m.last_applied.map(|l| l.index)
-    };
-    let target = committed(&nodes[primary]);
-    until(Duration::from_secs(60), "caught up", || {
-        committed(&nodes[d]) >= target
-    });
 }
 
 /// [`planned_stop`], `then` called once its close ended.

@@ -14,10 +14,9 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use thoth_engine::fs::{Fs, RealFs};
 use thoth_engine::log::Shard;
 use thoth_replication::group::{self, NodeId};
-use thoth_replication::snapshot::{Receiver, PIN_HOLDER};
+use thoth_replication::snapshot::PIN_HOLDER;
 
 /// Writes `n` Batches through the Primary Replica `p`, under Op ids `{prefix}-{i}`, each
 /// acknowledged; their Seq ranges.
@@ -436,13 +435,13 @@ fn a_data_replica_cut_off_power_at_each_step_of_an_install_over_its_state_reopen
                 ..Setup::paused(30 + i as u64)
             };
             let (mut g, d, q, acked) = behind_the_purge(setup).await;
-            let held = if step == "staging" { 2 } else { 0 };
+            let held = if step == "transfer" { 2 } else { 0 };
             g.net.plan_transfers([Transfer::Held(held)]);
             g.start_member(d).await;
             until_held(&g).await;
             let power = Arc::clone(g.members[&d].power.as_ref().unwrap());
             let root = g.members[&d].root().to_owned();
-            if step != "staging" {
+            if step != "transfer" {
                 power.arm_crash_point(step);
                 g.net.release();
                 while !power.crashed() {
@@ -594,46 +593,120 @@ async fn refused_until_cleared(
     assert_eq!(read(g, d, &keys(acked)), read(g, q, &keys(acked)));
 }
 
-/// A Data Replica behind the purge whose disk has no room for a transfer's staged file, then one
-/// with no room for its import's files: each transfer is refused at the transport, again and
-/// again, while the Replica serves the generation its selection record names, 0, alone, its Raft
-/// running; once room returns, the Shard snapshot sent again installs.
+/// A Data Replica behind the purge whose disk has no room for its import's files: each transfer is
+/// refused at the transport, again and again, while the Replica serves the generation its
+/// selection record names, 0, alone, its Raft running; once room returns, the Shard snapshot sent
+/// again installs.
 #[test]
-fn a_data_replica_out_of_space_to_stage_or_import_a_shard_snapshot_keeps_its_generation_and_installs_once_room_returns(
+fn a_data_replica_out_of_space_to_import_a_shard_snapshot_keeps_its_generation_and_installs_once_room_returns(
 ) {
-    let staging: Full = |p| p.to_string_lossy().contains("snapshot.staged");
     let import: Full = |p| {
         let p = p.to_string_lossy();
         p.contains("/gen-") && p.contains("/docs/")
     };
-    for (seed, full) in [(12, staging), (13, import)] {
-        run(async {
-            let (mut g, d, q, acked) = behind_the_purge(Setup::paused(seed)).await;
-            *g.members[&d].engine_fs.full.lock().unwrap() = Some(full);
-            let cleared = |g: &Group| *g.members[&d].engine_fs.full.lock().unwrap() = None;
-            refused_until_cleared(&mut g, (d, q), &acked, "os error 28", cleared).await;
-        });
-    }
+    run(async {
+        let (mut g, d, q, acked) = behind_the_purge(Setup::paused(13)).await;
+        *g.members[&d].engine_fs.full.lock().unwrap() = Some(import);
+        let cleared = |g: &Group| *g.members[&d].engine_fs.full.lock().unwrap() = None;
+        refused_until_cleared(&mut g, (d, q), &acked, "os error 28", cleared).await;
+    });
 }
 
-/// A Data Replica behind the purge whose disk has too little free for a transfer to be staged,
-/// then too little for it to be imported, beside a margin: each transfer is refused at the
-/// transport before it writes there, so a near-full disk defers the install rather than fill,
-/// the Replica serving generation 0 alone, its Raft running; once there is room, it installs.
+/// A Data Replica behind the purge whose disk has too little free for a transfer to be imported,
+/// beside a margin: each transfer is refused at the transport at its first record, before it
+/// writes there, so a near-full disk defers the install rather than fill, the Replica serving
+/// generation 0 alone, its Raft running; once there is room, it installs.
 #[test]
-fn a_data_replica_short_of_room_to_stage_or_import_a_shard_snapshot_refuses_it_before_writing_and_installs_once_there_is_room(
+fn a_data_replica_short_of_room_to_import_a_shard_snapshot_refuses_it_before_writing_and_installs_once_there_is_room(
 ) {
-    let staging: Full = |p| !p.ends_with("shard");
     let import: Full = |p| p.ends_with("shard");
-    for (seed, at) in [(15, staging), (16, import)] {
-        run(async {
-            let (mut g, d, q, acked) = behind_the_purge(Setup::paused(seed)).await;
-            *g.members[&d].engine_fs.available.lock().unwrap() = Some((at, 1 << 20));
-            let room = |g: &Group| *g.members[&d].engine_fs.available.lock().unwrap() = None;
-            let why = "refused until there is room";
-            refused_until_cleared(&mut g, (d, q), &acked, why, room).await;
-        });
-    }
+    run(async {
+        let (mut g, d, q, acked) = behind_the_purge(Setup::paused(16)).await;
+        *g.members[&d].engine_fs.available.lock().unwrap() = Some((import, 1 << 20));
+        let room = |g: &Group| {
+            assert_eq!(g.net.records.load(Ordering::SeqCst), 0, "a record taken");
+            *g.members[&d].engine_fs.available.lock().unwrap() = None;
+        };
+        let why = "refused until there is room";
+        refused_until_cleared(&mut g, (d, q), &acked, why, room).await;
+    });
+}
+
+/// A Data Replica installing a Shard snapshot over its state holds, at the most, the snapshot's
+/// bytes once beside the generation it serves: each record is imported as it comes, none of the
+/// transfer kept apart (RS7).
+#[test]
+fn an_install_holds_the_shard_once_beside_the_generation_served() {
+    run(async {
+        let mut setup = Setup::paused(19);
+        setup.config = purging(16, 16);
+        let mut g = Group::start(setup).await;
+        let p = g.wait_primary(None).await;
+        let others: Vec<NodeId> = (g.ids().into_iter()).filter(|&id| id != p).collect();
+        let (d, q) = (others[0], others[1]);
+        write_all(&g, p, "op", 5).await;
+        g.wait_all_applied(p).await;
+        g.stop_member(d).await;
+        for i in 0..40 {
+            let put = incompressible(&format!("pk-big-{i}"), 256 << 10, i);
+            let written = g.replica(p).write(format!("big-{i}").into(), vec![put]);
+            written.await.unwrap();
+        }
+        g.transfer(p, q).await;
+        g.maintain(q, Duration::from_secs(2 * 86_400));
+        g.start_member(d).await;
+        until_serving(&g, d, 1).await;
+        let timed = g.net.timed.lock().unwrap()[0];
+        let [before, peak, _] = timed.disk;
+        assert!(timed.bytes > 10 << 20, "{timed:?}");
+        assert!(peak - before < timed.bytes + timed.bytes / 4, "{timed:?}");
+    });
+}
+
+/// A transfer given up, in the middle of a directory's entries then in the middle of a file,
+/// leaves nothing of its import on the receiver: neither its Replica generation's directory nor,
+/// in its Engine's database, a file of the generation's keyspaces, those of a bulk load given up
+/// included; the Replica serves generation 0, and the next transfer installs (RS6, RS7).
+#[test]
+fn a_transfer_given_up_leaves_nothing_of_its_import_on_disk_or_in_the_engine_s_database() {
+    run(async {
+        let (mut g, d, q, _) = behind_the_purge(Setup::paused(20)).await;
+        g.maintain(q, Duration::from_secs(2 * 86_400));
+        g.net.set(q, d, Link::Cut);
+        g.start_member(d).await;
+        let snapshot = g.replica(q).raft().get_snapshot().await.unwrap().unwrap();
+        let sent = snapshot.snapshot.records().unwrap();
+        let sent: Vec<_> = sent.map(|r| r.unwrap()).collect();
+        let keyspaces = g.members[&d].root().join("directories/keyspaces");
+        let held = || -> BTreeSet<_> {
+            let held = std::fs::read_dir(&keyspaces).unwrap();
+            held.map(|e| e.unwrap().path()).collect()
+        };
+        let (before, root) = (held(), g.members[&d].root().join("shard"));
+        for (generation, kind) in [(1, 2), (2, 4)] {
+            let through = sent.iter().position(|r| parts(r).0 == kind).unwrap();
+            let mut receiver = g.replica(d).receive_snapshot();
+            for r in &sent[..=through] {
+                receiver.receive(r).unwrap();
+            }
+            let imported = root.join(format!("gen-{generation}"));
+            assert!(imported.join("IMPORTING").exists());
+            let during = held();
+            let loaded = during.difference(&before);
+            let tables = loaded.map(|k| std::fs::read_dir(k.join("tables")).unwrap().count());
+            let tables: Vec<_> = tables.collect();
+            assert_eq!(tables.len(), 3, "the import's keyspaces");
+            assert!(tables.iter().any(|n| *n > 0), "no table begun");
+            drop(receiver);
+            assert!(!imported.exists(), "its directory");
+            assert_eq!(held(), before, "a keyspace's files left");
+            assert_eq!(g.generations(d), (Some(0), BTreeSet::from([0]), Some(0)));
+        }
+        g.net.heal();
+        until_serving(&g, d, 3).await;
+        g.wait_all_applied(q).await;
+        assert_eq!(records(&g.shard(d)), records(&g.shard(q)));
+    });
 }
 
 /// A Data Replica behind the purge whose Node cannot make its handles over the generation a
@@ -724,24 +797,22 @@ fn parts(r: &[u8]) -> (u8, &[u8]) {
     (r[8], &r[9..])
 }
 
-/// Feeds `records` to a Receiver staging in a directory of its own; why it refused one. END,
-/// taken, says the transfer came whole: what is left is the import (`Receiver::finish`).
-fn refused(records: &[Vec<u8>]) -> Option<String> {
-    let dir = tempfile::tempdir().unwrap();
-    let fs: Arc<dyn Fs> = Arc::new(RealFs);
-    let mut receiver = Receiver::create(fs, &dir.path().join("staged")).unwrap();
-    for r in records {
-        if let Err(e) = receiver.receive(r) {
-            return Some(e.to_string());
-        }
-    }
-    None
+/// Feeds `records` to Replica `id`, which gives them up then; why it refused one. END, taken, says
+/// the transfer came whole: what is left is the import's end (`Receiver::finish`). Either way the
+/// Replica holds the one generation it did.
+fn refused(g: &Group, id: NodeId, records: &[Vec<u8>]) -> Option<String> {
+    let mut receiver = g.replica(id).receive_snapshot();
+    let refused = records.iter().find_map(|r| receiver.receive(r).err());
+    drop(receiver);
+    assert_eq!(g.generations(id), (Some(0), BTreeSet::from([0]), Some(0)));
+    refused.map(|e| e.to_string())
 }
 
 /// A transfer whose records are each whole and checksummed but whose head or files are not the
 /// Manifest's is refused as it comes, before anything installs: a head whose last Seq is not
-/// its Replication checkpoint's; a Pack's log of another length than the Manifest records; a
-/// file the Manifest does not name; and a file it names never sent (RS6).
+/// its Replication checkpoint's; a Pack's log or its block directory of another length than the
+/// Manifest records, or of other bytes; a file the Manifest does not name; and a file it names
+/// never sent (RS6).
 #[test]
 fn a_transfer_whose_head_or_files_are_not_its_manifest_s_is_refused_as_it_comes() {
     run(async {
@@ -757,6 +828,8 @@ fn a_transfer_whose_head_or_files_are_not_its_manifest_s_is_refused_as_it_comes(
         let whole: Vec<Vec<u8>> = (snapshot.snapshot.records().unwrap())
             .map(|r| r.unwrap())
             .collect();
+        let d = g.ids().into_iter().find(|id| *id != p).unwrap();
+        let refused = |records: &[Vec<u8>]| refused(&g, d, records);
         assert_eq!(refused(&whole), None);
         let (file, end) = (3, 6);
         let at = |what: &str| {
@@ -781,17 +854,29 @@ fn a_transfer_whose_head_or_files_are_not_its_manifest_s_is_refused_as_it_comes(
             "{why}"
         );
 
-        // A Pack's log a byte short, its FILE record and its last DATA record saying so.
+        // A Pack's log, then its block directory, a byte short, its FILE record and its last DATA
+        // record saying so; then each at its length, a byte changed.
+        let last_of = |f: usize| (f + 1..).find(|&i| parts(&whole[i + 1]).0 != 4).unwrap();
+        for f in [at(".pack"), at(".dir")] {
+            let mut forged = whole.clone();
+            let len = u64::from_le_bytes(parts(&whole[f]).1[..8].try_into().unwrap());
+            let path = &parts(&whole[f]).1[8..];
+            forged[f] = record(file, &[&(len - 1).to_le_bytes()[..], path].concat());
+            let last = last_of(f);
+            let mut data = parts(&whole[last]).1.to_vec();
+            forged[last] = record(4, &data[..data.len() - 1]);
+            let why = refused(&forged).expect("refused");
+            assert!(why.contains("bytes, where the Manifest records"), "{why}");
+            let mut forged = whole.clone();
+            *data.last_mut().unwrap() ^= 1;
+            forged[last] = record(4, &data);
+            let why = refused(&forged).expect("refused");
+            assert!(why.contains(str::from_utf8(path).unwrap()), "{why}");
+            assert!(why.contains("its bytes sum to CRC32C"), "{why}");
+        }
         let pack = at(".pack");
-        let mut forged = whole.clone();
         let len = u64::from_le_bytes(parts(&whole[pack]).1[..8].try_into().unwrap());
         let path = &parts(&whole[pack]).1[8..];
-        forged[pack] = record(file, &[&(len - 1).to_le_bytes()[..], path].concat());
-        let last = (pack + 1..).find(|&i| parts(&whole[i + 1]).0 != 4).unwrap();
-        let data = parts(&whole[last]).1;
-        forged[last] = record(4, &data[..data.len() - 1]);
-        let why = refused(&forged).expect("refused");
-        assert!(why.contains("where the Manifest records"), "{why}");
 
         // A file the Manifest does not name.
         let mut forged = whole.clone();
@@ -811,6 +896,32 @@ fn a_transfer_whose_head_or_files_are_not_its_manifest_s_is_refused_as_it_comes(
         *forged.last_mut().unwrap() = record(end, &n.to_le_bytes());
         let why = refused(&forged).expect("refused");
         assert!(why.contains("never came"), "{why}");
+    });
+}
+
+/// A file changed on the sender's disk since it was written is sent in records each whole and
+/// checksummed: its transfers are refused by the file's name, again and again, installing nothing;
+/// once the file is as it was written, the Shard snapshot sent again installs (RS6).
+#[test]
+fn a_file_changed_on_the_sender_s_disk_is_refused_by_name_and_installs_once_put_right() {
+    run(async {
+        let (mut g, d, q, acked) = behind_the_purge(Setup::paused(18)).await;
+        g.maintain(q, Duration::from_secs(2 * 86_400));
+        let dir = g.members[&q].root().join("shard/docs/segments");
+        let names = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+        let is_dir = |p: &std::path::PathBuf| p.extension().is_some_and(|e| e == "dir");
+        let file = names
+            .filter(is_dir)
+            .max()
+            .expect("a Pack's block directory");
+        let written = std::fs::read(&file).unwrap();
+        let mut changed = written.clone();
+        changed[70] ^= 1;
+        std::fs::write(&file, &changed).unwrap();
+        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        let why = format!("{name}: its bytes sum to CRC32C");
+        let put_right = |_: &Group| std::fs::write(&file, &written).unwrap();
+        refused_until_cleared(&mut g, (d, q), &acked, &why, put_right).await;
     });
 }
 
@@ -875,10 +986,8 @@ fn compaction_keeps_a_shard_snapshot_s_files_until_its_pin_goes_with_it() {
         g.shard(p).gc().unwrap();
         assert_eq!(g.shard(p).packs().len(), 1, "the two Packs merged");
         assert_eq!(packs(&g), 3, "the merged Packs' files kept");
-        let dir = tempfile::tempdir().unwrap();
-        let staged = dir.path().join("staged");
-        let fs: Arc<dyn Fs> = Arc::new(RealFs);
-        let mut receiver = Receiver::create(Arc::clone(&fs), &staged).unwrap();
+        let other = g.ids().into_iter().find(|id| *id != p).unwrap();
+        let mut receiver = g.replica(other).receive_snapshot();
         // Taken whole, END last.
         for record in snapshot.snapshot.records().unwrap() {
             receiver.receive(&record.unwrap()).unwrap();
@@ -963,8 +1072,7 @@ fn a_sender_or_receiver_cut_off_power_mid_transfer_leaves_no_pin_and_a_directory
 
 /// A Search-only Replica cut off power right after it installed a Shard snapshot, before its
 /// Engine published a manifest of its own, reopens from the snapshot's Replication checkpoint,
-/// its cut, with its Replication WAL purged through exactly that entry (RS4, RS6), and serves;
-/// what a transfer left staged is removed as it opens.
+/// its cut, with its Replication WAL purged through exactly that entry (RS4, RS6), and serves.
 #[test]
 fn a_replica_installed_from_a_shard_snapshot_reopens_at_its_cut_with_its_wal_purged_through_it() {
     run(async {
@@ -980,10 +1088,7 @@ fn a_replica_installed_from_a_shard_snapshot_reopens_at_its_cut_with_its_wal_pur
         let mut wal = g.members[&4].wal.clone().unwrap();
         let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
         assert_eq!(purged.map(|p| p.index), Some(cut.index));
-        let staged = g.members[&4].root().join("snapshot.staged");
-        std::fs::write(&staged, b"a transfer cut short").unwrap();
         g.power_cut(4, false).await.unwrap();
-        assert!(!staged.exists(), "what a transfer staged, kept");
         let reopened = g.shard(4).reopened().unwrap();
         assert_eq!(reopened.cut, Some(cut));
         let after = write_all(&g, p, "after", 5).await;
@@ -1094,8 +1199,8 @@ fn incompressible(pk: &str, len: usize, seed: u64) -> thoth_format::RecordBody {
 
 /// A Data Replica holding a Shard of 100 MB, stopped while 100 small writes commit and its group
 /// purges past it, installs a Shard snapshot over its state: the bytes of the files its Node holds
-/// (`files_under`: its Shard's directories, every Replica generation's, its Replication WAL and
-/// what a transfer staged, not its Engine's database) before the transfer, at a power cut inside
+/// (`files_under`: its Shard's directories, every Replica generation's, and its Replication WAL,
+/// not its Engine's database) before the transfer, at a power cut inside
 /// the import once its files are synced, at their most during the install that follows, once it
 /// is answered, and once the generation switched from is gone: `cargo test --release -p
 /// thoth-replication --test snapshot -- --ignored --nocapture measure`.
@@ -1151,7 +1256,7 @@ fn measure_the_disk_an_install_over_a_data_replica_s_state_holds() {
         println!(
             "an install over a Data Replica's state, its Node's files: {:.0} MB before (generation \
              0, 100 MB written, and its Replication WAL); {:.0} MB at a power cut inside the \
-             import, its files synced (generation 0, the transfer staged, generation 1 imported); \
+             import, its files synced (generation 0, generation 1 imported); \
              {:.0} MB reopened (generation 0 alone); {:.0} MB at most during the install that \
              followed; {:.0} MB once answered; {:.0} MB settled (generation 1 alone)",
             mb(before),
@@ -1166,7 +1271,7 @@ fn measure_the_disk_an_install_over_a_data_replica_s_state_holds() {
 
 /// A Shard of at least 1 GB, every Replica's Replication WAL purged, sends a Search-only Replica
 /// a Shard snapshot while one client writes on, one write at a time: the capture, the transfer
-/// (read on the sender, checked and staged on the receiver) and the installation timed apart,
+/// (read on the sender, checked and imported on the receiver) and the installation timed apart,
 /// with their bytes, and the writes' acknowledgement latency before and during, on disks that
 /// sync: `cargo test --release -p thoth-replication --test snapshot -- --ignored --nocapture
 /// measure`.
@@ -1257,7 +1362,7 @@ fn measure_a_shard_snapshot_of_a_gigabyte() {
         );
         println!(
             "transfer: {:.0} MB of records in {:.2} s, {:.0} MB/s (read on the sender, checked \
-             and staged on the receiver)",
+             and imported on the receiver)",
             mb(t.bytes),
             t.transfer.as_secs_f64(),
             rate(t.bytes, t.transfer)

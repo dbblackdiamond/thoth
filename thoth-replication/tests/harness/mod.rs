@@ -29,7 +29,7 @@ use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
 use thoth_replication::group::{
     self, Budget, NodeId, Options, Published, Raft, Replica, Types, WriteError, Written,
 };
-use thoth_replication::snapshot::{Placement, ShardSnapshot};
+use thoth_replication::snapshot::{Placement, Receiver, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
 
 /// The Shard of group `group`: groups sharing an Engine hold Shards of their own.
@@ -315,12 +315,12 @@ pub enum Link {
 }
 
 /// Where a test cuts the power of a Data Replica installing a Shard snapshot over its state:
-/// while the transfer is staged; at each step of its import into a new Replica generation, which
+/// while the transfer comes; at each step of its import into a new Replica generation, which
 /// persists it; at each step of the selection record's write, which selects it; once the Replica
 /// serves it and its Node put its handles over it, which publishes it; and inside the removal of
 /// the generation switched from, its keyspaces gone and its files left (RS7).
 pub const INSTALL_STEPS: [&str; 10] = [
-    "staging",
+    "transfer",
     "import.marked",
     "import.directory_loaded",
     "import.files_synced",
@@ -353,10 +353,10 @@ pub enum Transfer {
 }
 
 /// A Shard snapshot sent whole: the bytes of its records; its capture on the sender, the one the
-/// transfer sent; the time from its first record read to its last staged on the receiver, and
-/// imported there; and its installation there, until the receiver answered. And the bytes of the
+/// transfer sent; the time from its first record read to its last imported on the receiver, and
+/// opened there; and its installation there, until the receiver answered. And the bytes of the
 /// files under the receiver's Node's directory ([`files_under`]) before the transfer, at their
-/// most (the import done, its staged file not yet removed) and once the install was answered.
+/// most after any record and once imported, and once the install was answered.
 #[derive(Debug, Clone, Copy)]
 pub struct Timed {
     pub bytes: u64,
@@ -392,9 +392,12 @@ pub fn bytes_under(dir: &Path) -> u64 {
 
 /// The bytes of the files under a Node's directory `root` but its Engine's database
 /// (`directories`), whose journal it sizes ahead: its Shard's directories, every Replica
-/// generation's, its Replication WAL and what a transfer staged.
+/// generation's, one being imported among them, and its Replication WAL.
 pub fn files_under(root: &Path) -> u64 {
-    bytes_under(root) - bytes_under(&root.join("directories"))
+    // Left out, not taken off the whole: the database writes meanwhile.
+    let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
+    let kept = entries.filter(|e| e.file_name() != "directories");
+    kept.map(|e| bytes_under(&e.path())).sum()
 }
 
 /// Every Replica of every group of a test, reached by group and id; the links between them,
@@ -412,6 +415,8 @@ pub struct Net {
     at_once: AtomicBool,
     /// What becomes of the next Shard snapshots sent, in order; then each is sent whole.
     transfers: Mutex<VecDeque<Transfer>>,
+    /// The receiving end of the transfer to each Replica, numbered ([`Receiving`]).
+    receiving: Mutex<HashMap<(u64, NodeId), (u64, Receiver)>>,
     /// Shard snapshots sent whole, and records sent.
     pub sent: AtomicU64,
     /// Shard snapshots openraft asked to send, whatever became of them.
@@ -449,6 +454,7 @@ impl Net {
             empty_appends: AtomicU64::new(0),
             at_once: AtomicBool::new(false),
             transfers: Mutex::default(),
+            receiving: Mutex::default(),
             sent: AtomicU64::new(0),
             tries: AtomicU64::new(0),
             records: AtomicU64::new(0),
@@ -494,8 +500,10 @@ impl Net {
         self.rafts.lock().unwrap().insert((group, id), target);
     }
 
+    /// Replica `id` of `group` stops: a transfer to it is given up.
     pub fn unregister(&self, group: u64, id: NodeId) {
         self.rafts.lock().unwrap().remove(&(group, id));
+        self.receiving.lock().unwrap().remove(&(group, id));
     }
 
     pub fn set(&self, from: NodeId, to: NodeId, link: Link) {
@@ -565,6 +573,47 @@ impl RaftNetworkFactory<Types> for Factory {
     }
 }
 
+/// A transfer's receiving end, kept with the Replica it is for ([`Net::receiving`]), as a Node
+/// keeps it: gone once that Replica stops, or once its sender gives the transfer up.
+struct Receiving {
+    net: Arc<Net>,
+    to: (u64, NodeId),
+    transfer: u64,
+}
+
+impl Receiving {
+    /// To Replica `replica`, `to`, in place of any transfer to it before.
+    fn begin(net: &Arc<Net>, to: (u64, NodeId), replica: &Replica) -> Self {
+        let transfer = net.tries.load(Ordering::SeqCst);
+        let receiver = (transfer, replica.receive_snapshot());
+        drop(net.receiving.lock().unwrap().insert(to, receiver));
+        let net = Arc::clone(net);
+        Self { net, to, transfer }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Receiver) -> std::io::Result<T>) -> std::io::Result<T> {
+        match self.net.receiving.lock().unwrap().get_mut(&self.to) {
+            Some((transfer, r)) if *transfer == self.transfer => f(r),
+            _ => Err(std::io::Error::other("the receiving Replica stopped")),
+        }
+    }
+
+    fn end(&self) -> std::io::Result<Receiver> {
+        self.with(|_| Ok(()))?;
+        let ended = self.net.receiving.lock().unwrap().remove(&self.to);
+        Ok(ended.expect("still there").1)
+    }
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        let mut receiving = self.net.receiving.lock().unwrap_or_else(|p| p.into_inner());
+        if (receiving.get(&self.to)).is_some_and(|(transfer, _)| *transfer == self.transfer) {
+            receiving.remove(&self.to);
+        }
+    }
+}
+
 fn unreachable(e: impl std::fmt::Display) -> Unreachable<Types> {
     Unreachable::from_string(e.to_string())
 }
@@ -622,7 +671,7 @@ impl Conn {
     }
 
     /// Sends `snapshot` record by record to the Replica at the other end, which checks and
-    /// stages each ([`Replica::receive_snapshot`]), as [`Net::plan_transfers`] says, then
+    /// imports each ([`Replica::receive_snapshot`]), as [`Net::plan_transfers`] says, then
     /// installs it there and answers. A transfer refused or cut short is unreachable: openraft
     /// sends it again.
     async fn send_snapshot(
@@ -645,9 +694,10 @@ impl Conn {
             .replica
             .upgrade()
             .ok_or_else(|| unreachable("not running"))?;
-        let mut receiver = replica.receive_snapshot().map_err(unreachable)?;
+        let receiving = Receiving::begin(&self.net, (self.group, self.to), &replica);
         drop(replica);
         let before = files_under(&target.root);
+        let mut peak = before;
         let capture = snapshot.snapshot.capture_time().expect("captured here");
         let records = snapshot.snapshot.records().map_err(unreachable)?;
         for (i, record) in records.enumerate() {
@@ -664,18 +714,21 @@ impl Conn {
                 }
                 _ => {}
             }
-            receiver.receive(&record).map_err(unreachable)?;
+            receiving
+                .with(|r| r.receive(&record))
+                .map_err(unreachable)?;
+            peak = peak.max(files_under(&target.root));
             bytes += record.len() as u64;
             self.net.records.fetch_add(1, Ordering::SeqCst);
             // Other tasks go on meanwhile: writes, heartbeats.
             tokio::task::yield_now().await;
         }
-        let staged = files_under(&target.root).saturating_sub(before);
+        let receiver = receiving.end().map_err(unreachable)?;
         let (meta, data) = receiver.finish().await.map_err(unreachable)?;
-        let peak = files_under(&target.root) + staged;
+        let peak = peak.max(files_under(&target.root));
         let transfer = started.elapsed();
         let captured = snapshot.snapshot.checkpoint().expect("captured");
-        // A Replica started again meanwhile lost the connection, and what it staged with it.
+        // A Replica started again meanwhile lost the connection, and what it imported with it.
         let now = self.target()?;
         if now.start != target.start {
             return Err(unreachable("the receiving Replica started again"));
@@ -853,7 +906,6 @@ impl Member {
             root: self.root.join("shard"),
             identity,
             clock,
-            staging: self.root.join("snapshot.staged"),
             record: self.root.join("replicas").join("shard"),
         }
     }

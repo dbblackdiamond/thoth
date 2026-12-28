@@ -17,7 +17,7 @@ use crate::catalog::join::Joining;
 use crate::catalog::*;
 use crate::coordinator::ApiError;
 use crate::file_copy::{Chunk, FileRequest, Offered};
-use crate::groups::{GroupCall, GroupMessage, ProbeAnswer};
+use crate::groups::{GroupCall, GroupMessage, Imported, ProbeAnswer};
 use crate::raft::{
     self, Applied, Join, JoinAnswer, Log, Message, NodeId, Promised, Seated, Types, Unseat,
 };
@@ -913,7 +913,7 @@ fn group_messages() -> Vec<GroupCall> {
             ready: Some((node(2), ready())),
         },
         // Whether a Data Replica takes the role as its Primary Replica's Node stops
-        // (thoth-ng-5eyq.26.14), answered as `chunk` is.
+        // (thoth-ng-5eyq.26.14), answered with `takes_role`.
         GroupMessage::TakesRole,
     ];
     let call = |message| GroupCall::ShardGroup {
@@ -930,8 +930,11 @@ struct GroupAnswers {
     append: Vec<Result<StreamAppendResult<GroupTypes>, String>>,
     vote: Result<VoteResponse<GroupTypes>, String>,
     transfer_leader: Vec<Result<TransferLeaderResponse<GroupTypes>, String>>,
-    chunk: Result<(), String>,
-    end: Result<SnapshotResponse<GroupTypes>, String>,
+    /// Taken, refused by the receiving Replica's import, and not taken there.
+    chunk: Vec<Result<Imported<()>, String>>,
+    /// Installed, and refused by the import.
+    end: Vec<Result<Imported<SnapshotResponse<GroupTypes>>, String>>,
+    takes_role: Result<(), String>,
     membership: Result<Vec<NodeId>, String>,
     probe: Vec<Result<ProbeAnswer, String>>,
 }
@@ -958,8 +961,16 @@ fn group_answers() -> GroupAnswers {
                 actual: None,
             })),
         ],
-        chunk: Err("chunk 3 is not the next of transfer 77".into()),
-        end: Ok(SnapshotResponse::new(vote)),
+        chunk: vec![
+            Ok(Ok(())),
+            Ok(Err("chunk 3: a record fails its checksum".into())),
+            Err("transfer 77, not begun here".into()),
+        ],
+        end: vec![
+            Ok(Ok(SnapshotResponse::new(vote))),
+            Ok(Err("its import: no room".into())),
+        ],
+        takes_role: Err("Node 2 is leaving: it takes no hand-over".into()),
         membership: Ok(vec![id(1), id(2), id(3), search_only(1).as_u128()]),
         probe: vec![
             Ok(ProbeAnswer::Confirmed {

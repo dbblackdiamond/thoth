@@ -1442,7 +1442,7 @@ impl Sim {
             _ => Some(self.pick(&INSTALL_STEPS)),
         };
         let held = match step {
-            Some("staging") => self.draw(3) as usize,
+            Some("transfer") => self.draw(3) as usize,
             _ => 0,
         };
         self.log(format!(
@@ -1468,7 +1468,7 @@ impl Sim {
             self.group.net.clear_transfers();
             return self.log("install over state: no transfer begun within 30 s".to_owned());
         }
-        if step != "staging" {
+        if step != "transfer" {
             let power = Arc::clone(self.group.members[&behind].power.as_ref().unwrap());
             power.arm_crash_point(step);
             self.group.net.release();

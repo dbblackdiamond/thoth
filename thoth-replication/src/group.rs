@@ -267,7 +267,8 @@ pub struct Options {
 /// its own live handles (a Server's `ShardHost`), made at the transport before the generation is
 /// selected, so handles that cannot be made refuse the transfer, the generation served kept; and
 /// the [`Publish`] that puts them in place once the generation is selected, so none reads the
-/// generation switched from but a request that held it already (RS7). On a blocking thread.
+/// generation switched from but a request that held it already (RS7). On the import's thread, off
+/// any runtime.
 pub type Published = Arc<dyn Fn(&Arc<Shard>) -> io::Result<Publish> + Send + Sync>;
 
 /// Puts a Node's handles over a Replica generation in place of those over the generation
@@ -600,17 +601,15 @@ impl Replica {
         let placement = Arc::new(placement);
         let slot = Slot::default();
         let (keep, p) = (config.max_in_snapshot_log_to_keep, Arc::clone(&placement));
-        // What a transfer staged is not taken again; the selection record written if this is
-        // the Replica's first start here; every generation not selected removed; and without a
-        // Shard given, the one the selected generation's directory holds, if an import finished
-        // there: all off the runtime.
+        // The selection record written if this is the Replica's first start here; every
+        // generation not selected removed; and without a Shard given, the one the selected
+        // generation's directory holds, if an import finished there: all off the runtime.
         let given = shard.as_ref().map(|s| s.generation());
         let lock = placement.lock();
         let l = Arc::clone(&lock);
         let opened = on_disk(blocking, move || {
             let mut opens = snapshot::hold(&l);
             *opens += 1;
-            p.clear_staging()?;
             let selected = match p.selected()? {
                 Some(selected) => selected,
                 None => {
@@ -694,14 +693,12 @@ impl Replica {
         })
     }
 
-    /// Takes a Shard snapshot sent to this Replica, record by record, staged at its placement,
-    /// then imported into a new Replica generation once whole ([`snapshot::Receiver::finish`]),
-    /// for its Raft's `install_full_snapshot`, which selects it: over the Shard it holds, if
-    /// any (RS7). Refused once whole if this Replica started again meanwhile.
-    pub fn receive_snapshot(&self) -> io::Result<snapshot::Receiver> {
-        let placement = &self.target.placement;
-        let receiver = snapshot::Receiver::create(Arc::clone(&placement.fs), &placement.staged())?;
-        Ok(receiver.into_replica(&self.target))
+    /// Takes a Shard snapshot sent to this Replica, record by record, each imported as it comes
+    /// into a new Replica generation, opened once whole ([`snapshot::Receiver::finish`]), for its
+    /// Raft's `install_full_snapshot`, which selects it: over the Shard it holds, if any (RS7).
+    /// Refused if this Replica stops meanwhile.
+    pub fn receive_snapshot(&self) -> snapshot::Receiver {
+        snapshot::Receiver::of(&self.target)
     }
 
     /// Steps this Replica down once it has led for `after` ([`QUORUM_LOST_AFTER`]) without an
