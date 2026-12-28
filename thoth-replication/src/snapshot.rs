@@ -1684,6 +1684,9 @@ mod tests {
             replica: ReplicaState::default(),
             replicated: true,
             replication: Some(checkpoint.encode()),
+            sums: [&[0xaa; 16][..], &[0xbb; 8]]
+                .map(|f| Some((f.len() as u64, crc32c::crc32c(f))))
+                .into(),
         };
         let meta = SnapshotMetaOf::<Types> {
             last_log_id: Some(log_id(2, 9)),

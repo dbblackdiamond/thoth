@@ -741,6 +741,7 @@ impl Compactor {
         self.shared.publish(ManifestDelta {
             remove_packs: report.inputs.clone(),
             add_packs: outputs.iter().map(|b| b.info.clone()).collect(),
+            sums: outputs.iter().flat_map(|b| b.sums.clone()).collect(),
             ..Default::default()
         })?;
         // After the view swap: no get can resolve to an input again (it reads under the view
@@ -967,6 +968,7 @@ impl Compactor {
         shared.publish(ManifestDelta {
             remove_projections: chunks.clone(),
             add_projections: vec![added.clone()],
+            sums: staging.sums(),
             ..Default::default()
         })?;
         drop(staging);

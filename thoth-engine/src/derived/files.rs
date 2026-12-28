@@ -1,7 +1,7 @@
 //! Reading derived files back, and staging new ones: write `.tmp`, sync, rename into place,
 //! sync the directories, then publish.
 use super::DerivedError;
-use crate::fs::{Fs, FsError, FsFile};
+use crate::fs::{summed, FileSum, Fs, FsError, FsFile, Sum};
 use crate::log::read::ProjectionIndex;
 use crate::log::Shared;
 use crate::manifest::{rowset_path, ManifestStore, ProjectionChunk, RowsetInfo, Staged};
@@ -342,7 +342,8 @@ pub(crate) struct Staging {
     fs: Arc<dyn Fs>,
     root: PathBuf,
     store: Arc<ManifestStore>,
-    files: Vec<String>,
+    /// Each with what it sums to as it is written.
+    files: Vec<(String, Sum)>,
     guards: Vec<Staged>,
     committed: bool,
 }
@@ -368,14 +369,22 @@ impl Staging {
     /// Creates `rel`'s staging file; the caller writes and syncs it.
     pub fn create(&mut self, rel: &str) -> Result<Box<dyn FsFile>, DerivedError> {
         self.guards.push(self.store.stage_files(&[rel.to_owned()]));
-        self.files.push(rel.to_owned());
+        let sum = Sum::default();
+        self.files.push((rel.to_owned(), sum.clone()));
         let path = tmp(&self.root.join(rel));
         // A failed build whose cleanup did not finish may have left it; it was never committed.
         match self.fs.remove(&path) {
             Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
             other => other?,
         }
-        Ok(self.fs.create(&path)?)
+        Ok(summed(self.fs.create(&path)?, sum))
+    }
+
+    /// The length and CRC32C of each file staged, written whole, by its path: for the delta that
+    /// publishes them.
+    pub fn sums(&self) -> Vec<(String, FileSum)> {
+        let sums = self.files.iter().map(|(rel, sum)| (rel.clone(), sum.get()));
+        sums.collect()
     }
 
     pub fn write_all(&mut self, rel: &str, bytes: &[u8]) -> Result<(), DerivedError> {
@@ -390,7 +399,7 @@ impl Staging {
     pub fn commit(&mut self) -> Result<(), DerivedError> {
         let fs = &*self.fs;
         let mut dirs = BTreeSet::new();
-        for rel in &self.files {
+        for (rel, _) in &self.files {
             let path = self.root.join(rel);
             fs.rename(&tmp(&path), &path)?;
             dirs.insert(
@@ -415,7 +424,7 @@ impl Drop for Staging {
             return;
         }
         // Best effort: whatever stays behind is removed when the next Deriver starts.
-        for rel in &self.files {
+        for (rel, _) in &self.files {
             match self.fs.remove(&tmp(&self.root.join(rel))) {
                 Ok(()) | Err(FsError::Crashed) => {}
                 Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}

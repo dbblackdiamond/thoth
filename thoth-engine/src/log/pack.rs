@@ -8,7 +8,8 @@ use super::compaction::PoolHold;
 use super::frames::{FrameReader, ReadError};
 use super::{LogError, ShardIdentity};
 use crate::config::{BlockCodec, PackConfig};
-use crate::fs::{Fs, FsFile};
+use crate::fs::{summed, FileSum, Fs, FsFile, Sum};
+use crate::manifest::pack_files;
 use std::path::{Path, PathBuf};
 use thoth_format::limits::{
     BLOCK_TARGET_MAX_BYTES, FRAME_HEADER_BYTES, FRAME_HEAD_BYTES, MAX_FRAME_BYTES,
@@ -705,8 +706,16 @@ impl FrameKind {
 /// A Pack written and synced, its `.dir` staged and synced.
 pub(crate) struct Built {
     pub info: PackInfo,
+    /// The length and CRC32C of its log and of its `.dir`, by path ([`pack_files`]).
+    pub sums: [(String, FileSum); 2],
     /// Most bytes the writer and its reader held at once.
     pub peak: usize,
+}
+
+/// [`Built::sums`] of Pack `pack_id`, whose log sums to `log` and `.dir` to `dir`.
+fn sums(pack_id: u64, log: FileSum, dir: FileSum) -> [(String, FileSum); 2] {
+    let [log_path, dir_path] = pack_files(pack_id);
+    [(log_path, log), (dir_path, dir)]
 }
 
 /// A footer before its first frame: the Pack covers nothing yet.
@@ -743,19 +752,21 @@ fn count(footer: &mut SealFooter, seq: u64, kind: FrameKind) -> u64 {
 }
 
 /// Creates the staged `.dir` of the Pack `header` names, holding its file header: its frame
-/// tables, then [`finish_dir`]'s index, follow.
+/// tables, then [`finish_dir`]'s index, follow. With what it sums to as it is written.
 fn create_dir(
     fs: &dyn Fs,
     segments: &Path,
     header: &FileHeader,
-) -> Result<Box<dyn FsFile>, LogError> {
+) -> Result<(Box<dyn FsFile>, Sum), LogError> {
     let header = FileHeader {
         block_codec: 0,
         ..*header
     };
-    let mut out = fs.create(&staged(&dir_path(segments, header.pack_id)))?;
+    let sum = Sum::default();
+    let out = fs.create(&staged(&dir_path(segments, header.pack_id)))?;
+    let mut out = summed(out, sum.clone());
     out.append(&header.encode(FileKind::BlockDirectory))?;
-    Ok(out)
+    Ok((out, sum))
 }
 
 /// Appends the index of `entries` to a staged `.dir` and syncs it (crash point `point`).
@@ -803,6 +814,8 @@ pub(crate) struct PackBuilder<'a> {
     config: &'a PackConfig,
     header: FileHeader,
     out: Box<dyn FsFile>,
+    /// What `out` sums to as it is written.
+    sum: Sum,
     path: PathBuf,
     block: Vec<u8>,
     block_first_put: u64,
@@ -827,12 +840,14 @@ impl<'a> PackBuilder<'a> {
             ..*header
         };
         let path = pack_path(segments, header.pack_id);
-        let mut out = fs.create(&staged(&path))?;
+        let sum = Sum::default();
+        let mut out = summed(fs.create(&staged(&path))?, sum.clone());
         out.append(&header.encode(FileKind::Pack))?;
         Ok(Self {
             config,
             header,
             out,
+            sum,
             path,
             // Fixed size: a block never grows past the target max, so this never reallocates and
             // `working_bytes` bounds it.
@@ -981,6 +996,7 @@ impl<'a> PackBuilder<'a> {
         finish_dir(fs, self.table.dir, &self.entries, points[1])?;
         Ok(Built {
             info: info(&self.header, &footer, bytes),
+            sums: sums(self.header.pack_id, self.sum.get(), self.table.sum.get()),
             peak: self.peak,
         })
     }
@@ -1058,6 +1074,8 @@ impl FrameBlocks {
 /// writer holds one block's slots.
 struct Table {
     dir: Box<dyn FsFile>,
+    /// What `dir` sums to as it is written.
+    sum: Sum,
     slots: Vec<FrameSlot>,
     /// Until one of the block's Puts overflows a slot's fields, which leaves the block without
     /// a table (read whole).
@@ -1065,9 +1083,10 @@ struct Table {
 }
 
 impl Table {
-    fn new(dir: Box<dyn FsFile>) -> Self {
+    fn new((dir, sum): (Box<dyn FsFile>, Sum)) -> Self {
         Self {
             dir,
+            sum,
             slots: Vec::new(),
             fits: true,
         }
@@ -1177,7 +1196,7 @@ pub(crate) fn seal(
         };
         blocks.add(frame.offset, frame.len, frame.seq, kind)?;
     }
-    let peak = reader.peak_bytes();
+    let (peak, frames_crc) = (reader.peak_bytes(), reader.crc());
     pool.set_seal(0);
     blocks.close()?;
     let footer = blocks.footer;
@@ -1186,6 +1205,12 @@ pub(crate) fn seal(
     }
     log.append(&footer.encode())?;
     log.sync_data()?;
+    // Its frames were summed as the blocks were cut over them: only its header is read for it.
+    let mut head = [0u8; FileHeader::LEN];
+    log.read_at(0, &mut head)?;
+    let frames = committed_len as usize - head.len();
+    let crc = crc32c::crc32c_combine(crc32c::crc32c(&head), frames_crc, frames);
+    let crc = crc32c::crc32c_append(crc, &footer.encode());
     fs.crash_point("seal.pack_synced")?;
     finish_dir(fs, blocks.table.dir, &blocks.entries, "seal.dir_synced")?;
     install(fs, segments, header.pack_id, "dir")?;
@@ -1201,6 +1226,7 @@ pub(crate) fn seal(
     fs.crash_point("seal.segments_synced")?;
     Ok(Built {
         info: info(header, &footer, log.len()),
+        sums: sums(header.pack_id, (log.len(), crc), blocks.table.sum.get()),
         peak,
     })
 }

@@ -730,6 +730,34 @@ fn a_crash_before_the_canonical_sync_loses_the_batch_and_the_entry_is_applied_ag
     assert_eq!(s.applied().unwrap().entry, Some(entry(2)));
 }
 
+/// A power cut between a Pack sealed and its publish: the reopened Shard adopts the Pack, its
+/// manifest recording no length and CRC32C of its files, as nothing reads them back for that; the
+/// next Pack's are recorded (RS6).
+#[test]
+fn a_pack_adopted_as_the_shard_opens_is_named_without_its_sums_and_the_next_with_them() {
+    let mut r = Replica::new(1_000);
+    let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+    r.shard = None;
+    r.shard = Some(open_replicated(&r.h, fault.clone()).unwrap());
+    apply(r.shard(), &committed(r.shard(), 1, 10_000, 1, 0)).unwrap();
+    fault.arm_crash_point("seal.segments_synced");
+    r.h.clock.advance(r.h.config.log.seal_age);
+    eventually("the seal cut", || fault.crashed());
+    r.shard = None;
+    r.shard = Some(open_replicated(&r.h, fault.recover()).unwrap());
+    let sums = |r: &Replica| r.shard().pin().manifest().sums.clone();
+    assert_eq!(r.shard().packs().len(), 1, "the Pack adopted");
+    assert_eq!(sums(&r), [None, None]);
+    apply(r.shard(), &committed(r.shard(), 2, 11_000, 2, 1)).unwrap();
+    common::derived::seal_now(&r.h, r.shard());
+    let sums = sums(&r);
+    assert_eq!(sums[..2], [None, None]);
+    assert!(
+        sums.len() == 4 && sums[2..].iter().all(Option::is_some),
+        "{sums:?}"
+    );
+}
+
 /// A Shard with a Replication group says so in its manifest: it opens only with one, so no
 /// Batch reaches it outside its group whoever opens it; and a Shard that holds Batches written
 /// without a group is not given one.

@@ -3845,3 +3845,113 @@ fn exact_scan_bench() {
          ns a call"
     );
 }
+
+/// Applies `mutations` to a Shard with a Replication group, as its group's next committed entry.
+fn apply(shard: &Shard, index: &mut u64, mutations: Vec<RecordBody>) {
+    *index += 1;
+    let (at, retention) = (1_000, 3_600_000);
+    let batch = shard.prepare_replicated(format!("op-{index}").into(), mutations, at, retention);
+    let committed = thoth_engine::log::CommittedBatch {
+        entry: thoth_format::EntryId {
+            primary_term: 1,
+            index: *index,
+        },
+        proposed_at_ms: at,
+        op_id_retention_ms: retention,
+        batch: batch.unwrap().0,
+    };
+    block_on(shard.apply_committed(committed)).unwrap();
+}
+
+/// Checks that each file `shard`'s manifest names is recorded in it at the length and CRC32C of
+/// its bytes on disk; adds the files to `seen`.
+fn check_sums(h: &Harness, shard: &Shard, seen: &mut std::collections::BTreeSet<String>) {
+    let pin = shard.pin();
+    for (rel, sum) in pin.manifest().file_sums() {
+        let bytes = std::fs::read(h.root.join(&rel)).unwrap();
+        let want = (bytes.len() as u64, crc32c::crc32c(&bytes));
+        assert_eq!(sum, Some(want), "{rel}");
+        seen.insert(rel);
+    }
+}
+
+/// The manifest of a Shard with a Replication group records the length and CRC32C of every file
+/// it names, whatever wrote it (INVARIANTS.md RS6): a Pack sealed in place, a frame longer than
+/// its largest block in it, and one compacted; Projections built and compacted; Rowsets and
+/// vector lists built, merged and rebuilt for a later Codebook; Codebooks; visibility runs,
+/// consolidated too. A reopen keeps them. A Shard without a group records none, so its manifest
+/// is written as before.
+#[test]
+fn a_replicated_shard_s_manifest_records_the_length_and_crc_of_every_file_it_names() {
+    use thoth_engine::log::{CompactionOutcome, Engine};
+    use thoth_engine::visibility::{VisibilityStep, VisibilityWorker};
+    let mut config = vector_config(2, 4, 4);
+    config.visibility.consolidate_at_runs = 2;
+    let h = harness_with(config);
+    let open = || {
+        let directories = h.root.join("derived").join("directories");
+        let engine = Engine::open(&directories, h.config.clone()).unwrap();
+        let fs: Arc<dyn Fs> = Arc::new(RealFs);
+        (engine.open_replicated_shard(fs, &h.root, IDENTITY, h.clock.clone())).unwrap()
+    };
+    let shard = open();
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut entry, mut rng) = (0, Rng(7));
+    let index = VectorIndex::open(&shard, vdef(DEF, VEC), &h.config).unwrap();
+    let mut d = deriver(&h, &shard, &index);
+    let mut worker = VisibilityWorker::new(&shard, None, h.config.clone()).unwrap();
+    let (mut steps, mut consolidated, mut compacted) = (Vec::new(), 0, [0; 2]);
+    for round in 0..6 {
+        // Each round puts most of the last one's documents again.
+        for (i, batch) in clustered(&mut rng, 100, 4, 0.05).chunks(25).enumerate() {
+            let pk = |j| format!("pk-{}", round * 3 + i * 25 + j);
+            let docs = batch.iter().enumerate().map(|(j, v)| doc(&pk(j), v));
+            apply(&shard, &mut entry, docs.collect());
+        }
+        // Past the largest block, so the seal reads it in pieces.
+        let large = vec![round as u8; 600 * 1024];
+        apply(&shard, &mut entry, vec![put("pk-large", &large)]);
+        seal_now(&h, &shard);
+        check_sums(&h, &shard, &mut seen);
+        steps.extend(until_idle(&mut d));
+        check_sums(&h, &shard, &mut seen);
+        if round == 0 {
+            train_and_install(&h, &shard, &index);
+            check_sums(&h, &shard, &mut seen);
+            steps.extend(until_idle(&mut d));
+        }
+        shard.flush_pk_directory().unwrap();
+        loop {
+            match worker.step(&shard).unwrap() {
+                VisibilityStep::Idle => break,
+                step => consolidated += usize::from(step == VisibilityStep::Consolidated),
+            }
+            check_sums(&h, &shard, &mut seen);
+        }
+        while let CompactionOutcome::Compacted(_) = shard.compact().unwrap() {
+            compacted[0] += 1;
+            check_sums(&h, &shard, &mut seen);
+        }
+        compacted[1] += compact_projections(&shard).len();
+        check_sums(&h, &shard, &mut seen);
+    }
+    let did = |what: fn(&Step) -> bool| steps.iter().any(what);
+    assert!(did(|s| matches!(s, Step::Merged { .. })), "{steps:?}");
+    assert!(did(|s| matches!(s, Step::Refreshed { .. })), "{steps:?}");
+    assert!(consolidated > 0, "no visibility run consolidated");
+    assert!(compacted.iter().all(|n| *n > 0), "{compacted:?} compacted");
+    for kind in [".pack", ".dir", ".col", ".map", ".lists", ".cbk", ".tsr"] {
+        assert!(seen.iter().any(|f| f.ends_with(kind)), "{kind}: {seen:?}");
+    }
+    let kept = shard.pin().manifest().sums.clone();
+    drop((d, worker, index, shard));
+    let shard = open();
+    assert_eq!(shard.pin().manifest().sums, kept);
+    check_sums(&h, &shard, &mut seen);
+
+    let alone = harness_with(vector_config(2, 4, 4));
+    let shard = alone.open_real();
+    ingest(&alone, &shard, &[("pk".into(), vec![1.0; DIMS])]);
+    let pin = shard.pin();
+    assert!(!pin.manifest().packs.is_empty() && pin.manifest().sums.is_empty());
+}

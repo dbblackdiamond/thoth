@@ -1138,8 +1138,38 @@ fn checkpoint_0_0_4() -> ReplicationCheckpoint {
     }
 }
 
+/// Every file [`manifest_0_0_4`] names, one of each kind at least, in the order that is part of
+/// its encoding (`Manifest::files`), each with its length and CRC32C there; a Pack's block
+/// directory without, as of a Pack adopted at an open.
+const SUMS_0_0_4: [(&str, Option<(u64, u32)>); 11] = [
+    ("docs/segments/doc-000003.pack", Some((65_536, 0x0102_0304))),
+    ("docs/segments/doc-000003.dir", None),
+    (
+        "derived/projections/f00000-00000000000000000001-00000000000000000040-g000001.col",
+        Some((300, 0x1112_1314)),
+    ),
+    (
+        "derived/projections/f00001-00000000000000000001-00000000000000000040-g000001.col",
+        Some((301, 0x2122_2324)),
+    ),
+    (
+        "derived/rowsets/rowset-000005.map",
+        Some((302, 0x3132_3334)),
+    ),
+    (
+        "indexes/s000006-d000021-ivf-v000002.lists",
+        Some((1 << 33, 0x4142_4344)),
+    ),
+    ("indexes/cb-d000021-v000002.cbk", Some((303, 0x5152_5354))),
+    ("visibility/run-000001.tsr", Some((304, 0x6162_6364))),
+    ("visibility/run-000002.tsr", Some((305, 0x7172_7374))),
+    ("visibility/run-000003.tsr", Some((306, 0x8182_8384))),
+    ("visibility/run-000004.tsr", Some((307, 0))),
+];
+
 /// [`manifest`] of a Shard with a Replication group, as a Replica publishes it: marked so, with
-/// its Replication checkpoint, a Shard snapshot's retention pin held.
+/// its Replication checkpoint, a Shard snapshot's retention pin held, its Codebook not lost, and
+/// its files' lengths and CRC32Cs ([`SUMS_0_0_4`]).
 fn manifest_0_0_4() -> Manifest {
     let identity = group_shard();
     let mut m = manifest();
@@ -1156,6 +1186,8 @@ fn manifest_0_0_4() -> Manifest {
     m.replica = ReplicaState::default();
     m.replicated = true;
     m.replication = Some(checkpoint_0_0_4().encode());
+    m.codebooks[0].lost = false;
+    m.sums = SUMS_0_0_4.map(|(_, sum)| sum).into();
     m
 }
 
@@ -1664,6 +1696,7 @@ fn manifest() -> Manifest {
         },
         replicated: false,
         replication: None,
+        sums: Vec::new(),
     }
 }
 
@@ -1978,7 +2011,8 @@ fn the_0_0_4_shard_ops_and_their_answers_still_decode() {
 
 /// A `MANIFEST` file of a Shard with a Replication group, as 0.0.4 writes it: it reads, its
 /// Replication checkpoint decodes under this build's rules, and the Membership in it as the
-/// Replication group reads it.
+/// Replication group reads it; and each length and CRC32C is its own file's, as the order of a
+/// manifest's files is part of its encoding.
 #[test]
 fn a_0_0_4_replicated_shard_s_manifest_file_still_reads_and_is_written_the_same() {
     let (dir, name) = (fixtures(FIXTURES_0_0_4), "MANIFEST-000007");
@@ -1995,6 +2029,8 @@ fn a_0_0_4_replicated_shard_s_manifest_file_still_reads_and_is_written_the_same(
     let encoded = checkpoint.and_then(|c| c.membership).unwrap().encoded;
     let membership: MembershipOf<GroupTypes> = ciborium::from_reader(&encoded[..]).unwrap();
     assert_eq!(membership, group_membership());
+    let sums: Vec<_> = read.file_sums().collect();
+    assert_eq!(sums, SUMS_0_0_4.map(|(f, sum)| (f.to_owned(), sum)));
 }
 
 #[test]

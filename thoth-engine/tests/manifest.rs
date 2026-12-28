@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 use thoth_engine::log::PackInfo;
-use thoth_engine::manifest::{ManifestDelta, ManifestError, ManifestStore, RetentionPin};
+use thoth_engine::manifest::{Manifest, ManifestDelta, ManifestError, ManifestStore, RetentionPin};
 
 struct Dir {
     _tmp: tempfile::TempDir,
@@ -68,6 +68,57 @@ fn seal(p: PackInfo) -> ManifestDelta {
         add_packs: vec![p],
         ..Default::default()
     }
+}
+
+/// The sums of the files of a Shard with a Replication group follow the files through publishes
+/// that add some and remove others, and a file no delta summed has none; a manifest whose sums
+/// are not one for each file it names is refused as it decodes, by name, never read as one that
+/// holds none.
+#[test]
+fn a_manifest_s_sums_follow_its_files_and_one_without_a_sum_for_each_file_is_refused() {
+    let d = dir();
+    let s = store(Arc::new(RealFs), &d.root);
+    s.publish(ManifestDelta {
+        replicated: true,
+        ..genesis()
+    })
+    .unwrap();
+    let path = |id: u64, ext| format!("docs/segments/doc-{id:06}.{ext}");
+    let sealed = |id, first, last| ManifestDelta {
+        sums: vec![(path(id, "dir"), (10 * id, 7)), (path(id, "pack"), (id, 9))],
+        ..seal(pack(id, first, last))
+    };
+    s.publish(sealed(1, 1, 10)).unwrap();
+    s.publish(seal(pack(2, 11, 20))).unwrap();
+    s.publish(sealed(3, 21, 30)).unwrap();
+    let merged = ManifestDelta {
+        remove_packs: vec![1],
+        ..sealed(4, 1, 10)
+    };
+    let merged = ManifestDelta {
+        active_pack_id: Some(5),
+        committed_seq: None,
+        ..merged
+    };
+    let m = s.publish(merged).unwrap();
+    let sums: Vec<_> = m.file_sums().collect();
+    let want = [
+        (path(4, "pack"), Some((4, 9))),
+        (path(4, "dir"), Some((40, 7))),
+        (path(2, "pack"), None),
+        (path(2, "dir"), None),
+        (path(3, "pack"), Some((3, 9))),
+        (path(3, "dir"), Some((30, 7))),
+    ];
+    assert_eq!(sums, want);
+    assert_eq!(Manifest::decode(&m.encode()).as_ref(), Ok(&*m));
+    let mut short = (*m).clone();
+    short.sums.pop();
+    let refused = Manifest::decode(&short.encode()).unwrap_err();
+    assert!(
+        refused.contains("the sums of 5 files, where it names 6"),
+        "{refused}"
+    );
 }
 
 #[test]

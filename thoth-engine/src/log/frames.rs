@@ -36,6 +36,8 @@ pub(crate) struct FrameReader<'a> {
     stream_over: usize,
     /// Most bytes the buffer has allocated at once.
     peak: usize,
+    /// The CRC32C of the bytes read so far ([`Self::crc`]).
+    crc: u32,
     /// Range CRCs over the bytes `next_valid_frame` searches, from its first candidate whose
     /// claim fits, so a search that meets none lays no checkpoints.
     pub(super) prefix: Option<PrefixCrcs>,
@@ -70,6 +72,7 @@ impl<'a> FrameReader<'a> {
             chunk,
             stream_over: over,
             peak: 0,
+            crc: 0,
             prefix: None,
             #[cfg(test)]
             moved: 0,
@@ -84,6 +87,12 @@ impl<'a> FrameReader<'a> {
     /// Most bytes the read buffer has allocated at once.
     pub fn peak_bytes(&self) -> usize {
         self.peak
+    }
+
+    /// The CRC32C of the reader's whole range, once [`Self::next_frame`] returned `None` at its
+    /// end: it reads each byte once, in order.
+    pub fn crc(&self) -> u32 {
+        self.crc
     }
 
     pub fn next_frame(&mut self) -> Result<Option<Frame>, ReadError> {
@@ -208,6 +217,7 @@ impl<'a> FrameReader<'a> {
                 return Err(e.into());
             }
             crc = crc32c::crc32c_append(crc, &self.buf[..n]);
+            self.crc = crc32c::crc32c_append(self.crc, &self.buf[..n]);
             at += n as u64;
         }
         self.buf.clear();
@@ -265,6 +275,7 @@ impl<'a> FrameReader<'a> {
         self.file
             .read_at(self.pos + have, &mut self.buf[have as usize..])
             .inspect_err(|_| self.buf.truncate(have as usize))?;
+        self.crc = crc32c::crc32c_append(self.crc, &self.buf[have as usize..]);
         Ok(true)
     }
 }

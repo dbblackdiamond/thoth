@@ -1638,6 +1638,7 @@ impl Deriver {
             projection_seq: coverage.into_iter().collect(),
             add_rowsets: vec![rowset],
             add_segments: vec![segment],
+            sums: staging.sums(),
             ..Default::default()
         })?;
         drop(staging);
@@ -1820,6 +1821,7 @@ impl Deriver {
                 doc_keys,
             }],
             add_segments: vec![info],
+            sums: staging.sums(),
             ..Default::default()
         })?;
         drop(staging);
@@ -1933,6 +1935,7 @@ impl Deriver {
         staging.commit()?;
         shared.publish(ManifestDelta {
             replace_indexes: vec![(s.segment_id, index)],
+            sums: staging.sums(),
             ..Default::default()
         })?;
         drop(staging);

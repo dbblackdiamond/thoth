@@ -9,7 +9,7 @@
 //! to the latest manifest (rebase), write and sync `MANIFEST-{id}`, sync the directory, stage and
 //! sync `CURRENT.tmp`, rename it over `CURRENT`, sync the directory. A crash anywhere leaves the
 //! old or the new manifest committed, never a torn one.
-use crate::fs::{Fs, FsError};
+use crate::fs::{FileSum, Fs, FsError};
 use crate::log::pack::parse_name;
 use crate::log::{PackInfo, ShardIdentity};
 use crate::schema::{Schema, SchemaChange};
@@ -468,6 +468,19 @@ pub struct Manifest {
     /// name ([`Self::replication_checkpoint`]), not the manifest. Absent without a group.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_bytes")]
     pub replication: Option<Vec<u8>>,
+    /// The length and CRC32C of each of [`Self::files`], in its order, of a Shard with a
+    /// Replication group, summed as each file was written: what a Replica sent a Shard snapshot
+    /// checks the files it receives against (INVARIANTS.md RS6). `None` for a file whose sum is
+    /// not known: a Pack adopted as the Shard opened, its seal's publish cut off, and a file
+    /// listed before manifests recorded them. Absent without a group, so such a Shard encodes its
+    /// manifest as before, and in a manifest written before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sums: Vec<Option<FileSum>>,
+}
+
+/// The paths of Pack `pack_id`'s log and block directory, relative to the Shard directory.
+pub fn pack_files(pack_id: u64) -> [String; 2] {
+    ["pack", "dir"].map(|ext| format!("docs/segments/doc-{pack_id:06}.{ext}"))
 }
 
 /// CBOR byte strings for `Option<Vec<u8>>`, which serde would write as an array of numbers.
@@ -534,6 +547,7 @@ impl Manifest {
             replica: ReplicaState::default(),
             replicated: false,
             replication: None,
+            sums: Vec::new(),
         }
     }
 
@@ -579,14 +593,24 @@ impl Manifest {
 
     /// Every file this manifest names, relative to the Shard directory: each Pack and its block
     /// directory, then [`Self::derived_files`]. Its own `MANIFEST-*` is not among them.
+    ///
+    /// Their order is part of the manifest's encoding: [`Self::sums`] gives each file's by its
+    /// place here alone. Changing it, or adding a kind of file anywhere but last, gives the files
+    /// of every manifest written before the sums of others.
     pub fn files(&self) -> impl Iterator<Item = String> + '_ {
-        let packs = self.packs.iter().flat_map(|p| {
-            ["pack", "dir"].map(|ext| format!("docs/segments/doc-{:06}.{ext}", p.pack_id))
-        });
+        let packs = self.packs.iter().flat_map(|p| pack_files(p.pack_id));
         packs.chain(self.derived_files())
     }
 
-    /// Every derived file this manifest references, relative to the Shard directory.
+    /// Each of [`Self::files`] with its length and CRC32C, if this manifest records them
+    /// ([`Self::sums`]).
+    pub fn file_sums(&self) -> impl Iterator<Item = (String, Option<FileSum>)> + '_ {
+        let sums = self.sums.iter().copied().chain(std::iter::repeat(None));
+        self.files().zip(sums)
+    }
+
+    /// Every derived file this manifest references, relative to the Shard directory, in an order
+    /// that is part of its encoding ([`Self::files`]).
     pub fn derived_files(&self) -> impl Iterator<Item = String> + '_ {
         let projections = self.projections.iter().flat_map(ProjectionChunk::files);
         let rowsets = self.rowsets.iter().map(RowsetInfo::path);
@@ -690,8 +714,17 @@ impl Manifest {
         if crc.to_le_bytes() != buf[12..16] {
             return Err("CRC mismatch".into());
         }
-        ciborium::de::from_reader_with_recursion_limit(&buf[HEADER_LEN..], CBOR_DEPTH)
-            .map_err(|e| format!("CBOR: {e}"))
+        let m: Self =
+            ciborium::de::from_reader_with_recursion_limit(&buf[HEADER_LEN..], CBOR_DEPTH)
+                .map_err(|e| format!("CBOR: {e}"))?;
+        let files = m.files().count();
+        if !m.sums.is_empty() && m.sums.len() != files {
+            return Err(format!(
+                "it holds the sums of {} files, where it names {files}",
+                m.sums.len()
+            ));
+        }
+        Ok(m)
     }
 }
 
@@ -767,6 +800,9 @@ pub struct ManifestDelta {
     /// not open, as tests do. An open Shard's publishes carry its live one instead, and a Shard
     /// snapshot's install the exporter's, in the Manifest it imports (RS6).
     pub replication: Option<Vec<u8>>,
+    /// The length and CRC32C of each file it adds, by its path: kept for a Shard with a
+    /// Replication group ([`Manifest::sums`]).
+    pub sums: Vec<(String, FileSum)>,
 }
 
 impl ManifestDelta {
@@ -882,6 +918,11 @@ impl ManifestDelta {
         }
         self.apply_derived(base, &mut m)?;
         m.retire_replaced();
+        if m.replicated {
+            let known = base.file_sums().filter_map(|(f, sum)| Some((f, sum?)));
+            let known: HashMap<_, _> = known.chain(self.sums.iter().cloned()).collect();
+            m.sums = m.files().map(|f| known.get(&f).copied()).collect();
+        }
         Ok(m)
     }
 

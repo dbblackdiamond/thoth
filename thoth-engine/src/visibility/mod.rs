@@ -1090,6 +1090,7 @@ impl VisibilityWorker {
         shared.publish(ManifestDelta {
             visibility: Some(v),
             visibility_seq: Some(through),
+            sums: staging.sums(),
             ..Default::default()
         })?;
         drop(staging);
@@ -1134,6 +1135,7 @@ impl VisibilityWorker {
         shared.cache_consolidated(&runs, &run, &inputs)?;
         let published = shared.publish(ManifestDelta {
             visibility: Some(v),
+            sums: staging.sums(),
             ..Default::default()
         });
         if published.is_err() {
@@ -1186,6 +1188,7 @@ impl VisibilityWorker {
         staging.commit()?;
         shared.publish(ManifestDelta {
             visibility: Some(v),
+            sums: staging.sums(),
             ..Default::default()
         })?;
         drop(staging);

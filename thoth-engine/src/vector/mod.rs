@@ -729,6 +729,7 @@ impl Definition {
         staging.commit()?;
         shared.publish(ManifestDelta {
             add_codebooks: vec![info],
+            sums: staging.sums(),
             ..Default::default()
         })?;
         drop(staging);

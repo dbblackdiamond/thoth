@@ -5,10 +5,13 @@ use std::path::Path;
 pub(crate) mod counting;
 mod fault;
 mod real;
+mod summed;
 
 pub use counting::{for_search, kind_of, CountingFs, KINDS, READS, READ_BYTES, WRITTEN_BYTES};
 pub use fault::FaultFs;
 pub use real::RealFs;
+pub use summed::FileSum;
+pub(crate) use summed::{summed, Sum};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
