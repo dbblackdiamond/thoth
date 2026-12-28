@@ -82,16 +82,24 @@ const REPORT_EVERY: Duration = Duration::from_millis(200);
 /// [`Coordinator::commit_by`]), so one queued behind others made here is answered 503 within its
 /// deadline, not 504 at it (thoth-ng-5eyq.26.13).
 const CHANGE_WAIT: Duration = Duration::from_secs(10);
-/// How long a planned stop's close waits at most for its replicated Shards, from its start
-/// ([`Coordinator::close`], thoth-ng-5eyq.68): their hand-overs (`groups::LEAVE_WITHIN` and a
-/// second at most, 11 s, thoth-ng-5eyq.75), then their Replicas' stops and their Shards'
-/// closes, each Shard's begun as soon as its own Replica let go of it and a close worker is
-/// free, in the 9 s left at least. The Shards of one copy and the Moves' pin publishes are not
-/// counted: they end whole, as before. 20 s by the owner's decision of 2026-12-25, where it was
-/// 10 s: with Kubernetes' 5 s `preStop` hook and the 30 s request deadline, 55 s of the default
-/// 60 s grace period. The runtime's end waits no later than this bound either
-/// ([`crate::Server::run`]).
+/// The least time left before its deadline for which a change a request makes is proposed
+/// ([`Coordinator::commit_by`]): a commit polled once at its deadline's edge could be made and
+/// answered 503 all the same, and a drop sent again after it then answers 404.
+const COMMIT_AT_LEAST: Duration = Duration::from_millis(100);
+/// How long a planned stop's close waits at most, from its start ([`Coordinator::close`],
+/// thoth-ng-5eyq.68): for its replicated Shards' hand-overs (`groups::LEAVE_WITHIN` and a second
+/// at most, 11 s, thoth-ng-5eyq.75), then their Replicas' stops and their Shards' closes, each
+/// Shard's begun as soon as its own Replica let go of it and a close worker is free, in the 9 s
+/// left at least; then for its Shards of one copy and its Moves' pin publishes, given
+/// [`LAST_AT_LEAST`] at least (thoth-ng-5eyq.26.13). 20 s by the owner's decision of 2026-12-25,
+/// where it was 10 s. The runtime's end waits no later than this bound either, given
+/// `END_AT_LEAST` at least ([`crate::Server::run`]): with Kubernetes' 5 s `preStop` hook and the
+/// 30 s request deadline, 5 + 30 + 20 + 1 + 2 = 58 s of the default 60 s grace period.
 pub const CLOSE_WITHIN: Duration = Duration::from_secs(20);
+/// The least time a planned stop's close gives its Shards of one copy and its Moves' pin
+/// publishes once its replicated Shards' part ended, at or past [`CLOSE_WITHIN`] too, so a close
+/// whose replicated part ran to its bound does not cut ones that would end at once.
+const LAST_AT_LEAST: Duration = Duration::from_secs(1);
 /// How many threads a planned stop stops its Replicas on, and closes its replicated Shards on,
 /// at most, each apart ([`on_workers`], [`close_workers`]; thoth-ng-5eyq.26.13): a thread for
 /// each, as before, could reach a pod's thread limit on a Node of many Shards, where a spawn
@@ -558,20 +566,29 @@ fn put_host(hosts: &Mutex<HashMap<Uuid, Arc<CollectionHost>>>, id: Uuid, mut hos
     });
 }
 
-/// Drops each host sent on the sender returned, a replicated Shard's at a planned stop
-/// ([`Coordinator::close`]), on one of [`STOP_WORKERS`] threads, each taking the next once it
-/// dropped one, and sends its identity on `closed` once the drop returned: its Shard closed, its
-/// writer drained, unless another holder closes it later. A panic in a drop is logged, and sent
-/// all the same. The threads end once the sender is dropped and they dropped every host sent, or
-/// with the process: nothing waits for them, so a Shard still closing past the planned stop's
-/// bound, or queued behind those, is cut short by the process's end, and reopens from its
-/// Replication WAL (INVARIANTS.md RS4).
+/// Drops each host passed to the function returned, a replicated Shard's at a planned stop
+/// ([`Coordinator::close`]), on one of [`STOP_WORKERS`] threads at most, one started for each
+/// host until there are that many, each taking the next once it dropped one, and sends its
+/// identity on `closed` once the drop returned: its Shard closed, its writer drained, unless
+/// another holder closes it later. A panic in a drop is logged, and sent all the same. The
+/// threads end once the function is dropped and they dropped every host passed, or with the
+/// process: nothing waits for them, so a Shard still closing past the planned stop's bound, or
+/// queued behind those, is cut short by the process's end, and reopens from its Replication WAL
+/// (INVARIANTS.md RS4).
+///
+/// shortcut: a Shard queued behind 16 held on a stalled disk does not begin its close within the
+/// planned stop's bound; lift it with closes that a stalled disk does not hold up
+/// (thoth-ng-5eyq.26.22)
 fn close_workers<T: Send + 'static>(
     closed: std::sync::mpsc::Sender<ShardIdentity>,
-) -> std::sync::mpsc::Sender<(ShardIdentity, T)> {
+) -> impl Fn(ShardIdentity, T) + Sync {
     let (hosts, queue) = std::sync::mpsc::channel::<(ShardIdentity, T)>();
-    let queue = Arc::new(Mutex::new(queue));
-    for _ in 0..STOP_WORKERS {
+    let (queue, started) = (Arc::new(Mutex::new(queue)), AtomicUsize::new(0));
+    move |identity, host| {
+        let _ = hosts.send((identity, host));
+        if started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= STOP_WORKERS {
+            return;
+        }
         let (queue, closed) = (Arc::clone(&queue), closed.clone());
         let worker = move || loop {
             let Ok((identity, host)) = lock(&queue).recv() else {
@@ -591,7 +608,6 @@ fn close_workers<T: Send + 'static>(
             .spawn(worker)
             .expect("a thread to close replicated Shards on");
     }
-    hosts
 }
 
 /// Runs `work` on each of `items` on [`STOP_WORKERS`] threads at most, each taking the next item
@@ -1575,15 +1591,18 @@ impl Coordinator {
     }
 
     /// Drops every host, so each Shard's writer drains its queue. A call still in flight keeps
-    /// its host until it ends; a Move's pin publish under way ends first, and no other starts
-    /// (`catch_up.rs`). What is bounded is the replicated Shards' part (thoth-ng-5eyq.68): their
-    /// hand-overs, their Replicas' stops and their Shards' closes are cut at [`CLOSE_WITHIN`]
+    /// its host until it ends; a Move's pin publish under way is waited for, and no other starts
+    /// (`catch_up.rs`). The replicated Shards' part (thoth-ng-5eyq.68): their hand-overs, their
+    /// Replicas' stops and their Shards' closes are cut at [`CLOSE_WITHIN`]
     /// from the close's start. Each replicated Shard closes on one of [`STOP_WORKERS`] close
     /// workers ([`close_workers`]) as soon as its own Replica let go of it, so one held costs
     /// only its worker; one still closing past the bound, or queued behind those, is left to the
     /// workers, and cut short there by the process's end it reopens from its Replication WAL
-    /// (INVARIANTS.md RS4). The Shards of one copy drain whole and the Moves' pin publishes end,
-    /// unbounded, as before. Blocking.
+    /// (INVARIANTS.md RS4). The Shards of one copy then drain, and the Moves' pin publishes end,
+    /// by the same bound or [`LAST_AT_LEAST`] from then, whichever is later (thoth-ng-5eyq.26.13):
+    /// one cut short there by the process's end reopens at its Canonical log's committed prefix
+    /// (L2, L4), a write it drops never acknowledged, and a pin keeps its last publish (CL9).
+    /// Blocking.
     pub fn close(&self) {
         let by = Instant::now() + CLOSE_WITHIN;
         self.groups.hand_over_by(by);
@@ -1609,7 +1628,7 @@ impl Coordinator {
         let workers = close_workers(tx);
         let close = |identity| {
             if let Some(shard) = lock(&shards).remove(&identity) {
-                let _ = workers.send((identity, shard));
+                workers(identity, shard);
             }
         };
         self.groups.stop_all(by, &close);
@@ -1618,12 +1637,17 @@ impl Coordinator {
         closing.iter().for_each(|i| close(*i));
         for (identity, shard) in replicated() {
             closing.push(identity);
-            let _ = workers.send((identity, shard));
+            workers(identity, shard);
         }
-        // The workers end once they closed what was sent.
+        // The workers end once they closed what was passed.
         drop(workers);
         let local = std::mem::take(&mut *lock(&self.hosts));
-        let local = std::thread::spawn(move || drop(local));
+        let (ended, local_end) = std::sync::mpsc::channel::<()>();
+        let local = std::thread::spawn(move || {
+            // Dropped once the hosts are, a panic too.
+            let _ended = ended;
+            drop(local);
+        });
         while !closing.is_empty() {
             let Ok(identity) = closed.recv_timeout(by.saturating_duration_since(Instant::now()))
             else {
@@ -1636,10 +1660,23 @@ impl Coordinator {
                 closing.swap_remove(at);
             }
         }
-        local
-            .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p));
+        // The Shards of one copy and the pin publishes by the same bound, or `LAST_AT_LEAST` from
+        // now: one cut short by the process's end reopens at its Canonical log's committed prefix
+        // (INVARIANTS.md L2, L4), and a pin keeps its last publish (CL9).
+        let end = by.max(Instant::now() + LAST_AT_LEAST);
+        let left = end.saturating_duration_since(Instant::now());
+        if let Err(RecvTimeoutError::Timeout) = local_end.recv_timeout(left) {
+            tracing::warn!("Shards of one copy here still close, their writers draining, past the planned stop's bound: it stops all the same, and each reopens at its Canonical log's committed prefix");
+        } else {
+            local
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p));
+        }
         while !lock(&self.pins).is_empty() {
+            if Instant::now() >= end {
+                tracing::warn!("a Move's pin publish here is still under way past the planned stop's bound: it stops all the same, and the pin keeps its last publish");
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -1993,18 +2030,26 @@ impl Coordinator {
     }
 
     /// [`Coordinator::commit_held`] for a change a request makes, waiting no later than `until`,
-    /// nine tenths of its deadline, either.
+    /// nine tenths of its deadline, either. With less than [`COMMIT_AT_LEAST`] left, unavailable
+    /// with nothing proposed, so a create, an alter or a drop answered 503 this close to its
+    /// deadline was not made.
     fn commit_by(&self, change: Change, until: Instant) -> Result<u64, CatalogError> {
         let left = until.saturating_duration_since(Instant::now());
+        if left < COMMIT_AT_LEAST {
+            return Err(CatalogError::Unavailable(
+                "too near its deadline to propose; nothing was proposed".into(),
+            ));
+        }
         self.catalog.commit_within(change, CHANGE_WAIT.min(left))
     }
 
     /// `changes`, for a change a request makes, waited for until `until`, nine tenths of its
     /// deadline: past it, [`ApiError::ClusterUnavailable`], as a commit too late is answered,
-    /// with nothing proposed, so a change queued behind others made here is answered within its
-    /// deadline, not at it (thoth-ng-5eyq.26.13). Tried every 10 ms, as the reconcile thread
-    /// does: a waiter is not served in its turn, and the deadline bounds how long one is passed
-    /// over.
+    /// so a change queued behind others made here is answered within its deadline, not at it
+    /// (thoth-ng-5eyq.26.13). Taken before its commit, as a create's, an alter's or a drop's,
+    /// it was not proposed; an alter's second take, after its commit, says so in its own
+    /// answer. Tried every 10 ms, as the reconcile thread does: a waiter is not served in its
+    /// turn, and the deadline bounds how long one is passed over.
     fn changes_by(&self, until: Instant) -> Result<std::sync::MutexGuard<'_, ()>, ApiError> {
         loop {
             match self.changes.try_lock() {
@@ -2012,7 +2057,7 @@ impl Coordinator {
                 Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => {
                     return Err(ApiError::ClusterUnavailable(
-                        "the changes made through this Node before this one, or its reconcile, still hold it at its deadline; send it again".into(),
+                        "the changes made through this Node before this one, or its reconcile, still hold it at its deadline; nothing was proposed: send it again".into(),
                     ))
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
@@ -2581,14 +2626,10 @@ mod tests {
         };
         let (tx, closed) = std::sync::mpsc::channel();
         let workers = close_workers(tx);
-        workers
-            .send((identity(0), host(Some(&held), false)))
-            .unwrap();
+        workers(identity(0), host(Some(&held), false));
         let n = 2 * STOP_WORKERS as u32 + 1;
         for shard_id in 1..=n {
-            workers
-                .send((identity(shard_id), host(None, shard_id == 1)))
-                .unwrap();
+            workers(identity(shard_id), host(None, shard_id == 1));
         }
         drop(workers);
         let mut seen = BTreeSet::new();
@@ -2722,5 +2763,27 @@ mod tests {
         let notes = catalog.collection(1, "notes").unwrap();
         assert_eq!(notes.state, CollectionState::Active);
         assert!(!notes.fields.contains_key("body"));
+    }
+
+    /// thoth-ng-5eyq.26.13: a change that takes `changes` too near its deadline to commit is
+    /// answered 503 with nothing proposed, where its commit was polled once and could be made
+    /// all the same. Fails with the commit proposed whatever the time left.
+    #[test]
+    fn a_change_too_near_its_deadline_to_commit_is_answered_503_and_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = alone(dir.path(), Duration::from_secs(2));
+        let version = c.catalog().version;
+        let near = Instant::now() + COMMIT_AT_LEAST / 2;
+        let created = c.create(
+            "default",
+            from(serde_json::json!({ "name": "notes" })),
+            near,
+        );
+        assert!(
+            matches!(created, Err(ApiError::ClusterUnavailable(_))),
+            "{created:?}"
+        );
+        assert_eq!(c.catalog().version, version);
+        assert!(c.catalog().collection(1, "notes").is_none());
     }
 }

@@ -170,9 +170,9 @@ impl Coordinator {
         if !confirm {
             return Ok(promotion);
         }
+        let until = Instant::now() + self.server.request_deadline * 9 / 10;
         let this = Arc::clone(self);
         let promoted = tokio::task::spawn_blocking(move || {
-            let until = Instant::now() + this.server.request_deadline * 9 / 10;
             let version = {
                 let _change = this.changes_by(until)?;
                 let promote = Change::PromoteMove { id, shard, move_id };

@@ -93,9 +93,9 @@ impl Coordinator {
         if !confirm {
             return Ok(reset);
         }
+        let until = Instant::now() + self.server.request_deadline * 9 / 10;
         let this = Arc::clone(self);
         let made = tokio::task::spawn_blocking(move || {
-            let until = Instant::now() + this.server.request_deadline * 9 / 10;
             let version = {
                 let _change = this.changes_by(until)?;
                 let change = Change::ResetShard {

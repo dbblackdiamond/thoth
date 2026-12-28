@@ -2556,6 +2556,10 @@ impl Groups {
     /// most, each taking the next Replica once it stopped one (`coordinator::on_workers`,
     /// thoth-ng-5eyq.26.13), so a planned stop waits on the slowest one's storage, not on the
     /// sum of theirs (thoth-ng-5eyq.52). Blocking.
+    ///
+    /// shortcut: a Replica queued behind 16 held on a stalled disk does not begin its stop
+    /// within the planned stop's bound, nor its Shard's close; lift it with stops that a stalled
+    /// disk does not hold up (thoth-ng-5eyq.26.22)
     pub fn stop_all(&self, by: Instant, stopped: &(dyn Fn(ShardIdentity) + Sync)) {
         let identities: Vec<_> = lock(&self.members).keys().copied().collect();
         crate::coordinator::on_workers(identities, |identity| {

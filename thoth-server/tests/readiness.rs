@@ -294,6 +294,41 @@ fn a_server_s_end_leaves_a_task_held_on_its_stalled_disk_to_the_process_s_end() 
     assert!(still_held, "the task held on the disk ended first");
 }
 
+/// thoth-ng-5eyq.26.13: a planned stop's close leaves a Shard of one copy whose writer drains a
+/// write held on a stalled disk to the process's end at its bound, where it waited for the disk:
+/// the write was never acknowledged, and the Shard reopens at its Canonical log's committed
+/// prefix. Fails with the close waiting for its Shards of one copy whole.
+#[test]
+fn a_planned_stop_s_close_leaves_a_one_copy_shard_held_on_its_stalled_disk_at_its_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fs, disk) = gated_fs();
+    let c = Arc::new(Coordinator::open(fs, &config(dir.path())).unwrap());
+    let router = http::router(Arc::clone(&c));
+    let created = runtime().block_on(call(&router, "POST", COLLECTIONS, r#"{"name":"notes"}"#));
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+    // A write held in its group commit, its request gone with its runtime: the Shard's writer
+    // drains it once the Shard's last host is dropped, at the close.
+    disk.close();
+    let sent = router.clone();
+    let put = std::thread::spawn(move || {
+        let path = format!("{COLLECTIONS}/notes/documents/doc-1");
+        let put = call(&sent, "PUT", &path, "{}");
+        let cut = runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_millis(500), put).await });
+        assert!(cut.is_err(), "the write was acknowledged: {cut:?}");
+    });
+    put.join().unwrap();
+    let (tx, closed) = std::sync::mpsc::channel();
+    let closing = Arc::clone(&c);
+    std::thread::spawn(move || {
+        closing.close();
+        let _ = tx.send(());
+    });
+    let returned = closed.recv_timeout(CLOSE_WITHIN + Duration::from_secs(10));
+    disk.open();
+    assert!(returned.is_ok(), "the close waited for its stalled disk");
+}
+
 #[test]
 fn a_stopping_server_is_not_ready() {
     let dir = tempfile::tempdir().unwrap();

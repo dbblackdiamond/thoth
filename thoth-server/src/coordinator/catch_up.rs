@@ -159,9 +159,10 @@ impl Coordinator {
     /// (`Shard::retention_pin_rises`): most parts end inside a Pack (thoth-ng-yyyx.123). The
     /// thread holds this Coordinator, which is not dropped before it ends, and the Replica only
     /// across a publish, taken from its host each time: none starts on a Replica the retire or
-    /// [`Self::close`] took out, and both wait for the one under way. A publish that lands after
-    /// the pin's release, at an abort, is refused. Whatever ends the thread, a panic too, takes
-    /// the Move out of `pins`, so the next ask starts another and `close` does not wait on it.
+    /// [`Self::close`] took out, and both wait for the one under way, `close` by its bound. A
+    /// publish that lands after the pin's release, at an abort, is refused. Whatever ends the
+    /// thread, a panic too, takes the Move out of `pins`, so the next ask starts another and
+    /// `close` does not wait on it.
     fn follow_pin(
         self: &Arc<Self>,
         (identity, shard): (ShardIdentity, &Shard),

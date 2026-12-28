@@ -151,17 +151,17 @@ impl Server {
 
     /// [`Server::serve`] on `runtime`, then ends `runtime`: its tasks are waited for no later
     /// than the planned stop's bound, [`coordinator::CLOSE_WITHIN`] from the close's start, or
-    /// from now for a Server that stopped before it closed. Those still running then, held on a
-    /// stalled disk, are left to the process's end, logged: the Coordinator's drop among them,
-    /// which waits for the Replication groups' runtime and its tasks, a Shard snapshot's import
-    /// or an Engine apply. Cut short there, what they held is recovered at the next start as
-    /// after a crash (INVARIANTS.md RS4, RS7), where the runtime's end waited for that disk, past
-    /// Kubernetes' grace period if it stalled that long (thoth-ng-5eyq.26.13). Blocking.
+    /// from now for a Server that stopped before it closed, and [`END_AT_LEAST`] at least. Those
+    /// still running then, held on a stalled disk, are left to the process's end, logged: the
+    /// Coordinator's drop among them, which waits for the Replication groups' runtime and its
+    /// tasks, a Shard snapshot's import or an Engine apply. Cut short there, what they held is
+    /// recovered at the next start as after a crash (INVARIANTS.md RS4, RS7), where the runtime's
+    /// end waited for that disk, past Kubernetes' grace period if it stalled that long
+    /// (thoth-ng-5eyq.26.13). Blocking.
     pub fn run(self, runtime: tokio::runtime::Runtime) -> Result<(), ServerError> {
         let close_began = OnceLock::new();
         let served = runtime.block_on(self.serve_closing(&close_began));
-        let began = close_began.get().copied().unwrap_or_else(Instant::now);
-        let bound = (began + coordinator::CLOSE_WITHIN).saturating_duration_since(Instant::now());
+        let bound = end_within(close_began.get().copied().unwrap_or_else(Instant::now));
         // Dropping a runtime waits for every task it runs: on a thread of its own, left to the
         // process's end past the bound.
         let (ended, end) = std::sync::mpsc::channel();
@@ -169,8 +169,14 @@ impl Server {
             drop(runtime);
             let _ = ended.send(());
         });
-        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = end.recv_timeout(bound) {
-            tracing::warn!(?bound, "the Server's end is cut at the planned stop's bound, tasks of its runtime still running, as held on a stalled disk: a Shard snapshot's import, an Engine apply, a Shard's close or a Catalog change; they end with the process, and the next start recovers what they held, as after a crash");
+        match end.recv_timeout(bound) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(?bound, "the Server's end is cut at the planned stop's bound, tasks of its runtime still running, as held on a stalled disk: a Shard snapshot's import, an Engine apply, a Shard's close or a Catalog change; they end with the process, and the next start recovers what they held, as after a crash");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                tracing::error!("the Server's runtime panicked as it ended: what its tasks held is recovered at the next start, as after a crash");
+            }
         }
         served
     }
@@ -286,10 +292,41 @@ impl Server {
     }
 }
 
+/// The least time [`Server::run`] waits for its runtime's end, at or past the planned stop's
+/// bound too, so a close that ran to its bound does not cut a runtime that would end at once,
+/// logging a cut for nothing. With Kubernetes' 5 s `preStop` hook, the 30 s request deadline,
+/// [`coordinator::CLOSE_WITHIN`] and the close's own least wait for its Shards of one copy,
+/// 5 + 30 + 20 + 1 + 2 = 58 s of the default 60 s grace period (thoth-ng-5eyq.26.13).
+pub const END_AT_LEAST: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long [`Server::run`] waits for its runtime's end, its close begun at `close_began`.
+fn end_within(close_began: Instant) -> std::time::Duration {
+    let bound = close_began + coordinator::CLOSE_WITHIN;
+    bound
+        .saturating_duration_since(Instant::now())
+        .max(END_AT_LEAST)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tracing::Level;
+
+    /// thoth-ng-5eyq.26.13: the runtime's end is given [`END_AT_LEAST`] after a close that ran to
+    /// its bound or past it, and what is left of the bound otherwise. Fails with no floor.
+    #[test]
+    fn a_server_s_end_waits_at_least_its_floor_after_a_close_that_ran_to_its_bound() {
+        let overran = Instant::now() - coordinator::CLOSE_WITHIN - Duration::from_secs(5);
+        assert_eq!(end_within(overran), END_AT_LEAST);
+        let began = Instant::now();
+        let bound = end_within(began);
+        assert!(
+            bound > coordinator::CLOSE_WITHIN - Duration::from_secs(1),
+            "{bound:?}"
+        );
+        assert!(bound <= coordinator::CLOSE_WITHIN, "{bound:?}");
+    }
 
     #[test]
     fn the_server_logs_at_info_unless_thoth_log_names_other_levels() {

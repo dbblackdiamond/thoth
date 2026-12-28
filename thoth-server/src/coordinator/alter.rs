@@ -74,7 +74,10 @@ impl Coordinator {
         // Its Replicas here may wait for this Node's reconcile of a change another made. It
         // reports what they hold Active already, as on a Collection without documents: alone, the
         // Node activates it before the alter returns; out of `changes`, as every report.
-        self.reconcile_reported(Some(until))?;
+        // Past the commit, so its 503 says the alter is made.
+        self.reconcile_reported(Some(until)).map_err(|_| {
+            ApiError::ClusterUnavailable("the alter is committed, but this Node's reconcile of it waited for the changes before it until the deadline, its reports not made yet; sending it again is safe".into())
+        })?;
         self.serving(tenant)?;
         let altered = self.applied_collection(id)?;
         if changed {
