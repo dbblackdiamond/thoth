@@ -1128,6 +1128,7 @@ fn shard_requests_0_0_4() -> Vec<Call<ShardRequest>> {
         // What a Node holds of a Shard whose group is to start anew (thoth-ng-5eyq.26.10).
         ShardRequest::ReplicaHeld {
             shard: replicated(1),
+            read: 41,
         },
     ];
     requests.into_iter().map(Call::ShardOp).collect()

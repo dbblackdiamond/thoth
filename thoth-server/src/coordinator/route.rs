@@ -671,8 +671,8 @@ impl Coordinator {
                 waiting: self.waits_to_lead(shard, move_id),
             });
         }
-        if let ShardRequest::ReplicaHeld { shard } = request {
-            let (node, held) = (self.node_id(), self.replica_held(shard).await);
+        if let ShardRequest::ReplicaHeld { shard, read } = request {
+            let (node, held) = (self.node_id(), self.replica_held(shard, read).await);
             return Ok(ShardResponse::ReplicaHeld { node, held });
         }
         let (shard, named) = (request.primary_term().map(|(s, _)| s), request.named());

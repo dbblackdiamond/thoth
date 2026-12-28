@@ -192,9 +192,12 @@ pub enum ShardRequest {
     },
     /// What a Node holds of a replicated Shard, placed there or not, for an operator's call that
     /// starts its Replication group anew (INVARIANTS.md RS12). Answered by the Coordinator of the
-    /// Node, whatever its Catalog says; never sent below [`Level::REPLICATION`].
+    /// Node, whatever its Catalog says; never sent below [`Level::REPLICATION`]. `read` is the
+    /// Collection's version as the call read it: a Node whose Catalog is behind it never says it
+    /// holds nothing, as it may be about to start the group by a change it did not apply yet.
     ReplicaHeld {
         shard: ShardIdentity,
+        read: u64,
     },
 }
 
@@ -206,8 +209,8 @@ pub enum Holding {
     /// A Replica whose state is lost there, or that its Engine refuses for what its files hold,
     /// and why: nothing opens it again.
     Lost { why: String },
-    /// A Replica that does not run, and why: its disk failed as it opened, or it opens still. It
-    /// may hold the Shard.
+    /// A Replica that does not run, and why: its disk failed as it opened, or it opens still, or
+    /// is placed there and yet to. It may hold the Shard.
     NotOpen { why: String },
     /// A Replica's state, running, or kept there though the Catalog places it no more: the Shard
     /// incarnation it is of, the term and index of the last entry its Replication WAL holds, if
@@ -1449,10 +1452,15 @@ impl ShardClient {
         }
     }
 
-    /// What the Node reached holds of replicated Shard `shard` ([`ShardRequest::ReplicaHeld`]),
-    /// and its id.
-    pub async fn replica_held(&self, shard: ShardIdentity) -> Result<(Uuid, Holding), ApiError> {
-        match self.call(&ShardRequest::ReplicaHeld { shard }).await? {
+    /// What the Node reached holds of replicated Shard `shard`, its Collection read at version
+    /// `read` ([`ShardRequest::ReplicaHeld`]), and its id.
+    pub async fn replica_held(
+        &self,
+        shard: ShardIdentity,
+        read: u64,
+    ) -> Result<(Uuid, Holding), ApiError> {
+        let asked = ShardRequest::ReplicaHeld { shard, read };
+        match self.call(&asked).await? {
             ShardResponse::ReplicaHeld { node, held } => Ok((node, held)),
             _ => Err(unexpected()),
         }
