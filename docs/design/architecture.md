@@ -307,8 +307,9 @@ changed it.
   alter or a drop sent through a Node never waits behind a report its Node has yet to apply
   (`thoth-ng-5eyq.69`); a change a request makes waits for `changes` and for its commit no later
   than nine tenths of the request deadline either, then answers 503 `cluster_unavailable`, so one
-  queued behind others made through the same Node is answered within its deadline
-  (`Coordinator::changes_by`, `thoth-ng-5eyq.26.13`). A create asks each other Node placed for it (`CatalogStore::unreconciled`, the cluster
+  queued behind others made through the same Node is answered within its deadline, nothing
+  proposed when `changes` came too late or under 100 ms were left for its commit
+  (`Coordinator::changes_by`, `Coordinator::commit_by`, `thoth-ng-5eyq.26.13`). A create asks each other Node placed for it (`CatalogStore::unreconciled`, the cluster
   listener's `Reconciled` message) until nine tenths of the request deadline, then answers 503
   `cluster_unavailable` with the change committed. For an active Collection, write the local
   copy of its field dictionary
