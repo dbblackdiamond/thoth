@@ -445,8 +445,9 @@ pub struct Coordinator {
     /// is opening its Shards; and no create runs while a join or a recovery replaces the
     /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's,
     /// and a change a request makes waits for it and its commit until nine tenths of the request's
-    /// deadline at most ([`Coordinator::changes_by`]); the reconcile's reports commit out of it, each made from a Catalog this Node reconciled to
-    /// ([`Coordinator::report_placed`], thoth-ng-5eyq.69), and so does the field dictionary of a
+    /// deadline at most ([`Coordinator::changes_by`]); the reconcile's reports commit out of it,
+    /// each made from a Catalog this Node reconciled to ([`Coordinator::report_placed`],
+    /// thoth-ng-5eyq.69), and so does the field dictionary of a
     /// Collection of before ([`Coordinator::record_dictionaries`]); a Node's first group's timing
     /// is decided as its Replica opens, on the groups' runtime (`groups::decide`,
     /// thoth-ng-5eyq.79). So no alter answered is lost to another made here, but one answered
