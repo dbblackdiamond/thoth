@@ -734,6 +734,8 @@ For a Node whose data directory is gone. In stages 1a and 1b a Shard has one Rep
 
 **Resetting a Shard loses its documents, for good**: the Shard is made again, empty. It is for a Node that cannot come back with its data directory; one that can brings its Shards back whole.
 
+A replicated Shard is reset by the same steps, once none of its Replicas is left (`docs/design/api-layer-design.md` section 6.10; `docs/design/replication-wal-design.md` section 9): its Nodes may be up, their Replicas lost, and the call says which Node still holds a copy. Step 7 matters more for it: **empty each lost Node's data directory before it starts again**. Lost Nodes that return together, enough of them for a majority of the Data Replicas of before, take writes among themselves until each holds the reset, and those writes are lost.
+
 1. **Make sure it is lost**, as for a voter (section 13.1, step 1). A Node that is slow to restart, or cut off by the network, is not lost.
 2. **If the voters left are no majority**, recover as section 13.1 says, naming it lost. Otherwise the Leader counts it down once it stops answering, which `GET /cluster/nodes` shows.
 3. **List its Shards**: `GET /cluster/placement` shows each Shard whose Placement names only lost Nodes, with its Collection's `id` and its `shard_id`; after a recovery, the recovery call's `unavailable` lists the same (section 13.1). One whose Move from the lost Node is at its catch-up keeps a copy: promote it (section 13.3), as a reset is refused while a Move is listed.

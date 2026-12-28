@@ -358,7 +358,7 @@ One whole state of a Replica on its Node. Installing a Shard snapshot stages a n
 _Avoid_: Generation (alone: Index and Visibility generations are a Manifest's), version
 
 **Shard incarnation**:
-A number per Shard that rises each time an operator starts its Replication group anew from one surviving Replica, or from none, accepting the loss. A Replica refuses whatever is sent under a lower one.
+A number per Shard that rises each time an operator starts its Replication group anew from one surviving Replica, or from none, accepting the loss. A Replica refuses whatever is sent under another than its own.
 _Avoid_: Epoch, generation, Primary term (that rises at each election)
 
 **Replica incarnation**:
