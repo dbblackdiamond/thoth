@@ -899,11 +899,12 @@ fn a_transfer_whose_head_or_files_are_not_its_manifest_s_is_refused_as_it_comes(
     });
 }
 
-/// A file changed on the sender's disk since it was written is sent in records each whole and
-/// checksummed: its transfers are refused by the file's name, again and again, installing nothing;
-/// once the file is as it was written, the Shard snapshot sent again installs (RS6).
+/// A file changed on the sender's disk since it was written fails each transfer there, as it is
+/// read, named with its Shard, again and again, nothing installed; once the file is as it was
+/// written, the Shard snapshot sent again installs (RS6). Checked on the receiver alone, the
+/// sender, whose disk damaged it, would not know which.
 #[test]
-fn a_file_changed_on_the_sender_s_disk_is_refused_by_name_and_installs_once_put_right() {
+fn a_file_changed_on_the_sender_s_disk_is_named_there_and_installs_once_put_right() {
     run(async {
         let (mut g, d, q, acked) = behind_the_purge(Setup::paused(18)).await;
         g.maintain(q, Duration::from_secs(2 * 86_400));
@@ -919,7 +920,8 @@ fn a_file_changed_on_the_sender_s_disk_is_refused_by_name_and_installs_once_put_
         changed[70] ^= 1;
         std::fs::write(&file, &changed).unwrap();
         let name = file.file_name().unwrap().to_str().unwrap().to_owned();
-        let why = format!("{name}: its bytes sum to CRC32C");
+        let shard = g.shard(q).pin().manifest().shard_id;
+        let why = format!("{shard}, read on its sender: docs/segments/{name}: its bytes sum to");
         let put_right = |_: &Group| std::fs::write(&file, &written).unwrap();
         refused_until_cleared(&mut g, (d, q), &acked, &why, put_right).await;
     });

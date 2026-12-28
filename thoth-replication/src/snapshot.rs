@@ -548,7 +548,9 @@ fn check_head(payload: &[u8]) -> io::Result<(Head, Manifest)> {
 }
 
 /// The files a transfer's Manifest names, each to come once and whole: of the length its FILE
-/// record says, and of the length and CRC32C the Manifest records (RS6).
+/// record says, and of the length and CRC32C the Manifest records (RS6). Checked by the sender as
+/// it reads them, so a file its own disk damaged is told of there, and by the receiver as they
+/// come.
 struct Files {
     /// Those not come yet, with the length and the CRC32C the Manifest records, if it does.
     left: BTreeMap<String, (Option<u64>, Option<u32>)>,
@@ -702,6 +704,7 @@ impl Transfers {
 /// Replica's [`Transfers`] until then.
 struct Captured {
     shard: Arc<Shard>,
+    identity: ShardIdentity,
     holder: String,
     export: ShardExport,
     fs: Arc<dyn Fs>,
@@ -781,6 +784,7 @@ impl ShardSnapshot {
         let root = placement.root_of(shard.generation());
         let mut captured = Captured {
             shard,
+            identity: placement.identity,
             holder,
             export,
             fs: Arc::clone(&placement.fs),
@@ -885,8 +889,9 @@ enum Stage {
     Head,
     /// The directory of that number in [`Directory::ALL`], past the key last sent.
     Directory(usize, Option<Vec<u8>>),
-    /// The files left, last first, and the one being sent with the bytes sent of it.
-    Files(Vec<String>, Option<(Box<dyn FsFile>, u64)>),
+    /// The files left, last first; those of the Manifest, checked as they are read; and the one
+    /// being sent, by its path, with the bytes sent of it.
+    Files(Vec<String>, Files, Option<(String, Box<dyn FsFile>, u64)>),
     /// The next Seq to send.
     Frames(u64),
     End,
@@ -906,7 +911,7 @@ impl Records<'_> {
                     let Some(&directory) = Directory::ALL.get(*i) else {
                         let mut files: Vec<String> = export.manifest().files().collect();
                         files.reverse();
-                        self.stage = Stage::Files(files, None);
+                        self.stage = Stage::Files(files, Files::of(export.manifest()), None);
                         continue;
                     };
                     let (mut payload, mut last) = (vec![*i as u8], None);
@@ -930,26 +935,34 @@ impl Records<'_> {
                         }
                     }
                 }
-                Stage::Files(files, current) => {
-                    if let Some((file, at)) = current {
+                Stage::Files(files, checks, current) => {
+                    let unread = |rel: &str, e| {
+                        let e = io(e);
+                        io::Error::new(e.kind(), format!("{rel}: {e}"))
+                    };
+                    if let Some((rel, file, at)) = current {
                         let left = file.len() - *at;
                         if left > 0 {
                             let mut data = vec![0; left.min(CHUNK as u64) as usize];
-                            file.read_at(*at, &mut data).map_err(io)?;
+                            file.read_at(*at, &mut data).map_err(|e| unread(rel, e))?;
+                            checks.data(&data)?;
                             *at += data.len() as u64;
                             return Ok(Some(record(DATA, &data)));
                         }
                         *current = None;
                     }
                     let Some(rel) = files.pop() else {
+                        checks.all()?;
                         let from = export.manifest().canonical_checkpoint() + 1;
                         self.stage = Stage::Frames(from);
                         continue;
                     };
-                    let file = self.c.fs.open(&self.c.root.join(&rel)).map_err(io)?;
+                    let file = self.c.fs.open(&self.c.root.join(&rel));
+                    let file = file.map_err(|e| unread(&rel, e))?;
+                    checks.begin(&rel, file.len())?;
                     let mut payload = file.len().to_le_bytes().to_vec();
                     payload.extend_from_slice(rel.as_bytes());
-                    *current = Some((file, 0));
+                    *current = Some((rel, file, 0));
                     return Ok(Some(record(FILE, &payload)));
                 }
                 Stage::Frames(next) => {
@@ -990,8 +1003,12 @@ fn invalid_frame(e: impl std::fmt::Display) -> io::Error {
 impl Iterator for Records<'_> {
     type Item = io::Result<Vec<u8>>;
 
+    /// An error names the Shard here that could not be read, and its file if one is damaged.
     fn next(&mut self) -> Option<Self::Item> {
-        let next = self.step();
+        let next = self.step().map_err(|e| {
+            let shard = self.c.identity.label();
+            io::Error::new(e.kind(), format!("Shard {shard}, read on its sender: {e}"))
+        });
         match &next {
             Ok(Some(_)) => self.count += 1,
             Ok(None) => {}
@@ -1268,7 +1285,8 @@ impl Drop for Import {
     /// Gives the import up, unless it ended: it ends at the record it asks for, once what it
     /// writes is written, and removes its generation, on its own thread, which nothing waits for
     /// but a seed's harness. A process gone first leaves the generation marked as an import that
-    /// did not finish, which the Replica's next open removes ([`Placement::clean`]).
+    /// did not finish, which the Replica's next open removes ([`Placement::clean`]), and so does an
+    /// import that panics.
     fn drop(&mut self) {
         self.records = None;
         self.join_if_blocking();
