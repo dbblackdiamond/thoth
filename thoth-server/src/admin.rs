@@ -63,7 +63,8 @@ const REPLICAS: &str = "thoth_replication_replicas";
 /// Of them, those that are their Replication group's Primary Replica.
 const PRIMARY_REPLICAS: &str = "thoth_replication_primary_replicas";
 /// Their Primary terms, summed: it rises by one for each term a Replica here enters, so its rise
-/// over a while counts the elections its groups held (thoth-ng-5eyq.15).
+/// over a while counts the elections its groups held (thoth-ng-5eyq.15). Each counted from its
+/// Shard incarnation's first, so a group started anew under the next adds no more than that.
 const TERMS: &str = "thoth_replication_terms";
 /// The index of the last entry each applied, summed.
 const APPLIED_ENTRIES: &str = "thoth_replication_applied_entries";
@@ -81,7 +82,7 @@ fn metrics(telemetry: &Telemetry, started: &Started) -> impl IntoResponse {
         for (_, replica) in &replicas {
             let m = replica.raft().metrics().borrow_watched().clone();
             primary += u64::from(m.current_leader == Some(m.id));
-            terms += m.current_term;
+            terms += thoth_replication::group::term_within(m.current_term);
             applied += m.last_applied.map_or(0, |l| l.index);
             purged += m.purged.map_or(0, |l| l.index);
         }

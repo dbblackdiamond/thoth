@@ -3,8 +3,8 @@
 //! thin and another transport can call the same functions.
 use crate::catalog::{
     shard_ranges, valid_name, Catalog, CatalogError, CatalogStore, Change, Cluster, Collection,
-    CollectionState, FieldDecl, Level, NodeAddr, NodeState, Recovery, ShardRange, HEARTBEAT,
-    MAX_HEARTBEAT_MS, REPLICATED, VOTER_COUNTS,
+    CollectionState, FieldDecl, Level, NodeAddr, NodeState, Recovery, ShardRange, StartedFrom,
+    HEARTBEAT, MAX_HEARTBEAT_MS, REPLICATED, VOTER_COUNTS,
 };
 use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
@@ -33,7 +33,7 @@ use thoth_format::limits::{
     MAX_VECTOR_ROWS,
 };
 use thoth_format::RecordBody;
-use thoth_replication::group::{Publish, Published};
+use thoth_replication::group::{Publish, Published, Start};
 use thoth_replication::snapshot::Placement;
 use tokio::sync::watch;
 use tracing::Instrument;
@@ -227,6 +227,10 @@ pub struct NotOpen {
     pub collection_id: Uuid,
     pub shard: u32,
     pub cause: String,
+    /// Whether it did not open for what its files hold, its state lost or its Engine refusing it,
+    /// not as its disk failed: it does not open at its Node's next start either.
+    #[serde(skip)]
+    pub lost: bool,
 }
 
 /// Which calls a key is accepted on.
@@ -1752,6 +1756,7 @@ impl Coordinator {
                     collection_id: c.id,
                     shard,
                     cause: cause.clone(),
+                    lost: false,
                 });
             }
             drop(not_open);
@@ -1858,30 +1863,39 @@ impl Coordinator {
         for (at, range) in placed {
             let identity = c.identity(at);
             let placement = self.placement(c.id, range.shard_id, identity);
+            let at_disk = |cause: String| (cause, false);
             let opened = match &fields {
-                Err(cause) => Err(cause.clone()),
-                Ok((_, ids)) => self.make_way(c, range, identity).and_then(|()| {
-                    // A replicated Shard opens in the Replica generation its selection record
-                    // names, or the one it holds, unless its Replica lost what it voted
-                    // (INVARIANTS.md RS7).
-                    let generation = match range.replicated() {
-                        false => 0,
-                        true => {
-                            crate::groups::wal_dir(&*self.fs, &placement)?;
-                            let selected = placement.to_open();
-                            selected.map_err(|e| format!("its selection record: {e}"))?
-                        }
-                        .unwrap_or(0),
-                    };
-                    ShardHost::open(
-                        &self.engine,
-                        &self.engine_config,
-                        Arc::clone(&self.fs),
-                        &placement.root_of(generation),
-                        (identity, range.replicated(), generation),
-                        (ids, c.definitions(ids), &c.active),
-                    )
-                }),
+                Err(cause) => Err(at_disk(cause.clone())),
+                Ok((_, ids)) => {
+                    (self.make_way(c, range, identity).map_err(at_disk)).and_then(|()| {
+                        // A replicated Shard opens in the Replica generation its selection record
+                        // names, or the one it holds, unless its Replica lost what it voted
+                        // (INVARIANTS.md RS7).
+                        let generation = match range.replicated() {
+                            false => 0,
+                            true => {
+                                // Not taken back by its group, or it was not opened here (above).
+                                let wal = crate::groups::wal_dir(&*self.fs, &placement);
+                                wal.map_err(|why| {
+                                    let lost = crate::groups::lost_state(&*self.fs, &placement);
+                                    (why, matches!(lost, Ok(Some(_))))
+                                })?;
+                                let selected = placement.to_open();
+                                selected
+                                    .map_err(|e| at_disk(format!("its selection record: {e}")))?
+                            }
+                            .unwrap_or(0),
+                        };
+                        ShardHost::open(
+                            &self.engine,
+                            &self.engine_config,
+                            Arc::clone(&self.fs),
+                            &placement.root_of(generation),
+                            (identity, range.replicated(), generation),
+                            (ids, c.definitions(ids), &c.active),
+                        )
+                    })
+                }
             };
             match opened {
                 Ok(host) => {
@@ -1889,24 +1903,30 @@ impl Coordinator {
                         let (shard, wal) = (Arc::clone(&host.shard), placement.root.join("wal"));
                         // A Data Replica rejoining as a new member, its state lost here, never
                         // initializes a group (INVARIANTS.md RS7).
-                        let rejoins =
-                            range.replacements.get(&self.node_id()) == Some(&self.node_id());
+                        let here = self.node_id();
+                        let rejoins = range.replacements.get(&here) == Some(&here);
                         let voters = match rejoins {
                             true => BTreeSet::new(),
                             false => range.data_replicas.clone(),
                         };
                         // A Search-only Replica's id in its group is its Replica incarnation.
-                        let here = self.node_id();
                         let id = range.search_only_replicas.get(&here).unwrap_or(&here);
-                        starts.push((identity, id.as_u128(), shard, placement, wal, voters));
+                        // Which of the two only the Catalog's record says (INVARIANTS.md RS12).
+                        let start = match range.starts_anew(here) {
+                            Some(StartedFrom::Survivor { .. }) => Start::Survivor,
+                            Some(StartedFrom::Nothing { .. }) => Start::Empty,
+                            None => Start::Member,
+                        };
+                        let under = (range.shard_incarnation, start);
+                        starts.push((identity, id.as_u128(), shard, placement, wal, voters, under));
                     }
                     shards.push(Arc::new(host))
                 }
                 // shortcut: an Engine Shard refused for no consistent Applied position (its
                 // Canonical log's own, `LogError::NoAppliedPosition`) is listed not open, not
-                // rebuilt as a Replica whose state is lost, lift with lossy recovery
-                // (thoth-ng-5eyq.26.10).
-                Err(cause) => {
+                // rebuilt as a Replica whose state is lost, lift with the rebuild's follow-ups
+                // (thoth-ng-5eyq.26.23).
+                Err((cause, lost)) => {
                     crate::host::shard_open_gauge(identity).set(0.0);
                     tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard did not open");
                     lock(&self.not_open).push(NotOpen {
@@ -1914,6 +1934,7 @@ impl Coordinator {
                         collection_id: c.id,
                         shard: range.shard_id,
                         cause,
+                        lost,
                     });
                 }
             }
@@ -1929,10 +1950,12 @@ impl Coordinator {
         }
         // Started once hosted, so a Replica generation one installs finds its host to replace;
         // each opens on the groups' runtime: the reconcile waits on no group.
-        for (identity, id, shard, placement, wal, voters) in starts {
+        for (identity, id, shard, placement, wal, voters, under) in starts {
             let published = self.publisher(c.id, identity);
-            self.groups
-                .start(identity, id, shard, placement, wal, &voters, published);
+            let groups = &self.groups;
+            groups.start(
+                identity, id, shard, placement, wal, &voters, published, under,
+            );
         }
     }
 
@@ -2060,6 +2083,7 @@ impl Coordinator {
                                 collection_id: id,
                                 shard: s.shard_id,
                                 cause: cause.clone(),
+                                lost: false,
                             });
                         }
                     }

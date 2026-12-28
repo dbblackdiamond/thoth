@@ -12,6 +12,7 @@ use thoth_engine::derived::{DerivedWorker, Deriver, SegmentIndexBuilder};
 use thoth_engine::fields::FieldDictionaryStore;
 use thoth_engine::fs::Fs;
 use thoth_engine::log::{Engine, LogError, Shard, ShardIdentity};
+use thoth_engine::manifest::ManifestError;
 use thoth_engine::schema::{IndexState, Schema, SchemaChange};
 use thoth_engine::search::{IndexDefinition, IndexKind, Searcher};
 use thoth_engine::vector::{VectorDefinition, VectorIndex};
@@ -105,7 +106,7 @@ impl ShardHost {
         root: &Path,
         (identity, replicated, generation): (ShardIdentity, bool, u64),
         schema: (&[u16], Vec<IndexDefinition>, &[IndexDefinition]),
-    ) -> Result<Self, String> {
+    ) -> Result<Self, (String, bool)> {
         // A replicated Shard takes Batches only as its Replication group's committed entries.
         let opened = match replicated {
             false => engine.open_shard(fs, root, identity, Arc::new(SystemClock)),
@@ -119,13 +120,23 @@ impl ShardHost {
             // Only an active Collection's Shards are opened, so the catalog and the Engine
             // disagree. The mark is for good: the Shard is not hosted and never retried.
             Err(e @ LogError::Dropped(_)) => {
-                return Err(format!(
+                let why = format!(
                     "{e}, yet the catalog says its Collection is active: the catalog and the Engine disagree"
-                ))
+                );
+                return Err((why, false));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let damaged = matches!(
+                    e,
+                    LogError::NoAppliedPosition { .. }
+                        | LogError::Corrupt { .. }
+                        | LogError::Manifest(ManifestError::Corrupt { .. })
+                );
+                return Err((e.to_string(), damaged));
+            }
         };
-        let host = Self::over(shard, config, (identity, replicated), schema)?;
+        let host = Self::over(shard, config, (identity, replicated), schema);
+        let host = host.map_err(|why| (why, false))?;
         host.host();
         Ok(host)
     }

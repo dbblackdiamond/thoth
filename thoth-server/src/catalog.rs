@@ -164,7 +164,8 @@ impl Level {
     /// Replica or of Search-only Replicas ([`Catalog::refuses_replicated`]), the changes of such
     /// a Collection (its Codebooks, [`Change::SearchOnlyLost`], [`Change::SearchOnlyRemoved`],
     /// [`Change::ReplaceDataReplica`], [`Change::ReplacementEmpty`],
-    /// [`Change::DataReplicaReplaced`]),
+    /// [`Change::DataReplicaReplaced`], [`Change::GroupStartedAnew`],
+    /// [`Change::DataReplicaPlaced`]),
     /// and what Nodes send each other for it: the Replication groups' messages
     /// (`groups::GroupCall`), the refusals `NotPrimaryReplica` and `NotEligible`, and a search's
     /// `stale`, `confirmed` and `failover`. The same release as [`Level::HEARTBEAT`], named apart
@@ -533,6 +534,44 @@ pub enum Change {
     /// lists a Move or replaces another of its Data Replicas, and where fewer than three Data
     /// Replicas leave the others no majority without it.
     DataReplicaLost { id: Uuid, shard: u32, node: Uuid },
+    /// The Replication group of Shard `shard` of the active Collection `id`, which lost a majority
+    /// of its Data Replicas for good, starts anew under Shard incarnation `shard_incarnation`, by
+    /// an operator (replication design section 9, "Lossy recovery under a new Shard incarnation";
+    /// INVARIANTS.md RS12): the Node `from` names holds its only Data Replica, and it starts from
+    /// that Replica's state, or from nothing. Whatever the Shard listed before goes: its other
+    /// Replicas, a Move, a replacement, and what its Replicas reported of pending definitions with
+    /// the Primary term they reported it at, which the group starts again. Its Primary Replica
+    /// then has the Data Replicas its Collection asks placed ([`Change::DataReplicaPlaced`]), then
+    /// its Search-only Replicas ([`Change::SearchOnlyPlaced`]).
+    ///
+    /// From nothing, the Node joins the Placement only once it reports it holds no state of the
+    /// Shard ([`Change::ReplacementEmpty`]), and the Shard records the version as its reset
+    /// ([`ShardRange::reset`]): every document it held is gone. From a survivor it does not: a
+    /// Delete job only the lost Replicas held stays pending there, and its submit sent again runs
+    /// it, as the documents it matches may be there still.
+    ///
+    /// `read` is the Collection's version as the call read it: refused once the Collection
+    /// changed since, so of two calls at once one is refused, and a Replica that lost its state
+    /// or left the Shard meanwhile is no survivor. Refused below [`Level::REPLICATION`]; for a
+    /// Shard of one Replica ([`Change::ResetShard`]); for a Shard incarnation not above the
+    /// Shard's; for a Node not in the cluster; and, from nothing, for one draining.
+    GroupStartedAnew {
+        id: Uuid,
+        shard: u32,
+        read: u64,
+        shard_incarnation: u64,
+        from: StartedFrom,
+    },
+    /// Shard `shard` of the active Collection `id`, whose group started anew with one Data
+    /// Replica, is given one more, on Node `node`, as its Primary Replica proposes, having asked
+    /// which Nodes are down: one of the Shard's Data Replicas from this change on, listed as
+    /// replacing itself, as one lost and rebuilt is ([`Change::DataReplicaLost`]). So its Node
+    /// joins the Placement once it holds no state of the Shard, its group adds it, sends it a
+    /// Shard snapshot and makes it a Data Replica beside the others, then reports it. Refused below
+    /// [`Level::REPLICATION`]; while the Shard lists a Move or a replacement; when it holds as many
+    /// Data Replicas as its Collection asks; and for a Node out of the cluster, draining or
+    /// holding a Replica of the Shard.
+    DataReplicaPlaced { id: Uuid, shard: u32, node: Uuid },
 }
 
 /// openraft logs a change by it.
@@ -646,6 +685,19 @@ impl Display for Change {
             Change::DataReplicaLost { id, shard, node } => {
                 write!(f, "{id} Shard {shard}'s Replica on {node} lost its state")
             }
+            Change::GroupStartedAnew {
+                id,
+                shard,
+                shard_incarnation,
+                from,
+                ..
+            } => write!(
+                f,
+                "{id} Shard {shard}'s group anew under Shard incarnation {shard_incarnation}, from {from:?}"
+            ),
+            Change::DataReplicaPlaced { id, shard, node } => {
+                write!(f, "{id} Shard {shard}'s Data Replica placed on {node}")
+            }
         }
     }
 }
@@ -716,6 +768,10 @@ pub struct Collection {
 
 fn one() -> u32 {
     1
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn is_one(n: &u32) -> bool {
@@ -804,13 +860,36 @@ pub struct ShardRange {
     /// While its Collection has pending definitions, the Raft term and the Replica of the latest
     /// report from its Primary Replica: its Raft term never goes down here, so a report from a
     /// Primary Replica deposed since its successor reported is refused. None, and not written,
-    /// once none is pending. Nothing starts a group's Raft terms again under the same Collection
-    /// id and Shard meanwhile: a replicated Shard takes no reset, a Collection created again has
-    /// another id, and a Shard snapshot's install keeps its group's terms; a group started anew
-    /// under a new Shard incarnation (thoth-ng-5eyq.26.10) is to clear it. Its Replica is the nil
-    /// id once that Replica left the Shard ([`ShardRange::forget`]).
+    /// once none is pending, and once its group starts anew ([`Change::GroupStartedAnew`]), whose
+    /// terms are all later (INVARIANTS.md RS12). Nothing else starts a group's Raft terms again
+    /// under the same Collection id and Shard: a Collection created again has another id, and a
+    /// Shard snapshot's install keeps its group's terms. Its Replica is the nil id once that
+    /// Replica left the Shard ([`ShardRange::forget`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_primary: Option<(u64, Uuid)>,
+    /// The Shard incarnation its Replication group runs under, which rises each time an operator
+    /// starts the group anew ([`Change::GroupStartedAnew`]): no message crosses from one to
+    /// another, and a Replica of an earlier one is removed (INVARIANTS.md RS12). 0, and not
+    /// written, before the first time.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shard_incarnation: u64,
+    /// What its group last started anew from. A Node tells a survivor, which starts the group
+    /// from the state it holds, from one that is to remove its own only by this record, never by
+    /// what else the Shard lists: mistaken for the other, a survivor would remove the last copy.
+    /// None, and not written, before the first time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_from: Option<StartedFrom>,
+}
+
+/// What a Replication group starts anew from ([`Change::GroupStartedAnew`]), and the Node of the
+/// Data Replica that starts it, alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartedFrom {
+    /// The state its Replica on Node `node` holds, which this record never has removed.
+    Survivor { node: Uuid },
+    /// Nothing: Node `node` removes whatever it holds of the Shard first.
+    Nothing { node: Uuid },
 }
 
 /// The Replica incarnation of a Search-only Replica of Shard `shard` of Collection `id` that
@@ -887,22 +966,43 @@ impl ShardRange {
     /// a new Replica incarnation ([`Change::SearchOnlyLost`]); a Data Replica, or the Replica of a
     /// Node replacing one, out of its group's Membership, then back as a new member
     /// ([`Change::DataReplicaLost`]), a Data Replica only where the others are a majority of
-    /// the Data Replicas without it.
+    /// the Data Replicas without it, or where it joins its group still, listed as replacing itself.
     ///
-    /// shortcut: a lost Data Replica of a group of one or two Data Replicas is not rebuilt, its
-    /// group unable to commit the change that takes it out: it stays listed not open, its Node not
-    /// ready, until a lossy recovery of the Shard (thoth-ng-5eyq.26.10). Nor is one lost while
-    /// another of its group's is rebuilt where the two are a majority of the Data Replicas, as
-    /// two of three: its rebuild waits for the other's, one change at a time, which its group
-    /// cannot commit; its Node stays ready, listing it rebuilding, and logs the majority lost at
-    /// error, until a lossy recovery of the Shard (thoth-ng-5eyq.26.10).
+    /// A lost Data Replica of a group of one or two is not, as its group cannot commit the change
+    /// that takes it out: it stays listed not open, its Node not ready, until an operator starts
+    /// the group anew ([`Change::GroupStartedAnew`]). Nor does the rebuild end of one lost while
+    /// another of its group's is rebuilt where the two are a majority of the Data Replicas, as two
+    /// of three: it waits for the other's, one change at a time, which its group cannot commit;
+    /// its Node stays ready, listing it rebuilding, and logs the majority lost at error, until
+    /// then too.
     pub fn rebuilds(&self, node: Uuid) -> bool {
         let data = self.data_replicas.contains(&node);
         let replacing = self.replacements.values().any(|y| *y == node);
+        let joins = replacing && self.data_replicas.len() > 1;
         self.placement.contains(&node)
             && (self.search_only_replicas.contains_key(&node)
-                || (data && self.data_replicas.len() >= 3)
+                || (data && (self.data_replicas.len() >= 3 || joins))
                 || (replacing && !data))
+    }
+
+    /// What this Shard's group starts anew from on Node `node`, if it is that Node's Replica that
+    /// starts it: the Node [`ShardRange::started_from`] names, its Replica the group's only Data
+    /// Replica still. A Replica under a lower Shard incarnation there starts the group, and any
+    /// other Node's, of the earlier one, is removed.
+    pub fn starts_anew(&self, node: Uuid) -> Option<StartedFrom> {
+        let named = self.started_from.filter(|f| {
+            matches!(f, StartedFrom::Survivor { node: n } | StartedFrom::Nothing { node: n } if *n == node)
+        });
+        named.filter(|_| self.data_replicas.iter().eq([&node]))
+    }
+
+    /// Whether Node `node` is to remove whatever it holds of this Shard with no Primary Replica to
+    /// confirm that its group let go of it, as no group is left: the group starts anew there from
+    /// nothing, by this record alone, and the Node did not report yet that it holds none
+    /// ([`Change::ReplacementEmpty`]), which places it.
+    pub fn starts_empty(&self, node: Uuid) -> bool {
+        matches!(self.starts_anew(node), Some(StartedFrom::Nothing { .. }))
+            && !self.placement.contains(&node)
     }
 
     /// Whether it runs a Replication group ([`ShardRange::data_replicas`]).
@@ -1290,9 +1390,6 @@ impl Catalog {
                     .and_then(|s| s.primary_replica);
                 let refused = primary.and_then(|source| self.refuses_move(source, destination));
                 let c = self.find(id, CollectionState::Active)?;
-                if let Some(why) = c.refuses(MOVE) {
-                    return Err(why);
-                }
                 let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
                     .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
                 let named = format!("Shard {shard} of Collection {id}");
@@ -1478,12 +1575,14 @@ impl Catalog {
             Change::ResetShard { id, shard, node } => {
                 let state = self.nodes.get(&node).map(|n| n.state);
                 let c = self.find(id, CollectionState::Active)?;
-                if let Some(why) = c.refuses(RESET) {
-                    return Err(why);
-                }
                 let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
                     .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
                 let named = format!("Shard {shard} of Collection {id}");
+                if s.replicated() {
+                    return Err(format!(
+                        "{named} is replicated: its reset starts its Replication group anew"
+                    ));
+                }
                 match (state, &s.moving) {
                     (None, _) => return Err(format!("no Node {node} in the cluster")),
                     (Some(NodeState::Draining), _) => {
@@ -1849,6 +1948,88 @@ impl Catalog {
                 c.activate(&BTreeSet::new());
                 c.version = version;
             }
+            Change::GroupStartedAnew {
+                id,
+                shard,
+                read,
+                shard_incarnation,
+                from,
+            } => {
+                if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
+                    return Err(why);
+                }
+                let (StartedFrom::Survivor { node } | StartedFrom::Nothing { node }) = from;
+                let state = self.nodes.get(&node).map(|n| n.state);
+                let c = self.find(id, CollectionState::Active)?;
+                let held = c.version;
+                let s = shard_of(c, shard)?;
+                if held != read {
+                    return Err(format!(
+                        "Collection {id} changed at version {held}, after the call read it at {read}: call again"
+                    ));
+                }
+                if shard_incarnation <= s.shard_incarnation {
+                    return Err(format!(
+                        "Shard {shard} of {id} runs under Shard incarnation {}: its group does not start anew under {shard_incarnation}",
+                        s.shard_incarnation
+                    ));
+                }
+                match (state, from) {
+                    (None, _) => return Err(format!("no Node {node} in the cluster")),
+                    (Some(NodeState::Draining), StartedFrom::Nothing { .. }) => {
+                        return Err(format!("Node {node} is draining"))
+                    }
+                    _ => {}
+                }
+                s.data_replicas = BTreeSet::from([node]);
+                s.search_only_replicas.clear();
+                s.moving = None;
+                s.indexed.clear();
+                s.reported_primary = None;
+                (s.shard_incarnation, s.started_from) = (shard_incarnation, Some(from));
+                (s.placement, s.replacements) = match from {
+                    StartedFrom::Survivor { .. } => (BTreeSet::from([node]), BTreeMap::new()),
+                    // Placed once it reports it holds none of the Shard, as a Node replacing a
+                    // Data Replica, here itself.
+                    StartedFrom::Nothing { .. } => {
+                        (BTreeSet::new(), BTreeMap::from([(node, node)]))
+                    }
+                };
+                if let StartedFrom::Nothing { .. } = from {
+                    s.reset = Some(version);
+                }
+                c.activate(&BTreeSet::new());
+                c.version = version;
+            }
+            Change::DataReplicaPlaced { id, shard, node } => {
+                if let Some(why) = self.refuses_below_level(Level::REPLICATION, REPLICATED) {
+                    return Err(why);
+                }
+                let state = self.nodes.get(&node).map(|n| n.state);
+                let c = self.find(id, CollectionState::Active)?;
+                let wanted = c.data_replicas as usize;
+                let s = shard_of(c, shard)?;
+                if let Some(m) = &s.moving {
+                    return Err(format!(
+                        "Shard {shard} of {id} lists Move {}: one change at a time",
+                        m.id
+                    ));
+                }
+                if let Some((x, y)) = s.replacements.first_key_value() {
+                    return Err(format!("Shard {shard} of {id} replaces its Data Replica on {x} by {y}: one change at a time"));
+                }
+                if s.data_replicas.len() >= wanted {
+                    return Err(format!(
+                        "Shard {shard} of {id} holds the {wanted} Data Replicas its Collection asks"
+                    ));
+                }
+                if state != Some(NodeState::Active) || s.placement.contains(&node) {
+                    return Err(format!("Node {node} is out of the cluster, draining or holds a Replica of Shard {shard} of {id}"));
+                }
+                s.data_replicas.insert(node);
+                s.replacements.insert(node, node);
+                c.version = version;
+            }
         }
         self.version = version;
         Ok(version)
@@ -1898,6 +2079,11 @@ impl Catalog {
                 "{named} replaces its Data Replica on {x} by {y}: one at a time"
             ));
         }
+        if s.data_replicas.len() == 1 {
+            return Err(format!(
+                "{named} has one Data Replica, its Replication group started anew: move its Replicas once it has the others its Collection asks"
+            ));
+        }
         if source == destination || s.data_replicas.contains(&destination) {
             return Err(format!(
                 "Node {destination} holds a Data Replica of {named}"
@@ -1942,6 +2128,14 @@ impl Catalog {
     /// that hold no Replica of it and replace none of its Data Replicas, as a create places one.
     pub fn search_only_free(&self, s: &ShardRange) -> Option<Uuid> {
         Self::free_for(&self.held(), s)
+    }
+
+    /// The Node a Data Replica of Shard `s` is placed on, one short ([`Change::DataReplicaPlaced`]):
+    /// as [`Catalog::search_only_free`], but for the Nodes `down`, on which its group would wait.
+    pub fn data_replica_free(&self, s: &ShardRange, down: &BTreeSet<Uuid>) -> Option<Uuid> {
+        let mut held = self.held();
+        held.retain(|n, _| !down.contains(n));
+        Self::free_for(&held, s)
     }
 
     /// [`Catalog::search_only_free`], of the Nodes `held` ([`Catalog::held`]).
@@ -2437,6 +2631,8 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
             replacements: BTreeMap::new(),
             indexed: BTreeMap::new(),
             reported_primary: None,
+            shard_incarnation: 0,
+            started_from: None,
         })
         .collect()
 }
@@ -2465,10 +2661,6 @@ fn search_only(
     }
 }
 
-/// What a Collection whose Shards run Replication groups refuses ([`Collection::refuses`]).
-pub const MOVE: &str = "a Move of one of its Shards";
-pub const RESET: &str = "a reset of one of its Shards";
-
 /// What [`Level::HEARTBEAT`] adds, as its refusals name it.
 pub const HEARTBEAT: &str = "the Replication groups' heartbeat";
 
@@ -2477,21 +2669,6 @@ pub const REPLICATED: &str =
     "replicated Collections (`data_replicas` above 1, or `search_replicas` above it)";
 
 impl Collection {
-    /// Why this Collection refuses `what` ([`MOVE`], [`RESET`]), if it does: one whose Shards
-    /// run Replication groups serves only writes, gets, searches, alters, Moves, Delete jobs and
-    /// Codebooks for now (alters since thoth-ng-5eyq.26.11, Moves since thoth-ng-5eyq.26.7,
-    /// Delete jobs since thoth-ng-5eyq.26.12).
-    ///
-    /// shortcut: a replicated Collection takes no reset (thoth-ng-5eyq.26 owes it).
-    pub fn refuses(&self, what: &str) -> Option<String> {
-        (self.data_replicas > 1 && what != MOVE).then(|| {
-            format!(
-                "Collection `{}` has {} Data Replicas per Shard, each Shard a Replication group: {what} is refused for it, as only writes, gets, searches, alters, Moves and Delete jobs are served for such a Collection yet",
-                self.name, self.data_replicas
-            )
-        })
-    }
-
     /// The identity of the Shard at `at` in `shards`.
     pub fn identity(&self, at: usize) -> ShardIdentity {
         ShardIdentity {
@@ -5167,6 +5344,170 @@ mod tests {
             why.contains("no Data Replica its group takes back"),
             "{why}"
         );
+    }
+
+    /// thoth-ng-5eyq.26.10: a Replication group started anew from a survivor has that Replica
+    /// alone, a Search-only Replica's Node too, and one draining; from nothing, its Node joins the
+    /// Placement only once it reports it holds none of the Shard, and the Shard records a reset.
+    /// Either way what the Shard listed goes: its other Replicas, a replacement, its Move, and what
+    /// its Replicas reported with the term they did. Only the record of what it started from tells
+    /// the Node that keeps its state from the one that removes it.
+    #[test]
+    fn a_group_started_anew_has_one_data_replica_and_keeps_or_removes_its_state_as_recorded() {
+        let n = Uuid::from_u128;
+        let (mut catalog, id, body, _) = activating_on(6);
+        catalog
+            .apply(indexed(id, n(1), 0, Some(9), &[body]))
+            .unwrap();
+        catalog.apply(replicated_move(id, Some(1), 5)).unwrap();
+        for node in [n(4), n(6)] {
+            let draining = true;
+            catalog.apply(Change::Drain { node, draining }).unwrap();
+        }
+        let shard = |catalog: &Catalog| catalog.collections[0].shards[0].clone();
+        let read = catalog.collections[0].version;
+        let anew = |shard_incarnation, from| Change::GroupStartedAnew {
+            id,
+            shard: 1,
+            read,
+            shard_incarnation,
+            from,
+        };
+        let survivor = StartedFrom::Survivor { node: n(4) };
+        let nothing = StartedFrom::Nothing { node: n(3) };
+        let before = shard(&catalog);
+        assert!(before.moving.is_some() && before.reported_primary.is_some());
+        assert_eq!(before.starts_anew(n(4)), None);
+
+        let mut kept = catalog.clone();
+        let at = kept.apply(anew(1, survivor)).unwrap();
+        assert_eq!(kept.collections[0].version, at, "its Nodes reconcile it");
+        let expected = ShardRange {
+            data_replicas: BTreeSet::from([n(4)]),
+            placement: BTreeSet::from([n(4)]),
+            search_only_replicas: BTreeMap::new(),
+            replacements: BTreeMap::new(),
+            moving: None,
+            indexed: BTreeMap::new(),
+            reported_primary: None,
+            shard_incarnation: 1,
+            started_from: Some(survivor),
+            ..before.clone()
+        };
+        assert_eq!(shard(&kept), expected);
+        assert_eq!(expected.starts_anew(n(4)), Some(survivor));
+        assert!(!expected.starts_empty(n(4)) && !expected.rebuilds(n(4)));
+        assert_eq!(expected.starts_anew(n(3)), None);
+        // Its group's claims start again below the term recorded before.
+        kept.apply(indexed(id, n(4), 0, Some(2), &[])).unwrap();
+
+        let mut empty = catalog.clone();
+        let at = empty.apply(anew(4, nothing)).unwrap();
+        let expected = ShardRange {
+            data_replicas: BTreeSet::from([n(3)]),
+            placement: BTreeSet::new(),
+            replacements: BTreeMap::from([(n(3), n(3))]),
+            shard_incarnation: 4,
+            started_from: Some(nothing),
+            reset: Some(at),
+            ..expected
+        };
+        assert_eq!(shard(&empty), expected);
+        assert!(expected.starts_empty(n(3)) && !expected.starts_empty(n(4)));
+        let (shard_id, node) = (1, n(3));
+        let reported = Change::ReplacementEmpty {
+            id,
+            shard: shard_id,
+            node,
+        };
+        empty.apply(reported).unwrap();
+        let s = shard(&empty);
+        assert_eq!(s.placement, BTreeSet::from([n(3)]));
+        assert_eq!(s.starts_anew(n(3)), Some(nothing));
+        assert!(!s.starts_empty(n(3)), "emptied once");
+
+        // Refused, nothing changed.
+        let refused = |catalog: &Catalog, change: Change| {
+            let mut c = catalog.clone();
+            let why = c.apply(change).unwrap_err();
+            assert_eq!(c, *catalog);
+            why
+        };
+        assert!(refused(&kept, anew(2, survivor)).contains("changed at version"));
+        assert!(refused(&catalog, anew(0, survivor)).contains("does not start anew under 0"));
+        let gone = StartedFrom::Survivor { node: n(9) };
+        assert!(refused(&catalog, anew(1, gone)).contains("no Node"));
+        let draining = StartedFrom::Nothing { node: n(6) };
+        assert!(refused(&catalog, anew(1, draining)).contains("draining"));
+        let mut below = catalog.clone();
+        below.level = Some(Level(0, 0, 3));
+        assert!(refused(&below, anew(1, survivor)).contains("the cluster level is 0.0.3"));
+        let (shard, node) = (1, n(5));
+        let reset = Change::ResetShard { id, shard, node };
+        assert!(refused(&catalog, reset).contains("is replicated"));
+    }
+
+    /// thoth-ng-5eyq.26.10: a group started anew is given the Data Replicas its Collection asks
+    /// one at a time, each on a free Node its Primary Replica names, listed as replacing itself
+    /// until its group made it a Data Replica; no Move of its one Data Replica starts meanwhile,
+    /// and a Node down is not offered.
+    #[test]
+    fn a_group_started_anew_is_given_its_data_replicas_one_at_a_time() {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(5);
+        let id = catalog.collections[0].id;
+        let placed = |node| Change::DataReplicaPlaced { id, shard: 1, node };
+        let shard = |catalog: &Catalog| catalog.collections[0].shards[0].clone();
+        let refused = |catalog: &Catalog, change| catalog.clone().apply(change).unwrap_err();
+        assert!(refused(&catalog, placed(n(5))).contains("holds the 3 Data Replicas"));
+        let anew = Change::GroupStartedAnew {
+            id,
+            shard: 1,
+            read: catalog.collections[0].version,
+            shard_incarnation: 1,
+            from: StartedFrom::Survivor { node: n(2) },
+        };
+        catalog.apply(anew).unwrap();
+        assert!(refused(&catalog, replicated_move(id, Some(2), 5)).contains("one Data Replica"));
+        assert!(refused(&catalog, placed(n(2))).contains("holds a Replica"));
+        assert!(refused(&catalog, placed(n(9))).contains("out of the cluster"));
+        let s = shard(&catalog);
+        assert_eq!(catalog.data_replica_free(&s, &BTreeSet::new()), Some(n(1)));
+        let down = BTreeSet::from([n(1), n(3)]);
+        assert_eq!(catalog.data_replica_free(&s, &down), Some(n(4)));
+        let all = (1..=5).map(n).collect();
+        assert_eq!(catalog.data_replica_free(&s, &all), None);
+        for node in [n(4), n(1)] {
+            catalog.apply(placed(node)).unwrap();
+            let s = shard(&catalog);
+            assert_eq!(s.replacements, BTreeMap::from([(node, node)]));
+            assert!(s.data_replicas.contains(&node) && !s.placement.contains(&node));
+            assert_eq!(s.starts_anew(n(2)), None, "not alone");
+            assert!(refused(&catalog, placed(n(5))).contains("one change at a time"));
+            let (shard_id, by) = (1, node);
+            for change in [
+                Change::ReplacementEmpty {
+                    id,
+                    shard: shard_id,
+                    node,
+                },
+                Change::DataReplicaReplaced {
+                    id,
+                    shard: shard_id,
+                    node,
+                    by,
+                },
+            ] {
+                if let Change::DataReplicaReplaced { .. } = change {
+                    assert!(shard(&catalog).rebuilds(node), "joining, its state lost");
+                }
+                catalog.apply(change).unwrap();
+            }
+        }
+        let s = shard(&catalog);
+        assert_eq!(s.data_replicas, BTreeSet::from([n(1), n(2), n(4)]));
+        assert_eq!(s.placement, s.data_replicas);
+        assert!(refused(&catalog, placed(n(5))).contains("holds the 3 Data Replicas"));
     }
 
     /// thoth-ng-5eyq.26.7: the report of a replacement its group made is recorded even when the

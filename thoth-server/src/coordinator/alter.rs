@@ -178,6 +178,7 @@ impl Coordinator {
                 collection_id: c.id,
                 shard: shard.identity.shard_id,
                 cause,
+                lost: false,
             });
             aligned = false;
         }

@@ -35,6 +35,7 @@ use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult,
     TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
+use openraft::storage::RaftLogStorage;
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use openraft::ReadPolicy;
 use openraft::{EmptyNode, LinearizerOption, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
@@ -74,7 +75,16 @@ pub(crate) enum GroupCall {
         shard: ShardIdentity,
         to: NodeId,
         message: GroupMessage,
+        /// The Shard incarnation it is sent under: answered only by a Replica that runs under it
+        /// ([`Groups::running_replica`], INVARIANTS.md RS12). 0, and not written, before the
+        /// Shard's group first starts anew.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shard_incarnation: u64,
     },
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -361,16 +371,21 @@ fn cbor(message: &impl Serialize) -> Vec<u8> {
 }
 
 /// What a Node serves: each group's Raft messages, answered by the Replica of the Shard and
-/// Node they name among the groups `find` gives (an error once it holds none: the caller takes
-/// the Replica to be unreachable), and every other request through `rest`.
+/// Node they name among the groups `find` gives (an error once it holds none, or under another
+/// Shard incarnation: the caller takes the Replica to be unreachable), and every other request
+/// through `rest`.
 pub(crate) fn handler<F>(find: F, rest: Handler) -> Handler
 where
     F: Fn() -> Result<Arc<Groups>, String> + Send + Sync + 'static,
 {
     let find = Arc::new(find);
     Arc::new(move |request: Vec<u8>| {
-        let Ok(GroupCall::ShardGroup { shard, to, message }) =
-            ciborium::from_reader::<GroupCall, _>(&request[..])
+        let Ok(GroupCall::ShardGroup {
+            shard,
+            to,
+            message,
+            shard_incarnation: under,
+        }) = ciborium::from_reader::<GroupCall, _>(&request[..])
         else {
             return rest(request);
         };
@@ -379,7 +394,7 @@ where
             fn answer<T: Serialize>(answer: Result<T, impl Display>) -> Vec<u8> {
                 cbor(&answer.map_err(|e| e.to_string()))
             }
-            let found = groups.and_then(|g| Ok((g.running_replica(shard, to)?, g)));
+            let found = groups.and_then(|g| Ok((g.running_replica(shard, to, under)?, g)));
             let (replica, groups) = match found {
                 Ok(found) => found,
                 Err(why) => return answer::<()>(Err(why)),
@@ -692,6 +707,8 @@ struct Network {
     transport: Arc<dyn Transport>,
     catalog: Weak<CatalogStore>,
     chunk_bytes: usize,
+    /// The Shard incarnation its messages are sent under: its Replica's.
+    shard_incarnation: u64,
 }
 
 impl Network {
@@ -705,6 +722,7 @@ impl Network {
             chunk_bytes: self.chunk_bytes,
             refusals: Backoff::default(),
             wait: Arc::new(Mutex::new(SNAPSHOT_AGAIN_AFTER)),
+            shard_incarnation: self.shard_incarnation,
         }
     }
 }
@@ -730,6 +748,7 @@ struct ToReplica {
     refusals: Backoff,
     /// How long after the last message that failed openraft sends the next ([`Self::backoff`]).
     wait: Arc<Mutex<Duration>>,
+    shard_incarnation: u64,
 }
 
 /// Why a Shard snapshot was not installed.
@@ -787,6 +806,7 @@ impl ToReplica {
             shard: self.shard,
             to: self.to,
             message,
+            shard_incarnation: self.shard_incarnation,
         };
         let answer = tokio::time::timeout(ttl, self.transport.call(&address, cbor(&call))).await;
         let late = |_| unreachable(&format!("no answer from `{address}` within {ttl:?}"));
@@ -1023,6 +1043,9 @@ fn node_of(catalog: &Catalog, shard: ShardIdentity, id: NodeId) -> Option<Uuid> 
 /// a Node that lost its data never starts a second history of the Shard (replication design
 /// section 9, "Lossy recovery under a new Shard incarnation").
 ///
+/// Only the group of the create: one that starts anew under a later Shard incarnation is started
+/// by the Replica its Catalog names alone (INVARIANTS.md RS12), and initialized by none.
+///
 /// shortcut: a group whose initializing Node is down at the create does not form until it
 /// returns, and never if it is lost for good, not even drained, as no Primary Replica then
 /// replaces its Data Replica; and the pick is made from the Data Replicas the Catalog lists as
@@ -1047,8 +1070,9 @@ fn seed() -> u64 {
 enum Member {
     /// For the start numbered so, over its Shard: deciding its group's timing, or waiting for
     /// another Replica's open to, then opening its Replication WAL and Raft under its Shard's
-    /// gate, holding its Shard only from there ([`Groups::start`]), under its id in its group.
-    Starting(u64, Weak<Shard>, NodeId),
+    /// gate, holding its Shard only from there ([`Groups::start`]), under its id in its group and
+    /// the Shard incarnation its Catalog names.
+    Starting(u64, Weak<Shard>, NodeId, u64),
     Running(Arc<Replica>),
     /// Did not open, logged with why then.
     Failed,
@@ -1471,13 +1495,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Lists Shard `identity` in `list`, the Shards not open, for `why`, its Collection named as
-/// `catalog` holds it: its Replica did not start.
+/// Lists Shard `identity` in `list`, the Shards not open, for `why`, and whether as its state is
+/// lost here, its Collection named as `catalog` holds it: its Replica did not start.
 fn not_open(
     list: &Mutex<Vec<NotOpen>>,
     catalog: &Weak<CatalogStore>,
     identity: ShardIdentity,
-    why: String,
+    (why, lost): (String, bool),
 ) {
     crate::host::shard_open_gauge(identity).set(0.0);
     let catalog = catalog.upgrade().map(|c| c.snapshot());
@@ -1489,6 +1513,7 @@ fn not_open(
         collection_id: Uuid::from_u128(identity.collection_id),
         shard: identity.shard_id,
         cause: why,
+        lost,
     });
 }
 
@@ -1831,7 +1856,7 @@ impl Groups {
     pub(crate) fn starting(&self, identity: ShardIdentity) {
         // Start 0 over no Shard; under id 0, which no Replica's id in its group is.
         let (start, id) = (0, 0);
-        lock(&self.members).insert(identity, Member::Starting(start, Weak::new(), id));
+        lock(&self.members).insert(identity, Member::Starting(start, Weak::new(), id, 0));
     }
 
     /// The configuration every group of this Node runs with, [`beat`] at the timing [`decide`]
@@ -1909,13 +1934,15 @@ impl Groups {
         self.node
     }
 
-    /// The messages of this Node's Replica of Shard `shard` to the others of its group.
-    fn network(&self, shard: ShardIdentity) -> Network {
+    /// The messages of this Node's Replica of Shard `shard` to the others of its group, under
+    /// Shard incarnation `shard_incarnation`.
+    fn network(&self, shard: ShardIdentity, shard_incarnation: u64) -> Network {
         Network {
             shard,
             transport: Arc::clone(&self.transport),
             catalog: self.catalog.clone(),
             chunk_bytes: self.chunk_bytes,
+            shard_incarnation,
         }
     }
 
@@ -1979,6 +2006,11 @@ impl Groups {
     /// selection record damaged, or no Applied position), not as its disk failed, is not listed
     /// where its group takes it back (`ShardRange::rebuilds`): its Node rebuilds it, waking the
     /// look at its Replicas ([`Self::on_lost`]), and stays ready meanwhile.
+    ///
+    /// Under the Shard incarnation `under` names, its Catalog's, opening as it says where the
+    /// Replica holds a lower one ([`Start`], INVARIANTS.md RS12): one named to start its group
+    /// anew does so as it opens, and no group of a later Shard incarnation than the first is
+    /// initialized. One that holds a higher runs under its own, whatever its Catalog says.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
@@ -1989,6 +2021,7 @@ impl Groups {
         wal: PathBuf,
         voters: &BTreeSet<Uuid>,
         published: Published,
+        under: (u64, Start),
     ) {
         let start = self.starts.fetch_add(1, Ordering::Relaxed);
         {
@@ -2001,7 +2034,7 @@ impl Groups {
             }
             members.insert(
                 identity,
-                Member::Starting(start, Arc::downgrade(&shard), id),
+                Member::Starting(start, Arc::downgrade(&shard), id, under.0),
             );
         }
         let running = match self.running() {
@@ -2010,15 +2043,16 @@ impl Groups {
                 let why = format!("its runtime did not start: {e}");
                 tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
                 lock(&self.members).insert(identity, Member::Failed);
-                not_open(&self.not_open, &self.catalog, identity, why);
+                not_open(&self.not_open, &self.catalog, identity, (why, false));
                 return;
             }
         };
-        let initialize =
-            id == self.node.as_u128() && initializes(identity, voters) == Some(self.node);
+        let initialize = under.0 == 0
+            && id == self.node.as_u128()
+            && initializes(identity, voters) == Some(self.node);
         let voters: BTreeSet<NodeId> = voters.iter().map(Uuid::as_u128).collect();
         let (fs, syncer) = (Arc::clone(&self.fs), running.syncer.clone());
-        let network = self.network(identity);
+        let mut network = self.network(identity, under.0);
         let options = Options {
             // Decided as it opens.
             raft: Arc::clone(&self.raft),
@@ -2028,10 +2062,10 @@ impl Groups {
             clock: Arc::new(SystemClock),
             freshness_clock: Arc::clone(&self.freshness.clock),
             published: Some(published),
-            shard_incarnation: 0,
-            start: Start::Member,
+            shard_incarnation: under.0,
+            start: under.1,
         };
-        let prober = self.network(identity);
+        let mut prober = self.network(identity, under.0);
         let failures = (!self.unwatched.load(Ordering::SeqCst)).then(|| self.failures.clone());
         let (rule, node, hints) = (self.freshness.clone(), self.node, Arc::clone(&self.hints));
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
@@ -2056,7 +2090,10 @@ impl Groups {
                 LogStore::open(fs, &wal, &syncer, SEGMENT_BYTES)
             });
             let wal = opened.await.map_err(|e| other(e.to_string()))?;
-            let wal = wal.map_err(|e| lost("its Replication WAL: ", e))?;
+            let mut wal = wal.map_err(|e| lost("its Replication WAL: ", e))?;
+            let held = group::held_incarnation(&mut wal, Some(&shard)).await;
+            let held = held.map_err(|e| lost("its Replication WAL: ", e))?;
+            network.shard_incarnation = held.max(under.0);
             let options = Options { raft, ..options };
             let replica = Replica::open(id, Some(shard), placement, wal, network, options).await;
             let replica = replica.map_err(|e| lost("", e))?;
@@ -2111,6 +2148,7 @@ impl Groups {
                             tracing::info!(shard = %identity.label(), "the Replica of a replicated Shard runs");
                             let replica = Arc::new(replica);
                             let weak = Arc::downgrade(&replica);
+                            prober.shard_incarnation = replica.shard_incarnation();
                             tokio::spawn(probe(weak, prober, rule, (node, hints)));
                             let raft = replica.raft().clone();
                             let held = Arc::downgrade(&replica);
@@ -2133,9 +2171,9 @@ impl Groups {
                             }
                             Member::Lost(why)
                         }
-                        Err((why, _)) => {
+                        Err((why, lost)) => {
                             tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
-                            not_open(&listed, &catalog, identity, why);
+                            not_open(&listed, &catalog, identity, (why, lost));
                             Member::Failed
                         }
                     };
@@ -2167,13 +2205,17 @@ impl Groups {
         }
     }
 
-    /// The id in its group of this Node's Replica of Shard `identity`, running or starting: none
-    /// for one that is neither. A Replica whose Catalog gives it another, a Search-only Replica
-    /// promoted in place, is reopened under it (`coordinator::search_only`).
-    pub(crate) fn member_id(&self, identity: ShardIdentity) -> Option<NodeId> {
+    /// The id in its group of this Node's Replica of Shard `identity`, running or starting, and
+    /// the Shard incarnation it runs under: none for one that is neither. A Replica whose Catalog
+    /// gives it another id, a Search-only Replica promoted in place, or names a later Shard
+    /// incarnation, is reopened so (`coordinator::search_only`).
+    pub(crate) fn member(&self, identity: ShardIdentity) -> Option<(NodeId, u64)> {
         match lock(&self.members).get(&identity)? {
-            Member::Running(replica) => Some(replica.raft().metrics().borrow_watched().id),
-            Member::Starting(.., id) => Some(*id),
+            Member::Running(replica) => {
+                let id = replica.raft().metrics().borrow_watched().id;
+                Some((id, replica.shard_incarnation()))
+            }
+            Member::Starting(_, _, id, under) => Some((*id, *under)),
             Member::Failed | Member::Lost(_) => None,
         }
     }
@@ -2196,14 +2238,30 @@ impl Groups {
     /// This Node's running Replica of Shard `identity`, for a message to the Replica `to`: its
     /// id in the group, its Node's for a Data Replica, its Replica incarnation for a Search-only
     /// Replica. A message for another Node, or for an incarnation this Node no longer runs, is
-    /// refused: such a Replica is fenced, and its Primary Replica takes it for unreachable.
-    fn running_replica(&self, identity: ShardIdentity, to: NodeId) -> Result<Arc<Replica>, String> {
+    /// refused: such a Replica is fenced, and its Primary Replica takes it for unreachable. So is
+    /// one sent under another Shard incarnation than the Replica's, `under`: the group of before
+    /// an operator started it anew, and the one after, never hear each other (INVARIANTS.md RS12).
+    fn running_replica(
+        &self,
+        identity: ShardIdentity,
+        to: NodeId,
+        under: u64,
+    ) -> Result<Arc<Replica>, String> {
         let running = match lock(&self.members).get(&identity) {
             Some(Member::Running(replica)) => Some(Arc::clone(replica)),
             _ => None,
         };
         match running {
-            Some(replica) if replica.raft().metrics().borrow_watched().id == to => Ok(replica),
+            Some(replica) if replica.raft().metrics().borrow_watched().id == to => {
+                match replica.shard_incarnation() {
+                    held if held == under => Ok(replica),
+                    held => Err(format!(
+                        "Replica {} of Shard {} runs under Shard incarnation {held}, not {under}",
+                        Uuid::from_u128(to),
+                        identity.label()
+                    )),
+                }
+            }
             _ => Err(format!(
                 "no Replica {} of Shard {} runs on Node {}",
                 Uuid::from_u128(to),
@@ -2712,8 +2770,9 @@ impl Groups {
 
     /// Whether a Primary Replica of Shard `identity`, asked on each Node of `data_replicas` in
     /// turn, confirms past a Read barrier that its group's committed and effective Membership
-    /// hold no Replica but those of `kept` ([`GroupMessage::Membership`]): why not otherwise, as
-    /// no Data Replica confirmed it, or one holds another. For a Node whose Replica the Catalog
+    /// hold no Replica but those of `kept` ([`GroupMessage::Membership`]), asked under Shard
+    /// incarnation `under`, the Catalog's: why not otherwise, as no Data Replica confirmed it, or
+    /// one holds another. For a Node whose Replica the Catalog
     /// no longer places, before it reclaims its state
     /// (replication design section 9, "A Replica removed while cut off"). Blocking, for a thread of
     /// its own: it waits on other Nodes, never on the reconcile or under `changes`.
@@ -2722,12 +2781,14 @@ impl Groups {
         identity: ShardIdentity,
         data_replicas: &BTreeSet<Uuid>,
         kept: &BTreeSet<NodeId>,
+        under: u64,
     ) -> Result<(), String> {
         let running = self.running().map_err(|e| e.to_string())?;
+        let network = self.network(identity, under);
         running.runtime.block_on(async {
             let mut why = Vec::new();
             for node in data_replicas {
-                let to = self.network(identity).to(node.as_u128());
+                let to = network.to(node.as_u128());
                 let asked = to.call_within::<Vec<NodeId>>(GroupMessage::Membership, LEADING_WAIT * 2);
                 match asked.await {
                     Ok(held) => match (held.iter()).find(|id| !kept.contains(id)) {
@@ -2741,6 +2802,38 @@ impl Groups {
                 }
             }
             Err(why.join("; "))
+        })
+    }
+
+    /// The Shard incarnation and the last entry that the Replication WAL of this Node's Replica of
+    /// Shard `identity`, kept at `placement`, holds, where that Replica does not run: none
+    /// without a Replication WAL. An error of a state lost ([`thoth_replication::state_lost`]) for
+    /// one damaged, or where its Replica runs or opens. Under the Shard's gate, so no open here
+    /// overlaps it. Blocking.
+    pub(crate) fn held_on_disk(
+        &self,
+        identity: ShardIdentity,
+        placement: &Placement,
+    ) -> std::io::Result<Option<(u64, Option<EntryId>)>> {
+        let running = self.running()?;
+        let wal = placement.root.join("wal");
+        let names = listed(&*self.fs, &wal).map_err(std::io::Error::other)?;
+        if !names.iter().any(|n| n.ends_with(".segment")) {
+            return Ok(None);
+        }
+        let gate = self.gate(identity);
+        running.runtime.block_on(async {
+            // Bounded, as an open held on its disk holds the gate: its caller asks again.
+            let one = tokio::time::timeout(MEMBERSHIP_WITHIN, gate.lock()).await;
+            let _one = one.map_err(std::io::Error::other)?;
+            if self.member(identity).is_some() {
+                return Err(std::io::Error::other("its Replica opens here"));
+            }
+            let fs = Arc::clone(&self.fs);
+            let mut wal = LogStore::<Types>::open(fs, &wal, &running.syncer, SEGMENT_BYTES)?;
+            let held = group::held_incarnation(&mut wal, None).await?;
+            let last = wal.get_log_state().await?.last_log_id;
+            Ok(Some((held, last.as_ref().map(group::entry_id))))
         })
     }
 
@@ -2786,7 +2879,7 @@ impl Groups {
                 let shard = r.shard().as_ref().map_or_else(Weak::new, Arc::downgrade);
                 (Some(Arc::clone(&r)), shard)
             }
-            Some(Member::Starting(_, shard, _)) => (None, shard),
+            Some(Member::Starting(_, shard, ..)) => (None, shard),
             Some(Member::Failed | Member::Lost(_)) | None => (None, Weak::new()),
         };
         let Some(running) = self.running.get() else {
@@ -2862,7 +2955,10 @@ impl Groups {
             // Below 0.0.4 no Data Replica is asked, as a Node of an earlier release reads no
             // `TakesRole`: each is handed the role as before.
             let ask = self.at_replication_level();
-            let leave = |(i, r)| leave(i, r, by, ask.then(|| self.network(i)));
+            let leave = |(i, r): (_, Arc<Replica>)| {
+                let asking = ask.then(|| self.network(i, r.shard_incarnation()));
+                leave(i, r, by, asking)
+            };
             let all = futures_util::future::join_all(replicas.map(leave));
             *leaving = Some(running.runtime.spawn(all));
         }
@@ -3222,6 +3318,9 @@ enum Step {
     /// Has the Catalog place a Search-only Replica anew, the Shard holding fewer on Nodes not
     /// draining than asked and a Node being free (`Change::SearchOnlyPlaced`).
     Place,
+    /// Has the Catalog place a Data Replica on a Node free that is not down, the group having
+    /// started anew with fewer than its Collection asks (`Change::DataReplicaPlaced`).
+    PlaceData,
     /// Adds this Search-only Replica (`Raft::add_learner`): a Search-only Replica the Catalog
     /// places, or the Replica of a Node replacing a Data Replica, under its Node's id.
     Add(NodeId),
@@ -3473,19 +3572,39 @@ fn confirmed_step(
     (confirmed && leads && look(fresh).as_ref() == Some(&step)).then_some(step)
 }
 
-/// [`membership_step`] for Shard `identity` as `catalog` places it, its Replica's metrics `m`.
+/// [`membership_step`] for Shard `identity` as `catalog` places it, its Replica's metrics `m`,
+/// running under Shard incarnation `under`; none by a Catalog that names another: a Replica never
+/// follows one that names a lower, as a recovery of the Catalog that lost a start anew leaves, and
+/// reopens under a later one (INVARIANTS.md RS12). A Shard whose group started anew is given the
+/// Data Replicas its Collection asks, one at a time, before any other Replica is placed or
+/// replaced.
+///
+/// shortcut: from one Data Replica to three the group passes through two, both of which it needs
+/// for every commit, for as long as the third takes to catch up; add both before one change makes
+/// them Data Replicas, if that wait matters at the sizes run (thoth-ng-5eyq.26.23)
 fn step_of(
     catalog: &Catalog,
-    identity: ShardIdentity,
+    (identity, under): (ShardIdentity, u64),
     m: &openraft::RaftMetrics<Types>,
     since: Instant,
 ) -> Option<Step> {
     let (c, at) = crate::coordinator::locate(catalog, identity)?;
-    let active = |n: &Uuid| catalog.nodes.get(n).map(|r| r.state) == Some(NodeState::Active);
     let s = &c.shards[at];
+    if s.shard_incarnation != under {
+        return None;
+    }
+    let active = |n: &Uuid| catalog.nodes.get(n).map(|r| r.state) == Some(NodeState::Active);
     let free = || catalog.search_only_free(s).is_some();
     let room = room(c.search_only_wanted(), s, active, free);
-    membership_step(m, s, active, room, since)
+    let step = membership_step(m, s, active, room, since);
+    let committed = m.membership_config.log_id() == m.committed_membership_config.log_id();
+    let quiet = committed && s.replacements.is_empty() && s.moving.is_none();
+    let after = matches!(step, None | Some(Step::Place | Step::Replace(..)));
+    let short = s.data_replicas.len() < c.data_replicas as usize;
+    match quiet && after && short && free() {
+        true => Some(Step::PlaceData),
+        false => step,
+    }
 }
 
 /// `store`'s Catalog read past a barrier of its own ([`CatalogStore::read_fresh`]), off the
@@ -3495,6 +3614,24 @@ async fn read_fresh(store: &Arc<CatalogStore>) -> Result<Arc<Catalog>, String> {
     let read = tokio::task::spawn_blocking(move || store.read_fresh(MEMBERSHIP_WITHIN)).await;
     let read = read.map_err(|e| format!("the read did not run: {e}"))?;
     read.map_err(|e| e.to_string())
+}
+
+/// Has the Catalog `store` place one more Data Replica of Shard `identity`
+/// ([`Step::PlaceData`]) on the Node returned, free and not down as the Catalog's Leader counts
+/// it: the Nodes just lost are in the cluster still, and hold the fewest Replicas. Why not, if not.
+async fn place_data(store: Arc<CatalogStore>, identity: ShardIdentity) -> Result<Uuid, String> {
+    let asked = Arc::clone(&store);
+    let down = tokio::task::spawn_blocking(move || asked.down()).await;
+    let down = down.map_err(|e| format!("the ask did not run: {e}"))?;
+    let down = down.ok_or("no Leader of the Catalog says which Nodes are down")?;
+    let catalog = store.snapshot();
+    let located = crate::coordinator::locate(&catalog, identity);
+    let (c, at) = located.ok_or("its Collection is dropped")?;
+    let node = catalog.data_replica_free(&c.shards[at], &down);
+    let node = node.ok_or("no Node that is up and not draining is free of the Shard")?;
+    let (id, shard) = (c.id, identity.shard_id);
+    let placed = report(store, Change::DataReplicaPlaced { id, shard, node }).await;
+    placed.map(|()| node)
 }
 
 /// Proposes `change` through `store`, the Catalog, off the groups' runtime: why not if it was
@@ -3535,6 +3672,9 @@ async fn keep_membership(
     let mut metrics = raft.metrics();
     let mut added = None;
     let mut backoff = Backoff::default();
+    let Some(under) = replica.upgrade().map(|r| r.shard_incarnation()) else {
+        return;
+    };
     loop {
         let changed = match added {
             Some(_) => tokio::time::timeout(Duration::from_millis(500), metrics.changed()).await,
@@ -3556,14 +3696,8 @@ async fn keep_membership(
         }
         let since = *added.get_or_insert_with(Instant::now);
         let catalog = store.snapshot();
-        let Some((c, at)) = crate::coordinator::locate(&catalog, identity) else {
-            continue;
-        };
-        let active = |n: &Uuid| catalog.nodes.get(n).map(|r| r.state) == Some(NodeState::Active);
-        let s = &c.shards[at];
-        let free = || catalog.search_only_free(s).is_some();
-        let room = room(c.search_only_wanted(), s, active, free);
-        let step = membership_step(&m, s, active, room, since);
+        let look = |catalog: &Catalog, m: &_| step_of(catalog, (identity, under), m, since);
+        let step = look(&catalog, &m);
         // A Catalog change read from metrics a Primary Replica deposed and not told yet may
         // hold: proposed only once its role is confirmed and its metrics after ask it still.
         let mut unread = None;
@@ -3573,7 +3707,7 @@ async fn keep_membership(
             Some(Step::TakeOut(x)) => match read_fresh(&store).await {
                 Ok(fresh) => {
                     let m = metrics.borrow_watched().clone();
-                    match step_of(&fresh, identity, &m, since) {
+                    match look(&fresh, &m) {
                         Some(Step::TakeOut(again)) if again == x => {
                             let voters = m.membership_config.membership().voter_ids();
                             Some(Step::Promote(
@@ -3595,9 +3729,8 @@ async fn keep_membership(
                 let confirmed = leading(&r, identity, Uuid::from_u128(m.id)).await.is_ok();
                 drop(r);
                 let fresh = metrics.borrow_watched().clone();
-                let again = |m: &_| membership_step(m, s, active, room, since);
                 // None: looked at again at the next change of its metrics or half a second on.
-                confirmed_step(step, confirmed, &fresh, again)
+                confirmed_step(step, confirmed, &fresh, |m| look(&catalog, m))
             }
             step => step,
         };
@@ -3686,6 +3819,13 @@ async fn keep_membership(
                     Err(e) => Some(format!("no Search-only Replica is placed anew yet: {e}")),
                 }
             }
+            Some(Step::PlaceData) => match place_data(store, identity).await {
+                Ok(node) => {
+                    tracing::info!(%shard, %node, "a Data Replica is placed, the Replication group started anew with fewer than its Collection asks");
+                    None
+                }
+                Err(e) => Some(format!("no Data Replica is placed yet, the Replication group started anew with fewer than its Collection asks: {e}")),
+            },
             Some(Step::Replace(node, supersedes)) => {
                 let change = Change::ReplaceDataReplica {
                     id,
@@ -4490,8 +4630,9 @@ mod tests {
         let published: Published = Arc::new(|_| unreachable!("no Replica opens"));
         let (wal, voters) = (root.join("wal"), BTreeSet::from([n(2)]));
         let start = (identity, 2, Arc::clone(&shard), placement, wal);
+        let under = (0, Start::Member);
         groups.start(
-            start.0, start.1, start.2, start.3, start.4, &voters, published,
+            start.0, start.1, start.2, start.3, start.4, &voters, published, under,
         );
         std::thread::sleep(Duration::from_millis(300));
         let began = Instant::now();
@@ -4567,7 +4708,7 @@ mod tests {
     fn a_shard_snapshot_refused_is_sent_again_later_each_time_and_one_not_answered_at_once_whichever_came_first(
     ) {
         let groups = groups_of(Uuid::from_u128(1));
-        let to = || groups.network(shard_of(1)).to(2);
+        let to = || groups.network(shard_of(1), 0).to(2);
         let (quick, ms) = (Duration::from_millis(1), Duration::from_millis);
         // Refused first.
         let mut replica = to();
@@ -4620,7 +4761,16 @@ mod tests {
         let id = node.as_u128();
         // As its host holds its Shard until the Replica does.
         let _host = Arc::clone(&shard);
-        groups.start(identity, id, shard, placement, wal, &voters, published);
+        groups.start(
+            identity,
+            id,
+            shard,
+            placement,
+            wal,
+            &voters,
+            published,
+            (0, Start::Member),
+        );
         let began = Instant::now();
         loop {
             if let Some((_, replica)) = groups.running_replicas().pop() {
@@ -4863,6 +5013,8 @@ mod tests {
             replacements,
             indexed: BTreeMap::new(),
             reported_primary: None,
+            shard_incarnation: 0,
+            started_from: None,
         }
     }
 
@@ -5298,6 +5450,62 @@ mod tests {
         assert_eq!(step(&none, &moved, true), None);
         let full = membership_step(&none, &removed, draining, (0, true), now);
         assert_eq!(full, None);
+    }
+
+    /// thoth-ng-5eyq.26.10: the Primary Replica of a group started anew has the Data Replicas its
+    /// Collection asks placed first, before a Search-only Replica and before its own Data Replica
+    /// on a draining Node is replaced, one at a time, each change committed; and it follows no
+    /// Catalog that names another Shard incarnation than its own.
+    #[test]
+    fn the_primary_replica_of_a_group_started_anew_has_its_data_replicas_placed_first() {
+        let n = Uuid::from_u128;
+        let record = |state| crate::catalog::NodeRecord {
+            addr: Default::default(),
+            state,
+            voter: true,
+            joined: 0,
+        };
+        let mut c = collection(Vec::new());
+        c.search_replicas = Some(4);
+        let mut s = shard([1, 1, 1], &BTreeMap::new(), None);
+        s.shard_incarnation = 2;
+        c.shards = vec![s];
+        let mut catalog = Catalog {
+            nodes: (1..=5).map(|i| (n(i), record(NodeState::Active))).collect(),
+            collections: vec![c],
+            ..Default::default()
+        };
+        let (identity, now) = (shard_of(1), Instant::now());
+        let step = |catalog: &Catalog, m: &_, under| step_of(catalog, (identity, under), m, now);
+        let alone = metrics(&[1], &[], (3, 3), &[]);
+        assert_eq!(step(&catalog, &alone, 2), Some(Step::PlaceData));
+        assert_eq!(step(&catalog, &alone, 1), None, "of a Catalog ahead");
+        assert_eq!(step(&catalog, &alone, 3), None, "of a Catalog behind");
+        assert_eq!(step(&catalog, &metrics(&[1], &[], (4, 3), &[]), 2), None);
+        catalog.nodes.insert(n(1), record(NodeState::Draining));
+        assert_eq!(step(&catalog, &alone, 2), Some(Step::PlaceData));
+        catalog.nodes.insert(n(1), record(NodeState::Active));
+        // One placed: added, made a Data Replica and reported as one lost and rebuilt is.
+        let s = &mut catalog.collections[0].shards[0];
+        s.data_replicas.insert(n(2));
+        s.replacements.insert(n(2), n(2));
+        assert_eq!(step(&catalog, &alone, 2), None);
+        catalog.collections[0].shards[0].placement.insert(n(2));
+        assert_eq!(step(&catalog, &alone, 2), Some(Step::Add(2)));
+        let caught_up = metrics(&[1], &[2], (5, 5), &[(2, 5)]);
+        let both = BTreeSet::from([1, 2]);
+        assert_eq!(step(&catalog, &caught_up, 2), Some(Step::Promote(both)));
+        let made = metrics(&[1, 2], &[], (6, 6), &[(2, 6)]);
+        assert_eq!(step(&catalog, &made, 2), Some(Step::Replaced(n(2), n(2))));
+        // The Data Replicas there, the Search-only Replica.
+        let s = &mut catalog.collections[0].shards[0];
+        s.replacements.clear();
+        assert_eq!(step(&catalog, &made, 2), Some(Step::PlaceData));
+        let s = &mut catalog.collections[0].shards[0];
+        s.data_replicas.insert(n(3));
+        s.placement.insert(n(3));
+        let three = metrics(&[1, 2, 3], &[], (8, 8), &[(2, 8), (3, 8)]);
+        assert_eq!(step(&catalog, &three, 2), Some(Step::Place));
     }
 
     /// A Replication WAL's directory is looked for through the Node's `Fs`, as every other file

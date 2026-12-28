@@ -101,6 +101,15 @@ pub fn term_within(term: u64) -> u64 {
     term & ((1 << INCARNATION_SHIFT) - 1)
 }
 
+/// The Shard incarnation a Replica holds, its Replication WAL `wal` and its Shard `shard`, if it
+/// has one: the higher of its durable vote's ([`incarnation_of`]) and its Replication
+/// checkpoint's. Any Replica votes under a Shard incarnation before it holds an entry of it.
+pub async fn held_incarnation(wal: &mut LogStore<Types>, shard: Option<&Shard>) -> io::Result<u64> {
+    let voted = (wal.read_vote().await?).map_or(0, |v| incarnation_of(v.leader_id.term));
+    let recorded = shard.and_then(Shard::replication_checkpoint);
+    Ok(voted.max(recorded.map_or(0, |c| c.shard_incarnation)))
+}
+
 /// How a Replica opens under a Shard incarnation above the one it holds (INVARIANTS.md RS12), as
 /// its Node's Catalog says.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2024,9 +2033,7 @@ impl StateMachine {
     /// Settles the Shard incarnation Replica `id` runs under, before its Raft starts, and starts
     /// its group anew there if this Replica is to (INVARIANTS.md RS12): `named`, its Node's
     /// Catalog's, `start` saying how it opens there if it holds a lower one; or the one it holds,
-    /// if higher, as after a restart on a Catalog of before the change. What it holds is the
-    /// higher of its Replication checkpoint's and its durable vote's ([`incarnation_of`]): any
-    /// Replica votes under a Shard incarnation before it holds an entry of it.
+    /// if higher ([`held_incarnation`]), as after a restart on a Catalog of before the change.
     ///
     /// openraft has no call that changes a Membership without a Primary Replica, so a group that
     /// starts anew is written as a Primary Replica of it would leave it, through the log store's
@@ -2047,18 +2054,15 @@ impl StateMachine {
         let logged = self.wal.get_log_state().await?.last_log_id;
         let vote = self.wal.read_vote().await?;
         let last = logged.max(applied);
-        let recorded = (self.shard.get())
-            .and_then(|s| s.replication_checkpoint())
-            .map_or(0, |c| c.shard_incarnation);
-        let voted = vote.map_or(0, |v| incarnation_of(v.leader_id.term));
-        let held = voted.max(recorded);
+        let held = held_incarnation(&mut self.wal, self.shard.get().as_deref()).await?;
         self.shard_incarnation = named.max(held);
         // The term of the Membership entry still to write.
         let first = match (named > held, start, last) {
             (false, ..) => {
                 let entered = last.map_or(0, |l| incarnation_of(l.leader_id.term));
                 let own = vote.filter(|v| v.is_committed() && v.leader_id.voted_for == id);
-                own.filter(|_| entered < voted).map(|v| v.leader_id.term)
+                let term = own.map(|v| v.leader_id.term);
+                term.filter(|t| entered < incarnation_of(*t))
             }
             (true, Start::Member, None) => None,
             (true, Start::Member, Some(last)) => {

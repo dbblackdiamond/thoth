@@ -650,6 +650,27 @@ fn changes_0_0_4() -> Vec<Change> {
             shard: 1,
             node: node(2),
         },
+        // A Replication group started anew, from a survivor and from nothing, and one more of its
+        // Data Replicas placed (thoth-ng-5eyq.26.10).
+        Change::GroupStartedAnew {
+            id,
+            shard: 1,
+            read: 41,
+            shard_incarnation: 1,
+            from: StartedFrom::Survivor { node: node(3) },
+        },
+        Change::GroupStartedAnew {
+            id,
+            shard: 2,
+            read: 42,
+            shard_incarnation: 3,
+            from: StartedFrom::Nothing { node: n4 },
+        },
+        Change::DataReplicaPlaced {
+            id,
+            shard: 1,
+            node: node(5),
+        },
     ]
 }
 
@@ -726,7 +747,9 @@ fn every_change_has_a_fixture(change: &Change) {
         | Change::DataReplicaReplaced { .. }
         | Change::ShardIndexesActive { .. }
         | Change::SearchOnlyPlaced { .. }
-        | Change::DataReplicaLost { .. } => {}
+        | Change::DataReplicaLost { .. }
+        | Change::GroupStartedAnew { .. }
+        | Change::DataReplicaPlaced { .. } => {}
     }
 }
 
@@ -778,7 +801,8 @@ fn log_0_0_4() -> Log {
 /// [`applied_0_0_3`] once every Node runs 0.0.4: the cluster level raised, the Replication
 /// groups' heartbeat recorded, the timing two Nodes run, the second's rolling out a change, and
 /// [`replicated`] created, its second Shard replacing its Data Replica on Node 3, which drains,
-/// by Node 4, whose Search-only Replica it no longer places.
+/// by Node 4, whose Search-only Replica it no longer places; one whose Shard reports a definition
+/// pending; and one whose Shards' groups started anew, from a survivor and from nothing.
 fn applied_0_0_4() -> Applied {
     let mut catalog = (*applied_0_0_3().catalog).clone();
     for node in catalog.nodes.values_mut() {
@@ -810,6 +834,20 @@ fn applied_0_0_4() -> Applied {
     ]);
     s.reported_primary = Some((7, node(1)));
     catalog.collections.push(activating);
+    let mut anew = replicated();
+    (anew.name, anew.id) = ("anew".into(), collection_id(5));
+    for (s, from) in anew.shards.iter_mut().zip([
+        StartedFrom::Survivor { node: node(3) },
+        StartedFrom::Nothing { node: node(3) },
+    ]) {
+        s.data_replicas = BTreeSet::from([node(3)]);
+        s.search_only_replicas.clear();
+        (s.shard_incarnation, s.started_from) = (2, Some(from));
+        s.placement = BTreeSet::from([node(3)]);
+    }
+    (anew.shards[1].placement, anew.shards[1].reset) = (BTreeSet::new(), Some(43));
+    anew.shards[1].replacements = BTreeMap::from([(node(3), node(3))]);
+    catalog.collections.push(anew);
     Applied {
         catalog: Arc::new(catalog),
         ..applied()
@@ -916,12 +954,16 @@ fn group_messages() -> Vec<GroupCall> {
         // (thoth-ng-5eyq.26.14), answered with `takes_role`.
         GroupMessage::TakesRole,
     ];
-    let call = |message| GroupCall::ShardGroup {
+    let call = |message, shard_incarnation| GroupCall::ShardGroup {
         shard: group_shard(),
         to: id(2),
         message,
+        shard_incarnation,
     };
-    messages.into_iter().map(call).collect()
+    // Each under the first Shard incarnation, which is not written; the last under a later one
+    // (thoth-ng-5eyq.26.10).
+    let first = messages.into_iter().map(|m| call(m, 0));
+    first.chain([call(GroupMessage::Membership, 3)]).collect()
 }
 
 /// The answers to a Replication group's messages, each as `Result<_, String>`, its refusal `Err`.

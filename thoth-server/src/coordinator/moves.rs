@@ -177,6 +177,7 @@ impl Coordinator {
                 collection_id: c.id,
                 shard: shard_id,
                 cause,
+                lost: false,
             });
         }
     }
