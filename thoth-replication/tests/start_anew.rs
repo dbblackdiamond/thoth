@@ -391,7 +391,11 @@ fn a_survivor_whose_install_was_cut_before_its_purge_starts_its_group_anew() {
 #[test]
 fn a_replica_not_to_start_its_group_anew_is_refused_and_writes_nothing() {
     run(async {
-        let mut g = Group::start(Setup::paused(65)).await;
+        // No Pack is sealed meanwhile, on the machine's clock: a seal would publish the last entry's
+        // checkpoint before its purge below, which then takes nothing a reopen needs.
+        let mut setup = Setup::paused(65);
+        setup.engine.log.seal_age = Duration::from_secs(86_400);
+        let mut g = Group::start(setup).await;
         let p = g.wait_primary(None).await;
         g.write(p, "w", "v").await.unwrap();
         g.wait_all_applied(p).await;
