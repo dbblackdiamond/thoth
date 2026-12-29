@@ -2349,7 +2349,10 @@ fn lists_of_another_segment_or_a_codebook_of_another_collection_are_corrupt() {
 
 #[test]
 fn an_ordinal_beyond_the_rowset_or_more_entries_than_it_holds_are_corrupt() {
-    let h = harness_with(vector_config(64, 8, 8));
+    // No lists file resident: each search reads the file as it is then, not an earlier copy.
+    let mut c = vector_config(64, 8, 8);
+    c.memory.ann_resident_bytes = 1;
+    let h = harness_with(c);
     let (shard, model, index, _d) = indexed(&h, 200);
     let pin = shard.pin();
     let s = &pin.manifest().segments[0];
@@ -2378,13 +2381,13 @@ fn an_ordinal_beyond_the_rowset_or_more_entries_than_it_holds_are_corrupt() {
         index.search(&shard.search_view_latest(), &q, 1),
         Err(VectorError::Corrupt { .. })
     ));
-    // One entry more than the Rowset holds, far from every query, in the last list.
+    // One entry more than the Rowset holds, an ordinal of it in a second list: only the count
+    // tells.
     std::fs::write(&path, &good).unwrap();
     rewrite_lists(&path, |lists| {
-        lists.last_mut().unwrap().push((
-            doc_keys + 7,
-            vec![255; thoth_format::code_len(PQ_SUBQUANTIZERS)],
-        ));
+        let another = (lists.iter_mut()).find(|l| l.last().is_some_and(|e| e.0 < doc_keys - 1));
+        let code = vec![255; thoth_format::code_len(PQ_SUBQUANTIZERS)];
+        another.unwrap().push((doc_keys - 1, code));
     });
     assert!(matches!(
         index.search(&shard.search_view_latest(), &q, 1),
