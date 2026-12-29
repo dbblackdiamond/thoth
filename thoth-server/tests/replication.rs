@@ -4393,13 +4393,18 @@ fn until_gone(nodes: &[&Node]) {
 }
 
 /// The Replication WAL of each Shard of Collection `id`, of `shards` Shards, holds a segment in
-/// `dir`: what a drop must remove, the vote with it.
+/// `dir`, once it does: what a drop must remove, the vote with it. A Node says its Shards are open,
+/// which a create waits for, before their Replicas are (`Groups::start`), and the writes need only
+/// a majority.
 fn holds_wals(dir: &Path, id: Uuid, shards: u32) {
     let collection = dir.join("collections").join(id.to_string());
     for shard in 1..=shards {
         let wal = collection.join(format!("shard-{shard}")).join("wal");
-        let segments = std::fs::read_dir(&wal).map(|d| d.count()).unwrap_or(0);
-        assert!(segments > 0, "{wal:?}");
+        until(
+            Duration::from_secs(60),
+            "no Replication WAL segment",
+            || std::fs::read_dir(&wal).is_ok_and(|d| d.count() > 0),
+        );
     }
 }
 
