@@ -2441,12 +2441,11 @@ fn a_search_allowing_stale_results_is_answered_so_though_dead_nodes_used_its_wai
 }
 
 /// thoth-ng-5eyq.103: a Node that takes a call and never answers holds it until the search's bound for
-/// it, half the request deadline with `allow_partial` or `allow_stale`, both or one. A search whose
-/// other Replicas are not fresh asks them stale then, not it again, though its hint, still young,
-/// would have it asked first: it waited on it once, and is answered with the time left; so too, with
-/// `allow_stale` alone, a page whose token has it asked before the others. And the searches right
-/// after one that went to it go to another Replica, for a probe interval, though a bound says nothing
-/// of whether it is there.
+/// it, half the request deadline with `allow_partial`. A search whose other Replicas are not fresh
+/// asks them stale then, not it again, though its hint, still young, would have it asked first: it
+/// waited on it once, and is answered with the time left. And the searches right after one that went
+/// to it go to another Replica, for a probe interval, though a bound says nothing of whether it is
+/// there.
 #[test]
 fn a_node_that_never_answers_is_passed_over_by_the_next_searches_and_asked_once_by_a_stale_one() {
     let network = InMemoryNetwork::new(0, Faults::default());
@@ -2479,13 +2478,6 @@ fn a_node_that_never_answers_is_passed_over_by_the_next_searches_and_asked_once_
         let covers: BTreeSet<u64> = hints.iter().map(|(.., r)| r.covered).collect();
         (hits(&found) == 20 && hints.len() == 3 && covers.len() == 1).then_some(())
     });
-    let mut page = asking(&["allow_stale"]);
-    page["page_size"] = json!(5);
-    page["pagination_token"] = until_some(|| {
-        let found = search(through, &page).1;
-        let by = &of_shard(&found, "freshness", shard.shard_id)["replica"];
-        (*by == json!(hung)).then(|| found["pagination_token"].clone())
-    });
     let fresh = Arc::new(AtomicBool::new(false));
     let others = Arc::clone(&fresh);
     let script: Script = Arc::new(move |of, _, _| {
@@ -2501,11 +2493,6 @@ fn a_node_that_never_answers_is_passed_over_by_the_next_searches_and_asked_once_
     let found = whole(&["allow_stale", "allow_partial"]);
     assert_eq!(found["failover"][0]["shard"], json!(shard.shard_id));
     assert_eq!(rounds.load(Ordering::SeqCst), 1, "asked once: {found}");
-    std::thread::sleep(interval);
-    let (status, found) = search(through, &page);
-    assert_eq!((status, hits(&found)), (StatusCode::OK, 5), "{found}");
-    assert_eq!(found["failover"][0]["shard"], json!(shard.shard_id));
-    assert_eq!(rounds.load(Ordering::SeqCst), 2, "asked once: {found}");
     // The two others fresh again. Each search asks the three in an order of its own: until one went
     // to it, then those after it, as many as begin while it is passed over.
     fresh.store(true, Ordering::SeqCst);

@@ -106,7 +106,7 @@ pub(super) async fn answered_by<T>(
                 node,
                 op,
                 ?waited,
-                "a call to another Node had no answer by its bound: given up"
+                "a call to another Node had no answer by nine tenths of the request deadline: answered 503"
             );
             Err(ApiError::NotReached)
         }
