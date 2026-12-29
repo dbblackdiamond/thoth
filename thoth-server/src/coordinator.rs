@@ -2546,11 +2546,15 @@ impl Coordinator {
         tenant: &str,
         name: &str,
     ) -> Result<CollectionInfo, ApiError> {
-        let catalog = self.resolve(tenant, name).await?;
         let tenant_id = self.serving(tenant)?;
+        // Where no Node can say, what this one lists: a Collection dropping.
+        let (catalog, unsaid) = match self.resolve(tenant, name).await {
+            Ok(catalog) => (catalog, None),
+            Err(e) => (self.catalog.snapshot(), Some(e)),
+        };
         match catalog.collection(tenant_id, name) {
             Some(c) => self.info(c).await,
-            None => Err(ApiError::NotFound(format!("no Collection `{name}`"))),
+            None => Err(unsaid.unwrap_or_else(|| route::unlisted(name, true))),
         }
     }
 
@@ -2742,7 +2746,8 @@ impl Coordinator {
                     primary_term,
                     pk: key,
                 };
-                let revision = self.served((collection, at), to, request, start).await?;
+                let revision = self.served(&catalog, (collection, at), to, request, start);
+                let revision = revision.await?;
                 revision.revision()?.map(document).transpose()
             }
         };

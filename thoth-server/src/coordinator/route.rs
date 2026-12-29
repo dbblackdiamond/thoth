@@ -136,6 +136,11 @@ impl Drop for Unanswered<'_> {
     }
 }
 
+/// The names a Node asks the others for at once, at most: a request naming one more is refused, as
+/// one that no Node could answer, so that a client naming many that do not exist costs each Node no
+/// more messages at a time.
+const MAX_ASKS: usize = 64;
+
 /// The asks of the other Nodes for one Collection ([`Coordinator::resolve`]): one at a time,
 /// however many requests here name it.
 #[derive(Default)]
@@ -167,6 +172,11 @@ impl Coordinator {
     /// later one, which a create may have been answered before.
     pub(super) async fn resolve(&self, tenant: &str, name: &str) -> Result<Arc<Catalog>, ApiError> {
         let tenant_id = self.serving(tenant)?;
+        self.lookup(tenant_id, name).await
+    }
+
+    /// [`Self::resolve`], by the Tenant's id.
+    async fn lookup(&self, tenant_id: u64, name: &str) -> Result<Arc<Catalog>, ApiError> {
         let lists = |catalog: &Catalog| {
             let listed = catalog.collection(tenant_id, name);
             listed.is_some_and(|c| c.state == CollectionState::Active)
@@ -183,6 +193,9 @@ impl Coordinator {
         let ask = {
             let (mut asks, key) = (lock(&self.asks), (tenant_id, name.to_owned()));
             asks.retain(|_, ask| ask.strong_count() > 0);
+            if asks.len() >= MAX_ASKS && !asks.contains_key(&key) {
+                return Err(unlisted(name, false));
+            }
             asks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
                 let ask = Arc::default();
                 asks.insert(key, Arc::downgrade(&ask));
@@ -197,6 +210,45 @@ impl Coordinator {
             listed.map(Arc::new)
         });
         asked.await.clone().ok_or_else(|| unlisted(name, false))
+    }
+
+    /// Collection `name` of Tenant `tenant_id`, active in this Node's Catalog, for an alter or a
+    /// drop checked against it; refused, not asked of another Node, where it is not listed
+    /// ([`unlisted`]). Whether this Node speaks for the Catalog, which may wait, is asked then
+    /// alone, and the Catalog read again after. Blocking.
+    pub(super) fn listed_here(&self, tenant_id: u64, name: &str) -> Result<Collection, ApiError> {
+        let find = || {
+            let catalog = self.catalog.snapshot();
+            let c = catalog.collection(tenant_id, name);
+            c.filter(|c| c.state == CollectionState::Active).cloned()
+        };
+        if let Some(c) = find() {
+            return Ok(c);
+        }
+        let speaks = self.catalog.speaks_blocking();
+        find().ok_or_else(|| unlisted(name, speaks))
+    }
+
+    /// Shard `identity` of `c`, the Collection a request began on, in `catalog`, the one it goes on
+    /// from ([`Self::later`]). Where that does not list it active, it was dropped since: answered as
+    /// a request naming it now, 404, or, another made in its name, 503, for the request to be sent
+    /// again to that one.
+    pub(super) async fn located<'a>(
+        &self,
+        catalog: &'a Catalog,
+        c: &Collection,
+        identity: ShardIdentity,
+    ) -> Result<(&'a Collection, usize), ApiError> {
+        if let Some(found) = locate(catalog, identity) {
+            return Ok(found);
+        }
+        let now = self.lookup(c.tenant_id, &c.name).await?;
+        let anew = (now.collection(c.tenant_id, &c.name))
+            .is_some_and(|c| c.state == CollectionState::Active);
+        Err(match anew {
+            true => ApiError::ShardUnavailable,
+            false => unlisted(&c.name, true),
+        })
     }
 
     /// This Node's Catalog, for a request that began on `held` to route again from, or `held`
@@ -377,7 +429,7 @@ impl Coordinator {
             }
         }
         let request = ShardRequest::append(identity, primary_term, op_id, mutations, wait)?;
-        self.served((c, at), to, request, Instant::now())
+        self.served(catalog, (c, at), to, request, Instant::now())
             .await?
             .appended()
     }
@@ -401,37 +453,40 @@ impl Coordinator {
         }
         let (to, primary_term) = self.primary(catalog, c, at)?;
         let request = request(c.identity(at), primary_term);
-        self.served((c, at), to, request, start).await
+        self.served(catalog, (c, at), to, request, start).await
     }
 
-    /// `request`, an op Shard `at` of `c`'s Primary Replica serves, sent `to` the Node this
-    /// Node's Catalog places that Replica on, this Node's a call to its own shard service, for a
-    /// request begun at `start` ([`Coordinator::sent`]). Refused there on a stale route, it is
-    /// routed again and sent once more, under the Primary term it then gives, from the Catalog
-    /// [`Coordinator::route_again`] gives, until served; and once held for the ingest wait, or
-    /// until nine tenths of the request deadline from `start` if that comes first, answered
-    /// [`ApiError::NoPrimaryReplica`]: so a write or a get waits out a Move's hand-over
-    /// (clustering design sections 6.1 and 8). While that Catalog lists the Shard's Move at its
-    /// catch-up, whose hand-over refuses the Shard's calls until a Catalog names the
-    /// destination, it is held instead until nine tenths of the request deadline from `start`,
-    /// so a hand-over slower than the ingest wait is waited out too (thoth-ng-yyyx.69). Safe
-    /// for a write: its Op id deduplicates it.
+    /// `request`, an op Shard `at` of `c`'s Primary Replica serves, sent `to` the Node `begun`, the
+    /// Catalog the request runs on, places that Replica on, this Node's a call to its own shard
+    /// service, for a request begun at `start` ([`Coordinator::sent`]). Refused there on a stale
+    /// route, it is routed again and sent once more, under the Primary term it then gives, from the
+    /// Catalog [`Coordinator::route_again`] gives, until served; and once held for the ingest wait,
+    /// or until nine tenths of the request deadline from `start` if that comes first, answered
+    /// [`ApiError::NoPrimaryReplica`]: so a write or a get waits out a Move's hand-over (clustering
+    /// design sections 6.1 and 8). While that Catalog lists the Shard's Move at its catch-up, whose
+    /// hand-over refuses the Shard's calls until a Catalog names the destination, it is held
+    /// instead until nine tenths of the request deadline from `start`, so a hand-over slower than
+    /// the ingest wait is waited out too (thoth-ng-yyyx.69). Safe for a write: its Op id
+    /// deduplicates it.
     pub(crate) async fn served(
         &self,
+        begun: &Catalog,
         (c, at): (&Collection, usize),
         to: To,
         mut request: ShardRequest,
         start: Instant,
     ) -> Result<ShardResponse, ApiError> {
         let mut answer = self.send((c, at), to, &request, start).await;
-        let mut held = None;
+        // `begun`, cloned only once a call is refused.
+        let (mut held, mut route) = (None, None);
         loop {
             let Err(ApiError::Misrouted(version)) = answer else {
                 return answer;
             };
-            let catalog = self.route_again(&mut held, version, start).await?;
+            let begun = route.get_or_insert_with(|| Arc::new(begun.clone()));
+            let catalog = (self.route_again(begun, &mut held, version, start)).await?;
             let (identity, primary_term) = request.primary_term().expect("a Primary Replica's op");
-            let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
+            let (c, at) = self.located(&catalog, c, identity).await?;
             let moving = c.shards[at].moving.as_ref();
             if moving.is_some_and(|m| m.step == MoveStep::CatchUp) {
                 let bound = start + self.server.request_deadline * 9 / 10;
@@ -488,7 +543,7 @@ impl Coordinator {
             Err(ApiError::NoPrimaryReplica)
         };
         loop {
-            let (c, at) = locate(&catalog, identity).ok_or(ApiError::ShardUnavailable)?;
+            let (c, at) = self.located(&catalog, c, identity).await?;
             let replicas = &c.shards[at].data_replicas;
             let (to, sent) = self.groups.route(identity, replicas);
             let call = async {
@@ -546,11 +601,7 @@ impl Coordinator {
                 // Its Catalog is behind this one's, or this one's behind it.
                 Err(ApiError::Misrouted(version)) => {
                     self.groups.refused(identity, replicas, (to, 0), None);
-                    let later = self.later(&catalog);
-                    catalog = match later.version >= version {
-                        true => later,
-                        false => self.catalog_at(version, bound).await?,
-                    };
+                    catalog = self.catalog_at(&catalog, version, bound).await?;
                 }
                 Err(e) if to == here => return Err(self.failed(c, at, e)),
                 answer => return answer,
@@ -621,7 +672,8 @@ impl Coordinator {
     }
 
     /// The Catalog to route a call again from, refused on a stale route by a Node whose Catalog
-    /// is at `version`, for a request begun at `start`: this Node's once it holds that version,
+    /// is at `version`, for a request begun at `start` on `begun`: this Node's, or `begun` while it
+    /// is the later ([`Coordinator::later`]), once it holds that version,
     /// at once the first time; after that, while a Node whose Catalog is behind this one's
     /// refuses, or one this Node's still routes to under a Primary term its Replica has left (a
     /// Move's hand-over), this Node's newest after a pause of an eighth of the time held so
@@ -634,12 +686,13 @@ impl Coordinator {
     /// it has passed (thoth-ng-yyyx.114).
     pub(super) async fn route_again(
         &self,
+        begun: &Arc<Catalog>,
         held: &mut Option<(Instant, Instant)>,
         version: u64,
         start: Instant,
     ) -> Result<Arc<Catalog>, ApiError> {
         let bound = start + self.server.request_deadline * 9 / 10;
-        let catalog = self.catalog_at(version, bound).await?;
+        let catalog = self.catalog_at(begun, version, bound).await?;
         let now = Instant::now();
         let Some((since, until)) = *held else {
             *held = Some((now, (now + self.server.ingest_wait).min(bound)));
@@ -652,21 +705,23 @@ impl Coordinator {
             ((now - since) / 8).clamp(Duration::from_millis(10), Duration::from_millis(500));
         tokio::time::sleep_until((now + pause).min(until).into()).await;
         match Instant::now() < until {
-            true => Ok(self.catalog.snapshot()),
+            true => Ok(self.later(begun)),
             false => Err(ApiError::NoPrimaryReplica),
         }
     }
 
-    /// This Node's Catalog once it holds `version`, waited for until `until`, nine tenths of
+    /// This Node's Catalog, or `begun`, the one the request runs on, while it is the later
+    /// ([`Coordinator::later`]), once it holds `version`, waited for until `until`, nine tenths of
     /// the request deadline from the request's start, so that the call is answered before it:
     /// 503 if it does not by then, logged with both versions.
     pub(super) async fn catalog_at(
         &self,
+        begun: &Arc<Catalog>,
         version: u64,
         until: Instant,
     ) -> Result<Arc<Catalog>, ApiError> {
         loop {
-            let catalog = self.catalog.snapshot();
+            let catalog = self.later(begun);
             if catalog.version >= version {
                 return Ok(catalog);
             }
@@ -970,6 +1025,60 @@ mod tests {
         let again = d.append(&routed, (c, at), "op-2".into(), mutations, wait);
         let again = rt.block_on(again).unwrap();
         assert_eq!((again.ack, again.deduped), (appended.ack, true));
+
+        // Dropped since the Catalog that a write and a get run on, a Shard of one copy's then a
+        // replicated one's: refused by the Shard's Nodes, each finds this Node's own Catalog later,
+        // and the Collection gone, 404; made anew in its name, 503, for the call to be sent again
+        // (thoth-ng-5eyq.95).
+        let gone = || (nodes.iter()).all(|n| n.catalog().collections.is_empty());
+        let create = |decl: &serde_json::Value| {
+            let decl: CollectionDecl = serde_json::from_value(decl.clone()).unwrap();
+            let start = Instant::now();
+            while let Err(e) = rt.block_on(nodes[0].create_collection("default", decl.clone())) {
+                assert!(start.elapsed() < Duration::from_secs(120), "{e}");
+            }
+            while nodes.iter().any(|n| *n.catalog() != *nodes[0].catalog()) {
+                assert!(start.elapsed() < Duration::from_secs(120), "no one Catalog");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let drop_it = |name: &str| {
+            let start = Instant::now();
+            rt.block_on(nodes[0].drop_collection("default", name))
+                .unwrap();
+            while !gone() {
+                assert!(start.elapsed() < Duration::from_secs(120), "not dropped");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // What a write and a get of Shard `at` of the one Collection of `held` are refused with.
+        let refused = |held: &Catalog, at: usize| {
+            let c = &held.collections[0];
+            let mutations = vec![put(a, c, "doc-3")];
+            let write = a.append(held, (c, at), "op-3".into(), mutations, wait);
+            let get = |shard, primary_term| ShardRequest::Get {
+                shard,
+                primary_term,
+                pk: b"doc-3".to_vec(),
+            };
+            let get = a.on_primary(held, c, at, Instant::now(), get);
+            [rt.block_on(write).err(), rt.block_on(get).err()]
+        };
+        let none = |name: &str| Some(ApiError::NotFound(format!("no Collection `{name}`")));
+        // A drop waits for whoever holds a Shard.
+        drop(shard);
+        drop_it("notes");
+        assert_eq!(refused(&catalog, at), [none("notes"), none("notes")]);
+        let copies = json!({
+            "name": "copies", "shards": 1, "data_replicas": 3, "fields": { "title": {} }
+        });
+        create(&copies);
+        let held = a.catalog();
+        drop_it("copies");
+        assert_eq!(refused(&held, 0), [none("copies"), none("copies")]);
+        create(&copies);
+        let again = Some(ApiError::ShardUnavailable);
+        assert_eq!(refused(&held, 0), [again.clone(), again]);
     }
 
     /// thoth-ng-yyyx.80: a Shard on a Node the Catalog holds no address for, as one a recovery

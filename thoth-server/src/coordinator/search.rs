@@ -971,7 +971,7 @@ impl Coordinator {
                         last.insert(key, e);
                     }
                     let catalog = self.later(&catalog);
-                    let (c, at) = locate(&catalog, shard).ok_or(ApiError::ShardUnavailable)?;
+                    let (c, at) = self.located(&catalog, c, shard).await?;
                     let refusing = (refusing.into_iter())
                         .filter_map(|(shard, from)| Some((locate(&catalog, shard)?.1, from)))
                         .collect();
@@ -1039,8 +1039,7 @@ impl Coordinator {
                         }
                     }
                     let catalog = self.later(&catalog);
-                    let (c, _) =
-                        locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
+                    let (c, _) = self.located(&catalog, c, c.identity(0)).await?;
                     // The clauses round again, given half the time left if its bound passed, as
                     // when a Replica did not answer by it: the next Replica has time, and the
                     // rounds after it theirs. Without `allow_partial` its bound is `until`.
@@ -1051,12 +1050,13 @@ impl Coordinator {
                 }
                 _ => break,
             };
-            let catalog =
-                (self.route_again(&mut held, version, start).await).map_err(|e| match e {
+            let catalog = (self.route_again(&catalog, &mut held, version, start).await).map_err(
+                |e| match e {
                     ApiError::NoPrimaryReplica => ApiError::ShardUnavailable,
                     e => e,
-                })?;
-            let (c, _) = locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
+                },
+            )?;
+            let (c, _) = self.located(&catalog, c, c.identity(0)).await?;
             found = self.rounds(&catalog, c, search, (&out, &asked, &why)).await;
         }
         let found = found?;

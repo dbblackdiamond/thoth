@@ -13,7 +13,8 @@
 pub use thoth_replication::Runtime;
 
 use crate::catalog::{
-    Catalog, Change, CollectionState, Level, NodeAddr, NodeRecord, NodeState, Outcome, RELEASE,
+    Catalog, Change, Collection, CollectionState, Level, NodeAddr, NodeRecord, NodeState, Outcome,
+    RELEASE,
 };
 use crate::transport::{self, Handler, Transport};
 use futures_util::stream::{FuturesUnordered, StreamExt, TryStreamExt};
@@ -908,8 +909,9 @@ pub(crate) enum Message {
 pub(crate) struct Listed {
     /// Whether it speaks for the Catalog ([`speaks`]): a Collection it does not list is none.
     pub speaks: bool,
-    /// Its Catalog, of whose Collections it holds the one asked for alone, if listed. `None`: it
-    /// cannot say, as it neither speaks for the Catalog nor lists the Collection active.
+    /// Its Catalog, as far as a request reads one: the Collection asked for alone, if listed, the
+    /// Nodes, the cluster level and the groups' timings. `None`: it cannot say, as it neither speaks
+    /// for the Catalog nor lists the Collection active.
     pub catalog: Option<Catalog>,
 }
 
@@ -1087,9 +1089,12 @@ const LISTED_WITHIN: Duration = Duration::from_secs(1);
 
 /// The Catalog to serve a request naming the Collection that `ask`, a [`Message::Collection`],
 /// asks the Nodes at the cluster addresses `to` for, all at once: the first that comes of a Node
-/// that speaks for the Catalog ([`speaks`]), whether it lists the Collection or not; none within
-/// [`LISTED_WITHIN`], or once each answered, the latest of those that list it active, if later
-/// than `held`, the asking Node's version. The Shards refuse a Collection dropped since that one.
+/// that speaks for the Catalog ([`speaks`]) and lists it active. Without one within
+/// [`LISTED_WITHIN`], or once each answered, the latest of a Node that speaks for the Catalog and
+/// does not: not the first, as a Node speaks for up to a heartbeat after a change its Leader has
+/// yet to tell it of, a create answered since among them. Without one either, the latest of those
+/// that list it active, if later than `held`, the asking Node's version: the Shards refuse a
+/// Collection dropped since that one.
 pub(crate) async fn listed(
     transport: &dyn Transport,
     to: &[String],
@@ -1099,7 +1104,7 @@ pub(crate) async fn listed(
     let ask = cbor(ask);
     let mut answers: FuturesUnordered<_> =
         (to.iter().map(|to| transport.call(to, ask.clone()))).collect();
-    let mut behind: Option<Catalog> = None;
+    let (mut none, mut behind): (Option<Catalog>, Option<Catalog>) = (None, None);
     let told = async {
         while let Some(answer) = answers.next().await {
             let answer = answer.ok().and_then(|a| {
@@ -1114,17 +1119,21 @@ pub(crate) async fn listed(
             else {
                 continue;
             };
-            if speaks {
-                return Some(catalog);
-            }
-            if catalog.version > behind.as_ref().map_or(held, |b| b.version) {
-                behind = Some(catalog);
+            let active = |c: &Collection| c.state == CollectionState::Active;
+            let latest = match (speaks, catalog.collections.iter().any(active)) {
+                (true, true) => return Some(catalog),
+                (true, false) => &mut none,
+                (false, _) if catalog.version > held => &mut behind,
+                (false, _) => continue,
+            };
+            if latest.as_ref().is_none_or(|l| catalog.version > l.version) {
+                *latest = Some(catalog);
             }
         }
         None
     };
     let told = tokio::time::timeout(LISTED_WITHIN, told).await;
-    told.ok().flatten().or(behind)
+    told.ok().flatten().or(none).or(behind)
 }
 
 /// What a Node serves to the others: their Raft messages, answered by `raft`, their Catalog
@@ -1998,8 +2007,13 @@ async fn serve(
             let listed = held.collection(tenant_id, &name).cloned();
             let active = (listed.as_ref()).is_some_and(|c| c.state == CollectionState::Active);
             let catalog = (same && (speaks || active)).then(|| Catalog {
+                version: held.version,
+                nodes: held.nodes.clone(),
+                level: held.level,
+                replication_heartbeat_ms: held.replication_heartbeat_ms,
+                heartbeats_in_use: held.heartbeats_in_use.clone(),
                 collections: listed.into_iter().collect(),
-                ..Catalog::clone(&held)
+                ..Default::default()
             });
             answer(Ok::<_, String>(Listed {
                 speaks: speaks && same,
@@ -2317,10 +2331,12 @@ mod tests {
         assert!(hears(&leads(&[1], None)), "the only voter");
     }
 
-    /// Of the Nodes asked for a Collection, one that speaks for the Catalog has the last word,
-    /// listing it or not, though another, behind itself, answered before that it lists it; without
-    /// one, the latest Catalog that lists it, if later than the asking Node's, once each answered or
-    /// a second passed. One that answers an error, as a Node of an earlier release does, or none
+    /// Of the Nodes asked for a Collection, one that speaks for the Catalog and lists it has the
+    /// last word, though another, behind itself, listed it before, or one that speaks for the
+    /// Catalog too answered before that it does not, as one its Leader has yet to tell of the
+    /// create does. Without one, once each answered or a second passed, one that speaks for the
+    /// Catalog says that there is none; else the latest Catalog that lists it serves, if later than
+    /// the asking Node's. One that answers an error, as a Node of an earlier release does, or none
     /// says nothing (thoth-ng-5eyq.95).
     #[test]
     fn of_the_nodes_asked_for_a_collection_one_that_speaks_for_the_catalog_has_the_last_word() {
@@ -2339,24 +2355,26 @@ mod tests {
                 unreachable!()
             }
         }
-        let at = |version| Catalog {
-            version,
-            ..Default::default()
-        };
-        let behind = |version| {
-            let catalog = Some(at(version));
+        // Its Catalog, listing the Collection active, dropping or not at all.
+        let says = |speaks, version, state: Option<CollectionState>| {
+            let listed = state.map(|state| Collection {
+                state,
+                ..collection("notes", 1)
+            });
+            let catalog = Catalog {
+                version,
+                collections: listed.into_iter().collect(),
+                ..Default::default()
+            };
             Ok(Listed {
-                speaks: false,
-                catalog,
+                speaks,
+                catalog: Some(catalog),
             })
         };
-        let speaks = |version| {
-            let catalog = Some(at(version));
-            Ok(Listed {
-                speaks: true,
-                catalog,
-            })
-        };
+        let lists = |speaks| move |version| says(speaks, version, Some(CollectionState::Active));
+        let (behind, speaks) = (lists(false), lists(true));
+        let none = |version| says(true, version, None);
+        let dropping = |version| says(true, version, Some(CollectionState::Dropping));
         let unsaid = Ok(Listed {
             speaks: false,
             catalog: None,
@@ -2379,23 +2397,32 @@ mod tests {
             rt.block_on(async {
                 let began = tokio::time::Instant::now();
                 let told = listed(&asked, &to, &ask, held).await;
-                (told.map(|c| c.version), began.elapsed().as_millis() / 100)
+                let told = told.map(|c| (c.version, c.collections.first().map(|c| c.state)));
+                (told, began.elapsed().as_millis() / 100)
             })
         };
         let (hung, slow) = (10_000, 500);
-        assert_eq!(
-            told(&[(0, behind(9)), (slow, speaks(12))], 8),
-            (Some(12), 5)
-        );
+        let active = |version| Some((version, Some(CollectionState::Active)));
+        for before in [behind(9), none(11), dropping(11)] {
+            let nodes = [(0, before), (slow, speaks(12)), (hung, none(12))];
+            assert_eq!(told(&nodes, 8), (active(12), 5));
+        }
         // Taken back by a recovery: its word all the same.
-        assert_eq!(told(&[(0, behind(9)), (slow, speaks(7))], 8), (Some(7), 5));
-        let none_speaks = [(0, behind(11)), (0, behind(9)), (0, earlier.clone())];
-        assert_eq!(told(&none_speaks, 8), (Some(11), 0));
-        assert_eq!(told(&none_speaks, 11), (None, 0), "no later than its own");
         assert_eq!(
-            told(&[(0, behind(9)), (hung, speaks(12))], 8),
-            (Some(9), 10)
+            told(&[(0, behind(9)), (slow, speaks(7))], 8),
+            (active(7), 5)
         );
+        // The latest of those that speak and do not list it, though one behind does.
+        let nodes = [(0, none(11)), (slow, dropping(12)), (0, behind(9))];
+        let is_dropping = Some((12, Some(CollectionState::Dropping)));
+        assert_eq!(told(&nodes, 8), (is_dropping, 5));
+        let nodes = [(0, none(11)), (hung, speaks(12))];
+        assert_eq!(told(&nodes, 8), (Some((11, None)), 10), "a second at most");
+        let none_speaks = [(0, behind(11)), (0, behind(9)), (0, earlier.clone())];
+        assert_eq!(told(&none_speaks, 8), (active(11), 0));
+        assert_eq!(told(&none_speaks, 11), (None, 0), "no later than its own");
+        let nodes = [(0, behind(9)), (hung, speaks(12))];
+        assert_eq!(told(&nodes, 8), (active(9), 10));
         assert_eq!(told(&[(0, unsaid), (0, earlier)], 8), (None, 0));
         assert_eq!(told(&[], 8), (None, 0), "none reached");
     }

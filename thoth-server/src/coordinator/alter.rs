@@ -6,7 +6,7 @@
 //! Collection, when each Shard's Primary Replica and enough of its Replicas have (replication
 //! design section 9, "Schema activation").
 use super::{ApiError, CollectionDecl, CollectionInfo, Coordinator};
-use crate::catalog::{Change, Collection, CollectionState, FieldDecl};
+use crate::catalog::{Change, Collection, FieldDecl};
 use crate::codec::Codec;
 use crate::host::{align, CollectionHost};
 use serde::Deserialize;
@@ -97,11 +97,7 @@ impl Coordinator {
         until: std::time::Instant,
     ) -> Result<(uuid::Uuid, bool), ApiError> {
         let _change = self.changes_by(until)?;
-        let speaks = self.catalog.speaks_blocking();
-        let catalog = self.catalog.snapshot();
-        let current = (catalog.collection(tenant_id, name))
-            .filter(|c| c.state == CollectionState::Active)
-            .ok_or_else(|| super::route::unlisted(name, speaks))?;
+        let current = self.listed_here(tenant_id, name)?;
         let refuse = |why: String| Err(ApiError::InvalidRequest(why));
         let mut altered = current.clone();
         for field in &alter.drop_fields {
@@ -136,7 +132,7 @@ impl Coordinator {
                 "the Collection has used its {MAX_FIELD_IDS} field names, dropped ones included"
             ));
         }
-        if altered == *current {
+        if altered == current {
             return Ok((altered.id, false));
         }
         // The change is committed by its write to the Catalog's log; the reconcile after it is

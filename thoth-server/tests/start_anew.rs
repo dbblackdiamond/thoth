@@ -1299,11 +1299,87 @@ fn a_node_behind_the_catalog_serves_a_collection_it_does_not_list_as_any_other_d
     }
 }
 
+/// A Shard of one copy moved, its destination yet to be told that it was handed the Shard, which
+/// every Node that hears the Leader lists. A write and a get of it through a Node behind the
+/// Catalog, which run on such a Node's, are refused by the destination, naming a version between the
+/// two Catalogs, and sent there again until it was told, a second later. Fails with this Node's own
+/// Catalog waited for, which holds no such version while it hears no Leader: 503 after nine tenths
+/// of the request deadline (thoth-ng-5eyq.95).
+#[test]
+fn a_moved_shard_of_one_copy_is_served_through_a_node_behind_once_its_destination_knows_it() {
+    let (network, _dirs, nodes, hearing) = restarted_behind();
+    let (to, behind) = (&nodes[3], &nodes[4]);
+    let catalog = nodes[0].coordinator.catalog();
+    let c = catalog.collection(1, "single").unwrap();
+    let on_neither = |s: &ShardRange| [to, behind].iter().all(|n| !s.placement.contains(&n.id()));
+    let at = c.shards.iter().position(on_neither).unwrap();
+    let mut there = (0..).filter(|i| c.shard_of(format!("pk-{i}").as_bytes()) == at);
+    let [held, sent] = [(); 2].map(|()| {
+        let i = there.next().unwrap();
+        format!("{COLLECTIONS}/single/documents/pk-{i}")
+    });
+    let doc = json!({ "fields": { "title": "moved" } }).to_string();
+    answered(&[StatusCode::OK], || {
+        call(&nodes[0].api, "PUT", &held, &doc)
+    });
+    for node in &nodes[..3] {
+        let destination = Arc::clone(&hearing[3]);
+        network.wrap(&node.id().to_string(), |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let name = b"MoveHandedOver";
+                if catalog_message(&request).as_deref() == Some("Change")
+                    && request.windows(name.len()).any(|w| w == name)
+                {
+                    destination.deaf.store(true, Ordering::SeqCst);
+                }
+                handler(request)
+            })
+        });
+    }
+    let shard = c.shards[at].shard_id;
+    let moving = nodes[0].coordinator.start_move(c.id, shard, to.id());
+    runtime().block_on(moving).unwrap();
+    let handed = |node: &Node| {
+        let catalog = node.coordinator.catalog();
+        let c = catalog.collection(1, "single").unwrap();
+        c.shards[at].primary_replica == Some(to.id())
+    };
+    until(Duration::from_secs(120), "handed over", || {
+        nodes[..3].iter().all(handed)
+    });
+    assert!(!handed(to), "the destination was told");
+    assert!(behind
+        .coordinator
+        .catalog()
+        .collection(1, "single")
+        .is_none());
+
+    // The destination may take longer to be told than the ingest wait holds a call.
+    let (start, ok) = (Instant::now(), [StatusCode::OK]);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            hearing[3].deaf.store(false, Ordering::SeqCst);
+        });
+        s.spawn(|| answered(&ok, || call(&behind.api, "PUT", &sent, &doc)));
+        s.spawn(|| answered(&ok, || call(&behind.api, "GET", &held, "")));
+    });
+    // Nine tenths of the 20 s deadline are 18.
+    let took = start.elapsed();
+    assert!(took >= Duration::from_secs(1), "not refused: {took:?}");
+    assert!(took < Duration::from_secs(12), "answered in {took:?}");
+    assert_eq!(status(&nodes[0], "GET", &sent, ""), StatusCode::OK);
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
 /// Which Node may say that there is no such Collection: one that has caught up since its start and
 /// hears a Leader now. One that ran on and is cut off from the Leader since asks, as one started
 /// behind does, and asked, says of a Collection it lists that it does, and of another that it
-/// cannot say: 503 where no other Node is reached, never 404. One it lists that was dropped since,
-/// another made in its name, takes no write. Each hears the Leader again: it says so itself, and
+/// cannot say: 503 where no other Node is reached, never 404; a get of a Collection it lists as
+/// dropping is answered so. One it lists that was dropped since, another made in its name, takes no
+/// write. Each hears the Leader again: it says so itself, and
 /// asks no more (thoth-ng-5eyq.95).
 #[test]
 fn only_a_node_that_hears_a_leader_says_that_a_collection_does_not_exist() {
@@ -1323,6 +1399,19 @@ fn only_a_node_that_hears_a_leader_says_that_a_collection_does_not_exist() {
     );
     let unsaid = says(StatusCode::SERVICE_UNAVAILABLE, "cluster_unavailable");
 
+    // One dropping for as long as the Node behind does not remove its Shard of it.
+    let single = format!("{COLLECTIONS}/single");
+    let sent = [StatusCode::OK, StatusCode::ACCEPTED, StatusCode::NOT_FOUND];
+    answered(&sent, || call(&nodes[0].api, "DELETE", &single, ""));
+    let state = |node: &Node| {
+        let (_, c) = runtime().block_on(call(&node.api, "GET", &single, ""));
+        c["state"].as_str().map(str::to_owned)
+    };
+    let dropping = Some("dropping".to_owned());
+    until(Duration::from_secs(30), "dropping there", || {
+        state(cut) == dropping
+    });
+
     // It ran on, and hears no Leader for longer than one is taken as heard.
     let asked = |k: usize| hearing[k].asked.load(Ordering::SeqCst);
     is(cut, "none", none.clone());
@@ -1335,11 +1424,11 @@ fn only_a_node_that_hears_a_leader_says_that_a_collection_does_not_exist() {
     is(cut, "newer", listed.clone());
     is(cut, "none", none.clone());
     assert!((0..3).any(|k| asked(k) > 0));
+    assert_eq!(state(cut), dropping, "as another Node says");
 
     // Of the Nodes the one behind asks, that one alone answers in time, and lists a Collection
     // dropped since, another made in its name: its Shards take nothing for it.
     let later = format!("{COLLECTIONS}/later");
-    let sent = [StatusCode::OK, StatusCode::ACCEPTED, StatusCode::NOT_FOUND];
     answered(&sent, || call(&nodes[0].api, "DELETE", &later, ""));
     made(&nodes[0], "later", (1, 3));
     for h in &hearing[..3] {
@@ -1382,6 +1471,15 @@ fn only_a_node_that_hears_a_leader_says_that_a_collection_does_not_exist() {
     }
     let own = format!("{COLLECTIONS}/own/documents/a");
     assert_eq!(status(behind, "GET", &own, ""), StatusCode::OK);
+    // One it lists as dropping is what a get of it answers; whether another took its name since,
+    // for a document, it cannot say.
+    for other in &nodes[..3] {
+        network.partition(&cut.id().to_string(), &other.id().to_string());
+    }
+    assert_eq!(state(cut), dropping, "as it lists it");
+    assert_eq!(info(cut, "none"), unsaid);
+    let document = answer(cut, "GET", &format!("{single}/documents/a"), "");
+    assert_eq!(document, unsaid);
 
     network.heal();
     for k in [3, 4] {
