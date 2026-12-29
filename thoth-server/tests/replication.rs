@@ -4598,14 +4598,20 @@ fn a_report_held_from_its_node_holds_back_no_create_drop_or_alter_sent_through_i
         });
         node.as_ref() == Some(&of_third)
     };
-    let kept = Arc::clone(&held);
+    // The reports given to it are held no more: the Leader sends one again, and what follows it,
+    // where the answer came late, and held then, it would keep the next alter from the third Node.
+    let (kept, given) = (Arc::clone(&held), Mutex::new(Vec::new()));
     let sent = wrap(&network, third, move |handler| {
         Arc::new(move |request: Vec<u8>| {
-            let report = carries(&request, "Append", "IndexesActive", &is_third);
-            match report && kept.load(Ordering::SeqCst) {
-                true => Box::pin(std::future::pending()),
-                false => handler(request),
+            let new = |report: &Value| is_third(report) && !given.lock().unwrap().contains(report);
+            if kept.load(Ordering::SeqCst) && carries(&request, "Append", "IndexesActive", new) {
+                return Box::pin(std::future::pending());
             }
+            carries(&request, "Append", "IndexesActive", |report| {
+                given.lock().unwrap().push(report.clone());
+                false
+            });
+            handler(request)
         })
     });
     let (released, told, third_id) = (Arc::clone(&held), Arc::clone(&asked), third.as_u128());
