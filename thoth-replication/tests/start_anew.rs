@@ -13,7 +13,11 @@ use openraft::{EmptyNode, RaftLogReader};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
-use thoth_replication::group::{incarnation_of, term_within, NodeId, Start, Types};
+use thoth_format::EntryId;
+use thoth_replication::group::{
+    entry_id, held, incarnation_of, term_within, HeldState, NodeId, Start, Types,
+};
+use thoth_replication::snapshot::Placement;
 use thoth_replication::{LogStore, SEGMENT_BYTES};
 
 /// The Catalog of before the change, and the one that names its survivor or its first Replica.
@@ -29,6 +33,22 @@ const STEPS: [Option<&str>; 3] = [None, Some("anew.voted"), Some("anew.appended"
 fn batches(g: &Group, id: NodeId) -> Vec<(String, u64, u64)> {
     let all = batches_of(&records(&g.shard(id)));
     all.into_iter().map(|(_, op, a, b)| (op, a, b)).collect()
+}
+
+/// What Replica `id`, stopped, holds, as its files say; and its Replication WAL's last entry.
+async fn held_on_disk(g: &Group, id: NodeId) -> (HeldState, Option<EntryId>) {
+    let (member, fs) = (&g.members[&id], Arc::new(thoth_engine::fs::RealFs));
+    let clock = Arc::new(thoth_engine::clock::SystemClock);
+    let placement = Placement {
+        fs: fs.clone(),
+        ..member.placement(identity(0), clock)
+    };
+    let checkpoint = placement.checkpoint().unwrap();
+    let wal = LogStore::<Types>::open(fs, &member.wal_dir(), &g.setup.syncer, SEGMENT_BYTES);
+    let mut wal = wal.unwrap();
+    let logged = wal.get_log_state().await.unwrap().last_log_id;
+    let held = held(&mut wal, checkpoint.as_ref()).await.unwrap();
+    (held, logged.as_ref().map(entry_id))
 }
 
 /// Whether Replica `id` leads within `within`; and it never does under Shard incarnation 0.
@@ -158,7 +178,16 @@ fn a_survivor_starts_its_group_anew_alone_and_keeps_its_whole_replication_wal() 
                 !leads(&g, s, Duration::from_secs(60)).await,
                 "with no majority"
             );
+            // What it holds, running or stopped: the entries never committed too, and both
+            // halves of its joint Membership.
+            let running = g.replica(s).held().await.unwrap();
+            let m = g.metrics(s);
+            assert_eq!(running.last.map(|e| e.index), m.last_log_index);
+            assert_eq!(running.shard_incarnation, 0);
+            assert_eq!(running.data_replicas.len(), 2);
+            assert!(running.data_replicas[1].is_superset(&BTreeSet::from([8, 9])));
             g.stop_member(s).await;
+            assert_eq!(held_on_disk(&g, s).await, (running.clone(), running.last));
             let member = g.members.get_mut(&s).unwrap();
             member.incarnation = SURVIVOR;
             member.runs_as = search_only.then_some(40);
@@ -333,6 +362,12 @@ fn a_survivor_whose_install_was_cut_before_its_purge_starts_its_group_anew() {
             for id in [p, q] {
                 g.stop_member(id).await;
             }
+            power.recover();
+            // The snapshot's entry, past all its Replication WAL holds, and its Membership.
+            let (state, logged) = held_on_disk(&g, s).await;
+            assert!(state.last > logged, "{state:?}, logged {logged:?}");
+            let three: BTreeSet<_> = g.ids().into_iter().collect();
+            assert_eq!(state.data_replicas, [three]);
             g.members.get_mut(&s).unwrap().incarnation = SURVIVOR;
             if let Some(step) = step {
                 g.arm_at_reopen(s, step);
@@ -398,5 +433,32 @@ fn a_replica_not_to_start_its_group_anew_is_refused_and_writes_nothing() {
         g.members.get_mut(&1).unwrap().incarnation = SURVIVOR;
         let refused = g.try_start_member(1).await.unwrap_err();
         assert!(refused.contains("holds no entry"), "{refused}");
+    });
+}
+
+/// An entry a Replica's Replication WAL took is told held only once a sync covered it: a power cut
+/// before would drop it, and a recovery that kept this Replica for it would keep less than another
+/// held.
+#[test]
+fn a_replica_tells_an_entry_held_only_once_it_is_durable() {
+    run_threaded(async {
+        let g = Group::start(Setup::threaded(67)).await;
+        let p = g.wait_primary(None).await;
+        g.write(p, "w0", "v").await.unwrap();
+        g.wait_all_applied(p).await;
+        let s = g.ids().into_iter().find(|id| *id != p).unwrap();
+        let stalled = hold(&g.members[&s].wal_fs.syncs);
+        g.write(p, "w1", "v").await.unwrap();
+        let last = g.metrics(p).last_log_index.unwrap();
+        while g.metrics(s).last_log_index != Some(last) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let replica = g.replica(s);
+        let mut told = std::pin::pin!(replica.held());
+        let early = tokio::time::timeout(Duration::from_millis(500), told.as_mut());
+        assert!(early.await.is_err(), "told while its sync is held");
+        drop(stalled);
+        let held = told.await.unwrap();
+        assert_eq!(held.last.map(|e| e.index), Some(last));
     });
 }

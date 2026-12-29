@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 use thoth_engine::log::PackInfo;
-use thoth_engine::manifest::{Manifest, ManifestDelta, ManifestError, ManifestStore, RetentionPin};
+use thoth_engine::manifest::{
+    read_committed, Manifest, ManifestDelta, ManifestError, ManifestStore, RetentionPin,
+};
 
 struct Dir {
     _tmp: tempfile::TempDir,
@@ -353,6 +355,22 @@ fn a_corrupt_current_falls_back_to_the_newest_valid_manifest() {
         flip_byte(&d.root.join(format!("MANIFEST-{id:06}")), 30);
     }
     assert!(matches!(reopen_id(&d), Err(ManifestError::Corrupt { .. })));
+}
+
+/// Read alone, beside a publish under way: its staged `CURRENT.tmp` stays, and nothing is repaired.
+#[test]
+fn the_committed_manifest_is_read_with_nothing_written() {
+    let d = dir();
+    let read = || read_committed(Arc::new(RealFs), &d.root, IDENTITY);
+    assert!(read().unwrap().is_none());
+    three_manifests(&d);
+    std::fs::write(d.root.join("CURRENT.tmp"), b"MANIFEST-000004\n").unwrap();
+    assert_eq!(read().unwrap().unwrap().manifest_id, 3);
+    assert!(names(&d.root, "").contains(&"CURRENT.tmp".to_owned()));
+    flip_byte(&d.root.join("MANIFEST-000003"), 20);
+    assert!(matches!(read(), Err(ManifestError::Corrupt { .. })));
+    let named = std::fs::read_to_string(d.root.join("CURRENT")).unwrap();
+    assert_eq!(named, "MANIFEST-000003\n");
 }
 
 #[test]

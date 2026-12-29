@@ -110,6 +110,53 @@ pub async fn held_incarnation(wal: &mut LogStore<Types>, shard: Option<&Shard>) 
     Ok(voted.max(recorded.map_or(0, |c| c.shard_incarnation)))
 }
 
+/// What a Replica holds of its Shard for good, whether it runs or not ([`Replica::held`],
+/// [`held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldState {
+    pub shard_incarnation: u64,
+    /// The last entry it holds: its Replication WAL's last, or, past it as after an install cut
+    /// before its purge, its durable Replication checkpoint's. `None` where it holds none.
+    pub last: Option<EntryId>,
+    /// The Data Replicas that the last Membership it holds names, committed or not, each half of a
+    /// joint one: a majority of each elects and commits. None where it holds no Membership.
+    pub data_replicas: Vec<BTreeSet<NodeId>>,
+}
+
+/// What a Replica that does not run holds, its Replication WAL `wal` and its durable Replication
+/// checkpoint `checkpoint`, if it has a Shard ([`Placement::checkpoint`]).
+pub async fn held(
+    wal: &mut LogStore<Types>,
+    checkpoint: Option<&ReplicationCheckpoint>,
+) -> io::Result<HeldState> {
+    let voted = held_incarnation(wal, None).await?;
+    let logged = wal
+        .get_log_state()
+        .await?
+        .last_log_id
+        .as_ref()
+        .map(entry_id);
+    let applied = checkpoint.and_then(|c| c.entry);
+    let recorded = checkpoint.and_then(|c| c.membership.as_ref());
+    let mut membership = recorded
+        .map(|m| decode_membership(&m.encoded))
+        .transpose()?;
+    // The last one past the checkpoint, which holds the one before it.
+    let after = applied.map_or(0, |e| e.index + 1);
+    for index in (after..=logged.map_or(0, |e| e.index)).rev() {
+        let entry = wal.try_get_log_entries(index..=index).await?.pop();
+        if let Some(EntryPayload::Membership(m)) = entry.map(|e| e.payload) {
+            membership = Some(m);
+            break;
+        }
+    }
+    Ok(HeldState {
+        shard_incarnation: voted.max(checkpoint.map_or(0, |c| c.shard_incarnation)),
+        last: logged.max(applied),
+        data_replicas: membership.map_or_else(Vec::new, |m| m.get_joint_config().clone()),
+    })
+}
+
 /// How a Replica opens under a Shard incarnation above the one it holds (INVARIANTS.md RS12), as
 /// its Node's Catalog says.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -600,6 +647,8 @@ pub struct Replica {
     /// Its Confirmations since its start, for searches (design section 6).
     freshness: Freshness,
     shard_incarnation: u64,
+    /// Read only, for what it holds ([`Self::held`]): its Raft writes it.
+    wal: LogStore<Types>,
 }
 
 /// How long a Primary Replica goes without an answer from a majority of its Data Replicas before
@@ -721,7 +770,7 @@ impl Replica {
         };
         let entered = machine.enter_incarnation(id, shard_incarnation, start);
         let shard_incarnation = entered.await?;
-        let raft = Raft::new(id, config, network, wal, machine);
+        let raft = Raft::new(id, config, network, wal.clone(), machine);
         // openraft keeps only the text of what its storage failed for: a state lost is told
         // from the record its state machine kept of it.
         let raft = Runtime::scope(seed, raft)
@@ -747,6 +796,7 @@ impl Replica {
             target,
             freshness: Freshness::new(freshness_clock),
             shard_incarnation,
+            wal,
         })
     }
 
@@ -754,6 +804,30 @@ impl Replica {
     /// held, if higher. It answers no message sent under another (INVARIANTS.md RS12).
     pub fn shard_incarnation(&self) -> u64 {
         self.shard_incarnation
+    }
+
+    /// What it holds for good, halted or stopped too: returns once every entry its Replication WAL
+    /// took is durable, one that a power cut would drop never told held; an error where a write or
+    /// a sync of it failed before that. Read from its Replication WAL and its Shard, not from its
+    /// Raft, which counts a Shard snapshot before it is installed.
+    pub async fn held(&self) -> io::Result<HeldState> {
+        let log = self.wal.clone().get_log_state().await?;
+        // A purge leaves no entry to wait for.
+        if let Some(last) = log
+            .last_log_id
+            .filter(|l| log.last_purged_log_id < Some(*l))
+        {
+            self.wal.durable(last.index).await?;
+        }
+        let shard = self.shard.get();
+        let applied = shard.and_then(|s| s.durable_checkpoint()?.entry);
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let membership = metrics.membership_config.membership();
+        Ok(HeldState {
+            shard_incarnation: self.shard_incarnation,
+            last: log.last_log_id.as_ref().map(entry_id).max(applied),
+            data_replicas: membership.get_joint_config().clone(),
+        })
     }
 
     /// Takes a Shard snapshot sent to this Replica, record by record, each imported as it comes

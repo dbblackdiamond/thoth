@@ -1256,7 +1256,55 @@ fn is_not_found(e: &FsError) -> bool {
     matches!(e, FsError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// The committed manifest of Shard `identity` in the Shard directory `root`, read alone: its Shard
+/// is not opened, here or elsewhere, and nothing is repaired, so a `CURRENT` that does not name one
+/// that loads is an error. None without `CURRENT`, as for [`ManifestStore::open`].
+pub fn read_committed(
+    fs: Arc<dyn Fs>,
+    root: &Path,
+    identity: ShardIdentity,
+) -> Result<Option<Manifest>, ManifestError> {
+    let store = ManifestStore::over(fs, root, identity);
+    let path = root.join(CURRENT);
+    let named = match store.read_all(&path) {
+        Err(e) if is_not_found(&e) => return Ok(None),
+        named => ManifestStore::named(named?),
+    };
+    let loaded = named.ok_or_else(|| format!("{CURRENT} does not name a manifest"));
+    match loaded.and_then(|id| store.load(id)) {
+        Ok(m) => Ok(Some(m)),
+        Err(reason) => Err(ManifestError::Corrupt { path, reason }),
+    }
+}
+
 impl ManifestStore {
+    /// The store of the Shard directory `root`, nothing read yet.
+    fn over(fs: Arc<dyn Fs>, root: &Path, identity: ShardIdentity) -> Self {
+        Self {
+            fs,
+            root: root.to_owned(),
+            segments: root.join("docs").join("segments"),
+            identity,
+            latest: Mutex::new(Latest {
+                current: None,
+                previous: None,
+                next_id: 1,
+                in_doubt: None,
+                closed: false,
+            }),
+            committed: Mutex::new(None),
+            pins: Arc::default(),
+            closed: AtomicBool::new(false),
+            checkpoint: OnceLock::new(),
+        }
+    }
+
+    /// The manifest id `CURRENT` names, holding `bytes`.
+    fn named(bytes: Vec<u8>) -> Option<u64> {
+        let s = String::from_utf8(bytes).ok()?;
+        parse_manifest_name(s.strip_suffix('\n')?)
+    }
+
     /// Loads the committed manifest, if any.
     ///
     /// Without `CURRENT` the Shard has none (a `MANIFEST-*` without it was never committed). If
@@ -1277,23 +1325,8 @@ impl ManifestStore {
             .iter()
             .filter_map(|n| parse_manifest_name(n))
             .collect();
-        let store = Self {
-            fs,
-            root: root.to_owned(),
-            segments: root.join("docs").join("segments"),
-            identity,
-            latest: Mutex::new(Latest {
-                current: None,
-                previous: None,
-                next_id: ids.last().map_or(1, |id| id + 1),
-                in_doubt: None,
-                closed: false,
-            }),
-            committed: Mutex::new(None),
-            pins: Arc::default(),
-            closed: AtomicBool::new(false),
-            checkpoint: OnceLock::new(),
-        };
+        let store = Self::over(fs, root, identity);
+        lock(&store.latest).next_id = ids.last().map_or(1, |id| id + 1);
         if names.iter().any(|n| n == CURRENT) {
             let current = store.load_current(&ids)?;
             let previous = ids
@@ -1310,10 +1343,7 @@ impl ManifestStore {
 
     fn load_current(&self, ids: &BTreeSet<u64>) -> Result<Manifest, ManifestError> {
         let path = self.root.join(CURRENT);
-        let named = self.read_all(&path).ok().and_then(|b| {
-            let s = String::from_utf8(b).ok()?;
-            parse_manifest_name(s.strip_suffix('\n')?)
-        });
+        let named = self.read_all(&path).ok().and_then(Self::named);
         let first_err = match named.map(|id| self.load(id)) {
             Some(Ok(m)) => return Ok(m),
             Some(Err(e)) => e,

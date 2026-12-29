@@ -54,7 +54,7 @@ use thoth_engine::fs::{FileSum, Fs, FsError, FsFile};
 use thoth_engine::log::{
     Directory, Engine, LogError, Reopened, ReplicationCheckpoint, Shard, ShardExport, ShardIdentity,
 };
-use thoth_engine::manifest::{pack_files, Manifest};
+use thoth_engine::manifest::{pack_files, read_committed, Manifest};
 use thoth_format::limits::MAX_FRAME_BYTES;
 use thoth_format::LogRecord;
 
@@ -285,6 +285,23 @@ impl Placement {
         let (at, clock) = ((self.identity, generation), Arc::clone(&self.clock));
         let shard = (self.engine).open_replica_generation(fs, &root, at, clock);
         shard.map(Some).map_err(log)
+    }
+
+    /// The Replication checkpoint in the committed manifest of the Shard its Replica would open
+    /// ([`Self::to_open`]), read alone, the Shard not opened: how far a reopen finds it applied, at
+    /// least. `None` where it holds no Shard.
+    pub fn checkpoint(&self) -> io::Result<Option<ReplicationCheckpoint>> {
+        let Some(generation) = self.to_open()? else {
+            return Ok(None);
+        };
+        let (fs, root) = (Arc::clone(&self.fs), self.root_of(generation));
+        let committed = names(&*fs, &root)?.iter().any(|n| n == "CURRENT");
+        if !committed || thoth_engine::log::importing(&*fs, &root).map_err(log)? {
+            return Ok(None);
+        }
+        let manifest = read_committed(fs, &root, self.identity).map_err(io::Error::other)?;
+        let checkpoint = manifest.map(|m| m.replication_checkpoint()).transpose();
+        Ok(checkpoint.map_err(io::Error::other)?.flatten())
     }
 
     /// Opens generation `generation`'s Shard with a Replication group, empty, where none is.
