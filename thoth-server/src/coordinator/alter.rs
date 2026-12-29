@@ -433,8 +433,17 @@ mod tests {
             "fields": { "body": { "text": {} }, "kind": {} } });
         c.create("default", serde_json::from_value(notes).unwrap(), far())
             .unwrap();
+        // Four on each Shard: the Collection's id, drawn anew, decides where a document goes.
+        let placed = c.catalog().collections[0].clone();
+        let mut pks: Vec<String> = (0..2)
+            .flat_map(|shard| {
+                let on = |pk: &String| placed.shard_of(pk.as_bytes()) == shard;
+                let pks = (0..).map(|i| format!("doc-{i}"));
+                pks.filter(on).take(4).collect::<Vec<_>>()
+            })
+            .collect();
+        pks.sort_unstable();
         // Stemmed, `searching` finds `search` too; unstemmed, only itself.
-        let pks: Vec<String> = (0..8).map(|i| format!("doc-{i}")).collect();
         for (i, pk) in pks.iter().enumerate() {
             let body = ["search engines", "searching engines"][i % 2];
             put(&c, pk, &json!({ "body": body, "kind": "alpha" })).unwrap();
