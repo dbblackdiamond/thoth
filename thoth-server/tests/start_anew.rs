@@ -1377,8 +1377,9 @@ fn a_node_restarted_on_a_catalog_of_before_a_move_is_recovered_on_with_the_shard
 
 /// The real filesystem, held at one step until released, as a disk that stalls there: crash point
 /// `anew.voted`, in the middle of a start anew; the directory of a Shard's Replication WAL made,
-/// before its Replica first opens; or a Shard's selection record renamed into place, as an install
-/// selects the Replica generation it imported.
+/// before its Replica first opens; a Shard's selection record renamed into place, as an install
+/// selects the Replica generation it imported; or, named `list {directory}`, that directory's first
+/// listing, the ones after it passed.
 struct Stalled {
     step: &'static str,
     /// Whether it was reached, and whether it is released.
@@ -1436,6 +1437,10 @@ impl Fs for Stalled {
         RealFs.remove(path)
     }
     fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        let listed = self.step.strip_prefix("list ");
+        if listed.is_some_and(|step| dir.ends_with(step)) && !self.reached() {
+            self.wait();
+        }
         RealFs.list(dir)
     }
     fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
@@ -2287,7 +2292,9 @@ fn asks_membership(request: &[u8]) -> bool {
 
 /// A Data Replica replaced, its Node cut off from its group's word that its state may go, then
 /// every Replica placed loses its state, each Node up: the Shard goes on from the one placed no
-/// more, of the Shard incarnation the Catalog names still.
+/// more, of the Shard incarnation the Catalog names still. That one, its Node draining still, is
+/// replaced again and reclaimed, also where no look of the reclaim begun before saw it placed
+/// (thoth-ng-5eyq.111).
 #[test]
 fn a_shard_whose_placed_replicas_all_lost_their_state_is_recovered_from_one_placed_no_more() {
     let (network, dirs, mut nodes, c) = kept_on(4, 3, 3);
@@ -2333,9 +2340,62 @@ fn a_shard_whose_placed_replicas_all_lost_their_state_is_recovered_from_one_plac
     assert_eq!(made["from"], json!(kept), "{made}");
     assert_eq!(made["held"], Value::Null, "not open: {made}");
     write(node, 40);
+    until(Duration::from_secs(120), "that one replaced again", || {
+        let s = node.shard();
+        !s.placement.contains(&kept) && s.placement.len() == 3 && s.replacements.is_empty()
+    });
     restored(&nodes, &c, (3, 0), 1);
     until(Duration::from_secs(60), "each Replica holds it", || {
         alike(&nodes, &c, 3, (0..10).chain([40]))
+    });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// A Search-only Replica placed on its Node again, then no more, between two looks of its reclaim,
+/// the first held on its disk: the Replica opened meanwhile is closed at the next look, and its
+/// state reclaimed. Fails with it closed only as the reclaim begins: it runs until its Node restarts
+/// (thoth-ng-5eyq.111).
+#[test]
+fn a_replica_placed_again_and_no_more_between_two_looks_of_its_reclaim_is_reclaimed() {
+    let held: Vec<_> = (0..4).map(|_| Stalled::at("list shard-1/wal")).collect();
+    held.iter().for_each(|fs| fs.release());
+    let (network, dirs, nodes) = joined_on(held.iter().map(|fs| fs.clone() as _).collect());
+    let c = create(&nodes, (1, 3, 4));
+    let identity = c.identity(0);
+    write(&nodes[0], 0);
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 4, [0])
+    });
+    let on = *c.shards[0].search_only_replicas.keys().next().unwrap();
+    let k = nodes.iter().position(|n| n.id() == on).unwrap();
+    let placed = |placed| {
+        until(Duration::from_secs(60), "the Placement", || {
+            nodes[k].shard().placement.contains(&on) == placed
+        })
+    };
+    let drain = |draining| {
+        let drain = nodes[0].coordinator.drain(on, draining);
+        runtime().block_on(drain).unwrap()
+    };
+    held[k].arm();
+    drain(true);
+    until(Duration::from_secs(60), "its reclaim reached", || {
+        held[k].reached()
+    });
+    placed(false);
+    drain(false);
+    placed(true);
+    until(Duration::from_secs(60), "it opens again", || {
+        running(&nodes[k], identity).is_some()
+    });
+    drain(true);
+    placed(false);
+    assert!(running(&nodes[k], identity).is_some());
+    held[k].release();
+    until(Duration::from_secs(60), "its state reclaimed", || {
+        running(&nodes[k], identity).is_none() && !shard_dir(&dirs[k], &c).exists()
     });
     for node in nodes {
         stop(&network, node);

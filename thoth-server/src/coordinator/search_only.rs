@@ -320,9 +320,10 @@ impl Coordinator {
     /// drained ([`Change::SearchOnlyRemoved`]) or as this Node replaces a Data Replica of the
     /// Shard ([`Change::ReplaceDataReplica`]), a Data Replica replaced
     /// ([`Change::DataReplicaReplaced`]), or a Replica under its Node's id that lost its state
-    /// here ([`Change::DataReplicaLost`]). Stops it first, which fences it: no message for it
-    /// finds it here. Then removes its state only once a Primary Replica confirms that its
-    /// group's committed Membership holds none but the Data Replicas, the Nodes replacing them
+    /// here ([`Change::DataReplicaLost`]). Stops it, which fences it: no message for it finds it
+    /// here; at each look, as one placed here again since the last, then no more, was opened
+    /// meanwhile (thoth-ng-5eyq.111). Then removes its state only once a Primary Replica confirms
+    /// that its group's committed Membership holds none but the Data Replicas, the Nodes replacing them
     /// and the Search-only Replicas the Catalog places on other Nodes (replication design section
     /// 9, "A copy removed while cut off"), asking again until one does; then, replacing a Data
     /// Replica, reports it holds no state of the Shard ([`Self::empty`]). One whose Shard is
@@ -341,17 +342,22 @@ impl Coordinator {
     /// start anew, or one a recovery took back past it, does not know that group (INVARIANTS.md
     /// RS12).
     fn reclaim(this: &Weak<Self>, identity: ShardIdentity) {
-        if let Some(this) = this.upgrade() {
-            if !this.closing(identity, || this.take_out(identity)) {
-                return;
-            }
-        }
         let mut backoff = Backoff::default();
         loop {
             let Some(this) = this.upgrade().filter(|t| t.stopping().is_none()) else {
                 return;
             };
-            let (catalog, here) = (this.catalog.snapshot(), this.node_id());
+            let here = this.node_id();
+            let closed = this.closing(identity, || {
+                let catalog = this.catalog.snapshot();
+                let placed = locate(&catalog, identity)
+                    .is_some_and(|(c, at)| c.shards[at].placement.contains(&here));
+                placed || this.take_out(identity)
+            });
+            if !closed {
+                return;
+            }
+            let catalog = this.catalog.snapshot();
             let Some((c, at)) = locate(&catalog, identity) else {
                 return;
             };
