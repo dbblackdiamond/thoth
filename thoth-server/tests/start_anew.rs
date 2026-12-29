@@ -1431,6 +1431,12 @@ fn a_shard_that_lost_its_majority_goes_on_from_the_replica_that_holds_the_most_w
     let first = write_as(of(&nodes, p), 80, "op-80");
     let jobs = format!("{COLLECTIONS}/kept/delete-jobs");
     let filter = json!({ "filter": { "range": { "field": "year", "lt": 2070 } } }).to_string();
+    // Each chunk commits only after some milliseconds, so the job is cut in the middle on any disk.
+    let slow = Faults {
+        max_delay: Duration::from_millis(30),
+        ..Faults::default()
+    };
+    network.set_faults(slow);
     let (node, op) = (of(&nodes, p), [("Op-Id", "job")]);
     let submit = || call_with(&node.api, "POST", &jobs, &op, &filter);
     let (_, job) = answered(&[StatusCode::ACCEPTED], submit);
@@ -1445,6 +1451,7 @@ fn a_shard_that_lost_its_majority_goes_on_from_the_replica_that_holds_the_most_w
     });
     cut(gone[0]);
     cut(gone[1]);
+    network.set_faults(Faults::default());
     let begun = deleted(ahead).unwrap();
     assert_eq!(begun.state, DeleteJobState::Pending, "{begun:?}");
     for id in gone {
