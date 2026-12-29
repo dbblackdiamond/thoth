@@ -2692,10 +2692,9 @@ impl Groups {
     /// Node `from`'s Replica of replicated Shard `identity` refused a search round, or was not
     /// reached (`unreached`): the next searches go to another for a probe interval, the soonest
     /// it may hold a new Confirmation. Scoped to the refusal's cause: every search, `vector`
-    /// `None`, for a
-    /// Replica not reached or not serving; else only the searches reading vector field
-    /// `vector`, if any, as the one refused: a Replica that holds no Codebook for that field
-    /// still answers the others.
+    /// `None`, for a Replica not reached or not serving; else only the searches reading vector
+    /// field `vector`, if any, as the one refused: a Replica that holds no Codebook for that
+    /// field still answers the others.
     pub(crate) fn avoid(
         &self,
         identity: ShardIdentity,
@@ -2705,8 +2704,8 @@ impl Groups {
     ) {
         // shortcut: one not reached is asked again a probe interval later too, so with its Node
         // powered off some searches wait 2 s on it, and one waiting for its Shard's majority does
-        // for nearly all its wait, its place in the search cap held; pass it over for longer than
-        // its call took to fail (thoth-ng-5eyq.107).
+        // for nearly all its wait, its place in the search cap held, until thoth-ng-5eyq.107
+        // passes it over for longer than its call took to fail.
         let until = Instant::now() + self.freshness.interval;
         lock(&self.search_avoided).insert((identity, from, vector), (until, unreached));
     }

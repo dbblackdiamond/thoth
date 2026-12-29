@@ -305,17 +305,85 @@ type Search<'a> = (
     (Instant, Instant),
 );
 
+/// How a search asks the Replicas of a replicated Shard one of which refused it.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Ask {
+    #[default]
+    Fresh,
+    /// Those that refused as not fresh longer than a probe interval ago once more, each having
+    /// refused since the search last paused.
+    FreshAgain,
+    /// With `allow_stale`, none having answered fresh: from then on.
+    Stale,
+}
+
 /// How far a search is with a replicated Shard a Replica of which refused it.
 #[derive(Default)]
 pub(super) struct Asked {
     /// The Replicas that refused it since it last paused, or since it asks them stale: the next
     /// round goes to another ([`Coordinator::search_route`]).
     pub(super) refused: BTreeSet<Uuid>,
-    /// With `allow_stale`, none answered fresh, so each may answer stale.
-    pub(super) stale: bool,
-    /// Every one refused since it last paused, and some are asked again at once: fresh, as their
-    /// refusals grew old, or stale.
-    again: bool,
+    ask: Ask,
+}
+
+/// Each Replica's last refusal of a search, by its Shard.
+type Last = HashMap<(ShardIdentity, Uuid), ApiError>;
+
+impl Asked {
+    /// Whether none of `shard`'s Replicas `replicas` is left to ask, one having just refused: each
+    /// refused, this search since it last paused or, asked fresh, another reading `vector` like it
+    /// lately. This one's refusals are its own to count: those [`Groups::avoided`] last a probe
+    /// interval, less than a Node powered off takes to fail a call, so the first were gone by the
+    /// last and a search never knew that every one had refused (thoth-ng-5eyq.103: before, it
+    /// answered 503 at the bound of its wait, `allow_stale` set). Asks some again otherwise: fresh,
+    /// once, those that refused as not fresh, by `last`, so long ago that they may be by now; then
+    /// stale, with `allow_stale`, all but those not reached a moment ago, by this search or
+    /// another, which would hold it as long again.
+    ///
+    /// [`Groups::avoided`]: crate::groups::Groups::avoided
+    fn none_left(
+        &mut self,
+        (shard, replicas): (ShardIdentity, &BTreeSet<Uuid>),
+        (groups, vector): (&crate::groups::Groups, Option<u16>),
+        last: &Last,
+        allow_stale: bool,
+    ) -> bool {
+        let said = |r: &Uuid| last.get(&(shard, *r));
+        let avoided = groups.avoided(shard, replicas, vector);
+        let by_another = |r: &Uuid| self.ask != Ask::Stale && avoided.contains(r);
+        if !(replicas.iter()).all(|r| self.refused.contains(r) || by_another(r)) {
+            return false;
+        }
+        let old = |r: &Uuid| {
+            matches!(said(r), Some(ApiError::NotEligible { .. })) && !avoided.contains(r)
+        };
+        match self.ask {
+            Ask::Fresh if self.refused.iter().any(old) => {
+                self.refused.retain(|r| !old(r));
+                self.ask = Ask::FreshAgain;
+                false
+            }
+            Ask::Fresh | Ask::FreshAgain if allow_stale => {
+                let gone = groups.unreached(shard, replicas);
+                let out = |r: &Uuid| match self.refused.contains(r) {
+                    true => said(r).is_some_and(unreached),
+                    false => gone.contains(r),
+                };
+                self.refused = replicas.iter().copied().filter(out).collect();
+                self.ask = Ask::Stale;
+                replicas.is_subset(&self.refused)
+            }
+            _ => true,
+        }
+    }
+
+    /// The search paused: each Replica is asked again, stale if it was.
+    fn paused(&mut self) {
+        self.refused.clear();
+        if self.ask == Ask::FreshAgain {
+            self.ask = Ask::Fresh;
+        }
+    }
 }
 
 /// The replicated Shards, by position, a Replica of which refused a search.
@@ -323,7 +391,7 @@ pub(super) type AskedShards = BTreeMap<usize, Asked>;
 
 /// Whether `asked` lets Shard `at` answer stale.
 pub(super) fn asked_stale(asked: &AskedShards, at: usize) -> bool {
-    asked.get(&at).is_some_and(|a| a.stale)
+    asked.get(&at).is_some_and(|a| a.ask == Ask::Stale)
 }
 
 /// Whether each of `ats` may answer stale, as `asked` lets each: none written when none may, nor
@@ -375,7 +443,7 @@ type Passed<'a> = (&'a [Option<Uuid>], &'a Refusals);
 /// Replica reached refused so and the others were not reached (`ShardUnavailable`,
 /// `Deadline`, `ShardFailed`), as the first such refusal answered before thoth-ng-5eyq.26.3.
 fn unmended(
-    last: &HashMap<(ShardIdentity, Uuid), ApiError>,
+    last: &Last,
     shard: ShardIdentity,
     replicas: &BTreeSet<Uuid>,
     from: Uuid,
@@ -804,7 +872,7 @@ impl Coordinator {
         // and each Replica's last refusal of this search, by its Shard ([`unmended`]); the
         // Replicas whose internal error was logged at warn, once a search.
         let why = Refusals::default();
-        let (mut last, mut warned) = (HashMap::new(), HashSet::new());
+        let (mut last, mut warned) = (Last::new(), HashSet::new());
         let mut found = self.rounds(&catalog, c, search, (&out, &asked, &why)).await;
         let mut held = None;
         let reported = catalog.heartbeats_in_use.values();
@@ -867,45 +935,16 @@ impl Coordinator {
                             asked.entry(at).or_default().refused.insert(from);
                         }
                     }
-                    let of = asked.entry(at).or_default();
-                    // Every Replica of the Shard refused, none to pass on to: this search since it
-                    // last paused or, asked fresh, another like it lately. This one's refusals are
-                    // its own to count: those of `avoided` last a probe interval, less than a Node
-                    // powered off takes to fail a call, so the first were gone by the last and the
-                    // search never knew that every one had refused (thoth-ng-5eyq.103: before, it
-                    // answered 503 at the bound with `allow_stale` set).
-                    let avoided = self.groups.avoided(shard, replicas, vector);
-                    let refused =
-                        |r: &Uuid| of.refused.contains(r) || (!of.stale && avoided.contains(r));
-                    let mut every = replicas.iter().all(refused);
-                    if every && !of.stale {
-                        // Not fresh longer ago than a probe interval, it may be by now.
-                        let old = |r: &Uuid| {
-                            matches!(last.get(&(shard, *r)), Some(ApiError::NotEligible { .. }))
-                                && !avoided.contains(r)
-                        };
-                        if !of.again && of.refused.iter().any(old) {
-                            of.refused.retain(|r| !old(r));
-                            (of.again, every) = (true, false);
-                        } else if request.allow_stale {
-                            // None fresh: asked again at once, stale, the Replica a hint says
-                            // covers most first ([`Coordinator::search_route`]), each preferring
-                            // to answer fresh; not those not reached, by this search or another a
-                            // moment ago, which would hold it as long again.
-                            let gone = self.groups.unreached(shard, replicas);
-                            of.refused = (replicas.iter().copied())
-                                .filter(|r| match last.get(&(shard, *r)) {
-                                    Some(e) => unreached(e),
-                                    None => gone.contains(r),
-                                })
-                                .collect();
-                            (of.again, of.stale) = (true, true);
-                            every = replicas.is_subset(&of.refused);
-                        }
-                    }
-                    // Nodes that do not answer may use the bound up: asked stale, once, even so.
-                    let more = request.allow_stale && of.again;
+                    let none_left = asked.entry(at).or_default().none_left(
+                        (shard, replicas),
+                        (&self.groups, vector),
+                        &last,
+                        request.allow_stale,
+                    );
                     let now = Instant::now();
+                    // Nodes that do not answer may use the bound up: a search allowing stale
+                    // results asks each Replica that may answer it so even then.
+                    let over = none_left || (now >= bound && !request.allow_stale);
                     // Past the bound, saying why, with `Retry-After`, only if a Replica of this
                     // Shard refused as not eligible (thoth-ng-5eyq.12: before, the last such
                     // refusal of any Shard, maybe one answered since, stale or not).
@@ -915,7 +954,7 @@ impl Coordinator {
                         );
                         why.unwrap_or(ApiError::ShardUnavailable)
                     };
-                    match (every || (now >= bound && !more), request.allow_partial) {
+                    match (over, request.allow_partial) {
                         (false, _) => {}
                         // Left out while another Shard may still answer: with every one left
                         // out the search would answer 503 at once, where waiting as without
@@ -951,10 +990,8 @@ impl Coordinator {
                                 Err(e) => return Err(e),
                             };
                             pause = (pause * 2).min(Duration::from_millis(500));
-                            // Each asked again after the pause, stale if it was.
-                            let of = asked.entry(at).or_default();
-                            of.refused.clear();
-                            of.again = false;
+                            // Every Shard's: a Node not reached refused each asked there.
+                            asked.values_mut().for_each(Asked::paused);
                         }
                     }
                     let catalog = self.catalog.snapshot();
@@ -2057,6 +2094,76 @@ mod tests {
         assert_eq!(answer(unreached, rs[0]), None);
     }
 
+    /// thoth-ng-5eyq.103: each Replica of a Shard having refused, one that refused as not fresh so
+    /// long ago that it is passed over no more is asked fresh once more, then each stale but those
+    /// not reached a moment ago, by this search since it paused or by another: one it did not reach
+    /// before a pause, only not fresh for another search since, is asked.
+    #[test]
+    fn once_each_replica_refused_some_are_asked_again_fresh_then_all_but_the_unreached_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path());
+        let shard = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 7,
+            shard_id: 1,
+        };
+        let [x, y, z] = [1, 2, 3].map(Uuid::from_u128);
+        let replicas = BTreeSet::from([x, y, z]);
+        let not_fresh = |from| ApiError::NotEligible {
+            shard,
+            from,
+            why: "not fresh".into(),
+        };
+        let mut last = Last::from([
+            ((shard, x), ApiError::ShardUnavailable),
+            ((shard, y), not_fresh(y)),
+            ((shard, z), not_fresh(z)),
+        ]);
+        let none_left = |asked: &mut Asked, last: &Last| {
+            asked.none_left((shard, &replicas), (&node.groups, None), last, true)
+        };
+        // `z` refused last, a moment ago; `y` longer than a probe interval ago.
+        node.groups.avoid(shard, z, None, false);
+        let mut asked = Asked {
+            refused: BTreeSet::from([y, z]),
+            ..Asked::default()
+        };
+        assert!(
+            !none_left(&mut asked, &last) && asked.ask == Ask::Fresh,
+            "`x` is left"
+        );
+        asked.refused.insert(x);
+        assert!(!none_left(&mut asked, &last) && asked.ask == Ask::FreshAgain);
+        assert_eq!(asked.refused, BTreeSet::from([x, z]), "`y` fresh again");
+        node.groups.avoid(shard, y, None, false);
+        asked.refused.insert(y);
+        assert!(!none_left(&mut asked, &last) && asked.ask == Ask::Stale);
+        assert_eq!(asked.refused, BTreeSet::from([x]), "`x` not reached");
+        asked.refused.extend([y, z]);
+        assert!(none_left(&mut asked, &last), "each refused stale too");
+        asked.paused();
+        assert!(asked.refused.is_empty() && asked.ask == Ask::Stale);
+        // `x` refused before a pause, and since then another search.
+        for (unreached, out) in [(false, BTreeSet::new()), (true, BTreeSet::from([x]))] {
+            node.groups.avoid(shard, x, None, unreached);
+            let mut asked = Asked {
+                refused: BTreeSet::from([y, z]),
+                ..Asked::default()
+            };
+            assert!(!none_left(&mut asked, &last) && asked.ask == Ask::Stale);
+            assert_eq!(asked.refused, out, "not reached by the other: {unreached}");
+        }
+        // None reached: none to ask stale.
+        for r in [y, z] {
+            last.insert((shard, r), ApiError::ShardUnavailable);
+        }
+        let mut asked = Asked {
+            refused: replicas.clone(),
+            ..Asked::default()
+        };
+        assert!(none_left(&mut asked, &last));
+    }
+
     /// thoth-ng-5eyq.26.1: below the level of the release that adds it, a search's round asks no
     /// Shard to answer stale.
     #[test]
@@ -2065,11 +2172,11 @@ mod tests {
             level: Some(Level(0, 0, 3)),
             ..Default::default()
         };
-        let asked = |stale| Asked {
-            stale,
+        let asked = |ask| Asked {
+            ask,
             ..Asked::default()
         };
-        let asked = AskedShards::from([(0, asked(false)), (1, asked(true))]);
+        let asked = AskedShards::from([(0, asked(Ask::FreshAgain)), (1, asked(Ask::Stale))]);
         assert_eq!(stale_of(&catalog, &asked, &[0, 1]), Vec::<bool>::new());
         catalog.level = Some(Level::REPLICATION);
         assert_eq!(stale_of(&catalog, &asked, &[0, 1]), [false, true]);
