@@ -2916,7 +2916,17 @@ impl Groups {
                 .join()
                 .unwrap_or_else(|p| std::panic::resume_unwind(p))
         });
-        // Never its Shard's last handle, which its host holds: no close runs here.
+        let (reopens, by) = (
+            by.is_none(),
+            by.unwrap_or_else(|| Instant::now() + LET_GO_WITHIN),
+        );
+        // A Shard snapshot it installs goes on past its Raft's stop: ended, and the Replica
+        // generation it put in place closed, by this last handle, before the caller opens the
+        // Replica again or removes its state. A planned stop does neither, and its Shard's last
+        // handle is its host's: no close runs here.
+        while reopens && replica.as_ref().is_some_and(|r| !r.let_go()) && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(replica);
         let took = began.elapsed();
         if !stopped {
@@ -2925,7 +2935,6 @@ impl Groups {
             tracing::warn!(shard = %identity.label(), ?took, "a Replica's Replication group was slow to stop: its start, or what its Raft was doing, held it");
         }
         // Its state machine's task lets go of the Shard soon after the Raft stops.
-        let by = by.unwrap_or_else(|| Instant::now() + LET_GO_WITHIN);
         while Weak::strong_count(&shard) > 1 && Instant::now() < by {
             std::thread::sleep(Duration::from_millis(10));
         }

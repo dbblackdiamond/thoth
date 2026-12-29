@@ -415,6 +415,16 @@ impl Generations {
         }
     }
 
+    /// Has the durable selection record of `placement` name `generation`, imported whole; refused
+    /// once the Replica opened again: what opened since may be of another Shard incarnation
+    /// (RS12), and never has the record changed under it.
+    pub(crate) fn select(&self, placement: &Placement, generation: u64) -> io::Result<()> {
+        self.locked(|| {
+            self.selecting.store(generation, Ordering::SeqCst);
+            placement.select(generation)
+        })
+    }
+
     fn kept(&self, generation: u64) -> bool {
         let at = |a: &AtomicU64| a.load(Ordering::SeqCst) == generation;
         at(&self.selected) || at(&self.selecting)
@@ -1834,5 +1844,33 @@ mod tests {
         let fixture = crate::golden_0_0_4("replicas/shard-1", &written);
         std::fs::copy(fixture, &placement.record).unwrap();
         assert_eq!(placement.selected().unwrap(), Some(3));
+    }
+    /// An install that ends late, its Replica stopped and opened again since, as after its disk
+    /// held it past the stop's wait, selects nothing: the record names what the Replica opened,
+    /// which may be of a later Shard incarnation (RS12, thoth-ng-5eyq.26.10).
+    #[test]
+    fn an_install_of_a_replica_opened_again_since_selects_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = thoth_engine::config::EngineConfig::default();
+        let placement = Placement {
+            engine: Engine::open(&dir.path().join("directories"), config).unwrap(),
+            fs: Arc::new(thoth_engine::fs::RealFs),
+            root: dir.path().join("shard"),
+            identity: ShardIdentity {
+                tenant_id: 1,
+                collection_id: 2,
+                shard_id: 1,
+            },
+            clock: Arc::new(thoth_engine::clock::SystemClock),
+            record: dir.path().join("replicas").join("shard-1"),
+        };
+        let generations = Generations::of((placement.lock(), 0), 0, &BTreeSet::new(), false);
+        generations.select(&placement, 1).unwrap();
+        assert_eq!(placement.selected().unwrap(), Some(1));
+        // As `Replica::open` counts itself.
+        *hold(&placement.lock()) += 1;
+        generations.select(&placement, 2).unwrap_err();
+        assert_eq!(placement.selected().unwrap(), Some(1));
+        assert!(!generations.kept(2), "goes as it closes");
     }
 }

@@ -1355,9 +1355,17 @@ impl Replica {
         self.target.generations.stopped.load(Ordering::SeqCst)
     }
 
+    /// Whether its state machine's task ended, which goes on past its Raft's stop
+    /// ([`Self::shutdown`]) with a Shard snapshot it installs: only this Replica holds its Shard
+    /// then, the one installed if any.
+    pub fn let_go(&self) -> bool {
+        Arc::strong_count(&self.shard) == 1
+    }
+
     /// Stops this Replica's Raft; its state machine, and with it its hold on the Shard, goes
-    /// once its task ends. A Shard snapshot it imports gives up at its next record, and the
-    /// generation it imported into is removed (RS7): it is sent again once the Replica runs.
+    /// once its task ends ([`Self::let_go`]). A Shard snapshot it imports gives up at its next
+    /// record, and the generation it imported into is removed (RS7): it is sent again once the
+    /// Replica runs.
     pub async fn shutdown(&self) {
         (self.target.generations.stopped).store(true, Ordering::SeqCst);
         let _ = self.raft.shutdown().await;
@@ -2224,9 +2232,8 @@ impl RaftStateMachine<Types> for StateMachine {
             ))));
         }
         let (generations, generation) = (&self.target.generations, shard.generation());
-        generations.selecting.store(generation, Ordering::SeqCst);
-        let placement = Arc::clone(&self.target.placement);
-        let selected = on_disk(self.blocking, move || placement.select(generation)).await;
+        let (g, placement) = (Arc::clone(generations), Arc::clone(&self.target.placement));
+        let selected = on_disk(self.blocking, move || g.select(&placement, generation)).await;
         selected.map_err(failed)?;
         generations.selected.store(generation, Ordering::SeqCst);
         *self.order() = Order {

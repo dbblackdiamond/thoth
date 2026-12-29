@@ -64,8 +64,11 @@ fn up(dir: &Path, network: &Arc<InMemoryNetwork>) -> Node {
 
 /// [`up`], its files through `fs`.
 fn up_on(fs: Arc<dyn Fs>, dir: &Path, network: &Arc<InMemoryNetwork>) -> Node {
-    let config = node_config(dir);
-    let coordinator = Coordinator::open_on(fs, &config, Arc::clone(network));
+    up_as(fs, &node_config(dir), network)
+}
+
+fn up_as(fs: Arc<dyn Fs>, config: &Config, network: &Arc<InMemoryNetwork>) -> Node {
+    let coordinator = Coordinator::open_on(fs, config, Arc::clone(network));
     let coordinator = coordinator.unwrap();
     Node {
         api: thoth_server::http::router(Arc::clone(&coordinator)),
@@ -708,8 +711,9 @@ fn a_node_restarted_on_a_catalog_of_before_its_group_started_anew_keeps_what_it_
 }
 
 /// The real filesystem, held at one step until released, as a disk that stalls there: crash point
-/// `anew.voted`, in the middle of a start anew, or the directory of a Shard's Replication WAL made,
-/// before its Replica first opens.
+/// `anew.voted`, in the middle of a start anew; the directory of a Shard's Replication WAL made,
+/// before its Replica first opens; or a Shard's selection record renamed into place, as an install
+/// selects the Replica generation it imported.
 struct Stalled {
     step: &'static str,
     /// Whether it was reached, and whether it is released.
@@ -736,6 +740,11 @@ impl Stalled {
         let _at = self.changed.wait_while(at, |at| !at.1).unwrap();
     }
 
+    /// Held at the step from now on, passed until then.
+    fn arm(&self) {
+        *self.at.lock().unwrap() = (false, false);
+    }
+
     fn release(&self) {
         self.at.lock().unwrap().1 = true;
         self.changed.notify_all();
@@ -753,6 +762,9 @@ impl Fs for Stalled {
         RealFs.open_append(path)
     }
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        if to.ends_with(self.step) {
+            self.wait();
+        }
         RealFs.rename(from, to)
     }
     fn remove(&self, path: &Path) -> Result<(), FsError> {
@@ -1040,5 +1052,104 @@ fn a_node_whose_start_the_recovered_catalog_awaits_again_is_placed_with_what_it_
     });
     for node in nodes {
         stop(&network, node);
+    }
+}
+
+/// A Shard's group starts anew as one of its Replicas installs a Shard snapshot of the group of
+/// before, its disk slow to select what it imported, on a Node that holds another Shard of the
+/// Collection. That Node named the survivor, its Replica opens over the generation installed and
+/// starts the group; another named, its state goes and its Node is placed again. Fails with the
+/// generation hosted once its Replica was taken out (thoth-ng-5eyq.98): neither happens.
+#[test]
+fn a_shard_snapshot_being_installed_as_its_group_starts_anew_ends_with_its_replica() {
+    for named in [true, false] {
+        println!("the Node installing named the survivor {named}");
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let slow: Vec<_> = (0..3).map(|_| Stalled::at("shard-1")).collect();
+        let nodes: Vec<Node> = (dirs.iter().zip(&slow))
+            .map(|(dir, fs)| {
+                let mut config = node_config(dir.path());
+                // A Replica a few dozen entries behind is sent a Shard snapshot.
+                config.server.replication_retention = Some((16, 16));
+                config.server.snapshot_chunk_bytes = Some(4 << 10);
+                fs.release();
+                up_as(fs.clone(), &config, &network)
+            })
+            .collect();
+        let first = nodes[0].id().to_string();
+        for node in &nodes[1..] {
+            let joined = node.coordinator.join(first.clone());
+            runtime().block_on(joined).unwrap();
+        }
+        let decl = json!({
+            "name": "kept", "shards": 2, "data_replicas": 3, "search_replicas": 3,
+            "fields": { "title": { "text": {} } }
+        });
+        let decl = decl.to_string();
+        answered(&[StatusCode::CREATED], || {
+            call(&nodes[0].api, "POST", COLLECTIONS, &decl)
+        });
+        let c = nodes[0].coordinator.catalog();
+        let c = c.collection(1, "kept").unwrap().clone();
+        let identity = c.identity(0);
+        let p = led(&nodes, identity);
+        let k = (1..3).find(|k| *k != p).unwrap();
+        // Behind what the others retain of the Shard.
+        for (_, other) in nodes.iter().enumerate().filter(|(n, _)| *n != k) {
+            network.partition(&nodes[k].id().to_string(), &other.id().to_string());
+        }
+        for i in 0..150 {
+            write(&nodes[p], i);
+        }
+        slow[k].arm();
+        network.heal();
+        until(Duration::from_secs(60), "its install reached", || {
+            slow[k].reached()
+        });
+        let other = (0..3).find(|n| *n != k).unwrap();
+        let node = nodes[if named { k } else { other }].id();
+        let from = StartedFrom::Survivor { node };
+        std::thread::scope(|on| {
+            let starting = on.spawn(|| loop {
+                let through = &nodes[0].coordinator;
+                let read = through.catalog();
+                let read = read.collection(1, "kept").unwrap().version;
+                let asked = through.start_group_anew((c.id, 1), read, 1, from);
+                match runtime().block_on(asked) {
+                    // A Node's report meanwhile.
+                    Err(ApiError::ResetRefused(why)) if why.contains("changed at version") => {}
+                    // The Catalog's Leader just elected, the Node behind back.
+                    Err(ApiError::ClusterUnavailable(why)) if !why.contains("starts anew") => {
+                        println!("{why}");
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    started => return started,
+                }
+            });
+            until(Duration::from_secs(60), "its Node told", || {
+                nodes[k].shard().shard_incarnation == 1
+            });
+            // Its Replica stopping, the install held still.
+            std::thread::sleep(Duration::from_secs(2));
+            slow[k].release();
+            let started = starting.join().unwrap();
+            println!("{started:?}");
+        });
+        restored(&nodes, &c, (3, 0), 1);
+        for i in 150..160 {
+            write(&nodes[(i % 3) as usize], i);
+        }
+        let held = |n: &Node, i: u64| {
+            let shard = running(n, identity).and_then(|r| r.shard());
+            let found = shard.map(|s| s.get(format!("pk-{i}").as_bytes()).unwrap());
+            found.flatten().is_some()
+        };
+        until(Duration::from_secs(60), "each Replica holds alike", || {
+            (0..160).all(|i| nodes.iter().all(|n| held(n, i) == held(&nodes[0], i)))
+        });
+        for node in nodes {
+            stop(&network, node);
+        }
     }
 }
