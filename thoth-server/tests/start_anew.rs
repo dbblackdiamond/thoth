@@ -8,6 +8,9 @@
 //! And a Node that starts with no Leader of the Catalog reached: on the Catalog it applied
 //! (thoth-ng-5eyq.101), or, its committed position lost, on one of before what it holds, where it
 //! removes nothing and opens nothing it gave up until it has caught up (thoth-ng-5eyq.104).
+//!
+//! And a Move begun again to a Node that holds the copy of one aborted, the Shard reset in between
+//! or not (thoth-ng-5eyq.108).
 mod common;
 
 use axum::http::StatusCode;
@@ -19,6 +22,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
@@ -1094,6 +1098,102 @@ fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_b
     for node in nodes {
         stop(&network, node);
     }
+}
+
+/// A Move whose destination is down once its copy is whole, aborted, then another begun to that
+/// Node, which returns. In between, the Shard's only Node is lost and the Shard reset onto another,
+/// or not, and written. The Node copies the Shard anew: every document acknowledged since is read
+/// through each Node, and none of before a reset, whether the copy it held ends past the Shard as
+/// its new source holds it, or before (thoth-ng-5eyq.108).
+///
+/// Fails where that copy is taken for the second Move's: ending past the source, it takes the Shard
+/// over as it is, every document since the reset gone and those of before back; ending before, the
+/// source's log goes on from its end, the documents at the Seqs it held gone.
+#[test]
+fn a_move_begun_again_to_a_node_that_holds_the_copy_of_one_aborted_copies_the_shard_anew() {
+    let again = |before: u64, since: u64, reset: bool| {
+        let what = format!("{before} documents, then {since}, reset {reset}");
+        let (network, dirs, mut nodes) = joined(4);
+        let c = create(&nodes, (1, 1, 1));
+        let from = *c.shards[0].placement.first().unwrap();
+        // The one that does not vote, or, if the source, the last that does: a majority is left.
+        let at = nodes.iter().rposition(|n| n.id() != from).unwrap();
+        let to = nodes[at].id();
+        let other = nodes.iter().map(Node::id).find(|n| ![from, to].contains(n));
+        let other = other.unwrap();
+        for i in 0..before {
+            write(of(&nodes, other), i);
+        }
+        // The first Move goes no further than its catch-up.
+        let held = Arc::new(AtomicBool::new(true));
+        let hold = Arc::clone(&held);
+        network.wrap(&from.to_string(), move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let asked = b"HandOver";
+                let asked = request.windows(asked.len()).any(|w| w == asked);
+                match asked && hold.load(Ordering::SeqCst) {
+                    true => Box::pin(std::future::pending::<Vec<u8>>()),
+                    false => handler(request),
+                }
+            })
+        });
+        let begin = |through: &Node| {
+            until(Duration::from_secs(60), &what, || {
+                let begun = through.coordinator.start_move(c.id, 1, to);
+                runtime().block_on(begun).is_ok()
+            });
+        };
+        begin(of(&nodes, other));
+        let end = |id: Uuid| {
+            let shards = of(&nodes, id).coordinator.replicas(c.id);
+            shards.first().map(|s| s.shard.committed_seq())
+        };
+        until(Duration::from_secs(60), &what, || {
+            end(to).is_some() && end(to) == end(from)
+        });
+        let node = take(&mut nodes, to);
+        stop(&network, node);
+        let left = of(&nodes, other);
+        let first = left.shard().moving.unwrap().id;
+        let aborted = left.coordinator.abort_move(first);
+        runtime().block_on(aborted).unwrap();
+        held.store(false, Ordering::SeqCst);
+        if reset {
+            let node = take(&mut nodes, from);
+            stop(&network, node);
+            let left = of(&nodes, other);
+            until(Duration::from_secs(120), &what, || {
+                let reset = left.coordinator.reset_shard(c.id, 1, other, true);
+                runtime().block_on(reset).is_ok()
+            });
+        }
+        let new = 100..100 + since;
+        for i in new.clone() {
+            write(of(&nodes, other), i);
+        }
+        begin(of(&nodes, other));
+        nodes.push(up(dirs[at].path(), &network));
+        until(Duration::from_secs(120), &what, || {
+            nodes.iter().all(|n| {
+                let s = n.shard();
+                s.placement == BTreeSet::from([to]) && s.moving.is_none()
+            })
+        });
+        for node in &nodes {
+            let gone: Vec<u64> = new.clone().filter(|i| !found(node, *i)).collect();
+            let kept = (0..before).filter(|i| found(node, *i)).count() as u64;
+            let expected = if reset { 0 } else { before };
+            assert_eq!((gone, kept), (vec![], expected), "{what}");
+        }
+        for node in nodes {
+            stop(&network, node);
+        }
+    };
+    std::thread::scope(|s| {
+        for (before, since, reset) in [(30, 5, true), (5, 30, true), (10, 10, false)] {
+            s.spawn(move || again(before, since, reset));
+        }
+    });
 }
 
 /// The source of a Move that handed its Shard over and hears no more of the Catalog, so its Replica

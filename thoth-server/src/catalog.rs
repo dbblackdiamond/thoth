@@ -3464,6 +3464,14 @@ impl CatalogStore {
         catalog
     }
 
+    /// The count of the cluster's recoveries this Node's Catalog follows. One may take the Catalog
+    /// back, and give a version it gave before again.
+    pub fn recoveries(&self) -> u64 {
+        let applied = Arc::clone(&lock(&self.group).applied);
+        let (recoveries, _) = raft::lineage(&lock(&applied));
+        recoveries
+    }
+
     /// Commits `change` and returns the version it made, once applied: the snapshot holds it
     /// then, as it holds a change that refused it. A Node that is not the Leader passes it to
     /// the Leader. Fails with [`CatalogError::Unavailable`] when no Leader is known (as on a

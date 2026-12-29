@@ -1301,6 +1301,123 @@ mod tests {
         }
     }
 
+    /// thoth-ng-5eyq.108: B cut between its copy's end and the record. The whole copy found at its
+    /// restart is recorded as it is, naming the Move. Named by no Move, as an earlier release left
+    /// it, or by one of before a recovery of the Catalog, which may have given its id again, it is
+    /// removed and the Shard copied anew.
+    #[test]
+    fn a_whole_copy_found_at_a_restart_is_recorded_only_if_it_names_its_move() {
+        for named in ["it", "none", "one of before a recovery"] {
+            let network = InMemoryNetwork::new(0, Faults::default());
+            let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+            let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+            let tap = Arc::new(Tap::default());
+            tap.hand_over_held.store(true, Ordering::SeqCst);
+            let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), fault.clone()];
+            let Moving { rt, a, b, c, .. } = moving(&dirs, &network, fs, &tap, NEVER);
+            let (identity, shard_id) = (c.identity(0), c.shards[0].shard_id);
+            let point = "import.unmarked";
+            fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+            rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+                .unwrap();
+            eventually("B is cut", || fault.crashed());
+            let root = b.shard_root(c.id, shard_id);
+            stop(b);
+            let fs = fault.recover();
+            let id = listed(&a).unwrap().id;
+            let name = root.join(format!("move-0-{id}"));
+            assert!(name.exists() && !importing(&RealFs, &root).unwrap());
+            match named {
+                "none" => std::fs::remove_file(&name).unwrap(),
+                "it" => {}
+                _ => std::fs::rename(&name, root.join(format!("move-1-{id}"))).unwrap(),
+            }
+            // Gone once the Shard is copied anew.
+            let left = root.join("left");
+            std::fs::write(&left, "").unwrap();
+            let b = open_tapped(fs, dirs[1].path(), &network, &tap);
+            eventually(named, || {
+                phase(&a, &c, 0) == "catch_up" && b.service.shard(identity).is_ok()
+            });
+            assert_eq!(left.exists(), named == "it", "named by {named}");
+            assert!(name.exists() && !root.join(format!("move-1-{id}")).exists());
+            let end = |n: &Coordinator| n.service.shard(identity).unwrap().shard.committed_seq();
+            assert_eq!(end(&b), end(&a));
+            stop(b);
+            stop(a);
+        }
+    }
+
+    /// thoth-ng-5eyq.108: a Move aborted at its catch-up and begun again to B, both changes applied
+    /// before B's reconcile looks, so its Replica of the first is open still. B closes and removes
+    /// it and copies the Shard anew, cut at each step of that or not, and the Move ends as any.
+    #[test]
+    fn a_move_begun_again_over_the_open_copy_of_the_one_aborted_copies_the_shard_anew_whatever_cuts_it(
+    ) {
+        for cut in [
+            None,
+            Some("retire.keyspaces_removed"),
+            Some("import.marked"),
+            Some("import.unmarked"),
+        ] {
+            let network = InMemoryNetwork::new(0, Faults::default());
+            let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+            let fault = Arc::new(FaultFs::new(Arc::new(RealFs)));
+            let tap = Arc::new(Tap::default());
+            tap.hand_over_held.store(true, Ordering::SeqCst);
+            let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), fault.clone()];
+            let Moving {
+                rt,
+                a,
+                mut b,
+                c,
+                pks,
+                acked,
+            } = moving(&dirs, &network, fs, &tap, NEVER);
+            let (identity, shard_id) = (c.identity(0), c.shards[0].shard_id);
+            let to_b = || {
+                rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+                    .unwrap();
+                listed(&a).unwrap().id
+            };
+            let first = to_b();
+            eventually("B catches up", || {
+                phase(&a, &c, 0) == "catch_up" && b.service.shard(identity).is_ok()
+            });
+            let look = lock(&b.changes);
+            rt.block_on(a.abort_move(first)).unwrap();
+            let now = a.catalog().collection(1, "notes").unwrap().clone();
+            let (before, through) = held_by_a(&a, &now, &pks);
+            let second = to_b();
+            eventually("B holds both changes", || {
+                b.catalog().version >= second && b.service.shard(identity).is_ok()
+            });
+            if let Some(point) = cut {
+                fault.arm_crash_point_at(point, fault.crash_point_hits(point) + 1);
+            }
+            let root = b.shard_root(c.id, shard_id);
+            drop(look);
+            tap.hand_over_held.store(false, Ordering::SeqCst);
+            if cut.is_some() {
+                eventually("B is cut", || fault.crashed());
+                stop(b);
+                b = open_tapped(fault.recover(), dirs[1].path(), &network, &tap);
+            }
+            let what = format!("begun again, B cut at {cut:?}");
+            ended_on_b(
+                &rt,
+                [&a, &b],
+                (&now, &pks, &acked),
+                (&before, through),
+                &what,
+            );
+            let named = |id: u64| root.join(format!("move-0-{id}")).exists();
+            assert!(named(second) && !named(first), "{what}");
+            stop(b);
+            stop(a);
+        }
+    }
+
     #[test]
     fn a_move_hands_its_shard_over_under_the_next_primary_term_and_its_source_s_replica_is_removed()
     {

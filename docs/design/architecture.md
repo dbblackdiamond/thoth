@@ -1048,6 +1048,7 @@ data_dir/
     fields/fields-000003.dict           field dictionary versions (FieldDictionaryStore)
     shard-{n}/
       CURRENT                           names the committed manifest
+      move-{r}-{id}                     empty: the Move that copied the Shard here, if one did
       MANIFEST-000217                   manifest versions (ManifestStore)
       docs/
         active.log                      the active Canonical log (Writer)

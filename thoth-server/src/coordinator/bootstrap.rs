@@ -20,9 +20,11 @@
 //! request is routed to. The source keeps answering throughout, writes included, and nothing
 //! waits on the destination. While the Move's releases refuse it ([`waits_for_release`]), the
 //! source refuses the export and its parts, and the Move waits at its bootstrap, as at its
-//! hand-over (`thoth-ng-yyyx.137`). A step that fails is begun again; a cut leaves a marked directory, which the
-//! next import clears, or a whole one, which the restart records and opens. The same thread then
-//! hands the Shard over (`hand_over.rs`).
+//! hand-over (`thoth-ng-yyyx.137`). A step that fails is begun again; a cut leaves a marked
+//! directory, which the next import clears, or a whole one, which the restart records and opens.
+//! A whole one is this Move's only if it names it ([`copy_of`]): the copy of another, aborted
+//! while this Node was down, may be of before the Shard was reset, and is removed and the Shard
+//! copied anew (thoth-ng-5eyq.108). The same thread then hands the Shard over (`hand_over.rs`).
 //!
 //! [`ShardRequest::ExportShard`]: crate::shard_service::ShardRequest::ExportShard
 //! [`ShardRequest::ExportPart`]: crate::shard_service::ShardRequest::ExportPart
@@ -37,6 +39,7 @@ use crate::shard_service::{ExportPart, ShardClient, ShardExported};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::{Clock, SystemClock};
@@ -60,6 +63,14 @@ const PART_BYTES: usize = if cfg!(test) {
 } else {
     file_copy::CHUNK_BYTES
 };
+
+/// The name of the empty file that says whose copy a Shard's directory here holds: Move
+/// `move_id`'s, listed by a Catalog that follows `recoveries` of the cluster, as the version that
+/// names a Move may be given again after one. Durable before the import's marker goes, it stays as
+/// long as the Replica.
+fn copy_of(recoveries: u64, move_id: u64) -> String {
+    format!("move-{recoveries}-{move_id}")
+}
 
 /// A Move's copy on its source, by the Move's id ([`Coordinator::export_shard`]): its files
 /// offered under `move-{id}/`, and its keyspaces' snapshot until each is streamed to its end.
@@ -254,8 +265,12 @@ impl Coordinator {
     /// Claims each Move the Catalog lists to this Node that no task here runs, for the caller
     /// to run on a thread of its own ([`move_here`]): one at a time per Shard, so a Move begun
     /// again after an abort waits for the thread of the one before to stop writing there. Run
-    /// under `changes`.
+    /// under `changes`. None until this Node has caught up with the Catalog since its start: what
+    /// it holds of a Shard whose Move an older one lists may be a later Move's, the only copy.
     pub(super) fn bootstraps(&self) -> Vec<(Uuid, u32, Move)> {
+        if !self.caught_up.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         let catalog = self.catalog.snapshot();
         let (here, mut running) = (self.node_id(), lock(&self.bootstraps));
         let mut claimed = Vec::new();
@@ -368,15 +383,17 @@ impl Coordinator {
     }
 
     /// One attempt at Move `m`'s bootstrap of Shard `shard` of Collection `id` here: copies the
-    /// Shard unless its directory holds a finished import, then records it, unless the Move is
-    /// no longer listed at its bootstrap. Why it waits, if the source refuses its export for
-    /// the Move's releases.
+    /// Shard unless its directory holds a finished import of `m`'s ([`copy_of`]), then records it,
+    /// unless the Move is no longer listed at its bootstrap. Why it waits, if the source refuses
+    /// its export for the Move's releases.
     pub(super) fn bootstrap_once(
         &self,
         id: Uuid,
         shard: u32,
         m: &Move,
     ) -> Result<Option<String>, String> {
+        // Before the Catalog is read: a recovery in between has the Shard copied again.
+        let copy = copy_of(self.catalog.recoveries(), m.id);
         let catalog = self.catalog.snapshot();
         let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
         let Some((c, at, MoveStep::Bootstrap)) = listed else {
@@ -387,8 +404,10 @@ impl Coordinator {
         // Replica retired here before, whose removal was cut, left files and no marker.
         let held = names(fs, &root).map_err(|e| e.to_string())?;
         let retired = self.engine.retired(identity).map_err(|e| e.to_string())?;
-        if held.is_empty() || retired || importing(fs, &root).map_err(|e| e.to_string())? {
-            if let Some(why) = self.copy_shard(&catalog, identity, &root, m)? {
+        let unfinished = retired || importing(fs, &root).map_err(|e| e.to_string())?;
+        if unfinished || !held.contains(&copy) {
+            let others = !unfinished && !held.is_empty();
+            if let Some(why) = self.copy_shard(&catalog, identity, &root, m, (&copy, others))? {
                 return Ok(Some(why));
             }
             self.appended(m.id);
@@ -404,15 +423,32 @@ impl Coordinator {
         recorded.map_err(|e| format!("recording the copy: {e}"))
     }
 
-    /// Imports Shard `identity` at `root` from the export of Move `m`'s source; why it waits,
-    /// copying nothing, if the source refuses the export for the Move's releases
-    /// ([`waits_for_release`]).
+    /// Removes what this Node holds of Shard `identity`, the copy of another Move than `m`, open
+    /// still if that one was aborted and `m` begun between two reconciles; unless `m` is no longer
+    /// listed here at its bootstrap.
+    fn remove_others_copy(&self, identity: ShardIdentity, m: &Move) -> Result<(), String> {
+        let _change = lock(&self.changes);
+        let (id, shard) = (Uuid::from_u128(identity.collection_id), identity.shard_id);
+        let catalog = self.catalog.snapshot();
+        let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
+        let Some((c, _, MoveStep::Bootstrap)) = listed else {
+            return Err("the Move is no longer at its bootstrap here".into());
+        };
+        tracing::info!(collection = %c.name, collection_id = %id, shard, move_id = m.id, "the Shard's files here are not this Move's copy: removed, and the Shard copied anew");
+        self.remove_replicas(c, &[shard])
+    }
+
+    /// Imports Shard `identity` at `root` from the export of Move `m`'s source, naming it `copy`;
+    /// why it waits, copying nothing, if the source refuses the export for the Move's releases
+    /// ([`waits_for_release`]). Where `root` holds the copy of `others`, whole, it is removed
+    /// first, but only once the source answered, so holds the Shard.
     fn copy_shard(
         &self,
         catalog: &Catalog,
         identity: ShardIdentity,
         root: &Path,
         m: &Move,
+        (copy, others): (&str, bool),
     ) -> Result<Option<String>, String> {
         let source = source_address(catalog, m)?;
         let transport = Arc::clone(&self.transport);
@@ -462,12 +498,19 @@ impl Coordinator {
             source: PathBuf::from(&source),
             pace: Arc::clone(&pace),
         };
+        if others {
+            self.remove_others_copy(identity, m)?;
+        }
         let frames = (manifest.canonical_checkpoint() + 1, through);
         let fs = Arc::clone(&self.fs);
         let import = self
             .engine
             .import_shard(Arc::clone(&fs), root, manifest, through);
         let mut import = import.map_err(|e| e.to_string())?;
+        // Before the marker goes.
+        let named = fs.create(&root.join(copy)).map(drop);
+        let named = named.and_then(|()| fs.sync_dir(root));
+        named.map_err(|e| format!("naming the copy: {e}"))?;
         let exported = started.elapsed();
         for d in Directory::ALL {
             let loaded = import.load_directory(d, parts.entries(d));
