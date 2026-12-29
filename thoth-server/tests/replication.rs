@@ -4178,6 +4178,13 @@ fn a_search_passes_over_a_replica_not_eligible_for_it_for_another_of_its_shard()
         held(&nodes[b], &c) == [0, 0]
     });
     let query = &documents[0]["vectors"]["embedding"];
+    // Another Replica of each Shard holds a Confirmation: the Collection is seconds old, and a
+    // search allowing partial results leaves out a Shard none of whose Replicas has had one yet.
+    // Asked through the third Node, so that `a` and `b` have passed over none.
+    until(Duration::from_secs(60), "no other Replica eligible", || {
+        let whole = search(&nodes[3 - a - b], "vectors", &vector_search(query, false));
+        whole.0 == StatusCode::OK
+    });
     for through in [b, a] {
         let (status, found) = search(&nodes[through], "vectors", &vector_search(query, true));
         assert_eq!(status, StatusCode::OK, "{found}");
