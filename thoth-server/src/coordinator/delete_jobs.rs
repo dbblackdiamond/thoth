@@ -8,7 +8,7 @@
 //! combined from its Shards', a Shard reset since the submit counted done ([`combine`]) and
 //! skipped by a retry ([`lost_at_reset`]).
 use super::{client_op_id, lock, ApiError, Coordinator};
-use crate::catalog::{Catalog, Collection, ShardRange};
+use crate::catalog::{Catalog, Collection, ShardRange, StartedFrom};
 use crate::filter::FilterIn;
 use crate::shard_service::ShardRequest;
 use humantime_serde::re::humantime::format_rfc3339_seconds;
@@ -60,27 +60,40 @@ fn parse_job_id(text: &str) -> Option<u64> {
     u64::from_str_radix(text, 16).ok()
 }
 
+/// A Shard's last reset, as it tells of the jobs the Shard does not know ([`lost_at_reset`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct LastReset {
+    /// The Catalog version that made it, if any ([`ShardRange::reset`]).
+    at: Option<u64>,
+    /// Whether the Shard's group started anew from a survivor since ([`ShardRange::started_from`]):
+    /// a job submitted since the reset may have gone with the Replicas lost then, its documents
+    /// there still.
+    recovered: bool,
+}
+
 /// Whether Shard `at` lost a job at its reset, given each Shard's state of the job, `None` for a
-/// Shard that does not know it, and the Catalog version that last reset each Shard, if any
-/// ([`ShardRange::reset`]): it was reset and does not know the job, which some Shard knows and no
-/// Shard reset after it knows. A submit made since its reset reaches it before any Shard reset
-/// earlier or never reset ([`submit_order`]), so the job predates its reset and was lost with its
-/// documents: it has nothing left to delete there, and a retry must not run it there, on the
-/// documents ingested again since.
-fn lost_at_reset(shards: &[Option<DeleteJobStatus>], resets: &[Option<u64>], at: usize) -> bool {
-    let later = |j: usize| resets[j] > resets[at] && shards[j].is_some();
+/// Shard that does not know it, and each Shard's last reset: it was reset and does not know the
+/// job, which some Shard knows and no Shard reset after it knows. A submit made since its reset
+/// reaches it before any Shard reset earlier or never reset ([`submit_order`]), so the job
+/// predates its reset and was lost with its documents: it has nothing left to delete there, and a
+/// retry must not run it there, on the documents ingested again since. Not where its group was
+/// recovered since the reset, which leaves both alike: the job is not known run there, and a retry
+/// runs it.
+fn lost_at_reset(shards: &[Option<DeleteJobStatus>], resets: &[LastReset], at: usize) -> bool {
+    let later = |j: usize| resets[j].at > resets[at].at && shards[j].is_some();
     shards[at].is_none()
-        && resets[at].is_some()
+        && resets[at].at.is_some()
+        && !resets[at].recovered
         && shards.iter().any(Option::is_some)
         && !(0..shards.len()).any(later)
 }
 
 /// The Collection's state of a job from each Shard's, `None` for a Shard that does not know
-/// it, given the Catalog version that last reset each Shard, if any; `None` if no Shard knows
+/// it, given each Shard's last reset; `None` if no Shard knows
 /// it. Aborted if any Shard aborted, completed when all completed, otherwise pending: a Shard
 /// that does not know the job has not run it, unless it lost it at its reset
 /// ([`lost_at_reset`]), which counts done, deleting none.
-fn combine(shards: &[Option<DeleteJobStatus>], resets: &[Option<u64>]) -> Option<DeleteJobStatus> {
+fn combine(shards: &[Option<DeleteJobStatus>], resets: &[LastReset]) -> Option<DeleteJobStatus> {
     let known = || shards.iter().flatten();
     known().next()?;
     let done = |at: usize| match shards[at] {
@@ -116,9 +129,16 @@ fn submit_order(shards: &[ShardRange]) -> Vec<usize> {
     order
 }
 
-/// The Catalog version that last reset each of `c`'s Shards, if any.
-fn resets(c: &Collection) -> Vec<Option<u64>> {
-    c.shards.iter().map(|s| s.reset).collect()
+/// Each of `c`'s Shards' last reset.
+fn resets(c: &Collection) -> Vec<LastReset> {
+    c.shards.iter().map(last_reset).collect()
+}
+
+fn last_reset(s: &ShardRange) -> LastReset {
+    LastReset {
+        at: s.reset,
+        recovered: matches!(s.started_from, Some(StartedFrom::Survivor { .. })),
+    }
 }
 
 fn view(job_id: u64, s: DeleteJobStatus, filter: Option<FilterIn>) -> DeleteJob {
@@ -321,6 +341,14 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    fn reset_at(at: Option<u64>) -> LastReset {
+        LastReset {
+            at,
+            recovered: false,
+        }
+    }
 
     fn status(state: DeleteJobState, resolved: u64, finished: Option<u64>) -> DeleteJobStatus {
         DeleteJobStatus {
@@ -334,7 +362,7 @@ mod tests {
     fn the_collections_state_combines_its_shards_states() {
         use DeleteJobState::*;
         let done = |r, at| Some(status(Completed, r, Some(at)));
-        let never = [None; 3];
+        let never = [LastReset::default(); 3];
         assert_eq!(combine(&[None, None], &never[..2]), None);
         let all = combine(&[done(2, 10), done(3, 30), done(0, 20)], &never).unwrap();
         assert_eq!(all, status(Completed, 5, Some(30)));
@@ -361,7 +389,7 @@ mod tests {
         let done = |r, at| Some(status(Completed, r, Some(at)));
         // The third Shard, reset at version 7, does not know a job the others completed: the
         // job is completed, counting none of its documents.
-        let reset = [None, None, Some(7)];
+        let reset = [None, None, Some(7)].map(reset_at);
         let job = combine(&[done(2, 10), done(3, 30), None], &reset).unwrap();
         assert_eq!(job, status(Completed, 5, Some(30)));
         let pending = [done(2, 10), Some(status(Pending, 1, None)), None];
@@ -369,7 +397,8 @@ mod tests {
         assert_eq!(combine(&[None, None, None], &reset), None);
         // The second, reset at 9 after the third: a job the second knows was submitted after
         // both resets, so the third, which does not know it, has not run it.
-        let resets = [None, Some(9), Some(7)];
+        let versions = [None, Some(9), Some(7)];
+        let resets = versions.map(reset_at);
         let after = combine(&[done(2, 10), done(1, 40), None], &resets).unwrap();
         assert_eq!(after, status(Pending, 3, None));
         // One the third knows and the second does not predates the second's reset.
@@ -387,11 +416,33 @@ mod tests {
         assert!(skipped(&[None; 3]).is_empty());
         // A submit reaches them in that order: the second, the third, then the first.
         let mut shards = crate::catalog::shard_ranges(3);
-        for (s, reset) in shards.iter_mut().zip(resets) {
+        for (s, reset) in shards.iter_mut().zip(versions) {
             s.reset = reset;
         }
         assert_eq!(submit_order(&shards), [1, 2, 0]);
         assert_eq!(submit_order(&crate::catalog::shard_ranges(3)), [0, 1, 2]);
+    }
+
+    /// thoth-ng-5eyq.26.10: a Shard reset at version 7, then recovered from a survivor. A job it does
+    /// not know may have been submitted since the reset, held only by the Replicas lost at the
+    /// recovery: it is not done there, and a retry runs it. Its reset still tells that a job it
+    /// knows was submitted after an earlier reset of another Shard.
+    #[test]
+    fn a_shard_recovered_since_its_reset_has_not_run_a_job_it_does_not_know() {
+        use DeleteJobState::*;
+        let done = |r, at| Some(status(Completed, r, Some(at)));
+        let mut shards = crate::catalog::shard_ranges(2);
+        shards[1].reset = Some(7);
+        shards[1].started_from = Some(StartedFrom::Nothing { node: Uuid::nil() });
+        let known = [done(2, 10), None];
+        let last = |shards: &[ShardRange]| shards.iter().map(last_reset).collect::<Vec<_>>();
+        assert!(lost_at_reset(&known, &last(&shards), 1), "reset, only");
+        shards[1].started_from = Some(StartedFrom::Survivor { node: Uuid::nil() });
+        assert!(!lost_at_reset(&known, &last(&shards), 1));
+        let job = combine(&known, &last(&shards)).unwrap();
+        assert_eq!(job, status(Pending, 2, None));
+        shards[0].reset = Some(5);
+        assert!(!lost_at_reset(&[None, done(2, 10)], &last(&shards), 0));
     }
 
     #[test]
