@@ -7,6 +7,7 @@ mod common;
 
 use axum::http::StatusCode;
 use axum::Router;
+use ciborium::Value as Cbor;
 use common::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -243,14 +244,15 @@ fn two_voters_of_three_lost_for_good_the_third_is_made_the_only_voter_on_the_adm
             assert_eq!(status, StatusCode::CONFLICT, "{lost:?}: {body}");
             assert_eq!(body["error"]["code"], "recovery_refused", "{body}");
         }
+        let (term, leader, index) = last_entry(dirs[2].path());
+        let held_last = json!({ "term": term, "leader": leader, "index": index });
         // C recovers: the only voter, A and B gone.
         let (status, body) = recover(&c, Some(MANAGEMENT_KEY), &lost, true).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["recovered"], true, "{body}");
         assert_eq!(body["held"], before.version, "{body}");
         assert_eq!(body["held_recovery"], 0, "{body}");
-        let last = &body["last_entry"];
-        assert!(last["term"].as_u64() > Some(0) && last["index"].as_u64() > Some(0));
+        assert_eq!(body["last_entry"], held_last, "{body}");
         assert_eq!(body["version"], before.version + 1, "{body}");
         assert_eq!(voters(&body), BTreeSet::from([ids[2].clone()]), "{body}");
         // The Catalog changes again.
@@ -1015,6 +1017,120 @@ fn vote_recovery(dir: &Path) -> u64 {
     log.vote.leader_id.term >> 40
 }
 
+/// The Raft log of `dir`, a CBOR map past its CRC-32C (`raft::save`).
+fn raft_log(dir: &Path) -> Cbor {
+    let bytes = std::fs::read(dir.join("raft-log")).unwrap();
+    ciborium::from_reader(&bytes[4..]).unwrap()
+}
+
+/// The field `name` of `map`.
+fn field<'a>(map: &'a mut Cbor, name: &str) -> &'a mut Cbor {
+    let fields = map.as_map_mut().unwrap().iter_mut();
+    let mut fields = fields.filter(|(key, _)| key.as_text() == Some(name));
+    &mut fields.next().unwrap().1
+}
+
+/// The last entry the Raft log of `dir` holds: its term, its Leader and its index.
+fn last_entry(dir: &Path) -> (u64, Uuid, u64) {
+    let mut log = raft_log(dir);
+    let (_, entry) = field(&mut log, "entries")
+        .as_map_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    let id = field(entry, "log_id");
+    let leader = field(id, "leader_id").clone();
+    #[derive(serde::Deserialize)]
+    struct Leader {
+        term: u64,
+        node_id: u128,
+    }
+    let Leader { term, node_id } = leader.deserialized().unwrap();
+    let index = field(id, "index").deserialized().unwrap();
+    (term, Uuid::from_u128(node_id), index)
+}
+
+/// What refuses a recovery on the Node over the second directory, of that recovery and at that
+/// version, for Node `node`'s later Catalog, over the first.
+fn held_later(
+    (node, recovery, version, dir): (&str, u64, u64, &Path),
+    (own_recovery, own_version, own_dir): (u64, u64, &Path),
+) -> String {
+    let last = |dir| {
+        let (term, leader, index) = last_entry(dir);
+        format!("its last entry of term {term}, Leader {leader}, index {index}")
+    };
+    format!(
+        "Node {node} holds a later Catalog, of recovery {recovery} at version {version}, {}, than \
+         this Node's, of recovery {own_recovery} at version {own_version}, {}: recover on",
+        last(dir),
+        last(own_dir)
+    )
+}
+
+/// thoth-ng-5eyq.97: two survivors whose last entries are of one term. Of two Leaders of that term,
+/// the later entry is that of the one with the higher Node id, however fewer it holds; of one
+/// Leader, that at the higher index, no majority holding it included. The recovery is refused on
+/// the other, at the dry run, naming both entries, and made on its Node, whose longer log it keeps.
+#[test]
+fn of_two_last_entries_of_one_term_the_later_leader_s_or_the_longer_log_s_is_recovered_on() {
+    // How many entries C and D hold past those both do, D's of the term's other Leader or not.
+    let held = |(of_c, of_d): (u64, u64), other: bool| {
+        let network = network();
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (stores, ids) = cluster(&dirs, &[], &network);
+        drop(stores);
+        lose(&network, &ids);
+        let (term, leader, index) = last_entry(dirs[2].path());
+        assert_eq!(last_entry(dirs[3].path()), (term, leader, index));
+        let next = *ids[..3].iter().max().unwrap();
+        assert!(leader < next, "the last Node to join leads");
+        for (dir, leader, count) in [
+            (dirs[2].path(), leader, of_c),
+            (dirs[3].path(), if other { next } else { leader }, of_d),
+        ] {
+            let mut log = raft_log(dir);
+            let entries = field(&mut log, "entries").as_map_mut().unwrap();
+            let mut entry = entries.last().unwrap().1.clone();
+            *field(&mut entry, "payload") = Cbor::Text("Blank".into());
+            let id = field(&mut entry, "log_id");
+            let by = Cbor::serialized(&leader.as_u128()).unwrap();
+            *field(field(id, "leader_id"), "node_id") = by;
+            let by = field(id, "leader_id").clone();
+            for index in index + 1..=index + count {
+                *field(field(&mut entry, "log_id"), "index") = index.into();
+                entries.push((index.into(), entry.clone()));
+            }
+            *field(field(&mut log, "vote"), "leader_id") = by;
+            let mut body = Vec::new();
+            ciborium::into_writer(&log, &mut body).unwrap();
+            let bytes = [&crc32c::crc32c(&body).to_le_bytes()[..], &body].concat();
+            std::fs::write(dir.join("raft-log"), bytes).unwrap();
+        }
+        let later = |version| {
+            held_later(
+                (&ids[3].to_string(), 0, version, dirs[3].path()),
+                (0, version, dirs[2].path()),
+            )
+        };
+        let lost = BTreeSet::from([ids[0], ids[1]]);
+        let survivors = [dirs[2].path(), dirs[3].path()];
+        let stores = restarted(&survivors, |dir| store(unsynced_fs(), dir, &network));
+        let [c, d] = &stores[..] else { panic!() };
+        let version = c.snapshot().version;
+        assert_eq!(d.snapshot().version, version);
+        let why = refusal(c.make_only_voter(&lost, false));
+        assert!(why.contains(&later(version)), "{why}");
+        let made = d.make_only_voter(&lost, true).unwrap();
+        assert!(made.made);
+        settled(&[c, d], 1);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| held((20, 1), true));
+        s.spawn(|| held((1, 20), false));
+    });
+}
+
 /// A survivor that never caught up with a recovery, the recovered Node named lost, would draw the
 /// Nodes that follow the recovered Catalog back to the Catalog of before: refused at the dry run,
 /// naming the Node that holds the later recovery, with nothing stopped or written. Made on that
@@ -1054,20 +1170,13 @@ fn a_survivor_behind_a_recovery_is_refused_naming_a_node_that_holds_it_and_nothi
     // C, A, B and D named lost: refused, naming E, at the dry run and at the confirm. Neither
     // C nor E writes a vote of the next recovery, and E keeps the newer Catalog.
     let lost = BTreeSet::from([ids[0], ids[1], ids[3]]);
-    let later = [
-        format!(
-            "Node {e_at} holds a later Catalog, of recovery 1 at version {}, its last entry at \
-             term 1099511",
-            newer.version
-        ),
-        format!(
-            ", than this Node's, of recovery 0 at version {}, its last entry at term ",
-            before.version
-        ),
-    ];
+    let later = held_later(
+        (&e_at, 1, newer.version, dirs[4].path()),
+        (0, before.version, dirs[2].path()),
+    );
     for confirm in [false, true] {
         let why = refusal(c.make_only_voter(&lost, confirm));
-        assert!(later.iter().all(|l| why.contains(l)), "{why}");
+        assert!(why.contains(&later), "{why}");
     }
     let voted = [2, 4].map(|i| vote_recovery(dirs[i].path()));
     assert_eq!(voted, [1, 1]);

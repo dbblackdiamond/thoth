@@ -375,9 +375,9 @@ const PRICE: &str = "A Catalog change that the lost Nodes held and this Node doe
 /// `POST /cluster/recover`, with a management key: this Node becomes the only voter of its
 /// cluster, which has no Leader, and the Nodes `lost` leave it; without `confirm`, nothing
 /// changes. Answers the Catalog version this Node holds, `held`, the count of recoveries it
-/// follows, `held_recovery`, the term and index of the last entry it holds, `last_entry`, what
-/// the call costs, the Shards placed on lost Nodes only, `unavailable`, and the Node listing of
-/// the Catalog it makes.
+/// follows, `held_recovery`, the last entry it holds, `last_entry`, by its term, its Leader and its
+/// index, what the call costs, the Shards placed on lost Nodes only, `unavailable`, and the Node
+/// listing of the Catalog it makes.
 async fn recover(
     State(started): State<Started>,
     headers: HeaderMap,
@@ -397,7 +397,9 @@ async fn recover(
             answer["held"] = json!(recovery.held);
             answer["held_recovery"] = json!(recovery.held_recovery);
             let last = recovery.last_entry;
-            answer["last_entry"] = json!({ "term": last.leader_id.term, "index": last.index() });
+            let leader = Uuid::from_u128(last.leader_id.node_id);
+            answer["last_entry"] =
+                json!({ "term": last.leader_id.term, "leader": leader, "index": last.index() });
             answer["recovered"] = json!(recovery.made);
             answer["price"] = json!(PRICE);
             answer["unavailable"] = json!(recovery.unavailable);

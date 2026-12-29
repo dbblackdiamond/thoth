@@ -420,6 +420,10 @@ where
             if let Some(from) = message.sender().filter(|from| groups.left(shard, *from)) {
                 let from = Uuid::from_u128(from);
                 let why = format!("Node {from} left the cluster and Shard {}", shard.label());
+                // It sends again at each heartbeat.
+                if lock(&groups.shut_out).failed() {
+                    tracing::warn!(node = %from, shard = %shard.label(), "a Replication group's message is refused: its sender left the cluster, named lost or removed, and is no Data Replica of the Shard; it runs on its data directory of before, and joins again only once that is emptied, as a new Node");
+                }
                 return answer::<()>(Err(why));
             }
             let raft = replica.raft();
@@ -1172,6 +1176,9 @@ pub struct Groups {
     /// search read, if any, and until when the next searches go to another
     /// ([`Self::search_copy`]).
     search_avoided: Mutex<HashMap<Avoided, Instant>>,
+    /// Which of the messages refused here of Nodes that left the cluster ([`Self::left`]) to warn
+    /// of: one per [`WARN_EVERY`] at most.
+    shut_out: Mutex<Backoff>,
     /// The probes served here in flight, by Shard and the number of the Replica asking
     /// ([`Probing`]).
     probing: Arc<Mutex<HashSet<(ShardIdentity, u64)>>>,
@@ -1826,6 +1833,7 @@ impl Groups {
             routes: Mutex::default(),
             freshness: FreshnessRule::of(&ServerConfig::default()),
             search_avoided: Mutex::default(),
+            shut_out: Mutex::default(),
             probing: Arc::default(),
             hints: Arc::default(),
             reporting: Arc::default(),
@@ -2305,12 +2313,11 @@ impl Groups {
         let Some(catalog) = self.catalog.upgrade().map(|c| c.snapshot()) else {
             return false;
         };
-        let (node, located) = (
-            Uuid::from_u128(node),
-            crate::coordinator::locate(&catalog, shard),
-        );
+        let node = Uuid::from_u128(node);
+        // First: asked of every message, and almost never so.
         catalog.removed.contains(&node)
-            && !located.is_some_and(|(c, at)| c.shards[at].data_replicas.contains(&node))
+            && !crate::coordinator::locate(&catalog, shard)
+                .is_some_and(|(c, at)| c.shards[at].data_replicas.contains(&node))
     }
 
     /// What a chunk or the end of Shard snapshot transfer `transfer` to `replica`, this Node's

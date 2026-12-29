@@ -244,8 +244,11 @@ impl CatalogStore {
                     if later {
                         let ((r, v), (mine, at)) = (p.held, held);
                         let entry = |l: raft::LogId| {
-                            let (term, index) = (l.leader_id.term, l.index());
-                            format!(", its last entry at term {term}, index {index}")
+                            let (term, leader) = (l.leader_id.term, l.leader_id.node_id);
+                            let (leader, index) = (Uuid::from_u128(leader), l.index());
+                            format!(
+                                ", its last entry of term {term}, Leader {leader}, index {index}"
+                            )
                         };
                         let theirs = p.last.map(entry).unwrap_or_default();
                         let ours = entry(report.last_entry);
