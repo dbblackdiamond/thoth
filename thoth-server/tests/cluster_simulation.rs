@@ -101,7 +101,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile};
 use thoth_engine::log::metric_names::COMPACTION_RUNS;
-use thoth_engine::log::ShardIdentity;
+use thoth_engine::log::{Shard, ShardIdentity};
 use thoth_engine::vector::kmeans::Rng;
 use thoth_replication::group::Replica;
 use thoth_server::catalog::Collection;
@@ -3495,7 +3495,9 @@ impl Sim {
 
     /// Whether step `i`'s Replica that lost its state, `lost`, runs again within [`MOVE_WITHIN`],
     /// its Shard settled ([`Self::settled_of`]), from a Shard snapshot where its group's logs were
-    /// purged; a violation otherwise, but for a run aborted or a Collection created again.
+    /// purged; a violation otherwise, but for a run aborted or a Collection created again. Its
+    /// Shard settles as it joins, before that Shard snapshot comes: until it applied an entry it is
+    /// waited for (thoth-ng-5eyq.96), and one it applied without the Shard snapshot is a violation.
     fn rebuilt(self: &Arc<Self>, i: usize, lost: Rebuilt) -> bool {
         let Rebuilt {
             n,
@@ -3510,8 +3512,9 @@ impl Sim {
         loop {
             let runs = self.replica_on(n, identity).and_then(|r| r.shard());
             let settled = self.settled_of(id, at);
+            let applied = |s: &Shard| s.applied().is_some_and(|a| a.entry.is_some());
             match (runs, settled) {
-                (Some(shard), Ok(_)) => {
+                (Some(shard), Ok(_)) if !purged || applied(&shard) => {
                     let generation = shard.generation();
                     self.line(format!(
                         "step {i}: n{n}'s Replica of {label} rebuilt after {:?}, at Replica generation {generation}",
