@@ -167,6 +167,35 @@ fn led(nodes: &[Node], identity: ShardIdentity) -> usize {
     at.unwrap()
 }
 
+/// `count` Nodes of one cluster, the first leading the Catalog.
+fn joined(count: usize) -> (Arc<InMemoryNetwork>, Vec<tempfile::TempDir>, Vec<Node>) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<Node> = dirs.iter().map(|d| up(d.path(), &network)).collect();
+    let first = nodes[0].id().to_string();
+    for node in &nodes[1..] {
+        runtime()
+            .block_on(node.coordinator.join(first.clone()))
+            .unwrap();
+    }
+    (network, dirs, nodes)
+}
+
+/// Collection `kept` made on `nodes`, of `shards` Shards of `data` Data Replicas and `replicas`
+/// Replicas each.
+fn create(nodes: &[Node], (shards, data, replicas): (u32, u32, u32)) -> Collection {
+    let decl = json!({
+        "name": "kept", "shards": shards, "data_replicas": data, "search_replicas": replicas,
+        "fields": { "title": { "text": {} }, "year": { "filter": true } }
+    });
+    let decl = decl.to_string();
+    answered(&[StatusCode::CREATED], || {
+        call(&nodes[0].api, "POST", COLLECTIONS, &decl)
+    });
+    let c = nodes[0].coordinator.catalog();
+    c.collection(1, "kept").unwrap().clone()
+}
+
 /// `count` Nodes, and Collection `kept` on them, of one Shard of `data` Data Replicas and
 /// `replicas` Replicas, holding documents 0 to 9, each Replica of it every one.
 fn kept_on(
@@ -179,23 +208,8 @@ fn kept_on(
     Vec<Node>,
     Collection,
 ) {
-    let network = InMemoryNetwork::new(0, Faults::default());
-    let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
-    let nodes: Vec<Node> = dirs.iter().map(|d| up(d.path(), &network)).collect();
-    let first = nodes[0].id().to_string();
-    for node in &nodes[1..] {
-        runtime()
-            .block_on(node.coordinator.join(first.clone()))
-            .unwrap();
-    }
-    let decl = json!({
-        "name": "kept", "shards": 1, "data_replicas": data, "search_replicas": replicas,
-        "fields": { "title": { "text": {} }, "year": { "filter": true } }
-    });
-    let decl = decl.to_string();
-    answered(&[StatusCode::CREATED], || {
-        call(&nodes[0].api, "POST", COLLECTIONS, &decl)
-    });
+    let (network, dirs, nodes) = joined(count);
+    create(&nodes, (1, data, replicas));
     for i in 0..10 {
         write(&nodes[0], i);
     }
@@ -1173,16 +1187,7 @@ fn installing() -> (
         let joined = node.coordinator.join(first.clone());
         runtime().block_on(joined).unwrap();
     }
-    let decl = json!({
-        "name": "kept", "shards": 2, "data_replicas": 3, "search_replicas": 3,
-        "fields": { "title": { "text": {} }, "year": { "filter": true } }
-    });
-    let decl = decl.to_string();
-    answered(&[StatusCode::CREATED], || {
-        call(&nodes[0].api, "POST", COLLECTIONS, &decl)
-    });
-    let c = nodes[0].coordinator.catalog();
-    let c = c.collection(1, "kept").unwrap().clone();
+    let c = create(&nodes, (2, 3, 3));
     let identity = c.identity(0);
     let p = led(&nodes, identity);
     let k = (1..3).find(|k| *k != p).unwrap();
@@ -1741,6 +1746,270 @@ fn a_shard_whose_placed_replicas_all_lost_their_state_is_recovered_from_one_plac
     until(Duration::from_secs(60), "each Replica holds it", || {
         alike(&nodes, &c, 3, (0..10).chain([40]))
     });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// A Shard's Replicas that hold a state are one that halted, the furthest, and its Search-only
+/// Replica behind it, which did not. The recovery is refused, naming both and the ways on. The
+/// halted one's Node restarted, its halt clears, and it is kept with every entry. Its group has the
+/// other's Node placed, then it halts again, under the new Shard incarnation, before it confirmed
+/// that the other's state of before may go: refused again; and stopped and named lost, the other is
+/// kept, what only the first held gone.
+#[test]
+fn a_replica_that_halted_is_kept_over_one_that_did_not_only_once_a_restart_clears_it() {
+    let (network, dirs, mut nodes, c) = kept_on(4, 3, 4);
+    let identity = c.identity(0);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let at = |id: Uuid| ids.iter().position(|n| *n == id).unwrap();
+    let s = nodes[0].shard();
+    let other = *s.search_only_replicas.keys().next().unwrap();
+    // Each other Node holds one Replica more, so the next Data Replica goes to this one's.
+    let decl = json!({ "name": "beside", "shards": 3, "fields": { "title": {} } }).to_string();
+    answered(&[StatusCode::CREATED], || {
+        call(&nodes[0].api, "POST", COLLECTIONS, &decl)
+    });
+    let beside = nodes[0].coordinator.catalog();
+    let beside = &beside.collection(1, "beside").unwrap().shards;
+    assert!(beside.iter().all(|s| !s.placement.contains(&other)));
+
+    let p = ids[led(&nodes, identity)];
+    let halts = *s.data_replicas.iter().find(|n| **n != p).unwrap();
+    for id in ids.iter().filter(|n| **n != other) {
+        network.partition(&other.to_string(), &id.to_string());
+    }
+    for i in 10..15 {
+        write(of(&nodes, p), i);
+    }
+    let replica = |nodes: &[Node]| running(of(nodes, halts), identity).unwrap();
+    replica(&nodes).panic_applying(b"poison");
+    write_as(of(&nodes, p), 15, "poison");
+    until(Duration::from_secs(60), "halted", || {
+        replica(&nodes).halted().is_some()
+    });
+    // The two others' states lost, their Nodes up.
+    let lost: Vec<Uuid> = (s.data_replicas.iter().copied())
+        .filter(|n| *n != halts)
+        .collect();
+    for id in &lost {
+        stop(&network, take(&mut nodes, *id));
+        std::fs::remove_dir_all(shard_dir(&dirs[at(*id)], &c).join("wal")).unwrap();
+    }
+    network.heal();
+    for id in &lost {
+        nodes.push(up(dirs[at(*id)].path(), &network));
+    }
+    counted_down(of(&nodes, other), &[]);
+    let refused = |nodes: &[Node]| {
+        let mut why = String::new();
+        until(Duration::from_secs(60), "refused as it halted", || {
+            why = unrecovered(of(nodes, other), &c, &[]);
+            why.contains("its Replica halted")
+        });
+        for part in [
+            format!("Node {halts} holds the most of it, through entry"),
+            format!("Node {other} holds the most, through entry"),
+            format!("Restart Node {halts}"),
+            format!("stop Node {halts}, name it in `lost`"),
+        ] {
+            assert!(why.contains(&part), "{part}: {why}");
+        }
+    };
+    refused(&nodes);
+    stop(&network, take(&mut nodes, halts));
+    nodes.push(up(dirs[at(halts)].path(), &network));
+    // It never confirms that a state of before may go.
+    network.wrap(&halts.to_string(), |handler| {
+        Arc::new(move |request: Vec<u8>| match asks_membership(&request) {
+            true => Box::pin(std::future::pending::<Vec<u8>>()),
+            false => handler(request),
+        })
+    });
+    counted_down(of(&nodes, other), &[]);
+    let mut made = Value::Null;
+    until(Duration::from_secs(120), "the recovery", || {
+        let (status, answer) = recover(of(&nodes, other), &c, &[], true);
+        made = answer;
+        status == StatusCode::OK
+    });
+    assert_eq!(made["from"], json!(halts), "{made}");
+    write(of(&nodes, other), 20);
+    assert!(found(of(&nodes, other), 15), "every entry is kept");
+    let joins = std::collections::BTreeMap::from([(other, other)]);
+    until(Duration::from_secs(60), "the other's Node to join", || {
+        of(&nodes, other).shard().replacements == joins
+    });
+    replica(&nodes).panic_applying(b"poison again");
+    let doc = json!({ "fields": { "title": "kept 21" } }).to_string();
+    let op = [("Op-Id", "poison again")];
+    let api = &of(&nodes, halts).api;
+    let _ = runtime().block_on(call_with(api, "PUT", &path(21), &op, &doc));
+    until(Duration::from_secs(60), "halted again", || {
+        let r = replica(&nodes);
+        r.shard_incarnation() == 1 && r.halted().is_some()
+    });
+    refused(&nodes);
+    stop(&network, take(&mut nodes, halts));
+    let node = of(&nodes, other);
+    counted_down(node, &[halts]);
+    let made = recovered(node, &c, &[halts]);
+    assert_eq!(made["from"], json!(other), "{made}");
+    assert_eq!(made["shard_incarnation"], json!(2), "{made}");
+    write(node, 30);
+    nodes.push(up(dirs[at(halts)].path(), &network));
+    restored(&nodes, &c, (3, 1), 2);
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 4, (0..10).chain([30]))
+    });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// Collection `kept`'s Delete job under Op id `op`, of the documents of the years from `years.0`
+/// up to `years.1`, submitted through `node`: its id.
+fn submit_job(node: &Node, op: &str, years: (u64, u64)) -> String {
+    let (path, op) = (format!("{COLLECTIONS}/kept/delete-jobs"), [("Op-Id", op)]);
+    let range = json!({ "field": "year", "gte": years.0, "lt": years.1 });
+    let filter = json!({ "filter": { "range": range } }).to_string();
+    let submit = || call_with(&node.api, "POST", &path, &op, &filter);
+    let (_, job) = answered(&[StatusCode::ACCEPTED], submit);
+    job["job_id"].as_str().unwrap().to_owned()
+}
+
+/// Delete job `job`'s state as read through `node`, by its id and from the list; none where it is
+/// not found.
+fn job_states(node: &Node, job: &str) -> [Option<String>; 2] {
+    let list = format!("{COLLECTIONS}/kept/delete-jobs");
+    let one = format!("{list}/{job}");
+    let known = [StatusCode::OK, StatusCode::NOT_FOUND];
+    let state = |job: &Value| job["state"].as_str().map(str::to_owned);
+    let (_, one) = answered(&known, || call(&node.api, "GET", &one, ""));
+    let (_, list) = answered(&known[..1], || call(&node.api, "GET", &list, ""));
+    let mut listed = list["jobs"].as_array().unwrap().iter();
+    let listed = listed.find(|j| j["job_id"] == json!(job));
+    [state(&one), listed.and_then(state)]
+}
+
+/// Of a Collection of two Shards, the first is reset, documents are ingested again, and it is then
+/// recovered from a Replica that missed a Delete job. That job, and one from before the reset, both
+/// completed until then, read aborted, as the Shard knows neither; and each sent again under its Op
+/// id deletes none of the documents ingested since the reset. A new job never reads aborted as it is
+/// submitted and runs, and deletes what it is to.
+#[test]
+fn a_job_a_recovered_shard_does_not_know_is_aborted_and_sent_again_deletes_nothing_there() {
+    let (network, dirs, mut nodes) = joined(4);
+    let c = create(&nodes, (2, 3, 3));
+    let identity = c.identity(0);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let at = |id: Uuid| ids.iter().position(|n| *n == id).unwrap();
+    let both = |state: &str| [Some(state.to_owned()), Some(state.to_owned())];
+    for i in 0..40 {
+        write(&nodes[0], i);
+    }
+    let before = submit_job(&nodes[0], "before", (2000, 2040));
+    until(Duration::from_secs(60), "the first job ended", || {
+        job_states(&nodes[0], &before) == both("completed")
+    });
+    for node in nodes.drain(..) {
+        stop(&network, node);
+    }
+    for dir in &dirs {
+        let wal = shard_dir(dir, &c).join("wal");
+        if wal.exists() {
+            std::fs::remove_dir_all(wal).unwrap();
+        }
+    }
+    nodes.extend(dirs.iter().map(|d| up(d.path(), &network)));
+    until(Duration::from_secs(120), "the reset", || {
+        let node = &nodes[1].coordinator;
+        let reset = runtime().block_on(node.reset_shard(c.id, 1, ids[2], true));
+        match reset {
+            Err(ApiError::ClusterUnavailable(why)) => why.contains("starts anew"),
+            reset => reset.is_ok(),
+        }
+    });
+    restored(&nodes, &c, (3, 0), 1);
+    assert_eq!(job_states(&nodes[0], &before), both("completed"), "reset");
+
+    for i in (0..10).chain(40..80) {
+        write(&nodes[0], i);
+    }
+    let p = ids[led(&nodes, identity)];
+    let holds = |nodes: &[Node], id: Uuid, i: u64| {
+        let shard = running(of(nodes, id), identity).and_then(|r| r.shard());
+        shard.is_some_and(|s| s.get(format!("pk-{i}").as_bytes()).unwrap().is_some())
+    };
+    // The documents of the Shard, and the Replica that misses the next job.
+    let there: Vec<u64> = (0..10)
+        .chain(40..80)
+        .filter(|i| holds(&nodes, p, *i))
+        .collect();
+    assert!(there.iter().any(|i| *i < 10) && there.iter().any(|i| *i >= 40));
+    let data = nodes[0].shard().data_replicas;
+    let missed = *data.iter().find(|n| **n != p).unwrap();
+    until(Duration::from_secs(60), "it holds them", || {
+        there.iter().all(|i| holds(&nodes, missed, *i))
+    });
+    for id in ids.iter().filter(|n| **n != missed) {
+        network.partition(&missed.to_string(), &id.to_string());
+    }
+    let since = submit_job(of(&nodes, p), "since", (2040, 2080));
+    until(Duration::from_secs(120), "the second job ended", || {
+        job_states(of(&nodes, p), &since) == both("completed")
+    });
+    let lost: Vec<Uuid> = data.into_iter().filter(|n| *n != missed).collect();
+    for id in &lost {
+        stop(&network, take(&mut nodes, *id));
+        std::fs::remove_dir_all(shard_dir(&dirs[at(*id)], &c).join("wal")).unwrap();
+    }
+    network.heal();
+    for id in &lost {
+        nodes.push(up(dirs[at(*id)].path(), &network));
+    }
+    let node = of(&nodes, missed);
+    counted_down(node, &[]);
+    let mut made = Value::Null;
+    until(Duration::from_secs(120), "the recovery", || {
+        let (status, answer) = recover(node, &c, &[], true);
+        made = answer;
+        status == StatusCode::OK
+    });
+    assert_eq!(made["from"], json!(missed), "{made}");
+    restored(&nodes, &c, (3, 0), 2);
+
+    for job in [&before, &since] {
+        assert_eq!(job_states(node, job), both("aborted"));
+    }
+    assert_eq!(submit_job(node, "before", (2000, 2040)), before);
+    assert_eq!(submit_job(node, "since", (2040, 2080)), since);
+    // A new one, read all along, which runs after any the retries left there.
+    let last = *there.last().unwrap();
+    let new = blake3::hash(b"new").to_hex()[..16].to_owned();
+    std::thread::scope(|on| {
+        let submitted = on.spawn(|| submit_job(node, "new", (2000 + last, 2001 + last)));
+        until(Duration::from_secs(120), "the new job ended", || {
+            let states = job_states(node, &new);
+            let aborted = states.iter().flatten().any(|s| s == "aborted");
+            assert!(!aborted, "{states:?}");
+            states == both("completed")
+        });
+        assert_eq!(submitted.join().unwrap(), new);
+    });
+    for i in (0..10).chain(40..80) {
+        // On the other Shard the second job had deleted its own.
+        let kept = i != last && (i < 10 || there.contains(&i));
+        assert_eq!(
+            found(node, i),
+            kept,
+            "pk-{i}, of the Shard: {}",
+            there.contains(&i)
+        );
+    }
+    for job in [&before, &since] {
+        assert_eq!(job_states(node, job), both("aborted"), "sent again");
+    }
     for node in nodes {
         stop(&network, node);
     }

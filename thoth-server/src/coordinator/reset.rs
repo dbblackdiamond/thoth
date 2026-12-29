@@ -531,9 +531,11 @@ fn yet_to_start(s: &ShardRange, here: Uuid, held: &Holding) -> bool {
 ///   the caller's change: not open. So too, whatever it lost, where its Catalog is behind, as the
 ///   change that places it here may be the next it applies.
 /// - Out of the Placement and to join it again, its state is told lost here, and goes: lost. But
-///   where its group is to start from nothing here, only a state of before: one of that very Shard
-///   incarnation is of the group, which started already ([`Change::GroupStarted`]), and one its
-///   disk does not give may be.
+///   not a state of before its group started anew elsewhere, which goes only on that group's word:
+///   until then it is here, as on a Node that does not join. And where its group is to start from
+///   nothing here, only a state of before goes: one of that very Shard incarnation is of the
+///   group, which started already ([`Change::GroupStarted`]), and one its disk does not give may
+///   be.
 fn judged(found: Holding, s: Option<&ShardRange>, here: Uuid, behind: bool) -> Holding {
     let not_open = |why: &str| Holding::NotOpen { why: why.into() };
     let goes = || Holding::Lost {
@@ -547,13 +549,12 @@ fn judged(found: Holding, s: Option<&ShardRange>, here: Uuid, behind: bool) -> H
         } => Some(*shard_incarnation),
         _ => None,
     };
-    let held = match (found, joins) {
-        (_, Some(s)) if !s.starts_empty(here) => goes(),
-        (found, Some(s)) if of(&found).is_some_and(|of| of < s.shard_incarnation) => goes(),
-        (Holding::Nothing {}, _) if placed => {
-            not_open("it is placed there, its Replica yet to open")
-        }
-        (found, _) => found,
+    let before = |s: &ShardRange| of(&found).is_some_and(|of| of < s.shard_incarnation);
+    let gone = joins.is_some_and(|s| before(s) == s.starts_empty(here));
+    let held = match found {
+        _ if gone => goes(),
+        Holding::Nothing {} if placed => not_open("it is placed there, its Replica yet to open"),
+        found => found,
     };
     match held {
         Holding::Nothing {} | Holding::Lost { .. } if behind => {
@@ -686,9 +687,13 @@ mod tests {
         for gone in [
             judge(of(1), Some(&awaited), false),
             judge(of(2), Some(&rejoins), false),
+            judge(lost(), Some(&rejoins), false),
         ] {
             assert!(matches!(gone, Holding::Lost { .. }), "{gone:?}");
         }
+        // But one of before its group started anew elsewhere, which it was then to join, it did not
+        // lose: until that group's word, a recovery may keep it.
+        assert_eq!(judge(of(1), Some(&rejoins), false), of(1));
         // The state a group is to start anew from is not open until it did, there alone.
         let survivor = ShardRange {
             started_from: Some(StartedFrom::Survivor { node: n(1) }),
