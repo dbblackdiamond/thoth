@@ -833,9 +833,12 @@ fn a_node_restarted_on_a_catalog_of_before_its_group_started_anew_keeps_what_it_
 /// restart that meets no Leader starts on once [`position_lost`].
 fn snapshot_taken(nodes: &[Node]) {
     for i in 0..110 {
-        let node = &nodes[0].coordinator;
-        let set = node.set_replication_heartbeat(1_000 + (i + 1) % 2);
-        runtime().block_on(set).unwrap();
+        // Again while an election leaves no Leader.
+        until(Duration::from_secs(60), "a Catalog change", || {
+            let node = &nodes[0].coordinator;
+            let set = node.set_replication_heartbeat(1_000 + (i + 1) % 2);
+            runtime().block_on(set).is_ok()
+        });
     }
     until(Duration::from_secs(60), "the Nodes agree", || agree(nodes));
 }
@@ -1019,9 +1022,6 @@ fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_b
     until(Duration::from_secs(60), "each holds a Shard of it", || {
         held.iter().all(|d| d.exists())
     });
-    let codebook = dirs[to].path().join("codebooks").join(later);
-    std::fs::create_dir_all(&codebook).unwrap();
-    std::fs::write(codebook.join("1-1.cbk"), "a Codebook").unwrap();
     let [gone, copy] = [from, to].map(|k| shard_dir(&dirs[k], &c));
     until(Duration::from_secs(60), "the source gave it up", || {
         !gone.exists() && agree(&nodes)
@@ -1045,6 +1045,10 @@ fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_b
         stop(&network, node);
         position_lost(&RealFs, dirs[k].path());
     }
+    // Its Node down: running and caught up, it removes a file no Index definition names.
+    let codebook = dirs[to].path().join("codebooks").join(later);
+    std::fs::create_dir_all(&codebook).unwrap();
+    std::fs::write(codebook.join("1-1.cbk"), "a Codebook").unwrap();
     // Each waits its 30 s for a Leader.
     let [source, destination] = std::thread::scope(|s| {
         let started = [&dirs[from], &dirs[to]].map(|d| s.spawn(|| up(d.path(), &network)));
