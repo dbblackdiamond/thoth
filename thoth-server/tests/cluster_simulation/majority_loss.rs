@@ -13,10 +13,11 @@
 //!    then the confirmed call, and does only what each refusal says; meanwhile one [`Trouble`]: the
 //!    power of the Node of the Replica kept cut at a step of its start anew, that Node down at a
 //!    random moment of it, the Catalog's voters apart (so another Leader), another Replica's Node
-//!    cut off, or left behind the Catalog, or messages lost. In some rounds the Replica the dry run
+//!    cut off, or kept behind the Catalog, or messages lost. In some rounds the Replica the dry run
 //!    named loses its state before the confirmed call.
 //! 4. The Nodes gone return with their data directory emptied, each joining as a new Node, and leave
-//!    the cluster as they were; in some rounds one alone returns with its data.
+//!    the cluster as they were; in some rounds one alone returns with its data, on the Catalog of
+//!    before.
 //! 5. Each Shard has its Replicas back, the clients pause, and the round is judged.
 //!
 //! **What is judged.** Each write's fate is read from the Replicas' Op id records once they agree
@@ -43,6 +44,7 @@
 use super::*;
 use openraft::storage::RaftLogStorage;
 use openraft::{EntryPayload, RaftLogReader};
+use serde::de::IgnoredAny;
 use thoth_replication::group::{entry_id, Types};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
 use thoth_server::catalog::{ShardRange, StartedFrom};
@@ -64,6 +66,12 @@ const OPERATE_WITHIN: Duration = Duration::from_secs(180);
 const SERVED_WITHIN: Duration = Duration::from_secs(60);
 /// A recovery's answer: its Nodes' answers, a look at those lost, then its start.
 const OPERATOR_ANSWER: Duration = Duration::from_secs(60);
+
+/// A Node back alone with its data runs so long before it hears the others.
+const ALONE_FOR: Duration = Duration::from_secs(5);
+/// Counts the messages of a Replication group that reached a Replica of another Shard incarnation,
+/// and those it refused.
+const CROSSED: &str = "messages between Shard incarnations refused";
 
 /// How a Shard's majority goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,8 +108,8 @@ enum Trouble {
     VotersApart,
     /// Another Replica's Node hears no other, nor they it.
     CutOff,
-    /// Another Replica's Node hears no other, but they hear it: it runs on as before, behind the
-    /// Catalog, and asks the others as before.
+    /// Another Replica's Node gets no change of the Catalog: it runs its Replica of before on,
+    /// beside the group started anew, each hearing what the other sends.
     Behind,
     Lossy,
 }
@@ -531,7 +539,7 @@ impl Run {
             }
         }
         let since = sim.at();
-        for n in &down {
+        for n in down.difference(&gone) {
             self.remove(*n, at, r.what);
         }
         for (from, to) in &cuts {
@@ -987,7 +995,12 @@ impl Run {
                         .flat_map(|o| [(o, other), (other, o)])
                         .collect());
                 }
-                Trouble::Behind => cut(others(other).map(|o| (o, other)).collect()),
+                Trouble::Behind => {
+                    let behind = behind(&sim, other);
+                    std::thread::sleep(hold * 2);
+                    behind.store(false, Ordering::SeqCst);
+                    sim.count(kind, true);
+                }
                 Trouble::Lossy => {
                     sim.network.set_faults(Faults {
                         drop: 0.1,
@@ -1005,19 +1018,34 @@ impl Run {
 
     /// The Nodes gone in round `i` return with their data directory emptied, each a new Node that
     /// joins the cluster, and leave it as they were; but, where the round says so, the first, which
-    /// returns alone with its data. A drain begun is ended. Then the cluster has its five Nodes and
-    /// voters back.
+    /// returns alone with its data. What it sends arrives and it hears no other at first, so it
+    /// runs its Replica of before on the Catalog of before, and asks the others for their votes. A
+    /// drain begun is ended. Then the cluster has its five Nodes and voters back.
     fn replace(&mut self, i: usize, r: &Round, gone: &BTreeSet<usize>) -> bool {
         let sim = Arc::clone(&self.sim);
         let alone = gone.first().copied().filter(|_| r.alone);
-        if let Some(n) = alone {
-            sim.line(format!("round {i}: n{n} returns alone, with its data"));
+        let returning = alone.map(|n| {
+            let sim = Arc::clone(&sim);
+            sim.line(format!(
+                "round {i}: n{n} returns alone, with its data, no other heard"
+            ));
             sim.count("Node back alone with its data", false);
-            if !self.up(n) {
-                return false;
+            let others = (0..sim.nodes).filter(|o| *o != n).collect::<Vec<_>>();
+            for o in &others {
+                sim.add_cut(*o, n);
             }
-            sim.count("Node back alone with its data", true);
-        }
+            std::thread::spawn(move || {
+                let up = up(&sim, n);
+                std::thread::sleep(ALONE_FOR);
+                for o in others {
+                    sim.remove_cut(o, n);
+                }
+                sim.line(format!("round {i}: n{n} hears the others"));
+                if up {
+                    sim.count("Node back alone with its data", true);
+                }
+            })
+        });
         let emptied: Vec<usize> = gone.iter().copied().filter(|n| Some(*n) != alone).collect();
         // Each draining before a new one joins, so no group places a Replica there again; and each
         // new one there before they leave, or a group may have no Node to replace theirs by.
@@ -1043,6 +1071,12 @@ impl Run {
                 return false;
             }
             sim.line(format!("round {i}: n{n} left the cluster"));
+        }
+        if let Some(returning) = returning {
+            if let Err(why) = join_within(returning, OPEN_WITHIN + ALONE_FOR * 2) {
+                sim.fatal(format!("the return of n{alone:?} {why}"));
+                return false;
+            }
         }
         let catalog = |n: usize| sim.slots[n].coordinator().map(|(c, _)| c.catalog());
         if let Some(catalog) = self.any_up().and_then(catalog) {
@@ -1515,59 +1549,76 @@ fn up(sim: &Arc<Sim>, n: usize) -> bool {
     up
 }
 
+/// The Catalog's messages of its Leader.
+#[derive(serde::Deserialize)]
+enum FromLeader {
+    Append(IgnoredAny),
+    Snapshot(IgnoredAny),
+}
+
+/// Has Node `n` get no change of the Catalog while what it returns says so.
+fn behind(sim: &Sim, n: usize) -> Arc<AtomicBool> {
+    let behind = Arc::new(AtomicBool::new(true));
+    let holds = Arc::clone(&behind);
+    sim.network.wrap(&sim.slots[n].addr, move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let holds = holds.load(Ordering::SeqCst);
+            match holds && ciborium::from_reader::<FromLeader, _>(&request[..]).is_ok() {
+                true => Box::pin(std::future::pending()),
+                false => handler(request),
+            }
+        })
+    });
+    behind
+}
+
+/// What a message of a Replication group says of whom it is for (`groups::GroupCall`).
+#[derive(serde::Deserialize)]
+enum GroupCall {
+    ShardGroup {
+        shard: ShardIdentity,
+        #[serde(default)]
+        shard_incarnation: u64,
+    },
+}
+
 /// Has Node `n`, just started, report as a violation each message of a Replication group that its
 /// Replica answers, sent under another Shard incarnation than the one it runs under, before the
 /// message as after it (INVARIANTS.md RS12).
 fn watch(sim: &Arc<Sim>, n: usize) {
-    use ciborium::Value;
     let Some((coordinator, _)) = sim.slots[n].coordinator() else {
         return;
     };
     let (node, seen) = (Arc::downgrade(&coordinator), Arc::downgrade(sim));
-    let group_call = |request: &[u8]| {
-        let Ok(Value::Map(call)) = ciborium::from_reader::<Value, _>(request) else {
-            return None;
-        };
-        let (Value::Text(name), Value::Map(fields)) = call.into_iter().next()? else {
-            return None;
-        };
-        let field = |name: &str| {
-            let of = |(k, _): &&(Value, Value)| k.as_text() == Some(name);
-            fields.iter().find(of).map(|(_, v)| v.clone())
-        };
-        let identity: ShardIdentity = field("shard")?.deserialized().ok()?;
-        let under = field("shard_incarnation").and_then(|v| v.as_integer()?.try_into().ok());
-        (name == "ShardGroup").then_some((identity, under.unwrap_or(0u64)))
-    };
     sim.network.wrap(&sim.slots[n].addr, move |handler| {
         Arc::new(move |request: Vec<u8>| {
-            let Some((identity, under)) = group_call(&request) else {
+            let Ok(GroupCall::ShardGroup {
+                shard,
+                shard_incarnation: under,
+            }) = ciborium::from_reader(&request[..])
+            else {
                 return handler(request);
             };
             let (node, seen) = (node.clone(), seen.clone());
             let runs = move || {
                 let running = node.upgrade()?.groups().running_replicas();
-                let (_, r) = running.into_iter().find(|(i, _)| *i == identity)?;
+                let (_, r) = running.into_iter().find(|(i, _)| *i == shard)?;
                 Some(r.shard_incarnation())
             };
             let before = runs();
             let answer = handler(request);
             Box::pin(async move {
                 let answer = answer.await;
-                let held = before.filter(|held| *held != under);
-                let answered = |answer: &[u8]| match ciborium::from_reader::<Value, _>(answer) {
-                    Ok(Value::Map(m)) => {
-                        m.first().and_then(|(k, _)| k.as_text()) == Some("Ok")
-                    }
-                    _ => false,
-                };
-                if let Some(held) = held.filter(|_| answered(&answer) && runs() == before) {
-                    if let Some(sim) = seen.upgrade() {
-                        let shard = sim.name(identity);
-                        sim.violation_once(
+                let held = before.filter(|held| *held != under && runs() == before);
+                if let Some((held, sim)) = held.zip(seen.upgrade()) {
+                    let said = ciborium::from_reader::<Result<IgnoredAny, String>, _>(&answer[..]);
+                    sim.count(CROSSED, false);
+                    match said {
+                        Ok(Ok(_)) => sim.violation_once(
                             format!("answers {n} {under} {held}"),
-                            format!("n{n}'s Replica of {shard}, under Shard incarnation {held}, answers a message sent under {under}"),
-                        );
+                            format!("n{n}'s Replica of {}, under Shard incarnation {held}, answers a message sent under {under}", sim.name(shard)),
+                        ),
+                        _ => sim.count(CROSSED, true),
                     }
                 }
                 answer
