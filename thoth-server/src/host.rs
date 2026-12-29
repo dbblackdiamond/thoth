@@ -52,18 +52,22 @@ pub(crate) fn shard_open_gauge(identity: ShardIdentity) -> metrics::Gauge {
 /// replaces serving until the Catalog activates it, and only then is that one dropped, here,
 /// so every Shard switches at the same Catalog version. Fields no longer declared are orphaned
 /// and definitions neither declared nor active dropped, then what is missing is added, in that
-/// order so a full schema has room.
+/// order so a full schema has room. Nothing is orphaned nor dropped unless `caught_up`: on a
+/// Catalog that lacks the last alters, it would be what they added, to build again
+/// (thoth-ng-5eyq.104).
 fn changes(
     schema: &Schema,
     fields: &[u16],
     definitions: &[IndexDefinition],
     active: &[IndexDefinition],
+    caught_up: bool,
 ) -> Vec<SchemaChange> {
     let live = |d: &IndexDefinition| schema.live().any(|i| i.definition == *d);
     let outside = (!schema.outside_activation).then_some(SchemaChange::OutsideActivation);
-    let orphaned = schema.fields.iter().filter(|f| !fields.contains(f));
-    let dropped = (schema.live())
-        .filter(|i| !definitions.contains(&i.definition) && !active.contains(&i.definition));
+    let orphaned = (schema.fields.iter()).filter(|f| caught_up && !fields.contains(f));
+    let dropped = (schema.live()).filter(|i| {
+        caught_up && !definitions.contains(&i.definition) && !active.contains(&i.definition)
+    });
     let added = fields.iter().filter(|f| !schema.fields.contains(f));
     let registered = definitions.iter().filter(|d| !live(d));
     (outside.into_iter())
@@ -84,8 +88,9 @@ pub fn align(
     fields: &[u16],
     definitions: &[IndexDefinition],
     active: &[IndexDefinition],
+    caught_up: bool,
 ) -> Result<(), String> {
-    let changes = changes(&shard.schema(), fields, definitions, active);
+    let changes = changes(&shard.schema(), fields, definitions, active, caught_up);
     if changes.is_empty() {
         return Ok(());
     }
@@ -94,7 +99,8 @@ pub fn align(
 
 impl ShardHost {
     /// Opens the Shard at `root` (an empty root creates it), brings its Schema into line with
-    /// the declared `fields` and `definitions` and the `active` ones ([`align`]) and starts its
+    /// the declared `fields` and `definitions` and the `active` ones, as this Node has
+    /// `caught_up` with the Catalog since its start or not ([`align`]), and starts its
     /// derived worker. The error is the cause, for the readiness probe. A `replicated` Shard is
     /// opened with a Replication group, in Replica generation `generation`, the one its Replica's
     /// selection record names (`Engine::open_replica_generation`, INVARIANTS.md RS7), which the
@@ -105,7 +111,7 @@ impl ShardHost {
         fs: Arc<dyn Fs>,
         root: &Path,
         (identity, replicated, generation): (ShardIdentity, bool, u64),
-        schema: (&[u16], Vec<IndexDefinition>, &[IndexDefinition]),
+        schema: (&[u16], Vec<IndexDefinition>, &[IndexDefinition], bool),
     ) -> Result<Self, (String, bool)> {
         // A replicated Shard takes Batches only as its Replication group's committed entries.
         let opened = match replicated {
@@ -148,9 +154,14 @@ impl ShardHost {
         shard: Arc<Shard>,
         config: &EngineConfig,
         (identity, replicated): (ShardIdentity, bool),
-        (fields, definitions, active): (&[u16], Vec<IndexDefinition>, &[IndexDefinition]),
+        (fields, definitions, active, caught_up): (
+            &[u16],
+            Vec<IndexDefinition>,
+            &[IndexDefinition],
+            bool,
+        ),
     ) -> Result<Self, String> {
-        align(&shard, fields, &definitions, active)?;
+        align(&shard, fields, &definitions, active, caught_up)?;
         // A multi-vector definition has nothing to build: `align` registered it, and the
         // Searcher reads it from the Schema for a rescore.
         let (vector, text): (Vec<_>, Vec<_>) = (definitions.into_iter())
@@ -327,6 +338,35 @@ mod tests {
             definition_id: d.definition_id(),
             definition: d.clone(),
         }
+    }
+
+    /// [`super::changes`], of a Node that has caught up with the Catalog.
+    fn changes(
+        schema: &Schema,
+        fields: &[u16],
+        definitions: &[IndexDefinition],
+        active: &[IndexDefinition],
+    ) -> Vec<SchemaChange> {
+        super::changes(schema, fields, definitions, active, true)
+    }
+
+    /// thoth-ng-5eyq.104: on a Catalog of before the alter that added a field and its definition,
+    /// neither goes, and what the Catalog declares is added beside them; both go once the Node has
+    /// caught up, if the Catalog still lacks them.
+    #[test]
+    fn a_schema_loses_nothing_to_a_catalog_its_node_has_not_caught_up_with() {
+        let (old, new) = (text(1, true), IndexDefinition::filter(2));
+        let altered = schema(&[1, 2], &[(&new, false)]);
+        let before = std::slice::from_ref(&old);
+        assert_eq!(
+            super::changes(&altered, &[1], before, before, false),
+            [add(&old)]
+        );
+        let gone = SchemaChange::DropIndex(new.definition_id());
+        assert_eq!(
+            changes(&altered, &[1], before, before),
+            [SchemaChange::OrphanField(2), gone, add(&old)]
+        );
     }
 
     #[test]

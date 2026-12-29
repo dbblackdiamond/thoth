@@ -5,12 +5,13 @@
 //! reported it `Active` on each (clustering design section 7.2), or, for a replicated
 //! Collection, when each Shard's Primary Replica and enough of its Replicas have (replication
 //! design section 9, "Schema activation").
-use super::{lock, ApiError, CollectionDecl, CollectionInfo, Coordinator, NotOpen};
+use super::{ApiError, CollectionDecl, CollectionInfo, Coordinator};
 use crate::catalog::{Change, Collection, CollectionState, FieldDecl};
 use crate::codec::Codec;
 use crate::host::{align, CollectionHost};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use thoth_format::limits::MAX_FIELD_IDS;
 
@@ -161,7 +162,8 @@ impl Coordinator {
             let applied = match &ids {
                 Ok(ids) => {
                     let definitions = c.definitions(ids);
-                    align(&shard.shard, ids, &definitions, &c.active)
+                    let caught_up = self.caught_up.load(Ordering::SeqCst);
+                    align(&shard.shard, ids, &definitions, &c.active, caught_up)
                         .and_then(|()| shard.add_vectors(&definitions, &self.engine_config))
                 }
                 Err(cause) => Err(cause.clone()),
@@ -173,13 +175,7 @@ impl Coordinator {
             );
             tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard.identity.shard_id, cause, "the Shard's Schema is not in line with the catalog");
             shard.not_open();
-            lock(&self.not_open).push(NotOpen {
-                collection: c.name.clone(),
-                collection_id: c.id,
-                shard: shard.identity.shard_id,
-                cause,
-                lost: false,
-            });
+            self.list_not_open(c, shard.identity.shard_id, cause, false);
             aligned = false;
         }
         if let (true, Ok(ids)) = (aligned, ids) {
@@ -197,11 +193,10 @@ impl Coordinator {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::coordinator::far;
+    use crate::coordinator::{far, lock};
     use crate::host::ShardHost;
     use serde_json::{json, Value};
     use std::path::Path;
-    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
     use thoth_engine::fs::RealFs;
     use thoth_engine::schema::IndexState;

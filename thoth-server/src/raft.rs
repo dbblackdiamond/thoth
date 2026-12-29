@@ -1411,11 +1411,13 @@ pub(crate) async fn catch_up(
 ) -> Result<RaftMetrics<Types>, WaitError> {
     let left = || by.map(|by| by.saturating_duration_since(tokio::time::Instant::now()));
     raft.wait_for_recovery(left()).await?;
-    let caught_up = |m: &RaftMetrics<Types>| {
-        let told = m.cluster_committed.as_ref();
-        told.is_some_and(|c| c.leader_id == m.vote.leader_id) && m.last_applied.as_ref() >= told
-    };
     raft.wait(left()).metrics(caught_up, "caught up").await
+}
+
+/// Whether the Node whose metrics are `m` applied an entry committed by the very Leader it follows.
+fn caught_up(m: &RaftMetrics<Types>) -> bool {
+    let told = m.cluster_committed.as_ref();
+    told.is_some_and(|c| c.leader_id == m.vote.leader_id) && m.last_applied.as_ref() >= told
 }
 
 /// How long a Leader goes without an answer from a quorum of its voters before it steps down
@@ -2102,6 +2104,27 @@ mod tests {
         catalog.apply(Change::Drop(c.id)).unwrap();
         let held = catalog.collection(1, "c").unwrap();
         assert_eq!(held.state, CollectionState::Dropping);
+    }
+
+    /// A Leader heard is not enough, nor an older commit it tells first, all of it applied, as its
+    /// first append after a restart may: only an entry of its own, applied, says that this Node
+    /// lacks nothing committed before it led. One term may have two Leaders, told apart by their
+    /// Node ids (thoth-ng-5eyq.104).
+    #[test]
+    fn a_node_has_caught_up_once_it_applied_an_entry_of_the_leader_it_follows() {
+        let has = |told: Option<LogId>, applied: Option<LogId>| {
+            let mut m = RaftMetrics::<Types>::new_initial(3);
+            m.vote = Vote::new_committed(5, 1);
+            (m.cluster_committed, m.last_applied) = (told, applied);
+            caught_up(&m)
+        };
+        let (older, own) = (log_id(4, 10), log_id(5, 12));
+        let other = LogId::new(Vote::new_committed(5, 2).leader_id, 12);
+        assert!(!has(None, Some(older)), "heard");
+        assert!(!has(Some(older), Some(older)), "an older commit");
+        assert!(!has(Some(other), Some(other)), "the term's other Leader's");
+        assert!(!has(Some(own), Some(older)), "not applied yet");
+        assert!(has(Some(own), Some(own)));
     }
 
     /// The committed position a start applies the log up to is an entry the log holds, the later of

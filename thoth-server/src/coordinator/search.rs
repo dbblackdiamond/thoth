@@ -2195,7 +2195,7 @@ mod tests {
             let shard = Arc::clone(&held.shards[0].shard);
             let (fields, codec) = (Arc::clone(&held.fields), Arc::clone(&held.codec));
             drop(held);
-            let schema = (&[][..], Vec::new(), &[][..]);
+            let schema = (&[][..], Vec::new(), &[][..], true);
             let host = ShardHost::over(shard, &c.engine_config, (identity, true), schema).unwrap();
             let shards = vec![Arc::new(host)];
             let host = CollectionHost {

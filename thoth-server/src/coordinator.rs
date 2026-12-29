@@ -1137,15 +1137,18 @@ impl Coordinator {
     /// no Move listed is let go ([`Coordinator::unstage_exports`]). Idempotent; run under
     /// `changes` after each change this Node makes and each one it applies, and once it has
     /// caught up with the Catalog, after a start that met no Leader: every Collection is looked
-    /// at again then, for what was put off ([`Coordinator::retire`],
-    /// [`Coordinator::held_back`]). Its reports to the Catalog are made after it, out of
-    /// `changes` ([`Coordinator::report_placed`]).
+    /// at again then, whichever Shard is not open, for what was put off ([`Coordinator::retire`],
+    /// [`Coordinator::held_back`], [`align`](crate::host::align)) and for the Shards that did not
+    /// open on the older Catalog ([`Coordinator::judge_anew`]). Its reports to the Catalog are
+    /// made after it, out of `changes` ([`Coordinator::report_placed`]).
     fn reconcile_placed(&self) {
         loop {
             // Before the Catalog is read.
-            if !self.caught_up.load(Ordering::SeqCst) && self.catalog.caught_up() {
+            let anew = !self.caught_up.load(Ordering::SeqCst) && self.catalog.caught_up();
+            if anew {
                 self.caught_up.store(true, Ordering::SeqCst);
                 self.catalog.report_reconciled(0);
+                self.judge_anew();
             }
             let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
             self.unstage_exports(&catalog);
@@ -1157,7 +1160,7 @@ impl Coordinator {
                     .any(|c| c.id == id && c.state == CollectionState::Active)
             };
             lock(&self.not_open).retain(|n| active(n.collection_id));
-            if !lock(&self.not_open).is_empty() {
+            if !anew && !lock(&self.not_open).is_empty() {
                 return;
             }
             if since < catalog.version {
@@ -1765,23 +1768,51 @@ impl Coordinator {
                 return ApiError::ShardUnavailable;
             }
             tracing::error!(collection = %c.name, collection_id = %c.id, shard, cause, "the Shard failed: the Server stops");
-            let mut not_open = lock(&self.not_open);
-            if !(not_open.iter()).any(|n| n.collection_id == c.id && n.shard == shard) {
-                not_open.push(NotOpen {
-                    collection: c.name.clone(),
-                    collection_id: c.id,
-                    shard,
-                    cause: cause.clone(),
-                    lost: false,
-                });
-            }
-            drop(not_open);
+            self.list_not_open(c, shard, cause.clone(), false);
             if let Ok(shard) = self.service.shard(c.identity(at)) {
                 shard.not_open();
             }
             self.stop(Stop::ShardFailed);
         }
         e
+    }
+
+    /// Lists Shard `shard` of `c` as not open, for `cause`, `lost` if as its state is lost here;
+    /// once, the first cause kept.
+    fn list_not_open(&self, c: &Collection, shard: u32, cause: String, lost: bool) {
+        let mut listed = lock(&self.not_open);
+        if !(listed.iter()).any(|n| n.collection_id == c.id && n.shard == shard) {
+            listed.push(NotOpen {
+                collection: c.name.clone(),
+                collection_id: c.id,
+                shard,
+                cause,
+                lost,
+            });
+        }
+    }
+
+    /// Takes out of the Shards not open those this Node listed on a Catalog it had yet to catch up
+    /// with, for the reconcile that follows, on the one it caught up with, to judge anew: it
+    /// removes one placed here no more, and opens or brings into line any other, or lists it
+    /// again. Not a replicated Shard held here, whose group may not have started, which no
+    /// reconcile starts again; nor any as the Node stops, for one that failed.
+    fn judge_anew(&self) {
+        if self.stopping().is_some() {
+            return;
+        }
+        let hosts = lock(&self.hosts).clone();
+        lock(&self.not_open).retain(|n| {
+            let shards = hosts.get(&n.collection_id).map(|h| &h.shards);
+            let held = shards.and_then(|s| s.iter().find(|s| s.identity.shard_id == n.shard));
+            // Its series, 0 since it was listed, is 1 while it is held.
+            held.is_some_and(|s| {
+                s.replicated || {
+                    s.host();
+                    false
+                }
+            })
+        });
     }
 
     /// The `server:` settings, for the limits the HTTP layer applies.
@@ -1875,6 +1906,7 @@ impl Coordinator {
         let fields =
             fields.and_then(|fields| (self.local_dictionary(c, &fields)).map(|ids| (fields, ids)));
         let mut shards = hosted.map(|h| h.shards.clone()).unwrap_or_default();
+        let caught_up = self.caught_up.load(Ordering::SeqCst);
         let mut starts = Vec::new();
         for (at, range) in placed {
             let identity = c.identity(at);
@@ -1908,7 +1940,7 @@ impl Coordinator {
                             Arc::clone(&self.fs),
                             &placement.root_of(generation),
                             (identity, range.replicated(), generation),
-                            (ids, c.definitions(ids), &c.active),
+                            (ids, c.definitions(ids), &c.active, caught_up),
                         )
                     })
                 }
@@ -1945,13 +1977,7 @@ impl Coordinator {
                 Err((cause, lost)) => {
                     crate::host::shard_open_gauge(identity).set(0.0);
                     tracing::error!(collection = %c.name, collection_id = %c.id, shard = range.shard_id, cause, "the Shard did not open");
-                    lock(&self.not_open).push(NotOpen {
-                        collection: c.name.clone(),
-                        collection_id: c.id,
-                        shard: range.shard_id,
-                        cause,
-                        lost,
-                    });
+                    self.list_not_open(c, range.shard_id, cause, lost);
                 }
             }
         }
@@ -1985,8 +2011,9 @@ impl Coordinator {
     fn held_back(&self, c: &Collection, at: usize) -> bool {
         !self.caught_up.load(Ordering::SeqCst)
             && !c.shards[at].replicated()
-            // An error is met again, and listed, as the Shard opens.
-            && self.engine.retired(c.identity(at)).unwrap_or(false)
+            // Held back too if its mark does not read: read again as it opened, it might, and a
+            // Shard retired would open empty.
+            && self.engine.retired(c.identity(at)).unwrap_or(true)
     }
 
     /// Where this Node keeps its Replica of Shard `identity` of Collection `id`: its Shard
@@ -2015,13 +2042,16 @@ impl Coordinator {
         let config = self.engine_config.clone();
         Arc::new(move |shard: &Arc<Shard>| -> std::io::Result<Publish> {
             let stopped = || std::io::Error::other("the Node stopped");
-            let catalog = catalog.upgrade().ok_or_else(stopped)?.snapshot();
+            let store = catalog.upgrade().ok_or_else(stopped)?;
+            // Before the Catalog is read.
+            let caught_up = store.caught_up();
+            let catalog = store.snapshot();
             let Some(c) = catalog.collections.iter().find(|c| c.id == id) else {
                 return Ok(Box::new(|| ()));
             };
             let ids = (c.declared_ids())
                 .ok_or_else(|| std::io::Error::other("a declared field without an id"))?;
-            let schema = (&ids[..], c.definitions(&ids), &c.active[..]);
+            let schema = (&ids[..], c.definitions(&ids), &c.active[..], caught_up);
             let host = ShardHost::over(Arc::clone(shard), &config, (identity, true), schema);
             let host = Arc::new(host.map_err(std::io::Error::other)?);
             let (hosts, generation) = (Arc::clone(&hosts), shard.generation());

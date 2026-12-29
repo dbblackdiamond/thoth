@@ -6,7 +6,7 @@
 //! reconcile releases every pin no Move listed from this Node names. The destination then
 //! copies the Shard (`bootstrap.rs`), follows its log (`catch_up.rs`) and takes it over
 //! (`hand_over.rs`).
-use super::{holds_primary, lock, ApiError, Coordinator, NotOpen};
+use super::{holds_primary, lock, ApiError, Coordinator};
 use crate::catalog::{
     Catalog, CatalogError, Change, Collection, CollectionState, Level, Move, ShardRange, REPLICATED,
 };
@@ -172,13 +172,7 @@ impl Coordinator {
             };
             tracing::error!(collection = %c.name, collection_id = %c.id, shard = shard_id, cause, "the Shard is not held as its Move asks");
             shard.not_open();
-            lock(&self.not_open).push(NotOpen {
-                collection: c.name.clone(),
-                collection_id: c.id,
-                shard: shard_id,
-                cause,
-                lost: false,
-            });
+            self.list_not_open(c, shard_id, cause, false);
         }
     }
 

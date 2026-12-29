@@ -951,6 +951,12 @@ fn a_node_restarted_with_no_leader_reached_starts_on_the_catalog_it_applied() {
     until(Duration::from_secs(60), "the index is active", || {
         hits(&nodes[k]) == Some(1) && agree(&nodes)
     });
+    // The definitions its Shard holds: `title`, `year` and `kind`.
+    let indexes = |node: &Node| {
+        let schema = node.coordinator.replicas(c.id)[0].shard.schema();
+        schema.live().count()
+    };
+    assert_eq!(indexes(&nodes[k]), 3);
     let (id, applied) = (nodes[k].id(), nodes[k].coordinator.catalog());
     for other in nodes.iter().filter(|n| n.id() != id) {
         network.partition(&id.to_string(), &other.id().to_string());
@@ -968,6 +974,7 @@ fn a_node_restarted_with_no_leader_reached_starts_on_the_catalog_it_applied() {
             true => {
                 let c = held.collection(1, "kept").unwrap();
                 assert!(!c.fields.contains_key("kind"), "not a Catalog of before");
+                assert_eq!(indexes(node), 3, "to be built again");
             }
         }
         assert_eq!(readyz(node).0, StatusCode::OK, "{:?}", readyz(node));
@@ -996,14 +1003,18 @@ fn a_node_restarted_with_no_leader_reached_starts_on_the_catalog_it_applied() {
 #[test]
 fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_before_its_move() {
     let (network, dirs, mut nodes, c, [from, to]) = moved(real(3), 4, |_| ());
-    // On the destination, the file of a Codebook of a Collection its snapshot does not list.
-    let later = json!({ "name": "later", "shards": 1, "fields": { "title": { "text": {} } } });
+    // A Collection their snapshots do not list, and on the destination the file of a Codebook of it.
+    let later = json!({ "name": "later", "shards": 4, "fields": { "title": { "text": {} } } });
     let later = later.to_string();
     answered(&[StatusCode::CREATED], || {
         call(&nodes[0].api, "POST", COLLECTIONS, &later)
     });
     let later = nodes[0].coordinator.catalog();
     let later = later.collection(1, "later").unwrap().id.to_string();
+    let held = [from, to].map(|k| dirs[k].path().join("collections").join(&later));
+    until(Duration::from_secs(60), "each holds a Shard of it", || {
+        held.iter().all(|d| d.exists())
+    });
     let codebook = dirs[to].path().join("codebooks").join(later);
     std::fs::create_dir_all(&codebook).unwrap();
     std::fs::write(codebook.join("1-1.cbk"), "a Codebook").unwrap();
@@ -1068,6 +1079,7 @@ fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_b
     assert_eq!(readyz(&destination).0, StatusCode::OK);
     assert!(copy.exists() && !gone.exists());
     assert!(codebook.join("1-1.cbk").exists(), "a Codebook's file goes");
+    assert!(held.iter().all(|d| d.exists()), "a Collection not listed");
 
     nodes.extend([source, destination]);
     network.heal();
@@ -1082,6 +1094,93 @@ fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_b
     for node in nodes {
         stop(&network, node);
     }
+}
+
+/// The source of a Move that handed its Shard over and hears no more of the Catalog, so its Replica
+/// is still there, restarted with no Leader reached and its committed position lost, on the Catalog
+/// of before the Move, which names it the Primary Replica: it acknowledges no write, its Replica
+/// past that Catalog's Primary term. Once it has caught up it removes that Replica and is ready,
+/// with no restart; so too where that Replica did not open on the older Catalog, which left every
+/// call refused (thoth-ng-5eyq.104).
+#[test]
+fn a_source_that_handed_its_shard_over_takes_no_write_on_the_catalog_of_before_its_move() {
+    let source = |opens: bool| {
+        let (network, dirs, mut nodes) = joined(3);
+        let c = create(&nodes, (3, 1, 1));
+        for i in 0..30 {
+            write(&nodes[0], i);
+        }
+        snapshot_taken(&nodes);
+        // Not the Catalog's Leader, which hears of a change first.
+        let at = (0..3).find(|at| !c.shards[*at].placement.contains(&nodes[0].id()));
+        let at = at.unwrap();
+        let from = *c.shards[at].placement.first().unwrap();
+        let k = nodes.iter().position(|n| n.id() == from).unwrap();
+        let to = nodes[(1..3).find(|n| *n != k).unwrap()].id();
+        network.wrap(&from.to_string(), |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let handed = b"MoveHandedOver";
+                match request.windows(handed.len()).any(|w| w == handed) {
+                    true => Box::pin(std::future::pending::<Vec<u8>>()),
+                    false => handler(request),
+                }
+            })
+        });
+        let shard = c.shards[at].shard_id;
+        let moving = nodes[0].coordinator.start_move(c.id, shard, to);
+        runtime().block_on(moving).unwrap();
+        let placed = |node: &Node| {
+            let catalog = node.coordinator.catalog();
+            catalog.collection(1, "kept").unwrap().shards[at].clone()
+        };
+        until(Duration::from_secs(120), "handed over", || {
+            placed(&nodes[0]).primary_replica == Some(to)
+        });
+        assert_eq!(placed(&nodes[k]).primary_replica, Some(from));
+        let files = dirs[k]
+            .path()
+            .join(format!("collections/{}/shard-{shard}", c.id));
+        assert!(files.exists());
+        let node = nodes.remove(k);
+        for other in &nodes {
+            network.partition(&from.to_string(), &other.id().to_string());
+        }
+        stop(&network, node);
+        position_lost(&RealFs, dirs[k].path());
+        if !opens {
+            // As an import cut short leaves it.
+            std::fs::write(files.join("IMPORTING"), "").unwrap();
+        }
+        let node = up(dirs[k].path(), &network);
+        let s = placed(&node);
+        assert!(
+            s.primary_replica == Some(from) && s.moving.is_none(),
+            "{s:?}"
+        );
+        assert_eq!(node.coordinator.not_open().is_empty(), opens);
+        let of_it = |i: &u64| c.shard_of(format!("pk-{i}").as_bytes()) == at;
+        let new = (100..).find(of_it).unwrap();
+        let doc = json!({ "fields": { "title": "kept" } }).to_string();
+        let refused = status(&node, "PUT", &path(new), &doc);
+        assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(files.exists());
+        nodes.insert(k, node);
+        network.heal();
+        until(Duration::from_secs(60), "it caught up", || {
+            agree(&nodes) && readyz(&nodes[k]).0 == StatusCode::OK && !files.exists()
+        });
+        for node in &nodes {
+            assert!((0..30).all(|i| found(node, i)) && !found(node, new));
+        }
+        for node in nodes {
+            stop(&network, node);
+        }
+    };
+    std::thread::scope(|s| {
+        for opens in [true, false] {
+            s.spawn(move || source(opens));
+        }
+    });
 }
 
 /// The source of a Move cut as it removes its Replica, the keyspaces gone and the files left, then
