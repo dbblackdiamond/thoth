@@ -5,6 +5,7 @@
 use crate::catalog::{Catalog, RELEASE, VOTERS_DOWN};
 use crate::coordinator::{ApiError, Coordinator, KeyClass};
 use crate::http::ApiPath;
+use crate::shard_service::Holding;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
@@ -54,6 +55,10 @@ pub fn router(started: Started, telemetry: Telemetry) -> Router {
         .route(
             "/cluster/collections/{id}/shards/{shard_id}/reset",
             post(reset_shard),
+        )
+        .route(
+            "/cluster/collections/{id}/shards/{shard_id}/recover",
+            post(recover_shard),
         )
         .with_state(started)
 }
@@ -347,11 +352,11 @@ async fn remove(
     }
 }
 
-/// The body of `POST /cluster/recover`.
+/// The body of `POST /cluster/recover`, and of a Shard's recovery ([`recover_shard`]).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoverIn {
-    /// The Nodes lost for good, by id: they leave the cluster.
+    /// The Nodes lost for good, by id: the cluster's recovery takes them out of the cluster.
     lost: BTreeSet<Uuid>,
     /// Makes the recovery; without it, the answer only says what it would make.
     #[serde(default)]
@@ -635,4 +640,66 @@ async fn reset_shard(
         }
         Err(e) => e.into_response(),
     }
+}
+
+/// `POST /cluster/collections/{id}/shards/{shard_id}/recover`, with a management key and the body
+/// of `POST /cluster/recover`: Shard `shard_id` of Collection `id`, whose Replication group lost a
+/// majority of its Data Replicas with the Nodes `lost`, goes on from the Replica that holds the
+/// most of those left; what only the lost ones held is gone. Without `confirm`, nothing changes:
+/// the same checks, the same refusal. Answers the Placement, the Node whose Replica is kept,
+/// `from`, the Seq it applied through, `held`, and the last entry it holds, `last_entry`; the
+/// `shard_incarnation` its group starts under; what each Node holds, `replicas`; `lost`; and
+/// `recovered`, once that Replica runs. The group then has the other Replicas its Collection asks
+/// placed.
+async fn recover_shard(
+    State(started): State<Started>,
+    ApiPath((id, shard)): ApiPath<(Uuid, u32)>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(coordinator) = started.get() else {
+        return starting();
+    };
+    let recovered = async {
+        management(coordinator, &headers)?;
+        let RecoverIn { lost, confirm } = crate::http::parse(body)?;
+        coordinator.recover_shard(id, shard, lost, confirm).await
+    };
+    match recovered.await {
+        Ok(r) => {
+            let replicas: Vec<Value> = r.held.iter().filter_map(replica_held).collect();
+            let from = r.held.get(&r.from).map(|held| (&r.from, held));
+            let from = from.and_then(replica_held).unwrap_or_default();
+            let mut answer = placement_of(coordinator).await;
+            answer["from"] = json!(r.from);
+            answer["held"] = from["held"].clone();
+            answer["last_entry"] = from["last_entry"].clone();
+            answer["shard_incarnation"] = json!(r.shard_incarnation);
+            answer["replicas"] = json!(replicas);
+            answer["lost"] = json!(r.lost);
+            answer["recovered"] = json!(r.made);
+            Json(answer).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// What a Node holds of a replicated Shard, as `replicas` of a Shard's recovery lists it; none
+/// where it holds nothing.
+fn replica_held((node, held): (&Uuid, &Result<Holding, String>)) -> Option<Value> {
+    Some(match held {
+        Ok(Holding::Nothing {}) => return None,
+        Ok(Holding::Lost { why }) => json!({ "node": node, "lost": why }),
+        Ok(Holding::NotOpen { why }) => json!({ "node": node, "not_open": why }),
+        Ok(Holding::State {
+            shard_incarnation,
+            last: (term, index),
+            applied,
+            halted,
+            ..
+        }) => {
+            json!({ "node": node, "shard_incarnation": shard_incarnation, "last_entry": { "term": term, "index": index }, "held": applied, "halted": halted })
+        }
+        Err(why) => json!({ "node": node, "unanswered": why }),
+    })
 }

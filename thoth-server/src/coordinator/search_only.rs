@@ -13,7 +13,6 @@ use crate::catalog::ShardRange;
 use crate::groups::{Backoff, MEMBERSHIP_WITHIN};
 use std::sync::mpsc::sync_channel;
 use std::sync::Weak;
-use thoth_format::EntryId;
 
 /// What a Node does for one of its Replicas of a replicated Shard ([`Coordinator::search_only`]).
 #[derive(Clone, Copy)]
@@ -263,11 +262,11 @@ impl Coordinator {
                 }
                 Err(e) => {
                     // A group of three Data Replicas that lost two, one rebuilt as the other is
-                    // lost, commits nothing, the rebuild under way included: an operator starts
-                    // it anew ([`Change::GroupStartedAnew`]).
+                    // lost, commits nothing, the rebuild under way included: an operator recovers
+                    // it ([`Coordinator::recover_shard`]).
                     let lost = majority_lost(s, here).filter(|lost| told.as_ref() != Some(lost));
                     if let Some(lost) = lost {
-                        tracing::error!(collection = %c.name, collection_id = %c.id, shard, ?lost, cause, "a Replica here lost its state while its group rebuilds another: its group lost a majority of its Data Replicas, and commits nothing until a lossy recovery of the Shard");
+                        tracing::error!(collection = %c.name, collection_id = %c.id, shard, ?lost, cause, "a Replica here lost its state while its group rebuilds another: its group lost a majority of its Data Replicas, and commits nothing until an operator recovers the Shard (docs/design/clustering-design.md section 13.4)");
                         told = Some(lost);
                     }
                     if backoff.failed() {
@@ -371,7 +370,11 @@ impl Coordinator {
             // directory locked past this Coordinator's end.
             let known = |()| {
                 let placement = this.placement(c.id, s.shard_id, identity);
-                removable(groups.held_on_disk(identity, &placement), under, empties)
+                removable(
+                    groups.incarnation_on_disk(identity, &placement),
+                    under,
+                    empties,
+                )
             };
             let known = confirmed.and_then(known);
             if known == Ok(false) {
@@ -730,13 +733,13 @@ impl Coordinator {
 /// very Shard incarnation: the group started already, and no other Replica may hold what it does.
 /// Its vote tells, durable before the first entry it writes.
 fn removable(
-    held: std::io::Result<Option<(u64, Option<EntryId>)>>,
+    held: std::io::Result<Option<u64>>,
     under: u64,
     empties: bool,
 ) -> Result<bool, String> {
     match held {
-        Ok(Some((held, _))) if held == under && empties => Ok(false),
-        Ok(Some((held, _))) if held > under => Err(format!(
+        Ok(Some(held)) if held == under && empties => Ok(false),
+        Ok(Some(held)) if held > under => Err(format!(
             "its Replica here holds Shard incarnation {held}, later than its Catalog's {under}"
         )),
         Err(e) if !thoth_replication::state_lost(&e) => {
@@ -853,21 +856,11 @@ mod tests {
     /// Catalog's alone, that its group is to start here from nothing: it started already.
     #[test]
     fn a_state_of_a_later_shard_incarnation_than_the_catalog_s_is_kept() {
-        let last = |term| {
-            Some(EntryId {
-                primary_term: term,
-                index: 7,
-            })
-        };
         for empties in [false, true] {
             assert_eq!(removable(Ok(None), 0, empties), Ok(true));
-            assert_eq!(removable(Ok(Some((0, last(4)))), 1, empties), Ok(true));
-            // A start cut after its vote holds no entry yet.
-            for entry in [None, last(1 << 40)] {
-                let same = removable(Ok(Some((1, entry))), 1, empties);
-                assert_eq!(same, Ok(!empties));
-            }
-            let later = removable(Ok(Some((2, last(2 << 40)))), 1, empties).unwrap_err();
+            assert_eq!(removable(Ok(Some(0)), 1, empties), Ok(true));
+            assert_eq!(removable(Ok(Some(1)), 1, empties), Ok(!empties));
+            let later = removable(Ok(Some(2)), 1, empties).unwrap_err();
             assert!(later.contains("later than its Catalog's 1"), "{later}");
             let disk = std::io::Error::from_raw_os_error(5);
             assert!(removable(Err(disk), 1, empties).is_err());

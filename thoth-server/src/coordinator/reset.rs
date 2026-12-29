@@ -28,21 +28,24 @@ use crate::catalog::{
     Catalog, CatalogError, Change, Collection, CollectionState, Level, NodeState, ShardRange,
     StartedFrom, REPLICATED,
 };
+use crate::groups::{leading, running};
 use crate::raft::ASK_WAIT;
 use crate::shard_service::Holding;
 use futures_util::future::join_all;
-use openraft::async_runtime::WatchReceiver;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::log::ShardIdentity;
-use thoth_replication::group::entry_id;
+use thoth_replication::group::NodeId;
 use uuid::Uuid;
 
 /// How long a Node asked what it holds of a Shard waits for its Catalog to reach the version the
 /// call read, before it says it is behind: a change made just before the call, as another reset's,
 /// may be on its way to it. Within the call's wait for the answer ([`ASK_WAIT`]).
 const BEHIND: Duration = Duration::from_secs(5);
+
+/// How long it then waits for the last entries its Replica took to be durable, within the same.
+const DURABLE_WITHIN: Duration = Duration::from_secs(2);
 
 /// What the reset of a Shard makes ([`Coordinator::reset_shard`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,12 +79,7 @@ impl Coordinator {
         confirm: bool,
     ) -> Result<Reset, ApiError> {
         let catalog = self.catalog.snapshot();
-        let c = (catalog.collections.iter())
-            .find(|c| c.id == collection && c.state == CollectionState::Active)
-            .ok_or_else(|| ApiError::NotFound(format!("no active Collection {collection}")))?;
-        let at = (c.shards.iter().position(|s| s.shard_id == shard)).ok_or_else(|| {
-            ApiError::NotFound(format!("Collection {collection} has no Shard {shard}"))
-        })?;
+        let (c, at) = shard_at(&catalog, collection, shard)?;
         let state = (catalog.nodes.get(&node).map(|n| n.state))
             .ok_or_else(|| ApiError::NotFound(format!("no Node {node} in the cluster")))?;
         let (s, identity) = (&c.shards[at], c.identity(at));
@@ -173,17 +171,9 @@ impl Coordinator {
                 "Shard {shard} of Collection {id} is not reset: {why}"
             ))
         };
-        let named: BTreeSet<Uuid> = (s.placement.iter())
-            .chain(&s.data_replicas)
-            .chain(s.replacements.values())
-            .copied()
-            .collect();
+        let named = named(s);
         let up = catalog.nodes.keys().filter(|n| !down.contains(n));
-        let asked = up.map(|n| async {
-            let held = self.held_on(catalog, *n, identity, c.version).await;
-            (*n, held)
-        });
-        let held: BTreeMap<Uuid, _> = join_all(asked).await.into_iter().collect();
+        let held = self.survey(catalog, up, identity, c.version).await;
         if let Some(Err(why)) = held.get(&node) {
             return Err(refused(format!("Node {node} does not answer ({why})")));
         }
@@ -191,12 +181,9 @@ impl Coordinator {
             return Err(refused(why));
         }
         // Those down last: the later the look, the less time one has to return before the change.
-        let gone = named.iter().filter(|n| down.contains(n));
-        let runs = gone.map(|n| async { (*n, self.runs(catalog, down, *n, identity).await) });
-        for (n, why) in join_all(runs).await {
-            if let Some(why) = why {
-                return Err(refused(format!("Node {n}, which holds it, {why}")));
-            }
+        let gone = named.intersection(down).copied().collect();
+        if let Some((n, why)) = self.one_runs(catalog, down, &gone, identity).await {
+            return Err(refused(format!("Node {n}, which holds it, {why}")));
         }
         let reset = Reset {
             lost: named,
@@ -206,14 +193,7 @@ impl Coordinator {
         if !confirm {
             return Ok(reset);
         }
-        // Above every one a Node holds: a recovery of the Catalog may have lost a start anew.
-        let later = held.values().filter_map(|h| match h {
-            Ok(Holding::State {
-                shard_incarnation, ..
-            }) => Some(*shard_incarnation),
-            _ => None,
-        });
-        let next = later.fold(s.shard_incarnation, u64::max) + 1;
+        let next = next_incarnation(s, &held);
         let from = StartedFrom::Nothing { node };
         self.start_group_anew((id, shard), c.version, next, from)
             .await?;
@@ -278,6 +258,34 @@ impl Coordinator {
         )))
     }
 
+    /// What each of `nodes` holds of replicated Shard `identity`, as [`Self::held_on`] says, all
+    /// asked at once.
+    pub(super) async fn survey<'a>(
+        self: &Arc<Self>,
+        catalog: &Catalog,
+        nodes: impl Iterator<Item = &'a Uuid>,
+        identity: ShardIdentity,
+        read: u64,
+    ) -> BTreeMap<Uuid, Result<Holding, String>> {
+        let asked = nodes.map(|n| async { (*n, self.held_on(catalog, *n, identity, read).await) });
+        join_all(asked).await.into_iter().collect()
+    }
+
+    /// One of `nodes` that may still run, and how ([`Self::runs`]), all asked at once; none where
+    /// each is lost.
+    pub(super) async fn one_runs(
+        &self,
+        catalog: &Catalog,
+        down: &BTreeSet<Uuid>,
+        nodes: &BTreeSet<Uuid>,
+        identity: ShardIdentity,
+    ) -> Option<(Uuid, String)> {
+        let asked = nodes.iter();
+        let asked = asked.map(|n| async { (*n, self.runs(catalog, down, *n, identity).await) });
+        let runs = join_all(asked).await.into_iter();
+        runs.filter_map(|(n, why)| Some((n, why?))).next()
+    }
+
     /// What Node `node` of `catalog` holds of replicated Shard `identity`, whose Collection the
     /// caller read at version `read`, as it answers within [`ASK_WAIT`]; nothing where
     /// another Node answers at its address, as a pod recreated on an empty volume at its name. Why
@@ -322,37 +330,49 @@ impl Coordinator {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        let located = locate(&catalog, identity);
-        if let Some(held) = self.running_held(identity).await {
-            return judged(held, None, here, behind);
+        let s = locate(&catalog, identity).map(|(c, at)| &c.shards[at]);
+        let held = match self.running_held(identity).await {
+            Some(held) => judged(held, None, here, behind),
+            None => {
+                // What it lost before its group started anew here says nothing of it since.
+                let anew = s.is_some_and(|s| s.starts_anew(here).is_some());
+                judged(self.unopened_held(identity, anew).await, s, here, behind)
+            }
+        };
+        match s.is_some_and(|s| yet_to_start(s, here, &held)) {
+            true => Holding::NotOpen {
+                why: "its group is to start anew from it, once it opens again".into(),
+            },
+            false => held,
         }
-        let s = located.map(|(c, at)| &c.shards[at]);
-        // What it lost before its group started anew here says nothing of it since.
-        let anew = s.is_some_and(|s| s.starts_anew(here).is_some());
-        judged(self.unopened_held(identity, anew).await, s, here, behind)
     }
 
-    /// What this Node's running Replica of replicated Shard `identity` holds, if one runs.
+    /// What this Node's running Replica of replicated Shard `identity` holds, if one runs, halted or
+    /// not; not open where its disk does not make the last entries it took durable, as they are
+    /// held or not.
     async fn running_held(&self, identity: ShardIdentity) -> Option<Holding> {
         let replica = self.groups.replica(identity).ok()?;
-        let last = replica
-            .raft()
-            .with_raft_state(|s| s.log_ids.last().copied());
-        // Its Raft stopped, as when halted, says no more than its metrics do.
-        let last = match last.await {
-            Ok(last) => last,
-            Err(_) => replica.raft().metrics().borrow_watched().last_applied,
+        let not_open = |why: String| Some(Holding::NotOpen { why });
+        let held = match tokio::time::timeout(DURABLE_WITHIN, replica.held()).await {
+            Ok(Ok(held)) => held,
+            Ok(Err(e)) => return not_open(e.to_string()),
+            Err(_) => return not_open("its last entries are not durable yet".into()),
         };
-        Some(match last {
-            None => Holding::Nothing {},
-            last => Holding::State {
-                shard_incarnation: replica.shard_incarnation(),
-                last: last
-                    .as_ref()
-                    .map(entry_id)
-                    .map(|e| (e.primary_term, e.index)),
-                halted: replica.halted().map(str::to_owned),
-            },
+        let Some(last) = held.last else {
+            return Some(Holding::Nothing {});
+        };
+        let runs = running(&replica, identity).is_ok();
+        let leads = match runs {
+            true => Some(leading(&replica, identity, self.node_id()).await.is_ok()),
+            false => None,
+        };
+        Some(Holding::State {
+            shard_incarnation: held.shard_incarnation,
+            last: (last.primary_term, last.index),
+            data_replicas: nodes(&held.data_replicas),
+            applied: replica.shard().and_then(|s| Some(s.applied()?.seq)),
+            leads,
+            halted: replica.halted().map(str::to_owned),
         })
     }
 
@@ -390,17 +410,19 @@ impl Coordinator {
                 Ok(None) => {}
                 Err(why) => return Holding::NotOpen { why },
             }
-            // One that installed a Shard snapshot may hold no entry in its Replication WAL yet.
-            let installed = placement.selected().is_ok_and(|g| g > Some(0));
-            match this.groups.held_on_disk(identity, &placement) {
-                Ok(Some((shard_incarnation, last))) if last.is_some() || installed => {
-                    Holding::State {
-                        shard_incarnation,
-                        last: last.map(|e| (e.primary_term, e.index)),
+            match this.groups.held(identity, &placement) {
+                Ok(Some(held)) => match held.last {
+                    Some(last) => Holding::State {
+                        shard_incarnation: held.shard_incarnation,
+                        last: (last.primary_term, last.index),
+                        data_replicas: nodes(&held.data_replicas),
+                        applied: None,
+                        leads: None,
                         halted: None,
-                    }
-                }
-                Ok(_) => Holding::Nothing {},
+                    },
+                    None => Holding::Nothing {},
+                },
+                Ok(None) => Holding::Nothing {},
                 Err(e) if thoth_replication::state_lost(&e) => Holding::Lost { why: e.to_string() },
                 Err(e) => Holding::NotOpen { why: e.to_string() },
             }
@@ -444,6 +466,61 @@ impl Coordinator {
         tracing::info!(collection = %c.name, collection_id = %c.id, shard = s.shard_id, "a Shard reset onto this Node opens empty where its Replica of before was retired");
         Ok(())
     }
+}
+
+/// Shard `shard` of the active Collection `collection` of `catalog`: the Collection, and the Shard's
+/// place in it.
+pub(super) fn shard_at(
+    catalog: &Catalog,
+    collection: Uuid,
+    shard: u32,
+) -> Result<(&Collection, usize), ApiError> {
+    let c = (catalog.collections.iter())
+        .find(|c| c.id == collection && c.state == CollectionState::Active)
+        .ok_or_else(|| ApiError::NotFound(format!("no active Collection {collection}")))?;
+    let at = (c.shards.iter().position(|s| s.shard_id == shard)).ok_or_else(|| {
+        ApiError::NotFound(format!("Collection {collection} has no Shard {shard}"))
+    })?;
+    Ok((c, at))
+}
+
+/// The Nodes replicated Shard `s` names: those it is placed on, its Data Replicas', and those that
+/// replace one.
+pub(super) fn named(s: &ShardRange) -> BTreeSet<Uuid> {
+    let data = s.data_replicas.iter().chain(s.replacements.values());
+    s.placement.iter().chain(data).copied().collect()
+}
+
+/// The Shard incarnation the group of Shard `s` starts anew under next: above the Catalog's and
+/// every one a Node holds (`held`), as a recovery of the Catalog may have lost a start anew.
+///
+/// shortcut: after such a recovery, a Node out of reach may hold this very number, for another
+/// group; lift it with a start anew told apart by more than its number (thoth-ng-5eyq.97)
+pub(super) fn next_incarnation(
+    s: &ShardRange,
+    held: &BTreeMap<Uuid, Result<Holding, String>>,
+) -> u64 {
+    let held = held.values().filter_map(|h| match h {
+        Ok(Holding::State {
+            shard_incarnation, ..
+        }) => Some(*shard_incarnation),
+        _ => None,
+    });
+    held.fold(s.shard_incarnation, u64::max) + 1
+}
+
+/// The Nodes of Data Replicas `ids`, each under its Node's id.
+fn nodes(ids: &[BTreeSet<NodeId>]) -> Vec<BTreeSet<Uuid>> {
+    let nodes = |half: &BTreeSet<NodeId>| half.iter().map(|id| Uuid::from_u128(*id)).collect();
+    ids.iter().map(nodes).collect()
+}
+
+/// Whether the group of Shard `s` is to start anew from what Node `here` holds, `held`, and did not
+/// yet: a call made again meanwhile, as after a 503, would have it start once more, its Replica to
+/// open again each time.
+fn yet_to_start(s: &ShardRange, here: Uuid, held: &Holding) -> bool {
+    matches!(s.starts_anew(here), Some(StartedFrom::Survivor { .. }))
+        && matches!(held, Holding::State { shard_incarnation, .. } if *shard_incarnation < s.shard_incarnation)
 }
 
 /// What Node `here` answers it holds of a Shard, having `found` that; `s`, the Shard as its Catalog
@@ -499,15 +576,13 @@ fn judged(found: Holding, s: Option<&ShardRange>, here: Uuid, behind: bool) -> H
 ///   the group of now did start, and what others keep is of before.
 ///
 /// Whatever refuses it names a Node, and goes once that Node is stopped.
-fn copy_left(
+pub(super) fn copy_left(
     named: &BTreeSet<Uuid>,
     held: &BTreeMap<Uuid, Result<Holding, String>>,
     onto: Uuid,
 ) -> Option<String> {
-    let through = |last: &Option<(u64, u64)>| match last {
-        Some((term, index)) => format!("through entry {index} of term {term}"),
-        None => "from a Shard snapshot".into(),
-    };
+    let through = |(term, index): &(u64, u64)| format!("through entry {index} of term {term}");
+    let recover = "recover the Shard from it (POST /cluster/collections/{id}/shards/{shard_id}/recover), or, to lose it, stop that Node, and call again";
     let mut started = false;
     for (n, held) in held.iter().filter(|(n, _)| named.contains(n)) {
         match held {
@@ -515,14 +590,14 @@ fn copy_left(
             Ok(Holding::NotOpen { why }) => return Some(format!("Node {n} may hold it, its Replica there not open ({why}): wait for it, or restart or stop that Node, and call again")),
             Ok(Holding::State { halted: Some(_), .. }) if *n == onto => started = true,
             Ok(Holding::State { last, halted: Some(why), .. }) => return Some(format!("Node {n} holds it {}, its Replica halted ({why}): restart that Node, which may clear it, or stop it, and call again", through(last))),
-            Ok(Holding::State { last, halted: None, .. }) => return Some(format!("Node {n} holds it {}", through(last))),
+            Ok(Holding::State { last, halted: None, .. }) => return Some(format!("Node {n} holds it {}: {recover}", through(last))),
             Ok(Holding::Nothing {} | Holding::Lost { .. }) => {}
         }
     }
     let mut kept = held.iter().filter(|_| !started);
     kept.find_map(|(n, held)| match held {
         Ok(Holding::State { last, .. }) => Some(format!(
-            "Node {n}, on which it is placed no more, still holds it {}",
+            "Node {n}, on which it is placed no more, still holds it {}: {recover}",
             through(last)
         )),
         _ => None,
@@ -546,7 +621,10 @@ mod tests {
         let n = Uuid::from_u128;
         let state = |halted: Option<&str>| Holding::State {
             shard_incarnation: 0,
-            last: Some((4, 102)),
+            last: (4, 102),
+            data_replicas: Vec::new(),
+            applied: None,
+            leads: None,
             halted: halted.map(str::to_owned),
         };
         let why = || "why".to_owned();
@@ -576,7 +654,10 @@ mod tests {
         };
         let of = |shard_incarnation| Holding::State {
             shard_incarnation,
-            last: Some((4, 102)),
+            last: (4, 102),
+            data_replicas: Vec::new(),
+            applied: None,
+            leads: None,
             halted: None,
         };
         let lost = || Holding::Lost { why: why() };
@@ -608,6 +689,16 @@ mod tests {
         ] {
             assert!(matches!(gone, Holding::Lost { .. }), "{gone:?}");
         }
+        // The state a group is to start anew from is not open until it did, there alone.
+        let survivor = ShardRange {
+            started_from: Some(StartedFrom::Survivor { node: n(1) }),
+            ..placed.clone()
+        };
+        assert!(yet_to_start(&survivor, n(1), &of(1)));
+        assert!(!yet_to_start(&survivor, n(1), &of(2)), "it did");
+        assert!(!yet_to_start(&survivor, n(1), &lost()));
+        assert!(!yet_to_start(&survivor, n(2), &of(1)));
+        assert!(!yet_to_start(&placed, n(1), &of(1)), "from nothing");
         // What a Node answers, and whether that refuses a reset: of a Node the Shard names, and
         // of another.
         let each = [

@@ -35,7 +35,6 @@ use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult,
     TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
-use openraft::storage::RaftLogStorage;
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use openraft::ReadPolicy;
 use openraft::{EmptyNode, LinearizerOption, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
@@ -57,8 +56,8 @@ use thoth_engine::search::{IndexDefinition, IndexKind};
 use thoth_format::EntryId;
 use thoth_replication::freshness::{BootClock, ProbeId, Stale};
 use thoth_replication::group::{
-    self, Budget, GetError, HandOverError, MembershipError, NodeId, Options, Published, Replica,
-    Start, Types, WriteError, Written,
+    self, Budget, GetError, HandOverError, HeldState, MembershipError, NodeId, Options, Published,
+    Replica, Start, Types, WriteError, Written,
 };
 use thoth_replication::snapshot::{self, Placement, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
@@ -2805,16 +2804,40 @@ impl Groups {
         })
     }
 
-    /// The Shard incarnation and the last entry that the Replication WAL of this Node's Replica of
-    /// Shard `identity`, kept at `placement`, holds, where that Replica does not run: none
-    /// without a Replication WAL. An error of a state lost ([`thoth_replication::state_lost`]) for
-    /// one damaged, or where its Replica runs or opens. Under the Shard's gate, so no open here
-    /// overlaps it. Blocking.
-    pub(crate) fn held_on_disk(
+    /// The Shard incarnation that the Replication WAL of this Node's Replica of Shard `identity`,
+    /// kept at `placement`, holds, where that Replica does not run ([`Self::stopped_wal`]).
+    pub(crate) fn incarnation_on_disk(
         &self,
         identity: ShardIdentity,
         placement: &Placement,
-    ) -> std::io::Result<Option<(u64, Option<EntryId>)>> {
+    ) -> std::io::Result<Option<u64>> {
+        self.stopped_wal(identity, placement, async |mut wal| {
+            group::held_incarnation(&mut wal, None).await
+        })
+    }
+
+    /// What this Node's Replica of Shard `identity`, kept at `placement`, holds, where it does not
+    /// run ([`Self::stopped_wal`]).
+    pub(crate) fn held(
+        &self,
+        identity: ShardIdentity,
+        placement: &Placement,
+    ) -> std::io::Result<Option<HeldState>> {
+        self.stopped_wal(identity, placement, async |mut wal| {
+            group::held(&mut wal, placement.checkpoint()?.as_ref()).await
+        })
+    }
+
+    /// What `read` reads of the Replication WAL of this Node's Replica of Shard `identity`, kept at
+    /// `placement`, where that Replica does not run: none without a Replication WAL. An error of a
+    /// state lost ([`thoth_replication::state_lost`]) for one damaged, or where its Replica runs or
+    /// opens. Under the Shard's gate, so no open here overlaps it. Blocking.
+    fn stopped_wal<T>(
+        &self,
+        identity: ShardIdentity,
+        placement: &Placement,
+        read: impl AsyncFnOnce(LogStore<Types>) -> std::io::Result<T>,
+    ) -> std::io::Result<Option<T>> {
         let running = self.running()?;
         let wal = placement.root.join("wal");
         let names = listed(&*self.fs, &wal).map_err(std::io::Error::other)?;
@@ -2830,10 +2853,8 @@ impl Groups {
                 return Err(std::io::Error::other("its Replica opens here"));
             }
             let fs = Arc::clone(&self.fs);
-            let mut wal = LogStore::<Types>::open(fs, &wal, &running.syncer, SEGMENT_BYTES)?;
-            let held = group::held_incarnation(&mut wal, None).await?;
-            let last = wal.get_log_state().await?.last_log_id;
-            Ok(Some((held, last.as_ref().map(group::entry_id))))
+            let wal = LogStore::<Types>::open(fs, &wal, &running.syncer, SEGMENT_BYTES)?;
+            read(wal).await.map(Some)
         })
     }
 

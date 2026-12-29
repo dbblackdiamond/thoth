@@ -48,6 +48,7 @@ mod delete_jobs;
 mod dropping;
 mod hand_over;
 mod moves;
+mod recover_shard;
 mod reset;
 mod route;
 mod search;

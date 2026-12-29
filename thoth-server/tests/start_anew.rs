@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::ShardIdentity;
+use thoth_engine::manifest::DeleteJobState;
 use thoth_replication::group::{incarnation_of, Replica};
 use thoth_server::catalog::{Collection, ShardRange, StartedFrom};
 use thoth_server::config::Config;
@@ -52,6 +53,9 @@ fn node_config(dir: &Path) -> Config {
     config.server.request_deadline = Duration::from_secs(20);
     config.engine.log.seal_age = Duration::from_millis(100);
     config.engine.log.maintenance_interval = Duration::from_millis(50);
+    // A Delete job, a document a chunk, can be cut short.
+    config.engine.visibility.delete_chunk_keys = 1;
+    config.engine.visibility.index_wait = Duration::ZERO;
     // A Confirmation expires within a test.
     config.server.search_freshness_bound = Duration::from_secs(3);
     config.server.search_probe_interval = Duration::from_millis(200);
@@ -125,10 +129,15 @@ fn path(i: u64) -> String {
 }
 
 fn write(node: &Node, i: u64) {
-    let title = format!("kept {i}");
-    let doc = json!({ "fields": { "title": title } }).to_string();
-    let path = path(i);
-    answered(&[StatusCode::OK], || call(&node.api, "PUT", &path, &doc));
+    write_as(node, i, &format!("op-{}", Uuid::now_v7()));
+}
+
+/// [`write`] under Op id `op`: its answer.
+fn write_as(node: &Node, i: u64, op: &str) -> Value {
+    let doc = json!({ "fields": { "title": format!("kept {i}"), "year": 2000 + i } }).to_string();
+    let (path, op) = (path(i), [("Op-Id", op)]);
+    let put = || call_with(&node.api, "PUT", &path, &op, &doc);
+    answered(&[StatusCode::OK], put).1
 }
 
 /// Whether a get of `pk-{i}` through `node` finds it, once answered.
@@ -181,7 +190,7 @@ fn kept_on(
     }
     let decl = json!({
         "name": "kept", "shards": 1, "data_replicas": data, "search_replicas": replicas,
-        "fields": { "title": { "text": {} } }
+        "fields": { "title": { "text": {} }, "year": { "filter": true } }
     });
     let decl = decl.to_string();
     answered(&[StatusCode::CREATED], || {
@@ -230,13 +239,77 @@ fn shard_dir(dir: &tempfile::TempDir, c: &Collection) -> PathBuf {
     collections.join(c.id.to_string()).join("shard-1")
 }
 
-/// Node `node`'s `/readyz`.
-fn readyz(node: &Node) -> (StatusCode, Value) {
+/// Node `node`'s admin port.
+fn admin(node: &Node) -> Router {
     let started = thoth_server::admin::Started::default();
     let _ = started.set(Arc::clone(&node.coordinator));
     let telemetry = thoth_engine::telemetry::Telemetry::new();
-    let admin = thoth_server::admin::router(started, telemetry);
-    runtime().block_on(call(&admin, "GET", "/readyz", ""))
+    thoth_server::admin::router(started, telemetry)
+}
+
+/// Node `node`'s `/readyz`.
+fn readyz(node: &Node) -> (StatusCode, Value) {
+    runtime().block_on(call(&admin(node), "GET", "/readyz", ""))
+}
+
+/// The recovery of `c`'s Shard asked of `node`, the Nodes `lost` lost for good.
+fn recover(node: &Node, c: &Collection, lost: &[Uuid], confirm: bool) -> (StatusCode, Value) {
+    let path = format!("/cluster/collections/{}/shards/1/recover", c.id);
+    let body = json!({ "lost": lost, "confirm": confirm }).to_string();
+    runtime().block_on(call(&admin(node), "POST", &path, &body))
+}
+
+/// Why that recovery is refused, confirmed or not.
+fn unrecovered(node: &Node, c: &Collection, lost: &[Uuid]) -> String {
+    let refused = |confirm| {
+        let (status, answer) = recover(node, c, lost, confirm);
+        let told = (status, answer["error"]["code"].as_str());
+        assert_eq!(
+            told,
+            (StatusCode::CONFLICT, Some("recovery_refused")),
+            "{answer}"
+        );
+        answer["error"]["message"].as_str().unwrap().to_owned()
+    };
+    refused(false);
+    refused(true)
+}
+
+/// The recovery confirmed, asked again while another change of the Collection refuses it, as a
+/// Node's report or a Data Replica its group had placed.
+fn confirmed(node: &Node, c: &Collection, lost: &[Uuid]) -> (StatusCode, Value) {
+    loop {
+        let (status, answer) = recover(node, c, lost, true);
+        let why = answer["error"]["message"].as_str();
+        if !why.is_some_and(|why| why.contains("changed at version")) {
+            return (status, answer);
+        }
+    }
+}
+
+/// That recovery made.
+fn recovered(node: &Node, c: &Collection, lost: &[Uuid]) -> Value {
+    let (status, answer) = confirmed(node, c, lost);
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["recovered"], json!(true), "{answer}");
+    answer
+}
+
+/// Waits until the Catalog's Leader counts exactly `gone` down, as told through `node`.
+fn counted_down(node: &Node, gone: &[Uuid]) {
+    let gone: BTreeSet<Uuid> = gone.iter().copied().collect();
+    until(Duration::from_secs(60), "counted down", || {
+        runtime().block_on(node.coordinator.down()).as_ref() == Some(&gone)
+    });
+}
+
+/// Takes the Node `id` out of `nodes`.
+fn take(nodes: &mut Vec<Node>, id: Uuid) -> Node {
+    nodes.remove(nodes.iter().position(|n| n.id() == id).unwrap())
+}
+
+fn of(nodes: &[Node], id: Uuid) -> &Node {
+    nodes.iter().find(|n| n.id() == id).unwrap()
 }
 
 /// Waits until the Shard of `c` has `data` Data Replicas and `search_only` Search-only Replicas,
@@ -444,6 +517,11 @@ fn a_replicated_shard_every_replica_of_which_lost_its_state_is_reset_with_every_
     };
     // Once the Catalog has a Leader, and each Node told its Replica lost.
     let mut asked = None;
+    until(Duration::from_secs(60), "no Replica to recover", || {
+        let (_, answer) = recover(&nodes[1], &c, &[], true);
+        let why = answer["error"]["message"].as_str().unwrap();
+        why.contains("reset it, which opens it empty")
+    });
     until(Duration::from_secs(60), "the reset's dry run", || {
         let answer = reset(false);
         if let Err(ApiError::ResetRefused(why)) = &answer {
@@ -1091,7 +1169,7 @@ fn installing() -> (
     }
     let decl = json!({
         "name": "kept", "shards": 2, "data_replicas": 3, "search_replicas": 3,
-        "fields": { "title": { "text": {} } }
+        "fields": { "title": { "text": {} }, "year": { "filter": true } }
     });
     let decl = decl.to_string();
     answered(&[StatusCode::CREATED], || {
@@ -1303,6 +1381,353 @@ fn a_node_whose_catalog_is_behind_says_what_it_holds_once_it_caught_up_and_withi
     });
     assert_eq!(caught_up.0, Holding::Nothing {});
     assert!(caught_up.1 >= Duration::from_millis(900), "{caught_up:?}");
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// A Shard loses two of its three Data Replicas with their Nodes, the third behind, and its
+/// Search-only Replica ahead of it: the recovery is refused, changing nothing, while a lost Node is
+/// not named or one named runs; its dry run tells what it would keep; and confirmed, the group
+/// starts anew from the Search-only Replica, with every write it held. What clients began goes on
+/// there: a Delete job cut short in the middle ends, each document once; a write sent again under
+/// its Op id is answered as it was; an alter made with the group stopped activates. The lost Nodes
+/// returning, their state goes, and the Shard has its Replicas back.
+#[test]
+fn a_shard_that_lost_its_majority_goes_on_from_the_replica_that_holds_the_most_with_what_was_begun()
+{
+    let (network, dirs, mut nodes, c) = kept_on(5, 3, 4);
+    let identity = c.identity(0);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let five = nodes[0].coordinator.set_voter_count(5);
+    runtime().block_on(five).unwrap();
+    until(Duration::from_secs(60), "five voters", || {
+        let catalog = nodes[0].coordinator.catalog();
+        catalog.nodes.values().filter(|n| n.voter).count() == 5
+    });
+    let s = nodes[0].shard();
+    let p = ids[led(&nodes, identity)];
+    let data: Vec<Uuid> = s
+        .data_replicas
+        .iter()
+        .copied()
+        .filter(|n| *n != p)
+        .collect();
+    let (gone, behind) = ([p, data[0]], data[1]);
+    let ahead = *s.search_only_replicas.keys().next().unwrap();
+    let through = *ids.iter().find(|n| !s.placement.contains(n)).unwrap();
+    let why = unrecovered(of(&nodes, through), &c, &[]);
+    assert!(why.contains("nothing to recover"), "{why}");
+
+    let cut = |from: Uuid| {
+        for other in ids.iter().filter(|n| **n != from) {
+            network.partition(&from.to_string(), &other.to_string());
+        }
+    };
+    cut(behind);
+    for i in 10..80 {
+        write(of(&nodes, p), i);
+    }
+    let first = write_as(of(&nodes, p), 80, "op-80");
+    let jobs = format!("{COLLECTIONS}/kept/delete-jobs");
+    let filter = json!({ "filter": { "range": { "field": "year", "lt": 2070 } } }).to_string();
+    let (node, op) = (of(&nodes, p), [("Op-Id", "job")]);
+    let submit = || call_with(&node.api, "POST", &jobs, &op, &filter);
+    let (_, job) = answered(&[StatusCode::ACCEPTED], submit);
+    let job = job["job_id"].as_str().unwrap().to_owned();
+    let number = u64::from_str_radix(&job, 16).unwrap();
+    let deleted = |on: Uuid| {
+        let shard = running(of(&nodes, on), identity).unwrap().shard().unwrap();
+        shard.pin().manifest().visibility.delete_job(number)
+    };
+    until(Duration::from_secs(60), "the job begun", || {
+        deleted(ahead).is_some_and(|job| job.resolved >= Some(3))
+    });
+    cut(gone[0]);
+    cut(gone[1]);
+    let begun = deleted(ahead).unwrap();
+    assert_eq!(begun.state, DeleteJobState::Pending, "{begun:?}");
+    for id in gone {
+        stop(&network, take(&mut nodes, id));
+    }
+    network.heal();
+    let node = of(&nodes, through);
+    counted_down(node, &gone);
+    // An alter, whose definition no Shard activates meanwhile.
+    let alter = json!({ "put_fields": { "author": { "text": {} } } }).to_string();
+    let base = format!("{COLLECTIONS}/kept");
+    let _ = runtime().block_on(call(&node.api, "PATCH", &base, &alter));
+    let active = |n: &Node| {
+        let catalog = n.coordinator.catalog();
+        let c = catalog.collection(1, "kept").unwrap();
+        let declared = c.definitions(&c.declared_ids().unwrap());
+        assert!(c.fields.contains_key("author"), "altered");
+        declared.iter().all(|d| c.active.contains(d))
+    };
+    assert!(!active(node), "its definition activates with no majority");
+
+    let before = node.shard();
+    let why = unrecovered(node, &c, &[]);
+    assert!(why.contains("does not say what it holds"), "{why}");
+    assert!(gone.iter().any(|n| why.contains(&n.to_string())), "{why}");
+    let why = unrecovered(node, &c, &gone[..1]);
+    assert!(why.contains(&gone[1].to_string()), "{why}");
+    let why = unrecovered(node, &c, &[gone[0], gone[1], behind]);
+    assert!(
+        why.contains(&format!("Node {behind}, named lost, is up")),
+        "{why}"
+    );
+    let reset = node.coordinator.reset_shard(c.id, 1, through, true);
+    match runtime().block_on(reset) {
+        Err(ApiError::ResetRefused(why)) => assert!(why.contains("/recover"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let (status, asked) = recover(node, &c, &gone, false);
+    assert_eq!(status, StatusCode::OK, "{asked}");
+    let last = |n: Uuid| {
+        let replica = running(of(&nodes, n), identity).unwrap();
+        let m = replica.raft().metrics().borrow_watched().clone();
+        json!(m.last_log_index.unwrap())
+    };
+    assert_eq!(asked["recovered"], json!(false), "{asked}");
+    assert_eq!(asked["from"], json!(ahead), "{asked}");
+    assert_eq!(asked["last_entry"]["index"], last(ahead), "{asked}");
+    assert!(asked["held"].as_u64() > first["seq"].as_u64(), "{asked}");
+    assert_eq!(asked["shard_incarnation"], json!(1), "{asked}");
+    let replicas = asked["replicas"].as_array().unwrap();
+    assert_eq!(replicas.len(), 2, "{asked}");
+    let other = replicas
+        .iter()
+        .find(|r| r["node"] == json!(behind))
+        .unwrap();
+    assert_eq!(other["last_entry"]["index"], last(behind), "{asked}");
+    assert!(last(behind).as_u64() < last(ahead).as_u64(), "{asked}");
+    assert_eq!(node.shard(), before, "nothing changed");
+
+    let made = recovered(node, &c, &gone);
+    assert_eq!(made["from"], json!(ahead), "{made}");
+    assert_eq!(made["shard_incarnation"], json!(1), "{made}");
+    write(node, 90);
+    let again = write_as(of(&nodes, behind), 80, "op-80");
+    assert_eq!(again, first, "the first outcome");
+    for id in gone {
+        let at = ids.iter().position(|n| *n == id).unwrap();
+        nodes.push(up(dirs[at].path(), &network));
+    }
+    restored(&nodes, &c, (3, 1), 1);
+    let state = format!("{jobs}/{job}");
+    until(Duration::from_secs(120), "the job ended", || {
+        let read = || call(&of(&nodes, behind).api, "GET", &state, "");
+        let (_, job) = answered(&[StatusCode::OK], read);
+        assert_ne!(job["state"], json!("aborted"), "{job}");
+        job["state"] == json!("completed") && job["resolved"] == json!(70)
+    });
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 4, (70..81).chain([90]))
+    });
+    until(Duration::from_secs(120), "the alter activated", || {
+        nodes.iter().all(active)
+    });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// A group started anew from one Replica stops at two Data Replicas, both of which each commit
+/// needs, as the second's Node is lost for good: it is recovered again, from the first, by one of
+/// two calls made at once on two Nodes. The other is refused, as the group is to start already, or
+/// did.
+#[test]
+fn a_shard_stopped_at_two_data_replicas_whose_second_is_lost_is_recovered_from_the_first() {
+    let (network, dirs, mut nodes, c) = kept_on(4, 3, 3);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let first = (1..4).find(|k| c.shards[0].placement.contains(&ids[*k]));
+    let first = ids[first.unwrap()];
+    // No third Data Replica is placed until released.
+    let held = Arc::new(Mutex::new(true));
+    for node in &nodes {
+        let (held, catalog) = (Arc::clone(&held), Arc::downgrade(&node.coordinator));
+        network.wrap(&node.id().to_string(), |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let placed = change_of(&request).is_some_and(|c| c == "DataReplicaPlaced");
+                let two = catalog.upgrade().is_some_and(|c| {
+                    let catalog = c.catalog();
+                    let c = catalog.collection(1, "kept").unwrap();
+                    c.shards[0].data_replicas.len() == 2
+                });
+                if !(placed && two && *held.lock().unwrap()) {
+                    return handler(request);
+                }
+                let mut refused = Vec::new();
+                let answer = Err::<(), String>("held back by the test".into());
+                ciborium::into_writer(&answer, &mut refused).unwrap();
+                Box::pin(async move { refused })
+            })
+        });
+    }
+    let from = StartedFrom::Survivor { node: first };
+    start_anew(&nodes[0], &c, from).unwrap();
+    restored(&nodes, &c, (2, 0), 1);
+    write(of(&nodes, first), 20);
+    let two = nodes[0].shard().data_replicas;
+    let second = *two.iter().find(|n| **n != first).unwrap();
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 2, (0..10).chain([20]))
+    });
+    stop(&network, take(&mut nodes, second));
+    let node = of(&nodes, first);
+    counted_down(node, &[second]);
+    let why = unrecovered(node, &c, &[]);
+    assert!(why.contains(&second.to_string()), "{why}");
+    let other = nodes.iter().find(|n| n.id() != first).unwrap();
+    let both = std::thread::scope(|on| {
+        let calls = [node, other].map(|n| on.spawn(|| confirmed(n, &c, &[second])));
+        calls.map(|call| call.join().unwrap())
+    });
+    let made = both.iter().filter(|(status, _)| *status == StatusCode::OK);
+    let made: Vec<_> = made.map(|(_, answer)| answer["from"].clone()).collect();
+    assert_eq!(made, [json!(first)], "{both:?}");
+    *held.lock().unwrap() = false;
+    write(node, 21);
+    let at = ids.iter().position(|n| *n == second).unwrap();
+    nodes.push(up(dirs[at].path(), &network));
+    restored(&nodes, &c, (3, 0), 2);
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 3, (0..10).chain([20, 21]))
+    });
+    // A Shard of one copy has no other to recover it from, and one not listed is not found.
+    let decl = json!({ "name": "single", "shards": 1, "fields": { "title": {} } }).to_string();
+    answered(&[StatusCode::CREATED], || {
+        call(&nodes[0].api, "POST", COLLECTIONS, &decl)
+    });
+    let single = nodes[0].coordinator.catalog();
+    let single = single.collection(1, "single").unwrap().clone();
+    let why = unrecovered(&nodes[0], &single, &[]);
+    assert!(why.contains("it has one copy"), "{why}");
+    let gone = Collection {
+        id: Uuid::nil(),
+        ..single
+    };
+    let (status, answer) = recover(&nodes[0], &gone, &[], true);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// The Node of the Replica a recovery kept is lost before its group starts. The others, placed no
+/// more, kept what they hold until a group confirms it may go: a second recovery takes one of
+/// them. Between its dry run and its confirmation the Replica it told of loses its state too: the
+/// confirmed call judges again, and keeps the last.
+#[test]
+fn a_kept_replica_lost_before_its_group_starts_is_passed_over_for_one_the_catalog_places_no_more() {
+    let (network, dirs, mut nodes, c) = kept_on(4, 3, 3);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let placed = |k: &usize| c.shards[0].placement.contains(&ids[*k]);
+    let first = ids[(1..4).find(placed).unwrap()];
+    stop(&network, take(&mut nodes, first));
+    let from = StartedFrom::Survivor { node: first };
+    let slow = start_anew(&nodes[0], &c, from).unwrap_err();
+    assert!(matches!(slow, ApiError::ClusterUnavailable(_)), "{slow:?}");
+    until(Duration::from_secs(60), "the others taken out", || {
+        nodes.iter().all(|n| running(n, c.identity(0)).is_none())
+    });
+    let through = ids.iter().find(|n| !c.shards[0].placement.contains(n));
+    let through = *through.unwrap();
+    counted_down(of(&nodes, through), &[first]);
+    let why = unrecovered(of(&nodes, through), &c, &[]);
+    assert!(why.contains(&first.to_string()), "{why}");
+    let (status, asked) = recover(of(&nodes, through), &c, &[first], false);
+    assert_eq!(status, StatusCode::OK, "{asked}");
+    assert_eq!(asked["shard_incarnation"], json!(2), "{asked}");
+    assert_eq!(asked["replicas"].as_array().unwrap().len(), 2, "{asked}");
+    let told: Uuid = asked["from"].as_str().unwrap().parse().unwrap();
+    let at = |id: Uuid| ids.iter().position(|n| *n == id).unwrap();
+    stop(&network, take(&mut nodes, told));
+    std::fs::remove_dir_all(shard_dir(&dirs[at(told)], &c).join("wal")).unwrap();
+    nodes.push(up(dirs[at(told)].path(), &network));
+    let last = ids.iter().find(|n| ![first, told, through].contains(n));
+    let node = of(&nodes, through);
+    counted_down(node, &[first]);
+    let made = recovered(node, &c, &[first]);
+    assert_eq!(made["from"], json!(last.unwrap()), "{made}");
+    write(node, 30);
+    nodes.push(up(dirs[at(first)].path(), &network));
+    restored(&nodes, &c, (3, 0), 2);
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 3, (0..10).chain([30]))
+    });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// Whether `request` asks a Data Replica for its group's Membership, as a Node does before it
+/// removes the state of a Replica placed there no more.
+fn asks_membership(request: &[u8]) -> bool {
+    let Ok(Cbor::Map(call)) = ciborium::from_reader::<Cbor, _>(request) else {
+        return false;
+    };
+    let Some((_, Cbor::Map(fields))) = call.first() else {
+        return false;
+    };
+    let asks =
+        |(k, v): &(Cbor, Cbor)| k.as_text() == Some("message") && v.as_text() == Some("Membership");
+    fields.iter().any(asks)
+}
+
+/// A Data Replica replaced, its Node cut off from its group's word that its state may go, then
+/// every Replica placed loses its state, each Node up: the Shard goes on from the one placed no
+/// more, of the Shard incarnation the Catalog names still.
+#[test]
+fn a_shard_whose_placed_replicas_all_lost_their_state_is_recovered_from_one_placed_no_more() {
+    let (network, dirs, mut nodes, c) = kept_on(4, 3, 3);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let placed = |k: &usize| c.shards[0].placement.contains(&ids[*k]);
+    let kept = ids[(1..4).find(placed).unwrap()];
+    for node in nodes.iter().filter(|n| n.id() != kept) {
+        network.wrap(&node.id().to_string(), |handler| {
+            Arc::new(move |request: Vec<u8>| match asks_membership(&request) {
+                true => Box::pin(std::future::pending::<Vec<u8>>()),
+                false => handler(request),
+            })
+        });
+    }
+    let drain = nodes[0].coordinator.drain(kept, true);
+    runtime().block_on(drain).unwrap();
+    until(
+        Duration::from_secs(120),
+        "its Data Replica replaced",
+        || {
+            let s = nodes[0].shard();
+            !s.placement.contains(&kept) && s.placement.len() == 3 && s.replacements.is_empty()
+        },
+    );
+    let others: Vec<Uuid> = ids.iter().copied().filter(|n| *n != kept).collect();
+    for id in &others {
+        stop(&network, take(&mut nodes, *id));
+    }
+    for id in &others {
+        let at = ids.iter().position(|n| n == id).unwrap();
+        std::fs::remove_dir_all(shard_dir(&dirs[at], &c).join("wal")).unwrap();
+        nodes.push(up(dirs[at].path(), &network));
+    }
+    let node = of(&nodes, others[0]);
+    counted_down(node, &[]);
+    let mut made = Value::Null;
+    // Each Node's report of its loss changes the Collection, and one just started opens still.
+    until(Duration::from_secs(120), "the recovery", || {
+        let (status, answer) = recover(node, &c, &[], true);
+        made = answer;
+        status == StatusCode::OK
+    });
+    assert_eq!(made["from"], json!(kept), "{made}");
+    assert_eq!(made["held"], Value::Null, "not open: {made}");
+    write(node, 40);
+    restored(&nodes, &c, (3, 0), 1);
+    until(Duration::from_secs(60), "each Replica holds it", || {
+        alike(&nodes, &c, 3, (0..10).chain([40]))
+    });
     for node in nodes {
         stop(&network, node);
     }

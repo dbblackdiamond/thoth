@@ -410,8 +410,12 @@ kept: delete the claim first (Scale a cluster down, step 6).
 When a pod's volume is gone for good (its disk, or its claim deleted):
 
 - **Its Shards' documents are gone.** They answer 503, and so does every search of their
-  Collections. A replicated Shard goes on while a majority of its Data Replicas is left; one whose
-  Replicas are all lost is reset, empty, by the same steps as below.
+  Collections. A replicated Shard goes on while a majority of its Data Replicas is left. With fewer
+  it is recovered from the Replica that holds the most of those left, the writes only the lost ones
+  held gone (`POST /cluster/collections/{id}/shards/{shard_id}/recover`,
+  `docs/design/clustering-design.md` section 13.4); with none left it is reset, empty, by the same
+  steps as below. After either, a lost pod's volume is never put back as it was: delete its claim,
+  so that it starts on an empty one.
 - **The StatefulSet starts the pod again** on a new, empty volume, at the same name. Its join is
   refused, 409 `join_refused` (the lost Node still holds the address), and it stays unready.
 - **If the voters left are a majority** (one lost of three), the cluster has a Leader. The lost

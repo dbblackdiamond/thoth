@@ -18,7 +18,7 @@ use crate::shard_ops::{self, append_error, Clauses, ShardJob};
 use crate::transport::{CallError, Handler, Transport};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -212,13 +212,22 @@ pub enum Holding {
     /// A Replica that does not run, and why: its disk failed as it opened, or it opens still, or
     /// is placed there and yet to. It may hold the Shard.
     NotOpen { why: String },
-    /// A Replica's state, running, or kept there though the Catalog places it no more: the Shard
-    /// incarnation it is of, the term and index of the last entry its Replication WAL holds, if
-    /// any, and why its Replica halted, if it did, which it does again each time it opens
-    /// (INVARIANTS.md RS2).
+    /// A Replica's state, running, or kept there though the Catalog places it no more.
     State {
+        /// The Shard incarnation it is of.
         shard_incarnation: u64,
-        last: Option<(u64, u64)>,
+        /// The Primary term and index of the last entry it holds, durable.
+        last: (u64, u64),
+        /// The Data Replicas of the last Membership it holds, committed or not, each half of a joint
+        /// one: a majority of each elects and commits.
+        data_replicas: Vec<BTreeSet<Uuid>>,
+        /// The Seq its Shard applied through, where it is open.
+        applied: Option<u64>,
+        /// Whether it is its group's Primary Replica, as a majority of its Data Replicas confirms;
+        /// none where its Replica does not run, or halted.
+        leads: Option<bool>,
+        /// Why its Replica halted, if it did, which it does again each time it opens
+        /// (INVARIANTS.md RS2).
         halted: Option<String>,
     },
 }

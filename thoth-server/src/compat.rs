@@ -1194,12 +1194,18 @@ fn holdings() -> impl Iterator<Item = Result<ShardResponse, ApiError>> {
         },
         Holding::State {
             shard_incarnation: 1,
-            last: Some((1 << 40, 102)),
+            last: (1 << 40, 102),
+            data_replicas: vec![[node(1), node(2)].into(), [node(2), node(3)].into()],
+            applied: Some(300),
+            leads: Some(true),
             halted: None,
         },
         Holding::State {
             shard_incarnation: 0,
-            last: None,
+            last: (4, 102),
+            data_replicas: vec![[node(1), node(2), node(3)].into()],
+            applied: None,
+            leads: None,
             halted: Some("entry T4-102: refused".into()),
         },
     ];
