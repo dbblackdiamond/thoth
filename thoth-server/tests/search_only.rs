@@ -260,17 +260,17 @@ fn membership(nodes: &[Node], identity: ShardIdentity) -> (BTreeSet<Uuid>, BTree
     (data, others)
 }
 
-/// Shard `identity`'s Replica on `node` applied all its Primary Replica among `nodes` applied.
+/// Shard `identity`'s Replica on `node` applied every entry of its Primary Replica's log, among
+/// `nodes`: each write acknowledged by now. Not every one that Primary Replica applied: its metrics
+/// may say so only after the write is answered (thoth-ng-5eyq.96: 38 of 283 times it was asked at
+/// once, the last write was missing).
 fn caught_up(nodes: &[Node], node: &Node, identity: ShardIdentity) -> bool {
-    let applied = |r: Arc<thoth_replication::group::Replica>| {
-        r.raft()
-            .metrics()
-            .borrow_watched()
-            .last_applied
-            .map(|l| l.index)
+    let metrics = |r: Arc<thoth_replication::group::Replica>| {
+        let m = r.raft().metrics().borrow_watched().clone();
+        (m.last_log_index, m.last_applied.map(|l| l.index))
     };
-    let primary = applied(replica_on(&nodes[led(nodes, identity)], identity));
-    running(node, identity).is_some_and(|r| applied(r) >= primary)
+    let (last, _) = metrics(replica_on(&nodes[led(nodes, identity)], identity));
+    running(node, identity).is_some_and(|r| metrics(r).1 >= last)
 }
 
 /// The Collection `name`, its one Shard's identity, and the Search-only Replica's Node and
