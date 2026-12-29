@@ -853,6 +853,10 @@ impl Coordinator {
         let catalog = self.catalog.snapshot();
         let c = self.active(&catalog, tenant, collection)?;
         // So that the rounds after the clauses have time once a Node is left out.
+        // shortcut: by the default policy, and with `allow_stale` alone, a Node that takes the call
+        // and never answers it uses the whole time up, 503, where half of it would cut every
+        // Replica of an overloaded cluster in turn, until thoth-ng-5eyq.113 asks a second Replica
+        // while the first call goes on.
         let clauses_until = match request.allow_partial {
             true => start + deadline / 2,
             false => until,
@@ -2268,6 +2272,11 @@ mod tests {
     /// says neither.
     #[test]
     fn a_node_is_not_reached_only_by_a_call_that_failed_within_its_time() {
+        // Never sent between Nodes: were it, a Node would read it as the Shard unavailable.
+        let mut sent = Vec::new();
+        ciborium::into_writer(&ApiError::NotReached, &mut sent).unwrap();
+        let read: ApiError = ciborium::from_reader(&sent[..]).unwrap();
+        assert_eq!(read, ApiError::ShardUnavailable);
         assert_eq!(reached(&ApiError::NotReached, true), Some(false));
         assert_eq!(reached(&ApiError::NotReached, false), None);
         for answered in [

@@ -312,8 +312,8 @@ pub enum ApiError {
     /// No answer came back from the Node a search's round went to: not reached, or not within the
     /// round's bound, where a Node that answers says why it cannot, as `ShardUnavailable`
     /// (thoth-ng-5eyq.103). Within the search alone, `ShardUnavailable` outside it
-    /// ([`Self::or_unavailable`]), and never sent between Nodes.
-    #[serde(skip)]
+    /// ([`Self::or_unavailable`]), and never sent between Nodes: written as it all the same.
+    #[serde(rename = "ShardUnavailable", skip_deserializing)]
     #[error("a Shard is not open or has failed")]
     NotReached,
     /// A shard op sent to a Node that does not hold the Replica it is for at the Primary term it

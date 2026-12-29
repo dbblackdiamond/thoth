@@ -2011,7 +2011,9 @@ fn by_default_a_search_waits_out_a_failover_then_answers_503_well_before_its_dea
 /// deadline, passes that Replica over and is answered whole, fresh, by another, the clauses
 /// round run again within half the time then left; no Replica that answers in time is passed
 /// over. Before, the round ran again under the bound passed, so each other Replica's call failed
-/// at once and was passed over in turn, and `s` was left out.
+/// at once and was passed over in turn, and `s` was left out. With `allow_stale` alone, no such
+/// bound: that late answer is the search's, as every Replica of an overloaded cluster may be as
+/// late (thoth-ng-5eyq.103).
 #[test]
 fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_another() {
     let network = InMemoryNetwork::new(0, Faults::default());
@@ -2045,9 +2047,9 @@ fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_a
         until_some(|| round(&network, node, c.identity(s)).ok());
     }
     // The first search call to a Replica of `s` answered 1 s past the clauses round's bound.
-    let (first, late) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(None)));
+    let (first, called_late) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(None)));
     for r in &replicas {
-        let (r, first, late) = (*r, Arc::clone(&first), Arc::clone(&late));
+        let (r, first, late) = (*r, Arc::clone(&first), Arc::clone(&called_late));
         wrap(&network, r, move |handler| {
             Arc::new(move |request: Vec<u8>| {
                 let search = shard_op(&request).as_deref() == Some("Search");
@@ -2066,7 +2068,7 @@ fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_a
     let sent = Instant::now();
     let (status, found) = search(&nodes[d], &asking(&["allow_partial", "allow_stale"]));
     let took = sent.elapsed();
-    let late = late.lock().unwrap().expect("a call answered late");
+    let late = called_late.lock().unwrap().expect("a call answered late");
     assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
     assert_eq!(found["partial"], json!(false), "{found}");
     assert_eq!(found["failover"], json!([]), "{found}");
@@ -2080,6 +2082,14 @@ fn a_partial_search_passes_over_a_replica_answering_past_the_clauses_bound_for_a
         .groups()
         .avoided(c.identity(s), &replicas, None);
     assert!(avoided.is_subset(&BTreeSet::from([late])), "{avoided:?}");
+    first.store(true, Ordering::SeqCst);
+    let sent = Instant::now();
+    let (status, found) = search(&nodes[d], &asking(&["allow_stale"]));
+    let took = sent.elapsed();
+    let late = called_late.lock().unwrap().expect("a call answered late");
+    assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+    let by = &of_shard(&found, "freshness", sid)["replica"];
+    assert!(*by == json!(late) && took > bound, "{took:?}: {found}");
 }
 
 /// What [`fail_rounds`] fails: the calls of shard op `op` (`Search`, `Fetch`) naming the Shard,

@@ -1939,7 +1939,8 @@ fn a_search_allowing_partial_results_answers_from_the_shards_that_answer_and_say
 
 /// thoth-ng-yyyx.80: with `allow_partial`, a Node that takes a search's clauses round and does
 /// not answer it by half the request deadline is left out, and the search answers from the
-/// other Shards before nine tenths of it; without, 503 at nine tenths (thoth-ng-yyyx.72).
+/// other Shards before nine tenths of it; without, 503 at nine tenths (thoth-ng-yyyx.72), with
+/// `allow_stale` alone too (thoth-ng-5eyq.103).
 #[test]
 fn a_partial_search_leaves_out_a_node_that_does_not_answer_by_half_the_request_deadline() {
     let network = InMemoryNetwork::new(0, Faults::default());
@@ -1985,14 +1986,73 @@ fn a_partial_search_leaves_out_a_node_that_does_not_answer_by_half_the_request_d
     assert_eq!(found["coverage"], coverage, "{found}");
     assert_eq!(shards_in(&found, "hits"), BTreeSet::from([kept]), "{found}");
     assert!(!shards_in(&found, "freshness").contains(&silent), "{found}");
+    let mut stale = text.clone();
+    stale["allow_stale"] = json!(true);
+    for request in [&text, &stale] {
+        let start = Instant::now();
+        let (status, failed) = search(&nodes[0], "articles", request);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+        let took = start.elapsed();
+        assert!(took >= deadline * 9 / 10, "{took:?}: {request}");
+    }
+}
+
+/// thoth-ng-5eyq.103: a Node refuses a search's round only for the Shard it cannot serve, one of one
+/// copy too. Of the two Node 1 holds, one did not open: a search through Node 0 is answered 503 at
+/// once by the default policy, and with `allow_partial` from the three others, the open one of
+/// Node 1 among them. Before, the round failed whole there, and both were left out.
+#[test]
+fn a_node_refuses_a_search_only_for_the_shard_of_one_copy_it_has_not_open() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let mut nodes = tuned_cluster(&network, &dirs, deadline, searchable);
+    created(&nodes[0], &tokened_articles(4).to_string());
+    let c = (same(&nodes).collection(1, "articles").unwrap()).clone();
+    let holder = Some(nodes[1].coordinator.node_id());
+    let held: Vec<u32> = (c.shards.iter())
+        .filter(|s| s.primary_replica == holder)
+        .map(|s| s.shard_id)
+        .collect();
+    let [closed, open] = held[..] else {
+        panic!("{held:?}");
+    };
+    let body = tokened(0..40).to_string();
+    let (status, written) = runtime().block_on(call(&nodes[0].api, "POST", &documents(), &body));
+    assert_eq!(status, StatusCode::OK, "{written}");
+    indexed(&nodes, "articles", 40);
+    let text = json!({ "text": { "query": "search" }, "top_k": 40 });
+    let whole = searched(&nodes[0], "articles", &text);
+    // Its root a file, the Shard does not open.
+    stop(nodes.pop().unwrap());
+    let root = (dirs[1].path().join("collections"))
+        .join(c.id.to_string())
+        .join(format!("shard-{closed}"));
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::write(&root, b"").unwrap();
+    let fs = Arc::new(RealFs);
+    nodes.push(tuned(fs, dirs[1].path(), &network, deadline, searchable));
+    let start = Instant::now();
+    let found = loop {
+        let found = searched(&nodes[0], "articles", &partial(&text));
+        // Until Node 1's open Shard answers, or never does.
+        let answered = shards_in(&found, "freshness").contains(&u64::from(open));
+        if answered || start.elapsed() > Duration::from_secs(20) {
+            break found;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(found["partial"], true, "{found}");
+    let coverage = json!({ "shards_answered": 3, "shards_total": 4 });
+    assert_eq!(found["coverage"], coverage, "{found}");
+    let mut left = whole["hits"].as_array().unwrap().clone();
+    left.retain(|h| h["shard"] != json!(closed));
+    assert_eq!(pks(&found).len(), left.len(), "{found}");
     let start = Instant::now();
     let (status, failed) = search(&nodes[0], "articles", &text);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
-    assert!(
-        start.elapsed() >= deadline * 9 / 10,
-        "{:?}",
-        start.elapsed()
-    );
+    let took = start.elapsed();
+    assert!(took < deadline / 4, "{took:?}");
 }
 
 /// thoth-ng-yyyx.90: with `allow_partial`, a Node that answers a search's clauses round and then
