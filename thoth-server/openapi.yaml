@@ -390,9 +390,10 @@ paths:
     get:
       summary: Get a Delete job
       description: >
-        The job's state across the Collection's Shards: aborted if any Shard aborted it,
-        completed when every Shard completed it, otherwise pending. Not found if no Shard knows
-        it.
+        The job's state across the Collection's Shards: aborted if any Shard aborted it, or may
+        have lost it as an operator recovered the Shard, where the same job sent again does not
+        run: submit a new one; completed when every Shard completed it, otherwise pending. Not
+        found if no Shard knows it.
       responses:
         '200':
           description: The job.
@@ -1140,6 +1141,7 @@ components:
         finished_at:
           type: string
           format: date-time
-          description: Once completed or aborted, in UTC; the latest of the Shards'.
+          description: >
+            Once completed, or aborted once a Shard ended it, in UTC; the latest of the Shards'.
         filter:
           $ref: '#/components/schemas/DeleteFilter'

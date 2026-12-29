@@ -845,8 +845,8 @@ pub struct ShardRange {
     pub moving: Option<Move>,
     /// The Catalog version of the change that last reset it ([`Change::ResetShard`]), if any.
     /// A Delete job it does not know, and no Shard reset after it knows, was submitted before
-    /// that reset and lost with its documents (`coordinator::delete_jobs`), unless its group
-    /// started anew from a survivor since ([`Self::started_from`]).
+    /// that reset and lost with its documents (`coordinator::delete_jobs`), or, its group started
+    /// anew from a survivor since ([`Self::started_from`]), may have been lost then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<u64>,
     /// The Nodes of the Data Replicas of its Replication group, as its create placed them, its
