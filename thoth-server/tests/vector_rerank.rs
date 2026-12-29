@@ -8,12 +8,22 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use thoth_engine::search::metric_names::VECTOR_RERANK_CANDIDATES;
 
-const DOCUMENTS: u64 = 240;
+/// The documents of distinct embeddings, then those of one embedding, all tied.
+const DISTINCT: u64 = 240;
+const DOCUMENTS: u64 = DISTINCT + 30;
 const RERANK_FACTOR: u32 = 2;
 
-/// Document `i`: its embedding's squared L2 distance to [`QUERY`] grows with `i`, so the
-/// nearest are in `i` order whatever the Shards; every other one is `en`, every third `disk`.
+/// Document `i` of the distinct: its embedding's squared L2 distance to [`QUERY`] is `i / 32`, so
+/// the nearest are in `i` order whatever the Shards; every other one is `en`, every third `disk`.
+/// Four dimensions each add a base-4 digit of `i`: four values each, which the 16 PQ centroids of a
+/// dimension tell apart, so the nearest are the best by code too. (With `i` along one dimension, up
+/// to 38 documents shared one code distance, more than are reranked, and those kept were the
+/// lowest Shards': thoth-ng-5eyq.96.) The tied are at [`TIED`], farther from [`QUERY`] than any.
 fn document(i: u64) -> Value {
+    if i >= DISTINCT {
+        return json!({ "fields": { "title": "tied" }, "vectors": { "embedding": TIED } });
+    }
+    let digit = |d: u32| ((i & (3 << (2 * d))) as f64 / 32.0).sqrt();
     let word = if i.is_multiple_of(3) {
         "disk"
     } else {
@@ -24,11 +34,12 @@ fn document(i: u64) -> Value {
             "title": format!("{word} search {i}"),
             "lang": if i.is_multiple_of(2) { "en" } else { "fr" },
         },
-        "vectors": { "embedding": [1.0, i as f64 / 32.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+        "vectors": { "embedding": [1.0, digit(0), digit(1), digit(2), digit(3), 0.0, 0.0, 0.0] }
     })
 }
 
 const QUERY: [f64; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+const TIED: [f64; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0];
 
 fn reranked() -> u64 {
     let snapshot = global_telemetry().snapshot();
@@ -73,7 +84,9 @@ fn a_search_of_several_shards_reranks_its_best_candidates_once() {
             });
             let (status, created) = call(&router, "POST", COLLECTIONS, &decl.to_string()).await;
             assert_eq!(status, StatusCode::CREATED, "{created}");
-            for i in 0..DOCUMENTS {
+            // Out of order, so that the first documents, which may train the Codebook alone, hold
+            // every value of every dimension.
+            for i in (0..DOCUMENTS).map(|n| n * 97 % DOCUMENTS) {
                 let path = format!("{COLLECTIONS}/{name}/documents/doc-{i}");
                 let (status, body) = call(&router, "PUT", &path, &document(i).to_string()).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
@@ -98,20 +111,23 @@ fn a_search_of_several_shards_reranks_its_best_candidates_once() {
         let vector = json!({ "field": "embedding", "values": QUERY });
         let top_k = 10;
         let cap = top_k as u64 * u64::from(RERANK_FACTOR);
-        // Until the trainer's Codebook is installed and every Segment has lists, some
-        // candidates are exact; reranked per Shard, four Shards would rerank four times `cap`.
+        // Until the trainer's Codebook is installed and every Segment has lists, some documents
+        // are compared exactly: a search reranking up to every live one reranks fewer. Reranked
+        // per Shard, four Shards would rerank four times `cap`.
+        let live = DOCUMENTS - 2;
+        let every = live.div_ceil(RERANK_FACTOR.into());
         // The deletes are searched once indexed and visible: until each Shard's visibility
         // catches up with its log, a deleted document still ranks (thoth-ng-yyyx.133).
         let started = Instant::now();
         for name in ["one", "many"] {
             loop {
                 let (found, count) =
-                    search(name, json!({ "vector": vector, "top_k": top_k })).await;
+                    search(name, json!({ "vector": vector, "top_k": every })).await;
                 let indexed = (found["freshness"].as_array().unwrap().iter()).all(|f| {
                     f["indexed_seq"] == f["committed_seq"]
                         && f["visibility_seq"].as_u64() >= f["committed_seq"].as_u64()
                 });
-                if count >= cap && indexed {
+                if count == live && indexed {
                     break;
                 }
                 assert!(
@@ -121,11 +137,11 @@ fn a_search_of_several_shards_reranks_its_best_candidates_once() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        let nearest: Vec<String> = (0..DOCUMENTS)
+        let nearest: Vec<String> = (0..DISTINCT)
             .filter(|i| ![1, 4].contains(i))
             .map(|i| format!("doc-{i}"))
             .collect();
-        let en: Vec<String> = (0..DOCUMENTS)
+        let en: Vec<String> = (0..DISTINCT)
             .filter(|i| i.is_multiple_of(2) && *i != 4)
             .map(|i| format!("doc-{i}"))
             .collect();
@@ -142,6 +158,28 @@ fn a_search_of_several_shards_reranks_its_best_candidates_once() {
                 assert_eq!(count, cap, "{name}: {request}");
                 assert_eq!(pks(&found), want[..top_k], "{name}: {request}");
             }
+        }
+        // Tied, by code and exactly, more than are reranked: those of the lowest DocKeys are, and
+        // come first, whatever their Shards (INVARIANTS.md V4).
+        let tied = json!({ "field": "embedding", "values": TIED });
+        for name in ["one", "many"] {
+            let of = |found: &Value| -> Vec<(u64, u64)> {
+                let hits = found["hits"].as_array().unwrap().iter();
+                hits.map(|h| (h["shard"].as_u64().unwrap(), h["seq"].as_u64().unwrap()))
+                    .collect()
+            };
+            let all = json!({ "vector": tied, "top_k": DOCUMENTS - DISTINCT });
+            let (all, _) = search(name, all).await;
+            let titles = all["hits"].as_array().unwrap().iter();
+            assert!(
+                titles.clone().all(|h| h["fields"]["title"] == "tied"),
+                "{all}"
+            );
+            let mut lowest = of(&all);
+            lowest.sort_unstable();
+            let (found, count) = search(name, json!({ "vector": tied, "top_k": top_k })).await;
+            assert_eq!(count, cap, "{name}: tied");
+            assert_eq!(of(&found), lowest[..top_k], "{name}: tied");
         }
         // A hybrid search's vector clause is reranked once too, and fused with the text.
         let text = json!({ "query": "disk" });
