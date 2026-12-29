@@ -4609,6 +4609,92 @@ mod tests {
         stop(a);
     }
 
+    /// thoth-ng-5eyq.26.10: a job that a Shard reset onto a Node took, its command committed and not
+    /// consumed there, and that the other Shard ended: the list reads it pending, as its state does,
+    /// not completed as one lost at the reset; and one from before the reset, which the Shard does
+    /// not know, completed still. Once consumed, both completed.
+    #[test]
+    fn the_list_reads_a_job_pending_that_a_reset_shard_holds_and_has_yet_to_consume() {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (rt, [a, b, third], _) = three_holding_notes(&dirs, &network, 3);
+        let api = routers(&a).0;
+        let notes = "/v1/tenants/default/collections/notes";
+        let dropped = call(&api, Some(MANAGEMENT), ("DELETE", notes), Value::Null);
+        assert_eq!(rt.block_on(dropped).0, StatusCode::ACCEPTED);
+        eventually("dropped", || a.catalog().collections.is_empty());
+        // One Shard on A and one on B, none on the third Node.
+        let decl = json!({ "name": "two", "shards": 2, "fields": { "title": { "text": {} } } });
+        create_on(&rt, &a, decl);
+        let c = a.catalog().collection(1, "two").unwrap().clone();
+        let (idb, id) = (b.node_id(), third.node_id());
+        assert!(c.shards.iter().all(|s| !s.placement.contains(&id)));
+        let lost = (c.shards.iter().find(|s| s.placement.contains(&idb))).unwrap();
+        let jobs = "/v1/tenants/default/collections/two/delete-jobs";
+        let submit = |op_id: &str| {
+            let all = json!({ "filter": { "all": true } });
+            let asked = call_as(&api, Some(DOCUMENT), Some(op_id), ("POST", jobs), all);
+            let (status, _, job) = rt.block_on(asked);
+            assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+            job["job_id"].as_str().unwrap().to_owned()
+        };
+        let read = |path: &str| {
+            let (status, read) =
+                rt.block_on(call(&api, Some(DOCUMENT), ("GET", path), Value::Null));
+            assert_eq!(status, StatusCode::OK, "{read}");
+            read
+        };
+        // A job's state, alone and from the list, null where it is not listed yet.
+        let states = |id: &str| {
+            let list = read(jobs);
+            let mut listed = list["jobs"].as_array().unwrap().iter();
+            let listed = listed.find(|j| j["job_id"] == id).cloned();
+            let one = read(&format!("{jobs}/{id}"));
+            [one, listed.unwrap_or_default()].map(|job| job["state"].clone())
+        };
+        let both = |state: &str| [json!(state), json!(state)];
+        let before = submit("before");
+        eventually("the first job ends", || {
+            states(&before) == both("completed")
+        });
+
+        // The third Node runs no visibility worker as the Shard is reset onto it.
+        stop(third);
+        let mut quiet = config(dirs[2].path());
+        quiet.engine.visibility.interval = Duration::ZERO;
+        let third = Coordinator::open_on(Arc::new(RealFs), &quiet, Arc::clone(&network)).unwrap();
+        let address = a.catalog().nodes[&idb].addr.cluster.clone().unwrap();
+        stop(b);
+        network.stop(&address);
+        eventually("A counts B down alone", || {
+            a.catalog.down().is_some_and(|d| d == BTreeSet::from([idb]))
+        });
+        let at = (c.id, lost.shard_id);
+        let (status, answer) = reset(&rt, &a, Some(MANAGEMENT), at, (id, true));
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let after = submit("after");
+        let here = (c.shards.iter().position(|s| s.shard_id != lost.shard_id)).unwrap();
+        let ended = u64::from_str_radix(&after, 16).unwrap();
+        eventually("it ends on the other Shard", || {
+            let shard = a.service.shard(c.identity(here)).unwrap();
+            let state = shard_ops::delete_job_state(&shard, ended).unwrap();
+            state.is_some_and(|s| s.state == thoth_engine::manifest::DeleteJobState::Completed)
+        });
+        assert_eq!(states(&after), both("pending"));
+        assert_eq!(states(&before), both("completed"));
+        stop(third);
+        let third = open(dirs[2].path(), &network);
+        eventually("consumed, it ends", || {
+            let path = format!("{jobs}/{after}");
+            let read = rt.block_on(call(&api, Some(DOCUMENT), ("GET", &path), Value::Null));
+            read.1["state"] == "completed"
+        });
+        assert_eq!(states(&after), both("completed"));
+        drop(api);
+        stop(third);
+        stop(a);
+    }
+
     /// Three Nodes, each a voter: A, which leads and looks for a lost Node's drop every half
     /// second, B and a third; and `notes` created over them, `shards` Shards, as many on each.
     fn three_holding_notes(

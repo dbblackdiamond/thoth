@@ -392,7 +392,8 @@ paths:
       description: >
         The job's state across the Collection's Shards: aborted if any Shard aborted it, or may
         have lost it as an operator recovered the Shard, where the same job sent again does not
-        run: submit a new one; completed when every Shard completed it, otherwise pending. Not
+        run: submit a new one. A job every Shard had completed reads so too, if the Shard was
+        reset after it and then recovered; completed when every Shard completed it, otherwise pending. Not
         found if no Shard knows it.
       responses:
         '200':

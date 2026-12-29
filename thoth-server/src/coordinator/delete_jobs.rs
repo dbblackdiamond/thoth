@@ -11,6 +11,7 @@ use super::{client_op_id, lock, ApiError, Coordinator};
 use crate::catalog::{Catalog, Collection, ShardRange, StartedFrom};
 use crate::filter::FilterIn;
 use crate::shard_service::ShardRequest;
+use futures_util::future::try_join_all;
 use humantime_serde::re::humantime::format_rfc3339_seconds;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -276,20 +277,35 @@ impl Coordinator {
     ) -> Result<Vec<Option<DeleteJobStatus>>, ApiError> {
         let mut shards = vec![None; c.shards.len()];
         for at in read_order(&c.shards) {
-            let request = |shard, primary_term| ShardRequest::DeleteJobState {
-                shard,
-                primary_term,
-                job_id,
-            };
-            let answer = self.on_primary(catalog, c, at, start, request).await?;
-            shards[at] = answer.delete_job_state()?;
+            shards[at] = self.job_state(catalog, (c, at), job_id, start).await?;
         }
         Ok(shards)
     }
 
+    /// Shard `at` of `c`'s state of job `job_id`, `None` if it does not know it, for a request
+    /// begun at `start`.
+    async fn job_state(
+        &self,
+        catalog: &Catalog,
+        (c, at): (&Collection, usize),
+        job_id: u64,
+        start: Instant,
+    ) -> Result<Option<DeleteJobStatus>, ApiError> {
+        let request = |shard, primary_term| ShardRequest::DeleteJobState {
+            shard,
+            primary_term,
+            job_id,
+        };
+        let answer = self.on_primary(catalog, c, at, start, request).await?;
+        answer.delete_job_state()
+    }
+
     /// The pending Delete jobs, each with its filter, then the most recently finished, the most
     /// recent first. Read from the manifests only: a job whose command no visibility worker
-    /// has consumed is not listed yet.
+    /// has consumed is not listed yet. One that some have, and that a reset Shard of one copy does
+    /// not list, is asked of that Shard by its id: it may hold the command unconsumed, the job then
+    /// pending, without its filter, rather than lost at the reset ([`lost_at_reset`]). A replicated
+    /// Shard lists every job whose command it applied (`groups::jobs_read`).
     pub async fn delete_jobs(
         &self,
         (tenant, collection): (&str, &str),
@@ -332,7 +348,7 @@ impl Coordinator {
         for (id, shards, predicate) in jobs {
             let status = combine(&shards, &resets).expect("a listed job is known");
             if status.state != DeleteJobState::Pending {
-                finished.push((id, status));
+                finished.push((id, shards, status));
                 continue;
             }
             let decode = |p: Vec<u8>| {
@@ -343,9 +359,21 @@ impl Coordinator {
             listed.push(view(id, status, predicate.map(decode).transpose()?));
         }
         // One aborted that no Shard ended yet, which others run still, comes first.
-        finished.sort_by_key(|(_, s)| Reverse(s.finished_at_ms.unwrap_or(u64::MAX)));
-        let finished = finished.into_iter().take(LISTED_FINISHED);
-        listed.extend(finished.map(|(id, s)| view(id, s, None)));
+        finished.sort_by_key(|(.., s)| Reverse(s.finished_at_ms.unwrap_or(u64::MAX)));
+        finished.truncate(LISTED_FINISHED);
+        let (catalog, resets) = (&catalog, &resets);
+        let asked = finished.into_iter().map(|(id, mut shards, _)| async move {
+            for at in (0..shards.len()).filter(|&at| !c.shards[at].replicated()) {
+                if lost_at_reset(&shards, resets, at) {
+                    shards[at] = self.job_state(catalog, (c, at), id, start).await?;
+                }
+            }
+            let status = combine(&shards, resets).expect("a listed job is known");
+            Ok::<_, ApiError>((status.state, view(id, status, None)))
+        });
+        let (pending, finished): (Vec<_>, Vec<_>) = (try_join_all(asked).await?.into_iter())
+            .partition(|(state, _)| *state == DeleteJobState::Pending);
+        listed.extend(pending.into_iter().chain(finished).map(|(_, job)| job));
         Ok(listed)
     }
 }

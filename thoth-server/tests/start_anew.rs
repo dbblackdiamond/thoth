@@ -2014,3 +2014,82 @@ fn a_job_a_recovered_shard_does_not_know_is_aborted_and_sent_again_deletes_nothi
         stop(&network, node);
     }
 }
+
+/// A Shard reset, then recovered from a survivor, took a new Delete job, its command committed and
+/// its visibility worker held on its disk before it consumed it, while the other Shard ran the job.
+/// Neither the job's state nor the list ever reads it aborted, as one lost at the recovery: a
+/// replicated Shard answers either only once every job record it applied is consumed, and refuses
+/// them until then.
+#[test]
+fn a_recovered_shard_lists_no_job_as_lost_whose_command_it_has_yet_to_consume() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // Held as the first Shard's next manifest is committed, wherever it is.
+    let held: Vec<_> = (dirs.iter())
+        .map(|_| Stalled::at("shard-1/CURRENT"))
+        .collect();
+    held.iter().for_each(|fs| fs.release());
+    let nodes: Vec<Node> = (dirs.iter().zip(&held))
+        .map(|(dir, fs)| up_on(fs.clone(), dir.path(), &network))
+        .collect();
+    for node in &nodes[1..] {
+        let joined = node.coordinator.join(nodes[0].id().to_string());
+        runtime().block_on(joined).unwrap();
+    }
+    let c = create(&nodes, (2, 3, 3));
+    let node = nodes[1].id();
+    start_anew(&nodes[0], &c, StartedFrom::Nothing { node }).unwrap();
+    restored(&nodes, &c, (3, 0), 1);
+    for i in 0..10 {
+        write(&nodes[0], i);
+    }
+    until(Duration::from_secs(60), "the recovery", || {
+        let read = nodes[0].coordinator.catalog();
+        let read = read.collection(1, "kept").unwrap().version;
+        let from = StartedFrom::Survivor { node };
+        let asked = nodes[0]
+            .coordinator
+            .start_group_anew((c.id, 1), read, 2, from);
+        runtime().block_on(asked).is_ok()
+    });
+    restored(&nodes, &c, (3, 0), 2);
+    let s = nodes[0].shard();
+    assert!(s.reset.is_some(), "{s:?}");
+    assert_eq!(s.started_from, Some(StartedFrom::Survivor { node }));
+
+    held.iter().for_each(|fs| fs.arm());
+    let job = submit_job(&nodes[0], "new", (2000, 2010));
+    let number = u64::from_str_radix(&job, 16).unwrap();
+    until(
+        Duration::from_secs(60),
+        "it ends on the other Shard",
+        || {
+            nodes.iter().any(|n| {
+                let shard = running(n, c.identity(1)).unwrap().shard().unwrap();
+                let state = shard.pin().manifest().visibility.delete_job(number);
+                state.is_some_and(|s| s.state == DeleteJobState::Completed)
+            })
+        },
+    );
+    let list = format!("{COLLECTIONS}/kept/delete-jobs");
+    let p = led(&nodes, c.identity(0));
+    let shard = running(&nodes[p], c.identity(0)).unwrap().shard().unwrap();
+    assert_eq!(shard.pin().manifest().visibility.delete_job(number), None);
+    assert!(thoth_engine::visibility::delete_job_submitted(&shard, number).unwrap());
+    drop(shard);
+    for path in [list.clone(), format!("{list}/{job}")] {
+        let read = call(&nodes[0].api, "GET", &path, "");
+        let (status, answer) = runtime().block_on(read);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    }
+    held.iter().for_each(|fs| fs.release());
+    until(Duration::from_secs(60), "the job ended", || {
+        let states = job_states(&nodes[0], &job);
+        let aborted = states.iter().flatten().any(|s| s == "aborted");
+        assert!(!aborted, "{states:?}");
+        states.iter().all(|s| s.as_deref() == Some("completed"))
+    });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
