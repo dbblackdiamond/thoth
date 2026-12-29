@@ -298,7 +298,15 @@ fn recover(node: &Node, c: &Collection, lost: &[Uuid], confirm: bool) -> (Status
 /// Why that recovery is refused, confirmed or not.
 fn unrecovered(node: &Node, c: &Collection, lost: &[Uuid]) -> String {
     let refused = |confirm| {
-        let (status, answer) = recover(node, c, lost, confirm);
+        let (mut status, mut answer) = recover(node, c, lost, confirm);
+        // Again while an election leaves no Leader to say which Nodes are down.
+        until(Duration::from_secs(60), "a Leader", || {
+            let said = answer["error"]["message"] != json!("no Leader answers");
+            if !said {
+                (status, answer) = recover(node, c, lost, confirm);
+            }
+            said
+        });
         let told = (status, answer["error"]["code"].as_str());
         assert_eq!(
             told,
