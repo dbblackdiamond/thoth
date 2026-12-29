@@ -64,7 +64,7 @@ openraft::declare_raft_types!(
 pub type Raft = openraft::Raft<Types, StateMachine>;
 /// A Node's id, its UUIDv7 as a number (`Uuid::as_u128`).
 pub type NodeId = u128;
-type LogId = LogIdOf<Types>;
+pub(crate) type LogId = LogIdOf<Types>;
 type Vote = VoteOf<Types>;
 type Entry = EntryOf<Types>;
 
@@ -605,9 +605,17 @@ fn past(mut applied: Applied, log: &Log) -> Applied {
     applied
 }
 
-/// The recovery count and the Catalog version of `held` ([`held`]). Of two Nodes, the one whose
-/// is the higher holds the later Catalog: of a later recovery, or of the same at a higher
-/// version (clustering design section 13.1).
+/// Where the last entry a Node holds, `last`, stands among those of the cluster's Nodes: of a
+/// later recovery first, as each starts its terms above the one before; then, within one recovery,
+/// as openraft orders two logs: of the later Leader, by its term, then by its Node id, as one term
+/// may have two; then at the higher index. The higher holds every entry committed that the other
+/// holds (clustering design section 13.1). A version does not tell: a Leader cut off counts up
+/// changes no majority took, past those it lacks (thoth-ng-5eyq.97).
+pub(crate) fn order(last: LogId) -> (u64, LogId) {
+    (recoveries(last.leader_id.term), last)
+}
+
+/// The recovery count and the Catalog version of `held` ([`held`]).
 pub(crate) fn lineage(held: &Applied) -> (u64, u64) {
     let term = held.last.map_or(0, |l| l.leader_id.term);
     (recoveries(term), held.catalog.version)
@@ -699,6 +707,10 @@ pub struct Promised {
     /// does not report it.
     #[serde(default)]
     pub held: (u64, u64),
+    /// The last entry it holds, by which the recovering Node tells the later Catalog ([`order`]).
+    /// None from a Node of a release before 0.0.4, told by `held`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<LogId>,
 }
 
 /// How long a Node holds a recovery's ask for its promise while openraft refuses the vote for
@@ -754,14 +766,19 @@ async fn promise(
     let me = raft.metrics().borrow_watched().id;
     let holds = || {
         let applied = lock(applied).clone();
-        lineage(&past(applied, &lock(&log.log)))
+        past(applied, &lock(&log.log))
     };
-    let refused = |why: String| Promised {
-        node: me,
-        vote: raft.metrics().borrow_watched().vote,
-        refused: Some(why),
-        held: holds(),
+    let answer = |vote: Vote, refused: Option<String>| {
+        let holds = holds();
+        Promised {
+            node: me,
+            vote,
+            refused,
+            held: lineage(&holds),
+            last: holds.last,
+        }
     };
+    let refused = |why: String| answer(raft.metrics().borrow_watched().vote, Some(why));
     if to != me {
         let (me, to) = (Uuid::from_u128(me), Uuid::from_u128(to));
         return refused(format!("this is Node {me}, not Node {to}"));
@@ -803,12 +820,7 @@ async fn promise(
             Err(e) => return stopped(&e),
         };
         if !keep {
-            return Promised {
-                node: me,
-                vote: held,
-                refused: None,
-                held: holds(),
-            };
+            return answer(held, None);
         }
         let held_id = held.leader_id;
         if held_id.term >= asked.term && held_id != asked {
@@ -824,12 +836,7 @@ async fn promise(
             Err(e) => return stopped(&e),
         };
         if voted.vote_granted {
-            return Promised {
-                node: me,
-                vote: voted.vote,
-                refused: None,
-                held: holds(),
-            };
+            return answer(voted.vote, None);
         }
         if tokio::time::Instant::now() >= deadline {
             return refused(format!(
@@ -2047,6 +2054,24 @@ mod tests {
             applied.apply(Entry { log_id, payload }).unwrap();
         }
         applied
+    }
+
+    /// thoth-ng-5eyq.97: of two last entries, the one a majority may have taken past the other's
+    /// is after it, whatever their indexes: of a later recovery, of a later term, or of one term's
+    /// later Leader, which the Leaders of one term are told apart by.
+    #[test]
+    fn the_last_entries_of_two_nodes_are_ordered_by_recovery_then_leader_then_index() {
+        let at = |term, node, index| LogId::new(Vote::new_committed(term, node).leader_id, index);
+        let first = 1 << RECOVERY_SHIFT;
+        let ordered = [
+            at(3, 2, 200),
+            at(4, 1, 190),
+            at(4, 1, 191),
+            at(4, 2, 12),
+            at(first, 1, first),
+            at(first + 1, 1, first + 1),
+        ];
+        assert!(ordered.windows(2).all(|w| order(w[0]) < order(w[1])));
     }
 
     #[test]

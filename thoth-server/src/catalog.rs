@@ -569,11 +569,15 @@ pub enum Change {
     /// started the group from nothing with, under Shard incarnation `shard_incarnation`, every
     /// write acknowledged since included, though the Catalog lists the start as still to come: a
     /// recovery took the Catalog back to before the Node's report that it held nothing
-    /// ([`Change::ReplacementEmpty`]), as one made on a former Leader cut off before that report,
-    /// which holds as many changes no majority took (`recover.rs` compares versions alone). The Node joins the Placement with that state,
-    /// nothing removed: reported empty instead, it would remove the only copy. Refused below
-    /// [`Level::REPLICATION`], and unless the Shard awaits that very start there
-    /// ([`ShardRange::starts_empty`]).
+    /// ([`Change::ReplacementEmpty`]). The Node joins the Placement with that state, nothing
+    /// removed: reported empty instead, it would remove the only copy.
+    ///
+    /// No sequence known reaches it any more: the Node holds that report, so a recovery on a Node
+    /// without it is refused ([`crate::raft::order`], thoth-ng-5eyq.97), or names it lost, and it
+    /// leaves the cluster. Only an answer without its last entry, compared by version, lets one
+    /// by, and every release that runs a Replication group reports it. Kept because what it stands
+    /// before is the removal of an only copy. Refused below [`Level::REPLICATION`], and unless the
+    /// Shard awaits that very start there ([`ShardRange::starts_empty`]).
     GroupStarted {
         id: Uuid,
         shard: u32,

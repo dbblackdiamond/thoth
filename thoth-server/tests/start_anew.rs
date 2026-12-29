@@ -1003,7 +1003,7 @@ fn a_node_restarted_with_no_leader_reached_starts_on_the_catalog_it_applied() {
 #[test]
 fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_before_its_move() {
     let (network, dirs, mut nodes, c, [from, to]) = moved(real(3), 4, |_| ());
-    // A Collection their snapshots do not list, and on the destination the file of a Codebook of it.
+    // A Collection their snapshots do not list, and on the destination a Codebook file of it.
     let later = json!({ "name": "later", "shards": 4, "fields": { "title": { "text": {} } } });
     let later = later.to_string();
     answered(&[StatusCode::CREATED], || {
@@ -1563,10 +1563,28 @@ fn a_node_restarted_on_a_catalog_that_awaits_the_start_it_made_keeps_what_it_wro
     }
 }
 
+/// `answer`, a promise's without the last entry its Node holds, any other as it is.
+fn without_last_entry(answer: Vec<u8>) -> Vec<u8> {
+    let Ok(Cbor::Map(mut read)) = ciborium::from_reader(&answer[..]) else {
+        return answer;
+    };
+    let Some((_, Cbor::Map(promised))) = read.first_mut() else {
+        return answer;
+    };
+    if !promised.iter().any(|(k, _)| k.as_text() == Some("refused")) {
+        return answer;
+    }
+    promised.retain(|(k, _)| k.as_text() != Some("last"));
+    let mut out = Vec::new();
+    ciborium::into_writer(&Cbor::Map(read), &mut out).unwrap();
+    out
+}
+
 /// The Catalog taken back for good to before a Node's report that it held nothing, its group
 /// started since and writes acknowledged: recovered on a former Leader cut off before it, whose
-/// changes no majority took are as many as those it lacks, so that the recovery's check of
-/// versions passes. The Node keeps its state and is placed with it: every write is read back, and
+/// changes no majority took are as many as those it lacks. Refused, naming that Node, which holds
+/// the later entry (thoth-ng-5eyq.97); its answers without that entry, compared by version, let it
+/// by. The Node keeps its state and is placed with it: every write is read back, and
 /// the group is given its other Replicas.
 #[test]
 fn a_node_whose_start_the_recovered_catalog_awaits_again_is_placed_with_what_it_holds() {
@@ -1590,6 +1608,22 @@ fn a_node_whose_start_the_recovered_catalog_awaits_again_is_placed_with_what_it_
         stop(&network, node);
     }
     network.heal();
+    let refused = |confirm| {
+        let recovered = nodes[0].coordinator.recover(lost.clone(), confirm);
+        let refused = runtime().block_on(recovered).unwrap_err();
+        refused.to_string()
+    };
+    let later = format!("Node {x} holds a later Catalog");
+    until(Duration::from_secs(120), "refused", || {
+        refused(false).contains(&later)
+    });
+    assert!(refused(true).contains(&later));
+    network.wrap(&x.to_string(), |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let answered = handler(request);
+            Box::pin(async move { without_last_entry(answered.await) })
+        })
+    });
     let mut told = String::new();
     until(Duration::from_secs(120), "the recovery", || {
         let recovered = runtime().block_on(nodes[0].coordinator.recover(lost.clone(), true));
@@ -2545,6 +2579,113 @@ fn a_recovered_shard_lists_no_job_as_lost_whose_command_it_has_yet_to_consume() 
         let aborted = states.iter().flatten().any(|s| s == "aborted");
         assert!(!aborted, "{states:?}");
         states.iter().all(|s| s.as_deref() == Some("completed"))
+    });
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// Two groups of one Shard under one Shard incarnation, as a recovery of the Catalog past a start
+/// anew leaves them: started anew from one Node while another, `w`, was cut off, the first gave
+/// `w` a Replica; the others lost for good, `w` was recovered on, on its Catalog of before, and the
+/// Shard from what it holds, which takes that very number. Two of the lost Nodes return on their
+/// data, a majority of the first group, and lead it: `w`, whose Catalog records them as gone and
+/// names neither a Data Replica of the Shard, takes none of its messages, and keeps every write it
+/// acknowledged. One of them emptied joins as a new Node, which `w` hears as any other: it is given
+/// a Data Replica (thoth-ng-5eyq.97).
+///
+/// Fails without the refusal: `w`'s Replica follows the group returned, and every get through `w` is
+/// answered 503.
+#[test]
+fn a_node_takes_no_message_of_lost_nodes_whose_group_holds_the_shard_incarnation_of_its_own() {
+    let (network, dirs, mut nodes, c) = kept_on(4, 3, 4);
+    let identity = c.identity(0);
+    let shard = &nodes[0].shard();
+    let w = *shard.search_only_replicas.first_key_value().unwrap().0;
+    let mut others = shard.data_replicas.iter().copied();
+    let lost @ [x, a, b] = [(); 3].map(|()| others.next().unwrap());
+    let gone = lost.map(|id| {
+        network.partition(&w.to_string(), &id.to_string());
+        let k = nodes.iter().position(|n| n.id() == id).unwrap();
+        dirs[k].path()
+    });
+    // The first group: started anew from `x`, given `a` and `b` again, then `w` as a Search-only
+    // Replica, and, `a` drained, in its place.
+    let started = of(&nodes, x).coordinator.start_group_anew(
+        (c.id, 1),
+        c.version,
+        1,
+        StartedFrom::Survivor { node: x },
+    );
+    runtime().block_on(started).unwrap();
+    let placed = || of(&nodes, x).shard();
+    until(Duration::from_secs(120), "its Replicas placed", || {
+        let s = placed();
+        s.data_replicas == BTreeSet::from([x, a, b])
+            && s.replacements.is_empty()
+            && s.search_only_replicas.contains_key(&w)
+    });
+    let drained = of(&nodes, x).coordinator.drain(a, true);
+    runtime().block_on(drained).unwrap();
+    until(
+        Duration::from_secs(120),
+        "its group gives `w` a Replica",
+        || {
+            let replica = running(of(&nodes, x), identity).unwrap();
+            let m = replica.raft().metrics().borrow_watched().clone();
+            let held = m.membership_config.membership();
+            held.get_node(&w.as_u128()).is_some() && placed().replacements.get(&a) == Some(&w)
+        },
+    );
+    assert_eq!(of(&nodes, w).shard().shard_incarnation, 0);
+    // Lost for good, but for `w`.
+    for id in lost {
+        let node = take(&mut nodes, id);
+        stop(&network, node);
+    }
+    network.heal();
+    let left = &nodes[0];
+    until(Duration::from_secs(120), "the Catalog's recovery", || {
+        let recovered = left.coordinator.recover(BTreeSet::from(lost), true);
+        runtime().block_on(recovered).is_ok_and(|r| r.made)
+    });
+    until(Duration::from_secs(120), "the Shard's recovery", || {
+        recover(left, &c, &lost, true).0 == StatusCode::OK
+    });
+    until(Duration::from_secs(60), "its group started", || {
+        running(left, identity).is_some_and(|r| r.shard_incarnation() == 1)
+    });
+    for i in 70..76 {
+        write(left, i);
+    }
+    // The first group again, under the same number, of `x` and `b`.
+    let back = std::thread::scope(|s| {
+        let started = [gone[0], gone[2]].map(|d| s.spawn(|| up(d, &network)));
+        Vec::from(started.map(|n| n.join().unwrap()))
+    });
+    let leads = led(&back, identity);
+    let replica = running(&back[leads], identity).unwrap();
+    assert_eq!(replica.shard_incarnation(), 1);
+    drop(replica);
+    // Long enough for its Primary Replica to send to `w` many times.
+    std::thread::sleep(Duration::from_secs(5));
+    let held = || (0..10).chain(70..76);
+    assert!(held().all(|i| found(left, i)));
+    assert_eq!(led(&nodes, identity), 0);
+    for node in back {
+        stop(&network, node);
+    }
+    // One joined again, as any new Node.
+    std::fs::remove_dir_all(gone[0]).unwrap();
+    std::fs::create_dir(gone[0]).unwrap();
+    let again = up(gone[0], &network);
+    runtime()
+        .block_on(again.coordinator.join(w.to_string()))
+        .unwrap();
+    assert_ne!(again.id(), x);
+    nodes.push(again);
+    until(Duration::from_secs(120), "it holds a Data Replica", || {
+        nodes[0].shard().data_replicas.contains(&nodes[1].id()) && alike(&nodes, &c, 2, held())
     });
     for node in nodes {
         stop(&network, node);

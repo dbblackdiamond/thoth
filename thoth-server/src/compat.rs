@@ -107,13 +107,14 @@ const FIXTURES_0_0_4: &str = "tests/fixtures/v0.0.4";
 /// selection record), `wal/*` (a Replication WAL segment) and `shard-snapshot` (a Shard
 /// snapshot's transfer), which thoth-replication's `0_0_4` tests read beside the values they
 /// hold.
-const FILES_0_0_4: [&str; 11] = [
+const FILES_0_0_4: [&str; 12] = [
     "MANIFEST-000007",
     "data/raft-committed",
     "data/raft-log",
     "data/raft-snapshot",
     "group-answers.cbor",
     "group-messages.cbor",
+    "promised.cbor",
     "replicas/shard-1",
     "shard-requests.cbor",
     "shard-responses.cbor",
@@ -1435,6 +1436,7 @@ fn raft_answers() -> RaftAnswers {
             vote: VoteOf::<Types>::new_committed(1 << 40, id(1)),
             refused: Some("it holds a vote at term 4".into()),
             held: (1, 40),
+            last: None,
         }),
     }
 }
@@ -2109,6 +2111,20 @@ fn a_0_0_4_data_directory_s_cluster_files_still_read() {
 fn the_0_0_4_replication_group_messages_and_their_answers_still_decode() {
     message_0_0_4("group-messages.cbor", &group_messages());
     message_0_0_4("group-answers.cbor", &group_answers());
+}
+
+/// The answer to a recovery's ask for a promise, with the last entry its Node holds, as 0.0.4
+/// sends it.
+#[test]
+fn a_0_0_4_promise_still_decodes() {
+    let promised = Promised {
+        node: id(2),
+        vote: VoteOf::<Types>::new_committed(1 << 40, id(1)),
+        refused: None,
+        held: (0, 40),
+        last: Some(log_id(4, 60)),
+    };
+    message_0_0_4("promised.cbor", &Ok::<_, String>(promised));
 }
 
 /// A search's shard ops through replicated Shards, allowed to answer stale, their answer with

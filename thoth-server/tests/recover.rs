@@ -249,6 +249,8 @@ fn two_voters_of_three_lost_for_good_the_third_is_made_the_only_voter_on_the_adm
         assert_eq!(body["recovered"], true, "{body}");
         assert_eq!(body["held"], before.version, "{body}");
         assert_eq!(body["held_recovery"], 0, "{body}");
+        let last = &body["last_entry"];
+        assert!(last["term"].as_u64() > Some(0) && last["index"].as_u64() > Some(0));
         assert_eq!(body["version"], before.version + 1, "{body}");
         assert_eq!(voters(&body), BTreeSet::from([ids[2].clone()]), "{body}");
         // The Catalog changes again.
@@ -1052,14 +1054,20 @@ fn a_survivor_behind_a_recovery_is_refused_naming_a_node_that_holds_it_and_nothi
     // C, A, B and D named lost: refused, naming E, at the dry run and at the confirm. Neither
     // C nor E writes a vote of the next recovery, and E keeps the newer Catalog.
     let lost = BTreeSet::from([ids[0], ids[1], ids[3]]);
-    let later = format!(
-        "Node {e_at} holds a later Catalog, of recovery 1 at version {}, than this Node's, of \
-         recovery 0 at version {}",
-        newer.version, before.version
-    );
+    let later = [
+        format!(
+            "Node {e_at} holds a later Catalog, of recovery 1 at version {}, its last entry at \
+             term 1099511",
+            newer.version
+        ),
+        format!(
+            ", than this Node's, of recovery 0 at version {}, its last entry at term ",
+            before.version
+        ),
+    ];
     for confirm in [false, true] {
         let why = refusal(c.make_only_voter(&lost, confirm));
-        assert!(why.contains(&later), "{why}");
+        assert!(later.iter().all(|l| why.contains(l)), "{why}");
     }
     let voted = [2, 4].map(|i| vote_recovery(dirs[i].path()));
     assert_eq!(voted, [1, 1]);
@@ -1077,6 +1085,64 @@ fn a_survivor_behind_a_recovery_is_refused_naming_a_node_that_holds_it_and_nothi
     let recovered = settled(&[c, &e], 1);
     assert_eq!(names(&recovered), ["articles", "notes", "more"]);
     assert_eq!(voting(&recovered), BTreeSet::from([ids[4]]));
+}
+
+/// thoth-ng-5eyq.97: a Leader cut off from every other Node, whose changes no majority took are
+/// more than the one the others took since, holds the higher version and not the later Catalog. The
+/// two other voters lost for good, its recovery is refused, at the dry run and at the confirm,
+/// naming the survivor that holds that change; made on that one, the former Leader follows it, and
+/// the change a majority took is kept.
+#[test]
+fn a_former_leader_ahead_by_changes_no_majority_took_is_refused_naming_a_survivor_of_a_lower_version(
+) {
+    let network = network();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut stores, ids) = cluster(&dirs, &[], &network);
+    let start = Instant::now();
+    let at = loop {
+        let heard = |at: usize| stores.iter().all(|s| s.leader() == Some(ids[at]));
+        if let Some(at) = (0..3).find(|at| heard(*at)) {
+            break at;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "no Leader");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    for other in ids.iter().filter(|id| **id != ids[at]) {
+        network.partition(&ids[at].to_string(), &other.to_string());
+    }
+    let leader = stores.remove(at);
+    std::thread::scope(|s| {
+        for i in 0..10 {
+            let (leader, change) = (&leader, change(&format!("cut-off-{i}")));
+            s.spawn(move || assert!(leader.commit(change).is_err()));
+        }
+        commit(&stores.iter().collect::<Vec<_>>(), "notes");
+    });
+    let survivor = stores.pop().unwrap();
+    until_names(&survivor, &["articles", "notes"]);
+    let lost: BTreeSet<Uuid> = (ids[..3].iter().copied())
+        .filter(|id| *id != ids[at])
+        .collect();
+    drop(stores);
+    lose(&network, &lost.iter().collect::<Vec<_>>());
+    network.heal();
+    for confirm in [false, true] {
+        let why = refusal(leader.make_only_voter(&lost, confirm));
+        let later = format!("Node {} holds a later Catalog, of recovery 0", ids[3]);
+        assert!(why.contains(&later), "{why}");
+    }
+    assert!(survivor.make_only_voter(&lost, true).unwrap().made);
+    let both = settled(&[&leader, &survivor], 1);
+    assert_eq!(names(&both), ["articles", "notes"]);
+}
+
+/// Waits until the Catalog of `store` lists the Collections `expected`.
+fn until_names(store: &CatalogStore, expected: &[&str]) {
+    let start = Instant::now();
+    while names(&store.snapshot()) != expected {
+        assert!(start.elapsed() < Duration::from_secs(60), "{expected:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

@@ -129,6 +129,25 @@ pub(crate) enum GroupMessage {
     TakesRole,
 }
 
+impl GroupMessage {
+    /// The Data Replica, by its Node's id, under whose vote a message that may move the Raft it
+    /// reaches is sent; none for one that only asks.
+    fn sender(&self) -> Option<NodeId> {
+        let vote = match self {
+            GroupMessage::Append(rpc) => &rpc.vote,
+            GroupMessage::Vote(rpc) | GroupMessage::PreVote(rpc) => &rpc.vote,
+            GroupMessage::TransferLeader(rpc) => rpc.from_leader(),
+            GroupMessage::SnapshotChunk { vote, .. } | GroupMessage::SnapshotEnd { vote, .. } => {
+                vote
+            }
+            GroupMessage::Membership | GroupMessage::Probe { .. } | GroupMessage::TakesRole => {
+                return None
+            }
+        };
+        Some(vote.leader_id.voted_for)
+    }
+}
+
 /// The answer to a chunk or the end of a Shard snapshot, inside the `Result<_, String>` every
 /// group message is answered with. The two layers say different things:
 ///
@@ -398,6 +417,11 @@ where
                 Ok(found) => found,
                 Err(why) => return answer::<()>(Err(why)),
             };
+            if let Some(from) = message.sender().filter(|from| groups.left(shard, *from)) {
+                let from = Uuid::from_u128(from);
+                let why = format!("Node {from} left the cluster and Shard {}", shard.label());
+                return answer::<()>(Err(why));
+            }
             let raft = replica.raft();
             match message {
                 GroupMessage::Append(rpc) => answer(
@@ -2268,6 +2292,25 @@ impl Groups {
                 self.node
             )),
         }
+    }
+
+    /// Whether the Catalog records that `node` left the cluster, removed or named lost by a
+    /// recovery, and names it no Data Replica of Shard `shard`. Nothing it sends under its vote is
+    /// taken: that recovery may have taken the Catalog back past a start anew of its group, whose
+    /// Shard incarnation a later start then took again, so nothing else tells its messages from
+    /// those of the group of now, whose entries they would undo (INVARIANTS.md RS12,
+    /// thoth-ng-5eyq.97). One the Catalog still names is of the group until replaced, and may hold
+    /// what the others lack; one it does not know, this Node may be behind.
+    fn left(&self, shard: ShardIdentity, node: NodeId) -> bool {
+        let Some(catalog) = self.catalog.upgrade().map(|c| c.snapshot()) else {
+            return false;
+        };
+        let (node, located) = (
+            Uuid::from_u128(node),
+            crate::coordinator::locate(&catalog, shard),
+        );
+        catalog.removed.contains(&node)
+            && !located.is_some_and(|(c, at)| c.shards[at].data_replicas.contains(&node))
     }
 
     /// What a chunk or the end of Shard snapshot transfer `transfer` to `replica`, this Node's

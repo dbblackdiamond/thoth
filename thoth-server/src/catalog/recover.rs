@@ -29,9 +29,12 @@
 //! Two calls at once each stop their group before they ask, so each refuses the other.
 //!
 //! A recovery never draws a Node back to an older Catalog (INVARIANTS RG1): each answer reports
-//! the recovery count and the Catalog version of what the Node holds (`raft::lineage`), and the
-//! call is refused when one is above this Node's, as from a Node that follows a recovery made
-//! since that this survivor has not caught up with, the Node that made it named lost.
+//! the last entry the Node holds, and the call is refused when one is after this Node's
+//! (`raft::order`), as from a Node that follows a recovery made since that this survivor has not
+//! caught up with, the Node that made it named lost; or from one that holds changes a majority
+//! took while this survivor, cut off, led and counted up versions of its own. A Node of a release
+//! before 0.0.4 reports its recovery count and its Catalog version alone (`raft::lineage`), and
+//! those are compared.
 //!
 //! Its steps, and what a cut at each leaves ([`CatalogStore::make_only_voter`]):
 //!
@@ -57,10 +60,11 @@ use std::collections::BTreeMap;
 pub struct Recovery {
     /// The Catalog version this Node holds: its own, with every change its log holds applied.
     pub held: u64,
-    /// The count of the cluster's recoveries that Catalog follows: 0 before the first. Of two
-    /// survivors, the one with the higher `(held_recovery, held)` holds the later Catalog
-    /// ([`raft::lineage`]).
+    /// The count of the cluster's recoveries that Catalog follows: 0 before the first.
     pub held_recovery: u64,
+    /// The last entry this Node holds. Of two survivors, the one whose own is after the other's
+    /// holds the later Catalog ([`raft::order`]).
+    pub last_entry: raft::LogId,
     /// The Catalog the recovery makes: this Node the only voter, the lost Nodes gone.
     pub catalog: Arc<Catalog>,
     /// Whether it is made, rather than only reported.
@@ -178,8 +182,8 @@ impl CatalogStore {
     /// their votes hold. Refused, naming each, unless every Node not in `lost` promises, and no
     /// Node of `lost` runs: a connection made to its address, whatever comes of it but another
     /// Node answering there, is that Node running. Refused too, naming each, when a Node that
-    /// answers holds a later Catalog than this Node's, `report`'s ([`raft::lineage`]): it would
-    /// be drawn back, as one that follows a recovery this Node has not caught up with.
+    /// answers holds a later Catalog than this Node's, `report`'s ([`raft::order`]): it would be
+    /// drawn back, as one that follows a recovery this Node has not caught up with.
     fn promises(
         &self,
         nodes: &BTreeMap<NodeId, NodeAddr>,
@@ -232,12 +236,23 @@ impl CatalogStore {
                     if let Some(r) = p.refused {
                         why.push(format!("Node {named} refuses: {r}"));
                     }
-                    if p.held > held {
+                    // By versions alone with a Node of a release before 0.0.4.
+                    let later = match p.last {
+                        Some(theirs) => raft::order(theirs) > raft::order(report.last_entry),
+                        None => p.held > held,
+                    };
+                    if later {
                         let ((r, v), (mine, at)) = (p.held, held);
+                        let entry = |l: raft::LogId| {
+                            let (term, index) = (l.leader_id.term, l.index());
+                            format!(", its last entry at term {term}, index {index}")
+                        };
+                        let theirs = p.last.map(entry).unwrap_or_default();
+                        let ours = entry(report.last_entry);
                         why.push(format!(
-                            "Node {named} holds a later Catalog, of recovery {r} at version {v}, \
-                             than this Node's, of recovery {mine} at version {at}: recover on the \
-                             survivor that holds the latest"
+                            "Node {named} holds a later Catalog, of recovery {r} at version \
+                             {v}{theirs}, than this Node's, of recovery {mine} at version \
+                             {at}{ours}: recover on the survivor that holds the latest"
                         ));
                     }
                 }
@@ -267,9 +282,9 @@ fn recovery(
 ) -> Result<(Recovery, Applied, BTreeMap<NodeId, NodeAddr>), CatalogError> {
     let (held, term) = raft::held(fs, dir)?;
     let membership = held.membership.membership();
-    if membership.get_node(&id).is_none() {
-        return Err(refused("this Node is not a member of a cluster"));
-    }
+    // A member holds its membership's entry at least.
+    let last = held.last.filter(|_| membership.get_node(&id).is_some());
+    let last_entry = last.ok_or_else(|| refused("this Node is not a member of a cluster"))?;
     if let Some(n) = (lost.iter()).find(|n| **n == id || membership.get_node(n).is_none()) {
         let n = Uuid::from_u128(*n);
         return Err(refused(format!(
@@ -292,6 +307,7 @@ fn recovery(
     let report = Recovery {
         held,
         held_recovery,
+        last_entry,
         catalog: Arc::clone(&recovered.catalog),
         made: false,
         unavailable: unavailable(&recovered.catalog),

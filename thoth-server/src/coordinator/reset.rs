@@ -492,10 +492,10 @@ pub(super) fn named(s: &ShardRange) -> BTreeSet<Uuid> {
 }
 
 /// The Shard incarnation the group of Shard `s` starts anew under next: above the Catalog's and
-/// every one a Node holds (`held`), as a recovery of the Catalog may have lost a start anew.
-///
-/// shortcut: after such a recovery, a Node out of reach may hold this very number, for another
-/// group; lift it with a start anew told apart by more than its number (thoth-ng-5eyq.97)
+/// every one a Node holds (`held`), as a recovery of the Catalog may have lost a start anew. After
+/// such a recovery a Node out of reach may hold this very number, for another group: the recovery
+/// named it lost, or was refused, and no Replica takes a message sent under the vote of a Node that
+/// left the cluster and the Shard (`Groups::left`).
 pub(super) fn next_incarnation(
     s: &ShardRange,
     held: &BTreeMap<Uuid, Result<Holding, String>>,
