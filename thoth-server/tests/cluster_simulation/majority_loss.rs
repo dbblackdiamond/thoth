@@ -63,6 +63,9 @@ const AHEAD: usize = 8;
 /// The operator's calls bring a Shard back within this long, whatever the trouble, or it is a
 /// violation: two Nodes counted down, a Node of the Replica kept down and back, two calls.
 const OPERATE_WITHIN: Duration = Duration::from_secs(180);
+/// The Primary Replica left goes by its lease this long after the loss, four heartbeats, and
+/// stands down after twelve.
+const LEASE: Duration = Duration::from_secs(4);
 /// A Shard that takes a write again answers a get within this long.
 const SERVED_WITHIN: Duration = Duration::from_secs(60);
 /// A recovery's answer: its Nodes' answers, a look at those lost, then its start.
@@ -687,6 +690,11 @@ impl Run {
         let mut troubled: Option<JoinHandle<()>> = None;
         let (client, mut probes) = (OWN_CLIENTS + 100 + i, 0);
         let mut named = BTreeSet::<Uuid>::new();
+        // Told that the group serves, and a write tried, the Primary Replica left would stand down
+        // before the group starts anew, and the Replica behind would know none to probe.
+        if own && r.trouble == Trouble::Behind {
+            std::thread::sleep(LEASE);
+        }
         let (began, mut last) = (Instant::now(), String::new());
         let served = loop {
             if sim.aborted() {
