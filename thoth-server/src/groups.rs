@@ -2673,8 +2673,8 @@ impl Groups {
     }
 
     /// Of replicated Shard `identity`'s Replicas `replicas`, those passed over as not reached
-    /// ([`Self::avoid`]), whatever a search reads: a round that may answer stale goes to none of
-    /// them, where it goes to those that refused as not fresh (thoth-ng-5eyq.103).
+    /// ([`Self::avoid`]), whatever a search reads: a search leaves them out as it turns to asking
+    /// stale, where it asks those that refused (thoth-ng-5eyq.103). After a pause it asks each.
     pub(crate) fn unreached(
         &self,
         identity: ShardIdentity,
@@ -2690,24 +2690,32 @@ impl Groups {
     }
 
     /// Node `from`'s Replica of replicated Shard `identity` refused a search round, or was not
-    /// reached (`unreached`): the next searches go to another for a probe interval, the soonest
-    /// it may hold a new Confirmation. Scoped to the refusal's cause: every search, `vector`
-    /// `None`, for a Replica not reached or not serving; else only the searches reading vector
-    /// field `vector`, if any, as the one refused: a Replica that holds no Codebook for that
-    /// field still answers the others.
+    /// `reached`, `None` where that is not known: the next searches go to another for a probe
+    /// interval, the soonest it may hold a new Confirmation. Scoped to the refusal's cause: every
+    /// search, `vector` `None`, for a Replica not reached or not serving; else only the searches
+    /// reading vector field `vector`, if any, as the one refused: a Replica that holds no Codebook
+    /// for that field still answers the others. One passed over as not reached stays so until its
+    /// interval ends or it answers.
     pub(crate) fn avoid(
         &self,
         identity: ShardIdentity,
         from: Uuid,
         vector: Option<u16>,
-        unreached: bool,
+        reached: Option<bool>,
     ) {
         // shortcut: one not reached is asked again a probe interval later too, so with its Node
         // powered off some searches wait 2 s on it, and one waiting for its Shard's majority does
         // for nearly all its wait, its place in the search cap held, until thoth-ng-5eyq.107
         // passes it over for longer than its call took to fail.
-        let until = Instant::now() + self.freshness.interval;
-        lock(&self.search_avoided).insert((identity, from, vector), (until, unreached));
+        let (now, mut avoided) = (Instant::now(), lock(&self.search_avoided));
+        let mark = avoided.get_mut(&(identity, from, None));
+        match (mark.filter(|(until, gone)| *gone && *until > now), reached) {
+            (Some(_), None) => return,
+            (Some((_, gone)), Some(true)) => *gone = false,
+            _ => {}
+        }
+        let until = now + self.freshness.interval;
+        avoided.insert((identity, from, vector), (until, reached == Some(false)));
     }
 
     /// Whether `replica`, this Node's Replica of a replicated Shard, hosted as `host`, may answer
@@ -5768,7 +5776,7 @@ mod tests {
             shard_id: 0,
         };
         let replicas = BTreeSet::from([n(1), n(2), n(3)]);
-        groups.avoid(identity, n(2), Some(4), false);
+        groups.avoid(identity, n(2), Some(4), Some(true));
         assert_eq!(groups.avoided(identity, &replicas, None), BTreeSet::new());
         assert_eq!(
             groups.avoided(identity, &replicas, Some(5)),
@@ -5782,10 +5790,10 @@ mod tests {
         assert_eq!(copy(None), n(2));
         assert_ne!(copy(Some(4)), n(2));
         // Not fresh, for a search reading no vector field, is told from not reached.
-        groups.avoid(identity, n(1), None, false);
-        groups.avoid(identity, n(3), None, true);
-        let gone = groups.unreached(identity, &replicas);
-        assert_eq!(gone, BTreeSet::from([n(3)]));
+        groups.avoid(identity, n(1), None, Some(true));
+        groups.avoid(identity, n(3), None, Some(false));
+        let gone = || groups.unreached(identity, &replicas);
+        assert_eq!(gone(), BTreeSet::from([n(3)]));
         lock(&groups.search_avoided).remove(&(identity, n(1), None));
         assert_eq!(
             groups.avoided(identity, &replicas, None),
@@ -5795,6 +5803,16 @@ mod tests {
             groups.avoided(identity, &replicas, Some(4)),
             BTreeSet::from([n(2), n(3)])
         );
+        // thoth-ng-5eyq.103: a call cut before it told keeps it so, to the same end; an answer,
+        // to a search reading a vector field here, ends it.
+        let mark = || lock(&groups.search_avoided)[&(identity, n(3), None)];
+        let before = mark();
+        groups.avoid(identity, n(3), None, None);
+        assert_eq!((mark(), gone()), (before, BTreeSet::from([n(3)])));
+        groups.avoid(identity, n(3), Some(4), Some(true));
+        assert_eq!(gone(), BTreeSet::new());
+        groups.avoid(identity, n(1), None, None);
+        assert_eq!(gone(), BTreeSet::new(), "nor is one cut told not reached");
     }
 
     /// A replicated Shard's op goes to the Primary Replica last named, else this Node's own
@@ -6295,7 +6313,7 @@ mod tests {
         let groups = groups_of(n(2));
         let (identity, c) = (shard_of(0), collection(Vec::new()));
         let replicas = BTreeSet::from([n(1), n(2), n(3)]);
-        groups.avoid(identity, n(1), None, false);
+        groups.avoid(identity, n(1), None, Some(true));
         let to = |stale| {
             let read = (&c, (None, &[][..]), stale);
             groups.search_copy(identity, &replicas, Some(n(1)), 0, read)

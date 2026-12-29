@@ -86,9 +86,9 @@ pub(crate) fn locate(catalog: &Catalog, identity: ShardIdentity) -> Option<(&Col
 }
 
 /// `call`, the shard op `op` that only reads, sent to the Node `client` reaches, answered by
-/// `until`, set before the request deadline: past it 503, logged with the Node, the op and how
-/// long it waited, so that a call no answer came back for is named, not left to an unexplained
-/// 504 (thoth-ng-yyyx.72). The transport fails a call sooner when no connection to the Node is
+/// `until`, set before the request deadline: past it [`ApiError::NotReached`], logged with the
+/// Node, the op and how long it waited, so that a call no answer came back for is named, not left
+/// to an unexplained 504 (thoth-ng-yyyx.72). The transport fails a call sooner when no connection to the Node is
 /// made, or its connection stops answering pings (`transport::http2`), so a call still waiting
 /// then was most likely taken by a Node that did not answer it; not surely, as for one sent
 /// close to `until` (thoth-ng-5jsm.4).
@@ -102,8 +102,13 @@ pub(super) async fn answered_by<T>(
         Ok(answer) => answer,
         Err(_) => {
             let (node, waited) = (client.node(), asked.elapsed());
-            tracing::warn!(node, op, ?waited, "a call to another Node had no answer by nine tenths of the request deadline: answered 503");
-            Err(ApiError::ShardUnavailable)
+            tracing::warn!(
+                node,
+                op,
+                ?waited,
+                "a call to another Node had no answer by nine tenths of the request deadline: answered 503"
+            );
+            Err(ApiError::NotReached)
         }
     }
 }
@@ -249,10 +254,13 @@ impl Coordinator {
         for (node, ats) in nodes {
             match node.map(|n| self.client(catalog, Some(n))).transpose() {
                 Ok(client) => route.push((client, ats)),
-                Err(e) => match self.unrouted(c, ((&copies, why), &ats), partial, e) {
-                    ApiError::ShardUnavailable if partial => missing.extend(ats),
-                    e => return Err(e),
-                },
+                Err(_) => {
+                    let gone = ApiError::NotReached;
+                    match self.unrouted(c, ((&copies, why), &ats), partial, gone) {
+                        ApiError::ShardUnavailable if partial => missing.extend(ats),
+                        e => return Err(e),
+                    }
+                }
             }
         }
         Ok((route, missing, copies))
@@ -518,7 +526,8 @@ impl Coordinator {
         | ShardRequest::PendingDeleteJobs { .. } = request
         {
             let until = start + self.server.request_deadline * 9 / 10;
-            return answered_by(until, (client, op), client.call(request)).await;
+            let answer = answered_by(until, (client, op), client.call(request)).await;
+            return answer.map_err(ApiError::or_unavailable);
         }
         let mut unanswered = Unanswered {
             node: client.node(),
@@ -986,12 +995,12 @@ mod tests {
             };
             assert_eq!(from, Some(other), "{partial}: {refused:?}");
             let recorded = lock(&why).remove(&(shard, other));
-            assert_eq!(recorded, Some(ApiError::ShardUnavailable), "{partial}");
+            assert_eq!(recorded, Some(ApiError::NotReached), "{partial}");
             let (route, missing, _) = routed(partial, &BTreeSet::from([0]), &why).unwrap();
             assert!(route.is_empty() && lock(&why).is_empty(), "{partial}");
             assert_eq!(missing, BTreeSet::from([0]), "{partial}");
         }
-        node.groups.avoid(shard, other, None, true);
+        node.groups.avoid(shard, other, None, Some(false));
         let (route, missing, copies) =
             routed(false, &BTreeSet::new(), &Refusals::default()).unwrap();
         let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();

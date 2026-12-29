@@ -2613,6 +2613,9 @@ enum Scripted {
     NotFresh,
     /// Refused as not fresh, stale too, as one that applied no entry.
     Refused,
+    /// Refused as unavailable, as one closing: its Node answers.
+    NotServing,
+    /// No answer comes back from its Node, for any Shard of the round.
     Unreached,
 }
 
@@ -2639,6 +2642,9 @@ fn script_rounds(network: &InMemoryNetwork, nodes: &[Node], script: &Script) {
                     Box::pin(async move {
                         let after = says.iter().map(|(_, after)| *after).max().unwrap();
                         tokio::time::sleep(after).await;
+                        if (says.iter()).any(|(says, _)| matches!(says, Scripted::Unreached)) {
+                            return Vec::new();
+                        }
                         let mut answer: Result<ShardResponse, ApiError> =
                             ciborium::from_reader(&answer.await[..]).unwrap();
                         if let Ok(ShardResponse::Search {
@@ -2660,9 +2666,10 @@ fn script_rounds(network: &InMemoryNetwork, nodes: &[Node], script: &Script) {
                                     Scripted::NotFresh | Scripted::Refused => {
                                         lists[at] = Err(not_fresh)
                                     }
-                                    Scripted::Unreached => {
+                                    Scripted::NotServing => {
                                         lists[at] = Err(ApiError::ShardUnavailable)
                                     }
+                                    Scripted::Unreached => unreachable!("no answer"),
                                 }
                             }
                         }
@@ -2750,12 +2757,12 @@ fn a_replica_not_fresh_a_while_ago_is_asked_fresh_again_before_any_is_asked_stal
 
 /// thoth-ng-5eyq.103: a search that paused for one Shard asks the Replicas of the others again too.
 /// Of the other Shard, `t`, the Node `d` searched through holds a Replica never fresh; the next
-/// asked is not reached, and the third answers. Shard `s`'s then refuse, stale too, until the search
-/// pauses. After it `t`'s third is not fresh any more and the one not reached is back, fresh: it
+/// asked does not serve, and the third answers. Shard `s`'s then refuse, stale too, until the search
+/// pauses. After it `t`'s third is not fresh any more and the one that did not serve does, fresh: it
 /// answers, `t` unflagged. With `t`'s refusals kept through the pause, it is not asked, and `d`'s
 /// own answers stale.
 #[test]
-fn a_replica_not_reached_before_a_pause_for_another_shard_is_asked_again_after_it() {
+fn a_replica_that_refused_before_a_pause_for_another_shard_is_asked_again_after_it() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let (nodes, c) = two_shards(&network, &dirs, 20, |_, config| {
@@ -2771,11 +2778,11 @@ fn a_replica_not_reached_before_a_pause_for_another_shard_is_asked_again_after_i
         .unwrap();
     until_some(|| (hits(&search(&nodes[d], &query()).1) == 20).then_some(()));
     let (shard, own) = (c.identity(s), ids[d]);
-    // The rounds for `s`, those that asked it stale, and `t`'s Replica not reached.
+    // The rounds for `s`, those that asked it stale, and `t`'s Replica that did not serve.
     let state = Arc::new(Mutex::new((0, 0, None::<Uuid>)));
     let seen = Arc::clone(&state);
     let script: Script = Arc::new(move |of, r, stale| {
-        let (rounds, refused_stale, gone) = &mut *seen.lock().unwrap();
+        let (rounds, refused_stale, closed) = &mut *seen.lock().unwrap();
         let paused = *refused_stale == 3;
         if of == shard {
             *rounds += 1;
@@ -2789,8 +2796,8 @@ fn a_replica_not_reached_before_a_pause_for_another_shard_is_asked_again_after_i
         }
         let says = match r == own {
             true => Scripted::NotFresh,
-            false => match (*gone.get_or_insert(r) == r, paused) {
-                (true, false) => Scripted::Unreached,
+            false => match (*closed.get_or_insert(r) == r, paused) {
+                (true, false) => Scripted::NotServing,
                 (false, true) => Scripted::NotFresh,
                 _ => Scripted::Fresh,
             },
@@ -2801,11 +2808,84 @@ fn a_replica_not_reached_before_a_pause_for_another_shard_is_asked_again_after_i
     script_rounds(&network, &nodes, &script);
     let (status, found) = search(&nodes[d], &asking(&["allow_stale"]));
     assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
-    let (_, refused_stale, gone) = *state.lock().unwrap();
+    let (_, refused_stale, closed) = *state.lock().unwrap();
     assert_eq!(refused_stale, 3, "the search paused for `s`: {found}");
     assert_eq!(found["failover"], json!([]), "{found}");
     let by = &of_shard(&found, "freshness", c.shards[1 - s].shard_id)["replica"];
-    assert_eq!(*by, json!(gone), "{found}");
+    assert_eq!(*by, json!(closed), "{found}");
+}
+
+/// thoth-ng-5eyq.103: a Node that answers is taken as reached, and refuses only the Shards it cannot
+/// serve. Of the Shards `s` and `t` Node `n` holds, its Replica of `s` is closed, for good, and its
+/// Replica of `t`, not fresh, is the last able to answer `t` stale, the Node `d` searched through
+/// holding one that applied nothing. `s` has no Replica that serves. Each search allowing stale and
+/// partial results is answered by `n`, `t` flagged, `s` left out. Before, a round naming both failed
+/// whole there, each such refusal was `t`'s too, and read as `n` not reached: `t` was left out of
+/// what the search asked stale, and it answered 503.
+#[test]
+fn a_node_that_refuses_a_shard_answers_another_stale_as_the_last_able_to() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, c) = two_shards(&network, &dirs, 20, |_, config| {
+        config.server.request_deadline = Duration::from_secs(30);
+        // `d`'s rounds on its own Replica are scripted too.
+        config.server.shard_ops_through_transport = true;
+    });
+    covered(&nodes, &c);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let (d, s) = (0..4)
+        .flat_map(|n| (0..2).map(move |s| (n, s)))
+        .find(|(n, s)| !c.shards[*s].replicas().contains(&ids[*n]))
+        .unwrap();
+    let (closed, last, own) = (c.identity(s), c.identity(1 - s), ids[d]);
+    let (of_s, of_t) = (c.shards[s].replicas(), c.shards[1 - s].replicas());
+    let both: Vec<Uuid> = of_s.intersection(&of_t).copied().collect();
+    let [n, gone] = both[..] else {
+        panic!("{both:?}");
+    };
+    let whole = until_some(|| {
+        let found = search(&nodes[d], &query()).1;
+        (hits(&found) == 20).then_some(found)
+    });
+    let in_t = pks_of(&whole, last.shard_id);
+    let holding = nodes.iter().find(|node| node.id() == n).unwrap();
+    runtime().block_on(replica_on(holding, closed).shutdown());
+    // The rounds that asked `n` for both Shards, `t` stale.
+    let asked_both = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&asked_both);
+    network.wrap(&n.to_string(), |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let asked = searched(&request);
+            let both = asked.len() == 2 && asked.contains(&(last, true));
+            counted.fetch_add(u64::from(both), Ordering::SeqCst);
+            handler(request)
+        })
+    });
+    let script: Script = Arc::new(move |of, r, _| {
+        let says = match (of == closed, r) {
+            (_, r) if r == gone => Scripted::Unreached,
+            // As its Node answers.
+            (true, r) if r == n => Scripted::Fresh,
+            (true, _) => Scripted::NotServing,
+            (false, r) if r == own => Scripted::Refused,
+            (false, _) => Scripted::NotFresh,
+        };
+        (says, Duration::ZERO)
+    });
+    script_rounds(&network, &nodes, &script);
+    let mut searches = 0;
+    until_some(|| {
+        std::thread::sleep(PROBE_INTERVAL * 2);
+        let (status, found) = search(&nodes[d], &asking(&["allow_stale", "allow_partial"]));
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let coverage = json!({ "shards_answered": 1, "shards_total": 2 });
+        assert_eq!(found["coverage"], coverage, "{found}");
+        assert_eq!(pks_of(&found, last.shard_id), in_t, "{found}");
+        let by = &of_shard(&found, "failover", last.shard_id)["replica"];
+        assert_eq!(*by, json!(n), "{found}");
+        searches += 1;
+        (searches >= 5 && asked_both.load(Ordering::SeqCst) > 0).then_some(())
+    });
 }
 
 /// thoth-ng-5eyq.103: a search allowing stale results asks a Shard's Replicas stale after a pause as

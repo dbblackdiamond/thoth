@@ -2726,7 +2726,11 @@ fn a_search_finds_a_replica_s_group_failed(through: usize) {
         let client = ShardClient::new(transport, &nodes[2].id().to_string());
         let none = (Vec::new(), Vec::new());
         let round = runtime().block_on(client.search_random(vec![(identity, 1)], vec![0], 5, none));
-        assert!(matches!(round, Err(ApiError::ShardFailed(_))), "{round:?}");
+        let ((lists, ..), _) = round.unwrap();
+        assert!(
+            matches!(lists[..], [Err(ApiError::ShardFailed(_))]),
+            "{lists:?}"
+        );
     }
     let (status, found) = search(&nodes[through], "failing", &query);
     eprintln!("the search through Node {through}: {status} {found}");

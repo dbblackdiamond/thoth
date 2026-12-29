@@ -167,6 +167,7 @@ fn status(error: &ApiError) -> (StatusCode, &'static str) {
         ApiError::IndexNotReady(_) => (StatusCode::SERVICE_UNAVAILABLE, "index_not_ready"),
         ApiError::ShardUnavailable
         | ApiError::ShardFailed(_)
+        | ApiError::NotReached
         | ApiError::Misrouted(_)
         | ApiError::NoPrimaryReplica
         | ApiError::NotPrimaryReplica { .. }

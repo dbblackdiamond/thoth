@@ -262,6 +262,10 @@ impl InMemory {
                 tokio::time::sleep(delay).await;
                 network.while_hung(&from, &to).await;
                 let answer = node(request).await;
+                // How a test's handler loses its answer: no Node answers nothing.
+                if answer.is_empty() {
+                    return Err(unanswered());
+                }
                 network.while_hung(&from, &to).await;
                 let delay = network.send(&to, &from).ok_or_else(unanswered)?;
                 tokio::time::sleep(delay).await;

@@ -309,6 +309,13 @@ pub enum ApiError {
     /// A Shard failed at run time; the cause is logged, not sent.
     #[error("a Shard is not open or has failed")]
     ShardFailed(String),
+    /// No answer came back from the Node a search's round went to: not reached, or not within the
+    /// round's bound, where a Node that answers says why it cannot, as `ShardUnavailable`
+    /// (thoth-ng-5eyq.103). Within the search alone, `ShardUnavailable` outside it
+    /// ([`Self::or_unavailable`]), and never sent between Nodes.
+    #[serde(skip)]
+    #[error("a Shard is not open or has failed")]
+    NotReached,
     /// A shard op sent to a Node that does not hold the Replica it is for at the Primary term it
     /// carries, refused there; the Node's Catalog version (clustering design section 6.1).
     #[error("this Node does not hold the Shard's Replica as the call takes it; its Catalog is at version {0}")]
@@ -393,6 +400,16 @@ pub enum ApiError {
     /// The cause is logged, not sent.
     #[error("internal error")]
     Internal(String),
+}
+
+impl ApiError {
+    /// `self`, a Node not reached taken as an unavailable Shard (clustering design 6.1).
+    pub(crate) fn or_unavailable(self) -> Self {
+        match self {
+            Self::NotReached => Self::ShardUnavailable,
+            e => e,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
