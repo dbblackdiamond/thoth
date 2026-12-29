@@ -6,11 +6,13 @@
 mod common;
 
 use openraft::async_runtime::WatchReceiver;
+use openraft::storage::{IOFlushed, RaftLogStorage, StorageHelper};
 use openraft::testing::log::{StoreBuilder, Suite};
+use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 use openraft::type_config::TypeConfigExt;
-use openraft::{Config, ServerState, SnapshotPolicy, StorageError};
+use openraft::{Config, EntryPayload, ServerState, SnapshotPolicy, StorageError};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -607,4 +609,100 @@ impl StoreBuilder<Types, LogStore, StateMachine, TempDir> for Stores {
 fn the_log_store_and_state_machine_pass_openraft_s_storage_suite() {
     // The suite sleeps between some steps: in paused time, not real time.
     paused(0, async { Suite::test_all(Stores).await.unwrap() });
+}
+
+/// thoth-ng-5eyq.101: the power cut at each operation of a follower's log over six changes, the
+/// writes of its committed position among them, which nothing syncs. Of what was not synced, the
+/// files made and renamed, or the bytes written, are lost in part, as each seed draws. openraft's
+/// own start then applies a Catalog the cluster committed: never the entry a former Leader
+/// appended that no majority took, nor a change not told committed yet; and it lacks none of those
+/// that the log's last durable write said were.
+#[test]
+fn a_power_cut_at_any_step_of_the_committed_position_starts_on_a_catalog_the_cluster_committed() {
+    const CHANGES: u64 = 6;
+    let id = |term: u64, index: u64| {
+        LogIdOf::<Types>::new(VoteOf::<Types>::new_committed(term, 1).leader_id, index)
+    };
+    let entry = |log_id, value| EntryOf::<Types> {
+        log_id,
+        payload: EntryPayload::Normal(create(value)),
+    };
+    // How many changes were told committed, and how many of them the log's last write carried so.
+    let follow = |fs: Arc<dyn Fs>, dir: &Path| -> (u64, u64) {
+        let (mut told, mut carried) = (0, 0);
+        let Ok(mut log) = LogStore::open(fs, dir) else {
+            return (0, 0);
+        };
+        // Until the cut.
+        let _ = paused(0, async {
+            for i in 0..CHANGES {
+                let term = if i < 3 { 1 } else { 2 };
+                if i == 3 {
+                    // The former Leader's, taken back by the next.
+                    let alone = [entry(id(1, 3), 99)];
+                    log.append(alone, IOFlushed::noop()).await?;
+                    carried = told;
+                    log.truncate_after(Some(id(1, 2))).await?;
+                }
+                let next = [entry(id(term, i), i)];
+                log.append(next, IOFlushed::noop()).await?;
+                (carried, told) = (told, i + 1);
+                log.save_committed(Some(id(term, i))).await?;
+            }
+            std::io::Result::Ok(())
+        });
+        (told, carried)
+    };
+    // Whether the start lacks a change told committed.
+    let behind = |fs: Arc<dyn Fs>, dir: &Path, (told, carried): (u64, u64), what: &str| {
+        let log = LogStore::open(Arc::clone(&fs), dir);
+        let mut log = log.unwrap_or_else(|e| panic!("{what}: {e}"));
+        let mut state = StateMachine::open(fs, dir).unwrap();
+        paused(0, async {
+            let mut start = StorageHelper::new(&mut log, &mut state).with_id(2);
+            let started = start.get_initial_state().await;
+            started.unwrap_or_else(|e| panic!("{what}: {e}"));
+        });
+        let applied = entries(&lock(&state.applied));
+        let held = applied.len() as u64;
+        assert_eq!(applied, (0..held).collect::<Vec<_>>(), "{what}");
+        assert!(
+            carried <= held && held <= told,
+            "{what}: {held} applied, {told} told committed, {carried} carried by the log"
+        );
+        held < told
+    };
+    let counts = {
+        let dir = TempDir::new().unwrap();
+        let fault = Arc::new(FaultFs::new(common::unsynced_fs()));
+        assert_eq!(follow(fault.clone(), dir.path()).0, CHANGES);
+        OpKind::ALL.map(|op| (op, fault.op_count(op)))
+    };
+    let cuts = |written: bool, seed: u64| -> Vec<bool> {
+        let cuts = counts
+            .iter()
+            .flat_map(|(op, n)| (1..=*n).map(|nth| (*op, nth)));
+        let cut = |(op, nth)| {
+            let (dir, disk) = (TempDir::new().unwrap(), common::unsynced_fs());
+            let fault = Arc::new(match written {
+                true => FaultFs::with_partial_writes(disk, seed),
+                false => FaultFs::with_partial_dir_entries(disk, seed),
+            });
+            fault.crash_at(op, nth);
+            let told = follow(fault.clone(), dir.path());
+            let what = format!("{op:?} #{nth}, seed {seed}, bytes {written}");
+            behind(fault.recover(), dir.path(), told, &what)
+        };
+        cuts.map(cut).collect()
+    };
+    let behind: Vec<bool> = std::thread::scope(|s| {
+        let runs = [true, false]
+            .into_iter()
+            .flat_map(|w| (0..4).map(move |seed| (w, seed)));
+        let runs: Vec<_> = runs
+            .map(|(w, seed)| s.spawn(move || cuts(w, seed)))
+            .collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
+    assert!(behind.contains(&true) && behind.contains(&false));
 }

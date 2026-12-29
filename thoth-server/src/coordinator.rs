@@ -705,6 +705,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The answer to a Catalog change that failed: unavailable without a quorum, internal else.
+/// Whether a Shard whose retired mark reads as `mark` may be one this Node gave up: one whose mark
+/// does not read may, as, read again as the Shard opened, it might, and a Shard given up would
+/// open empty.
+fn may_be_retired<E>(mark: Result<bool, E>) -> bool {
+    mark.unwrap_or(true)
+}
+
 fn catalog_error(e: CatalogError) -> ApiError {
     match e {
         CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
@@ -1145,10 +1152,11 @@ impl Coordinator {
         loop {
             // Before the Catalog is read.
             let anew = !self.caught_up.load(Ordering::SeqCst) && self.catalog.caught_up();
+            let mut judged = Vec::new();
             if anew {
                 self.caught_up.store(true, Ordering::SeqCst);
                 self.catalog.report_reconciled(0);
-                self.judge_anew();
+                judged = self.judge_anew();
             }
             let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
             self.unstage_exports(&catalog);
@@ -1168,6 +1176,9 @@ impl Coordinator {
                     .filter(|c| c.state == CollectionState::Active && c.version > since);
                 for c in changed {
                     self.reconcile(c);
+                }
+                for (id, shard) in judged {
+                    self.open_again(id, shard);
                 }
                 self.reconciled(catalog.version);
             }
@@ -1253,6 +1264,14 @@ impl Coordinator {
                 self.report_replicas(c, &host, &pending);
                 // Looked at again while any is pending: a Primary Replica newly elected here,
                 // or a Replica generation installed since, reports again.
+                building = true;
+                continue;
+            }
+            // Placed here and not hosted, as one held back ([`Coordinator::held_back`]): it built
+            // none, and the Catalog counts the Node's report for every Shard here.
+            let hosted =
+                |s: &ShardRange| (host.shards.iter()).any(|h| h.identity.shard_id == s.shard_id);
+            if c.shards.iter().any(|s| s.hosted_on(me) && !hosted(s)) {
                 building = true;
                 continue;
             }
@@ -1796,23 +1815,36 @@ impl Coordinator {
     /// with, for the reconcile that follows, on the one it caught up with, to judge anew: it
     /// removes one placed here no more, and opens or brings into line any other, or lists it
     /// again. Not a replicated Shard held here, whose group may not have started, which no
-    /// reconcile starts again; nor any as the Node stops, for one that failed.
-    fn judge_anew(&self) {
+    /// reconcile starts again; nor any as the Node stops, for one that failed. Those taken out, by
+    /// their Collection's id and their own, for [`Coordinator::open_again`].
+    fn judge_anew(&self) -> Vec<(Uuid, u32)> {
         if self.stopping().is_some() {
-            return;
+            return Vec::new();
         }
         let hosts = lock(&self.hosts).clone();
-        lock(&self.not_open).retain(|n| {
+        let kept = |n: &NotOpen| {
             let shards = hosts.get(&n.collection_id).map(|h| &h.shards);
             let held = shards.and_then(|s| s.iter().find(|s| s.identity.shard_id == n.shard));
-            // Its series, 0 since it was listed, is 1 while it is held.
-            held.is_some_and(|s| {
-                s.replicated || {
-                    s.host();
-                    false
-                }
-            })
-        });
+            held.is_some_and(|s| s.replicated)
+        };
+        let mut listed = lock(&self.not_open);
+        let (kept, judged): (Vec<_>, Vec<_>) = listed.drain(..).partition(kept);
+        *listed = kept;
+        judged.iter().map(|n| (n.collection_id, n.shard)).collect()
+    }
+
+    /// Sets the series of Shard `shard` of Collection `id` to 1 if it is held here and not listed
+    /// not open again: one held since before it was listed was at 0 since.
+    fn open_again(&self, id: Uuid, shard: u32) {
+        let listed = |n: &NotOpen| (n.collection_id, n.shard) == (id, shard);
+        if lock(&self.not_open).iter().any(listed) {
+            return;
+        }
+        let host = lock(&self.hosts).get(&id).cloned();
+        let shards = host.iter().flat_map(|h| &h.shards);
+        for held in shards.filter(|s| s.identity.shard_id == shard) {
+            held.host();
+        }
     }
 
     /// The `server:` settings, for the limits the HTTP layer applies.
@@ -2011,9 +2043,7 @@ impl Coordinator {
     fn held_back(&self, c: &Collection, at: usize) -> bool {
         !self.caught_up.load(Ordering::SeqCst)
             && !c.shards[at].replicated()
-            // Held back too if its mark does not read: read again as it opened, it might, and a
-            // Shard retired would open empty.
-            && self.engine.retired(c.identity(at)).unwrap_or(true)
+            && may_be_retired(self.engine.retired(c.identity(at)))
     }
 
     /// Where this Node keeps its Replica of Shard `identity` of Collection `id`: its Shard
@@ -2091,7 +2121,9 @@ impl Coordinator {
     /// has not caught up with the Catalog since its start ([`CatalogStore::caught_up`]): the
     /// Catalog lacks the last alters, and the Shards serve meanwhile. Refused once it has: a
     /// recovery took those alters back for good, and the Catalog would give a next field the id
-    /// under which documents here hold another's values (thoth-ng-5eyq.101).
+    /// under which documents here hold another's values (thoth-ng-5eyq.101). No recovery known
+    /// leaves a Node so, as it holds the alter's entry, later than the recovering Node's (INVARIANTS.md
+    /// J5 says what does, and the way on).
     fn local_dictionary(
         &self,
         c: &Collection,
@@ -2698,6 +2730,13 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// thoth-ng-5eyq.104: a Shard whose retired mark does not read is held back as one given up.
+    #[test]
+    fn a_shard_whose_retired_mark_does_not_read_may_be_one_given_up() {
+        assert!(may_be_retired(Err("a read error")));
+        assert!(may_be_retired::<()>(Ok(true)) && !may_be_retired::<()>(Ok(false)));
+    }
 
     /// A host that records, as it drops, whether the hosts' lock was free then.
     struct Host {

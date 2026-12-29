@@ -1040,6 +1040,29 @@ fn cut_then_restart(op: OpKind, nth: u64, seed: u64) {
     assert_eq!(catalog.nodes.len(), 2, "{what}");
 }
 
+/// A join drops the Node's own Raft state whole, its committed position too, which a check of the
+/// log's entries would hide if left (thoth-ng-5eyq.101): cut once dropped, before the group of the
+/// cluster joined writes any.
+#[test]
+fn a_join_drops_every_file_of_the_catalog_s_log_of_before() {
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let network = network();
+    let a = store(unsynced_fs(), a_dir.path(), &network);
+    let fault = Arc::new(FaultFs::new(unsynced_fs()));
+    let b = store(fault.clone(), b_dir.path(), &network);
+    let of_the_log = |fs: &dyn Fs| -> Vec<String> {
+        let names = fs.list(b_dir.path()).unwrap().into_iter();
+        names.filter(|n| n.starts_with("raft-")).collect()
+    };
+    let before = of_the_log(&*fault);
+    assert!(before.contains(&"raft-committed".to_string()), "{before:?}");
+    // The mark written again, that state dropped.
+    fault.arm_crash_point_at("join.synced", 2);
+    b.join(&address(&a)).unwrap_err();
+    drop(b);
+    assert_eq!(of_the_log(&*fault.recover()), Vec::<String>::new());
+}
+
 #[test]
 fn a_cut_at_each_operation_of_a_join_is_finished_or_undone_at_the_restart() {
     let counts: Vec<(OpKind, u64)> = {

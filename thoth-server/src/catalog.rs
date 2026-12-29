@@ -3528,14 +3528,27 @@ impl CatalogStore {
 
     /// Whether this Node has caught up with the Catalog once since its start
     /// ([`raft::catch_up`]): from then on, for good, its Catalog holds every change it ever
-    /// applied. Not after a start that met no Leader, until one is met and its changes applied: the
-    /// Catalog is then the one the committed position saved leads to ([`LogStore`]), without the
-    /// last changes after a power cut, or without one its last snapshot's, up to
-    /// [`raft::FAR_BEHIND`] changes old; so it may be of before one that placed here the only copy
-    /// of a Shard, or took one away. So nothing here is removed on its word, nor a Shard retired
-    /// here opened empty (thoth-ng-5eyq.104). Read it before the Catalog it is to vouch for.
+    /// applied. A Node whose start met no Leader has not, until it meets one and applies its
+    /// changes. Until then its Catalog goes as far as the committed position it saved
+    /// ([`LogStore`]): short of the last changes if the power was cut, or, that position lost, only
+    /// as far as its last snapshot, up to [`raft::FAR_BEHIND`] changes before. One of those may
+    /// have placed here the only copy of a Shard, or taken one away; so nothing here is removed on
+    /// that Catalog's word, nor a Shard retired here opened empty (thoth-ng-5eyq.104). Read it
+    /// before the Catalog it is to vouch for.
     pub fn caught_up(&self) -> bool {
         self.local.caught_up.load(Ordering::SeqCst)
+    }
+
+    /// Tests only: as a start that met no Leader leaves this Node.
+    #[cfg(test)]
+    pub(crate) fn forget_caught_up(&self) {
+        self.local.caught_up.store(false, Ordering::SeqCst);
+    }
+
+    /// Tests only: as it catches up.
+    #[cfg(test)]
+    pub(crate) fn has_caught_up(&self) {
+        self.local.caught_up.store(true, Ordering::SeqCst);
     }
 
     /// Tests only: whether this Node's membership is a joint one, its voters changing: until

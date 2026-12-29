@@ -549,6 +549,40 @@ mod tests {
         assert_eq!(c.catalog().collections[0].active, declared);
     }
 
+    /// thoth-ng-5eyq.101: a Node that has yet to catch up holds back a Shard it gave up, hosting the
+    /// other of the Collection. It reports no definition Active meanwhile, as its report counts for
+    /// both; it does once it has caught up and that Shard, open, holds the definition too.
+    #[test]
+    fn no_definition_is_reported_while_a_shard_placed_here_is_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(dir.path());
+        let notes = json!({ "name": "notes", "shards": 2, "fields": { "body": {} } });
+        c.create("default", serde_json::from_value(notes).unwrap(), far())
+            .unwrap();
+        let given_up = c.catalog().collections[0].clone();
+        c.remove_replicas(&given_up, &[2]).unwrap();
+        c.caught_up.store(false, Ordering::SeqCst);
+        c.catalog.forget_caught_up();
+        let text = json!({ "put_fields": { "body": { "text": {} } } });
+        alter(&c, text).unwrap();
+        follow(&c);
+        assert_eq!(host(&c).shards.len(), 1);
+        let waiting = c.waiting();
+        assert!(waiting[0].starts_with("Shard 2 of"), "{waiting:?}");
+        let held = &c.catalog().collections[0];
+        assert!(
+            held.reported.is_empty() && held.active.is_empty(),
+            "{held:?}"
+        );
+
+        c.catalog.has_caught_up();
+        wait("both report it", || {
+            follow(&c);
+            c.catalog().collections[0].active.len() == 1
+        });
+        assert_eq!(host(&c).shards.len(), 2);
+    }
+
     /// A Node's field dictionary that names a field the Catalog does not, as one an alter added
     /// before a start on an older Catalog, is left as it is until the Node has caught up, and
     /// refused from then on: a recovery took that alter back. Whatever the Catalog names by that
