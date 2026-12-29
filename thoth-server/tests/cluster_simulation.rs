@@ -80,7 +80,13 @@
 //! submit sent again must name the same job, and a get must read the document put again after
 //! the job's cut and no other match. At the end, every Replica of its Shards holds each job seen
 //! completed, completed and counted alike, and the documents it left, no other ([`check_jobs`]).
+//!
+//! **A majority lost for good** (thoth-ng-5eyq.26.10) is a simulation of its own beside this one,
+//! with its own Nodes, seeds and judges ([`majority_loss`]): a recovery drops writes by design and
+//! takes their Seqs again, which every judge here calls a violation.
 mod common;
+#[path = "cluster_simulation/majority_loss.rs"]
+mod majority_loss;
 
 use axum::http::StatusCode;
 use axum::Router;
@@ -4360,16 +4366,28 @@ fn decl(name: &str) -> Value {
 // ---------------------------------------------------------------------------------------------
 // Setting up, running and checking a seed.
 
+/// The Nodes of a run as they start.
+struct Cluster {
+    network: Arc<InMemoryNetwork>,
+    dirs: Vec<tempfile::TempDir>,
+    configs: Vec<Config>,
+    disks: Vec<Arc<dyn Fs>>,
+    delays: Vec<Arc<AtomicU64>>,
+    ups: Vec<Up>,
+}
+
 /// `nodes` Nodes joined into one cluster, each over its own directory through a `FaultFs`, as
-/// many Catalog voters as they make up to five, and the two Collections created.
-fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
+/// many Catalog voters as they make up to five; and `spares` more, up on their own, joined to
+/// none.
+fn cluster(seed: u64, nodes: usize, spares: usize) -> Cluster {
     let network = InMemoryNetwork::new(seed, Faults::default());
-    let dirs: Vec<tempfile::TempDir> = (0..nodes).map(|_| tempfile::tempdir().unwrap()).collect();
+    let all = nodes + spares;
+    let dirs: Vec<tempfile::TempDir> = (0..all).map(|_| tempfile::tempdir().unwrap()).collect();
     let configs: Vec<Config> = dirs.iter().map(|d| node_config(d.path())).collect();
-    let disks: Vec<Arc<dyn Fs>> = (0..nodes).map(|_| unsynced_fs()).collect();
-    let delays: Vec<Arc<AtomicU64>> = (0..nodes).map(|_| Arc::default()).collect();
+    let disks: Vec<Arc<dyn Fs>> = (0..all).map(|_| unsynced_fs()).collect();
+    let delays: Vec<Arc<AtomicU64>> = (0..all).map(|_| Arc::default()).collect();
     let mut ups = Vec::new();
-    for n in 0..nodes {
+    for n in 0..all {
         let fault = Arc::new(FaultFs::new(Arc::clone(&disks[n])));
         let holds = Arc::new(Holds::default());
         let fs: Arc<dyn Fs> = Arc::new(HoldFs {
@@ -4389,7 +4407,7 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
         });
     }
     let first = ups[0].coordinator.node_id().to_string();
-    for up in &ups[1..] {
+    for up in &ups[1..nodes] {
         runtime()
             .block_on(up.coordinator.join(first.clone()))
             .unwrap();
@@ -4424,7 +4442,7 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
             .filter(|r| r.voter)
             .count()
     };
-    while ups
+    while ups[..nodes]
         .iter()
         .any(|u| u.coordinator.catalog() != ups[0].coordinator.catalog() || voting(u) != voters)
     {
@@ -4434,31 +4452,43 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
         );
         std::thread::sleep(ms(10));
     }
-    let mut held = Vec::new();
-    for name in NAMES {
-        let began = Instant::now();
-        loop {
-            let body = decl(name).to_string();
-            let created = runtime().block_on(call(&ups[0].api, "POST", COLLECTIONS, &body));
-            match created {
-                (StatusCode::CREATED, _) => break,
-                (StatusCode::SERVICE_UNAVAILABLE, _) if began.elapsed() < CATALOG_WITHIN => {}
-                other => panic!("{name} is not created: {other:?}"),
-            }
-        }
-        let collection = ups[0]
-            .coordinator
-            .catalog()
-            .collection(1, name)
-            .unwrap()
-            .clone();
-        held.push(Held {
-            epoch: 0,
-            collection: Arc::new(collection),
-            paused: false,
-            in_flight: 0,
-        });
+    Cluster {
+        network,
+        dirs,
+        configs,
+        disks,
+        delays,
+        ups,
     }
+}
+
+/// Collection `name` of the clients, created through Node `up`.
+fn created(up: &Up, name: &str) -> Held {
+    let began = Instant::now();
+    loop {
+        let body = decl(name).to_string();
+        let created = runtime().block_on(call(&up.api, "POST", COLLECTIONS, &body));
+        match created {
+            (StatusCode::CREATED, _) => break,
+            (StatusCode::SERVICE_UNAVAILABLE, _) if began.elapsed() < CATALOG_WITHIN => {}
+            other => panic!("{name} is not created: {other:?}"),
+        }
+    }
+    let catalog = up.coordinator.catalog();
+    let collection = catalog.collection(1, name).unwrap().clone();
+    Held {
+        epoch: 0,
+        collection: Arc::new(collection),
+        paused: false,
+        in_flight: 0,
+    }
+}
+
+/// `nodes` Nodes ([`cluster`]), the two Collections of the clients and [`JOBS`] created.
+fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
+    let cluster = cluster(seed, nodes, 0);
+    let ups = &cluster.ups;
+    let held: Vec<Held> = NAMES.iter().map(|name| created(&ups[0], name)).collect();
     let began = Instant::now();
     loop {
         let mut body = decl(JOBS);
@@ -4470,6 +4500,29 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
             other => panic!("{JOBS} is not created: {other:?}"),
         }
     }
+    let sim = Arc::new(sim_of(seed, cluster, held));
+    for (coll, held) in lock(&sim.held).iter().enumerate() {
+        sim.named(coll, held.epoch, &held.collection);
+    }
+    let jobs = jobs_collection(&sim).expect("created above");
+    for at in 0..SHARDS {
+        let label = format!("{JOBS} Shard {}", at + 1);
+        lock(&sim.names).insert(jobs.identity(at), label);
+    }
+    sim
+}
+
+/// The run of seed `seed` over `cluster`, its clients' Collections `held`.
+fn sim_of(seed: u64, cluster: Cluster, held: Vec<Held>) -> Sim {
+    let Cluster {
+        network,
+        dirs,
+        configs,
+        disks,
+        delays,
+        ups,
+    } = cluster;
+    let nodes = ups.len();
     let slots = (ups.into_iter().zip(delays))
         .map(|(up, probe_delay)| Slot {
             addr: up.coordinator.node_id().to_string(),
@@ -4478,7 +4531,7 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
             probe_delay,
         })
         .collect();
-    let sim = Arc::new(Sim {
+    Sim {
         seed,
         nodes,
         start: Instant::now(),
@@ -4511,16 +4564,7 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
         aborted: AtomicBool::new(false),
         probes: Mutex::default(),
         rounds: Mutex::default(),
-    });
-    for (coll, held) in lock(&sim.held).iter().enumerate() {
-        sim.named(coll, held.epoch, &held.collection);
     }
-    let jobs = jobs_collection(&sim).expect("created above");
-    for at in 0..SHARDS {
-        let label = format!("{JOBS} Shard {}", at + 1);
-        lock(&sim.names).insert(jobs.identity(at), label);
-    }
-    sim
 }
 
 /// [`JOBS`] as the Catalog of the first Node up holds it.
@@ -4686,7 +4730,7 @@ struct Report {
 
 /// Seed `seed`'s run of `steps` steps; its Sim is in `running` while it runs, for the runner to
 /// abort past its bound.
-fn run_seed(seed: u64, steps: usize, nodes: usize, running: &Mutex<Option<Arc<Sim>>>) -> Report {
+fn run_seed(seed: u64, steps: usize, nodes: usize, running: &Running) -> Report {
     let compactions = || global_telemetry().snapshot().counter(COMPACTION_RUNS, &[]);
     let compacted = compactions().unwrap_or(0);
     let sim = set_up(seed, nodes);
@@ -6226,7 +6270,7 @@ fn a_loss_of_state_is_planned_of_each_replica_with_no_other_node_down_and_no_rec
 /// `THOTH_CLUSTER_SIM_SEEDS=100 THOTH_CLUSTER_SIM_THREADS=4 cargo test -p thoth-server --test cluster_simulation -- --nocapture`.
 #[test]
 fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_stale() {
-    run_seeds(NODES, "THOTH_CLUSTER_SIM_SEEDS");
+    run_plans(NODES, "THOTH_CLUSTER_SIM_SEEDS");
 }
 
 /// The cluster simulation on five Nodes, each a Catalog voter, over
@@ -6238,22 +6282,48 @@ fn four_nodes_under_seeded_faults_lose_no_acknowledged_write_and_read_nothing_st
 /// `THOTH_CLUSTER_SIM_VOTERS5_SEEDS=40 THOTH_CLUSTER_SIM_THREADS=4 cargo test --release -p thoth-server --test cluster_simulation five_catalog_voters -- --nocapture`.
 #[test]
 fn five_nodes_and_five_catalog_voters_under_seeded_faults_read_nothing_stale() {
-    run_seeds(FIVE_VOTERS, "THOTH_CLUSTER_SIM_VOTERS5_SEEDS");
+    run_plans(FIVE_VOTERS, "THOTH_CLUSTER_SIM_VOTERS5_SEEDS");
 }
 
-/// The seeds `seeds` names (see the tests above) on `nodes` Nodes.
-fn run_seeds(nodes: usize, seeds: &str) {
-    let seeds: Vec<u64> = match env("THOTH_CLUSTER_SIM_SEED") {
+/// The seeds of a test: the one `THOTH_CLUSTER_SIM_SEED` names, or as many as the variable
+/// `count` says, `default` without it, from `THOTH_CLUSTER_SIM_FIRST_SEED` (1).
+fn seeds(count: &str, default: u64) -> Vec<u64> {
+    match env("THOTH_CLUSTER_SIM_SEED") {
         Some(seed) => vec![seed],
         None => {
             let first = env("THOTH_CLUSTER_SIM_FIRST_SEED").unwrap_or(1);
-            (first..first + env(seeds).unwrap_or(1)).collect()
+            (first..first + env(count).unwrap_or(default)).collect()
         }
-    };
+    }
+}
+
+/// The threads the seeds run on.
+fn threads() -> usize {
+    env("THOTH_CLUSTER_SIM_THREADS").unwrap_or(1).max(1) as usize
+}
+
+/// The seeds `count` names (see the tests above), each a plan of steps on `nodes` Nodes.
+fn run_plans(nodes: usize, count: &str) {
     let steps = env("THOTH_CLUSTER_SIM_STEPS").unwrap_or(40) as usize;
-    let threads = env("THOTH_CLUSTER_SIM_THREADS").unwrap_or(1).max(1) as usize;
+    let run = move |seed: u64, running: &Running| run_seed(seed, steps, nodes, running);
+    run_seeds(&nodes.to_string(), seeds(count, 1), run, true);
+}
+
+/// The run under way of a seed, for its runner to abort past its bound.
+type Running = Mutex<Option<Arc<Sim>>>;
+
+/// Runs `run` on each of `seeds`, its logs in the directory `cluster-simulation-<name>`, and
+/// fails with the first that failed; `planned`, over a sweep, if no seed's steps did what only
+/// some judges look at.
+fn run_seeds(
+    name: &str,
+    seeds: Vec<u64>,
+    run: impl Fn(u64, &Running) -> Report + Clone + Send + 'static,
+    planned: bool,
+) {
+    let threads = threads();
     log_to_memory();
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cluster-simulation-{nodes}"));
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cluster-simulation-{name}"));
     std::fs::create_dir_all(&out).unwrap();
     let began = Instant::now();
     let queue = Arc::new(Mutex::new(seeds.clone()));
@@ -6261,15 +6331,16 @@ fn run_seeds(nodes: usize, seeds: &str) {
     let runners: Vec<JoinHandle<()>> = (0..threads)
         .map(|_| {
             let (queue, results, out) = (Arc::clone(&queue), Arc::clone(&results), out.clone());
+            let one = run.clone();
             std::thread::spawn(move || loop {
                 let Some(seed) = lock(&queue).pop() else {
                     return;
                 };
-                let sim: Arc<Mutex<Option<Arc<Sim>>>> = Arc::default();
+                let sim: Arc<Running> = Arc::default();
                 let run = {
-                    let sim = Arc::clone(&sim);
+                    let (sim, one) = (Arc::clone(&sim), one.clone());
                     std::thread::spawn(move || {
-                        let run = std::panic::AssertUnwindSafe(|| run_seed(seed, steps, nodes, &sim));
+                        let run = std::panic::AssertUnwindSafe(|| one(seed, &sim));
                         std::panic::catch_unwind(run)
                     })
                 };
@@ -6386,7 +6457,7 @@ fn run_seeds(nodes: usize, seeds: &str) {
     }
     // Over a sweep, the steps whose judges are the only ones on what they do did it at least once.
     let mut unexercised = Vec::new();
-    if results.len() >= SWEEP_SEEDS {
+    if planned && results.len() >= SWEEP_SEEDS {
         let did = |kind: &str| fired.get(kind).map_or(0, |(_, did)| *did);
         if did(INSTALLED) == 0 || installs == 0 {
             unexercised.push("no Shard snapshot installed");
