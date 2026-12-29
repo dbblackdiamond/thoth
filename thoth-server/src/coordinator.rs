@@ -16,7 +16,7 @@ use crate::stats::ApiStats;
 use crate::transport::{Faults, InMemoryNetwork};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -469,6 +469,11 @@ pub struct Coordinator {
     /// 503 whose commit lands late may be: the alter after it is checked against the Catalog
     /// without it, and carries the Collection's whole fields as they stood there.
     changes: Mutex<()>,
+    /// Whether this Node had caught up with the Catalog since its start
+    /// ([`CatalogStore::caught_up`]) before the last reconcile read it. Taken up only there,
+    /// under `changes` ([`Coordinator::reconcile_placed`]), so that what is removed under
+    /// `changes` goes by a Catalog read since, never by one read just before the Node caught up.
+    caught_up: AtomicBool,
     /// The `dropping` Collections whose drop task started on this Node since its start: each
     /// runs once per start ([`Coordinator::drops`]).
     drops: Mutex<BTreeSet<Uuid>>,
@@ -901,6 +906,7 @@ impl Coordinator {
             let client = ShardClient::new(network.transport(coordinator), node);
             (client, network)
         });
+        let caught_up = AtomicBool::new(catalog.caught_up());
         let coordinator = Self {
             searches: AtomicUsize::new(0),
             search_freed: tokio::sync::Notify::new(),
@@ -919,6 +925,7 @@ impl Coordinator {
             remote,
             not_open,
             changes: Mutex::default(),
+            caught_up,
             drops: Mutex::default(),
             dictionaries: Mutex::default(),
             search_only: Mutex::default(),
@@ -1128,10 +1135,18 @@ impl Coordinator {
     /// lost is removed ([`Coordinator::remove_dropped`]), on a thread of its own if a Replication
     /// group runs on it ([`Coordinator::remove_dropped_replicated`]). A Move's copy held here for
     /// no Move listed is let go ([`Coordinator::unstage_exports`]). Idempotent; run under
-    /// `changes` after each change this Node makes and each one it applies. Its reports to the
-    /// Catalog are made after it, out of `changes` ([`Coordinator::report_placed`]).
+    /// `changes` after each change this Node makes and each one it applies, and once it has
+    /// caught up with the Catalog, after a start that met no Leader: every Collection is looked
+    /// at again then, for what was put off ([`Coordinator::retire`],
+    /// [`Coordinator::held_back`]). Its reports to the Catalog are made after it, out of
+    /// `changes` ([`Coordinator::report_placed`]).
     fn reconcile_placed(&self) {
         loop {
+            // Before the Catalog is read.
+            if !self.caught_up.load(Ordering::SeqCst) && self.catalog.caught_up() {
+                self.caught_up.store(true, Ordering::SeqCst);
+                self.catalog.report_reconciled(0);
+            }
             let (catalog, since) = (self.catalog.snapshot(), self.catalog.reconciled());
             self.unstage_exports(&catalog);
             self.groups.prune(&catalog);
@@ -1826,7 +1841,7 @@ impl Coordinator {
         let closing = |at: usize| lock(&self.closing).contains(&c.identity(at));
         let placed: Vec<_> = (c.shards.iter().enumerate())
             .filter(|(at, s)| s.hosted_on(self.node_id()) && !open(s) && !lost(*at, s))
-            .filter(|(at, _)| !closing(*at))
+            .filter(|(at, _)| !closing(*at) && !self.held_back(c, *at))
             .collect();
         if placed.is_empty() {
             return;
@@ -1958,6 +1973,20 @@ impl Coordinator {
                 identity, id, shard, placement, wal, &voters, published, under,
             );
         }
+    }
+
+    /// Whether Shard `at` of `c`, of one copy, which the Catalog places here, waits to open until
+    /// this Node has caught up with the Catalog since its start: it retired that Shard before
+    /// ([`Coordinator::retire`]), so its Catalog is of before a Move took the Shard away, where a
+    /// Shard opened empty would acknowledge writes and lose them, or of after a reset gave it
+    /// back ([`Coordinator::make_way`]), and nothing here tells which. Its calls answer 503 here
+    /// meanwhile, as those of any Shard not hosted, and the Node is not ready
+    /// ([`Coordinator::waiting`]); the other Shards here serve (thoth-ng-5eyq.104).
+    fn held_back(&self, c: &Collection, at: usize) -> bool {
+        !self.caught_up.load(Ordering::SeqCst)
+            && !c.shards[at].replicated()
+            // An error is met again, and listed, as the Shard opens.
+            && self.engine.retired(c.identity(at)).unwrap_or(false)
     }
 
     /// Where this Node keeps its Replica of Shard `identity` of Collection `id`: its Shard
@@ -2096,9 +2125,11 @@ impl Coordinator {
     }
 
     /// What this Node waits for before it is ready, besides its Shards not open: the
-    /// Replication groups' timing its first Replica's open decides ([`Groups::deciding`]), and
-    /// the field dictionary of each Collection of before whose Replicas here wait for the
-    /// Catalog to record it ([`Coordinator::record_dictionaries`]), by name (thoth-ng-5eyq.79).
+    /// Replication groups' timing its first Replica's open decides ([`Groups::deciding`]), the
+    /// field dictionary of each Collection of before whose Replicas here wait for the
+    /// Catalog to record it ([`Coordinator::record_dictionaries`]), by name (thoth-ng-5eyq.79),
+    /// and each Shard it holds back until it has caught up with the Catalog
+    /// ([`Coordinator::held_back`]).
     pub fn waiting(&self) -> Vec<String> {
         let timing = (self.groups.deciding()).then(|| "the Replication groups' timing".into());
         let catalog = self.catalog.snapshot();
@@ -2106,7 +2137,17 @@ impl Coordinator {
         let named = (catalog.collections.iter())
             .filter(|c| dictionaries.contains_key(&c.id))
             .map(|c| format!("Collection `{}`'s field dictionary", c.name));
-        timing.into_iter().chain(named).collect()
+        let active = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active);
+        let shards = active.flat_map(|c| (0..c.shards.len()).map(move |at| (c, at)));
+        let held_back = shards
+            .filter(|(c, at)| c.shards[*at].hosted_on(self.node_id()) && self.held_back(c, *at))
+            .map(|(c, at)| {
+                format!(
+                    "Shard {} of Collection `{}`, which this Node gave up before, until it has caught up with the Catalog",
+                    c.shards[at].shard_id, c.name
+                )
+            });
+        timing.into_iter().chain(named).chain(held_back).collect()
     }
 
     /// Commits a Catalog change; returns the version it made.
@@ -2617,7 +2658,6 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A host that records, as it drops, whether the hosts' lock was free then.
     struct Host {

@@ -35,6 +35,7 @@ use crate::host::{CollectionHost, ShardHost};
 use crate::shard_ops;
 use crate::shard_service::ShardClient;
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::log::ShardIdentity;
@@ -380,9 +381,17 @@ impl Coordinator {
     /// at the next reconcile of `c`, or at the next start. A Node alone in its Catalog too
     /// ([`holds_primary`]).
     ///
+    /// Put off while this Node has not caught up with the Catalog since its start
+    /// ([`CatalogStore::caught_up`]): its Catalog may be of before a Move placed the Shard here,
+    /// and this the only copy. The reconcile once it has caught up does it (thoth-ng-5eyq.104).
+    ///
+    /// [`CatalogStore::caught_up`]: crate::catalog::CatalogStore::caught_up
     /// [`move_here`]: super::bootstrap::move_here
     /// [`holds_primary`]: super::holds_primary
     pub(super) fn retire(&self, c: &Collection) {
+        if !self.caught_up.load(Ordering::SeqCst) {
+            return;
+        }
         let here = self.node_id();
         let moving = lock(&self.bootstraps);
         // A replicated Shard's Replica no longer placed here, a Search-only Replica removed, goes

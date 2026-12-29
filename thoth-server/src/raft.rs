@@ -20,6 +20,7 @@ use openraft::errors::{
     ClientWriteError, Fatal, ForwardReason, ForwardToLeader, PreconditionFailed, RPCError,
     RaftError, ReplicationClosed, StreamingError, Unreachable,
 };
+use openraft::metrics::WaitError;
 use openraft::network::RPCOption;
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
@@ -1338,6 +1339,27 @@ async fn seat(raft: &Raft, leader: NodeId, applied: &Mutex<Applied>) {
         Ok(_) => tracing::info!(?voters, "the voters are seated"),
         Err(e) => tracing::debug!(error = %e, "the voters are not seated yet"),
     }
+}
+
+/// Waits, until `by` if given, until this Node has caught up with the Catalog since its Raft
+/// group started: the Leader it follows, or itself, committed an entry of its own term, so every
+/// entry committed before that term's too, and this Node applied it. So its Catalog holds all it
+/// held before it restarted, which a Catalog applied from its last snapshot may not, nor one
+/// whose Leader is heard and whose entries are still to come.
+///
+/// openraft's own wait first: it covers what this Node's log held, which a message its Leader
+/// sent before the restart, read after it, does not.
+pub(crate) async fn catch_up(
+    raft: &Raft,
+    by: Option<tokio::time::Instant>,
+) -> Result<RaftMetrics<Types>, WaitError> {
+    let left = || by.map(|by| by.saturating_duration_since(tokio::time::Instant::now()));
+    raft.wait_for_recovery(left()).await?;
+    let caught_up = |m: &RaftMetrics<Types>| {
+        let told = m.cluster_committed.as_ref();
+        told.is_some_and(|c| c.leader_id == m.vote.leader_id) && m.last_applied.as_ref() >= told
+    };
+    raft.wait(left()).metrics(caught_up, "caught up").await
 }
 
 /// How long a Leader goes without an answer from a quorum of its voters before it steps down

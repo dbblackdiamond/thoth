@@ -35,6 +35,7 @@ use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -3119,6 +3120,9 @@ struct Local {
     applied: SyncSender<()>,
     /// The Catalog version this Node has reconciled to, which it reports to the other Nodes.
     reconciled: tokio::sync::watch::Sender<u64>,
+    /// Whether this Node has caught up with the Catalog since its start
+    /// ([`CatalogStore::caught_up`]): set for good once it has, then told on `applied` too.
+    caught_up: Arc<AtomicBool>,
     /// Why this Node cannot follow its Raft group any more, once it cannot: then told on
     /// `applied` too ([`CatalogStore::cannot_follow`]).
     cannot_follow: Arc<OnceLock<String>>,
@@ -3161,6 +3165,19 @@ impl Local {
         let runtime = self.runtime.as_ref().expect("taken only on drop");
         runtime.spawn(Runtime::scope(seed, seat));
         runtime.spawn(Runtime::scope(seed, raft::step_down(raft.clone())));
+        let (group, caught_up, told) = (
+            raft.clone(),
+            Arc::clone(&self.caught_up),
+            self.applied.clone(),
+        );
+        let catch_up = async move {
+            // Ends unmet as the group stops: the one started in its place waits in turn.
+            if raft::catch_up(&group, None).await.is_ok() {
+                caught_up.store(true, Ordering::SeqCst);
+                let _ = told.try_send(());
+            }
+        };
+        runtime.spawn(Runtime::scope(seed, catch_up));
         let (cannot_follow, told) = (Arc::clone(&self.cannot_follow), self.applied.clone());
         // Told once: the Leader sends the entry again until the Server stops.
         let stop = move |why: String| {
@@ -3249,6 +3266,7 @@ impl CatalogStore {
             runtime: Some(runtime),
             applied,
             reconciled: tokio::sync::watch::Sender::new(0),
+            caught_up: Arc::default(),
             cannot_follow: Arc::default(),
         };
         let group = local.start()?;
@@ -3279,8 +3297,8 @@ impl CatalogStore {
     }
 
     /// Initializes a Node that has no Raft state as a cluster of one; has any other recorded at
-    /// its address if it changed; then waits until its Catalog holds what its log does: both
-    /// within [`WAIT`]. Without a Leader, it holds what it applied.
+    /// its address if it changed; then waits until it has caught up with the Catalog
+    /// ([`raft::catch_up`]): both within [`WAIT`]. Without a Leader, it holds what it applied.
     fn recover(&self) -> Result<(), CatalogError> {
         let raft = self.raft();
         let snapshot = (self.local.fs.list(&self.local.dir)?.iter()).any(|n| n == raft::SNAPSHOT);
@@ -3296,14 +3314,13 @@ impl CatalogStore {
             // Bounded: a Node whose cluster has no Leader it can reach starts on the Catalog it
             // applied rather than hang, so that it serves, and can be recovered (`recover.rs`).
             // Ended by what its Leader sends that it cannot read, as it never catches up then.
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let unreadable = async {
                 while self.cannot_follow().is_none() {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             };
             let recovered = tokio::select! {
-                recovered = raft.wait_for_recovery(Some(left)) => recovered,
+                recovered = raft::catch_up(&raft, Some(deadline)) => recovered,
                 () = unreadable => return Ok(()),
             };
             let m = match recovered {
@@ -3317,6 +3334,7 @@ impl CatalogStore {
                 }
                 recovered => recovered.map_err(raft_error)?,
             };
+            self.local.caught_up.store(true, Ordering::SeqCst);
             // openraft sends a Node that joins the log from its first entry while the log
             // holds it, without the snapshot beneath: that of a converted directory, whose
             // Collections only the snapshot holds. So a snapshot is never left beneath an
@@ -3503,12 +3521,15 @@ impl CatalogStore {
         metrics.current_leader.map(Uuid::from_u128)
     }
 
-    /// Whether this Node's Catalog holds every entry its Raft log does, so every Collection it
-    /// ever applied: not while it applies what it appended, nor after a start that met no
-    /// Leader, which holds its last snapshot's Catalog.
-    pub fn holds_its_log(&self) -> bool {
-        let metrics = self.raft().metrics().borrow_watched().clone();
-        metrics.last_applied.map(|l| l.index()) >= metrics.last_log_index
+    /// Whether this Node has caught up with the Catalog once since its start
+    /// ([`raft::catch_up`]): from then on, for good, its Catalog holds every change it ever
+    /// applied. Not after a start that met no Leader, until one is met and its changes applied:
+    /// the Catalog is then its last snapshot's, up to [`raft::FAR_BEHIND`] changes old, and may be
+    /// of before one that placed here the only copy of a Shard, or took one away. So nothing
+    /// here is removed on its word, nor a Shard retired here opened empty (thoth-ng-5eyq.104).
+    /// Read it before the Catalog it is to vouch for.
+    pub fn caught_up(&self) -> bool {
+        self.local.caught_up.load(Ordering::SeqCst)
     }
 
     /// Tests only: whether this Node's membership is a joint one, its voters changing: until
@@ -3740,7 +3761,7 @@ impl Drop for CatalogStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
     use thoth_engine::fs::{FaultFs, FsFile, OpKind, RealFs};
 

@@ -294,17 +294,17 @@ impl Coordinator {
     /// lists `dropping` placing none of its Shards here, but one whose drop or Move's bootstrap
     /// runs here: what a drop the Leader reported for this Node while it was lost left
     /// ([`Coordinator::report_lost_drops`]). Each by its Tenant's id and id, its Shards here,
-    /// and whether one runs a Replication group. Only while its Catalog holds every entry its
-    /// Raft log does ([`CatalogStore::holds_its_log`]): a Node started with no Leader holds an
+    /// and whether one runs a Replication group. Only once it has caught up with the Catalog
+    /// since its start ([`CatalogStore::caught_up`]): a Node started with no Leader holds an
     /// older Catalog, which may lack a Collection it holds.
     ///
-    /// [`CatalogStore::holds_its_log`]: crate::catalog::CatalogStore::holds_its_log
+    /// [`CatalogStore::caught_up`]: crate::catalog::CatalogStore::caught_up
     fn dropped_here(&self) -> Vec<((u64, Uuid), BTreeSet<u32>, bool)> {
         let collections = self.server.data_dir.join("collections");
         let listed = self.fs.list(&collections).unwrap_or_default();
         let mut held: BTreeSet<Uuid> = listed.iter().filter_map(|n| n.parse().ok()).collect();
         held.extend(lock(&self.hosts).keys());
-        if held.is_empty() || !self.catalog.holds_its_log() {
+        if held.is_empty() || !self.catalog.caught_up() {
             return Vec::new();
         }
         // Read after what it holds: each was listed in this Catalog's past.

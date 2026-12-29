@@ -344,7 +344,8 @@ changed it.
   destination ships the tail through the Seq it names, takes the next Primary term as the
   Primary Replica and commits `Change::MoveHandedOver`, then
   `Change::MoveRetired`; each reconcile first removes this Node's Replica of every Shard whose
-  Placement does not name it (`Coordinator::retire`: close, `Engine::remove_shard_keyspaces`,
+  Placement does not name it, once the Node has caught up with the Catalog since its start
+  (`Coordinator::retire`: close, `Engine::remove_shard_keyspaces`,
   delete its directory; INVARIANTS MV6). A `Dropping` Collection's Shards
   are not opened: each Node placed on it runs the drop task (`finish_drop`: close its Shards
   there, `Engine::remove_shard_keyspaces`, delete `collections/{id}/`, commit

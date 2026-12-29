@@ -198,6 +198,8 @@ impl Coordinator {
         rt: &tokio::runtime::Runtime,
         (asks, down): (&mut Asks, &mut Down),
     ) {
+        // Before the Catalog is read.
+        let caught_up = self.catalog.caught_up();
         let catalog = self.catalog.snapshot();
         let active = catalog.collections.iter();
         let mut trained = BTreeSet::new();
@@ -233,7 +235,7 @@ impl Coordinator {
             }
         }
         asks.retain(|key, _| trained.contains(key));
-        self.offer_codebooks(&catalog);
+        self.offer_codebooks(&catalog, caught_up);
     }
 
     /// Whether this Node trains the first Codebook version of `c`'s definition `d` in place of
@@ -690,8 +692,10 @@ impl Coordinator {
     /// a definition the Collection no longer declares, its field dropped by an alter, and the
     /// files of each Collection no longer active, a dropped one, and offers them no more; a
     /// version the Catalog names keeps its file, and so does one above it, written and not named
-    /// yet.
-    fn offer_codebooks(&self, catalog: &Catalog) {
+    /// yet. Removes none unless this Node had `caught_up` with the Catalog since its start before
+    /// it read `catalog`: an older one may lack the Collection or the field, and this may be the
+    /// only file. The look that its catching up wakes does (thoth-ng-5eyq.104).
+    fn offer_codebooks(&self, catalog: &Catalog, caught_up: bool) {
         let dir = self.server.data_dir.join(CODEBOOKS);
         let Ok(names) = self.fs.list(&dir) else {
             return;
@@ -718,13 +722,18 @@ impl Coordinator {
                     };
                     if named == Some(version) {
                         self.cluster.offers.offer(&offered, &path);
-                    } else if !declared.contains(&definition) || named.is_some_and(passed) {
+                    } else if caught_up
+                        && (!declared.contains(&definition) || named.is_some_and(passed))
+                    {
                         self.cluster.offers.withdraw(&offered);
                         if let Err(error) = self.fs.remove(&path) {
                             tracing::warn!(collection_id = name, file, %error, "the file of a Codebook version no longer named is not removed yet");
                         }
                     }
                 }
+                continue;
+            }
+            if !caught_up {
                 continue;
             }
             let files = self.fs.list(&dir.join(&name)).unwrap_or_default();

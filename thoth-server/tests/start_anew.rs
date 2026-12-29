@@ -4,6 +4,10 @@
 //! nothing, as a reset does, on a Node that removes its own; then given the Replicas its
 //! Collection asks. Nodes in one process, on one in-memory network, each over its own data
 //! directory.
+//!
+//! And a Node that starts with no Leader of the Catalog reached, on a Catalog of before what it
+//! holds: it removes nothing and opens nothing it gave up until it has caught up
+//! (thoth-ng-5eyq.104).
 mod common;
 
 use axum::http::StatusCode;
@@ -17,7 +21,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use thoth_engine::fs::{Fs, FsError, FsFile, RealFs};
+use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::manifest::DeleteJobState;
 use thoth_replication::group::{incarnation_of, Replica};
@@ -169,9 +173,22 @@ fn led(nodes: &[Node], identity: ShardIdentity) -> usize {
 
 /// `count` Nodes of one cluster, the first leading the Catalog.
 fn joined(count: usize) -> (Arc<InMemoryNetwork>, Vec<tempfile::TempDir>, Vec<Node>) {
+    joined_on(real(count))
+}
+
+fn real(count: usize) -> Vec<Arc<dyn Fs>> {
+    (0..count)
+        .map(|_| Arc::new(RealFs) as Arc<dyn Fs>)
+        .collect()
+}
+
+/// [`joined`], a Node's files through each of `fs`.
+fn joined_on(fs: Vec<Arc<dyn Fs>>) -> (Arc<InMemoryNetwork>, Vec<tempfile::TempDir>, Vec<Node>) {
     let network = InMemoryNetwork::new(0, Faults::default());
-    let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
-    let nodes: Vec<Node> = dirs.iter().map(|d| up(d.path(), &network)).collect();
+    let dirs: Vec<_> = fs.iter().map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<Node> = (dirs.iter().zip(fs))
+        .map(|(d, fs)| up_on(fs, d.path(), &network))
+        .collect();
     let first = nodes[0].id().to_string();
     for node in &nodes[1..] {
         runtime()
@@ -745,12 +762,7 @@ fn a_node_restarted_on_a_catalog_of_before_its_group_started_anew_keeps_what_it_
         println!("survivor {survivor}");
         let (network, dirs, mut nodes, c) = kept_on(4, 3, 3);
         let identity = c.identity(0);
-        // Changes enough for a snapshot that holds the Shard as it was placed.
-        for i in 0..110 {
-            let node = &nodes[0].coordinator;
-            let set = node.set_replication_heartbeat(1_000 + (i + 1) % 2);
-            runtime().block_on(set).unwrap();
-        }
+        snapshot_taken(&nodes);
         let placed = |k: &usize| c.shards[0].placement.contains(&nodes[*k].id());
         let k = (0..4).rev().find(|k| placed(k) == survivor).unwrap();
         let node = nodes[k].id();
@@ -810,6 +822,260 @@ fn a_node_restarted_on_a_catalog_of_before_its_group_started_anew_keeps_what_it_
             stop(&network, node);
         }
     }
+}
+
+/// Changes enough for each of `nodes` to take a snapshot of the Catalog as it stands, which a
+/// restart that meets no Leader starts on.
+fn snapshot_taken(nodes: &[Node]) {
+    for i in 0..110 {
+        let node = &nodes[0].coordinator;
+        let set = node.set_replication_heartbeat(1_000 + (i + 1) % 2);
+        runtime().block_on(set).unwrap();
+    }
+    until(Duration::from_secs(60), "the Nodes agree", || agree(nodes));
+}
+
+fn agree(nodes: &[Node]) -> bool {
+    let first = nodes[0].coordinator.catalog();
+    nodes.iter().all(|n| n.coordinator.catalog() == first)
+}
+
+/// Collection `kept` on 3 Nodes, of `shards` Shards of one copy, holding documents 0 to 59, its
+/// first Shard moved since each Node's last Catalog snapshot; the places of the Nodes it was moved
+/// from and to. `before` is called with the first of them just before the Move, whose own look at
+/// the Move's end may be yet to end.
+fn moved(
+    fs: Vec<Arc<dyn Fs>>,
+    shards: u32,
+    before: impl FnOnce(usize),
+) -> (
+    Arc<InMemoryNetwork>,
+    Vec<tempfile::TempDir>,
+    Vec<Node>,
+    Collection,
+    [usize; 2],
+) {
+    let (network, dirs, nodes) = joined_on(fs);
+    let c = create(&nodes, (shards, 1, 1));
+    for i in 0..60 {
+        write(&nodes[0], i);
+    }
+    let on = |k: &usize| c.shards[0].placement == BTreeSet::from([nodes[*k].id()]);
+    let from = (0..3).find(on).unwrap();
+    let to = (from + 1) % 3;
+    snapshot_taken(&nodes);
+    before(from);
+    let destination = nodes[to].id();
+    let moving = nodes[to].coordinator.start_move(c.id, 1, destination);
+    runtime().block_on(moving).unwrap();
+    until(Duration::from_secs(120), "the Shard moved", || {
+        (nodes.iter().enumerate()).all(|(k, n)| {
+            let s = n.shard();
+            k == from || s.placement == BTreeSet::from([destination]) && s.moving.is_none()
+        })
+    });
+    (network, dirs, nodes, c, [from, to])
+}
+
+/// No Node of `nodes` reaches another.
+fn apart(network: &InMemoryNetwork, nodes: &[Node]) {
+    for (k, node) in nodes.iter().enumerate() {
+        for other in &nodes[k + 1..] {
+            network.partition(&node.id().to_string(), &other.id().to_string());
+        }
+    }
+}
+
+fn status(node: &Node, method: &str, path: &str, body: &str) -> StatusCode {
+    let (status, _) = runtime().block_on(call(&node.api, method, path, body));
+    status
+}
+
+/// A Shard of one copy moved, then both its Nodes restarted with no Leader reached, each on the
+/// Catalog of before the Move, which places it on its source. Its destination, whose Catalog does
+/// not place it there, keeps the only copy. Its source, which gave it up, does not open it empty:
+/// it answers 503 to its writes, gets and searches, acknowledging nothing, serves its other Shard,
+/// and says in `/readyz` what it waits for. The Nodes reached again, both catch up with no other
+/// Catalog change, and every document is read through each.
+///
+/// Fails without the guard on either: every document of the Shard answered 404 for good, and
+/// its source acknowledged a write that was gone once it had caught up (thoth-ng-5eyq.104).
+#[test]
+fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_before_its_move() {
+    let (network, dirs, mut nodes, c, [from, to]) = moved(real(3), 4, |_| ());
+    // On the destination, the file of a Codebook of a Collection its snapshot does not list.
+    let later = json!({ "name": "later", "shards": 1, "fields": { "title": { "text": {} } } });
+    let later = later.to_string();
+    answered(&[StatusCode::CREATED], || {
+        call(&nodes[0].api, "POST", COLLECTIONS, &later)
+    });
+    let later = nodes[0].coordinator.catalog();
+    let later = later.collection(1, "later").unwrap().id.to_string();
+    let codebook = dirs[to].path().join("codebooks").join(later);
+    std::fs::create_dir_all(&codebook).unwrap();
+    std::fs::write(codebook.join("1-1.cbk"), "a Codebook").unwrap();
+    let [gone, copy] = [from, to].map(|k| shard_dir(&dirs[k], &c));
+    until(Duration::from_secs(60), "the source gave it up", || {
+        !gone.exists() && agree(&nodes)
+    });
+    let version = nodes[0].coordinator.catalog().version;
+    // A document of the Shard moved, and one of a Shard that stays on each Node.
+    let on = |k: usize| {
+        let id = nodes[k].id();
+        let placed = |at: usize| at > 0 && c.shards[at].placement.contains(&id);
+        (0..60).find(|i| placed(c.shard_of(format!("pk-{i}").as_bytes())))
+    };
+    let there = (0..60).find(|i| c.shard_of(format!("pk-{i}").as_bytes()) == 0);
+    let (there, stays) = (there.unwrap(), [from, to].map(|k| on(k).unwrap()));
+    let absent = (100..).find(|i| c.shard_of(format!("pk-{i}").as_bytes()) == 0);
+    let absent = absent.unwrap();
+
+    apart(&network, &nodes);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    for id in [ids[from], ids[to]] {
+        let node = take(&mut nodes, id);
+        stop(&network, node);
+    }
+    // Each waits its 30 s for a Leader.
+    let [source, destination] = std::thread::scope(|s| {
+        let started = [&dirs[from], &dirs[to]].map(|d| s.spawn(|| up(d.path(), &network)));
+        started.map(|n| n.join().unwrap())
+    });
+    for node in [&source, &destination] {
+        let placed = node.shard().placement;
+        assert_eq!(
+            placed,
+            BTreeSet::from([ids[from]]),
+            "not a Catalog of before"
+        );
+    }
+    let doc = json!({ "fields": { "title": "kept" } }).to_string();
+    let search = json!({ "text": { "query": "kept" }, "top_k": 5 }).to_string();
+    let searched = format!("{COLLECTIONS}/kept/search");
+    for (asked, method, path, body) in [
+        ("a write", "PUT", &path(absent), &doc),
+        ("a get", "GET", &path(there), &String::new()),
+        ("a search", "POST", &searched, &search),
+    ] {
+        for node in [&source, &destination] {
+            let status = status(node, method, path, body);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{asked}");
+        }
+    }
+    assert!(found(&source, stays[0]) && found(&destination, stays[1]));
+    let (ready, says) = readyz(&source);
+    assert_eq!(ready, StatusCode::SERVICE_UNAVAILABLE);
+    let waiting = says["waiting"][0].as_str().unwrap();
+    assert!(
+        waiting.starts_with("Shard 1 of Collection `kept`"),
+        "{says}"
+    );
+    assert_eq!(says["not_open"], json!([]));
+    assert_eq!(readyz(&destination).0, StatusCode::OK);
+    assert!(copy.exists() && !gone.exists());
+    assert!(codebook.join("1-1.cbk").exists(), "a Codebook's file goes");
+
+    nodes.extend([source, destination]);
+    network.heal();
+    until(Duration::from_secs(60), "both caught up", || {
+        agree(&nodes) && nodes.iter().all(|n| readyz(n).0 == StatusCode::OK)
+    });
+    assert_eq!(nodes[0].coordinator.catalog().version, version);
+    for node in &nodes {
+        assert!((0..60).all(|i| found(node, i)) && !found(node, absent));
+    }
+    assert!(copy.exists() && !gone.exists());
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// The source of a Move cut as it removes its Replica, the keyspaces gone and the files left, then
+/// restarted with no Leader reached, on the Catalog of before the Move: it removes nothing more
+/// and opens nothing. Once it has caught up it removes what is left, with no other Catalog change
+/// and no restart; cut again there, before a file is gone, its next start does.
+#[test]
+fn what_a_removal_cut_short_left_goes_once_its_node_has_caught_up_with_no_other_catalog_change() {
+    let removed = "retire.keyspaces_removed";
+    let left = |cut_again: bool| {
+        let faults: Vec<_> = (0..3)
+            .map(|_| Arc::new(FaultFs::new(unsynced_fs())))
+            .collect();
+        let fs = faults.iter().map(|f| Arc::clone(f) as Arc<dyn Fs>);
+        let cut = |k: usize| faults[k].arm_crash_point_at(removed, 1);
+        let (network, dirs, mut nodes, c, [from, _]) = moved(fs.collect(), 1, cut);
+        let files = shard_dir(&dirs[from], &c);
+        until(Duration::from_secs(60), "the source is cut", || {
+            faults[from].crashed()
+        });
+        let source = nodes.remove(from);
+        for other in &nodes {
+            network.partition(&source.id().to_string(), &other.id().to_string());
+        }
+        stop(&network, source);
+        let version = nodes[0].coordinator.catalog().version;
+        let fault = Arc::new(FaultFs::new(faults[from].recover()));
+        let mut source = up_on(fault.clone(), dirs[from].path(), &network);
+        // Long enough for a look, and what it finds to remove.
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(source.shard().placement, BTreeSet::from([source.id()]));
+        assert_eq!(readyz(&source).0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(files.exists(), "what is left goes");
+        if cut_again {
+            fault.arm_crash_point_at(removed, fault.crash_point_hits(removed) + 1);
+        }
+        network.heal();
+        if cut_again {
+            until(Duration::from_secs(60), "it is cut again", || {
+                fault.crashed()
+            });
+            stop(&network, source);
+            assert!(files.exists());
+            source = up_on(fault.recover(), dirs[from].path(), &network);
+        }
+        nodes.insert(from, source);
+        until(Duration::from_secs(60), "what was left goes", || {
+            !files.exists() && readyz(&nodes[from]).0 == StatusCode::OK
+        });
+        assert!(agree(&nodes));
+        assert_eq!(nodes[from].coordinator.catalog().version, version);
+        assert!((0..60).all(|i| found(&nodes[from], i)));
+        for node in nodes {
+            stop(&network, node);
+        }
+    };
+    std::thread::scope(|s| {
+        for cut_again in [false, true] {
+            s.spawn(move || left(cut_again));
+        }
+    });
+}
+
+/// The destination of a Move, restarted alone on the Catalog of before it, the other Nodes lost
+/// for good, is recovered on: its Raft log holds the Move, so it serves the Shard moved, every
+/// document kept.
+#[test]
+fn a_node_restarted_on_a_catalog_of_before_a_move_is_recovered_on_with_the_shard_moved_to_it() {
+    let (network, dirs, mut nodes, c, [_, to]) = moved(real(3), 1, |_| ());
+    let destination = nodes[to].id();
+    apart(&network, &nodes);
+    let lost: BTreeSet<Uuid> = nodes.iter().map(Node::id).collect();
+    let lost: BTreeSet<Uuid> = lost.into_iter().filter(|n| *n != destination).collect();
+    for node in nodes.drain(..) {
+        stop(&network, node);
+    }
+    let node = up(dirs[to].path(), &network);
+    assert!(!node.shard().placement.contains(&destination));
+    assert!(shard_dir(&dirs[to], &c).exists());
+    until(Duration::from_secs(120), "the recovery", || {
+        let recovered = runtime().block_on(node.coordinator.recover(lost.clone(), true));
+        recovered.is_ok_and(|r| r.made)
+    });
+    until(Duration::from_secs(60), "it serves the Shard", || {
+        readyz(&node).0 == StatusCode::OK && node.shard().placement.contains(&destination)
+    });
+    assert!((0..60).all(|i| found(&node, i)));
+    stop(&network, node);
 }
 
 /// The real filesystem, held at one step until released, as a disk that stalls there: crash point
@@ -1072,15 +1338,7 @@ fn started(nodes: &[Node], c: &Collection, held: &HeldBack) {
 fn a_node_restarted_on_a_catalog_that_awaits_the_start_it_made_keeps_what_it_wrote_since() {
     let (network, dirs, mut nodes, c, held) = awaiting_its_start();
     let x = nodes[3].id();
-    // Changes enough for a snapshot taken there.
-    for i in 0..110 {
-        let node = &nodes[0].coordinator;
-        let set = node.set_replication_heartbeat(1_000 + (i + 1) % 2);
-        runtime().block_on(set).unwrap();
-    }
-    until(Duration::from_secs(60), "the Nodes agree", || {
-        nodes[3].coordinator.catalog() == nodes[0].coordinator.catalog()
-    });
+    snapshot_taken(&nodes);
     started(&nodes, &c, &held);
     let down = nodes.remove(3);
     for other in &nodes {
