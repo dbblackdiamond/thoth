@@ -846,6 +846,12 @@ fn at_once(seed: u64) {
     drop(stores.drain(..2));
     lose(&network, &ids[..2]);
     let (c, d) = (&stores[0], &stores[1]);
+    // C leads if an election at the set-up chose it, and refuses the call until it stops leading.
+    let lost_at = Instant::now();
+    while c.leader() == Some(ids[2]) {
+        assert!(lost_at.elapsed() < QUORUM_LOST_AFTER * 3, "C leads still");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // In either order, the second at once or in a later step of the first, which takes about
     // 2.5 s: it listens for a Leader a second, asks the others a second, then takes its vote.
     let mut rng = Rng::new(seed);
