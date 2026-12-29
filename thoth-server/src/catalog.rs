@@ -2025,7 +2025,6 @@ impl Catalog {
                 if let StartedFrom::Nothing { .. } = from {
                     s.reset = Some(version);
                 }
-                c.activate(&BTreeSet::new());
                 c.version = version;
             }
             Change::GroupStarted {
