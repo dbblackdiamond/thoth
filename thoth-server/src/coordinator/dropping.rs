@@ -23,6 +23,12 @@ use thoth_engine::fs::{Fs, FsError};
 use thoth_engine::log::ShardIdentity;
 use uuid::Uuid;
 
+/// How long a Shard's close waits for the calls in flight that hold it before it is warned of.
+const CLOSE_SLOW: Duration = Duration::from_secs(5);
+
+/// How long after a warning of [`CLOSE_SLOW`] the next comes.
+const CLOSE_SLOW_AGAIN: Duration = Duration::from_secs(60);
+
 impl Coordinator {
     /// Drops a Collection: returns once the state `dropping` is committed, and leaves the work
     /// to a background task. A get returns the Collection as `dropping` until the task's last
@@ -387,11 +393,13 @@ impl Coordinator {
         }
     }
 
-    /// Drops `shard`, which closes it, once no call in flight holds it.
+    /// Drops `shard`, which closes it, once no call in flight holds it: warned of once it waited
+    /// [`CLOSE_SLOW`], then every [`CLOSE_SLOW_AGAIN`].
     pub(super) fn close_shard(&self, mut shard: Arc<ShardHost>) -> Result<(), String> {
         // Its Replica, for a replicated Shard, holds the Shard too: stopping it waits on its
         // disk, never under `changes` ([`Self::remove_dropped_replicated`]).
         self.groups.stop(shard.identity);
+        let (began, mut warn_after) = (Instant::now(), CLOSE_SLOW);
         loop {
             match Arc::try_unwrap(shard) {
                 Ok(host) => {
@@ -402,6 +410,14 @@ impl Coordinator {
             }
             if self.stopping().is_some() {
                 return Err("the Server stops before a call in flight released a Shard".into());
+            }
+            let waited = began.elapsed();
+            if waited >= warn_after {
+                warn_after = waited + CLOSE_SLOW_AGAIN;
+                let (label, holders) = (shard.identity.label(), Arc::strong_count(&shard) - 1);
+                let hosted = (lock(&self.hosts).values())
+                    .any(|h| h.shards.iter().any(|s| Arc::ptr_eq(s, &shard)));
+                tracing::warn!(shard = %label, holders, hosted, ?waited, "a Shard taken out here does not close yet: it waits for the calls in flight that hold it, or, `hosted`, for its Node's hosts, which should not hold it any more");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -542,5 +558,35 @@ mod tests {
             "{logged}"
         );
         assert!(!logged.contains("ERROR"), "{logged}");
+    }
+
+    /// thoth-ng-5eyq.98: a Shard's close that a call in flight holds up is warned of once it
+    /// waited [`CLOSE_SLOW`], by its Shard and what holds it, and not again at each look.
+    #[test]
+    fn a_shard_whose_close_waits_is_warned_of_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(dir.path());
+        let notes = c.create("default", decl("notes"), far()).unwrap();
+        let in_flight = lock(&c.hosts).remove(&notes.id).unwrap();
+        let shard = Arc::clone(&in_flight.shards[0]);
+        let log = dir.path().join("log");
+        let file = Arc::new(std::fs::File::create(&log).unwrap());
+        let logs = crate::json_logs(file, crate::log_filter(None).unwrap());
+        let closing = std::thread::spawn(move || {
+            tracing::subscriber::with_default(logs, || c.close_shard(shard))
+        });
+        std::thread::sleep(CLOSE_SLOW + Duration::from_secs(1));
+        assert!(!closing.is_finished());
+        drop(in_flight);
+        closing.join().unwrap().unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let warned: Vec<&str> = (logged.lines()).filter(|l| l.contains("WARN")).collect();
+        let label = format!("\"shard\":\"{}\"", notes.identity(0).label());
+        assert_eq!(warned.len(), 1, "{logged}");
+        assert!(warned[0].contains(&label), "{logged}");
+        assert!(
+            warned[0].contains("\"holders\":1,\"hosted\":false"),
+            "{logged}"
+        );
     }
 }

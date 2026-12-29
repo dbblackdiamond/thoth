@@ -450,10 +450,12 @@ pub struct Coordinator {
     /// Replica's role changes (a hand-over's fence, its promotion only while the Move is listed
     /// at its catch-up) never meet a reconcile; a change is reconciled here before it is
     /// answered; a drop's task is claimed only once no reconcile that read the Collection active
-    /// is opening its Shards; and no create runs while a join or a recovery replaces the
-    /// Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its commit, but a join's,
-    /// and a change a request makes waits for it and its commit until nine tenths of the request's
-    /// deadline at most ([`Coordinator::changes_by`]); the reconcile's reports commit out of it,
+    /// is opening its Shards; a Replica is taken out of its host while no reconcile that began
+    /// from that host puts it back (`Coordinator::take_out`); and no create runs while a join or a
+    /// recovery replaces the Catalog. A change made under it waits [`CHANGE_WAIT`] at most for its
+    /// commit, but a join's, and a change a request makes waits for it and its commit until nine
+    /// tenths of the request's deadline at most ([`Coordinator::changes_by`]); the reconcile's
+    /// reports commit out of it,
     /// each made from a Catalog this Node reconciled to ([`Coordinator::report_placed`],
     /// thoth-ng-5eyq.69), and so does the field dictionary of a
     /// Collection of before ([`Coordinator::record_dictionaries`]); a Node's first group's timing
@@ -1971,25 +1973,27 @@ impl Coordinator {
             let host = Arc::new(host.map_err(std::io::Error::other)?);
             let (hosts, generation) = (Arc::clone(&hosts), shard.generation());
             Ok(Box::new(move || {
-                // Dropped meanwhile: nothing to host.
+                // Nothing to host once its Collection is dropped, or its Shard taken out, its
+                // Replica stopping: hosted, it would look open and never reopen
+                // (thoth-ng-5eyq.98). `host` then drops out of the lock.
+                let mut hosted = false;
                 replace_host(&hosts, id, |current| {
                     let current = current?;
                     let mut shards = current.shards.clone();
+                    let s = shards.iter_mut().find(|s| s.identity == identity)?;
                     host.host();
-                    match shards.iter_mut().find(|s| s.identity == identity) {
-                        Some(s) => {
-                            s.superseded();
-                            *s = host;
-                        }
-                        None => shards.push(host),
-                    }
+                    s.superseded();
+                    *s = Arc::clone(&host);
+                    hosted = true;
                     Some(Arc::new(CollectionHost {
                         fields: Arc::clone(&current.fields),
                         codec: Arc::clone(&current.codec),
                         shards,
                     }))
                 });
-                tracing::info!(shard = %identity.label(), generation, "the Shard is hosted over the Replica generation its Replica installed");
+                if hosted {
+                    tracing::info!(shard = %identity.label(), generation, "the Shard is hosted over the Replica generation its Replica installed");
+                }
             }))
         })
     }

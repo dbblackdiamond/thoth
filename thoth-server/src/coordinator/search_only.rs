@@ -388,8 +388,11 @@ impl Coordinator {
 
     /// Takes this Node's Replica of Shard `identity` out of its host, stops it, which fences it:
     /// no message for it finds it here, and closes its Shard. Whether it closed: it fails only as
-    /// the Server stops, which ends the task calling it too.
+    /// the Server stops, which ends the task calling it too. Never called under `changes`.
     fn take_out(&self, identity: ShardIdentity) -> bool {
+        // Not while a reconcile runs, which would put back the host it began from, this Shard
+        // in it, whose close would then wait for good (thoth-ng-5eyq.98).
+        let change = lock(&self.changes);
         let mut hosts = lock(&self.hosts);
         let id = Uuid::from_u128(identity.collection_id);
         let host = hosts.get(&id).cloned();
@@ -407,6 +410,8 @@ impl Coordinator {
             }
         }
         drop(hosts);
+        // Before the stop, which waits on the Replica's disk.
+        drop(change);
         self.groups.stop(identity);
         for shard in leaving {
             if let Err(cause) = self.close_shard(shard) {
@@ -681,6 +686,9 @@ fn rejoins(s: &ShardRange, here: Uuid) -> bool {
 mod tests {
     use super::*;
     use crate::coordinator::far;
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
+    use thoth_engine::fs::{FsError, FsFile, RealFs};
 
     /// thoth-ng-5eyq.26.7: a Node replacing a Data Replica never counts its own id as kept, so
     /// the state it reclaims is never a Data Replica's in the Membership under that id; another
@@ -786,5 +794,112 @@ mod tests {
             open(),
             "kept from the reconcile's opens after a close that panicked"
         );
+    }
+
+    /// Files on the disk, but that opening one under a directory of the name held waits.
+    #[derive(Default)]
+    struct HeldDir {
+        held: Mutex<Option<&'static str>>,
+        waited: std::sync::atomic::AtomicBool,
+    }
+
+    impl HeldDir {
+        fn wait(&self, path: &Path) {
+            let held = |name| path.components().any(|c| c.as_os_str() == name);
+            while lock(&self.held).is_some_and(held) {
+                self.waited.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Fs for HeldDir {
+        fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            self.wait(path);
+            RealFs.create(path)
+        }
+        fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            self.wait(path);
+            RealFs.open(path)
+        }
+        fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            self.wait(path);
+            RealFs.open_append(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+            RealFs.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.remove(path)
+        }
+        fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+            RealFs.list(dir)
+        }
+        fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.create_dir_all(path)
+        }
+        fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+            RealFs.sync_dir(dir)
+        }
+    }
+
+    /// thoth-ng-5eyq.98: two Replicas of one Collection reopened at once, as a drain promotes two
+    /// Search-only Replicas of one Node in place. The reconcile that reopens the second, waiting
+    /// on its disk, began from the host that held the first too; the first, taken out meanwhile,
+    /// closes and reopens all the same. Fails with it taken out while that reconcile runs, which
+    /// then puts it back: its close waits for good.
+    #[test]
+    fn a_replica_reopened_while_a_reconcile_reopens_another_of_its_collection_is_not_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.server.data_dir = dir.path().to_owned();
+        for (file, name) in [
+            (&mut config.server.management_key_file, "management.keys"),
+            (&mut config.server.document_key_file, "document.keys"),
+        ] {
+            *file = dir.path().join(name);
+            std::fs::write(&*file, "").unwrap();
+        }
+        config.validate().unwrap();
+        let fs = Arc::new(HeldDir::default());
+        let c = Arc::new(Coordinator::open(Arc::clone(&fs) as Arc<dyn Fs>, &config).unwrap());
+        let decl = serde_json::json!({ "name": "notes", "shards": 2, "fields": { "title": {} } });
+        let notes = c.create("default", serde_json::from_value(decl).unwrap(), far());
+        let notes = notes.unwrap();
+        let hosted = || {
+            let mut shards: Vec<u32> = (c.replicas(notes.id).iter())
+                .map(|s| s.identity.shard_id)
+                .collect();
+            shards.sort();
+            shards
+        };
+        // As `Coordinator::reopen` does.
+        let reopen = |at| {
+            let (c, identity) = (Arc::clone(&c), notes.identity(at));
+            std::thread::spawn(move || {
+                c.closing(identity, || c.take_out(identity));
+            })
+        };
+        let within = |secs, done: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !done() && began.elapsed() < Duration::from_secs(secs) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done()
+        };
+        assert_eq!(hosted(), [1, 2]);
+        *lock(&fs.held) = Some("shard-2");
+        let second = reopen(1);
+        assert!(within(30, &|| fs.waited.load(Ordering::SeqCst)));
+        let first = reopen(0);
+        // Taken out now, unless that waits for the reconcile.
+        within(1, &|| hosted().is_empty());
+        *lock(&fs.held) = None;
+        let ended = within(30, &|| first.is_finished() && second.is_finished());
+        let left = hosted();
+        // Ends a close that waits.
+        c.stop(Stop::Terminated);
+        assert!(ended, "a close waits, hosted: {left:?}");
+        assert_eq!(left, [1, 2]);
     }
 }

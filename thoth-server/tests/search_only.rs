@@ -19,7 +19,7 @@ use openraft::async_runtime::WatchReceiver;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
@@ -1564,6 +1564,118 @@ fn a_node_holding_the_search_only_replica_replaces_a_draining_data_replica_promo
     assert_eq!(chunks.load(Ordering::SeqCst), 0, "sent a Shard snapshot");
     alike(&nodes, &now, identity, 50);
     removed(&nodes, x);
+}
+
+/// Files on the disk, but that the first Shard snapshot's install waits once it selected its
+/// Replica generation, before its Node hosts it, until released.
+#[derive(Default)]
+struct HeldInstall {
+    imported: AtomicBool,
+    waits: AtomicBool,
+    released: AtomicBool,
+}
+
+impl Fs for HeldInstall {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.create(path)
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        RealFs.open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        RealFs.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        RealFs.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        RealFs.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        RealFs.sync_dir(dir)
+    }
+    fn crash_point(&self, name: &str) -> Result<(), FsError> {
+        match name {
+            "import.unmarked" => self.imported.store(true, Ordering::SeqCst),
+            // Not the selection of a Replica's first start, before any import.
+            "selection.dir_synced"
+                if self.imported.load(Ordering::SeqCst)
+                    && !self.waits.swap(true, Ordering::SeqCst) =>
+            {
+                while !self.released.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// thoth-ng-5eyq.98: a Search-only Replica is taken out, to be promoted in place, while it
+/// installs a Shard snapshot, its generation selected and not hosted yet, and its Node hosts the
+/// Collection's other Shard. The install then hosts nothing: the Replica reopens under its Node's
+/// id over the generation installed, and replaces the draining Node's Data Replica. Fails with
+/// the generation hosted all the same: its Shard looks open, no Replica runs, none reopens it.
+#[test]
+fn a_search_only_replica_promoted_in_place_as_it_installs_a_shard_snapshot_reopens() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| retaining(node_config(d.path(), Duration::from_secs(30))))
+        .collect();
+    let mut nodes = cluster(&network, &configs);
+    create(&nodes[0], &sharded("searched", 2, 3, 4));
+    let (c, _, y, _) = search_only(&nodes, "searched");
+    let x = *(c.shards[0].data_replicas.iter())
+        .find(|d| **d != nodes[0].id())
+        .unwrap();
+    let (y_at, k) = (at(&nodes, y), dir_of(&dirs, &nodes[at(&nodes, y)]));
+    // Its Shard directory lost while it is down, it is rebuilt from a Shard snapshot.
+    stop(kill(&network, &mut nodes, y_at));
+    for i in 0..150 {
+        write(&nodes[i as usize % 3], "searched", i);
+    }
+    let collection = dirs[k].path().join("collections").join(c.id.to_string());
+    std::fs::remove_dir_all(collection.join("shard-1")).unwrap();
+    network.heal();
+    let fs = Arc::new(HeldInstall::default());
+    let disk = Arc::clone(&fs) as Arc<dyn Fs>;
+    nodes.insert(y_at, up_on(disk, &configs[k], &network));
+    until(Duration::from_secs(60), "an install under way", || {
+        fs.waits.load(Ordering::SeqCst)
+    });
+    let drain = nodes[0].coordinator.drain(x, true);
+    runtime().block_on(drain).unwrap();
+    // Whether the Replica of Shard `identity` there runs under its Node's id.
+    let promoted = |identity| {
+        running(&nodes[y_at], identity)
+            .is_some_and(|r| r.raft().metrics().borrow_watched().id == y.as_u128())
+    };
+    until(
+        Duration::from_secs(60),
+        "one taken out, the other hosted",
+        || match &nodes[y_at].coordinator.replicas(c.id)[..] {
+            [other] => promoted(other.identity),
+            _ => false,
+        },
+    );
+    fs.released.store(true, Ordering::SeqCst);
+    until(Duration::from_secs(60), "both promoted", || {
+        (0..2).all(|s| promoted(c.identity(s)))
+    });
+    until(Duration::from_secs(120), "drained", || {
+        let catalog = same(&nodes);
+        let shards = &catalog.collection(1, "searched").unwrap().shards;
+        (shards.iter()).all(|s| !s.placement.contains(&x) && s.replacements.is_empty())
+    });
+    assert!(nodes[y_at].coordinator.not_open().is_empty());
 }
 
 /// On 5 Nodes, a Shard of 3 Data Replicas and a Search-only Replica, its Node `y` drains, the
