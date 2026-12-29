@@ -837,7 +837,8 @@ impl Coordinator {
     /// behind, as a Move's hand-over leaves one; held so for the ingest wait, it answers 503
     /// (clustering design section 6.1). Every round's call to another Node is answered by nine
     /// tenths of the
-    /// request deadline, or the search answers 503 ([`answered_by`]). With `allow_partial`, the
+    /// request deadline, or the search answers 503 ([`answered_by`]). With `allow_partial`, or
+    /// `allow_stale` on a Collection with a Replication group, the
     /// clauses round's calls are answered by half the request deadline, and once a Replica is
     /// passed over the round runs again within half the time then left, so the rounds after have
     /// time; a Shard without a Replication group the clauses round does not reach, or whose Node
@@ -852,8 +853,10 @@ impl Coordinator {
         let until = start + deadline * 9 / 10;
         let catalog = self.catalog.snapshot();
         let c = self.active(&catalog, tenant, collection)?;
-        // So that the rounds after the clauses have time once a Node is left out.
-        let clauses_until = match request.allow_partial {
+        // So that the rounds after the clauses have time once a Node is left out, or another
+        // Replica, asked stale; a Shard of one copy has no other to ask.
+        let another = request.allow_stale && c.shards.iter().any(|s| s.replicated());
+        let clauses_until = match request.allow_partial || another {
             true => start + deadline / 2,
             false => until,
         };
@@ -1039,7 +1042,7 @@ impl Coordinator {
                         locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
                     // The clauses round again, given half the time left if its bound passed, as
                     // when a Replica did not answer by it: the next Replica has time, and the
-                    // rounds after it theirs. Without `allow_partial` its bound is `until`.
+                    // rounds after it theirs. By the default policy its bound is `until`.
                     let now = Instant::now();
                     search.4 .0 = clauses_until.max(now + until.saturating_duration_since(now) / 2);
                     found = self.rounds(&catalog, c, search, (&out, &asked, &why)).await;

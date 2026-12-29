@@ -1939,7 +1939,8 @@ fn a_search_allowing_partial_results_answers_from_the_shards_that_answer_and_say
 
 /// thoth-ng-yyyx.80: with `allow_partial`, a Node that takes a search's clauses round and does
 /// not answer it by half the request deadline is left out, and the search answers from the
-/// other Shards before nine tenths of it; without, 503 at nine tenths (thoth-ng-yyyx.72).
+/// other Shards before nine tenths of it; without, 503 at nine tenths (thoth-ng-yyyx.72), with
+/// `allow_stale` too, a Shard of one copy having no other Replica to ask (thoth-ng-5eyq.103).
 #[test]
 fn a_partial_search_leaves_out_a_node_that_does_not_answer_by_half_the_request_deadline() {
     let network = InMemoryNetwork::new(0, Faults::default());
@@ -1985,14 +1986,15 @@ fn a_partial_search_leaves_out_a_node_that_does_not_answer_by_half_the_request_d
     assert_eq!(found["coverage"], coverage, "{found}");
     assert_eq!(shards_in(&found, "hits"), BTreeSet::from([kept]), "{found}");
     assert!(!shards_in(&found, "freshness").contains(&silent), "{found}");
-    let start = Instant::now();
-    let (status, failed) = search(&nodes[0], "articles", &text);
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
-    assert!(
-        start.elapsed() >= deadline * 9 / 10,
-        "{:?}",
-        start.elapsed()
-    );
+    let mut stale = text.clone();
+    stale["allow_stale"] = json!(true);
+    for request in [&text, &stale] {
+        let start = Instant::now();
+        let (status, failed) = search(&nodes[0], "articles", request);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+        let took = start.elapsed();
+        assert!(took >= deadline * 9 / 10, "{took:?}: {request}");
+    }
 }
 
 /// thoth-ng-yyyx.90: with `allow_partial`, a Node that answers a search's clauses round and then
