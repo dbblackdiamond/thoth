@@ -651,6 +651,12 @@ fn a_replica_of_before_its_node_behind_the_catalog_serves_as_one_cut_off_from_it
     let data = |k: &usize| c.shards[0].data_replicas.contains(&nodes[*k].id());
     let mut held = (1..4).filter(data);
     let (behind, s) = (held.next().unwrap(), held.next().unwrap());
+    // What it answers a search is what its index covers.
+    until(Duration::from_secs(60), "its index covers it all", || {
+        let shard = running(&nodes[behind], identity).unwrap().shard().unwrap();
+        let covered = shard.pin().manifest().segment_coverage();
+        covered >= shard.applied().unwrap().seq
+    });
     let saved: Arc<Mutex<Option<Handler>>> = Arc::default();
     let keep = Arc::clone(&saved);
     network.wrap(&nodes[behind].id().to_string(), move |handler: Handler| {
