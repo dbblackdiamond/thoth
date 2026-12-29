@@ -212,6 +212,23 @@ fn fail_at_k_fails_exactly_the_kth_operation_of_each_kind() {
     }
 }
 
+/// A removal fails by its file's name, each time, however many others come before it.
+#[test]
+fn every_removal_of_a_file_of_a_name_fails_and_removes_nothing() {
+    let rig = rig();
+    let [kept, other] = ["kept", "other"].map(|name| rig.root.join(name));
+    for path in [&kept, &other] {
+        rig.fault.create(path).unwrap();
+    }
+    rig.fault.fail_removing("kept");
+    rig.fault.remove(&other).unwrap();
+    for _ in 0..2 {
+        let refused = rig.fault.remove(&kept);
+        assert!(matches!(refused, Err(FsError::Injected { .. })));
+    }
+    assert!(kept.exists() && !other.exists());
+}
+
 #[test]
 fn an_injected_append_failure_writes_nothing() {
     let mut rig = rig();

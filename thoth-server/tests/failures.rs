@@ -338,25 +338,29 @@ fn a_drop_step_that_fails_leaves_the_collection_dropping_and_the_next_start_fini
     let id = {
         let rt = runtime();
         let (coordinator, router) = open_on(fault.clone(), dir.path());
+        let articles_path = format!("{COLLECTIONS}/articles");
         let id = rt.block_on(async {
             let (status, created) =
                 call(&router, "POST", COLLECTIONS, &articles(2).to_string()).await;
             assert_eq!(status, StatusCode::CREATED);
             ok(&router, "PUT", &document("doc-1"), &article(1)).await;
-            // Deleting the Collection's files fails at its first removal.
-            let removals = fault.op_count(OpKind::Remove);
-            fault.fail_at(OpKind::Remove, removals + 1);
-            let articles_path = format!("{COLLECTIONS}/articles");
+            // Deleting the Collection's files fails at its Shards' `CURRENT`, which nothing but a
+            // drop removes: the Shards' own threads remove other files meanwhile.
+            fault.fail_removing("CURRENT");
             let (status, _) = call(&router, "DELETE", &articles_path, "").await;
             assert_eq!(status, StatusCode::ACCEPTED);
             let started = Instant::now();
-            while fault.op_count(OpKind::Remove) <= removals {
+            while fault.crash_point_hits("drop.keyspaces_removed") == 0 {
                 assert!(started.elapsed() < Duration::from_secs(60), "the drop runs");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            // The drop gives up: the Collection stays dropping and its name taken, and the
-            // Server stays ready.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            created["id"].as_str().unwrap().to_owned()
+        });
+        // Dropping the runtime waits for the drop task, which gave up: the Collection stays
+        // dropping and its name taken, and the Server stays ready.
+        drop(rt);
+        let rt = runtime();
+        rt.block_on(async {
             let (status, got) = call(&router, "GET", &articles_path, "").await;
             assert_eq!(
                 (status, &got["state"]),
@@ -370,9 +374,7 @@ fn a_drop_step_that_fails_leaves_the_collection_dropping_and_the_next_start_fini
             );
             assert_eq!(coordinator.not_open(), []);
             assert_eq!(coordinator.stopping(), None);
-            created["id"].as_str().unwrap().to_owned()
         });
-        // The drop task holds the Engine until it returns; dropping the runtime waits for it.
         drop((coordinator, router, rt));
         id
     };

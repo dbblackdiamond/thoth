@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 ///
 /// Operations are counted per [`OpKind`] from creation, 1-based. A fault fires once:
 /// - [`FaultFs::fail_at`]: the op is not performed and returns [`FsError::Injected`].
+/// - [`FaultFs::fail_removing`]: so is every removal of a file of that name.
 /// - [`FaultFs::crash_at`]: the op is not performed and the power is cut.
 /// - [`FaultFs::tear_append`]: the append writes a prefix, then the power is cut.
 ///
@@ -150,6 +151,8 @@ enum Fault {
 struct State {
     counts: HashMap<OpKind, u64>,
     faults: HashMap<(OpKind, u64), Fault>,
+    /// The names of files whose removal fails.
+    kept: HashSet<String>,
     /// Crash point name -> the hit (1-based, counted from creation) that cuts the power.
     armed: HashMap<String, u64>,
     /// Crash point name -> the hit that fails, without cutting the power.
@@ -393,6 +396,12 @@ impl FaultFs {
         self.shared.state().faults.insert((op, nth), Fault::Fail);
     }
 
+    /// Every removal of a file named `name` fails without being performed, whichever thread asks
+    /// it: where others remove files of other names meanwhile, no count says which is next.
+    pub fn fail_removing(&self, name: &str) {
+        self.shared.state().kept.insert(name.to_owned());
+    }
+
     /// The `nth` operation of kind `op` is not performed and the power is cut.
     pub fn crash_at(&self, op: OpKind, nth: u64) {
         self.shared.state().faults.insert((op, nth), Fault::Crash);
@@ -605,6 +614,13 @@ impl Fs for FaultFs {
 
     fn remove(&self, path: &Path) -> Result<(), FsError> {
         self.namespace_op(OpKind::Remove, &[parent(path)], &[path], || {
+            let state = self.shared.state();
+            let name = path.file_name().and_then(|n| n.to_str());
+            if name.is_some_and(|n| state.kept.contains(n)) {
+                let (op, nth) = (OpKind::Remove, state.counts[&OpKind::Remove]);
+                return Err(FsError::Injected { op, nth });
+            }
+            drop(state);
             self.import(path)?;
             self.inner.remove(path)?;
             let model = &mut self.shared.state().model;
