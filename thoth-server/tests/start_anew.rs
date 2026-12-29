@@ -557,6 +557,8 @@ fn a_replicated_shard_every_replica_of_which_lost_its_state_is_reset_with_every_
         let why = answer["error"]["message"].as_str().unwrap();
         why.contains("reset it, which opens it empty")
     });
+    // A Leader counts a Node down until its first answer since that Leader's election.
+    counted_down(&nodes[1], &[]);
     until(Duration::from_secs(60), "the reset's dry run", || {
         let answer = reset(false);
         if let Err(ApiError::ResetRefused(why)) = &answer {
@@ -568,10 +570,12 @@ fn a_replicated_shard_every_replica_of_which_lost_its_state_is_reset_with_every_
     let asked = asked.unwrap();
     assert!(!asked.made && asked.lost.contains(&ids[2]), "{asked:?}");
     assert_eq!(nodes[1].shard().shard_incarnation, 0, "nothing changed");
-    // Refused, changing nothing, where a Node's rebuild changed the Collection meanwhile.
+    // Refused, changing nothing, where a Node's rebuild changed the Collection meanwhile, or a
+    // Leader elected meanwhile has yet to hear from the Node named.
+    let again = |why: &str| why.contains("changed at version") || why.ends_with("is down");
     until(Duration::from_secs(60), "the reset", || match reset(true) {
         Ok(reset) => reset.made && reset.node == ids[2],
-        Err(ApiError::ResetRefused(why)) if why.contains("changed at version") => false,
+        Err(ApiError::ResetRefused(why)) if again(&why) => false,
         // Made, and its Node slower to run it than the call waits.
         Err(ApiError::ClusterUnavailable(why)) => why.contains("starts anew"),
         other => panic!("{other:?}"),
