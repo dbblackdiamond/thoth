@@ -415,7 +415,7 @@ impl Coordinator {
         // shortcut: a recovery made between this look and the change's commit, 10 s at most, that
         // gives the id again to a Move of the Shard to this Node takes the change for that Move,
         // as nothing in it names the recovery it was proposed under; lift it with a change that
-        // does, if recoveries come to be made by themselves (thoth-ng-5eyq.108)
+        // does, if recoveries come to be made by themselves (thoth-ng-5eyq.110)
         let catalog = self.catalog.snapshot();
         let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
         let listed = matches!(listed, Some((_, _, MoveStep::Bootstrap)));
