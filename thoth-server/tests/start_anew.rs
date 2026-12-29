@@ -23,7 +23,11 @@ use thoth_replication::group::{incarnation_of, Replica};
 use thoth_server::catalog::{Collection, ShardRange, StartedFrom};
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator};
+use thoth_server::shard_service::{Holding, ShardClient};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
+use tracing::field::Field;
+use tracing::subscriber::Interest;
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use uuid::Uuid;
 
 struct Node {
@@ -1055,6 +1059,114 @@ fn a_node_whose_start_the_recovered_catalog_awaits_again_is_placed_with_what_it_
     }
 }
 
+/// Collection `kept` of two Shards on 3 Nodes, each holding both, and the Node one of whose Replicas,
+/// of the first Shard, installs a Shard snapshot, held as its disk selects what it imported: each
+/// Node's files, and that Node's place.
+#[allow(clippy::type_complexity)]
+fn installing() -> (
+    Arc<InMemoryNetwork>,
+    Vec<tempfile::TempDir>,
+    Vec<Arc<Stalled>>,
+    Vec<Node>,
+    Collection,
+    usize,
+) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let slow: Vec<_> = (0..3).map(|_| Stalled::at("shard-1")).collect();
+    let nodes: Vec<Node> = (dirs.iter().zip(&slow))
+        .map(|(dir, fs)| {
+            let mut config = node_config(dir.path());
+            // A Replica a few dozen entries behind is sent a Shard snapshot.
+            config.server.replication_retention = Some((16, 16));
+            config.server.snapshot_chunk_bytes = Some(4 << 10);
+            fs.release();
+            up_as(fs.clone(), &config, &network)
+        })
+        .collect();
+    let first = nodes[0].id().to_string();
+    for node in &nodes[1..] {
+        let joined = node.coordinator.join(first.clone());
+        runtime().block_on(joined).unwrap();
+    }
+    let decl = json!({
+        "name": "kept", "shards": 2, "data_replicas": 3, "search_replicas": 3,
+        "fields": { "title": { "text": {} } }
+    });
+    let decl = decl.to_string();
+    answered(&[StatusCode::CREATED], || {
+        call(&nodes[0].api, "POST", COLLECTIONS, &decl)
+    });
+    let c = nodes[0].coordinator.catalog();
+    let c = c.collection(1, "kept").unwrap().clone();
+    let identity = c.identity(0);
+    let p = led(&nodes, identity);
+    let k = (1..3).find(|k| *k != p).unwrap();
+    // Behind what the others retain of the Shard.
+    for (_, other) in nodes.iter().enumerate().filter(|(n, _)| *n != k) {
+        network.partition(&nodes[k].id().to_string(), &other.id().to_string());
+    }
+    for i in 0..150 {
+        write(&nodes[p], i);
+    }
+    slow[k].arm();
+    network.heal();
+    until(Duration::from_secs(60), "its install reached", || {
+        slow[k].reached()
+    });
+    (network, dirs, slow, nodes, c, k)
+}
+
+/// The group of `c`'s first Shard started anew through `node` from `from`, asked again while a
+/// Node's report changes the Collection, or the Catalog has no Leader.
+fn start_anew(node: &Node, c: &Collection, from: StartedFrom) -> Result<(), ApiError> {
+    loop {
+        let read = node.coordinator.catalog();
+        let read = read.collection(1, "kept").unwrap().version;
+        let asked = node.coordinator.start_group_anew((c.id, 1), read, 1, from);
+        match runtime().block_on(asked) {
+            Err(ApiError::ResetRefused(why)) if why.contains("changed at version") => {}
+            Err(ApiError::ClusterUnavailable(why)) if !why.contains("starts anew") => {
+                println!("{why}");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            started => return started,
+        }
+    }
+}
+
+/// What holds an install over a Replica's state at its last line logged, if set: the generation it
+/// switched from let go, the one it put in place still held by its Replica's state machine, whose
+/// task it ends. The tests of this file that install over a state run one at a time ([`INSTALLS`]).
+static ENDING: Mutex<Option<Arc<Stalled>>> = Mutex::new(None);
+static INSTALLS: Mutex<()> = Mutex::new(());
+
+struct Lines;
+
+impl<S: tracing::Subscriber> Layer<S> for Lines {
+    fn register_callsite(&self, line: &'static tracing::Metadata<'static>) -> Interest {
+        match line.target() == "thoth_replication::group" {
+            true => Interest::always(),
+            false => Interest::never(),
+        }
+    }
+
+    fn on_event(&self, line: &tracing::Event<'_>, _: Context<'_, S>) {
+        let mut told = String::new();
+        line.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            if field.name() == "message" {
+                told = format!("{value:?}");
+            }
+        });
+        if told.starts_with("Shard snapshot installed") {
+            let ending = ENDING.lock().unwrap().clone();
+            if let Some(ending) = ending {
+                ending.wait();
+            }
+        }
+    }
+}
+
 /// A Shard's group starts anew as one of its Replicas installs a Shard snapshot of the group of
 /// before, its disk slow to select what it imported, on a Node that holds another Shard of the
 /// Collection. That Node named the survivor, its Replica opens over the generation installed and
@@ -1062,71 +1174,16 @@ fn a_node_whose_start_the_recovered_catalog_awaits_again_is_placed_with_what_it_
 /// generation hosted once its Replica was taken out (thoth-ng-5eyq.98): neither happens.
 #[test]
 fn a_shard_snapshot_being_installed_as_its_group_starts_anew_ends_with_its_replica() {
+    let _one = INSTALLS.lock().unwrap_or_else(|p| p.into_inner());
     for named in [true, false] {
         println!("the Node installing named the survivor {named}");
-        let network = InMemoryNetwork::new(0, Faults::default());
-        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        let slow: Vec<_> = (0..3).map(|_| Stalled::at("shard-1")).collect();
-        let nodes: Vec<Node> = (dirs.iter().zip(&slow))
-            .map(|(dir, fs)| {
-                let mut config = node_config(dir.path());
-                // A Replica a few dozen entries behind is sent a Shard snapshot.
-                config.server.replication_retention = Some((16, 16));
-                config.server.snapshot_chunk_bytes = Some(4 << 10);
-                fs.release();
-                up_as(fs.clone(), &config, &network)
-            })
-            .collect();
-        let first = nodes[0].id().to_string();
-        for node in &nodes[1..] {
-            let joined = node.coordinator.join(first.clone());
-            runtime().block_on(joined).unwrap();
-        }
-        let decl = json!({
-            "name": "kept", "shards": 2, "data_replicas": 3, "search_replicas": 3,
-            "fields": { "title": { "text": {} } }
-        });
-        let decl = decl.to_string();
-        answered(&[StatusCode::CREATED], || {
-            call(&nodes[0].api, "POST", COLLECTIONS, &decl)
-        });
-        let c = nodes[0].coordinator.catalog();
-        let c = c.collection(1, "kept").unwrap().clone();
+        let (network, _dirs, slow, nodes, c, k) = installing();
         let identity = c.identity(0);
-        let p = led(&nodes, identity);
-        let k = (1..3).find(|k| *k != p).unwrap();
-        // Behind what the others retain of the Shard.
-        for (_, other) in nodes.iter().enumerate().filter(|(n, _)| *n != k) {
-            network.partition(&nodes[k].id().to_string(), &other.id().to_string());
-        }
-        for i in 0..150 {
-            write(&nodes[p], i);
-        }
-        slow[k].arm();
-        network.heal();
-        until(Duration::from_secs(60), "its install reached", || {
-            slow[k].reached()
-        });
         let other = (0..3).find(|n| *n != k).unwrap();
         let node = nodes[if named { k } else { other }].id();
         let from = StartedFrom::Survivor { node };
         std::thread::scope(|on| {
-            let starting = on.spawn(|| loop {
-                let through = &nodes[0].coordinator;
-                let read = through.catalog();
-                let read = read.collection(1, "kept").unwrap().version;
-                let asked = through.start_group_anew((c.id, 1), read, 1, from);
-                match runtime().block_on(asked) {
-                    // A Node's report meanwhile.
-                    Err(ApiError::ResetRefused(why)) if why.contains("changed at version") => {}
-                    // The Catalog's Leader just elected, the Node behind back.
-                    Err(ApiError::ClusterUnavailable(why)) if !why.contains("starts anew") => {
-                        println!("{why}");
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                    started => return started,
-                }
-            });
+            let starting = on.spawn(|| start_anew(&nodes[0], &c, from));
             until(Duration::from_secs(60), "its Node told", || {
                 nodes[k].shard().shard_incarnation == 1
             });
@@ -1151,5 +1208,102 @@ fn a_shard_snapshot_being_installed_as_its_group_starts_anew_ends_with_its_repli
         for node in nodes {
             stop(&network, node);
         }
+    }
+}
+
+/// A Replica whose stop finds an install under way opens again only once that install let go of the
+/// Shard: past the generation it switched from, closed, it still holds the one it put in place,
+/// which opens once at a time. The Node then opens it, where an open before finds it held and leaves
+/// the Replica not open until the Node restarts.
+#[test]
+fn a_replica_opens_again_only_once_an_install_its_stop_found_let_go_of_its_shard() {
+    let _one = INSTALLS.lock().unwrap_or_else(|p| p.into_inner());
+    let (network, _dirs, slow, nodes, c, k) = installing();
+    let ending = Stalled::at("");
+    *ENDING.lock().unwrap() = Some(Arc::clone(&ending));
+    let lines = tracing_subscriber::registry().with(Lines);
+    tracing::subscriber::set_global_default(lines).unwrap();
+    let from = StartedFrom::Survivor {
+        node: nodes[k].id(),
+    };
+    std::thread::scope(|on| {
+        let starting = on.spawn(|| start_anew(&nodes[0], &c, from));
+        until(Duration::from_secs(60), "its Node told", || {
+            nodes[k].shard().shard_incarnation == 1
+        });
+        slow[k].release();
+        until(Duration::from_secs(60), "its install about to end", || {
+            ending.reached()
+        });
+        // Long enough for an open that did not wait.
+        std::thread::sleep(Duration::from_secs(3));
+        let (_, ready) = readyz(&nodes[k]);
+        let runs = running(&nodes[k], c.identity(0)).is_some();
+        *ENDING.lock().unwrap() = None;
+        ending.release();
+        assert_eq!(ready["not_open"], json!([]), "it waits: {ready}");
+        assert!(!runs, "it waits");
+        println!("{:?}", starting.join().unwrap());
+    });
+    restored(&nodes, &c, (3, 0), 1);
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// Asked what it holds of a Shard by a call that read its Collection at a version its Catalog has
+/// yet to reach, a Node answers once its Catalog does; past 5 s, that it is not open, as the change
+/// that places it there may be the next it applies.
+#[test]
+fn a_node_whose_catalog_is_behind_says_what_it_holds_once_it_caught_up_and_within_5_s() {
+    let (network, _dirs, nodes, c) = kept_on(5, 3, 3);
+    let identity = c.identity(0);
+    // Not the first, which leads the Catalog.
+    let placed = |k: &usize| c.shards[0].placement.contains(&nodes[*k].id());
+    let k = (1..5).find(|k| !placed(k)).unwrap();
+    let id = nodes[k].id().to_string();
+    let saved: Arc<Mutex<Option<Handler>>> = Arc::default();
+    let keep = Arc::clone(&saved);
+    network.wrap(&id, move |handler: Handler| {
+        *keep.lock().unwrap() = Some(Arc::clone(&handler));
+        Arc::new(move |request: Vec<u8>| match catalog_append(&request) {
+            true => Box::pin(std::future::pending::<Vec<u8>>()),
+            false => handler(request),
+        })
+    });
+    let alter = json!({ "put_fields": { "author": { "text": {} } } }).to_string();
+    let path = format!("{COLLECTIONS}/kept");
+    println!(
+        "{:?}",
+        runtime().block_on(call(&nodes[0].api, "PATCH", &path, &alter))
+    );
+    let read = nodes[0].coordinator.catalog();
+    let read = read.collection(1, "kept").unwrap().version;
+    assert!(read > c.version);
+    let key = Some(blake3::hash(b"cluster-key-for-tests"));
+    let client = ShardClient::new(network.keyed(key).transport("a test"), &id);
+    let ask = |read| {
+        let began = Instant::now();
+        let held = runtime().block_on(client.replica_held(identity, read));
+        (held.unwrap().1, began.elapsed())
+    };
+    let (held, took) = ask(c.version);
+    assert_eq!(held, Holding::Nothing {}, "it is not behind that version");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    let (held, took) = ask(read);
+    let behind = matches!(&held, Holding::NotOpen { why } if why.contains("behind"));
+    assert!(behind, "{held:?}");
+    assert!(took >= Duration::from_secs(5), "{took:?}");
+    let caught_up = std::thread::scope(|on| {
+        let asked = on.spawn(|| ask(read));
+        std::thread::sleep(Duration::from_secs(1));
+        let handler = saved.lock().unwrap().take().unwrap();
+        network.wrap(&id, move |_| handler);
+        asked.join().unwrap()
+    });
+    assert_eq!(caught_up.0, Holding::Nothing {});
+    assert!(caught_up.1 >= Duration::from_millis(900), "{caught_up:?}");
+    for node in nodes {
+        stop(&network, node);
     }
 }
