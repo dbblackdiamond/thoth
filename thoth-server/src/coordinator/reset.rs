@@ -39,6 +39,11 @@ use thoth_engine::log::ShardIdentity;
 use thoth_replication::group::entry_id;
 use uuid::Uuid;
 
+/// How long a Node asked what it holds of a Shard waits for its Catalog to reach the version the
+/// call read, before it says it is behind: a change made just before the call, as another reset's,
+/// may be on its way to it. Within the call's wait for the answer ([`ASK_WAIT`]).
+const BEHIND: Duration = Duration::from_secs(5);
+
 /// What the reset of a Shard makes ([`Coordinator::reset_shard`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reset {
@@ -302,15 +307,22 @@ impl Coordinator {
     /// files hold, read from its Replication WAL; each as its Catalog, read before it looked, has
     /// the Shard ([`judged`]). Its caller read the Collection at version `read`, and commits its
     /// change only at that version: so what this Node may start by a change past it is no matter,
-    /// and what it may start by one up to it is told.
+    /// and what it may start by one up to it is told, its Catalog waited for up to [`BEHIND`].
     pub(super) async fn replica_held(
         self: &Arc<Self>,
         identity: ShardIdentity,
         read: u64,
     ) -> Holding {
-        let (catalog, here) = (self.catalog.snapshot(), self.node_id());
+        let (asked, here) = (Instant::now(), self.node_id());
+        let (catalog, behind) = loop {
+            let catalog = self.catalog.snapshot();
+            let behind = locate(&catalog, identity).is_none_or(|(c, _)| c.version < read);
+            if !behind || asked.elapsed() >= BEHIND {
+                break (catalog, behind);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         let located = locate(&catalog, identity);
-        let behind = located.is_none_or(|(c, _)| c.version < read);
         if let Some(held) = self.running_held(identity).await {
             return judged(held, None, here, behind);
         }
@@ -500,7 +512,7 @@ fn copy_left(
     for (n, held) in held.iter().filter(|(n, _)| named.contains(n)) {
         match held {
             Err(why) => return Some(format!("Node {n}, which it names, is up and does not say what it holds ({why}): stop it, and call again")),
-            Ok(Holding::NotOpen { why }) => return Some(format!("Node {n} may hold it, its Replica there not open ({why}): restart that Node, or stop it, and call again")),
+            Ok(Holding::NotOpen { why }) => return Some(format!("Node {n} may hold it, its Replica there not open ({why}): wait for it, or restart or stop that Node, and call again")),
             Ok(Holding::State { halted: Some(_), .. }) if *n == onto => started = true,
             Ok(Holding::State { last, halted: Some(why), .. }) => return Some(format!("Node {n} holds it {}, its Replica halted ({why}): restart that Node, which may clear it, or stop it, and call again", through(last))),
             Ok(Holding::State { last, halted: None, .. }) => return Some(format!("Node {n} holds it {}", through(last))),
