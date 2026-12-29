@@ -850,7 +850,7 @@ impl Coordinator {
     ) -> Result<SearchResults, ApiError> {
         let (start, deadline) = (Instant::now(), self.server.request_deadline);
         let until = start + deadline * 9 / 10;
-        let catalog = self.catalog.snapshot();
+        let catalog = self.resolve(tenant, collection).await?;
         let c = self.active(&catalog, tenant, collection)?;
         // So that the rounds after the clauses have time once a Node is left out.
         // shortcut: by the default policy, and with `allow_stale` alone, a Node that takes the call
@@ -970,7 +970,7 @@ impl Coordinator {
                         }
                         last.insert(key, e);
                     }
-                    let catalog = self.catalog.snapshot();
+                    let catalog = self.later(&catalog);
                     let (c, at) = locate(&catalog, shard).ok_or(ApiError::ShardUnavailable)?;
                     let refusing = (refusing.into_iter())
                         .filter_map(|(shard, from)| Some((locate(&catalog, shard)?.1, from)))
@@ -1038,7 +1038,7 @@ impl Coordinator {
                             asked.values_mut().for_each(Asked::paused);
                         }
                     }
-                    let catalog = self.catalog.snapshot();
+                    let catalog = self.later(&catalog);
                     let (c, _) =
                         locate(&catalog, c.identity(0)).ok_or(ApiError::ShardUnavailable)?;
                     // The clauses round again, given half the time left if its bound passed, as

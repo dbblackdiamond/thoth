@@ -3195,6 +3195,7 @@ impl Local {
             transport,
             log,
             Arc::clone(&applied),
+            Arc::clone(&self.caught_up),
             self.reconciled.subscribe(),
             Arc::new(stop),
         );
@@ -3545,6 +3546,45 @@ impl CatalogStore {
     /// before the Catalog it is to vouch for.
     pub fn caught_up(&self) -> bool {
         self.local.caught_up.load(Ordering::SeqCst)
+    }
+
+    /// Whether this Node speaks for the Catalog ([`raft::speaks`]). Asked before the Catalog it is
+    /// to vouch for is read.
+    pub(crate) async fn speaks(&self) -> bool {
+        raft::speaks(&self.raft(), self.caught_up()).await
+    }
+
+    /// [`Self::speaks`], for a change checked on a thread of its own. Blocking.
+    pub(crate) fn speaks_blocking(&self) -> bool {
+        self.local.block_on(self.speaks())
+    }
+
+    /// Another Node's Catalog, of its Collections `name` of Tenant `tenant_id` alone, if listed,
+    /// for a request here naming it, as this Node does not list it and does not speak for the
+    /// Catalog ([`raft::listed`]); `None` where no Node can say. For that request only: this Node
+    /// neither keeps it nor applies anything of it. It holds nothing of that Collection, whatever
+    /// that Catalog places on it, so it is taken out of the replicated Shards' Replicas, for each
+    /// op to go to another; a Shard of one copy placed here is unavailable, as one not open yet.
+    pub(crate) async fn listed_elsewhere(&self, tenant_id: u64, name: &str) -> Option<Catalog> {
+        let (here, held) = (self.id(), self.snapshot());
+        let others: Vec<String> = (held.nodes.iter())
+            .filter(|(id, _)| **id != here)
+            .filter_map(|(_, n)| n.addr.cluster.clone())
+            .collect();
+        let term = self.raft().metrics().borrow_watched().current_term;
+        let ask = raft::Message::Collection {
+            recoveries: raft::recoveries(term),
+            tenant_id,
+            name: name.to_owned(),
+        };
+        let mut listed = raft::listed(&*self.transport(), &others, &ask, held.version).await?;
+        let shards = (listed.collections.iter_mut()).flat_map(|c| &mut c.shards);
+        for s in shards.filter(|s| s.replicated()) {
+            s.placement.remove(&here);
+            s.data_replicas.remove(&here);
+            s.search_only_replicas.remove(&here);
+        }
+        Some(listed)
     }
 
     /// Tests only: as a start that met no Leader leaves this Node.

@@ -97,10 +97,11 @@ impl Coordinator {
         until: std::time::Instant,
     ) -> Result<(uuid::Uuid, bool), ApiError> {
         let _change = self.changes_by(until)?;
+        let speaks = self.catalog.speaks_blocking();
         let catalog = self.catalog.snapshot();
         let current = (catalog.collection(tenant_id, name))
             .filter(|c| c.state == CollectionState::Active)
-            .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?;
+            .ok_or_else(|| super::route::unlisted(name, speaks))?;
         let refuse = |why: String| Err(ApiError::InvalidRequest(why));
         let mut altered = current.clone();
         for field in &alter.drop_fields {

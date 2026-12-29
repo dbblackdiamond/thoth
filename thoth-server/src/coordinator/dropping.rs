@@ -83,10 +83,11 @@ impl Coordinator {
     ) -> Result<Collection, ApiError> {
         let tenant_id = self.serving(tenant)?;
         let _change = self.changes_by(until)?;
+        let speaks = self.catalog.speaks_blocking();
         let catalog = self.catalog.snapshot();
         let mut dropping = (catalog.collection(tenant_id, name))
             .filter(|c| c.state == CollectionState::Active)
-            .ok_or_else(|| ApiError::NotFound(format!("no Collection `{name}`")))?
+            .ok_or_else(|| super::route::unlisted(name, speaks))?
             .clone();
         // The drop is committed by this write and cannot be cancelled from here on. Refused, the
         // Collection is no longer active in the Leader's Catalog: an earlier drop committed, which

@@ -19,7 +19,7 @@ use crate::coordinator::ApiError;
 use crate::file_copy::{Chunk, FileRequest, Offered};
 use crate::groups::{GroupCall, GroupMessage, Imported, ProbeAnswer};
 use crate::raft::{
-    self, Applied, Join, JoinAnswer, Log, Message, NodeId, Promised, Seated, Types, Unseat,
+    self, Applied, Join, JoinAnswer, Listed, Log, Message, NodeId, Promised, Seated, Types, Unseat,
 };
 use crate::shard_ops::{Clauses, ShardJob};
 use crate::shard_service::{
@@ -107,8 +107,9 @@ const FIXTURES_0_0_4: &str = "tests/fixtures/v0.0.4";
 /// selection record), `wal/*` (a Replication WAL segment) and `shard-snapshot` (a Shard
 /// snapshot's transfer), which thoth-replication's `0_0_4` tests read beside the values they
 /// hold.
-const FILES_0_0_4: [&str; 12] = [
+const FILES_0_0_4: [&str; 13] = [
     "MANIFEST-000007",
+    "collection-asked.cbor",
     "data/raft-committed",
     "data/raft-log",
     "data/raft-snapshot",
@@ -2125,6 +2126,31 @@ fn a_0_0_4_promise_still_decodes() {
         last: Some(log_id(4, 60)),
     };
     message_0_0_4("promised.cbor", &Ok::<_, String>(promised));
+}
+
+/// A Node's ask for a Collection its Catalog does not list, and the answers to it: the Catalog of a
+/// Node that speaks for it, with that Collection alone, and a Node's that cannot say.
+#[test]
+fn the_0_0_4_ask_for_a_collection_and_its_answers_still_decode() {
+    let ask = Message::Collection {
+        recoveries: 1,
+        tenant_id: 1,
+        name: "activating".into(),
+    };
+    let mut catalog = (*applied_0_0_4().catalog).clone();
+    catalog.collections.retain(|c| c.name == "activating");
+    assert_eq!(catalog.collections.len(), 1);
+    let answers: [Result<Listed, String>; 2] = [
+        Ok(Listed {
+            speaks: true,
+            catalog: Some(catalog),
+        }),
+        Ok(Listed {
+            speaks: false,
+            catalog: None,
+        }),
+    ];
+    message_0_0_4("collection-asked.cbor", &(ask, answers));
 }
 
 /// A search's shard ops through replicated Shards, allowed to answer stale, their answer with

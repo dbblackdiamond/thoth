@@ -520,6 +520,9 @@ pub struct Coordinator {
     /// newest Seq its destination named held that the publish has yet to follow
     /// ([`Coordinator::follow_pin`]).
     pins: Mutex<BTreeMap<u64, u64>>,
+    /// By Tenant and name, the ask of the other Nodes for a Collection this Node does not list,
+    /// while a request here waits for one ([`Coordinator::resolve`]).
+    asks: Mutex<HashMap<(u64, String), std::sync::Weak<route::Ask>>>,
     /// Each configured key's hash, with its class.
     keys: Vec<(blake3::Hash, KeyClass)>,
     /// Set once the Server stops serving; readiness fails from then on.
@@ -959,6 +962,7 @@ impl Coordinator {
             bootstraps: Mutex::default(),
             exports: Mutex::default(),
             pins: Mutex::default(),
+            asks: Mutex::default(),
             keys,
             stop: watch::Sender::new(None),
             stats,
@@ -2542,8 +2546,9 @@ impl Coordinator {
         tenant: &str,
         name: &str,
     ) -> Result<CollectionInfo, ApiError> {
+        let catalog = self.resolve(tenant, name).await?;
         let tenant_id = self.serving(tenant)?;
-        match self.catalog.snapshot().collection(tenant_id, name) {
+        match catalog.collection(tenant_id, name) {
             Some(c) => self.info(c).await,
             None => Err(ApiError::NotFound(format!("no Collection `{name}`"))),
         }
@@ -2563,7 +2568,8 @@ impl Coordinator {
         Ok(listed)
     }
 
-    /// The active Collection `name` of `tenant` in `catalog`, once the Server serves.
+    /// The active Collection `name` of `tenant` in `catalog`, the one its request runs on
+    /// ([`Coordinator::resolve`]), once the Server serves.
     fn active<'a>(
         &self,
         catalog: &'a Catalog,
@@ -2584,7 +2590,7 @@ impl Coordinator {
         op_id: Option<Vec<u8>>,
         mutation: impl FnOnce(&Codec) -> Result<RecordBody, ApiError>,
     ) -> Result<Written, ApiError> {
-        let catalog = self.catalog.snapshot();
+        let catalog = self.resolve(tenant, collection).await?;
         let collection = self.active(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
         let mutation = mutation(&*self.codec(collection)?)?;
@@ -2645,7 +2651,7 @@ impl Coordinator {
         op_id: Option<Vec<u8>>,
         body: &[u8],
     ) -> Result<Vec<ShardPart>, ApiError> {
-        let catalog = self.catalog.snapshot();
+        let catalog = self.resolve(tenant, collection).await?;
         let collection = self.active(&catalog, tenant, collection)?;
         let codec = self.codec(collection)?;
         let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
@@ -2702,7 +2708,7 @@ impl Coordinator {
         (tenant, collection, pk): (&str, &str, &str),
         vectors: bool,
     ) -> Result<Document, ApiError> {
-        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
+        let (start, catalog) = (Instant::now(), self.resolve(tenant, collection).await?);
         let collection = self.active(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
         let (codec, key) = (self.codec(collection)?, pk.as_bytes().to_vec());

@@ -12,9 +12,11 @@
 //! Replication group runs on too.
 pub use thoth_replication::Runtime;
 
-use crate::catalog::{Catalog, Change, Level, NodeAddr, NodeRecord, NodeState, Outcome, RELEASE};
+use crate::catalog::{
+    Catalog, Change, CollectionState, Level, NodeAddr, NodeRecord, NodeState, Outcome, RELEASE,
+};
 use crate::transport::{self, Handler, Transport};
-use futures_util::TryStreamExt;
+use futures_util::stream::{FuturesUnordered, StreamExt, TryStreamExt};
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{
     ClientWriteError, Fatal, ForwardReason, ForwardToLeader, PreconditionFailed, RPCError,
@@ -43,6 +45,7 @@ use std::future::Future;
 use std::io;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -580,7 +583,7 @@ impl RaftStateMachine<Types> for StateMachine {
 const RECOVERY_SHIFT: u32 = 40;
 
 /// The count of recoveries the cluster had when it used `term`.
-fn recoveries(term: u64) -> u64 {
+pub(crate) fn recoveries(term: u64) -> u64 {
     term >> RECOVERY_SHIFT
 }
 
@@ -889,6 +892,25 @@ pub(crate) enum Message {
         ask: VoteRequest<Types>,
         keep: bool,
     },
+    /// Asks what the Node's Catalog says of Collection `name` of Tenant `tenant_id`
+    /// ([`Listed`]), from a Node that does not speak for the Catalog ([`speaks`]) and follows
+    /// `recoveries` recoveries of it. Answered from that Catalog alone, never asked on. Since
+    /// 0.0.4: a Node of an earlier release answers an error, as any message it does not know.
+    Collection {
+        recoveries: u64,
+        tenant_id: u64,
+        name: String,
+    },
+}
+
+/// A Node's answer to a [`Message::Collection`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Listed {
+    /// Whether it speaks for the Catalog ([`speaks`]): a Collection it does not list is none.
+    pub speaks: bool,
+    /// Its Catalog, of whose Collections it holds the one asked for alone, if listed. `None`: it
+    /// cannot say, as it neither speaks for the Catalog nor lists the Collection active.
+    pub catalog: Option<Catalog>,
 }
 
 /// A Node's side of the Raft group's messages: it reaches the other Nodes at their cluster
@@ -1059,10 +1081,57 @@ pub async fn reconciled(transport: &dyn Transport, to: &str, version: u64) -> Re
     answer.map_err(|e| e.to_string())?
 }
 
+/// How long the Nodes asked what they list of a Collection ([`Message::Collection`]) are waited
+/// for.
+const LISTED_WITHIN: Duration = Duration::from_secs(1);
+
+/// The Catalog to serve a request naming the Collection that `ask`, a [`Message::Collection`],
+/// asks the Nodes at the cluster addresses `to` for, all at once: the first that comes of a Node
+/// that speaks for the Catalog ([`speaks`]), whether it lists the Collection or not; none within
+/// [`LISTED_WITHIN`], or once each answered, the latest of those that list it active, if later
+/// than `held`, the asking Node's version. The Shards refuse a Collection dropped since that one.
+pub(crate) async fn listed(
+    transport: &dyn Transport,
+    to: &[String],
+    ask: &Message,
+    held: u64,
+) -> Option<Catalog> {
+    let ask = cbor(ask);
+    let mut answers: FuturesUnordered<_> =
+        (to.iter().map(|to| transport.call(to, ask.clone()))).collect();
+    let mut behind: Option<Catalog> = None;
+    let told = async {
+        while let Some(answer) = answers.next().await {
+            let answer = answer.ok().and_then(|a| {
+                ciborium::from_reader::<Result<Listed, String>, _>(a.as_slice())
+                    .ok()?
+                    .ok()
+            });
+            let Some(Listed {
+                speaks,
+                catalog: Some(catalog),
+            }) = answer
+            else {
+                continue;
+            };
+            if speaks {
+                return Some(catalog);
+            }
+            if catalog.version > behind.as_ref().map_or(held, |b| b.version) {
+                behind = Some(catalog);
+            }
+        }
+        None
+    };
+    let told = tokio::time::timeout(LISTED_WITHIN, told).await;
+    told.ok().flatten().or(behind)
+}
+
 /// What a Node serves to the others: their Raft messages, answered by `raft`, their Catalog
 /// changes, and their [`Join`]s, passed on to the Leader through `transport`, each answered
 /// against the Catalog `applied` holds, a recovery's ask for a promise against it and `log`
-/// too, and the Catalog version it has reconciled to, from `reconciled`. Each arrives through
+/// too, the Catalog version it has reconciled to, from `reconciled`, and what it lists of a
+/// Collection, `caught_up` telling whether it has caught up since its start. Each arrives through
 /// the network, which refused it unless it held this Node's cluster key. An append from its
 /// Leader that this release cannot read is told to `stop` ([`cannot_follow`]).
 pub fn handler(
@@ -1070,6 +1139,7 @@ pub fn handler(
     transport: Arc<dyn Transport>,
     log: LogStore,
     applied: Arc<Mutex<Applied>>,
+    caught_up: Arc<AtomicBool>,
     reconciled: watch::Receiver<u64>,
     stop: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Handler {
@@ -1078,6 +1148,7 @@ pub fn handler(
         let (raft, transport, log) = (raft.clone(), Arc::clone(&transport), log.clone());
         let (applied, reconciled) = (Arc::clone(&applied), reconciled.clone());
         let (promising, stop) = (Arc::clone(&promising), Arc::clone(&stop));
+        let caught_up = Arc::clone(&caught_up);
         Box::pin(async move {
             let message = match ciborium::from_reader::<Message, _>(request.as_slice()) {
                 Ok(message) => message,
@@ -1092,7 +1163,7 @@ pub fn handler(
                 &raft,
                 &*transport,
                 &log,
-                &applied,
+                (&applied, &caught_up),
                 &promising,
                 reconciled,
                 message,
@@ -1425,6 +1496,40 @@ pub(crate) async fn catch_up(
 fn caught_up(m: &RaftMetrics<Types>) -> bool {
     let told = m.cluster_committed.as_ref();
     told.is_some_and(|c| c.leader_id == m.vote.leader_id) && m.last_applied.as_ref() >= told
+}
+
+/// How long a Node that hears a Leader waits to have applied what that Leader told it is committed,
+/// before it takes itself not to speak for the Catalog ([`speaks`]): several writes of its disk at
+/// the slowest measured ([`DOWN_AFTER`]), and within [`LISTED_WITHIN`], which it is asked in.
+const APPLIED_WITHIN: Duration = Duration::from_millis(500);
+
+/// Whether the Node of `raft` speaks for the Catalog: a Collection its Catalog does not list is
+/// none (thoth-ng-5eyq.95). It does once it has caught up since its start (`since`, [`catch_up`])
+/// and while it hears a Leader ([`hears`]), having applied all that Leader told it is committed.
+/// That last is waited for, [`APPLIED_WITHIN`] at most: each change is told a moment before it is
+/// applied, on every Node at about the same time, and on a Node alone too.
+pub(crate) async fn speaks(raft: &Raft, since: bool) -> bool {
+    if !since || !hears(&raft.metrics().borrow_watched()) {
+        return false;
+    }
+    let applied = raft.wait(Some(APPLIED_WITHIN));
+    let applied = applied.metrics(caught_up, "what its Leader told it");
+    applied.await.is_ok_and(|m| hears(&m))
+}
+
+/// Whether the Node whose metrics are `m` hears a Leader: by a message within [`DOWN_AFTER`], or as
+/// it leads and a quorum of its voters answered it within that, itself its only voter included.
+/// openraft names the Leader last followed for as long as no other is elected, so `current_leader`
+/// says nothing of a Node cut off since.
+fn hears(m: &RaftMetrics<Types>) -> bool {
+    let leads = m.current_leader == Some(m.id);
+    let alone = (m.membership_config.membership().voter_ids()).all(|v| v == m.id);
+    let heard = match leads {
+        true => m.last_quorum_acked.as_ref(),
+        false => m.last_leader_contact.as_ref(),
+    };
+    let heard = heard.is_some_and(|at| at.elapsed() <= DOWN_AFTER);
+    heard || (leads && alone)
 }
 
 /// How long a Leader goes without an answer from a quorum of its voters before it steps down
@@ -1778,7 +1883,8 @@ fn of_this_recovery(message: &Message, mine: u64) -> Result<(), &'static str> {
         | Message::Remove { .. }
         | Message::Down
         | Message::Reconciled(_)
-        | Message::Promise { .. } => return Ok(()),
+        | Message::Promise { .. }
+        | Message::Collection { .. } => return Ok(()),
     };
     let sent = recoveries(vote.leader_id.term);
     if sent < recoveries(mine) {
@@ -1815,7 +1921,7 @@ async fn serve(
     raft: &Raft,
     transport: &dyn Transport,
     log: &LogStore,
-    applied: &Mutex<Applied>,
+    (applied, caught_up): (&Mutex<Applied>, &AtomicBool),
     promising: &tokio::sync::Mutex<()>,
     mut reconciled: watch::Receiver<u64>,
     message: Message,
@@ -1879,13 +1985,34 @@ async fn serve(
             let promised = promise(raft, (log, applied), promising, to, ask, keep).await;
             answer(Ok::<_, String>(promised))
         }
+        Message::Collection {
+            recoveries: followed,
+            tenant_id,
+            name,
+        } => {
+            // Before the Catalog it vouches for. A Node that has yet to follow a recovery the
+            // one asking follows is of the cluster of before: it cannot say.
+            let speaks = speaks(raft, caught_up.load(Ordering::SeqCst)).await;
+            let same = recoveries(term) >= followed;
+            let held = Arc::clone(&lock(applied).catalog);
+            let listed = held.collection(tenant_id, &name).cloned();
+            let active = (listed.as_ref()).is_some_and(|c| c.state == CollectionState::Active);
+            let catalog = (same && (speaks || active)).then(|| Catalog {
+                collections: listed.into_iter().collect(),
+                ..Catalog::clone(&held)
+            });
+            answer(Ok::<_, String>(Listed {
+                speaks: speaks && same,
+                catalog,
+            }))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openraft::type_config::alias::EntryPayloadOf;
+    use openraft::type_config::alias::{EntryPayloadOf, InstantOf};
 
     #[test]
     fn a_snapshot_that_takes_the_catalog_back_takes_the_reconciled_version_back() {
@@ -2150,6 +2277,127 @@ mod tests {
         assert!(!has(Some(other), Some(other)), "the term's other Leader's");
         assert!(!has(Some(own), Some(older)), "not applied yet");
         assert!(has(Some(own), Some(own)));
+    }
+
+    /// A Node hears a Leader by its messages, not by the name of the one it last followed, which
+    /// openraft keeps of one cut off, nor as a Leader no quorum answers. The only voter needs no
+    /// answer (thoth-ng-5eyq.95).
+    #[test]
+    fn a_node_cut_off_from_the_leader_it_last_followed_hears_none() {
+        let ago = |secs| {
+            let now = <InstantOf<Types> as openraft::Instant>::now();
+            Some((now - Duration::from_secs(secs)).into())
+        };
+        let metrics = |id: NodeId, voters: &[NodeId]| {
+            let mut m = RaftMetrics::<Types>::new_initial(id);
+            m.vote = Vote::new_committed(5, 1);
+            m.current_leader = Some(1);
+            let nodes: BTreeMap<_, _> = (1..4).map(|n| (n, NodeAddr::default())).collect();
+            let voters = vec![voters.iter().copied().collect()];
+            let membership = MembershipOf::<Types>::new(voters, nodes).unwrap();
+            m.membership_config = Arc::new(StoredMembershipOf::<Types>::new(None, membership));
+            m
+        };
+        let follows = |contact| {
+            let mut m = metrics(3, &[1, 2, 3]);
+            m.last_leader_contact = contact;
+            m
+        };
+        assert!(hears(&follows(ago(1))));
+        assert!(!hears(&follows(ago(5))), "cut off since");
+        assert!(!hears(&follows(None)), "not heard since its vote");
+        let leads = |voters: &[NodeId], acked| {
+            let mut m = metrics(1, voters);
+            m.last_quorum_acked = acked;
+            m
+        };
+        assert!(hears(&leads(&[1, 2, 3], ago(1))));
+        assert!(!hears(&leads(&[1, 2, 3], ago(5))), "no quorum");
+        assert!(!hears(&leads(&[1, 2, 3], None)), "no quorum yet");
+        assert!(hears(&leads(&[1], None)), "the only voter");
+    }
+
+    /// Of the Nodes asked for a Collection, one that speaks for the Catalog has the last word,
+    /// listing it or not, though another, behind itself, answered before that it lists it; without
+    /// one, the latest Catalog that lists it, if later than the asking Node's, once each answered or
+    /// a second passed. One that answers an error, as a Node of an earlier release does, or none
+    /// says nothing (thoth-ng-5eyq.95).
+    #[test]
+    fn of_the_nodes_asked_for_a_collection_one_that_speaks_for_the_catalog_has_the_last_word() {
+        /// By address, how late each Node answers what; a Node not listed is not reached.
+        struct Asked(BTreeMap<&'static str, (u64, Result<Listed, String>)>);
+        impl Transport for Asked {
+            fn call(&self, to: &str, _: Vec<u8>) -> transport::Answer {
+                let (to, answer) = (to.to_owned(), self.0.get(to).cloned());
+                Box::pin(async move {
+                    let (late, answer) = answer.ok_or(transport::CallError::Unreachable(to))?;
+                    tokio::time::sleep(Duration::from_millis(late)).await;
+                    Ok(cbor(&answer))
+                })
+            }
+            fn call_fresh(&self, _: &str, _: Vec<u8>, _: Duration) -> transport::Answer {
+                unreachable!()
+            }
+        }
+        let at = |version| Catalog {
+            version,
+            ..Default::default()
+        };
+        let behind = |version| {
+            let catalog = Some(at(version));
+            Ok(Listed {
+                speaks: false,
+                catalog,
+            })
+        };
+        let speaks = |version| {
+            let catalog = Some(at(version));
+            Ok(Listed {
+                speaks: true,
+                catalog,
+            })
+        };
+        let unsaid = Ok(Listed {
+            speaks: false,
+            catalog: None,
+        });
+        let earlier = Err("unknown variant `Collection`".to_owned());
+        let told = |nodes: &[(u64, Result<Listed, String>)], held| {
+            let names = ["a", "b", "c", "d"];
+            let to = names.map(str::to_owned);
+            let asked = Asked(names.into_iter().zip(nodes.iter().cloned()).collect());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let ask = Message::Collection {
+                recoveries: 0,
+                tenant_id: 1,
+                name: "notes".into(),
+            };
+            rt.block_on(async {
+                let began = tokio::time::Instant::now();
+                let told = listed(&asked, &to, &ask, held).await;
+                (told.map(|c| c.version), began.elapsed().as_millis() / 100)
+            })
+        };
+        let (hung, slow) = (10_000, 500);
+        assert_eq!(
+            told(&[(0, behind(9)), (slow, speaks(12))], 8),
+            (Some(12), 5)
+        );
+        // Taken back by a recovery: its word all the same.
+        assert_eq!(told(&[(0, behind(9)), (slow, speaks(7))], 8), (Some(7), 5));
+        let none_speaks = [(0, behind(11)), (0, behind(9)), (0, earlier.clone())];
+        assert_eq!(told(&none_speaks, 8), (Some(11), 0));
+        assert_eq!(told(&none_speaks, 11), (None, 0), "no later than its own");
+        assert_eq!(
+            told(&[(0, behind(9)), (hung, speaks(12))], 8),
+            (Some(9), 10)
+        );
+        assert_eq!(told(&[(0, unsaid), (0, earlier)], 8), (None, 0));
+        assert_eq!(told(&[], 8), (None, 0), "none reached");
     }
 
     /// The committed position a start applies the log up to is an entry the log holds, the later of

@@ -136,7 +136,80 @@ impl Drop for Unanswered<'_> {
     }
 }
 
+/// The asks of the other Nodes for one Collection ([`Coordinator::resolve`]): one at a time,
+/// however many requests here name it.
+#[derive(Default)]
+pub(super) struct Ask {
+    /// Held by the ask under way.
+    one: tokio::sync::Mutex<()>,
+    /// The ask that begins next, which every request that came before it begins shares.
+    next: Mutex<Arc<tokio::sync::OnceCell<Option<Arc<Catalog>>>>>,
+}
+
+/// The refusal of a request naming Collection `name`, which this Node's Catalog does not list
+/// active, read after whether it speaks for the Catalog (`speaks`, [`CatalogStore::speaks`]).
+pub(super) fn unlisted(name: &str, speaks: bool) -> ApiError {
+    match speaks {
+        true => ApiError::NotFound(format!("no Collection `{name}`")),
+        false => ApiError::ClusterUnavailable(format!(
+            "this Node cannot say whether Collection `{name}` exists: it has yet to catch up with the cluster, or hears no Leader; send the request again"
+        )),
+    }
+}
+
 impl Coordinator {
+    /// The Catalog that a request naming Collection `name` of `tenant` runs on: this Node's, if
+    /// it lists it active or speaks for the Catalog ([`CatalogStore::speaks`]); else another
+    /// Node's, asked for this request ([`CatalogStore::listed_elsewhere`]), so that a Collection
+    /// created or dropped since this Node last heard is answered as through any other Node; 503
+    /// where none can say (thoth-ng-5eyq.95). A Collection it does not hold is none
+    /// ([`Self::active`]). The ask is shared by the requests that came before it began, never by a
+    /// later one, which a create may have been answered before.
+    pub(super) async fn resolve(&self, tenant: &str, name: &str) -> Result<Arc<Catalog>, ApiError> {
+        let tenant_id = self.serving(tenant)?;
+        let lists = |catalog: &Catalog| {
+            let listed = catalog.collection(tenant_id, name);
+            listed.is_some_and(|c| c.state == CollectionState::Active)
+        };
+        let catalog = self.catalog.snapshot();
+        if lists(&catalog) {
+            return Ok(catalog);
+        }
+        let speaks = self.catalog.speaks().await;
+        let catalog = self.catalog.snapshot();
+        if speaks || lists(&catalog) {
+            return Ok(catalog);
+        }
+        let ask = {
+            let (mut asks, key) = (lock(&self.asks), (tenant_id, name.to_owned()));
+            asks.retain(|_, ask| ask.strong_count() > 0);
+            asks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let ask = Arc::default();
+                asks.insert(key, Arc::downgrade(&ask));
+                ask
+            })
+        };
+        let next = Arc::clone(&lock(&ask.next));
+        let asked = next.get_or_init(|| async {
+            let _one = ask.one.lock().await;
+            *lock(&ask.next) = Arc::default();
+            let listed = self.catalog.listed_elsewhere(tenant_id, name).await;
+            listed.map(Arc::new)
+        });
+        asked.await.clone().ok_or_else(|| unlisted(name, false))
+    }
+
+    /// This Node's Catalog, for a request that began on `held` to route again from, or `held`
+    /// while it is the later: one asked of another Node ([`Self::resolve`]), which this Node's
+    /// is behind still.
+    pub(super) fn later(&self, held: &Arc<Catalog>) -> Arc<Catalog> {
+        let own = self.catalog.snapshot();
+        match held.version > own.version {
+            true => Arc::clone(held),
+            false => own,
+        }
+    }
+
     /// Where an op that Shard `at` of `c`'s Primary Replica serves goes, as `catalog` places it,
     /// with the Primary term it carries. 503 for a Shard with no Primary Replica, for one placed
     /// here and not open, and for one on a Node the Catalog has no cluster address for.
@@ -473,7 +546,11 @@ impl Coordinator {
                 // Its Catalog is behind this one's, or this one's behind it.
                 Err(ApiError::Misrouted(version)) => {
                     self.groups.refused(identity, replicas, (to, 0), None);
-                    catalog = self.catalog_at(version, bound).await?;
+                    let later = self.later(&catalog);
+                    catalog = match later.version >= version {
+                        true => later,
+                        false => self.catalog_at(version, bound).await?,
+                    };
                 }
                 Err(e) if to == here => return Err(self.failed(c, at, e)),
                 answer => return answer,
@@ -757,6 +834,31 @@ mod tests {
     use std::path::Path;
     use thoth_engine::fs::RealFs;
     use thoth_format::Codebook;
+
+    /// Each change of the Catalog is told committed a moment before it is applied. A Node asked in
+    /// that moment for a Collection that does not exist, alone here, says so still, and does not
+    /// send the client away with a 503 (thoth-ng-5eyq.95). Fails with that moment not waited out.
+    #[test]
+    fn a_node_that_applies_a_catalog_change_says_a_missing_collection_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path(), &InMemoryNetwork::new(0, Faults::default()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for i in 0..50 {
+            let ms = 1_000 + (i + 1) % 2;
+            node.catalog
+                .commit(crate::catalog::Change::ReplicationHeartbeat { ms })
+                .unwrap();
+            let missing = rt.block_on(node.get_collection("default", "none"));
+            assert!(
+                matches!(missing, Err(ApiError::NotFound(_))),
+                "{i}: {missing:?}"
+            );
+        }
+        node.close();
+    }
 
     /// A Node over `dir` on `network`, holding the tests' cluster key, whose Packs seal, and
     /// whose Segments are built from them, within a moment.

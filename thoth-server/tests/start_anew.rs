@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
@@ -59,6 +59,7 @@ impl Node {
 fn node_config(dir: &Path) -> Config {
     let mut config = config(dir);
     config.server.request_deadline = Duration::from_secs(20);
+    config.server.max_collections_per_tenant = 8;
     config.engine.log.seal_age = Duration::from_millis(100);
     config.engine.log.maintenance_interval = Duration::from_millis(50);
     // A Delete job, a document a chunk, can be cut short.
@@ -996,6 +997,396 @@ fn a_node_restarted_with_no_leader_reached_starts_on_the_catalog_it_applied() {
         agree(&nodes) && hits(&nodes[k]) == Some(1)
     });
     assert_eq!(readyz(&nodes[k]).0, StatusCode::OK);
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// The variant of `request`, a message between Nodes, if it is one of the Catalog's.
+fn catalog_message(request: &[u8]) -> Option<String> {
+    let Ok(Cbor::Map(message)) = ciborium::from_reader::<Cbor, _>(request) else {
+        return None;
+    };
+    Some(message.first()?.0.as_text()?.to_owned())
+}
+
+/// What befalls a Node's messages of the Catalog: while `deaf`, its Leader's are lost; and how many
+/// asked what it lists of a Collection, each answered `late` milliseconds later.
+#[derive(Default)]
+struct Hearing {
+    deaf: AtomicBool,
+    late: AtomicU64,
+    asked: AtomicUsize,
+}
+
+impl Hearing {
+    fn of(network: &InMemoryNetwork, node: &Node) -> Arc<Self> {
+        let hearing = Arc::<Self>::default();
+        let held = Arc::clone(&hearing);
+        network.wrap(&node.id().to_string(), |handler| {
+            Arc::new(
+                move |request: Vec<u8>| match catalog_message(&request).as_deref() {
+                    Some("Append" | "Snapshot") if held.deaf.load(Ordering::SeqCst) => {
+                        Box::pin(std::future::pending::<Vec<u8>>())
+                    }
+                    Some("Collection") => {
+                        held.asked.fetch_add(1, Ordering::SeqCst);
+                        let late = Duration::from_millis(held.late.load(Ordering::SeqCst));
+                        let answer = handler(request);
+                        Box::pin(async move {
+                            tokio::time::sleep(late).await;
+                            answer.await
+                        })
+                    }
+                    _ => handler(request),
+                },
+            )
+        });
+        hearing
+    }
+}
+
+/// Collection `name` of `shards` Shards of `data` Data Replicas made through `node`.
+fn made(node: &Node, name: &str, (shards, data): (u32, u32)) {
+    let decl = json!({
+        "name": name, "shards": shards, "data_replicas": data, "search_replicas": data,
+        "fields": { "title": { "text": {} }, "year": { "filter": true } }
+    });
+    let decl = decl.to_string();
+    answered(&[StatusCode::CREATED], || {
+        call(&node.api, "POST", COLLECTIONS, &decl)
+    });
+}
+
+/// 5 Nodes, the first 3 voting on the Catalog: Collection `kept`, holding documents 0 to 19, with a
+/// Shard of one copy on each but the last, and `own`, with one on that, holding document `a`. That
+/// Node started again on the Catalog of before three more were made: `later` on the first three,
+/// `here`, which places a Data Replica on it, and `single`, which places a Shard of one copy on it.
+/// It hears no Leader since, though it reaches every Node, as its [`Hearing`] has it.
+#[allow(clippy::type_complexity)]
+fn restarted_behind() -> (
+    Arc<InMemoryNetwork>,
+    Vec<tempfile::TempDir>,
+    Vec<Node>,
+    Vec<Arc<Hearing>>,
+) {
+    let (network, dirs, mut nodes) = joined(5);
+    create(&nodes, (4, 1, 1));
+    for i in 0..20 {
+        write(&nodes[0], i);
+    }
+    made(&nodes[0], "own", (1, 1));
+    let own = json!({ "fields": { "title": "own" } }).to_string();
+    let put = format!("{COLLECTIONS}/own/documents/a");
+    answered(&[StatusCode::OK], || call(&nodes[0].api, "PUT", &put, &own));
+    snapshot_taken(&nodes);
+    for (name, shards) in [("later", (1, 3)), ("here", (1, 3)), ("single", (4, 1))] {
+        made(&nodes[0], name, shards);
+    }
+    until(Duration::from_secs(60), "the Nodes agree", || agree(&nodes));
+    let node = nodes.pop().unwrap();
+    let (id, catalog) = (node.id(), node.coordinator.catalog());
+    stop(&network, node);
+    position_lost(&RealFs, dirs[4].path());
+    let placed = |name| {
+        let mut shards = catalog.collection(1, name).unwrap().shards.iter();
+        shards.any(|s| s.placement.contains(&id))
+    };
+    assert_eq!(
+        ["kept", "own", "later", "here", "single"].map(placed),
+        [false, true, false, true, true]
+    );
+    for other in &nodes {
+        network.partition(&id.to_string(), &other.id().to_string());
+    }
+    // It waits its 30 s for a Leader.
+    nodes.push(up(dirs[4].path(), &network));
+    let names: Vec<_> = (nodes[4].coordinator.catalog().collections.iter())
+        .map(|c| c.name.clone())
+        .collect();
+    assert_eq!(names, ["kept", "own"], "not a Catalog of before");
+    let hearing: Vec<_> = nodes.iter().map(|n| Hearing::of(&network, n)).collect();
+    hearing[4].deaf.store(true, Ordering::SeqCst);
+    network.heal();
+    let voters = |n: &&Node| !catalog.nodes[&n.id()].voter;
+    assert_eq!(nodes.iter().filter(voters).count(), 2);
+    assert!(!catalog.nodes[&nodes[3].id()].voter && !catalog.nodes[&id].voter);
+    (network, dirs, nodes, hearing)
+}
+
+/// What a request is answered through `node`, its status and its error's code, if any.
+fn answer(node: &Node, method: &str, path: &str, body: &str) -> (StatusCode, Option<String>) {
+    let (status, answer) = runtime().block_on(call(&node.api, method, path, body));
+    let code = answer["error"]["code"].as_str().map(str::to_owned);
+    (status, code)
+}
+
+fn says(status: StatusCode, code: &str) -> (StatusCode, Option<String>) {
+    (status, Some(code.to_owned()))
+}
+
+/// A Node that starts behind the Catalog and hears no Leader serves a Collection it does not list as
+/// any Node does: each kind of request, on one that places nothing here and one that places a Data
+/// Replica here, which this Node, running none of it, passes over; and a Replica it does not reach,
+/// for another. A Shard of one copy placed here is unavailable, its Collection's others served. A Collection no Node lists is none; an alter and a drop, which this Node checks
+/// against its own Catalog, are answered 503. It keeps and opens nothing of them, and, however many
+/// requests name a Collection at once, asks each Node once at a time. Fails without the ask: each
+/// answered 404 (thoth-ng-5eyq.95).
+#[test]
+fn a_node_behind_the_catalog_serves_a_collection_it_does_not_list_as_any_other_does() {
+    let (network, dirs, nodes, hearing) = restarted_behind();
+    let (node, held) = (&nodes[4], nodes[4].coordinator.catalog());
+    let doc = json!({ "fields": { "title": "found", "year": 2001 } }).to_string();
+    let docs = json!({ "documents": [
+        { "pk": "b", "fields": { "title": "found", "year": 2002 } },
+        { "pk": "c", "fields": { "title": "found", "year": 2003 } },
+    ] });
+    let docs = docs.to_string();
+    let search = json!({ "text": { "query": "found" }, "top_k": 5 }).to_string();
+    let filter = json!({ "filter": { "eq": { "field": "year", "value": 2003 } } }).to_string();
+    let ok = |method: &str, path: &str, body: &str| {
+        let answers = [StatusCode::OK, StatusCode::ACCEPTED];
+        let op = [("Op-Id", &*format!("{method} {path}"))];
+        let sent = || async {
+            let (status, answer) = call_with(&node.api, method, path, &op, body).await;
+            // The real answer, not one a retry finds: but for a search, whose Replicas may lag.
+            let given_up = answer["error"]["code"] == json!("shard_unavailable");
+            assert!(!given_up || path.ends_with("/search"), "{path}: {answer}");
+            (status, answer)
+        };
+        answered(&answers, sent).1
+    };
+    let hits = |c: &str| ok("POST", &format!("{c}/search"), &search)["hits"].clone();
+    for name in ["later", "here"] {
+        let c = format!("{COLLECTIONS}/{name}");
+        assert_eq!(ok("GET", &c, "")["name"], json!(name));
+        ok("PUT", &format!("{c}/documents/a"), &doc);
+        ok("POST", &format!("{c}/documents"), &docs);
+        for pk in ["a", "b", "c"] {
+            assert_eq!(
+                ok("GET", &format!("{c}/documents/{pk}"), "")["pk"],
+                json!(pk)
+            );
+        }
+        until(Duration::from_secs(30), "each found", || {
+            hits(&c).as_array().unwrap().len() == 3
+        });
+        ok("DELETE", &format!("{c}/documents/b"), "");
+        let job = ok("POST", &format!("{c}/delete-jobs"), &filter)["job_id"].clone();
+        let job = format!("{c}/delete-jobs/{}", job.as_str().unwrap());
+        until(Duration::from_secs(30), "the job ended", || {
+            ok("GET", &job, "")["state"] == json!("completed")
+        });
+        let jobs = ok("GET", &format!("{c}/delete-jobs"), "")["jobs"].clone();
+        assert_eq!(jobs.as_array().unwrap().len(), 1, "{jobs}");
+        // Read through a Node that lists it: what was written here is there.
+        let there = |pk| status(&nodes[0], "GET", &format!("{c}/documents/{pk}"), "");
+        assert_eq!(
+            ["a", "b", "c"].map(there),
+            [200, 404, 404].map(|s| StatusCode::from_u16(s).unwrap())
+        );
+        for (method, body) in [("PATCH", "{}"), ("DELETE", "")] {
+            let refused = answer(node, method, &c, body);
+            assert_eq!(
+                refused,
+                says(StatusCode::SERVICE_UNAVAILABLE, "cluster_unavailable")
+            );
+        }
+    }
+
+    let (catalog, c) = (
+        nodes[0].coordinator.catalog(),
+        format!("{COLLECTIONS}/single"),
+    );
+    let single = catalog.collection(1, "single").unwrap();
+    for i in 0..20 {
+        let at = single.shard_of(format!("pk-{i}").as_bytes());
+        let path = format!("{c}/documents/pk-{i}");
+        match single.shards[at].placement.contains(&node.id()) {
+            true => {
+                let refused = answer(node, "PUT", &path, &doc);
+                assert_eq!(
+                    refused,
+                    says(StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
+                );
+            }
+            false => drop(ok("PUT", &path, &doc)),
+        }
+    }
+
+    // A Replica this Node does not reach: the search goes to another at once.
+    let away = *catalog.collection(1, "later").unwrap().shards[0]
+        .placement
+        .first()
+        .unwrap();
+    network.partition(&node.id().to_string(), &away.to_string());
+    let searched = format!("{COLLECTIONS}/later/search");
+    for _ in 0..12 {
+        until(Duration::from_secs(30), "searched past it", || {
+            let (status, code) = answer(node, "POST", &searched, &search);
+            // Again where no Node could say, as during an election; the Shard is never given up.
+            assert_ne!(code.as_deref(), Some("shard_unavailable"));
+            status == StatusCode::OK
+        });
+    }
+    network.heal();
+
+    let none = format!("{COLLECTIONS}/none");
+    for (method, path, body) in [
+        ("GET", none.clone(), ""),
+        ("PUT", format!("{none}/documents/a"), &doc),
+        ("GET", format!("{none}/documents/a"), ""),
+        ("POST", format!("{none}/documents"), &docs),
+        ("POST", format!("{none}/search"), &search),
+        ("POST", format!("{none}/delete-jobs"), &filter),
+        ("GET", format!("{none}/delete-jobs"), ""),
+        ("GET", format!("{none}/delete-jobs/0000000000000001"), ""),
+    ] {
+        until(Duration::from_secs(30), "a Node that can say", || {
+            let refused = answer(node, method, &path, body);
+            refused == says(StatusCode::NOT_FOUND, "not_found")
+        });
+    }
+
+    // Requests that came together share an ask, and those that came during it the next.
+    let asked = || {
+        hearing
+            .iter()
+            .map(|h| h.asked.load(Ordering::SeqCst))
+            .collect::<Vec<_>>()
+    };
+    hearing
+        .iter()
+        .for_each(|h| h.late.store(200, Ordering::SeqCst));
+    let before = asked();
+    runtime().block_on(async {
+        let gets = (0..50).map(|_| call(&node.api, "GET", &none, ""));
+        for (status, answer) in futures_util::future::join_all(gets).await {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+        }
+    });
+    for (before, after) in before.iter().zip(asked()) {
+        assert!(after - before <= 2, "asked {} times", after - before);
+    }
+
+    assert!(node.coordinator.catalog() == held, "kept");
+    for c in ["later", "here", "single"].map(|c| catalog.collection(1, c).unwrap()) {
+        assert!((0..c.shards.len()).all(|at| running(node, c.identity(at)).is_none()));
+    }
+    let later = shard_dir(&dirs[4], catalog.collection(1, "later").unwrap());
+    assert!(!later.parent().unwrap().exists());
+    let list = runtime()
+        .block_on(call(&node.api, "GET", COLLECTIONS, ""))
+        .1;
+    let listed: Vec<_> = list["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["name"])
+        .collect();
+    assert_eq!(listed, ["kept", "own"], "what it knows");
+    assert!((0..20).all(|i| found(node, i)), "what it lists");
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// Which Node may say that there is no such Collection: one that has caught up since its start and
+/// hears a Leader now. One that ran on and is cut off from the Leader since asks, as one started
+/// behind does, and asked, says of a Collection it lists that it does, and of another that it
+/// cannot say: 503 where no other Node is reached, never 404. One it lists that was dropped since,
+/// another made in its name, takes no write. Each hears the Leader again: it says so itself, and
+/// asks no more (thoth-ng-5eyq.95).
+#[test]
+fn only_a_node_that_hears_a_leader_says_that_a_collection_does_not_exist() {
+    let (network, _dirs, nodes, hearing) = restarted_behind();
+    let (cut, behind) = (&nodes[3], &nodes[4]);
+    let info = |node, name: &str| answer(node, "GET", &format!("{COLLECTIONS}/{name}"), "");
+    let is = |node, name: &str, expected: (StatusCode, Option<String>)| {
+        until(
+            Duration::from_secs(30),
+            &format!("{name}: {expected:?}"),
+            || info(node, name) == expected,
+        )
+    };
+    let (listed, none) = (
+        (StatusCode::OK, None),
+        says(StatusCode::NOT_FOUND, "not_found"),
+    );
+    let unsaid = says(StatusCode::SERVICE_UNAVAILABLE, "cluster_unavailable");
+
+    // It ran on, and hears no Leader for longer than one is taken as heard.
+    let asked = |k: usize| hearing[k].asked.load(Ordering::SeqCst);
+    is(cut, "none", none.clone());
+    assert!((0..3).all(|k| asked(k) == 0), "it says so itself");
+    hearing[3].deaf.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(4));
+    made(&nodes[0], "newer", (1, 1));
+    let held = cut.coordinator.catalog();
+    assert!(held.collection(1, "newer").is_none() && held.collection(1, "later").is_some());
+    is(cut, "newer", listed.clone());
+    is(cut, "none", none.clone());
+    assert!((0..3).any(|k| asked(k) > 0));
+
+    // Of the Nodes the one behind asks, that one alone answers in time, and lists a Collection
+    // dropped since, another made in its name: its Shards take nothing for it.
+    let later = format!("{COLLECTIONS}/later");
+    let sent = [StatusCode::OK, StatusCode::ACCEPTED, StatusCode::NOT_FOUND];
+    answered(&sent, || call(&nodes[0].api, "DELETE", &later, ""));
+    made(&nodes[0], "later", (1, 3));
+    for h in &hearing[..3] {
+        h.late.store(5_000, Ordering::SeqCst);
+    }
+    let id = |node: &Node| {
+        let catalog = node.coordinator.catalog();
+        catalog.collection(1, "later").map(|c| c.id)
+    };
+    assert!(
+        id(cut).is_some() && id(cut) != id(&nodes[0]),
+        "not dropped since"
+    );
+    let (put, doc) = (
+        format!("{later}/documents/a"),
+        json!({ "fields": { "title": "lost" } }),
+    );
+    let refused = answer(behind, "PUT", &put, &doc.to_string());
+    assert_eq!(
+        refused,
+        says(StatusCode::SERVICE_UNAVAILABLE, "shard_unavailable")
+    );
+    assert_eq!(status(&nodes[0], "GET", &put, ""), StatusCode::NOT_FOUND);
+    for h in &hearing[..3] {
+        h.late.store(0, Ordering::SeqCst);
+    }
+
+    // The one behind reaches that one alone.
+    for other in &nodes[..3] {
+        network.partition(&behind.id().to_string(), &other.id().to_string());
+    }
+    is(behind, "later", listed.clone());
+    for name in ["newer", "none"] {
+        assert_eq!(info(behind, name), unsaid, "{name}");
+    }
+    // Neither reaches any: what each lists is served still.
+    network.partition(&behind.id().to_string(), &cut.id().to_string());
+    for name in ["later", "none"] {
+        assert_eq!(info(behind, name), unsaid, "{name}");
+    }
+    let own = format!("{COLLECTIONS}/own/documents/a");
+    assert_eq!(status(behind, "GET", &own, ""), StatusCode::OK);
+
+    network.heal();
+    for k in [3, 4] {
+        hearing[k].deaf.store(false, Ordering::SeqCst);
+    }
+    until(Duration::from_secs(60), "the Nodes agree", || agree(&nodes));
+    for node in [cut, behind] {
+        until(Duration::from_secs(30), "it says so itself", || {
+            let before: usize = (0..5).map(asked).sum();
+            info(node, "none") == none && before == (0..5).map(asked).sum::<usize>()
+        });
+        assert_eq!(info(node, "newer"), listed);
+    }
     for node in nodes {
         stop(&network, node);
     }

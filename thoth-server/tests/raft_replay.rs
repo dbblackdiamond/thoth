@@ -129,6 +129,7 @@ impl Node {
             network.transport(&name),
             log,
             Arc::clone(&applied),
+            Arc::default(),
             reconciled,
             Arc::new(|_| {}),
         );

@@ -183,7 +183,7 @@ impl Coordinator {
         op_id: Option<Vec<u8>>,
         filter: FilterIn,
     ) -> Result<DeleteJob, ApiError> {
-        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
+        let (start, catalog) = (Instant::now(), self.resolve(tenant, collection).await?);
         let c = self.active(&catalog, tenant, collection)?;
         let filter = match filter {
             FilterIn::All(true) => Filter::And(vec![]),
@@ -256,7 +256,7 @@ impl Coordinator {
         (tenant, collection): (&str, &str),
         job_id: &str,
     ) -> Result<DeleteJob, ApiError> {
-        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
+        let (start, catalog) = (Instant::now(), self.resolve(tenant, collection).await?);
         let c = self.active(&catalog, tenant, collection)?;
         let not_found = || ApiError::NotFound(format!("no Delete job `{job_id}`"));
         let id = parse_job_id(job_id).ok_or_else(not_found)?;
@@ -310,7 +310,7 @@ impl Coordinator {
         &self,
         (tenant, collection): (&str, &str),
     ) -> Result<Vec<DeleteJob>, ApiError> {
-        let (start, catalog) = (Instant::now(), self.catalog.snapshot());
+        let (start, catalog) = (Instant::now(), self.resolve(tenant, collection).await?);
         let c = self.active(&catalog, tenant, collection)?;
         // Each job, in the order first seen, with its state on each Shard and its encoded
         // filter if a Shard has it pending.
