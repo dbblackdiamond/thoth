@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind, RealFs};
 use thoth_engine::log::ShardIdentity;
 use thoth_engine::vector::kmeans::Rng;
+use thoth_format::{Codebook, InlineVector};
 use thoth_replication::group::GetError;
 use thoth_server::catalog::{Catalog, CodebookVersion, Collection, CollectionState, Timing};
 use thoth_server::config::Config;
@@ -386,17 +387,19 @@ fn replica_on(node: &Node, identity: ShardIdentity) -> Arc<thoth_replication::gr
     }
 }
 
-/// Waits until every Replica of Shard `identity` on `nodes` covers all it applied in its
-/// Segments and Visibility generation: a search any of them answers then finds each write it
-/// applied, where before one may answer under a Confirmation of before the write, within the
-/// Freshness bound (RS9).
+/// Waits until every Replica of Shard `identity` on `nodes` covers all any of them applied in its
+/// Segments and Visibility generation: a search any of them answers then finds each write, where
+/// before one that has not applied it, or not indexed it, may answer under a Confirmation of
+/// before the write, within the Freshness bound (RS9).
 fn indexed_everywhere(nodes: &[Node], identity: ShardIdentity) {
     until(Duration::from_secs(60), "not indexed everywhere", || {
-        nodes.iter().all(|n| {
-            let shard = replica_on(n, identity)
-                .shard()
-                .expect("a Data Replica holds its Shard");
-            let applied = shard.applied().map_or(0, |a| a.seq);
+        let shards = nodes.iter().map(|n| replica_on(n, identity).shard());
+        let shards: Vec<_> = shards
+            .map(|s| s.expect("a Data Replica holds its Shard"))
+            .collect();
+        let applied = shards.iter().map(|s| s.applied().map_or(0, |a| a.seq));
+        let applied = applied.max().unwrap_or(0);
+        shards.iter().all(|shard| {
             let view = shard.search_view();
             let m = view.manifest();
             m.segment_coverage()
@@ -3671,6 +3674,15 @@ fn vector_documents(n: usize, seed: u64) -> Vec<Value> {
         .collect()
 }
 
+/// The vector `v` of a document as an Engine holds it: rounded to f16, widened back.
+fn stored(v: &Value) -> Vec<f32> {
+    let values = v.as_array().unwrap().iter();
+    let values = values.map(|x| x.as_f64().unwrap() as f32).collect();
+    let mut row = Vec::new();
+    InlineVector::f32(1, values).widen_row_into(0, &mut row);
+    row
+}
+
 /// Writes `documents` to `vectors` as one batch through `node`, again as a client does after a
 /// 503 or 504: a group may be electing its Primary Replica.
 fn write_documents(node: &Node, documents: &[Value]) {
@@ -3887,7 +3899,8 @@ fn a_replicated_collection_s_trainer_down_before_its_first_codebook_is_stood_in_
 
 /// thoth-ng-5eyq.19: once each Replica holds the Codebook version named and has indexed every
 /// document, a vector search and a hybrid search answer the same documents whichever Data
-/// Replica serves them: each Node's in turn, as the Primary Replica of every Shard.
+/// Replica serves them: each Node's in turn, as the Primary Replica of every Shard. A vector search
+/// finds every document of the lists it probes, up to ten: two lists of eight may hold fewer.
 #[test]
 fn a_vector_and_a_hybrid_search_answer_the_same_documents_from_every_replica() {
     let network = InMemoryNetwork::new(0, Faults::default());
@@ -3898,11 +3911,18 @@ fn a_vector_and_a_hybrid_search_answer_the_same_documents_from_every_replica() {
     write_documents(&nodes[0], &documents);
     let (_, c, named) = named(&nodes);
     everywhere(&nodes, &c, &named);
+    (0..2).for_each(|s| indexed_everywhere(&nodes, c.identity(s)));
     until(Duration::from_secs(120), "lists not built", || {
         lists_built(&nodes, &c, &named)
     });
-    // Queries about five documents, probing two lists of eight.
-    let mut rng = Rng::new(11);
+    // The list each document is in.
+    let file = std::fs::read(file_of(dirs[0].path(), &c, &named)).unwrap();
+    let codebook = Codebook::decode(&file).unwrap();
+    let placed: Vec<u32> = (documents.iter())
+        .map(|d| codebook.assign(&stored(&d["vectors"]["embedding"])))
+        .collect();
+    // Queries about five documents, probing two lists of eight, and how many hits each has.
+    let (mut rng, mut expected) = (Rng::new(11), Vec::new());
     let requests: Vec<Value> = (0..5)
         .flat_map(|i| {
             let v = documents[i * 40]["vectors"]["embedding"]
@@ -3912,6 +3932,9 @@ fn a_vector_and_a_hybrid_search_answer_the_same_documents_from_every_replica() {
                 .map(|x| x.as_f64().unwrap() as f32 + noise(&mut rng, 1.0))
                 .collect();
             let vector = json!({ "field": "embedding", "values": q, "nprobe": 2 });
+            let lists = codebook.nearest_lists(&q, 2);
+            let probed = placed.iter().filter(|l| lists.contains(l)).count();
+            expected.extend([probed.min(10), 10]);
             [
                 json!({ "vector": vector, "top_k": 10 }),
                 json!({ "text": { "query": "alpha" }, "vector": vector, "top_k": 10 }),
@@ -3938,7 +3961,8 @@ fn a_vector_and_a_hybrid_search_answer_the_same_documents_from_every_replica() {
             let p = primary_of(&nodes, c.identity(s));
             assert_eq!(p, Some(at), "moved meanwhile");
         }
-        assert!(answer.iter().all(|hits| hits.len() == 10), "{answer:?}");
+        let found: Vec<usize> = answer.iter().map(Vec::len).collect();
+        assert_eq!(found, expected, "{answer:?}");
         answers.push(answer);
     }
     assert_eq!(answers[0], answers[1]);
