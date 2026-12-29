@@ -2440,6 +2440,113 @@ fn a_search_allowing_stale_results_is_answered_so_though_dead_nodes_used_its_wai
     assert!(sent.elapsed() > Duration::from_millis(2_400), "in its wait");
 }
 
+/// thoth-ng-5eyq.103: a Node that takes a call and never answers holds it until the search's bound for
+/// it, half the request deadline with `allow_partial`. A search whose other Replicas are not fresh
+/// asks them stale then, not it again, though its hint, still young, would have it asked first: it
+/// waited on it once, and is answered with the time left. And the searches right after one that went
+/// to it go to another Replica, for a probe interval, though a bound says nothing of whether it is
+/// there.
+#[test]
+fn a_node_that_never_answers_is_passed_over_by_the_next_searches_and_asked_once_by_a_stale_one() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let interval = Duration::from_secs(3);
+    let (nodes, c) = two_shards(&network, &dirs, 20, |_, config| {
+        config.server.request_deadline = Duration::from_secs(10);
+        config.server.search_probe_interval = interval;
+    });
+    covered(&nodes, &c);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let (d, s) = (0..4)
+        .flat_map(|n| (0..2).map(move |s| (n, s)))
+        .find(|(n, s)| !c.shards[*s].replicas().contains(&ids[*n]))
+        .unwrap();
+    let (shard, replicas) = (c.identity(s), c.shards[s].replicas());
+    // The highest Node id: a stale round goes to it first among those covering as much.
+    let hung = *replicas.last().unwrap();
+    let (live, gone): (Vec<Node>, Vec<Node>) = nodes.into_iter().partition(|n| n.id() != hung);
+    let through = live.iter().find(|n| n.id() == ids[d]).unwrap();
+    let whole = |options: &[&str]| {
+        let (status, found) = search(through, &asking(options));
+        assert_eq!((status, hits(&found)), (StatusCode::OK, 20), "{found}");
+        found
+    };
+    // `d` holds a hint of each of the three, covering as much, as its searches' answers bring them.
+    until_some(|| {
+        let found = search(through, &query()).1;
+        let hints = through.coordinator.groups().readiness(shard);
+        let covers: BTreeSet<u64> = hints.iter().map(|(.., r)| r.covered).collect();
+        (hits(&found) == 20 && hints.len() == 3 && covers.len() == 1).then_some(())
+    });
+    let fresh = Arc::new(AtomicBool::new(false));
+    let others = Arc::clone(&fresh);
+    let script: Script = Arc::new(move |of, _, _| {
+        let says = match of == shard && !others.load(Ordering::SeqCst) {
+            true => Scripted::NotFresh,
+            false => Scripted::Fresh,
+        };
+        (says, Duration::ZERO)
+    });
+    script_rounds(&network, &live, &script);
+    std::thread::sleep(interval);
+    let rounds = power_off(&network, &ids, hung, Duration::from_secs(3600));
+    let found = whole(&["allow_stale", "allow_partial"]);
+    assert_eq!(found["failover"][0]["shard"], json!(shard.shard_id));
+    assert_eq!(rounds.load(Ordering::SeqCst), 1, "asked once: {found}");
+    // The two others fresh again. Each search asks the three in an order of its own: until one went
+    // to it, then those after it, as many as begin while it is passed over.
+    fresh.store(true, Ordering::SeqCst);
+    let since = until_some(|| {
+        std::thread::sleep(interval);
+        rounds.store(0, Ordering::SeqCst);
+        whole(&["allow_partial"]);
+        (rounds.load(Ordering::SeqCst) == 1).then(Instant::now)
+    });
+    for _ in 0..30 {
+        let passed_over = since.elapsed() < interval / 2;
+        whole(&["allow_partial"]);
+        if passed_over {
+            assert_eq!(rounds.load(Ordering::SeqCst), 1, "it was gone to again");
+        }
+    }
+    drop(gone);
+}
+
+/// thoth-ng-5eyq.103: a search whose time runs out says nothing of the Replica it was asking then.
+/// Node `d`, cut off from the others, holds a Replica of Shard `t` and none of `s`, its rounds on its
+/// own Replica going through the transport, whose calls a search's bound cuts as those to another
+/// Node. A search by the default policy ends at its bound, its last round cut; the next, right
+/// after, allowing stale and partial results, is answered by `d`'s Replica, `t` flagged. Before, the
+/// first had marked it as not reached, so the second took no Replica of `t` to be there and answered
+/// 503.
+#[test]
+fn a_replica_asked_as_a_search_s_time_ran_out_is_not_taken_as_unreached_by_the_next() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, c) = two_shards(&network, &dirs, 20, |_, config| {
+        config.server.shard_ops_through_transport = true;
+    });
+    covered(&nodes, &c);
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    let (d, s) = (0..4)
+        .flat_map(|n| (0..2).map(move |s| (n, s)))
+        .find(|(n, s)| !c.shards[*s].replicas().contains(&ids[*n]))
+        .unwrap();
+    let t = 1 - s;
+    cut_off(&network, &ids, &ids[d..=d]);
+    std::thread::sleep(BOUND);
+    let refused = || round(&network, &nodes[d], c.identity(t));
+    until_some(|| stale(&refused(), "Freshness bound").then_some(()));
+    for _ in 0..2 {
+        refused_retryably(&nodes[d], &query(), None);
+        let (status, found) = search(&nodes[d], &asking(&["allow_stale", "allow_partial"]));
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let coverage = json!({ "shards_answered": 1, "shards_total": 2 });
+        assert_eq!(found["coverage"], coverage, "{found}");
+        failover_by(&found, c.shards[t].shard_id, ids[d]);
+    }
+}
+
 /// thoth-ng-5eyq.103: a search allowing stale results asks no Replica stale that was not reached a
 /// moment ago, by it or by a search before it. The Search-only Replica's Node, whose view covers
 /// none of the last writes, holds hints saying the three Data Replicas' cover them, each gone since,

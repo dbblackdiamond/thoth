@@ -902,13 +902,21 @@ impl Coordinator {
             let version = match (&found, refused) {
                 (Err(ApiError::Misrouted(version)), _) => *version,
                 (Err(e), Some((shard, from, cause))) => {
-                    let gone = passed.get(&(shard, from)).is_some_and(unreached);
-                    self.groups.avoid(shard, from, cause, gone);
+                    // Each Replica the round failed on is passed over at once. Not reached, for
+                    // other searches too, only if its call failed within the round's time: one
+                    // this search's own bound cut, as in its last round, may be there, this
+                    // Node's own among them.
+                    let in_time = Instant::now() < search.4 .0;
+                    for ((shard, from), e) in &passed {
+                        let gone = in_time && unreached(e);
+                        self.groups.avoid(*shard, *from, None, gone);
+                    }
                     let refusing: Vec<_> =
                         (passed.keys().copied().chain([(shard, from)])).collect();
                     // A refusal as the Replica sent it, unless [`Coordinator::unrouted`] passed it
                     // over, with those of the others it passed over in the same round.
                     if !passed.contains_key(&(shard, from)) {
+                        self.groups.avoid(shard, from, cause, false);
                         last.insert((shard, from), e.clone());
                     }
                     for (key, e) in passed {
@@ -1062,7 +1070,6 @@ impl Coordinator {
             ApiError::NotIndexed(why) if !replicated.is_empty() => ApiError::IndexNotReady(why),
             e => e,
         };
-        let gone = unreached(&e);
         let passed_over = match e {
             ApiError::ShardUnavailable
             | ApiError::ShardFailed(_)
@@ -1078,12 +1085,9 @@ impl Coordinator {
             _ => false,
         };
         match (e, replicated.split_first()) {
-            (e, Some((&(first, from), others))) if passed_over => {
+            (e, Some((&(first, from), _))) if passed_over => {
                 let refusals = replicated.iter().map(|(at, from)| (c.identity(*at), *from));
                 lock(why).extend(refusals.map(|key| (key, e.clone())));
-                for (at, from) in others {
-                    self.groups.avoid(c.identity(*at), *from, None, gone);
-                }
                 ApiError::NotPrimaryReplica {
                     shard: c.identity(first),
                     from,
