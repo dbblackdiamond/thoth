@@ -5,9 +5,9 @@
 //! Collection asks. Nodes in one process, on one in-memory network, each over its own data
 //! directory.
 //!
-//! And a Node that starts with no Leader of the Catalog reached, on a Catalog of before what it
-//! holds: it removes nothing and opens nothing it gave up until it has caught up
-//! (thoth-ng-5eyq.104).
+//! And a Node that starts with no Leader of the Catalog reached: on the Catalog it applied
+//! (thoth-ng-5eyq.101), or, its committed position lost, on one of before what it holds, where it
+//! removes nothing and opens nothing it gave up until it has caught up (thoth-ng-5eyq.104).
 mod common;
 
 use axum::http::StatusCode;
@@ -750,12 +750,12 @@ fn a_replica_of_before_its_node_behind_the_catalog_serves_as_one_cut_off_from_it
     }
 }
 
-/// The Node that started the group anew, restarted with no other Node reached, so on the Catalog of
-/// its last snapshot, of before the change: a survivor, which that Catalog places as a Data
-/// Replica of the group of before, runs under the new Shard incarnation all the same; a Node the
-/// group started from nothing on, which that Catalog does not place, opens nothing and keeps its
-/// state. The others reached again, every write acknowledged since is there, and the survivor takes
-/// the role of Primary Replica as any other.
+/// The Node that started the group anew, restarted with no other Node reached and its committed
+/// position lost, so on the Catalog of its last snapshot, of before the change: a survivor, which
+/// that Catalog places as a Data Replica of the group of before, runs under the new Shard
+/// incarnation all the same; a Node the group started from nothing on, which that Catalog does not
+/// place, opens nothing and keeps its state. The others reached again, every write acknowledged
+/// since is there, and the survivor takes the role of Primary Replica as any other.
 #[test]
 fn a_node_restarted_on_a_catalog_of_before_its_group_started_anew_keeps_what_it_wrote_since() {
     for survivor in [true, false] {
@@ -784,6 +784,7 @@ fn a_node_restarted_on_a_catalog_of_before_its_group_started_anew_keeps_what_it_
             network.partition(&node.to_string(), &other.id().to_string());
         }
         stop(&network, down);
+        position_lost(&RealFs, dirs[k].path());
         nodes.insert(k, up(dirs[k].path(), &network));
         let behind = &nodes[k];
         let catalog = behind.coordinator.catalog();
@@ -825,7 +826,7 @@ fn a_node_restarted_on_a_catalog_of_before_its_group_started_anew_keeps_what_it_
 }
 
 /// Changes enough for each of `nodes` to take a snapshot of the Catalog as it stands, which a
-/// restart that meets no Leader starts on.
+/// restart that meets no Leader starts on once [`position_lost`].
 fn snapshot_taken(nodes: &[Node]) {
     for i in 0..110 {
         let node = &nodes[0].coordinator;
@@ -833,6 +834,32 @@ fn snapshot_taken(nodes: &[Node]) {
         runtime().block_on(set).unwrap();
     }
     until(Duration::from_secs(60), "the Nodes agree", || agree(nodes));
+}
+
+/// Takes the Catalog's committed position from the data directory `dir` of a Node stopped, its
+/// file and the log's own copy: more than a power cut does, which leaves the log's, behind by its
+/// last write alone.
+fn position_lost(fs: &dyn Fs, dir: &Path) {
+    // None, if a power cut took it.
+    let _ = fs.remove(&dir.join("raft-committed"));
+    let (log, tmp) = (dir.join("raft-log"), dir.join("raft-log.tmp"));
+    let file = fs.open(&log).unwrap();
+    let mut bytes = vec![0; file.len() as usize];
+    file.read_at(0, &mut bytes).unwrap();
+    // Its CRC-32C, then a CBOR map (`raft::save`).
+    let Cbor::Map(mut fields) = ciborium::from_reader(&bytes[4..]).unwrap() else {
+        panic!("not a map");
+    };
+    fields.retain(|(name, _)| name.as_text() != Some("committed"));
+    let mut body = Vec::new();
+    ciborium::into_writer(&Cbor::Map(fields), &mut body).unwrap();
+    let mut file = fs.create(&tmp).unwrap();
+    file.append(&crc32c::crc32c(&body).to_le_bytes()).unwrap();
+    file.append(&body).unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+    fs.rename(&tmp, &log).unwrap();
+    fs.sync_dir(dir).unwrap();
 }
 
 fn agree(nodes: &[Node]) -> bool {
@@ -891,15 +918,81 @@ fn status(node: &Node, method: &str, path: &str, body: &str) -> StatusCode {
     status
 }
 
-/// A Shard of one copy moved, then both its Nodes restarted with no Leader reached, each on the
-/// Catalog of before the Move, which places it on its source. Its destination, whose Catalog does
-/// not place it there, keeps the only copy. Its source, which gave it up, does not open it empty:
-/// it answers 503 to its writes, gets and searches, acknowledging nothing, serves its other Shard,
-/// and says in `/readyz` what it waits for. The Nodes reached again, both catch up with no other
-/// Catalog change, and every document is read through each.
+/// A Node restarted with no Leader reached starts on the Catalog it applied, not its last
+/// snapshot's: it serves the documents and the index an alter added since, and is ready. Its
+/// committed position lost, it starts on that snapshot's, which its field dictionary is ahead of:
+/// it opens its Shard all the same, and, once it has caught up, serves the index again with no
+/// restart (thoth-ng-5eyq.101).
+#[test]
+fn a_node_restarted_with_no_leader_reached_starts_on_the_catalog_it_applied() {
+    let (network, dirs, mut nodes) = joined(3);
+    let c = create(&nodes, (1, 1, 1));
+    for i in 0..5 {
+        write(&nodes[0], i);
+    }
+    snapshot_taken(&nodes);
+    let alter = json!({ "put_fields": { "kind": { "filter": true } } }).to_string();
+    let altered = format!("{COLLECTIONS}/kept");
+    answered(&[StatusCode::OK], || {
+        call(&nodes[0].api, "PATCH", &altered, &alter)
+    });
+    let doc = json!({ "fields": { "title": "kept", "kind": "new" } }).to_string();
+    let put = path(5);
+    answered(&[StatusCode::OK], || call(&nodes[0].api, "PUT", &put, &doc));
+    let search = json!({ "filter": { "eq": { "field": "kind", "value": "new" } }, "top_k": 5 });
+    let (searched, search) = (format!("{COLLECTIONS}/kept/search"), search.to_string());
+    let hits = |node: &Node| {
+        let asked = call(&node.api, "POST", &searched, &search);
+        let (status, answer) = runtime().block_on(asked);
+        (status == StatusCode::OK).then(|| answer["hits"].as_array().unwrap().len())
+    };
+    let k = nodes.iter().position(|n| c.shards[0].hosted_on(n.id()));
+    let k = k.unwrap();
+    until(Duration::from_secs(60), "the index is active", || {
+        hits(&nodes[k]) == Some(1) && agree(&nodes)
+    });
+    let (id, applied) = (nodes[k].id(), nodes[k].coordinator.catalog());
+    for other in nodes.iter().filter(|n| n.id() != id) {
+        network.partition(&id.to_string(), &other.id().to_string());
+    }
+    for lost in [false, true] {
+        stop(&network, nodes.remove(k));
+        if lost {
+            position_lost(&RealFs, dirs[k].path());
+        }
+        nodes.insert(k, up(dirs[k].path(), &network));
+        let node = &nodes[k];
+        let held = node.coordinator.catalog();
+        match lost {
+            false => assert!(held == applied && hits(node) == Some(1)),
+            true => {
+                let c = held.collection(1, "kept").unwrap();
+                assert!(!c.fields.contains_key("kind"), "not a Catalog of before");
+            }
+        }
+        assert_eq!(readyz(node).0, StatusCode::OK, "{:?}", readyz(node));
+        assert!((0..6).all(|i| found(node, i)));
+    }
+    network.heal();
+    until(Duration::from_secs(60), "the index serves again", || {
+        agree(&nodes) && hits(&nodes[k]) == Some(1)
+    });
+    assert_eq!(readyz(&nodes[k]).0, StatusCode::OK);
+    for node in nodes {
+        stop(&network, node);
+    }
+}
+
+/// A Shard of one copy moved, then both its Nodes restarted with no Leader reached and their
+/// committed positions lost, each on the Catalog of before the Move, which places it on its source.
+/// Its destination, whose Catalog does not place it there, keeps the only copy. Its source, which
+/// gave it up, does not open it empty: it answers 503 to its writes, gets and searches,
+/// acknowledging nothing, serves its other Shard, and says in `/readyz` what it waits for. The
+/// Nodes reached again, both catch up with no other Catalog change, and every document is read
+/// through each.
 ///
-/// Fails without the guard on either: every document of the Shard answered 404 for good, and
-/// its source acknowledged a write that was gone once it had caught up (thoth-ng-5eyq.104).
+/// Fails without the guard on either: every document of the Shard answered 404 for good, and its
+/// source acknowledged a write that was gone once it had caught up (thoth-ng-5eyq.104).
 #[test]
 fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_before_its_move() {
     let (network, dirs, mut nodes, c, [from, to]) = moved(real(3), 4, |_| ());
@@ -932,9 +1025,10 @@ fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_b
 
     apart(&network, &nodes);
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
-    for id in [ids[from], ids[to]] {
-        let node = take(&mut nodes, id);
+    for k in [from, to] {
+        let node = take(&mut nodes, ids[k]);
         stop(&network, node);
+        position_lost(&RealFs, dirs[k].path());
     }
     // Each waits its 30 s for a Leader.
     let [source, destination] = std::thread::scope(|s| {
@@ -991,9 +1085,10 @@ fn a_moved_shard_of_one_copy_outlives_a_restart_of_its_nodes_on_the_catalog_of_b
 }
 
 /// The source of a Move cut as it removes its Replica, the keyspaces gone and the files left, then
-/// restarted with no Leader reached, on the Catalog of before the Move: it removes nothing more
-/// and opens nothing. Once it has caught up it removes what is left, with no other Catalog change
-/// and no restart; cut again there, before a file is gone, its next start does.
+/// restarted with no Leader reached and its committed position lost, on the Catalog of before the
+/// Move: it removes nothing more and opens nothing. Once it has caught up it removes what is left,
+/// with no other Catalog change and no restart; cut again there, before a file is gone, its next
+/// start does.
 #[test]
 fn what_a_removal_cut_short_left_goes_once_its_node_has_caught_up_with_no_other_catalog_change() {
     let removed = "retire.keyspaces_removed";
@@ -1014,7 +1109,9 @@ fn what_a_removal_cut_short_left_goes_once_its_node_has_caught_up_with_no_other_
         }
         stop(&network, source);
         let version = nodes[0].coordinator.catalog().version;
-        let fault = Arc::new(FaultFs::new(faults[from].recover()));
+        let disk = faults[from].recover();
+        position_lost(&*disk, dirs[from].path());
+        let fault = Arc::new(FaultFs::new(disk));
         let mut source = up_on(fault.clone(), dirs[from].path(), &network);
         // Long enough for a look, and what it finds to remove.
         std::thread::sleep(Duration::from_secs(2));
@@ -1051,9 +1148,9 @@ fn what_a_removal_cut_short_left_goes_once_its_node_has_caught_up_with_no_other_
     });
 }
 
-/// The destination of a Move, restarted alone on the Catalog of before it, the other Nodes lost
-/// for good, is recovered on: its Raft log holds the Move, so it serves the Shard moved, every
-/// document kept.
+/// The destination of a Move, restarted alone and its committed position lost, so on the Catalog of
+/// before it, the other Nodes lost for good, is recovered on: its Raft log holds the Move, so it
+/// serves the Shard moved, every document kept.
 #[test]
 fn a_node_restarted_on_a_catalog_of_before_a_move_is_recovered_on_with_the_shard_moved_to_it() {
     let (network, dirs, mut nodes, c, [_, to]) = moved(real(3), 1, |_| ());
@@ -1064,6 +1161,7 @@ fn a_node_restarted_on_a_catalog_of_before_a_move_is_recovered_on_with_the_shard
     for node in nodes.drain(..) {
         stop(&network, node);
     }
+    position_lost(&RealFs, dirs[to].path());
     let node = up(dirs[to].path(), &network);
     assert!(!node.shard().placement.contains(&destination));
     assert!(shard_dir(&dirs[to], &c).exists());
@@ -1331,9 +1429,10 @@ fn started(nodes: &[Node], c: &Collection, held: &HeldBack) {
 }
 
 /// A Node that started a group from nothing, alone, and acknowledged writes, restarted with no
-/// Leader reached: it starts on the Catalog of its last snapshot, which has it start that group
-/// from nothing still, with no Placement there, so nothing to confirm a removal but that record.
-/// It removes nothing, and with the others reached again, every write is read back.
+/// Leader reached and its committed position lost: it starts on the Catalog of its last snapshot,
+/// which has it start that group from nothing still, with no Placement there, so nothing to confirm
+/// a removal but that record. It removes nothing, and with the others reached again, every write is
+/// read back.
 #[test]
 fn a_node_restarted_on_a_catalog_that_awaits_the_start_it_made_keeps_what_it_wrote_since() {
     let (network, dirs, mut nodes, c, held) = awaiting_its_start();
@@ -1345,6 +1444,7 @@ fn a_node_restarted_on_a_catalog_that_awaits_the_start_it_made_keeps_what_it_wro
         network.partition(&x.to_string(), &other.id().to_string());
     }
     stop(&network, down);
+    position_lost(&RealFs, dirs[3].path());
     nodes.push(up(dirs[3].path(), &network));
     let s = nodes[3].shard();
     assert!(s.starts_empty(x) && s.shard_incarnation == 1, "{s:?}");

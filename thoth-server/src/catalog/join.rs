@@ -84,7 +84,7 @@ impl CatalogStore {
             // The log first: a snapshot without its log opens, a purged log without its
             // snapshot does not.
             let names = fs.list(dir)?;
-            for name in [raft::LOG, raft::SNAPSHOT] {
+            for name in [raft::LOG, raft::SNAPSHOT, raft::COMMITTED] {
                 if names.iter().any(|n| n == name) {
                     fs.remove(&dir.join(name))?;
                 }

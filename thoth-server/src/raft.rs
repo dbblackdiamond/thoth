@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use thoth_engine::fs::{Fs, FsError};
+use thoth_engine::fs::{Fs, FsError, FsFile};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -70,6 +70,7 @@ type Entry = EntryOf<Types>;
 
 pub(crate) const LOG: &str = "raft-log";
 pub(crate) const SNAPSHOT: &str = "raft-snapshot";
+pub(crate) const COMMITTED: &str = "raft-committed";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -110,24 +111,43 @@ pub(crate) fn write_whole(
     parts: &[&[u8]],
 ) -> Result<(), FsError> {
     let (path, tmp) = (dir.join(name), dir.join(format!("{name}.tmp")));
-    let mut file = match fs.create(&tmp) {
-        // A crash before the rename left one.
+    written(fs, &tmp, parts)?.sync_data()?;
+    fs.crash_point(&format!("{point}.synced"))?;
+    fs.rename(&tmp, &path)?;
+    fs.crash_point(&format!("{point}.renamed"))?;
+    fs.sync_dir(dir)?;
+    fs.crash_point(&format!("{point}.dir_synced"))
+}
+
+/// A file made at `tmp` of `parts` one after the other, not synced.
+fn written(fs: &dyn Fs, tmp: &Path, parts: &[&[u8]]) -> Result<Box<dyn FsFile>, FsError> {
+    let mut file = match fs.create(tmp) {
+        // A crash before its rename left one.
         Err(FsError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
-            fs.remove(&tmp)?;
-            fs.create(&tmp)?
+            fs.remove(tmp)?;
+            fs.create(tmp)?
         }
         file => file?,
     };
     for part in parts {
         file.append(part)?;
     }
-    file.sync_data()?;
-    drop(file);
-    fs.crash_point(&format!("{point}.synced"))?;
-    fs.rename(&tmp, &path)?;
-    fs.crash_point(&format!("{point}.renamed"))?;
-    fs.sync_dir(dir)?;
-    fs.crash_point(&format!("{point}.dir_synced"))
+    Ok(file)
+}
+
+/// [`save`], syncing nothing: a process that stops leaves the file of before or the new one,
+/// and a power cut may leave either, or one that does not read.
+fn save_unsynced(
+    fs: &dyn Fs,
+    dir: &Path,
+    name: &str,
+    value: &impl Serialize,
+) -> Result<(), FsError> {
+    let body = cbor(value);
+    let crc = crc32c::crc32c(&body).to_le_bytes();
+    let tmp = dir.join(format!("{name}.tmp"));
+    drop(written(fs, &tmp, &[&crc, &body])?);
+    fs.rename(&tmp, &dir.join(name))
 }
 
 /// What [`save`] wrote as `dir/name`, or `None` if it never did.
@@ -214,6 +234,11 @@ pub(crate) struct Log {
     pub(crate) vote: Option<Vote>,
     pub(crate) purged: Option<LogId>,
     pub(crate) entries: BTreeMap<u64, Entry>,
+    /// The last entry known committed as the log was written, so perhaps not the last this Node
+    /// applied: that one is in `raft-committed`, which a power cut may lose. None, and not
+    /// written, before the first, and in a log of a release before 0.0.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) committed: Option<LogId>,
 }
 
 impl LogStore {
@@ -270,6 +295,37 @@ impl openraft::storage::RaftLogStorage<Types> for LogStore {
 
     async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         self.change(|log| log.vote = Some(*vote))
+    }
+
+    /// Before each batch of entries is applied. To `raft-committed`, which a process that stops
+    /// leaves as it is, synced by nothing: a second durable write per change would put four in a
+    /// row on this thread before a follower answers, past the budget of `catalog::config`, and a
+    /// position behind, or lost, only leaves this Node to start on an older Catalog. After a power
+    /// cut the log's own copy, carried by its next write, is behind by the changes since at most.
+    /// So a failure is no reason to stop.
+    async fn save_committed(&mut self, committed: Option<LogId>) -> io::Result<()> {
+        let mut log = lock(&self.log);
+        log.committed = committed;
+        if let Err(error) = save_unsynced(&*self.fs, &self.dir, COMMITTED, &committed) {
+            tracing::warn!(%error, "the Catalog's committed position is not saved: restarted now with no Leader, this Node would start on an older Catalog");
+        }
+        Ok(())
+    }
+
+    /// The later of the two copies, each only if the log holds that very entry, by term, Leader
+    /// and index. One of another history, as of the cluster of one this Node was before it joined,
+    /// or of a data directory of before a conversion, would have openraft apply entries that were
+    /// never committed, or refuse to start for want of them; one the log purged since is in the
+    /// snapshot. A file that does not read, as a power cut may leave it, counts as none.
+    async fn read_committed(&mut self) -> io::Result<Option<LogId>> {
+        let saved = load::<Option<LogId>>(&*self.fs, &self.dir, COMMITTED);
+        let saved = saved.unwrap_or_else(|error| {
+            tracing::warn!(%error, "the Catalog's committed position does not read: the log's own is taken");
+            None
+        });
+        let log = lock(&self.log);
+        let held = |c: &LogId| log.entries.get(&c.index()).is_some_and(|e| e.log_id == *c);
+        Ok(saved.flatten().filter(held).max(log.committed.filter(held)))
     }
 
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types>) -> io::Result<()>
@@ -390,9 +446,9 @@ impl Applied {
 }
 
 /// The Catalog, applied from the log. Its state is in memory only: a restart takes it back to
-/// its snapshot in `raft-snapshot`, and openraft applies the log again from there. A data
-/// directory converted from catalog files starts from a snapshot of none of the log
-/// (`Applied::last` is `None`).
+/// its snapshot in `raft-snapshot`, and openraft applies the log again from there, through the
+/// committed position the log saved ([`LogStore`]). A data directory converted from catalog files
+/// starts from a snapshot of none of the log (`Applied::last` is `None`).
 pub struct StateMachine {
     /// What this Node has applied; shared, so the Catalog's readers see it.
     pub applied: Arc<Mutex<Applied>>,
@@ -2048,9 +2104,59 @@ mod tests {
         assert_eq!(held.state, CollectionState::Dropping);
     }
 
+    /// The committed position a start applies the log up to is an entry the log holds, the later of
+    /// its file's and the log's own copy. A file that does not read, as a power cut may leave it,
+    /// counts as none and stops no start; nor does a position past the log's end, of another
+    /// history at an index the log holds, or purged since, as each is in a file left behind by a
+    /// log it is not of (thoth-ng-5eyq.101).
+    #[test]
+    fn the_committed_position_read_is_an_entry_the_log_holds_and_a_file_that_does_not_read_is_none()
+    {
+        use openraft::storage::RaftLogStorage;
+        use thoth_engine::fs::RealFs;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build();
+        let rt = rt.unwrap();
+        let open = || LogStore::open(Arc::new(RealFs), dir.path()).unwrap();
+        let read = || rt.block_on(open().read_committed()).unwrap();
+        let entries = |log: &mut Log, range: std::ops::Range<u64>| {
+            log.entries.extend(range.map(|index| {
+                let (log_id, payload) = (log_id(1, index), EntryPayload::Blank);
+                (index, Entry { log_id, payload })
+            }));
+        };
+        assert_eq!(read(), None);
+        let mut store = open();
+        store.change(|log| entries(log, 0..5)).unwrap();
+        rt.block_on(store.save_committed(Some(log_id(1, 2))))
+            .unwrap();
+        // The log's next write carries it.
+        store.change(|log| entries(log, 5..6)).unwrap();
+        rt.block_on(store.save_committed(Some(log_id(1, 4))))
+            .unwrap();
+        assert_eq!(read(), Some(log_id(1, 4)));
+        let (file, own) = (dir.path().join(COMMITTED), Some(log_id(1, 2)));
+        let whole = std::fs::read(&file).unwrap();
+        for torn in [0, 3, whole.len() - 1] {
+            std::fs::write(&file, &whole[..torn]).unwrap();
+            assert_eq!(read(), own, "{torn} bytes of it");
+        }
+        std::fs::write(&file, vec![0; whole.len()]).unwrap();
+        assert_eq!(read(), own, "its length alone");
+        for other in [log_id(1, 6), log_id(2, 4), log_id(1 << RECOVERY_SHIFT, 4)] {
+            save_unsynced(&RealFs, dir.path(), COMMITTED, &Some(other)).unwrap();
+            assert_eq!(read(), own, "{other}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read(), own);
+        rt.block_on(store.purge(log_id(1, 4))).unwrap();
+        assert_eq!(read(), None, "purged");
+    }
+
     /// The Catalog's append as a follower makes it, the whole `raft-log` written and synced at
-    /// each, at log lengths up to past the snapshot interval; beside it, one entry appended to an
-    /// open file and synced, what an append-only log would cost. Each Change creates a Collection
+    /// each, at log lengths up to past the snapshot interval; beside it, the committed position
+    /// written before each change is applied, not synced, and one entry appended to an open file
+    /// and synced, what an append-only log would cost. Each Change creates a Collection
     /// of 16 Shards, 4 text fields under the default analyzer, a vector and 4 filters. Run in
     /// release, on the disk under test:
     /// `THOTH_RAFT_LOG_DIR=/path cargo test --release -p thoth-server --lib measure_the_log_append -- --ignored --nocapture`
@@ -2129,6 +2235,7 @@ mod tests {
                 vote: Some(Vote::new_committed(1, 1)),
                 purged: None,
                 entries: (0..entries).map(|i| (i, entry(i))).collect(),
+                committed: None,
             };
             let bytes = cbor(&log).len();
             let mut took = Vec::with_capacity(rounds);
@@ -2147,6 +2254,13 @@ mod tests {
                 took,
             );
         }
+        let mut took = Vec::with_capacity(rounds);
+        for i in 0..rounds {
+            let t = Instant::now();
+            save_unsynced(&RealFs, dir.path(), COMMITTED, &Some(log_id(1, i as u64))).unwrap();
+            took.push(t.elapsed());
+        }
+        report("the committed position written", took);
         let one = cbor(&entry(0));
         let mut file = RealFs.create(&dir.path().join("append-only")).unwrap();
         let mut took = Vec::with_capacity(rounds);

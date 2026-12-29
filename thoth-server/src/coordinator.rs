@@ -1151,7 +1151,7 @@ impl Coordinator {
             self.unstage_exports(&catalog);
             self.groups.prune(&catalog);
             // A Shard of a Collection no longer Active is not to open: its drop removes it.
-            // Listed at a start on an older Catalog (its last snapshot's), or before the drop.
+            // Listed at a start on an older Catalog, or before the drop.
             let active = |id| {
                 (catalog.collections.iter())
                     .any(|c| c.id == id && c.state == CollectionState::Active)
@@ -2056,6 +2056,12 @@ impl Coordinator {
     /// field dictionaries first records the copy's names there ([`Coordinator::record_dictionaries`]):
     /// until that commit the copy is their only record and is left as it is, so a cut on either
     /// side of it is finished by the reconcile at the next start.
+    ///
+    /// A copy that holds every name of the catalog's and more is left as it is while this Node
+    /// has not caught up with the Catalog since its start ([`CatalogStore::caught_up`]): the
+    /// Catalog lacks the last alters, and the Shards serve meanwhile. Refused once it has: a
+    /// recovery took those alters back for good, and the Catalog would give a next field the id
+    /// under which documents here hold another's values (thoth-ng-5eyq.101).
     fn local_dictionary(
         &self,
         c: &Collection,
@@ -2065,7 +2071,11 @@ impl Coordinator {
         let ids = c
             .declared_ids()
             .ok_or("the catalog gives a declared field no id")?;
-        (local.extend(&c.field_names())).map_err(|e| format!("field dictionary: {e}"))?;
+        let names = c.field_names();
+        let ahead = local.names().starts_with(&names);
+        if !ahead || self.caught_up.load(Ordering::SeqCst) {
+            (local.extend(&names)).map_err(|e| format!("field dictionary: {e}"))?;
+        }
         Ok(ids)
     }
 

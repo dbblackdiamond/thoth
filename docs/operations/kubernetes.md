@@ -291,8 +291,9 @@ name to finish the join.
   (`docs/design/clustering-design.md` section 13, Voters).
 - **A restart** on the pod's volume rejoins by itself: the Server waits up to 30 seconds for the
   Leader to send it what it missed, then starts on the Catalog it holds, removing nothing until a
-  Leader has brought it up to date. It may stay not ready until then: `/readyz` names, under
-  `waiting`, a Shard it gave up in a Move its Catalog does not hold yet. Every pod at once, as
+  Leader has brought it up to date. After a power cut that Catalog may lack its last changes, and
+  the pod may stay not ready until then: `/readyz` names, under `waiting`, a Shard it gave up in a
+  Move its Catalog does not hold. Every pod at once, as
   after an outage, comes back the same way: they start together and elect a Leader.
 - **An update** (a new config, key file or image) replaces the pods one at a time, the highest
   ordinal first, each once the one before is ready, each serving 5 seconds more before it stops

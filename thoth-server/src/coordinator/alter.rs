@@ -201,6 +201,7 @@ mod tests {
     use crate::host::ShardHost;
     use serde_json::{json, Value};
     use std::path::Path;
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
     use thoth_engine::fs::RealFs;
     use thoth_engine::schema::IndexState;
@@ -551,5 +552,36 @@ mod tests {
         // Its reconcile reports it, and the Catalog activates it.
         follow(&c);
         assert_eq!(c.catalog().collections[0].active, declared);
+    }
+
+    /// A Node's field dictionary that names a field the Catalog does not, as one an alter added
+    /// before a start on an older Catalog, is left as it is until the Node has caught up, and
+    /// refused from then on: a recovery took that alter back. Whatever the Catalog names by that
+    /// field's id then is refused too, caught up or not, so no document's value is read under
+    /// another field's name (thoth-ng-5eyq.101).
+    #[test]
+    fn a_field_dictionary_ahead_of_the_catalog_is_refused_once_its_node_has_caught_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(dir.path());
+        let notes = json!({ "name": "notes", "fields": { "body": {} } });
+        c.create("default", serde_json::from_value(notes).unwrap(), far())
+            .unwrap();
+        let (mut notes, fields) = (c.catalog().collections[0].clone(), host(&c).fields.clone());
+        let ahead = ["body", "lost"].map(String::from);
+        fields.extend(&ahead).unwrap();
+        let read = |notes: &Collection, caught_up| {
+            c.caught_up.store(caught_up, Ordering::SeqCst);
+            c.local_dictionary(notes, &fields)
+        };
+        assert_eq!(read(&notes, false), Ok(vec![0]));
+        assert!(read(&notes, true).unwrap_err().contains("renumber"));
+        notes.fields.insert("other".into(), FieldDecl::default());
+        let ids = notes.field_ids.as_mut().unwrap();
+        ids.insert("other".into(), 1);
+        for caught_up in [false, true] {
+            let refused = read(&notes, caught_up).unwrap_err();
+            assert!(refused.contains("renumber"), "{refused}");
+        }
+        assert_eq!(fields.names(), ahead);
     }
 }

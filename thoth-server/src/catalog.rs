@@ -14,9 +14,10 @@
 //! The data directory holds the Node's id (`node-id`), the Raft log (`raft-log`) and its
 //! snapshot (`raft-snapshot`), and while a join is under way its mark (`join`), each written
 //! whole through the engine's [`Fs`]: to a `.tmp`, synced, renamed into place, directory
-//! synced. A data directory of before, whose catalog was `catalog-{version:06}` files, is
-//! converted at its first start ([`convert`]). When no majority of voters can return, a
-//! recovery makes one surviving Node the only voter (`recover.rs`).
+//! synced; and how far that log is committed (`raft-committed`), renamed into place too but
+//! synced by nothing. A data directory of before, whose catalog was `catalog-{version:06}`
+//! files, is converted at its first start ([`convert`]). When no majority of voters can return,
+//! a recovery makes one surviving Node the only voter (`recover.rs`).
 pub(crate) mod join;
 mod recover;
 
@@ -3523,11 +3524,12 @@ impl CatalogStore {
 
     /// Whether this Node has caught up with the Catalog once since its start
     /// ([`raft::catch_up`]): from then on, for good, its Catalog holds every change it ever
-    /// applied. Not after a start that met no Leader, until one is met and its changes applied:
-    /// the Catalog is then its last snapshot's, up to [`raft::FAR_BEHIND`] changes old, and may be
-    /// of before one that placed here the only copy of a Shard, or took one away. So nothing
-    /// here is removed on its word, nor a Shard retired here opened empty (thoth-ng-5eyq.104).
-    /// Read it before the Catalog it is to vouch for.
+    /// applied. Not after a start that met no Leader, until one is met and its changes applied: the
+    /// Catalog is then the one the committed position saved leads to ([`LogStore`]), without the
+    /// last changes after a power cut, or without one its last snapshot's, up to
+    /// [`raft::FAR_BEHIND`] changes old; so it may be of before one that placed here the only copy
+    /// of a Shard, or took one away. So nothing here is removed on its word, nor a Shard retired
+    /// here opened empty (thoth-ng-5eyq.104). Read it before the Catalog it is to vouch for.
     pub fn caught_up(&self) -> bool {
         self.local.caught_up.load(Ordering::SeqCst)
     }
@@ -7318,11 +7320,10 @@ mod tests {
         assert_eq!(store.snapshot(), committed);
         assert_eq!(create(&store, "d").unwrap(), 4);
         drop(store);
-        assert_eq!(
-            RealFs.list(dir.path()).unwrap(),
-            ["node-id", "raft-log"],
-            "no catalog file"
-        );
+        let mut names = RealFs.list(dir.path()).unwrap();
+        names.sort();
+        let expected = ["node-id", "raft-committed", "raft-log"];
+        assert_eq!(names, expected, "no catalog file");
         // The log names the Node that wrote it: without its id the directory is refused.
         std::fs::remove_file(dir.path().join("node-id")).unwrap();
         let refused = open(Arc::new(RealFs), dir.path());
@@ -7410,7 +7411,8 @@ mod tests {
         drop(store);
         let mut names = RealFs.list(dir.path()).unwrap();
         names.sort();
-        assert_eq!(names, ["node-id", "raft-log", "raft-snapshot"]);
+        let expected = ["node-id", "raft-committed", "raft-log", "raft-snapshot"];
+        assert_eq!(names, expected);
         // Once: the restart is applied from the log, not from a catalog file.
         let store = open(Arc::new(RealFs), dir.path()).unwrap();
         assert_eq!(store.snapshot().version, 3);

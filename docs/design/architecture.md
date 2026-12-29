@@ -280,7 +280,9 @@ changed it.
 - **On disk:** `data_dir/node-id` (the Node's UUIDv7, made at its first start),
   `data_dir/raft-log` (the vote and the log) and `data_dir/raft-snapshot` (the applied Catalog,
   every 100 changes), each written whole behind its CRC-32C to `.tmp`, synced, renamed,
-  directory synced, through the engine's `Fs`. The log write keeps the crash points of the
+  directory synced, through the engine's `Fs`; and `data_dir/raft-committed`, how far the log is
+  committed, written before each batch of entries is applied and synced by nothing, up to which a
+  start applies the log again (INVARIANTS RG6). The log write keeps the crash points of the
   catalog files it replaced (`catalog.synced`, `.renamed`, `.dir_synced`). A data directory of
   before (`catalog-{version:06}` files, JSON behind a CRC line) is converted at its first
   start: its newest readable version becomes the first `raft-snapshot`, then the files are
@@ -983,7 +985,7 @@ all completed. Completion is per Shard, not atomic across Shards.
 | Collection drop, per Node placed | tokio blocking thread, or `thoth-drop` | `DELETE .../collections/{c}` on that Node, the `dropping` state applied, or reconcile at start | removes `collections/{id}/`, keyspaces | the Node's report (`Change::Dropped`) |
 | Reconcile after an applied change | `thoth-reconcile` | the Catalog's state machine applied entries | field dictionary, new Shards, a moving Shard's role and retention pin; removes a Replica no longer placed here | the Node's reconciled version |
 | A Move, on its destination | `thoth-move` | the reconcile finds a Move to this Node | the Shard's directory and keyspaces (an import); its Replica's role | `Change::MoveBootstrapped`, `Change::MoveHandedOver`, `Change::MoveRetired` |
-| Catalog's Raft group | `thoth-catalog` | a change committed; openraft's timers | `raft-log`; `raft-snapshot` every 100 changes | the applied Catalog |
+| Catalog's Raft group | `thoth-catalog` | a change committed; openraft's timers | `raft-log`, `raft-committed`; `raft-snapshot` every 100 changes | the applied Catalog |
 
 ## 5. Threads and concurrency
 
@@ -1036,6 +1038,7 @@ in `log/mod.rs` and `manifest.rs`.
 data_dir/
   node-id                               the Node's id, a UUIDv7 (CatalogStore::open)
   raft-log, raft-snapshot               the Catalog's Raft log and its snapshot (raft.rs)
+  raft-committed                        how far that log is committed, synced by nothing
   join                                  a join under way (CatalogStore::join), until it is done
   directories/                          the Engine's fjall Database (Engine::open):
                                           ops.*, pk.*, vis.* keyspaces per Shard, dropped
@@ -1065,7 +1068,7 @@ data_dir/
 | Path | Written by | Read by |
 |---|---|---|
 | `node-id` | `CatalogStore::open` at the first start | `CatalogStore::open` |
-| `raft-log`, `raft-snapshot` | the Catalog's Raft group (`LogStore`, `StateMachine`); removed by a join | `CatalogStore::open` at start |
+| `raft-log`, `raft-committed`, `raft-snapshot` | the Catalog's Raft group (`LogStore`, `StateMachine`); removed by a join | `CatalogStore::open` at start |
 | `join` | `CatalogStore::join`, removed once the join is done | `CatalogStore::open` at start, which finishes the join |
 | `catalog-*` (before the Raft log) | a Server of before | `CatalogStore::open`, once: it converts them, then removes them |
 | `directories/` | the writer's fjall batches, the visibility worker, fjall flushes | `get`, dedupe, `SearchView` |

@@ -17,7 +17,7 @@
 //!    named loses its state before the confirmed call.
 //! 4. The Nodes gone return with their data directory emptied, each joining as a new Node, and leave
 //!    the cluster as they were; in some rounds one alone returns with its data, on the Catalog of
-//!    before, and is restarted if that leaves it not ready ([`Run::restart_behind`]).
+//!    before.
 //! 5. Each Shard has its Replicas back, the clients pause, and the round is judged.
 //!
 //! **What is judged.** Each write's fate is read from the Replicas' Op id records once they agree
@@ -76,13 +76,6 @@ const ALONE_FOR: Duration = Duration::from_secs(5);
 /// Counts the messages of a Replication group that reached a Replica of another Shard incarnation,
 /// and those it refused.
 const CROSSED: &str = "messages between Shard incarnations refused";
-
-/// Why a Node opens no Shard of a Collection whose field dictionary it holds past the Catalog it
-/// started on.
-const DICTIONARY_AHEAD: &str =
-    "field dictionary: field dictionary refused: malformed: the names would renumber a field id";
-/// Counts the restarts of such a Node ([`Run::restart_behind`]).
-const RESTARTED: &str = "Node restarted, its Catalog behind its field dictionary";
 
 /// How a Shard's majority goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,8 +274,6 @@ struct Run {
     spare: usize,
     /// The writes and the gets judged so far, none in flight then.
     judged: (usize, usize),
-    /// The Nodes restarted since they last returned alone ([`Self::restart_behind`]).
-    restarted: BTreeSet<usize>,
 }
 
 impl Run {
@@ -490,7 +481,6 @@ impl Run {
     fn round(&mut self, i: usize, r: &Round) {
         let sim = Arc::clone(&self.sim);
         std::thread::sleep(r.before);
-        self.restart_behind(i);
         let Some((gone, since)) = self.lose(i, r) else {
             return;
         };
@@ -1057,7 +1047,6 @@ impl Run {
         let sim = Arc::clone(&self.sim);
         let alone = gone.first().copied().filter(|_| r.alone);
         let returning = alone.map(|n| {
-            self.restarted.remove(&n);
             let sim = Arc::clone(&sim);
             sim.line(format!(
                 "round {i}: n{n} returns alone, with its data, no other heard"
@@ -1175,7 +1164,6 @@ impl Run {
         let (id, began) = (lock(&sim.held)[COLL.0].collection.id, Instant::now());
         for at in 0..SHARDS {
             loop {
-                self.restart_behind(i);
                 match sim.settled_of(id, at) {
                     Ok(_) => break,
                     Err(why) if began.elapsed() > MOVE_WITHIN => {
@@ -1199,7 +1187,6 @@ impl Run {
             declared.iter().all(|d| c.active.contains(d))
         };
         while !self.collection().is_some_and(|c| active(&c)) {
-            self.restart_behind(i);
             if began.elapsed() > MOVE_WITHIN || sim.aborted() {
                 sim.fatal(format!(
                     "round {i} ({:?}): a definition is not active {MOVE_WITHIN:?} after it",
@@ -1220,35 +1207,6 @@ impl Run {
         not_open.filter(|(_, shards)| !shards.is_empty()).collect()
     }
 
-    /// Restarts each Node not ready for [`DICTIONARY_AHEAD`] alone, once it holds the Catalog the
-    /// others do, so it hears a Leader; not ready for it again, the run fails.
-    ///
-    /// shortcut: a Node that started hearing no Catalog Leader goes back to its last Catalog
-    /// snapshot, whose Collection may have fewer fields than its dictionary; it opens no Shard of
-    /// it, and follows no later change, until it restarts. Lift once a restart keeps every Catalog
-    /// change the Node committed (thoth-ng-5eyq.101)
-    fn restart_behind(&mut self, i: usize) {
-        let sim = Arc::clone(&self.sim);
-        let version = |n: usize| Some(sim.slots[n].coordinator()?.0.catalog().version);
-        let latest = (0..sim.nodes).filter_map(version).max();
-        for (n, shards) in self.not_open() {
-            if shards.iter().any(|s| s.cause != DICTIONARY_AHEAD) || version(n) < latest {
-                continue;
-            }
-            if !self.restarted.insert(n) {
-                sim.fatal(format!("n{n}, restarted, is not ready again: {shards:?}"));
-                return;
-            }
-            sim.line(format!(
-                "round {i}: the operator restarts n{n}, not ready since it started with no Catalog Leader (thoth-ng-5eyq.101): {shards:?}"
-            ));
-            sim.count(RESTARTED, false);
-            if sim.take_down(n, Down::Planned) && self.up(n) {
-                sim.count(RESTARTED, true);
-            }
-        }
-    }
-
     /// The round judged, its clients paused and each Shard whole (the module's documentation).
     fn judge(&mut self, i: usize) {
         let sim = Arc::clone(&self.sim);
@@ -1261,7 +1219,6 @@ impl Run {
             let label = sim.name(identity);
             let began = Instant::now();
             let replicas = loop {
-                self.restart_behind(i);
                 let not_open = self.not_open();
                 let rs = replicas_of(&sim, identity);
                 let of = |r: &Arc<Replica>| r.raft().metrics().borrow_watched().clone();
@@ -1776,7 +1733,6 @@ fn run_seed(seed: u64, running: &Running) -> Report {
         changes: BTreeMap::new(),
         spare: CLUSTER,
         judged: (0, 0),
-        restarted: BTreeSet::new(),
     };
     for (i, r) in rounds.iter().enumerate() {
         run.round(i, r);

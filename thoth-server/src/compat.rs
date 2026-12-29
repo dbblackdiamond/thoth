@@ -107,8 +107,9 @@ const FIXTURES_0_0_4: &str = "tests/fixtures/v0.0.4";
 /// selection record), `wal/*` (a Replication WAL segment) and `shard-snapshot` (a Shard
 /// snapshot's transfer), which thoth-replication's `0_0_4` tests read beside the values they
 /// hold.
-const FILES_0_0_4: [&str; 10] = [
+const FILES_0_0_4: [&str; 11] = [
     "MANIFEST-000007",
+    "data/raft-committed",
     "data/raft-log",
     "data/raft-snapshot",
     "group-answers.cbor",
@@ -774,6 +775,7 @@ fn log_0_0_3() -> Log {
             .map(entry)
             .map(|e| (e.log_id.index(), e))
             .collect(),
+        committed: None,
     }
 }
 
@@ -803,6 +805,7 @@ fn log_0_0_4() -> Log {
             .map(entry)
             .map(|e| (e.log_id.index(), e))
             .collect(),
+        committed: Some(log_id(5, 70)),
     }
 }
 
@@ -1315,6 +1318,7 @@ fn log() -> Log {
             .into_iter()
             .map(|e| (e.log_id.index(), e))
             .collect(),
+        committed: None,
     }
 }
 
@@ -2089,12 +2093,14 @@ fn a_0_0_3_refusal_still_decodes() {
     message_in(&fixtures, write, "api-errors.cbor", &refusals);
 }
 
-/// What 0.0.4 adds to a data directory's cluster files: its Catalog changes, in a `raft-log`, and
-/// a Catalog holding a replicated Collection and the Replication groups' timing, in a
+/// What 0.0.4 adds to a data directory's cluster files: its Catalog changes, in a `raft-log` that
+/// holds the committed position it was written with, the last one, in `raft-committed`, and a
+/// Catalog holding a replicated Collection and the Replication groups' timing, in a
 /// `raft-snapshot`.
 #[test]
 fn a_0_0_4_data_directory_s_cluster_files_still_read() {
     file_0_0_4("raft-log", &log_0_0_4());
+    file_0_0_4("raft-committed", &Some(log_id(5, 71)));
     file_0_0_4("raft-snapshot", &applied_0_0_4());
 }
 

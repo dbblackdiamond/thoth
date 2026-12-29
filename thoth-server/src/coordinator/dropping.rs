@@ -295,8 +295,8 @@ impl Coordinator {
     /// runs here: what a drop the Leader reported for this Node while it was lost left
     /// ([`Coordinator::report_lost_drops`]). Each by its Tenant's id and id, its Shards here,
     /// and whether one runs a Replication group. Only once it has caught up with the Catalog
-    /// since its start ([`CatalogStore::caught_up`]): a Node started with no Leader holds an
-    /// older Catalog, which may lack a Collection it holds.
+    /// since its start ([`CatalogStore::caught_up`]): a Node started with no Leader may hold an
+    /// older Catalog, which lacks a Collection it holds.
     ///
     /// [`CatalogStore::caught_up`]: crate::catalog::CatalogStore::caught_up
     fn dropped_here(&self) -> Vec<((u64, Uuid), BTreeSet<u32>, bool)> {
