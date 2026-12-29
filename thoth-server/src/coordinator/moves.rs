@@ -1348,6 +1348,55 @@ mod tests {
         }
     }
 
+    /// thoth-ng-5eyq.108: B, which has yet to catch up with the Catalog since its start, copies
+    /// nothing of a Shard moved to it. The Placement listing of either Node says why, and the Move
+    /// counts as going on, so the Leader does not abandon it as stalled. Once B has caught up, the
+    /// Move goes on and ends as any.
+    #[test]
+    fn a_move_to_a_node_that_has_yet_to_catch_up_waits_saying_so_and_goes_on_once_it_has() {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let Moving {
+            rt,
+            a,
+            b,
+            c,
+            pks,
+            acked,
+        } = moving(&dirs, &network, fs, &tap, NEVER);
+        let shard_id = c.shards[0].shard_id;
+        let (before, through) = held_by_a(&a, &c, &pks);
+        b.catalog.forget_caught_up();
+        b.caught_up.store(false, Ordering::SeqCst);
+        rt.block_on(a.start_move(c.id, shard_id, b.node_id()))
+            .unwrap();
+        let id = listed(&a).unwrap().id;
+        for node in [&a, &b] {
+            eventually("the listing says why it waits", || {
+                let path = ("GET", "/cluster/placement");
+                let listing = rt.block_on(call(&routers(node).1, None, path, Value::Null));
+                let moving = &listing.1["collections"][0]["shards"][0]["moving"];
+                let why = moving["waiting"].as_str().unwrap_or_default();
+                why.contains("has yet to catch up with the Catalog")
+            });
+        }
+        let gone_on = b.move_progress(id);
+        eventually("it counts as going on", || b.move_progress(id) > gone_on);
+        assert!(tap.exported.lock().unwrap().is_none());
+        assert!(!b.shard_root(c.id, shard_id).exists());
+
+        b.catalog.has_caught_up();
+        let look = lock(&b.changes);
+        b.reconcile_placed();
+        drop(look);
+        let what = "to a Node that caught up since";
+        ended_on_b(&rt, [&a, &b], (&c, &pks, &acked), (&before, through), what);
+        stop(b);
+        stop(a);
+    }
+
     /// thoth-ng-5eyq.108: a Move aborted at its catch-up and begun again to B, both changes applied
     /// before B's reconcile looks, so its Replica of the first is open still. B closes and removes
     /// it and copies the Shard anew, cut at each step of that or not, and the Move ends as any.

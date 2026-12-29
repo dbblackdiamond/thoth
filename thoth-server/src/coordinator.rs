@@ -704,14 +704,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The answer to a Catalog change that failed: unavailable without a quorum, internal else.
-/// Whether a Shard whose retired mark reads as `mark` may be one this Node gave up: one whose mark
-/// does not read may, as, read again as the Shard opened, it might, and a Shard given up would
-/// open empty.
-fn may_be_retired<E>(mark: Result<bool, E>) -> bool {
-    mark.unwrap_or(true)
+/// Whether a Shard this Node's `retired` mark reads so of may be one it gave up. One whose mark
+/// does not read may: the mark is read again as the Shard opens, and if it reads then, a Shard
+/// given up opens empty.
+fn may_be_retired<E>(retired: Result<bool, E>) -> bool {
+    retired.unwrap_or(true)
 }
 
+/// The answer to a Catalog change that failed: unavailable without a quorum, internal else.
 fn catalog_error(e: CatalogError) -> ApiError {
     match e {
         CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),

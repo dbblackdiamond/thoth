@@ -421,7 +421,7 @@ where
                 let from = Uuid::from_u128(from);
                 let why = format!("Node {from} left the cluster and Shard {}", shard.label());
                 // It sends again at each heartbeat.
-                if lock(&groups.shut_out).failed() {
+                if lock(&groups.shut_out).entry(from).or_default().failed() {
                     tracing::warn!(node = %from, shard = %shard.label(), "a Replication group's message is refused: its sender left the cluster, named lost or removed, and is no Data Replica of the Shard; it runs on its data directory of before, and joins again only once that is emptied, as a new Node");
                 }
                 return answer::<()>(Err(why));
@@ -1177,8 +1177,8 @@ pub struct Groups {
     /// ([`Self::search_copy`]).
     search_avoided: Mutex<HashMap<Avoided, Instant>>,
     /// Which of the messages refused here of Nodes that left the cluster ([`Self::left`]) to warn
-    /// of: one per [`WARN_EVERY`] at most.
-    shut_out: Mutex<Backoff>,
+    /// of, by Node: one per [`WARN_EVERY`] at most.
+    shut_out: Mutex<HashMap<Uuid, Backoff>>,
     /// The probes served here in flight, by Shard and the number of the Replica asking
     /// ([`Probing`]).
     probing: Arc<Mutex<HashSet<(ShardIdentity, u64)>>>,

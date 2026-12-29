@@ -39,7 +39,6 @@ use crate::shard_service::{ExportPart, ShardClient, ShardExported};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use thoth_engine::clock::{Clock, SystemClock};
@@ -265,12 +264,8 @@ impl Coordinator {
     /// Claims each Move the Catalog lists to this Node that no task here runs, for the caller
     /// to run on a thread of its own ([`move_here`]): one at a time per Shard, so a Move begun
     /// again after an abort waits for the thread of the one before to stop writing there. Run
-    /// under `changes`. None until this Node has caught up with the Catalog since its start: what
-    /// it holds of a Shard whose Move an older one lists may be a later Move's, the only copy.
+    /// under `changes`.
     pub(super) fn bootstraps(&self) -> Vec<(Uuid, u32, Move)> {
-        if !self.caught_up.load(Ordering::SeqCst) {
-            return Vec::new();
-        }
         let catalog = self.catalog.snapshot();
         let (here, mut running) = (self.node_id(), lock(&self.bootstraps));
         let mut claimed = Vec::new();
@@ -393,7 +388,8 @@ impl Coordinator {
         m: &Move,
     ) -> Result<Option<String>, String> {
         // Before the Catalog is read: a recovery in between has the Shard copied again.
-        let copy = copy_of(self.catalog.recoveries(), m.id);
+        let recoveries = self.catalog.recoveries();
+        let copy = copy_of(recoveries, m.id);
         let catalog = self.catalog.snapshot();
         let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
         let Some((c, at, MoveStep::Bootstrap)) = listed else {
@@ -413,6 +409,19 @@ impl Coordinator {
             self.appended(m.id);
         }
         let _change = lock(&self.changes);
+        // The copy may have taken long: the Move aborted meanwhile, or the Catalog recovered, and
+        // the Move's id given to another. The caller looks again.
+        //
+        // shortcut: a recovery made between this look and the change's commit, 10 s at most, that
+        // gives the id again to a Move of the Shard to this Node takes the change for that Move,
+        // as nothing in it names the recovery it was proposed under; lift it with a change that
+        // does, if recoveries come to be made by themselves (thoth-ng-5eyq.108)
+        let catalog = self.catalog.snapshot();
+        let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
+        let listed = matches!(listed, Some((_, _, MoveStep::Bootstrap)));
+        if !listed || self.catalog.recoveries() != recoveries {
+            return Ok(None);
+        }
         let change = Change::MoveBootstrapped {
             id,
             shard,
@@ -424,24 +433,25 @@ impl Coordinator {
     }
 
     /// Removes what this Node holds of Shard `identity`, the copy of another Move than `m`, open
-    /// still if that one was aborted and `m` begun between two reconciles; unless `m` is no longer
-    /// listed here at its bootstrap.
-    fn remove_others_copy(&self, identity: ShardIdentity, m: &Move) -> Result<(), String> {
+    /// still if that one was aborted and `m` begun between two reconciles. Whether it did: not
+    /// once `m` is no longer listed here at its bootstrap.
+    fn remove_others_copy(&self, identity: ShardIdentity, m: &Move) -> Result<bool, String> {
         let _change = lock(&self.changes);
         let (id, shard) = (Uuid::from_u128(identity.collection_id), identity.shard_id);
         let catalog = self.catalog.snapshot();
         let listed = listed_to(&catalog, (id, shard, m.id), self.node_id());
         let Some((c, _, MoveStep::Bootstrap)) = listed else {
-            return Err("the Move is no longer at its bootstrap here".into());
+            return Ok(false);
         };
         tracing::info!(collection = %c.name, collection_id = %id, shard, move_id = m.id, "the Shard's files here are not this Move's copy: removed, and the Shard copied anew");
-        self.remove_replicas(c, &[shard])
+        self.remove_replicas(c, &[shard]).map(|()| true)
     }
 
     /// Imports Shard `identity` at `root` from the export of Move `m`'s source, naming it `copy`;
     /// why it waits, copying nothing, if the source refuses the export for the Move's releases
     /// ([`waits_for_release`]). Where `root` holds the copy of `others`, whole, it is removed
-    /// first, but only once the source answered, so holds the Shard.
+    /// first, but only once the source answered, so holds the Shard; copying nothing either if the
+    /// Move is no longer listed at its bootstrap by then, which the caller finds.
     fn copy_shard(
         &self,
         catalog: &Catalog,
@@ -498,8 +508,8 @@ impl Coordinator {
             source: PathBuf::from(&source),
             pace: Arc::clone(&pace),
         };
-        if others {
-            self.remove_others_copy(identity, m)?;
+        if others && !self.remove_others_copy(identity, m)? {
+            return Ok(None);
         }
         let frames = (manifest.canonical_checkpoint() + 1, through);
         let fs = Arc::clone(&self.fs);

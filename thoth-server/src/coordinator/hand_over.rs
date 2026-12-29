@@ -159,7 +159,9 @@ impl Coordinator {
     /// step after the other as the Catalog lists it: the copy ([`Self::bootstrap_once`]), the
     /// hand-over ([`Self::take_over`]), the retire of the source. `None` once nothing is left to
     /// do, the Catalog no longer listing the Move to this Node; or why the Move waits: its
-    /// Replica here is not open or cannot lead, or its Nodes' releases refuse it. It takes up
+    /// Replica here is not open or cannot lead, its Nodes' releases refuse it, or this Node has
+    /// yet to catch up with the Catalog since its start, as what it holds of a Shard whose Move an
+    /// older one lists may be a later Move's, the only copy (thoth-ng-5eyq.108). It takes up
     /// its copy and its catch-up only while the Catalog records the release this Node runs,
     /// which a restart on another release leaves stale until the Leader records it ([`stale`]).
     pub(super) fn move_once(
@@ -174,6 +176,11 @@ impl Coordinator {
             let Some((c, at, step)) = listed else {
                 return Ok(None);
             };
+            if !self.caught_up.load(Ordering::SeqCst) {
+                let why = "its destination has yet to catch up with the Catalog since its start";
+                self.waits(m.id, why);
+                return Ok(Some(why.into()));
+            }
             if step != MoveStep::HandedOver {
                 if let Some(why) = stale(&catalog, self.node_id(), self.release()) {
                     self.waits(m.id, &why);

@@ -641,6 +641,7 @@ fn a_power_cut_at_any_step_of_the_committed_position_starts_on_a_catalog_the_clu
                     // The former Leader's, taken back by the next.
                     let alone = [entry(id(1, 3), 99)];
                     log.append(alone, IOFlushed::noop()).await?;
+                    // For a cut of the next line's write.
                     carried = told;
                     log.truncate_after(Some(id(1, 2))).await?;
                 }
