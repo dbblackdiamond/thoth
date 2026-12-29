@@ -1173,9 +1173,9 @@ pub struct Groups {
     /// What a search of a replicated Shard is held to ([`Self::fresh`]).
     freshness: FreshnessRule,
     /// The Replicas a search round refused lately, by Shard and Node and the vector field the
-    /// search read, if any, and until when the next searches go to another
-    /// ([`Self::search_copy`]).
-    search_avoided: Mutex<HashMap<Avoided, Instant>>,
+    /// search read, if any: until when the next searches go to another
+    /// ([`Self::search_copy`]), and whether it was not reached ([`Self::unreached`]).
+    search_avoided: Mutex<HashMap<Avoided, (Instant, bool)>>,
     /// Which of the messages refused here of Nodes that left the cluster ([`Self::left`]) to warn
     /// of, by Node: one per [`WARN_EVERY`] at most.
     shut_out: Mutex<HashMap<Uuid, Backoff>>,
@@ -2649,22 +2649,50 @@ impl Groups {
     ) -> BTreeSet<Uuid> {
         let now = Instant::now();
         let mut avoided = lock(&self.search_avoided);
-        avoided.retain(|_, until| *until > now);
+        avoided.retain(|_, (until, _)| *until > now);
         let refused = |n: Uuid, read| avoided.contains_key(&(identity, n, read));
         (replicas.iter().copied())
             .filter(|n| refused(*n, None) || (vector.is_some() && refused(*n, vector)))
             .collect()
     }
 
+    /// Of replicated Shard `identity`'s Replicas `replicas`, those passed over as not reached
+    /// ([`Self::avoid`]), whatever a search reads: a round that may answer stale goes to none of
+    /// them, where it goes to those that refused as not fresh (thoth-ng-5eyq.103).
+    pub(crate) fn unreached(
+        &self,
+        identity: ShardIdentity,
+        replicas: &BTreeSet<Uuid>,
+    ) -> BTreeSet<Uuid> {
+        let now = Instant::now();
+        let avoided = lock(&self.search_avoided);
+        let gone = |n: &Uuid| {
+            let of = avoided.get(&(identity, *n, None));
+            of.is_some_and(|(until, unreached)| *unreached && *until > now)
+        };
+        replicas.iter().copied().filter(gone).collect()
+    }
+
     /// Node `from`'s Replica of replicated Shard `identity` refused a search round, or was not
-    /// reached: the next searches go to another for a probe interval, the soonest it may hold
-    /// a new Confirmation. Scoped to the refusal's cause: every search, `vector` `None`, for a
+    /// reached (`unreached`): the next searches go to another for a probe interval, the soonest
+    /// it may hold a new Confirmation. Scoped to the refusal's cause: every search, `vector`
+    /// `None`, for a
     /// Replica not reached or not serving; else only the searches reading vector field
     /// `vector`, if any, as the one refused: a Replica that holds no Codebook for that field
     /// still answers the others.
-    pub(crate) fn avoid(&self, identity: ShardIdentity, from: Uuid, vector: Option<u16>) {
+    pub(crate) fn avoid(
+        &self,
+        identity: ShardIdentity,
+        from: Uuid,
+        vector: Option<u16>,
+        unreached: bool,
+    ) {
+        // shortcut: one not reached is asked again a probe interval later too, so with its Node
+        // powered off some searches wait 2 s on it, and one waiting for its Shard's majority does
+        // for nearly all its wait, its place in the search cap held; pass it over for longer than
+        // its call took to fail (thoth-ng-5eyq.107).
         let until = Instant::now() + self.freshness.interval;
-        lock(&self.search_avoided).insert((identity, from, vector), until);
+        lock(&self.search_avoided).insert((identity, from, vector), (until, unreached));
     }
 
     /// Whether `replica`, this Node's Replica of a replicated Shard, hosted as `host`, may answer
@@ -5725,7 +5753,7 @@ mod tests {
             shard_id: 0,
         };
         let replicas = BTreeSet::from([n(1), n(2), n(3)]);
-        groups.avoid(identity, n(2), Some(4));
+        groups.avoid(identity, n(2), Some(4), false);
         assert_eq!(groups.avoided(identity, &replicas, None), BTreeSet::new());
         assert_eq!(
             groups.avoided(identity, &replicas, Some(5)),
@@ -5738,7 +5766,12 @@ mod tests {
             |vector| groups.search_copy(identity, &replicas, None, 0, (&c, (vector, &[]), false));
         assert_eq!(copy(None), n(2));
         assert_ne!(copy(Some(4)), n(2));
-        groups.avoid(identity, n(3), None);
+        // Not fresh, for a search reading no vector field, is told from not reached.
+        groups.avoid(identity, n(1), None, false);
+        groups.avoid(identity, n(3), None, true);
+        let gone = groups.unreached(identity, &replicas);
+        assert_eq!(gone, BTreeSet::from([n(3)]));
+        lock(&groups.search_avoided).remove(&(identity, n(1), None));
         assert_eq!(
             groups.avoided(identity, &replicas, None),
             BTreeSet::from([n(3)])

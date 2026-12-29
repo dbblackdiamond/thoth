@@ -9,7 +9,7 @@
 //! deadline (section 8, a Move's hand-over); nothing of it waits past nine tenths of the request
 //! deadline from the request's start. A search goes, per Shard, to a Node holding an in-sync
 //! Replica, the same way (section 6.2).
-use super::search::{Refusals, Stale};
+use super::search::{asked_stale, AskedShards, Refusals};
 use super::*;
 use crate::catalog::{MoveStep, ShardRange};
 use crate::groups::Read;
@@ -173,9 +173,9 @@ impl Coordinator {
     /// `named`'s seed falls on, passing over one refused lately for a search reading `read`'s
     /// vector field, if any, or a hint says will not answer a search reading `read`, its vector
     /// field and its text and filter definitions ([`Groups::search_copy`]), returned by its
-    /// position; for one a search lets answer stale (`stale`), among those that have not refused
-    /// it since, the token's, else the one a hint says covers most ([`Groups::most_covering`]),
-    /// else as above. `None` is this
+    /// position; one that refused this search (`asked`) only once each of the others did, and for
+    /// one the search asks stale, the token's, else the one a hint says covers most
+    /// ([`Groups::most_covering`]), else as above. `None` is this
     /// Node, first when it answers for any. 503 for a Shard with no in-sync Replica, or one on a
     /// Node the Catalog has no cluster address for, as a lost one; with `partial`, such a Shard
     /// is left out instead, and returned by its position. A replicated Shard's Replica on such a
@@ -191,7 +191,7 @@ impl Coordinator {
         catalog: &Catalog,
         c: &Collection,
         partial: bool,
-        ((seed, named), stale): ((u64, &[u64]), &Stale),
+        ((seed, named), asked): ((u64, &[u64]), &AskedShards),
         read: Read<'_>,
         (lost, why): (&BTreeSet<usize>, &Refusals),
     ) -> Result<SearchRoute, ApiError> {
@@ -204,9 +204,9 @@ impl Coordinator {
                 continue;
             }
             if s.replicated() {
-                let replicas = match stale.get(&at) {
-                    Some(refused) if !s.replicas().is_subset(refused) => {
-                        &s.replicas().difference(refused).copied().collect()
+                let replicas = match asked.get(&at) {
+                    Some(a) if !s.replicas().is_subset(&a.refused) => {
+                        &s.replicas().difference(&a.refused).copied().collect()
                     }
                     _ => &s.replicas(),
                 };
@@ -214,8 +214,8 @@ impl Coordinator {
                     .and_then(|n| replicas.iter().find(|r| r.as_u128() as u64 == *n).copied());
                 // Asked stale, the Replica whose view covers most first, as hinted
                 // (thoth-ng-5eyq.26.3: before, the first the route gave, however far behind).
-                let asked_stale = stale.contains_key(&at);
-                let named = match asked_stale {
+                let stale = asked_stale(asked, at);
+                let named = match stale {
                     true => named.or_else(|| self.groups.most_covering(c.identity(at), replicas)),
                     false => named,
                 };
@@ -225,7 +225,7 @@ impl Coordinator {
                     replicas,
                     named,
                     turn,
-                    (c, read, asked_stale),
+                    (c, read, stale),
                 );
                 copies[at] = Some(to);
                 nodes
@@ -886,7 +886,7 @@ mod tests {
                 &catalog,
                 &c,
                 false,
-                ((0, &[]), &Stale::new()),
+                ((0, &[]), &AskedShards::new()),
                 (None, &[]),
                 none,
             )
@@ -897,7 +897,7 @@ mod tests {
                 &catalog,
                 &c,
                 true,
-                ((0, &[]), &Stale::new()),
+                ((0, &[]), &AskedShards::new()),
                 (None, &[]),
                 none,
             )
@@ -934,7 +934,7 @@ mod tests {
                     &catalog,
                     &c,
                     false,
-                    ((0, &[]), &Stale::new()),
+                    ((0, &[]), &AskedShards::new()),
                     (None, &[]),
                     none,
                 )
@@ -972,7 +972,7 @@ mod tests {
         c.shards[0].data_replicas = BTreeSet::from([here, other]);
         let (shard, named) = (c.identity(0), [other.as_u128() as u64]);
         let routed = |partial, lost: &BTreeSet<usize>, why: &Refusals| {
-            let named = ((0, &named[..]), &Stale::new());
+            let named = ((0, &named[..]), &AskedShards::new());
             node.search_route(&catalog, &c, partial, named, (None, &[]), (lost, why))
         };
         for partial in [false, true] {
@@ -991,12 +991,28 @@ mod tests {
             assert!(route.is_empty() && lock(&why).is_empty(), "{partial}");
             assert_eq!(missing, BTreeSet::from([0]), "{partial}");
         }
-        node.groups.avoid(shard, other, None);
+        node.groups.avoid(shard, other, None, true);
         let (route, missing, copies) =
             routed(false, &BTreeSet::new(), &Refusals::default()).unwrap();
         let route: Vec<_> = (route.iter()).map(|(n, ats)| (n.is_none(), ats)).collect();
         assert!(missing.is_empty());
         assert_eq!((route, copies), (vec![(true, &vec![0])], vec![Some(here)]));
+        // A Replica that refused this search gives way to one that has not, passed over for a
+        // moment though that one is, until each refused it (thoth-ng-5eyq.103): of three on Nodes
+        // powered off, two could else take turns, the third never asked.
+        let mut asked = AskedShards::new();
+        let mut to_once_refused_by = |refused| {
+            asked.entry(0).or_default().refused.insert(refused);
+            let none = (&BTreeSet::new(), &Refusals::default());
+            let named = ((0, &[][..]), &asked);
+            match node.search_route(&catalog, &c, false, named, (None, &[]), none) {
+                Ok((.., copies)) => copies[0],
+                Err(ApiError::NotPrimaryReplica { from, .. }) => Some(from),
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(to_once_refused_by(here), Some(other));
+        assert_eq!(to_once_refused_by(other), Some(here));
     }
 
     /// A Codebook of four lists, trained once the Shards hold 48 vectors; a filtered vector
