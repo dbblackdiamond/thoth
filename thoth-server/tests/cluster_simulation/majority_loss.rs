@@ -116,8 +116,8 @@ enum Trouble {
     VotersApart,
     /// Another Replica's Node hears no other, nor they it.
     CutOff,
-    /// Another Replica's Node gets no change of the Catalog: it runs its Replica of before on,
-    /// beside the group started anew, each hearing what the other sends.
+    /// The Node of the Search-only Replica gets no change of the Catalog: it runs its Replica of
+    /// before on, which probes the Primary Replica it knows, the one the group starts anew from.
     Behind,
     Lossy,
 }
@@ -164,7 +164,9 @@ fn rounds(seed: u64) -> Vec<Round> {
                 Trouble::CutOff,
                 Trouble::Lossy,
             ][(deal % 8) as usize];
-            let reset = deal % 3 == 2;
+            // The Replica behind probes the Primary Replica it knows, so that one is kept.
+            let behind = trouble == Trouble::Behind;
+            let reset = deal % 3 == 2 && !behind;
             let pick = rng.below(4) as usize;
             let meanwhile = match (deal / 2 + 3 * k) % 4 {
                 1 if !reset => Meanwhile::Move(pick),
@@ -172,7 +174,7 @@ fn rounds(seed: u64) -> Vec<Round> {
                 3 => Meanwhile::Alter,
                 _ => Meanwhile::Nothing,
             };
-            Round {
+            let mut round = Round {
                 at: rng.below(SHARDS as u64) as usize,
                 reset,
                 gone: [Gone::Nodes, Gone::NodeAndState, Gone::States][rng.below(3) as usize],
@@ -185,7 +187,11 @@ fn rounds(seed: u64) -> Vec<Round> {
                 between: !reset && rng.below(3) == 0,
                 alone: rng.below(3) == 0,
                 before: ms(2_000 + rng.below(3_000)),
+            };
+            if behind {
+                (round.keeps_primary, round.away.0, round.between) = (true, false, false);
             }
+            round
         })
         .collect()
 }
@@ -1007,10 +1013,13 @@ impl Run {
                         .collect());
                 }
                 Trouble::Behind => {
-                    let behind = behind(&sim, other);
+                    let met = || lock(&sim.fired).get(CROSSED).map_or(0, |(met, _)| *met);
+                    let (behind, before) = (behind(&sim, other), met());
                     std::thread::sleep(hold * 2);
                     behind.store(false, Ordering::SeqCst);
-                    sim.count(kind, true);
+                    if met() > before {
+                        sim.count(kind, true);
+                    }
                 }
                 Trouble::Lossy => {
                     sim.network.set_faults(Faults {
