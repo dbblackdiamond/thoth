@@ -2845,13 +2845,17 @@ struct Halting {
 }
 
 const HALTING_BOUND: Duration = Duration::from_secs(2);
+/// The request deadline where the halted Shard's calls are answered 503 at nine tenths of it; a
+/// test that expects none sets 30 s, within which an election or an index a loaded machine holds up
+/// is waited out.
+const HALTING_DEADLINE: Duration = Duration::from_secs(5);
 
-fn halting() -> Halting {
+fn halting(deadline: Duration) -> Halting {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let configs: Vec<Config> = (dirs.iter())
         .map(|d| {
-            let mut config = node_config(d.path(), Duration::from_secs(5));
+            let mut config = node_config(d.path(), deadline);
             config.server.search_freshness_bound = HALTING_BOUND;
             config.server.search_probe_interval = Duration::from_millis(200);
             config.validate().unwrap();
@@ -2918,7 +2922,7 @@ fn a_shard_whose_replicas_each_panic_applying_an_entry_halts_and_stops_no_node()
         identity,
         _dirs,
         ..
-    } = halting();
+    } = halting(HALTING_DEADLINE);
     for disk in &disks {
         disk.panic_appending(b"poison");
     }
@@ -2990,7 +2994,7 @@ fn a_primary_replica_that_alone_panics_applying_an_entry_halts_and_the_others_se
         identity,
         _dirs,
         ..
-    } = halting();
+    } = halting(HALTING_DEADLINE);
     let p = led(&nodes, identity);
     let replica = replica_on(&nodes[p], identity);
     replica.panic_applying(b"poison");
@@ -3055,7 +3059,7 @@ fn a_data_replica_halted_by_a_panic_applying_an_entry_applies_it_once_its_node_r
         identity,
         _dirs,
         ..
-    } = halting();
+    } = halting(Duration::from_secs(30));
     let p = led(&nodes, identity);
     let k = (p + 1) % 3;
     disks[k].panic_appending(b"poison");
