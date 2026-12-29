@@ -190,6 +190,10 @@ fn rounds(seed: u64) -> Vec<Round> {
             };
             if behind {
                 (round.keeps_primary, round.away.0, round.between) = (true, false, false);
+                // The Catalog keeps a majority without it.
+                if round.gone == Gone::Nodes {
+                    round.gone = Gone::NodeAndState;
+                }
             }
             round
         })
