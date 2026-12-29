@@ -638,9 +638,20 @@ fn past_the_ingest_budget_a_write_is_refused_and_a_stalled_engine_holds_no_more_
         let commit_known =
             |m: &openraft::RaftMetrics<_>| m.local_committed.is_some_and(|c| c.index >= index);
         wait.metrics(commit_known, "committed").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let (entries, bytes) = group.replica(slow).applying();
-        assert!(entries == 4 && bytes <= budget.bytes, "{entries} {bytes}");
+        // Never past its budget, which one apply takes whole: openraft may hand over a first range
+        // of fewer entries, as it hears of the commits, and the next only once the Engine answered
+        // that one, so one sync at a time passes until then.
+        let since = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (entries, bytes) = group.replica(slow).applying();
+            assert!(entries <= 4 && bytes <= budget.bytes, "{entries} {bytes}");
+            if entries == 4 {
+                break;
+            }
+            assert!(since.elapsed() < Duration::from_secs(30), "{entries}");
+            group.members[&slow].engine_fs.syncs.let_one_pass();
+        }
         assert!(batch_of(&records(&group.shard(slow)), "w39").is_none());
         drop(stalled);
         group.wait_all_applied(primary).await;
