@@ -339,17 +339,24 @@ fn batches_held_in_backpressure_across_a_demotion_are_refused_at_the_writer() {
 fn a_demotion_under_appends_returns_the_last_committed_seq_and_nothing_commits_past_it() {
     let h = harness();
     let shard = Arc::new(h.open(unsynced_fs()));
-    // Clients and Delete job commands append until the demotion refuses them.
+    // Clients and Delete job commands append until the demotion refuses them, each telling its
+    // first acknowledgement.
+    let (first, firsts) = std::sync::mpsc::channel();
     let mut appenders: Vec<_> = (0..4)
         .map(|t| {
-            let shard = Arc::clone(&shard);
+            let (shard, first) = (Arc::clone(&shard), first.clone());
             std::thread::spawn(move || {
                 let mut acks = Vec::new();
                 loop {
                     let op = format!("t{t}-{}", acks.len());
                     let batch = vec![put(&op, b"v")];
                     match block_on(shard.append_batch_within(op.into_bytes(), batch, LONG)) {
-                        Ok(appended) => acks.push(appended.ack),
+                        Ok(appended) => {
+                            if acks.is_empty() {
+                                first.send(()).unwrap();
+                            }
+                            acks.push(appended.ack)
+                        }
                         Err(e) => break (acks, e),
                     }
                 }
@@ -363,13 +370,22 @@ fn a_demotion_under_appends_returns_the_last_committed_seq_and_nothing_commits_p
             loop {
                 let job_id = acks.len() as u64 + 1;
                 match block_on(submit_delete_job(&shard, &config, job_id, &red_filter())) {
-                    Ok(ack) => acks.push(ack),
+                    Ok(ack) => {
+                        if acks.is_empty() {
+                            first.send(()).unwrap();
+                        }
+                        acks.push(ack)
+                    }
                     Err(VisibilityError::Append(e)) => break (acks, e),
                     Err(e) => panic!("{e}"),
                 }
             }
         })
     });
+    for _ in &appenders {
+        let acked = firsts.recv_timeout(Duration::from_secs(60));
+        acked.expect("each writer acknowledged once");
+    }
     eventually("appends under way", || shard.committed_seq() > 300);
     let last = block_on(shard.set_replica(secondary(0))).unwrap();
     let mut acked = 0;
