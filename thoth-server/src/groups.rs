@@ -2517,12 +2517,18 @@ impl Groups {
 
     /// How old a readiness hint may be and still steer a route ([`Hints`]): two probe intervals
     /// and two probe waits ([`probe_within`]), 6 s at the defaults. A hint takes that long at
-    /// most to reach a Node holding a Replica while probes are answered: the Replica's tick, the
-    /// next probe of that Node to the Primary Replica and its Read barrier, then held until the
-    /// answer to its probe after. An older one is unknown, and the route is as without it.
+    /// most to reach a Node holding a Replica while a majority confirms the probes: the
+    /// Replica's tick, the next probe of that Node to the Primary Replica and its Read barrier,
+    /// then held until the answer to its probe after. An older one is unknown, and the route is
+    /// as without it, but a stale round's, taken once the majority may be lost
+    /// ([`Self::most_covering`]).
     pub fn hints_within(&self) -> Duration {
-        let heartbeat = Duration::from_millis(self.config().heartbeat_interval);
-        2 * (self.freshness.interval + GET_WITHIN.max(2 * heartbeat))
+        2 * (self.freshness.interval + self.probe_wait())
+    }
+
+    /// How long a probe of this Node's waits at most ([`probe_within`]).
+    fn probe_wait(&self) -> Duration {
+        GET_WITHIN.max(Duration::from_millis(2 * self.config().heartbeat_interval))
     }
 
     /// The readiness hints this Node holds of replicated Shard `identity`'s Replicas, aged now.
@@ -2557,9 +2563,13 @@ impl Groups {
 
     /// Of replicated Shard `identity`'s Replicas `replicas`, the one whose last hint says its
     /// view covers the most Seqs: where a search asked stale goes first (INVARIANTS.md RS10).
-    /// One whose hint is no older than [`Self::hints_within`] before any whose is, as a Replica
-    /// heard of no more, lost or cut off with the majority, likely does not answer; then this
-    /// Node's among those covering as much. Seqs are stamped alike on every Replica as it
+    /// One whose hint is no older than [`Self::hints_within`] and a probe's wait, 8 s at the
+    /// defaults, before any whose is, as a Replica heard of no more, lost or cut off with the
+    /// majority, likely does not answer; then this Node's among those covering as much. The wait
+    /// more as, the majority lost, the Primary Replica left refuses a probe only once it waited
+    /// so, and the hints its answer brings are aged from the probe's asking (thoth-ng-5eyq.100:
+    /// before, its own passed for old though it answered every probe, and this Node's Replica
+    /// was asked first, however far behind). Seqs are stamped alike on every Replica as it
     /// applies, so they compare across Replicas and generations; a Replica restarted or
     /// installed again since its hint may cover less. None with no hint.
     pub(crate) fn most_covering(
@@ -2571,7 +2581,7 @@ impl Groups {
         // knows one to probe, every hint but this Node's own goes stale and a stale round goes to
         // this Node's Replica first; carry hints by another path if stale searches during a long
         // lost majority need the most covering Replica (thoth-ng-5eyq.26).
-        let (hinted, now) = (self.hints_within(), Instant::now());
+        let (hinted, now) = (self.hints_within() + self.probe_wait(), Instant::now());
         self.hints.read(identity, |hints| {
             let rank = |(node, (taken, ready)): &(&Uuid, &(Instant, Ready))| {
                 let recent = now.saturating_duration_since(*taken) <= hinted;
@@ -2611,7 +2621,10 @@ impl Groups {
     /// `c` that reads `read`, which may be answered `stale` ([`Self::unready`],
     /// thoth-ng-5eyq.26.3: before, a Replica was known not to answer only once it refused a
     /// search), but `named`: a hint trails its Replica by a probe's round or more, and the pages
-    /// of one Replica walk one ranking, so it is asked until it refuses. Reads no In-sync set.
+    /// of one Replica walk one ranking, so it is asked until it refuses. One that refused lately
+    /// is not passed over by a round that may be answered `stale`: it refused to answer fresh, or
+    /// its caller leaves it out of `replicas` (thoth-ng-5eyq.100: before, `named` was, as this
+    /// Node's own, which refused first, was no more). Reads no In-sync set.
     pub(crate) fn search_copy(
         &self,
         identity: ShardIdentity,
@@ -2620,7 +2633,10 @@ impl Groups {
         turn: u64,
         (c, read, stale): (&Collection, Read<'_>, bool),
     ) -> Uuid {
-        let avoided = self.avoided(identity, replicas, read.0);
+        let avoided = match stale {
+            true => BTreeSet::new(),
+            false => self.avoided(identity, replicas, read.0),
+        };
         let mut open: Vec<Uuid> = match replicas.len() == avoided.len() {
             true => replicas.iter().copied().collect(),
             false => replicas.difference(&avoided).copied().collect(),
@@ -6252,6 +6268,40 @@ mod tests {
         assert_eq!(most(&replicas), Some(n(3)), "a recent hint first");
         groups.hints.heard(identity, n(2), now, ready(None, 10, 40));
         assert_eq!(most(&replicas), Some(n(2)), "its own");
+        // The Primary Replica's as old as it grows while a lost majority leaves each probe to its
+        // whole wait, then older (thoth-ng-5eyq.100).
+        let oldest = groups.hints_within() + GET_WITHIN;
+        assert_eq!(oldest, Duration::from_secs(8), "at the defaults");
+        for (age, first) in [
+            (oldest - Duration::from_millis(500), n(1)),
+            (oldest + Duration::from_millis(1), n(2)),
+        ] {
+            groups.hints.0.lock().unwrap().clear();
+            let (now, taken) = (Instant::now(), Instant::now() - age);
+            groups
+                .hints
+                .heard(identity, n(1), taken, ready(None, 40, 40));
+            groups.hints.heard(identity, n(2), now, ready(None, 20, 40));
+            assert_eq!(most(&replicas), Some(first), "{age:?}");
+        }
+    }
+
+    /// thoth-ng-5eyq.100: a round that may be answered stale goes to the Replica named, as the one
+    /// whose view covers most, though it refused to answer fresh a moment ago, where this Node's
+    /// own, which refused before it, is passed over no more; a round answered fresh goes to this
+    /// Node's.
+    #[test]
+    fn a_stale_round_goes_to_a_replica_that_refused_to_answer_fresh_a_moment_ago() {
+        let n = Uuid::from_u128;
+        let groups = groups_of(n(2));
+        let (identity, c) = (shard_of(0), collection(Vec::new()));
+        let replicas = BTreeSet::from([n(1), n(2), n(3)]);
+        groups.avoid(identity, n(1), None, false);
+        let to = |stale| {
+            let read = (&c, (None, &[][..]), stale);
+            groups.search_copy(identity, &replicas, Some(n(1)), 0, read)
+        };
+        assert_eq!((to(true), to(false)), (n(1), n(2)));
     }
 
     /// thoth-ng-5eyq.26.3: the stated staleness of a readiness hint is 6 s at the defaults: two

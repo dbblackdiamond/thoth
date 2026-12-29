@@ -2647,7 +2647,9 @@ fn every_node_routing_to_a_shard_learns_the_readiness_of_each_of_its_replicas_wi
 /// Replica's Node restarted to seal no Pack, writes land that its view does not cover; the two
 /// other Data Replicas cut off, past the bound a search allowing stale results through its Node
 /// is answered whole by the Primary Replica, flagged `failover`. Before, the Node's own Replica
-/// answered first, however far behind: the writes before the restart alone.
+/// answered first, however far behind: the writes before the restart alone; and before
+/// thoth-ng-5eyq.100 at times still, as when it is sent here, the Primary Replica's hint past the
+/// staleness though it answers each probe.
 #[test]
 fn a_search_allowing_stale_results_goes_first_to_the_replica_whose_view_covers_most() {
     let network = InMemoryNetwork::new(0, Faults::default());
@@ -2679,6 +2681,22 @@ fn a_search_allowing_stale_results_goes_first_to_the_replica_whose_view_covers_m
         let (first, last) = (covered(ids[0])?, covered(ids[3])?);
         (first >= applied && last < applied).then_some(())
     });
+    // The majority lost, a probe waits its whole 2 s. One of Node 3's refused after 1.5 s puts its
+    // probes that far from the Primary Replica's own, whose hint is then oldest as the next comes.
+    let first = AtomicBool::new(true);
+    let _before = wrap(&network, ids[0], |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            if !probe(&request) || !first.swap(false, Ordering::SeqCst) {
+                return handler(request);
+            }
+            let mut refused = Vec::new();
+            ciborium::into_writer(&Err::<(), _>("probe refused"), &mut refused).unwrap();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                refused
+            })
+        })
+    });
     let cut = Instant::now();
     cut_off(&network, &ids, &ids[1..3]);
     std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
@@ -2686,6 +2704,13 @@ fn a_search_allowing_stale_results_goes_first_to_the_replica_whose_view_covers_m
         let refused = || round(&network, &nodes[n], identity);
         until_some(|| stale(&refused(), "Freshness bound").then_some(()));
     }
+    // Past the staleness, 4.4 s here, and well within a probe's wait more.
+    let old = groups.hints_within().as_millis() as u64;
+    until_some(|| {
+        let hints = groups.readiness(identity);
+        let (_, age, _) = hints.iter().find(|(n, ..)| *n == ids[0])?;
+        (old + 400..old + 1_200).contains(age).then_some(())
+    });
     let (status, whole) = search(&nodes[3], &asking(&["allow_stale"]));
     assert_eq!((status, hits(&whole)), (StatusCode::OK, 20), "{whole}");
     failover_by(&whole, identity.shard_id, ids[0]);
