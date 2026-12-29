@@ -530,27 +530,34 @@ fn yet_to_start(s: &ShardRange, here: Uuid, held: &Holding) -> bool {
 /// - Placed here with nothing found, its Replica is yet to open, and may acknowledge writes before
 ///   the caller's change: not open. So too, whatever it lost, where its Catalog is behind, as the
 ///   change that places it here may be the next it applies.
-/// - Out of the Placement and to join it again, its state is told lost here, and goes: lost. But
-///   not a state of before its group started anew elsewhere, which goes only on that group's word:
-///   until then it is here, as on a Node that does not join. And where its group is to start from
-///   nothing here, only a state of before goes: one of that very Shard incarnation is of the
-///   group, which started already ([`Change::GroupStarted`]), and one its disk does not give may
-///   be.
-fn judged(found: Holding, s: Option<&ShardRange>, here: Uuid, behind: bool) -> Holding {
+/// - Out of the Placement and to join it again, its state of the Shard incarnation its Catalog
+///   names was told lost here, and goes: lost. Not one of before its group started anew elsewhere,
+///   which goes only on that group's word, nor one of a later start its Catalog does not know,
+///   which never goes (`search_only::removable`): either is here until then, as on a Node that does
+///   not join. Where its group is to start from nothing here, a state of before goes instead: one
+///   of that very Shard incarnation is of the group, which started already
+///   ([`Change::GroupStarted`]).
+/// - What its disk does not give may be any of these: not open, whether it joins or not.
+pub(super) fn judged(found: Holding, s: Option<&ShardRange>, here: Uuid, behind: bool) -> Holding {
     let not_open = |why: &str| Holding::NotOpen { why: why.into() };
     let goes = || Holding::Lost {
         why: "its state is lost here, and what is left of it is removed".into(),
     };
     let placed = s.is_some_and(|s| s.placement.contains(&here));
     let joins = s.filter(|s| !placed && s.replacements.get(&here) == Some(&here));
-    let of = |held: &Holding| match held {
-        Holding::State {
-            shard_incarnation, ..
-        } => Some(*shard_incarnation),
-        _ => None,
+    let gone = match (&found, joins) {
+        (
+            Holding::State {
+                shard_incarnation: of,
+                ..
+            },
+            Some(s),
+        ) => match s.starts_empty(here) {
+            true => *of < s.shard_incarnation,
+            false => *of == s.shard_incarnation,
+        },
+        _ => false,
     };
-    let before = |s: &ShardRange| of(&found).is_some_and(|of| of < s.shard_incarnation);
-    let gone = joins.is_some_and(|s| before(s) == s.starts_empty(here));
     let held = match found {
         _ if gone => goes(),
         Holding::Nothing {} if placed => not_open("it is placed there, its Replica yet to open"),
@@ -692,8 +699,12 @@ mod tests {
             assert!(matches!(gone, Holding::Lost { .. }), "{gone:?}");
         }
         // But one of before its group started anew elsewhere, which it was then to join, it did not
-        // lose: until that group's word, a recovery may keep it.
-        assert_eq!(judge(of(1), Some(&rejoins), false), of(1));
+        // lose: until that group's word, a recovery may keep it. Nor one of a later start, which its
+        // Catalog does not know, nor what its disk does not give.
+        let unread = Holding::NotOpen { why: why() };
+        for held in [of(1), of(3), unread] {
+            assert_eq!(judge(held.clone(), Some(&rejoins), false), held);
+        }
         // The state a group is to start anew from is not open until it did, there alone.
         let survivor = ShardRange {
             started_from: Some(StartedFrom::Survivor { node: n(1) }),

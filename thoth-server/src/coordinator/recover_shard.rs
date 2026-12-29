@@ -129,9 +129,10 @@ struct Left<'a> {
 ///
 /// Refused, and the call made again once done:
 ///
-/// - The group the Catalog names goes on by itself: a majority of its Data Replicas confirms its
-///   Primary Replica, or runs and may elect one, of each half of the last Membership the Replica
-///   kept holds. With a majority of one half only it does neither, and is to recover.
+/// - The group the Catalog names goes on by itself, whatever a Node holds of a later start: a
+///   majority of its Data Replicas confirms its Primary Replica, or runs and may elect one, of each
+///   half of the last Membership its furthest Replica holds. With a majority of one half only it
+///   does neither, and is to recover.
 /// - A Node the Shard names, or that Membership does, does not say what it holds, and is not named
 ///   lost.
 /// - A Replica is not open, which may hold more than those that are.
@@ -172,15 +173,16 @@ fn kept(s: &ShardRange, held: &BTreeMap<Uuid, Result<Holding, String>>) -> Resul
         )
     };
     let most = left.iter().max_by_key(rank);
-    let known = most.filter(|most| most.shard_incarnation == s.shard_incarnation);
-    if let Some(most) = known {
-        let runs = |l: &&Left| l.shard_incarnation == most.shard_incarnation && l.leads.is_some();
-        let runs: BTreeSet<Uuid> = left.iter().filter(runs).map(|l| l.node).collect();
-        if most.leads == Some(true) {
-            return Err(format!("Node {} holds its Primary Replica, as a majority of its Data Replicas confirms: its group serves, and has nothing to recover", most.node));
+    let known = || (left.iter()).filter(|l| l.shard_incarnation == s.shard_incarnation);
+    if let Some(known_most) = known().max_by_key(rank) {
+        let runs = known().filter(|l| l.leads.is_some()).map(|l| l.node);
+        let runs: BTreeSet<Uuid> = runs.collect();
+        if known_most.leads == Some(true) {
+            return Err(format!("Node {} holds its Primary Replica, as a majority of its Data Replicas confirms: its group serves, and has nothing to recover", known_most.node));
         }
         let majority = |half: &BTreeSet<Uuid>| half.intersection(&runs).count() * 2 > half.len();
-        if !most.data_replicas.is_empty() && most.data_replicas.iter().all(majority) {
+        let halves = known_most.data_replicas;
+        if !halves.is_empty() && halves.iter().all(majority) {
             return Err(format!("its Replicas that run, on Nodes {}, are a majority of its Data Replicas, and elect a Primary Replica by themselves: wait for it, or restart these Nodes; to start from one of them all the same, stop the others, name them in `lost`, and call again", listed(&runs)));
         }
     }
@@ -220,7 +222,7 @@ fn listed(nodes: &BTreeSet<Uuid>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::reset::copy_left;
+    use super::super::reset::{copy_left, judged};
     use super::*;
 
     fn n(id: u128) -> Uuid {
@@ -375,6 +377,12 @@ mod tests {
             (3, runs((7, 9))),
         ];
         keeps(&held, 1);
+        // But not over the group the Catalog names, while that one goes on.
+        let one = (4, state(3, (9, 6), THREE, None));
+        refuses(&[(1, leads.clone()), one.clone()], "nothing to recover");
+        let [first, second] = two.clone();
+        refuses(&[first, second, one.clone()], "elect a Primary Replica");
+        keeps(&[(1, runs((7, 9))), one], 4);
 
         // A Node that does not say, or whose Replica is not open, may hold more: named, or in the
         // Membership of the Replica that would be kept. Of any other Node, nothing is known.
@@ -404,7 +412,9 @@ mod tests {
     /// Replica that holds the most of those left, or, none left, from nothing by a reset. A halted
     /// Replica a restart does not clear halts again under the next Shard incarnation: with one that
     /// did not halt left, of before, it is stopped and named lost, and the other kept in turn; with
-    /// none, a reset onto its Node goes through. No Node that may hold more is passed over unless
+    /// none, a reset onto its Node goes through. That other's Node may have been placed again by the
+    /// first's group before it halted, and its disk not read from then on: it is named, and stopped.
+    /// Each Node's answer is judged as [`judged`] does. No Node that may hold more is passed over unless
     /// it is stopped and named lost, and no Shard is reset that a Replica left could serve.
     #[test]
     fn every_mix_of_replicas_ends_served_by_a_recovery_or_a_reset_doing_what_each_refusal_says() {
@@ -430,9 +440,17 @@ mod tests {
             halts: bool,
         }
         type Nodes = BTreeMap<u128, Node>;
+        /// What a group that halts did of the other Node that holds the most: nothing, placed it
+        /// again, or placed it again before that Node's disk no longer reads.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Again {
+            No,
+            Placed,
+            Unread,
+        }
         let why = || "why".to_owned();
         let mut ends = BTreeMap::<&str, u32>::new();
-        let run = |data: &[u128], mix: u32, elected: bool, clears: bool| {
+        let run = |data: &[u128], mix: u32, elected: bool, clears: bool, again: Again| {
             // Node 4 is named by nothing, and Node 5 holds none and is up.
             let node = |id: u32| {
                 let is = EACH[(mix / 8u32.pow(id - 1) % 8) as usize];
@@ -449,9 +467,11 @@ mod tests {
                 halts: false,
             };
             nodes.insert(5, none);
-            let what = format!("{data:?} {nodes:?} elected {elected} clears {clears}");
+            let what = format!("{data:?} {nodes:?} elected {elected} clears {clears} {again:?}");
             let serves = |n: &Node| [Runs, Kept].contains(&n.is) || (n.is == Halted && clears);
-            let could_serve = nodes.values().any(serves);
+            let mut could_serve: BTreeSet<u128> = (nodes.iter().filter(|(_, n)| serves(n)))
+                .map(|(id, _)| *id)
+                .collect();
             // The Shard as the Catalog has it, and its group's Data Replicas.
             let (mut s, mut group) = (shard(data, data), data.to_vec());
             let voters = |nodes: &Nodes, (s, group): (&ShardRange, &[u128])| {
@@ -480,6 +500,10 @@ mod tests {
                         Kept => holds(None, None),
                         NotOpen => Ok(Holding::NotOpen { why: why() }),
                         Silent | Down => Err(why()),
+                    };
+                    let said = match node.is {
+                        Runs | Halted => said,
+                        _ => said.map(|held| judged(held, Some(at.0), n(*id), false)),
                     };
                     (n(*id), said)
                 };
@@ -529,10 +553,12 @@ mod tests {
                         continue;
                     }
                     Err(why) => {
-                        // It names one that does not say, or is not open: no other is stopped.
+                        // It names one that does not say, or is not open, as one placed with nothing
+                        // found is: no other is stopped.
                         let id = told(&why);
                         let node = nodes.get_mut(&id.as_u128()).unwrap();
-                        let may = [Silent, Down, NotOpen].contains(&node.is);
+                        let may = [Silent, Down, NotOpen].contains(&node.is)
+                            || (node.is == Empty && s.placement.contains(&id));
                         assert!(may, "{what}: {why}");
                         node.is = Down;
                         assert!(lost.insert(id), "{what}: named already: {why}");
@@ -540,9 +566,14 @@ mod tests {
                     }
                 };
                 // None that may hold more is passed over, but one stopped and named lost.
-                let may = |id: &&u128| [Silent, Down, NotOpen].contains(&nodes[*id].is);
-                let named_lost = |id: &u128| lost.contains(&n(*id));
-                assert!(data.iter().filter(may).all(named_lost), "{what}");
+                let named = named(&s);
+                let may = |(id, node): &(&u128, &Node)| match node.is {
+                    NotOpen => true,
+                    Silent | Down => named.contains(&n(**id)),
+                    _ => false,
+                };
+                let named_lost = |(id, _): (&u128, &Node)| lost.contains(&n(*id));
+                assert!(nodes.iter().filter(may).all(named_lost), "{what}");
                 // Every other that holds a state holds less; and the one kept halted only where
                 // each did.
                 let holds = |(_, n): &(&u128, &Node)| [Runs, Halted, Kept].contains(&n.is);
@@ -555,7 +586,7 @@ mod tests {
                 if kept_last == Some(from) {
                     // It halted again, alone: a reset onto its Node goes through.
                     let up = answers(&nodes, (&s, &group), &lost);
-                    assert_eq!(copy_left(&named(&s), &up, n(from)), None, "{what}");
+                    assert_eq!(copy_left(&named, &up, n(from)), None, "{what}");
                     break "a recovery, then a reset";
                 }
                 // Its group starts anew from it. The others are taken out, their states kept until
@@ -576,20 +607,36 @@ mod tests {
                 }
                 node.is = Halted;
                 restarted.remove(&n(from));
+                s.started_from = Some(StartedFrom::Survivor { node: n(from) });
+                let kept = nodes.iter_mut().filter(|(_, n)| n.is == Kept);
+                if let Some((id, node)) = kept.max_by_key(|(id, n)| (n.of, **id)) {
+                    if again != Again::No {
+                        s.data_replicas.insert(n(*id));
+                        s.replacements.insert(n(*id), n(*id));
+                    }
+                    if again == Again::Unread {
+                        node.is = NotOpen;
+                        could_serve.remove(id);
+                    }
+                }
             };
-            (end, could_serve)
+            (end, !could_serve.is_empty())
         };
-        let mut told = |data: &[u128], mix, elected, clears| {
-            let (end, could_serve) = run(data, mix, elected, clears);
-            assert!(!(could_serve && end.contains("reset")), "{data:?} {mix}");
+        let mut told = |data: &[u128], mix, elected, clears, again| {
+            let (end, could_serve) = run(data, mix, elected, clears, again);
+            assert!(
+                !(could_serve && end.contains("reset")),
+                "{data:?} {mix} {again:?}"
+            );
             *ends.entry(end).or_default() += 1;
         };
         for data in [&[1, 2, 3][..], &[1, 2]] {
             for mix in 0..8u32.pow(4) {
-                for (elected, clears) in
-                    [(false, false), (true, false), (false, true), (true, true)]
-                {
-                    told(data, mix, elected, clears);
+                for elected in [false, true] {
+                    told(data, mix, elected, true, Again::No);
+                    for again in [Again::No, Again::Placed, Again::Unread] {
+                        told(data, mix, elected, false, again);
+                    }
                 }
             }
         }
