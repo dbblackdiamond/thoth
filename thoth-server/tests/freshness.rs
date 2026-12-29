@@ -1804,6 +1804,8 @@ fn searches_waiting_on_a_shard_that_lost_its_majority_leave_the_search_cap_to_th
     // Two of `fresh`'s three Data Replicas cut off, neither on `o`; `d`, the other Node up, routes.
     let off: Vec<Uuid> = (0..3).filter(|n| *n != o).take(2).map(|n| ids[n]).collect();
     let d = (0..4).find(|n| *n != o && !off.contains(&ids[*n])).unwrap();
+    // `d`'s Replica holds a Confirmation its view covers, whose age its stale answer tells.
+    answered_by(&nodes[d], ids[d], 20);
     let cut = Instant::now();
     cut_off(&network, &ids, &off);
     std::thread::sleep(BOUND.saturating_sub(cut.elapsed()));
