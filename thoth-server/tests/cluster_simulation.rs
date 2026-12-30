@@ -1,5 +1,5 @@
 //! The cluster simulation (thoth-ng-5eyq.13), the judge of the replication prototype: four Nodes
-//! in one process on one in-memory network (or five, each a Catalog voter), each over its own
+//! in one process on one network (or five, each a Catalog voter), each over its own
 //! data directory through a `FaultFs`, hold two Collections of two Shards of three Data Replicas
 //! and a Search-only Replica each, with Canonical compaction on. Clients write, delete, get and
 //! search (text, filter, vector and hybrid, some allowing partial or stale results) through
@@ -38,6 +38,17 @@
 //! the run, and the step log is written to diagnose a failure without a replay: what each step
 //! resolved to and when it ran, each Shard's Primary Replica as it changes, each Node's stops and
 //! starts and how long they took, and, for a failure, every operation on each key it names.
+//!
+//! **The network.** Half the seeds run on the in-memory network, where a message lost or cut off
+//! fails its call at once, and half over the real network code, `transport::http2`, its client and
+//! its listener's routes, on connections carried in process as TCP carries them ([`wire`],
+//! thoth-ng-5eyq.107): there what is lost or cut off is sent again, so it arrives late, seconds
+//! after its caller gave up; a cut lets no connection be made; a process that ends closes its
+//! connections, and one whose power is cut says nothing. The seed says which ([`over_http2`]), or
+//! `THOTH_CLUSTER_SIM_NETWORK`, `http2` or `memory`, for all. Over HTTP/2 a Node from which nothing
+//! comes back is marked gone by each that calls it: each mark must have a silence behind it, as the
+//! wire carried it, and none may be left soon after the faults are healed ([`check_marks`]); a
+//! sweep must make some and see them cleared.
 //!
 //! **What a get may read.** Per incarnation of a Collection (each create of its name) and key,
 //! once the incarnation ends (before its drop, or once the run is over, with the faults healed),
@@ -111,6 +122,7 @@ use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator, Stop};
 use thoth_server::transport::{Faults, InMemoryNetwork};
 use uuid::Uuid;
+use wire::{Process, Wire};
 
 /// The Nodes of a run, and of the run with five Catalog voters ([`FIVE_VOTERS`]).
 const NODES: usize = 4;
@@ -262,6 +274,10 @@ const INSTALL_POINTS: [&str; 9] = [
 /// An install armed to be interrupted is cut within this long of its Node's return, or the step
 /// lets the install go on unarmed.
 const INTERRUPT_WITHIN: Duration = Duration::from_secs(30);
+/// The marks of Nodes gone are cleared within this long of the run's other checks, with the faults
+/// healed: an attempt to reach one takes 2 s at most, or 5 s held, half a second from the last, and a
+/// loaded machine's margin.
+const MARKS_CLEAR_WITHIN: Duration = Duration::from_secs(10);
 /// The Freshness bound of the Nodes, their probe interval and clock margin: short, so that a
 /// Shard's majority cut off, a Replica stalled, its view held or its probes' answers delayed past
 /// it make Confirmations expire within a step's hold (1 to 10 s); long beside what a Replica's
@@ -778,6 +794,8 @@ struct Up {
     /// Set once the Node goes down: a client's call through it ends then, unanswered.
     gone: tokio::sync::watch::Sender<bool>,
     start: u32,
+    /// Over HTTP/2, its process's side of the wire.
+    process: Option<Process>,
 }
 
 /// One of the Nodes, up or down.
@@ -785,6 +803,9 @@ struct Slot {
     addr: String,
     up: Mutex<Option<Up>>,
     starts: AtomicU64,
+    /// Down, whether the other Nodes and it are cut off from each other: not one whose process ended
+    /// over HTTP/2, whose host closes and refuses connections, but by a power cut.
+    silent: AtomicBool,
     /// How long, in ms, the answers to the probes it serves are held past their arrival (0:
     /// not held), across its starts ([`delay_probes`]).
     probe_delay: Arc<AtomicU64>,
@@ -1322,6 +1343,8 @@ struct Sim {
     wall: u64,
     lines: Mutex<Vec<String>>,
     network: Arc<InMemoryNetwork>,
+    /// What carries the Nodes' messages over HTTP/2, under `network`'s faults; without it, `network`.
+    wire: Option<Arc<Wire>>,
     dirs: Vec<tempfile::TempDir>,
     configs: Vec<Config>,
     disks: Vec<Arc<dyn Fs>>,
@@ -2401,6 +2424,7 @@ impl Sim {
             holds,
             gone,
             start,
+            process,
         } = up;
         let began = Instant::now();
         if down == Down::Planned {
@@ -2431,9 +2455,14 @@ impl Sim {
             ));
         }
         self.network.stop(&self.slots[n].addr);
-        for o in (0..self.nodes).filter(|o| *o != n) {
+        let silent = process.is_none() || down == Down::PowerCut;
+        self.slots[n].silent.store(silent, Ordering::SeqCst);
+        for o in (0..self.nodes).filter(|o| silent && *o != n) {
             self.add_cut(n, o);
             self.add_cut(o, n);
+        }
+        if let Some(process) = process {
+            process.end(down == Down::PowerCut);
         }
         let _ = gone.send(true);
         holds.release_all();
@@ -2491,11 +2520,13 @@ impl Sim {
         if self.slots[n].is_up() {
             return true;
         }
-        for o in (0..self.nodes).filter(|o| *o != n) {
+        let silent = self.slots[n].silent.load(Ordering::SeqCst);
+        for o in (0..self.nodes).filter(|o| silent && *o != n) {
             self.remove_cut(n, o);
             self.remove_cut(o, n);
         }
         let began = Instant::now();
+        let start = self.slots[n].starts.fetch_add(1, Ordering::SeqCst) as u32 + 1;
         let fault = Arc::new(FaultFs::new(Arc::clone(&self.disks[n])));
         let holds = Arc::new(Holds::default());
         let fs: Arc<dyn Fs> = Arc::new(HoldFs {
@@ -2511,10 +2542,9 @@ impl Sim {
         let opened = loop {
             tries += 1;
             let (fs, config) = (Arc::clone(&fs), self.configs[n].clone());
-            let network = Arc::clone(&self.network);
-            let opened = within(OPEN_WITHIN, move || {
-                Coordinator::open_on(fs, &config, network).map_err(|e| e.to_string())
-            });
+            let on = (Arc::clone(&self.network), self.wire.clone());
+            let name = process_name(self.seed, n, start);
+            let opened = within(OPEN_WITHIN, move || open(on, name, fs, &config));
             match opened {
                 Some(Err(why)) if why.ends_with("Locked") && began.elapsed() < STOP_WITHIN => {
                     std::thread::sleep(ms(100));
@@ -2527,7 +2557,7 @@ impl Sim {
                 "n{n}'s Database was still held as it started: open tried {tries} times"
             ));
         }
-        let coordinator = match opened {
+        let (coordinator, process) = match opened {
             None => {
                 self.fatal(format!("n{n} did not start within {OPEN_WITHIN:?}"));
                 return false;
@@ -2536,11 +2566,10 @@ impl Sim {
                 self.fatal(format!("n{n} does not start again: {why}"));
                 return false;
             }
-            Some(Ok(coordinator)) => coordinator,
+            Some(Ok(opened)) => opened,
         };
         let delay = Arc::clone(&self.slots[n].probe_delay);
         delay_probes(&self.network, &self.slots[n].addr, delay);
-        let start = self.slots[n].starts.fetch_add(1, Ordering::SeqCst) as u32 + 1;
         let up = Up {
             api: thoth_server::http::router(Arc::clone(&coordinator)),
             coordinator,
@@ -2548,6 +2577,7 @@ impl Sim {
             holds,
             gone: tokio::sync::watch::channel(false).0,
             start,
+            process,
         };
         *lock(&self.slots[n].up) = Some(up);
         self.line(format!("n{n} up (start {start}) in {:?}", began.elapsed()));
@@ -4371,9 +4401,57 @@ fn decl(name: &str) -> Value {
 // ---------------------------------------------------------------------------------------------
 // Setting up, running and checking a seed.
 
+/// Whether seed `seed`'s run on `nodes` Nodes goes over HTTP/2: every other one, as each network
+/// shows what the other does not, but as `THOTH_CLUSTER_SIM_NETWORK` says for all.
+fn over_http2(seed: u64, nodes: usize) -> bool {
+    match std::env::var("THOTH_CLUSTER_SIM_NETWORK").as_deref() {
+        Ok("http2") => true,
+        Ok("memory") => false,
+        Ok(other) => panic!("THOTH_CLUSTER_SIM_NETWORK is `http2` or `memory`, not `{other}`"),
+        Err(_) => (seed + nodes as u64) % 2 == 1,
+    }
+}
+
+/// How a report names a run's network, and `THOTH_CLUSTER_SIM_NETWORK` forces it.
+fn network_name(http2: bool) -> &'static str {
+    ["memory", "http2"][http2 as usize]
+}
+
+/// The threads of start `start` of Node `n`'s process, as what it logs names them ([`marks`]).
+fn process_name(seed: u64, n: usize, start: u32) -> String {
+    format!("s{seed}-n{n}.{start}")
+}
+
+/// Opens the Node of `config`, a process whose threads are named `name` over the wire, or on the
+/// in-memory network without one.
+fn open(
+    (network, wire): (Arc<InMemoryNetwork>, Option<Arc<Wire>>),
+    name: String,
+    fs: Arc<dyn Fs>,
+    config: &Config,
+) -> Result<(Arc<Coordinator>, Option<Process>), String> {
+    let (opened, process) = match wire {
+        None => (Coordinator::open_on(fs, config, network), None),
+        Some(wire) => {
+            let (network, process) = wire.node(name);
+            let cluster = thoth_server::catalog::Cluster {
+                network,
+                key: Some(blake3::hash(CLUSTER_KEY.as_bytes())),
+                offers: Arc::default(),
+            };
+            (
+                Coordinator::open_in(fs, config, cluster, None),
+                Some(process),
+            )
+        }
+    };
+    Ok((opened.map_err(|e| e.to_string())?, process))
+}
+
 /// The Nodes of a run as they start.
 struct Cluster {
     network: Arc<InMemoryNetwork>,
+    wire: Option<Arc<Wire>>,
     dirs: Vec<tempfile::TempDir>,
     configs: Vec<Config>,
     disks: Vec<Arc<dyn Fs>>,
@@ -4383,9 +4461,10 @@ struct Cluster {
 
 /// `nodes` Nodes joined into one cluster, each over its own directory through a `FaultFs`, as
 /// many Catalog voters as they make up to five; and `spares` more, up on their own, joined to
-/// none.
-fn cluster(seed: u64, nodes: usize, spares: usize) -> Cluster {
+/// none. Over `http2`, or on the in-memory network.
+fn cluster(seed: u64, nodes: usize, spares: usize, http2: bool) -> Cluster {
     let network = InMemoryNetwork::new(seed, Faults::default());
+    let wire = http2.then(|| Wire::new(Arc::clone(&network)));
     let all = nodes + spares;
     let dirs: Vec<tempfile::TempDir> = (0..all).map(|_| tempfile::tempdir().unwrap()).collect();
     let configs: Vec<Config> = dirs.iter().map(|d| node_config(d.path())).collect();
@@ -4399,7 +4478,8 @@ fn cluster(seed: u64, nodes: usize, spares: usize) -> Cluster {
             inner: Arc::clone(&fault) as Arc<dyn Fs>,
             holds: Arc::clone(&holds),
         });
-        let coordinator = Coordinator::open_on(fs, &configs[n], Arc::clone(&network)).unwrap();
+        let on = (Arc::clone(&network), wire.clone());
+        let (coordinator, process) = open(on, process_name(seed, n, 0), fs, &configs[n]).unwrap();
         let addr = coordinator.node_id().to_string();
         delay_probes(&network, &addr, Arc::clone(&delays[n]));
         ups.push(Up {
@@ -4409,6 +4489,7 @@ fn cluster(seed: u64, nodes: usize, spares: usize) -> Cluster {
             holds,
             gone: tokio::sync::watch::channel(false).0,
             start: 0,
+            process,
         });
     }
     let first = ups[0].coordinator.node_id().to_string();
@@ -4459,6 +4540,7 @@ fn cluster(seed: u64, nodes: usize, spares: usize) -> Cluster {
     }
     Cluster {
         network,
+        wire,
         dirs,
         configs,
         disks,
@@ -4491,7 +4573,7 @@ fn created(up: &Up, name: &str) -> Held {
 
 /// `nodes` Nodes ([`cluster`]), the two Collections of the clients and [`JOBS`] created.
 fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
-    let cluster = cluster(seed, nodes, 0);
+    let cluster = cluster(seed, nodes, 0, over_http2(seed, nodes));
     let ups = &cluster.ups;
     let held: Vec<Held> = NAMES.iter().map(|name| created(&ups[0], name)).collect();
     let began = Instant::now();
@@ -4521,6 +4603,7 @@ fn set_up(seed: u64, nodes: usize) -> Arc<Sim> {
 fn sim_of(seed: u64, cluster: Cluster, held: Vec<Held>) -> Sim {
     let Cluster {
         network,
+        wire,
         dirs,
         configs,
         disks,
@@ -4533,6 +4616,7 @@ fn sim_of(seed: u64, cluster: Cluster, held: Vec<Held>) -> Sim {
             addr: up.coordinator.node_id().to_string(),
             up: Mutex::new(Some(up)),
             starts: AtomicU64::new(0),
+            silent: AtomicBool::new(false),
             probe_delay,
         })
         .collect();
@@ -4543,6 +4627,7 @@ fn sim_of(seed: u64, cluster: Cluster, held: Vec<Held>) -> Sim {
         wall: wall_ms(),
         lines: Mutex::default(),
         network,
+        wire,
         dirs,
         configs,
         disks,
@@ -4730,6 +4815,8 @@ struct Report {
     cut_off: (u64, u64),
     /// The Shard snapshots installed.
     installs: u64,
+    /// Over HTTP/2, the marks of a Node gone that the Nodes made, and those they cleared.
+    marks: Option<(u64, u64)>,
     searches: SearchFigures,
 }
 
@@ -4834,6 +4921,81 @@ fn finish(sim: &Arc<Sim>) {
     check_gets(sim);
     check_searches(sim);
     check_answered(sim);
+    check_marks(sim);
+}
+
+/// A Node marked gone by another, or its mark cleared, as the other logged it.
+struct Mark {
+    at: Instant,
+    /// The Node that marked it, and which of its starts.
+    by: (usize, u32),
+    of: usize,
+    gone: bool,
+}
+
+/// The marks of `sim`'s Nodes, in the order they were made and cleared: each Node's process logs its
+/// own, on threads that bear its name ([`process_name`]).
+fn marks(sim: &Sim) -> Vec<Mark> {
+    let threads = format!("s{}-n", sim.seed);
+    let read = |(at, line): &(Instant, String)| {
+        let gone = line.contains(": a Node is gone: ");
+        if !gone && !line.contains(": a Node gone is back: ") {
+            return None;
+        }
+        let of = sim.slots.iter().position(|s| line.contains(&s.addr))?;
+        let by = line
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(&threads));
+        let (n, start) = by?.split_once('.')?;
+        let by = (n.parse().ok()?, start.parse().ok()?);
+        let at = *at;
+        Some(Mark { at, by, of, gone })
+    };
+    lock(&LOGGED).iter().filter_map(read).collect()
+}
+
+/// Over HTTP/2, the faults healed and every Node up: no Node is marked gone still
+/// [`MARKS_CLEAR_WITHIN`] later; and each marked gone all along had sent the one that marked it
+/// nothing that arrived for [`wire::SILENT`], on the connections that one made.
+fn check_marks(sim: &Arc<Sim>) {
+    let Some(wire) = &sim.wire else {
+        return;
+    };
+    let began = Instant::now();
+    let marks = loop {
+        let marks = marks(sim);
+        // Counted, as one made and cleared within a moment may be logged in the other order.
+        let mut left = BTreeMap::<_, i64>::new();
+        for m in &marks {
+            *left.entry((m.by, m.of)).or_default() += if m.gone { 1 } else { -1 };
+        }
+        // Those a process since ended made went with it.
+        let up =
+            |(n, start): (usize, u32)| sim.slots[n].coordinator().is_some_and(|u| u.1 == start);
+        left.retain(|(by, _), gone| *gone > 0 && up(*by));
+        if left.is_empty() {
+            break marks;
+        }
+        if began.elapsed() > MARKS_CLEAR_WITHIN {
+            for ((by, start), of) in left.into_keys() {
+                sim.violation(format!(
+                    "n{of} is marked gone by n{by} (start {start}) {MARKS_CLEAR_WITHIN:?} after every other check, the faults healed before them"
+                ));
+            }
+            break marks;
+        }
+        std::thread::sleep(ms(20));
+    };
+    for m in marks.iter().filter(|m| m.gone) {
+        let ((by, start), of) = (m.by, m.of);
+        let (silence, heard) = wire.silence(&sim.slots[by].addr, &sim.slots[of].addr, m.at);
+        if silence < wire::SILENT {
+            let at = m.at.saturating_duration_since(sim.start).as_secs_f64();
+            sim.violation(format!(
+                "n{of} was marked gone by n{by} (start {start}) at {at:.3}s, silent to it for {silence:?} at most: n{by} was brought something of it {heard} times in the 7 s before"
+            ));
+        }
+    }
 }
 
 /// Of the writes, at least [`MIN_ANSWERED`] acknowledged, and of the gets as many answered (200
@@ -5837,8 +5999,16 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
         cut_off.1.load(Ordering::SeqCst),
     );
     let installs = sim.installs.load(Ordering::SeqCst);
+    let network = network_name(sim.wire.is_some());
+    let marks = sim.wire.as_ref().map(|_| {
+        let (made, cleared): (Vec<Mark>, Vec<Mark>) = marks(sim).into_iter().partition(|m| m.gone);
+        (made.len() as u64, cleared.len() as u64)
+    });
+    let marked = marks.map_or_else(String::new, |(made, cleared)| {
+        format!("{made} marks of a Node gone, {cleared} cleared, ")
+    });
     let mut text = format!(
-        "seed {}: {writes} writes ({acked} acknowledged), {gets} gets ({read} answered; {cut_off} through a Node cut off, {cut_off_read} answered while it was), {} Primary Replicas lost, {installs} Shard snapshots installed, {compacted} compaction runs, {} violations\n",
+        "seed {} ({network}): {writes} writes ({acked} acknowledged), {gets} gets ({read} answered; {cut_off} through a Node cut off, {cut_off_read} answered while it was), {} Primary Replicas lost, {installs} Shard snapshots installed, {marked}{compacted} compaction runs, {} violations\n",
         sim.seed,
         losses.len(),
         violations.len()
@@ -5890,7 +6060,7 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
     }
     if failed {
         text += &format!(
-            "replay the plan: THOTH_CLUSTER_SIM_SEED={} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n",
+            "replay the plan: THOTH_CLUSTER_SIM_SEED={} THOTH_CLUSTER_SIM_NETWORK={network} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n",
             sim.seed
         );
         text += "violations:\n";
@@ -5955,6 +6125,7 @@ fn report(sim: &Arc<Sim>, compacted: u64) -> Report {
         fired,
         cut_off: (cut_off, cut_off_read),
         installs,
+        marks,
         searches,
     }
 }
@@ -5995,9 +6166,12 @@ fn log_to_memory() {
         std::env::var("THOTH_CLUSTER_SIM_LOG").unwrap_or_else(|_| {
         "warn,openraft=error,thoth_replication::snapshot=info,thoth_replication::group=info,thoth_server::groups=info".into()
     });
+    // The marks of Nodes gone are read from it ([`marks`]).
+    let directives = format!("{directives},thoth_server::transport=info");
     let filter = thoth_server::log_filter(Some(&directives)).unwrap();
     let lines = (tracing_subscriber::fmt::layer())
         .with_ansi(false)
+        .with_thread_names(true)
         .with_writer(|| Logged);
     let _ = tracing_subscriber::registry()
         .with(lines)
@@ -6327,6 +6501,8 @@ fn run_seeds(
     planned: bool,
 ) {
     let threads = threads();
+    // A majority's loss runs in memory alone.
+    let nodes: Option<usize> = name.parse().ok();
     log_to_memory();
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cluster-simulation-{name}"));
     std::fs::create_dir_all(&out).unwrap();
@@ -6370,11 +6546,13 @@ fn run_seeds(
                     (true, _) => None,
                 };
                 let ended_after = aborted.filter(|_| run.is_some()).map(|at| at.elapsed());
+                let network = network_name(nodes.is_some_and(|nodes| over_http2(seed, nodes)));
+                let replay = format!("replay the plan: THOTH_CLUSTER_SIM_SEED={seed} THOTH_CLUSTER_SIM_NETWORK={network} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n");
                 let mut report = match run {
                     Some(Ok(report)) => report,
                     Some(Err(panic)) => Report {
                         text: format!(
-                            "seed {seed}: the run panicked: {}\nreplay the plan: THOTH_CLUSTER_SIM_SEED={seed} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n",
+                            "seed {seed} ({network}): the run panicked: {}\n{replay}",
                             panicked(panic)
                         ),
                         log: String::new(),
@@ -6383,16 +6561,18 @@ fn run_seeds(
                         fired: BTreeMap::new(),
                         cut_off: (0, 0),
                         installs: 0,
+                        marks: None,
                         searches: SearchFigures::default(),
                     },
                     None => Report {
-                        text: format!("seed {seed}: the run did not end within {SEED_WITHIN:?}, nor {ABORTED_WITHIN:?} after it was aborted\nreplay the plan: THOTH_CLUSTER_SIM_SEED={seed} cargo test -p thoth-server --test cluster_simulation -- --nocapture\n"),
+                        text: format!("seed {seed} ({network}): the run did not end within {SEED_WITHIN:?}, nor {ABORTED_WITHIN:?} after it was aborted\n{replay}"),
                         log: String::new(),
                         failed: true,
                         losses: Vec::new(),
                         fired: BTreeMap::new(),
                         cut_off: (0, 0),
                         installs: 0,
+                        marks: None,
                         searches: SearchFigures::default(),
                     },
                 };
@@ -6423,6 +6603,8 @@ fn run_seeds(
     let mut by_cause: BTreeMap<(&str, bool), Times> = BTreeMap::new();
     let mut fired: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
     let (mut cut_off, mut cut_off_read, mut installs) = (0, 0, 0);
+    let marks: Vec<(u64, u64)> = results.iter().filter_map(|(_, r)| r.marks).collect();
+    let (made, cleared) = marks.iter().fold((0, 0), |(a, b), m| (a + m.0, b + m.1));
     let mut searches = SearchFigures::default();
     for (_, report) in &results {
         installs += report.installs;
@@ -6460,6 +6642,10 @@ fn run_seeds(
             spread(read)
         );
     }
+    summary += &format!(
+        "  {} seeds over HTTP/2: {made} marks of a Node gone, {cleared} cleared\n",
+        marks.len()
+    );
     // Over a sweep, the steps whose judges are the only ones on what they do did it at least once.
     let mut unexercised = Vec::new();
     if planned && results.len() >= SWEEP_SEEDS {
@@ -6474,6 +6660,9 @@ fn run_seeds(
             unexercised.push(
                 "no search judged through a Primary Replica cut off with its Search-only Replica",
             );
+        }
+        if !marks.is_empty() && (made == 0 || cleared == 0) {
+            unexercised.push("no Node marked gone over HTTP/2, or none back");
         }
     }
     eprintln!("{summary}");

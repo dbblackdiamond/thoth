@@ -125,7 +125,7 @@ Built (`thoth-ng-yyyx.14`, `thoth-server/src/transport/http2.rs`): a call is `PO
 
 **Node identity.** A Node generates a UUIDv7 at its first start and keeps it in its data directory. The Catalog knows a Node by that id; its addresses can change. In Kubernetes the workload becomes a StatefulSet of several pods, each with its own volume, and the existing headless Service gives each a stable name.
 
-**The transport is behind a seam.** Node-to-Node calls go through one trait with a real HTTP/2 implementation and an in-memory one that can delay, drop, reorder and partition, as `Fs` has `RealFs` and `FaultFs`. Section 14 depends on it.
+**The transport is behind a seam.** Node-to-Node calls go through one trait with a real HTTP/2 implementation and an in-memory one that can delay, drop, reorder and partition, as `Fs` has `RealFs` and `FaultFs`. Section 14 depends on it. The HTTP/2 implementation takes its connections from a test in place of TCP, so the cluster simulation (`thoth-server/tests/cluster_simulation.rs`) runs half its seeds over its client and its listener's routes, on connections carried in process as TCP carries them (`thoth-ng-5eyq.107`): what is lost or cut off is sent again and arrives late, a cut lets no connection be made, a process that ends closes its own, and one whose power is cut says nothing. Each Node marked gone there must have been silent to the Node that marked it, and none may stay so once the faults are healed.
 
 ## 5. The Catalog under consensus
 

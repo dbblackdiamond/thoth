@@ -1694,7 +1694,7 @@ fn client(sim: &Arc<Sim>, me: usize) {
 }
 
 fn run_seed(seed: u64, running: &Running) -> Report {
-    let cluster = cluster(seed, CLUSTER, SPARES);
+    let cluster = cluster(seed, CLUSTER, SPARES, false);
     let held = created(&cluster.ups[0], NAMES[COLL.0]);
     let sim = Arc::new(sim_of(seed, cluster, vec![held]));
     sim.named(COLL.0, COLL.1, &lock(&sim.held)[COLL.0].collection.clone());
