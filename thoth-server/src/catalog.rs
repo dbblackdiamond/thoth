@@ -3828,6 +3828,7 @@ impl Drop for CatalogStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
     use thoth_engine::fs::{FaultFs, FsFile, OpKind, RealFs};
@@ -7722,6 +7723,10 @@ mod tests {
 
         fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> transport::Answer {
             self.0.call_fresh(to, request, wait)
+        }
+
+        fn while_gone(&self, to: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.0.while_gone(to)
         }
     }
 

@@ -29,10 +29,8 @@ pub trait Transport: Send + Sync {
     fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> Answer;
     /// Waits while the Node at `to` is gone, each call to it failing at once ([`http2`]), no longer
     /// than a connection to it may take; not at all where no Node is told gone. For a caller with no
-    /// other Node to turn to, between two tries.
-    fn while_gone(&self, _to: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(std::future::ready(()))
-    }
+    /// other Node to turn to, between two tries. A transport over another passes it on.
+    fn while_gone(&self, to: &str) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
 /// [`Transport::call`] for a sender that sends again soon after each failure, as openraft does: one
@@ -310,6 +308,11 @@ impl Transport for InMemory {
 
     fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> Answer {
         self.call_within(to, request, Some(wait))
+    }
+
+    /// At once: it tells no Node gone, and a call to one out of reach fails at once each time.
+    fn while_gone(&self, _: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(std::future::ready(()))
     }
 }
 

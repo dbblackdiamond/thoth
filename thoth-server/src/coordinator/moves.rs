@@ -258,6 +258,7 @@ mod tests {
     use serde_json::{json, Value};
     use std::collections::BTreeSet;
     use std::path::Path;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
@@ -574,6 +575,10 @@ mod tests {
 
         fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> Answer {
             self.0.call_fresh(to, request, wait)
+        }
+
+        fn while_gone(&self, to: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.0.while_gone(to)
         }
     }
 

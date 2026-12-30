@@ -2028,6 +2028,7 @@ async fn serve(
 mod tests {
     use super::*;
     use openraft::type_config::alias::{EntryPayloadOf, InstantOf};
+    use std::pin::Pin;
 
     /// thoth-ng-5eyq.107: a Raft message to a Node gone, each call to which fails at once, fails when
     /// it did as the call waited for a connection: at its own deadline, or after 2 s where that is
@@ -2372,6 +2373,9 @@ mod tests {
                 })
             }
             fn call_fresh(&self, _: &str, _: Vec<u8>, _: Duration) -> transport::Answer {
+                unreachable!()
+            }
+            fn while_gone(&self, _: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
                 unreachable!()
             }
         }
