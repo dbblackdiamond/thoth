@@ -1444,22 +1444,28 @@ fn two_shards(
 }
 
 /// Waits until each Replica of every Shard of `c` has indexed and made visible all any Replica
-/// of its Shard applied: whichever Replica a search goes to finds every write, where RS9 lets one
-/// answer under an older Confirmation its view covers (thoth-ng-5eyq.86).
+/// of its Shard applied, and holds a Confirmation its view covers: whichever Replica a search goes
+/// to finds every write, where RS9 lets one answer under an older Confirmation its view covers
+/// (thoth-ng-5eyq.86), and answers fresh, where one that just started holds none until a probe
+/// is answered, up to a heartbeat later (thoth-ng-5eyq.103).
 fn covered(nodes: &[Node], c: &Collection) {
     for (at, shard) in c.shards.iter().enumerate() {
-        let shards: Vec<_> = (shard.replicas().iter())
+        let replicas: Vec<_> = (shard.replicas().iter())
             .map(|r| nodes.iter().find(|n| n.id() == *r).unwrap())
-            .map(|n| replica_on(n, c.identity(at)).shard().expect("its Shard"))
+            .map(|n| replica_on(n, c.identity(at)))
+            .map(|r| (r.shard().expect("its Shard"), r))
             .collect();
         until_some(|| {
-            let applied = (shards.iter().map(|s| s.applied().map_or(0, |a| a.seq))).max()?;
-            let covered = shards.iter().all(|s| {
+            let applied = replicas.iter().map(|(s, _)| s.applied());
+            let applied = applied.map(|a| a.map_or(0, |a| a.seq)).max()?;
+            let covered = replicas.iter().all(|(s, r)| {
                 let view = s.search_view();
                 let m = view.manifest();
                 let (indexed, visible) =
                     (m.segment_coverage(), m.derived_checkpoints.visibility_seq);
-                indexed.min(visible) >= applied
+                let covers = indexed.min(visible);
+                let confirmed = (r.freshness()).covered_age(s.applied(), s.generation(), covers);
+                covers >= applied && confirmed.is_some()
             });
             covered.then_some(())
         });
@@ -1677,6 +1683,7 @@ fn a_shard_none_of_whose_replicas_is_reached_adds_nothing_even_with_stale_result
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let (nodes, c) = two_shards(&network, &dirs, 20, |_, _| {});
+    covered(&nodes, &c);
     let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
     let (d, s) = (0..4)
         .flat_map(|n| (0..2).map(move |s| (n, s)))
@@ -2941,6 +2948,8 @@ fn a_stale_round_after_a_pause_is_not_cut_by_the_bound_a_dead_node_used_up() {
         }
         (true, false) => (Scripted::Refused, Duration::ZERO),
     });
+    // Past the probe interval a refusal of the searches above is passed over for.
+    std::thread::sleep(PROBE_INTERVAL * 2);
     script_rounds(&network, &nodes, &script);
     let sent = Instant::now();
     let (status, found) = search(&nodes[d], &asking(&["allow_stale"]));

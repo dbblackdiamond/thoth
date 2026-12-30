@@ -3092,17 +3092,28 @@ fn a_job_a_recovered_shard_does_not_know_is_aborted_and_sent_again_deletes_nothi
     for i in (0..10).chain(40..80) {
         write(&nodes[0], i);
     }
-    let p = ids[led(&nodes, identity)];
     let holds = |nodes: &[Node], id: Uuid, i: u64| {
         let shard = running(of(nodes, id), identity).and_then(|r| r.shard());
         shard.is_some_and(|s| s.get(format!("pk-{i}").as_bytes()).unwrap().is_some())
     };
-    // The documents of the Shard, and the Replica that misses the next job.
+    // The documents of the Shard, each acknowledged, so held by its Primary Replica, one elected
+    // since once it applied them; and the Replica that misses the next job.
     let there: Vec<u64> = (0..10)
         .chain(40..80)
-        .filter(|i| holds(&nodes, p, *i))
+        .filter(|i| c.shard_of(format!("pk-{i}").as_bytes()) == 0)
         .collect();
-    assert!(there.iter().any(|i| *i < 10) && there.iter().any(|i| *i >= 40));
+    // By the Collection's id, drawn at random: none of the first ten once in 1,024 runs.
+    assert!(
+        there.iter().any(|i| *i < 10) && there.iter().any(|i| *i >= 40),
+        "the documents drawn for the Shard: {there:?}"
+    );
+    for i in &there {
+        let held = format!("its Primary Replica holds pk-{i}, acknowledged");
+        until(Duration::from_secs(60), &held, || {
+            holds(&nodes, ids[led(&nodes, identity)], *i)
+        });
+    }
+    let p = ids[led(&nodes, identity)];
     let data = nodes[0].shard().data_replicas;
     let missed = *data.iter().find(|n| **n != p).unwrap();
     until(Duration::from_secs(60), "it holds them", || {
