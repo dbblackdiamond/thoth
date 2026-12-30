@@ -3089,7 +3089,7 @@ fn a_job_a_recovered_shard_does_not_know_is_aborted_and_sent_again_deletes_nothi
     restored(&nodes, &c, (3, 0), 1);
     assert_eq!(job_states(&nodes[0], &before), both("completed"), "reset");
 
-    for i in (0..10).chain(40..80) {
+    for i in (0..20).chain(40..80) {
         write(&nodes[0], i);
     }
     let holds = |nodes: &[Node], id: Uuid, i: u64| {
@@ -3098,13 +3098,13 @@ fn a_job_a_recovered_shard_does_not_know_is_aborted_and_sent_again_deletes_nothi
     };
     // The documents of the Shard, each acknowledged, so held by its Primary Replica, one elected
     // since once it applied them; and the Replica that misses the next job.
-    let there: Vec<u64> = (0..10)
+    let there: Vec<u64> = (0..20)
         .chain(40..80)
         .filter(|i| c.shard_of(format!("pk-{i}").as_bytes()) == 0)
         .collect();
-    // By the Collection's id, drawn at random: none of the first ten once in 1,024 runs.
+    // By the Collection's id, drawn at random: none of the first twenty once in a million runs.
     assert!(
-        there.iter().any(|i| *i < 10) && there.iter().any(|i| *i >= 40),
+        there.iter().any(|i| *i < 20) && there.iter().any(|i| *i >= 40),
         "the documents drawn for the Shard: {there:?}"
     );
     for i in &there {
@@ -3164,9 +3164,9 @@ fn a_job_a_recovered_shard_does_not_know_is_aborted_and_sent_again_deletes_nothi
         });
         assert_eq!(submitted.join().unwrap(), new);
     });
-    for i in (0..10).chain(40..80) {
+    for i in (0..20).chain(40..80) {
         // On the other Shard the second job had deleted its own.
-        let kept = i != last && (i < 10 || there.contains(&i));
+        let kept = i != last && (i < 20 || there.contains(&i));
         assert_eq!(
             found(node, i),
             kept,
