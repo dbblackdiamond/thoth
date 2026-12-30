@@ -1293,7 +1293,10 @@ impl Coordinator {
         let mut confirmed: Vec<Option<u64>> = vec![None; n];
         let mut failed_over = vec![false; n];
         let mut left_out = partial.then_some(&mut missing);
-        for ((node, ats), found) in route.iter().zip(join_all(rounds).await) {
+        // Every Node's failure is recorded before the first answers: two not reached in one round
+        // are both passed over, where the second was asked again (thoth-ng-5eyq.107).
+        let answers = route.iter().zip(join_all(rounds).await);
+        let answers = answers.map(|((node, ats), found)| {
             let found = found.map_err(|e| {
                 // This Node's group found failed through the transport stops it, as the check
                 // above does without one.
@@ -1306,6 +1309,9 @@ impl Coordinator {
                 };
                 refused(ats, e)
             });
+            (node, ats, found)
+        });
+        for (node, ats, found) in answers.collect::<Vec<_>>() {
             let Some((found, ages, failover)) = kept(&mut left_out, ats, found)? else {
                 continue;
             };
@@ -1425,7 +1431,10 @@ impl Coordinator {
                         .collect();
                     let fetch = client.fetch(parts, terms(&ats), vectors.is_none());
                     let fetch = answered_by(until, (client, "Fetch"), fetch);
-                    sent.push(async move { (ats, fetch.await) });
+                    sent.push(async move {
+                        let read = fetch.await.map_err(|e| refused(&ats, e));
+                        (ats, read)
+                    });
                 }
                 None => {
                     for (shard, at) in shards.iter().zip(ats) {
@@ -1451,7 +1460,7 @@ impl Coordinator {
         let mut documents = HashMap::new();
         let mut out = partial.then_some(&mut lost);
         for (ats, read) in join_all(sent).await {
-            let Some(read) = kept(&mut out, &ats, read.map_err(|e| refused(&ats, e)))? else {
+            let Some(read) = kept(&mut out, &ats, read)? else {
                 continue;
             };
             for (at, read) in ats.into_iter().zip(read) {
@@ -1657,6 +1666,8 @@ impl Coordinator {
         T: Send + 'static,
         F: Future<Output = Result<Vec<Result<T, ApiError>>, ApiError>>,
     {
+        let partial = lost.is_some();
+        let refused = |ats: &[usize], e| self.unrouted(c, (passed, ats), partial, e);
         let (mut sent, mut local) = (Vec::new(), Vec::new());
         for (node, ats) in route {
             match node.as_ref().or(self.remote()) {
@@ -1673,7 +1684,10 @@ impl Coordinator {
                     let terms = ats.iter().map(|at| c.shards[*at].primary_term).collect();
                     let answer = send(client, parts, terms);
                     let ours = node.is_none();
-                    sent.push(async move { (ours, ats, answer.await) });
+                    sent.push(async move {
+                        let answer = answer.await.map_err(|e| refused(&ats, e));
+                        (ours, ats, answer)
+                    });
                 }
                 None => {
                     for (shard, at) in shards.iter().zip(ats) {
@@ -1698,11 +1712,9 @@ impl Coordinator {
                 (views, answers)
             })
         });
-        let partial = lost.is_some();
-        let refused = |ats: &[usize], e| self.unrouted(c, (passed, ats), partial, e);
         let mut answers = Vec::new();
         for (ours, ats, answer) in join_all(sent).await {
-            let Some(answer) = kept(&mut lost, &ats, answer.map_err(|e| refused(&ats, e)))? else {
+            let Some(answer) = kept(&mut lost, &ats, answer)? else {
                 continue;
             };
             for (at, answer) in ats.into_iter().zip(answer) {
@@ -2265,6 +2277,49 @@ mod tests {
         let mut asked = AskedShards::new();
         let at_once = refused_by(&mut asked, (&c, &refusing(y)), of, &last, true);
         assert_eq!(at_once, Err(internal));
+    }
+
+    /// thoth-ng-5eyq.107: a round two Nodes did not answer records the refusal of each, so that the
+    /// search asks neither again. Before, it ended at the first by its route, and the other was
+    /// asked once more, its 2 s with it.
+    #[test]
+    fn a_round_two_nodes_did_not_answer_records_the_refusal_of_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path());
+        let decl = json!({ "name": "notes", "shards": 2, "fields": { "title": { "text": {} } } });
+        node.create("default", from(decl), far()).unwrap();
+        let mut catalog = (*node.catalog()).clone();
+        let mut c = (catalog.collection(node.server.tenant.id, "notes"))
+            .unwrap()
+            .clone();
+        let gone = [1, 2].map(Uuid::from_u128);
+        for (s, n) in c.shards.iter_mut().zip(gone) {
+            s.data_replicas = BTreeSet::from([n]);
+            let mut record = catalog.nodes[&node.node_id()].clone();
+            record.addr.cluster = Some(n.to_string());
+            catalog.nodes.insert(n, record);
+        }
+        let request: SearchRequest =
+            from(json!({ "text": { "query": "search" }, "top_k": 10, "allow_partial": true }));
+        let codec = node.codec(&c).unwrap();
+        let clauses = clauses(&codec, &request, &node.engine_config.text_index).unwrap();
+        let token = Token {
+            fingerprint: 0,
+            position: 0,
+            seed: 0,
+            coverage: 0,
+            copies: Vec::new(),
+        };
+        let search = (&codec, &request, &clauses, &token, (far(), far()));
+        let (none, asked, why) = (BTreeSet::new(), AskedShards::new(), Refusals::default());
+        let round = node.rounds(&catalog, &c, search, (&none, &asked, &why));
+        let found = tokio::runtime::Runtime::new().unwrap().block_on(round);
+        assert!(
+            matches!(&found, Err(ApiError::NotPrimaryReplica { from, .. }) if *from == gone[0]),
+            "{found:?}"
+        );
+        let refused = [0, 1].map(|at| ((c.identity(at), gone[at]), ApiError::NotReached));
+        assert_eq!(*lock(&why), HashMap::from(refused));
     }
 
     /// thoth-ng-5eyq.103: only a call that no answer came back for within its time says that its
