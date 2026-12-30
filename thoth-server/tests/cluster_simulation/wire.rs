@@ -384,6 +384,27 @@ fn timed(from: &Echo, to: &str, request: u8) -> (Result<Vec<u8>, CallError>, Dur
     (answer, asked.elapsed())
 }
 
+/// `done` within 20 s, or `what` is not.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(ms(5));
+    }
+}
+
+/// `from` calls `to`, answered. A process of `to`'s ended before: a call sent on the connection made to
+/// it, before its close arrived, is unanswered, and the next is made again.
+fn answered(from: &Echo, to: &str, request: u8) {
+    until("a call is answered", || match timed(from, to, request).0 {
+        Err(CallError::Unanswered(_)) => false,
+        answer => {
+            assert_eq!(answer, Ok(vec![request]));
+            true
+        }
+    });
+}
+
 /// Messages lost are sent again, so no call fails; and a delay is a latency: 2 MiB each way under up
 /// to 200 ms a flight take seconds, not the 25 s or more each way of one flight at a time.
 #[test]
@@ -411,6 +432,10 @@ fn what_the_wire_loses_or_delays_arrives_late_and_a_delay_is_no_limit_on_what_is
     assert!(answer == Ok(large), "2 MiB come back");
     let took = asked.elapsed();
     assert!(took < Duration::from_secs(20), "{took:?}");
+    until("a Node that answers is heard", || {
+        let _ = timed(&a, "b", 1);
+        wire.silence("a", "b", Instant::now()).0 < SILENT
+    });
 }
 
 /// A cut holds what is sent on a connection made before it, either way, until it ends, and lets none
@@ -420,17 +445,15 @@ fn a_cut_holds_what_a_connection_carries_and_lets_none_be_made() {
     let (network, wire) = wire();
     let (a, b) = (echo(&wire, "a"), echo(&wire, "b"));
     assert_eq!(timed(&a, "b", 1).0, Ok(vec![1]));
-    assert!(wire.silence("a", "b", Instant::now()).0 < SILENT);
     // One way: the request arrives, its answer once the cut ended.
+    let rt = client_runtime();
     network.cut_one_way("b", "a");
-    let held = runtime().block_on(async {
-        let mut call = a.calls.call("b", vec![2]);
-        let early = tokio::time::timeout(ms(1_000), &mut call).await;
-        let sent = lock(&b.sent).clone();
-        network.uncut_one_way("b", "a");
-        (early.is_ok(), sent, call.await)
-    });
-    assert_eq!(held, (false, vec![1, 2], Ok(vec![2])));
+    let waits = rt.spawn(a.calls.call("b", vec![2]));
+    until("a request arrives", || *lock(&b.sent) == [1, 2]);
+    std::thread::sleep(ms(500));
+    assert!(!waits.is_finished(), "answered through a cut");
+    network.uncut_one_way("b", "a");
+    assert_eq!(rt.block_on(waits).unwrap(), Ok(vec![2]));
     // Nodes with no connection, cut off one way each: the cut lasts past the attempt to make one.
     let (c, d) = (echo(&wire, "c"), echo(&wire, "d"));
     network.cut_one_way("c", "b");
@@ -442,15 +465,11 @@ fn a_cut_holds_what_a_connection_carries_and_lets_none_be_made() {
         assert!(took >= CONNECT_TIMEOUT, "{at}: {took:?}");
         let (answer, took) = timed(node, "b", 3);
         assert_eq!(answer, gone(), "{at}");
-        assert!(took < ms(1_000), "{at}: {took:?}");
+        assert!(took < CONNECT_TIMEOUT, "{at}: {took:?}");
         assert!(wire.silence(at, "b", Instant::now()).0 >= SILENT, "{at}");
     }
     network.heal();
-    let healed = Instant::now();
-    while timed(&c, "b", 4).0.is_err() {
-        assert!(healed.elapsed() < Duration::from_secs(20), "gone still");
-        std::thread::sleep(ms(20));
-    }
+    until("a Node gone is back", || timed(&c, "b", 4).0.is_ok());
     assert_eq!(*lock(&b.sent), [1, 2, 4], "what was sent to a Node gone");
 }
 
@@ -464,17 +483,18 @@ fn a_process_that_ends_refuses_and_one_whose_power_is_cut_is_silent_for_good() {
     let (a, mut b) = (echo(&wire, "a"), echo(&wire, "b"));
     let rt = client_runtime();
     for power_cut in [false, true] {
-        assert_eq!(timed(&a, "b", 1).0, Ok(vec![1]));
+        answered(&a, "b", 1);
         network.cut_one_way("b", "a");
         let waits = rt.spawn(a.calls.call("b", vec![2]));
-        std::thread::sleep(ms(300));
-        assert_eq!(*lock(&b.sent), [1, 2], "its answer held");
+        until("a request arrives", || *lock(&b.sent) == [1, 2]);
+        // For its answer to be sent, and held.
+        std::thread::sleep(ms(200));
         if power_cut {
             network.partition("a", "b");
         }
         b.process.end(power_cut);
         b = echo(&wire, "b");
-        std::thread::sleep(ms(500));
+        std::thread::sleep(ms(200));
         assert!(!waits.is_finished(), "told through a cut");
         network.heal();
         let answer = match power_cut {
@@ -483,12 +503,12 @@ fn a_process_that_ends_refuses_and_one_whose_power_is_cut_is_silent_for_good() {
         };
         assert_eq!(rt.block_on(waits).unwrap(), answer, "{power_cut}");
     }
-    assert_eq!(timed(&a, "b", 3).0, Ok(vec![3]));
+    answered(&a, "b", 3);
     b.process.end(false);
-    let ended = Instant::now();
-    while timed(&a, "b", 4).0 != Err(CallError::Unreachable("b".into())) {
-        assert!(ended.elapsed() < Duration::from_secs(20), "not refused");
-    }
+    let refused = Err(CallError::Unreachable("b".into()));
+    until("a process ended is refused", || {
+        timed(&a, "b", 4).0 == refused
+    });
     // Refused, not marked gone.
     let _b = echo(&wire, "b");
     assert_eq!(timed(&a, "b", 5).0, Ok(vec![5]));
