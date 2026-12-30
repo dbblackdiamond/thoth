@@ -222,8 +222,10 @@ impl InMemoryNetwork {
         Arc::new(Keyed(Arc::clone(self), key))
     }
 
-    /// A message from `from` to `to`: how long it is held, or `None` when it is lost.
-    fn send(&self, from: &str, to: &str) -> Option<Duration> {
+    /// A message from `from` to `to`: how long it is held, or `None` when it is lost. Public for a
+    /// test that carries the messages itself.
+    #[doc(hidden)]
+    pub fn send(&self, from: &str, to: &str) -> Option<Duration> {
         let mut s = self.state();
         // Drawn whatever the partitions, so a partition shifts no later message's fate.
         const SCALE: u64 = 1 << 32;

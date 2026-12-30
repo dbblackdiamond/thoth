@@ -48,8 +48,10 @@ pub const MAX_MESSAGE_BYTES: usize = 2 * MAX_BATCH_BYTES;
 /// How long a connection to another Node may take to be made, past which the call is
 /// unreachable: under a millisecond within a cluster, and 2 seconds leave room for one lost SYN,
 /// sent again after a second. Without it a call to the old address of a pod gone, which nothing
-/// answers, waited until nine tenths of the request deadline (thoth-ng-5jsm.4).
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// answers, waited until nine tenths of the request deadline (thoth-ng-5jsm.4). Public for a
+/// test's own connections, which may take as long.
+#[doc(hidden)]
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A connection to another Node that has read nothing for this long, idle or not, is pinged.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -71,13 +73,14 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 const LOOK_UNASKED: Duration = Duration::from_secs(600);
 
 /// A Node's side of the network between Nodes over HTTP/2: the handler its cluster listener
-/// serves, and the client its calls go through. Both hold the cluster key.
-pub struct Http2 {
+/// serves, and the client its calls go through. Both hold the cluster key. Its calls go over
+/// `C`'s connections: TCP's, or a test's own ([`Http2::over`]).
+pub struct Http2<C = HttpConnector> {
     /// The hash of the cluster key, which every call received must hold.
     key: blake3::Hash,
     /// `None` until the Node serves: a call is answered 503 until then.
     handler: Mutex<Option<Handler>>,
-    client: Http2Client,
+    client: Http2Client<C>,
 }
 
 /// Its connections are `C`'s: a test's own, or TCP's.
@@ -99,11 +102,20 @@ impl Http2 {
     /// The side of a Node holding the cluster key `key`, its calls run on the runtime this
     /// runs on. Refused if a header cannot carry the key.
     pub fn new(key: &str) -> Result<Arc<Self>, String> {
-        let bearer = HeaderValue::from_str(&format!("Bearer {key}"))
-            .map_err(|_| "the cluster key holds a character a header cannot carry")?;
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        Self::over(key, connector)
+    }
+}
+
+impl<C: Connect + Clone + Send + Sync + 'static> Http2<C> {
+    /// [`Http2::new`], its connections made by `connector`, but for that of a call over a new one
+    /// ([`Transport::call_fresh`]), TCP's always. Public for tests only.
+    #[doc(hidden)]
+    pub fn over(key: &str, connector: C) -> Result<Arc<Self>, String> {
+        let bearer = HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| "the cluster key holds a character a header cannot carry")?;
         Ok(Arc::new(Self {
             key: blake3::hash(key.as_bytes()),
             handler: Mutex::default(),
@@ -114,7 +126,7 @@ impl Http2 {
     /// The cluster listener's routes: a call, authenticated, answered by the handler served.
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
-            .route("/", post(call))
+            .route("/", post(call::<C>))
             .with_state(Arc::clone(self))
     }
 
@@ -126,7 +138,7 @@ impl Http2 {
     }
 }
 
-impl Network for Http2 {
+impl<C: Connect + Clone + Send + Sync + 'static> Network for Http2<C> {
     /// One Node per process: whatever its address, the cluster listener serves its handler.
     fn serve(&self, _address: &str, handler: Handler) {
         *self.handler.lock().unwrap_or_else(|p| p.into_inner()) = Some(handler);
@@ -139,7 +151,10 @@ impl Network for Http2 {
 
 /// `POST /`: 401 without the cluster key; 503 while the Node does not serve yet; otherwise the
 /// handler's answer.
-async fn call(State(network): State<Arc<Http2>>, request: Request) -> Response {
+async fn call<C>(State(network): State<Arc<Http2<C>>>, request: Request) -> Response
+where
+    C: Connect + Clone + Send + Sync + 'static,
+{
     let sent = request.headers().get(AUTHORIZATION).map(|v| v.as_bytes());
     // Compared in constant time, as `blake3::Hash` compares.
     if crate::coordinator::bearer(sent) != Some(network.key) {
