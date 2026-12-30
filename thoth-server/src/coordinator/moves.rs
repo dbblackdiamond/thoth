@@ -5096,6 +5096,113 @@ mod tests {
         [a, b, third]
     }
 
+    /// Nodes A, the Catalog's Leader, and B, running `release`, and Collection `notes` of the field
+    /// `title`, which both list. Each alter B passes to A is held there while the flag is set, and
+    /// the version it says it was made from is kept.
+    #[allow(clippy::type_complexity)]
+    fn altering_through_b(
+        dirs: &[tempfile::TempDir; 2],
+        release: &str,
+    ) -> (
+        [Arc<Coordinator>; 2],
+        Arc<AtomicBool>,
+        Arc<Mutex<Vec<Option<u64>>>>,
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let [a, b] = [&dirs[0], &dirs[1]].map(|d| open_running(d.path(), &network, release));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(b.join(a.node_id().to_string())).unwrap();
+        let notes = json!({ "name": "notes", "fields": { "title": {} } });
+        let notes = serde_json::from_value(notes).unwrap();
+        rt.block_on(a.create_collection("default", notes)).unwrap();
+        eventually("B lists the Collection", || {
+            b.catalog().collection(1, "notes").is_some()
+        });
+        let held = Arc::new(AtomicBool::new(false));
+        let sent: Arc<Mutex<Vec<_>>> = Arc::default();
+        let (holding, reads) = (Arc::clone(&held), Arc::clone(&sent));
+        network.wrap(&a.node_id().to_string(), move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let message = ciborium::from_reader(&request[..]);
+                let Ok(crate::raft::Message::Change {
+                    change: Change::Alter { read, .. },
+                    ..
+                }) = message
+                else {
+                    return handler(request);
+                };
+                lock(&reads).push(read);
+                let (handler, holding) = (Arc::clone(&handler), Arc::clone(&holding));
+                Box::pin(async move {
+                    while holding.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    handler(request).await
+                })
+            }) as Handler
+        });
+        ([a, b], held, sent)
+    }
+
+    /// `alter` of the Collection of [`altering_through_b`], sent through `node`.
+    fn altered(
+        node: &Arc<Coordinator>,
+        alter: Value,
+    ) -> std::thread::JoinHandle<Result<(), ApiError>> {
+        let node = Arc::clone(node);
+        let alter = serde_json::from_value(alter).unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(node.alter_collection("default", "notes", alter))
+                .map(drop)
+        })
+    }
+
+    /// thoth-ng-5eyq.105: of two alters that cross, sent through two Nodes, each made on the
+    /// Collection of before the other, the one committed last undid the other, both answered 200.
+    /// It is made anew on the Collection the other left, and both are kept.
+    #[test]
+    fn of_two_alters_that_cross_the_later_is_made_on_what_the_other_left() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let ([a, b], held, sent) = altering_through_b(&dirs, crate::catalog::RELEASE);
+        held.store(true, Ordering::SeqCst);
+        let through_b = altered(&b, json!({ "put_fields": { "body": {} } }));
+        eventually("B's alter has reached A", || !lock(&sent).is_empty());
+        let both = json!({ "put_fields": { "kind": {} }, "drop_fields": ["title"] });
+        let through_a = altered(&a, both);
+        let notes = |node: &Arc<Coordinator>| node.catalog().collection(1, "notes").cloned();
+        eventually("A's alter is committed", || {
+            notes(&a).unwrap().fields.contains_key("kind")
+        });
+        held.store(false, Ordering::SeqCst);
+        through_b.join().unwrap().unwrap();
+        through_a.join().unwrap().unwrap();
+        for node in [&a, &b] {
+            let c = notes(node).unwrap();
+            let fields: Vec<&str> = c.fields.keys().map(String::as_str).collect();
+            assert_eq!(fields, ["body", "kind"], "{:?}", lock(&sent));
+            assert_eq!(c.dropped_fields, BTreeSet::from(["title".to_string()]));
+        }
+        stop(b);
+        stop(a);
+    }
+
+    /// Below the cluster level that records it, an alter names no version: a Node of an earlier
+    /// release would pass over it, and apply the alter the others refuse.
+    #[test]
+    fn an_alter_names_the_version_it_was_made_from_from_the_cluster_level_that_reads_it_on() {
+        for (release, named) in [("0.0.3", false), (crate::catalog::RELEASE, true)] {
+            let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+            let ([a, b], _, sent) = altering_through_b(&dirs, release);
+            let read = b.catalog().collection(1, "notes").unwrap().version;
+            let body = altered(&b, json!({ "put_fields": { "body": {} } }));
+            body.join().unwrap().unwrap();
+            assert_eq!(*lock(&sent), [named.then_some(read)], "{release}");
+            stop(b);
+            stop(a);
+        }
+    }
+
     /// Collection `name`, of one Shard of `data_replicas` Data Replicas and the field `title`,
     /// committed through the first Node's Catalog with `field_ids` (`None`: a Collection of
     /// before), as every Node holds it.

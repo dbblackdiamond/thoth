@@ -563,6 +563,7 @@ Three rules on what an alter may do:
 What else an alter answers:
 
 - An alter that changes nothing returns the Collection as it is and writes no catalog version, so the same alter sent twice is safe.
+- Of two alters of a Collection made at once through two Nodes, neither undoes the other: the later is made anew on the Collection the first left, and answered as if sent after it, so 409 `field_dropped` for a field the first dropped (INVARIANTS.md RG8, `thoth-ng-5eyq.105`). The same field put by both is as the later put it. While the cluster level is below 0.0.4 it is not so, as in the releases before: the later replaces every field, and may undo the first, both answered 200.
 - Dropping a field that was dropped already changes nothing. Dropping a name that was never declared is refused, as is a name both put and dropped in one request.
 - Every name ever declared holds a field id for good. A Collection may use 65,536 names in its life (`MAX_FIELD_IDS`), the dropped ones included; an alter past that is refused.
 - If a Shard's Schema cannot be brought into line with the committed change, the Shard is reported as not open and the Server stops serving until it is restarted (section 4.1). The reconcile at the next start finishes the change.

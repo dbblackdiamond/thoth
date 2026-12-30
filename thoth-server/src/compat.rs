@@ -495,6 +495,7 @@ fn changes() -> Vec<Change> {
         },
         Change::Alter {
             id,
+            read: None,
             fields: fields(),
             dropped_fields: BTreeSet::from(["subtitle".to_string()]),
         },
@@ -680,6 +681,13 @@ fn changes_0_0_4() -> Vec<Change> {
             shard: 2,
             node: n4,
             shard_incarnation: 3,
+        },
+        // An alter that names the version of the Collection it was made from (thoth-ng-5eyq.105).
+        Change::Alter {
+            id,
+            read: Some(43),
+            fields: fields(),
+            dropped_fields: BTreeSet::from(["subtitle".to_string()]),
         },
     ]
 }

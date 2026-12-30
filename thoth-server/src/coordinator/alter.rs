@@ -5,8 +5,8 @@
 //! reported it `Active` on each (clustering design section 7.2), or, for a replicated
 //! Collection, when each Shard's Primary Replica and enough of its Replicas have (replication
 //! design section 9, "Schema activation").
-use super::{ApiError, CollectionDecl, CollectionInfo, Coordinator};
-use crate::catalog::{Change, Collection, FieldDecl};
+use super::{catalog_error, ApiError, CollectionDecl, CollectionInfo, Coordinator};
+use crate::catalog::{CatalogError, Change, Collection, FieldDecl, Level};
 use crate::codec::Codec;
 use crate::host::{align, CollectionHost};
 use serde::Deserialize;
@@ -22,6 +22,47 @@ use thoth_format::limits::MAX_FIELD_IDS;
 pub struct CollectionAlter {
     pub put_fields: BTreeMap<String, FieldDecl>,
     pub drop_fields: BTreeSet<String>,
+}
+
+impl CollectionAlter {
+    /// `current` as the alter leaves it, if it may be made on it.
+    fn made_on(self, current: &Collection) -> Result<Collection, ApiError> {
+        let refuse = |why: String| Err(ApiError::InvalidRequest(why));
+        let mut altered = current.clone();
+        for field in &self.drop_fields {
+            if self.put_fields.contains_key(field) {
+                return refuse(format!("field `{field}` is both put and dropped"));
+            }
+            if altered.fields.remove(field).is_some() {
+                altered.dropped_fields.insert(field.clone());
+            } else if !current.dropped_fields.contains(field) {
+                // Dropping a dropped field again changes nothing: a retry is safe.
+                return refuse(format!("field `{field}` is not declared"));
+            }
+        }
+        for (field, decl) in self.put_fields {
+            if altered.dropped_fields.contains(&field) {
+                return Err(ApiError::FieldDropped(field));
+            }
+            // Its stored documents hold the field's values where the old declaration put
+            // them: a vector beside the payload, anything else inside it.
+            let moved = |old: &FieldDecl| {
+                old.vector != decl.vector || old.multi_vector != decl.multi_vector
+            };
+            if (current.fields.get(&field)).is_some_and(moved) {
+                return Err(ApiError::VectorFixed(field));
+            }
+            altered.fields.insert(field, decl);
+        }
+        CollectionDecl::validate_fields(&altered.fields)?;
+        // Every name ever declared holds a field id for good.
+        if altered.fields.len() + altered.dropped_fields.len() > MAX_FIELD_IDS {
+            return refuse(format!(
+                "the Collection has used its {MAX_FIELD_IDS} field names, dropped ones included"
+            ));
+        }
+        Ok(altered)
+    }
 }
 
 impl Coordinator {
@@ -88,7 +129,9 @@ impl Coordinator {
     }
 
     /// Checks the alter against this Node's Catalog and commits it, under `changes`: the
-    /// Collection's id, and whether the alter changed it.
+    /// Collection's id, and whether the alter changed it. Made anew, by `until`, on the
+    /// Collection as another change left it meanwhile, made through another Node, rather than
+    /// undoing that one ([`Change::Alter`]'s `read`).
     fn alter_held(
         &self,
         tenant_id: u64,
@@ -97,54 +140,35 @@ impl Coordinator {
         until: std::time::Instant,
     ) -> Result<(uuid::Uuid, bool), ApiError> {
         let _change = self.changes_by(until)?;
-        let current = self.listed_here(tenant_id, name)?;
-        let refuse = |why: String| Err(ApiError::InvalidRequest(why));
-        let mut altered = current.clone();
-        for field in &alter.drop_fields {
-            if alter.put_fields.contains_key(field) {
-                return refuse(format!("field `{field}` is both put and dropped"));
+        let mut current = self.listed_here(tenant_id, name)?;
+        loop {
+            let altered = alter.clone().made_on(&current)?;
+            if altered == current {
+                return Ok((current.id, false));
             }
-            if altered.fields.remove(field).is_some() {
-                altered.dropped_fields.insert(field.clone());
-            } else if !current.dropped_fields.contains(field) {
-                // Dropping a dropped field again changes nothing: a retry is safe.
-                return refuse(format!("field `{field}` is not declared"));
-            }
-        }
-        for (field, decl) in alter.put_fields {
-            if altered.dropped_fields.contains(&field) {
-                return Err(ApiError::FieldDropped(field));
-            }
-            // Its stored documents hold the field's values where the old declaration put
-            // them: a vector beside the payload, anything else inside it.
-            let moved = |old: &FieldDecl| {
-                old.vector != decl.vector || old.multi_vector != decl.multi_vector
+            let recorded = self.catalog.snapshot().at_least(Level::ALTER_READ);
+            // The change is committed by its write to the Catalog's log; the reconcile after it
+            // is finished at the next start if the process stops first.
+            let change = Change::Alter {
+                id: current.id,
+                read: recorded.then_some(current.version),
+                fields: altered.fields,
+                dropped_fields: altered.dropped_fields,
             };
-            if (current.fields.get(&field)).is_some_and(moved) {
-                return Err(ApiError::VectorFixed(field));
+            let Err(refused) = self.commit_by(change, until) else {
+                self.reconcile_placed();
+                return Ok((current.id, true));
+            };
+            // This Node applied what refused it: the Collection it lists now is the later one.
+            let now = match refused {
+                CatalogError::Refused(_) => self.listed_here(tenant_id, name)?,
+                e => return Err(catalog_error(e)),
+            };
+            if (now.id, now.version) == (current.id, current.version) {
+                return Err(catalog_error(refused));
             }
-            altered.fields.insert(field, decl);
+            current = now;
         }
-        CollectionDecl::validate_fields(&altered.fields)?;
-        // Every name ever declared holds a field id for good.
-        if altered.fields.len() + altered.dropped_fields.len() > MAX_FIELD_IDS {
-            return refuse(format!(
-                "the Collection has used its {MAX_FIELD_IDS} field names, dropped ones included"
-            ));
-        }
-        if altered == current {
-            return Ok((altered.id, false));
-        }
-        // The change is committed by its write to the Catalog's log; the reconcile after it is
-        // finished at the next start if the process stops first.
-        let change = Change::Alter {
-            id: altered.id,
-            fields: altered.fields,
-            dropped_fields: altered.dropped_fields,
-        };
-        let id = self.applied(altered.id, change, until)?.id;
-        self.reconcile_placed();
-        Ok((id, true))
     }
 
     /// The reconcile of a Collection that is hosted already: writes its field dictionary's
@@ -541,6 +565,7 @@ mod tests {
         let dropped_fields = altered.dropped_fields.clone();
         let change = Change::Alter {
             id: altered.id,
+            read: None,
             fields,
             dropped_fields,
         };

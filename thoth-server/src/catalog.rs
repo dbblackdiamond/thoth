@@ -175,6 +175,11 @@ impl Level {
     /// for what it gates.
     pub const REPLICATION: Level = Level(0, 0, 4);
 
+    /// 0.0.4, the release that records in an alter the version of the Collection it was made from
+    /// ([`Change::Alter`]). A Node of an earlier release would pass over it and apply the alter
+    /// the others refuse.
+    pub const ALTER_READ: Level = Level(0, 0, 4);
+
     /// The level of `release`, a version as `thoth-server`'s ([`RELEASE`]); `None` for one that
     /// is not `major.minor.patch` with an optional `-` or `+` suffix, which is then below every
     /// level, as a release not recorded is.
@@ -283,9 +288,14 @@ pub enum Change {
         collection: Collection,
         max_collections: u32,
     },
-    /// An active Collection's declared fields and the names dropped from it.
+    /// An active Collection's declared fields and the names dropped from it, in place of those it
+    /// has. `read` is the version of the Collection they were made from: refused if it changed
+    /// since, as the change made meanwhile would be undone (thoth-ng-5eyq.105). Not set below
+    /// [`Level::ALTER_READ`], nor by a release before it, and then not checked.
     Alter {
         id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read: Option<u64>,
         fields: BTreeMap<String, FieldDecl>,
         dropped_fields: BTreeSet<String>,
     },
@@ -1298,10 +1308,14 @@ impl Catalog {
             }
             Change::Alter {
                 id,
+                read,
                 fields,
                 dropped_fields,
             } => {
                 let c = self.find(id, CollectionState::Active)?;
+                if let Some(read) = read.filter(|read| *read != c.version) {
+                    return Err(changed_since(id, c.version, read));
+                }
                 let mut altered = c.clone();
                 (altered.fields, altered.dropped_fields) = (fields, dropped_fields);
                 altered.assign_field_ids()?;
@@ -1992,9 +2006,7 @@ impl Catalog {
                 let held = c.version;
                 let s = shard_of(c, shard)?;
                 if held != read {
-                    return Err(format!(
-                        "Collection {id} changed at version {held}, after the call read it at {read}: call again"
-                    ));
+                    return Err(changed_since(id, held, read));
                 }
                 if shard_incarnation <= s.shard_incarnation {
                     return Err(format!(
@@ -2686,6 +2698,13 @@ pub fn shard_ranges(n: u32) -> Vec<ShardRange> {
             started_from: None,
         })
         .collect()
+}
+
+/// Why a change made from Collection `id` at version `read` is refused once it holds `held`.
+fn changed_since(id: Uuid, held: u64, read: u64) -> String {
+    format!(
+        "Collection {id} changed at version {held}, after the call read it at {read}: call again"
+    )
 }
 
 /// Shard `shard` of the replicated Collection `c`, for a change to it; refused otherwise.
@@ -4054,6 +4073,7 @@ mod tests {
     fn alter(id: Uuid, fields: &[&str], dropped: &[&str]) -> Change {
         Change::Alter {
             id,
+            read: None,
             fields: declared(fields),
             dropped_fields: dropped.iter().map(|n| n.to_string()).collect(),
         }
@@ -4104,6 +4124,44 @@ mod tests {
         );
     }
 
+    /// thoth-ng-5eyq.105: an alter replaces every field, so one made from an earlier version of the
+    /// Collection would undo the change made since; one that names no version, as those of an
+    /// earlier release in the log, is applied as they applied it.
+    #[test]
+    fn an_alter_made_from_an_earlier_version_of_its_collection_is_refused() {
+        let mut c = collection("a");
+        let id = c.id;
+        (c.fields, c.dropped_fields) = (declared(&["title"]), BTreeSet::new());
+        c.field_ids = Some(BTreeMap::new());
+        let mut catalog = Catalog::default();
+        let created = catalog.apply(creating(c)).unwrap();
+        let from = |version, fields: &[&str]| match alter(id, fields, &[]) {
+            Change::Alter {
+                fields,
+                dropped_fields,
+                ..
+            } => Change::Alter {
+                id,
+                read: Some(version),
+                fields,
+                dropped_fields,
+            },
+            change => change,
+        };
+        // Another Collection's change leaves the version as the alter read it.
+        catalog.apply(creating(collection("b"))).unwrap();
+        let altered = catalog.apply(from(created, &["title", "body"])).unwrap();
+        let held = catalog.clone();
+        let refused = catalog
+            .apply(from(created, &["title", "kind"]))
+            .unwrap_err();
+        assert!(refused.contains("call again"), "{refused}");
+        assert_eq!(catalog, held);
+        (catalog.apply(from(altered, &["title", "body", "kind"]))).unwrap();
+        catalog.apply(alter(id, &["title"], &[])).unwrap();
+        assert_eq!(catalog.collections[0].fields, declared(&["title"]));
+    }
+
     #[test]
     fn a_definition_is_active_once_every_node_holding_a_replica_reports_it_in_its_predecessor_s_place(
     ) {
@@ -4151,6 +4209,7 @@ mod tests {
         ]);
         let altering = Change::Alter {
             id,
+            read: None,
             fields,
             dropped_fields: BTreeSet::new(),
         };
@@ -4199,6 +4258,7 @@ mod tests {
         ]);
         let dropping_filter = Change::Alter {
             id,
+            read: None,
             fields,
             dropped_fields: BTreeSet::new(),
         };
@@ -4295,6 +4355,7 @@ mod tests {
         // A Codebook leaves with its field.
         let dropping = Change::Alter {
             id,
+            read: None,
             fields: BTreeMap::from([("title".to_string(), text)]),
             dropped_fields: BTreeSet::from(["embedding".to_string()]),
         };
@@ -4842,6 +4903,7 @@ mod tests {
         let dropped_fields = BTreeSet::new();
         (catalog.apply(Change::Alter {
             id,
+            read: None,
             fields,
             dropped_fields,
         }))
@@ -7337,6 +7399,7 @@ mod tests {
         let dropped_fields = BTreeSet::from(["title".to_string()]);
         let alter = |id| Change::Alter {
             id,
+            read: None,
             fields: fields.clone(),
             dropped_fields: dropped_fields.clone(),
         };

@@ -2293,14 +2293,6 @@ impl Coordinator {
         }
     }
 
-    /// Commits a change a request makes to Collection `id` under `changes`, by `until`
-    /// ([`Coordinator::commit_by`]); returns the Collection as applied, with the field ids the
-    /// change assigned.
-    fn applied(&self, id: Uuid, change: Change, until: Instant) -> Result<Collection, ApiError> {
-        self.commit_by(change, until).map_err(catalog_error)?;
-        self.applied_collection(id)
-    }
-
     /// Collection `id` as this Node's Catalog holds it.
     fn applied_collection(&self, id: Uuid) -> Result<Collection, ApiError> {
         let catalog = self.catalog.snapshot();
