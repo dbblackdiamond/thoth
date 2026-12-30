@@ -25,7 +25,7 @@ use crate::config::ServerConfig;
 use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
 use crate::shard_ops::Clauses;
-use crate::transport::{Handler, Transport};
+use crate::transport::{call_paced, Handler, Transport};
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{
     LinearizableReadError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
@@ -835,7 +835,8 @@ impl ToReplica {
             message,
             shard_incarnation: self.shard_incarnation,
         };
-        let answer = tokio::time::timeout(ttl, self.transport.call(&address, cbor(&call))).await;
+        let answer = call_paced(&*self.transport, &address, cbor(&call));
+        let answer = tokio::time::timeout(ttl, answer).await;
         let late = |_| unreachable(&format!("no answer from `{address}` within {ttl:?}"));
         let answer = answer.map_err(late)?;
         let answer = answer.map_err(|e| unreachable(&e))?;

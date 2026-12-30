@@ -781,26 +781,7 @@ fn hash_file(fs: &dyn Fs, path: &Path) -> Result<(u64, [u8; 32]), FsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{Answer, CallError, Transport};
-    use std::future::Future;
-    use std::pin::Pin;
-
-    /// A source gone: a call to it fails at once, and it does not come back.
-    struct Gone;
-
-    impl Transport for Gone {
-        fn call(&self, to: &str, _: Vec<u8>) -> Answer {
-            Box::pin(std::future::ready(Err(CallError::Unreachable(to.into()))))
-        }
-
-        fn call_fresh(&self, to: &str, request: Vec<u8>, _: Duration) -> Answer {
-            self.call(to, request)
-        }
-
-        fn while_gone(&self, _: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-            Box::pin(tokio::time::sleep(Duration::from_secs(2)))
-        }
-    }
+    use crate::transport::Gone;
 
     /// thoth-ng-5eyq.107: a part of a Move's copy is asked of a source gone for as long as when each
     /// call to it waited for a connection, as the copy begun again loses all it had. It fails with

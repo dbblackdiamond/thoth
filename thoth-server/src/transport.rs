@@ -35,6 +35,22 @@ pub trait Transport: Send + Sync {
     }
 }
 
+/// [`Transport::call`] for a sender that sends again soon after each failure, as openraft does: one
+/// to a Node gone fails no sooner than when it waited for a connection to it
+/// ([`Transport::while_gone`]), or once the Node is back, so that it is not sent more often than
+/// that. Its caller's own deadline ends both.
+pub(crate) async fn call_paced(
+    transport: &dyn Transport,
+    to: &str,
+    request: Vec<u8>,
+) -> Result<Vec<u8>, CallError> {
+    let answer = transport.call(to, request).await;
+    if answer.is_err() {
+        transport.while_gone(to).await;
+    }
+    answer
+}
+
 /// Why a call has no answer.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CallError {
@@ -294,6 +310,26 @@ impl Transport for InMemory {
 
     fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> Answer {
         self.call_within(to, request, Some(wait))
+    }
+}
+
+/// Tests only: every Node gone, as the transport over HTTP/2 finds one: a call fails at once, and
+/// none is back within the 2 s a connection may take.
+#[cfg(test)]
+pub(crate) struct Gone;
+
+#[cfg(test)]
+impl Transport for Gone {
+    fn call(&self, to: &str, _: Vec<u8>) -> Answer {
+        Box::pin(std::future::ready(Err(CallError::Unreachable(to.into()))))
+    }
+
+    fn call_fresh(&self, to: &str, request: Vec<u8>, _: Duration) -> Answer {
+        self.call(to, request)
+    }
+
+    fn while_gone(&self, _: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(tokio::time::sleep(Duration::from_secs(2)))
     }
 }
 

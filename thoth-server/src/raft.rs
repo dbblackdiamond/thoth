@@ -949,7 +949,8 @@ impl ToNode {
     ) -> Result<T, Unreachable<Types>> {
         let unreachable = |e: &dyn Display| Unreachable::from_string(e);
         let ttl = option.soft_ttl();
-        let answer = tokio::time::timeout(ttl, self.transport.call(&self.to, cbor(message))).await;
+        let answer = transport::call_paced(&*self.transport, &self.to, cbor(message));
+        let answer = tokio::time::timeout(ttl, answer).await;
         let late = |_| unreachable(&format!("no answer from `{}` within {ttl:?}", self.to));
         let answer = answer.map_err(late)?;
         let answer = answer.map_err(|e: transport::CallError| unreachable(&e))?;
@@ -2027,6 +2028,25 @@ async fn serve(
 mod tests {
     use super::*;
     use openraft::type_config::alias::{EntryPayloadOf, InstantOf};
+
+    /// thoth-ng-5eyq.107: a Raft message to a Node gone, each call to which fails at once, fails when
+    /// it did as the call waited for a connection: at its own deadline, or after 2 s where that is
+    /// sooner. So openraft, which sends the next 200 ms after, sends no more of them.
+    #[tokio::test(start_paused = true)]
+    async fn a_raft_message_to_a_node_gone_fails_no_sooner_than_when_it_waited_for_it() {
+        let node = ToNode {
+            transport: Arc::new(transport::Gone),
+            to: "gone".into(),
+            id: 2,
+        };
+        for ms in [500, 1_500, 20_000] {
+            let option = RPCOption::new(Duration::from_millis(ms));
+            let asked = tokio::time::Instant::now();
+            assert!(node.call::<()>(&Message::Down, &option).await.is_err());
+            let waited = option.soft_ttl().min(Duration::from_secs(2));
+            assert_eq!(asked.elapsed(), waited, "{ms}");
+        }
+    }
 
     #[test]
     fn a_snapshot_that_takes_the_catalog_back_takes_the_reconciled_version_back() {
