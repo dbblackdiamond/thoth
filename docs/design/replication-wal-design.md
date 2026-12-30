@@ -1,7 +1,7 @@
 # Thoth replication with a separate write-ahead log and independent search capacity
 
 **Architecture assessment · 16 December 2026**  
-**Scope** — `main` at `e38ca4ee` and `feat/ha` at `4dedd363`  
+**Scope** — `main` at `0f5bb37e` and `feat/ha` at `22d1b3d6`  
 **Status** — Prototype built through stage 3 on `feat/new-ha-prototype` (16 to 22 December 2026). All five conditions of section 12 held (`replication-wal-decision.md`). **Adopted** (owner, 2026-12-22): this design replaces the In-sync design, and release is built on the prototype. ADR-0019 records the decision.  
 **Vocabulary** — `GLOSSARY.md` holds the terms the implementation uses, and sections 2 to 12 use them. The summary and section 1 keep this document's plain words, which map to them: a copy is a Replica, a voter a Data Replica, a learner a Search-only Replica, a Shard's leader its Primary Replica, its Raft group its Replication group, the WAL the Replication WAL, a snapshot a Shard snapshot, and a generation of installed state a Replica generation. Code, tests, messages and later documents use the glossary's terms.
 
@@ -33,7 +33,7 @@ This arrangement saves a second physical log. It also makes distributed replicat
 
 ### What the Stage 2 record shows
 
-The history of `feat/ha` through `4dedd363` and the findings in `spec/replication/README.md` illustrate five classes of problems. The numbered examples are `thoth-ng-6xc9` beads.
+The history of `feat/ha` through `22d1b3d6` and the findings in `spec/replication/README.md` illustrate five classes of problems. The numbered examples are `thoth-ng-6xc9` beads.
 
 | Bug class | Examples | Under this proposal |
 |---|---|---|
@@ -655,13 +655,13 @@ Compare the prototype with a Collection without Replication groups on `main`, on
 
 ## References
 
-- Thoth's [architecture on main](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/docs/design/architecture.md) and [Stage 2 clustering design](https://github.com/dbblackdiamond/thoth/blob/4dedd363/docs/design/clustering-design.md), especially sections 2, 8 and 9.
-- [ADR-0017 on the In-sync set](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/docs/adr/0017-replication-by-an-in-sync-set-in-the-catalog.md) and [ADR-0018 on independent Segment construction](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/docs/adr/0018-each-replica-builds-its-own-segments.md).
-- [Engine writer on main](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/thoth-engine/src/log/writer.rs#L303), [Stage 2 writer](https://github.com/dbblackdiamond/thoth/blob/4dedd363/thoth-engine/src/log/writer.rs#L562), [Stage 2 replication coordinator](https://github.com/dbblackdiamond/thoth/blob/4dedd363/thoth-server/src/coordinator/replicas.rs#L537) and [Catalog Raft storage](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/thoth-server/src/raft.rs#L194).
+- Thoth's [architecture on main](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/docs/design/architecture.md) and [Stage 2 clustering design](https://github.com/dbblackdiamond/thoth/blob/22d1b3d6/docs/design/clustering-design.md), especially sections 2, 8 and 9.
+- [ADR-0017 on the In-sync set](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/docs/adr/0017-replication-by-an-in-sync-set-in-the-catalog.md) and [ADR-0018 on independent Segment construction](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/docs/adr/0018-each-replica-builds-its-own-segments.md).
+- [Engine writer on main](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/thoth-engine/src/log/writer.rs#L303), [Stage 2 writer](https://github.com/dbblackdiamond/thoth/blob/22d1b3d6/thoth-engine/src/log/writer.rs#L562), [Stage 2 replication coordinator](https://github.com/dbblackdiamond/thoth/blob/22d1b3d6/thoth-server/src/coordinator/replicas.rs#L537) and [Catalog Raft storage](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/thoth-server/src/raft.rs#L194).
 - Diego Ongaro and John Ousterhout, [In Search of an Understandable Consensus Algorithm](https://raft.github.io/raft.pdf), especially sections 7 and 8 on log compaction and client interaction.
 - Leslie Lamport, Dahlia Malkhi and Lidong Zhou, [Vertical Paxos and Primary-Backup Replication](https://lamport.azurewebsites.net/pubs/vertical-paxos.pdf), especially sections 3 and 4.3.
-- [ShardHost initialization](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/thoth-server/src/host.rs#L89), [fetch and reranking by DocKey](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/thoth-server/src/shard_ops.rs#L198) and [distributed search rounds](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/thoth-server/src/coordinator/search.rs#L600).
+- [ShardHost initialization](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/thoth-server/src/host.rs#L89), [fetch and reranking by DocKey](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/thoth-server/src/shard_ops.rs#L198) and [distributed search rounds](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/thoth-server/src/coordinator/search.rs#L600).
 - [Vespa Serving Scaling Guide](https://docs.vespa.ai/en/performance/sizing-search.html) on the cost of stored and searchable copies.
-- [Stage 2 replication model and findings](https://github.com/dbblackdiamond/thoth/blob/4dedd363/spec/replication/README.md), [simulation timing constants](https://github.com/dbblackdiamond/thoth/blob/4dedd363/thoth-server/tests/simulation_replicas.rs#L116) and [search result checks](https://github.com/dbblackdiamond/thoth/blob/4dedd363/thoth-server/tests/simulation_replicas.rs#L1095).
-- Engine sources on `main` for [Op id retention](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/thoth-engine/src/log/ops.rs#L87), [Batch metadata compaction](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/thoth-engine/src/log/compaction.rs#L1153) and [consistent Shard export](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee/thoth-engine/src/log/shard_copy.rs#L125).
+- [Stage 2 replication model and findings](https://github.com/dbblackdiamond/thoth/blob/22d1b3d6/spec/replication/README.md), [simulation timing constants](https://github.com/dbblackdiamond/thoth/blob/22d1b3d6/thoth-server/tests/simulation_replicas.rs#L116) and [search result checks](https://github.com/dbblackdiamond/thoth/blob/22d1b3d6/thoth-server/tests/simulation_replicas.rs#L1095).
+- Engine sources on `main` for [Op id retention](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/thoth-engine/src/log/ops.rs#L87), [Batch metadata compaction](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/thoth-engine/src/log/compaction.rs#L1153) and [consistent Shard export](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e/thoth-engine/src/log/shard_copy.rs#L125).
 - OpenRaft 0.10.2 source in the pinned dependency, especially `src/docs/protocol/read.md` for read barriers, `src/storage/v2/raft_state_machine.rs` for applied state and snapshot installation, and `src/storage/helper.rs` for startup recovery.

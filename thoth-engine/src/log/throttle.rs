@@ -25,12 +25,12 @@ const FLOOR_PERCENT: u32 = 20;
 /// Once the lag is below the resume the cap rises this many times a window until no Batch waits
 /// for it: below the resume the frontier tracks the admitted rate, so a cap tied to the derive
 /// rate then never reached capacity, and switching off from it released a ~10x burst (q6s,
-/// a4f2bca)...
+/// 33cb0c0)...
 const RAMP: f64 = 1.25;
 /// ...to at most this many times the capacity estimate, which below the resume rises to the
 /// derive rate it keeps up with: a ramp still finds capacity, a window at a time, but a cap
 /// no longer runs to 7x an estimate from the last backlog, which a step-down then takes
-/// 60 windows to undo (2nk, 4 Shards at 40aaab1).
+/// 60 windows to undo (2nk, 4 Shards at 98275fb).
 const CEILING: f64 = 2.0;
 /// A stage's check window, and how far back the derive rate is measured.
 const WINDOW_MS: u64 = 10_000;
@@ -384,7 +384,7 @@ impl Throttle {
             } else if !s.rising && window {
                 // Backlog not shrinking: the derive rate dropped, or was overestimated. Only
                 // above the target: under it the bursty derive output alone leaves windows
-                // without progress, and stepping on them cost a quarter of ingest (q6s, 21c1d40).
+                // without progress, and stepping on them cost a quarter of ingest (q6s, 6269e9c).
                 if lag > self.target_ms && engine_backlog >= s.stage.1 {
                     s.percent = (s.percent - STEP_PERCENT).max(FLOOR_PERCENT);
                 }
@@ -397,7 +397,7 @@ impl Throttle {
             // No capacity measured yet: nothing to limit to. Engages on the age, or as soon as
             // the backlog would take the derive rate just measured longer than the target to
             // clear: at start-up the age reaches the target only after ingest has run at full
-            // speed for that long, a backlog of ~(ingest / derive) times the target (q6s, 5daff39).
+            // speed for that long, a backlog of ~(ingest / derive) times the target (q6s, 4eafce2).
             on = true;
             s.rising = false;
             s.percent = START_PERCENT;

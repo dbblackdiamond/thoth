@@ -231,7 +231,7 @@ fn index_builds(reserved: impl Fn(u64) -> u64) -> Report {
 
 #[test]
 fn reservations_more_often_concurrent_pass_and_one_never_released_fails() {
-    // 7hk (b0ed2af): one build held through a stall, then two at once more of the time. The
+    // 7hk (654ce5f): one build held through a stall, then two at once more of the time. The
     // peaks rise 500 -> 1000, at the budget, but every reservation is released.
     let r = index_builds(|t| match t < 20 {
         true => 500,
@@ -248,7 +248,7 @@ fn reservations_more_often_concurrent_pass_and_one_never_released_fails() {
 
 #[test]
 fn builds_holding_every_share_mid_run_pass_and_a_rising_floor_fails() {
-    // t2rk (4 Shards, 7c4a8dd): idle at times early, both shares held through the middle,
+    // t2rk (4 Shards, 1c26ef7): idle at times early, both shares held through the middle,
     // released by the end. The windows' floors rise 0 -> 1000 (517 bytes by their slope alone).
     let r = index_builds(|t| match t {
         0..=11 => [0, 500][t as usize % 2],

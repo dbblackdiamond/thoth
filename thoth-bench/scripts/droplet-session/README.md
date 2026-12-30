@@ -10,7 +10,7 @@ can sleep.
 | File | Host | What it does |
 |---|---|---|
 | `common.sh` | Server | Sourced: paths and `systemctl`/`journalctl` for root, or for the user's systemd without root. |
-| `server-setup.sh` | Server | Builds `thoth-server` at the checkout's HEAD (`new`) and at 05b6c88 (`base`, session 2's binary), installs both, the engine configs, keys and the `thoth-server` unit, and opens 8080 to the VPC. Rerunnable; `SKIP_BUILD=1` redoes only the configs and the unit. |
+| `server-setup.sh` | Server | Builds `thoth-server` at the checkout's HEAD (`new`) and at a15fbe2 (`base`, session 2's binary), installs both, the engine configs, keys and the `thoth-server` unit, and opens 8080 to the VPC. Rerunnable; `SKIP_BUILD=1` redoes only the configs and the unit. |
 | `restart.sh` | Server | Restarts the Server with a binary, a config, a data dir (wiped or kept), page cache dropped or kept, and unit properties and env vars, one argument each. Fails if the cgroup did not apply a `CPUQuota` or `MemoryMax` given. Also `restart.sh stop`, `key`, `identity`. |
 | `samplers.sh` | Server | `start`/`stop` the per-step samplers (`proc.log` every 1 s, `metrics.log` every 5 s, `server-warn.log` at the end); `perf <s>` profiles the Server. |
 | `ingest.sh` | client | One `thoth-bench --workload api` run: ingest, time until searchable, recall@10 (per nprobe with `recall_nprobes`), optionally the search mix. Writes its `bench.yaml`. |

@@ -578,7 +578,7 @@ Delete `$SRV/data` to start the next Server empty. Keep `$SET` and its truth fil
 
 ## 10. Reference run: plexsrv and everest, 1M and 4M (2026-11-23)
 
-The procedure above on the project's hosts, at `a0e2535` (main), engine defaults (`engine: {}`).
+The procedure above on the project's hosts, at `3caf555` (main), engine defaults (`engine: {}`).
 The Server alone on plexsrv (12 cores, 31 GB), `api_bind` on the LAN, `admin_bind` on loopback;
 the bench on everest (wired GbE). One Server took both runs, `bench` dropped in between.
 
@@ -740,7 +740,7 @@ from the Server, and the latency includes that contention.
 
 **Reference sweep: plexsrv and everest, ~10M documents (2026-11-24).**
 - **Setup:**
-  - The Server ran alone on plexsrv (12 cores) at `b33a02b` (main), with engine defaults.
+  - The Server ran alone on plexsrv (12 cores) at `af7331e` (main), with engine defaults.
   - `bench` was filled by the api workload with every passage of the nested corpus:
     `docs: 9966682`, `ingest.closed.docs: 9466682`.
   - search-load ran on everest, with a `cargo test` loop running beside it.

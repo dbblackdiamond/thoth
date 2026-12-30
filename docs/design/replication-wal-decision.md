@@ -7,7 +7,7 @@ The third and last of the decisions in `replication-wal-design.md`, section 12 (
 
 Checkpoint 1 (`replication-wal-checkpoint-1.md`) judged the core, and checkpoint 2 (`replication-wal-checkpoint-2.md`) the cluster. This report judges the whole against the epic's five conditions. The owner decides from it whether to switch.
 
-Branch `feat/new-ha-prototype` at `c2bd6e3c`, 178 commits from `main`.
+Branch `feat/new-ha-prototype` at `35ab1919`, 178 commits from `main`.
 
 ## The answer, in short
 
@@ -37,7 +37,7 @@ The seed numbers are the simulations' own: cluster seeds count from 1 (`THOTH_CL
   - **Seeds:**
     - 10,000 twice in .23;
     - 2,000 in each of .4 (twice), .5, .7, .8, .18 and .9;
-    - 10,000 over the whole core at `395f7ded`, with one failure, seed 6646, which was liveness bug .32 and is fixed;
+    - 10,000 over the whole core at `29151cc9`, with one failure, seed 6646, which was liveness bug .32 and is fixed;
     - 2,000 after the fix (seeds 5,000 to 6,999);
     - 2,000 in .11 and .12, and 500 in .42.
 
@@ -138,8 +138,8 @@ Every child bug of the epic, by its `bug-class` label. Stage 2's bugs (the In-sy
 | .51 Cluster seed 52 timed out under load | liveness | .12's sweep | machine load; 3 of 3 alone on a quiet machine | closed |
 | .52 A planned stop stopped its Replicas one after another | liveness | .13, .14 | this epic's code (.18) | closed |
 | .54 A Primary Replica with a Search-only Replica busy-looped at idle | new | .15 | this epic's code (.10), on openraft's metrics channel | closed |
-| .55 A hung Primary Replica's Node holds writes and gets 14 to 21 s | liveness | .15 on plexsrv | this epic's code: routing keeps forwarding to it | closed (c3f050d5); re-measured 7.2 s |
-| .56 With a Shard's majority lost, searches hold a slot for 27 s, then all are refused 429 | liveness | .15 on plexsrv | this epic's code (.12): admission | closed (9517f8c8); re-measured 503 at 12 s, no 429 |
+| .55 A hung Primary Replica's Node holds writes and gets 14 to 21 s | liveness | .15 on plexsrv | this epic's code: routing keeps forwarding to it | closed (f0b0ccd4); re-measured 7.2 s |
+| .56 With a Shard's majority lost, searches hold a slot for 27 s, then all are refused 429 | liveness | .15 on plexsrv | this epic's code (.12): admission | closed (5ebb6918); re-measured 503 at 12 s, no 429 |
 | .57 Under load a planned stop didn't close within 20 s (seeds 73 and 12) | liveness | .14's sweeps | not reproduced alone, 3 of 3 each | open, P3 |
 | .58 `allow_partial` answered 503 at once when every Shard's Replicas refused | liveness | .14's review | this epic's code (.12) | closed |
 
@@ -156,7 +156,7 @@ Every child bug of the epic, by its `bug-class` label. Stage 2's bugs (the In-sy
 
 ## The measures
 
-From `docs/performance/replication-measures.md`, measured on plexsrv on 2026-12-22 at `e1ff8dc1`:
+From `docs/performance/replication-measures.md`, measured on plexsrv on 2026-12-22 at `c6bf82f2`:
 - **Hardware:** i7-8086K with 6 cores and 12 threads, 31 GB, NVMe with ext4.
 - **(a):** one Node holding a Collection of one copy.
 - **(b):** 4 Nodes on the same host: 3 Data Replicas and 1 Search-only Replica per Shard.

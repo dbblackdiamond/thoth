@@ -7,6 +7,9 @@ the main commit it was built from, a release also with its version (`0.0.3` is `
 holds both `linux/amd64` and `linux/arm64`. Of the older tags, `1dd45be` is amd64 only and
 `635b173` arm64 only.
 
+The tags of the images up to v0.0.3 are the commits' hashes from before the repo's history was
+rewritten on 2026-12-29, so they name no commit now: the release tags `v0.0.1` to `v0.0.3` do.
+
 **Upgrading from v0.0.1 is one way.** v0.0.2, and so `latest`, converts a v0.0.1 data directory
 at its first start: its `catalog-*` files give way to `raft-log` and `raft-snapshot`. v0.0.1
 started on the converted directory turns healthy but finds no Collection (a search answers 404

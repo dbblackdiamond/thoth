@@ -9,7 +9,7 @@ value. At five searches/s, vector and hybrid p99 stayed below 90 ms at `top_k=40
 
 | Setting | Value |
 | --- | --- |
-| Release | `v0.0.1` (`24c7c2f`) |
+| Release | `v0.0.1` (`a6b133c`) |
 | Server | DigitalOcean, 16 vCPUs on an Intel Xeon Platinum 8358, 64 GB RAM, 232 GiB root filesystem |
 | Load generator | Separate 4-vCPU DigitalOcean droplet over a private network |
 | Server profile | `config/thoth-server-16g.yaml` from the release, 16 GiB engine budget, four indexing cores, 12 searching cores |

@@ -541,7 +541,7 @@ of 3 Shards, one per Node, held 300 documents:
 ## Tested (2026-12-04): a cluster on kind
 
 kind v0.30 (local, one arm64 node, kindnet, which enforces NetworkPolicy), the `cluster/` overlay
-under a test overlay with `small/`'s sizes and an image built from `feat/clustering` (`a9117f5b`):
+under a test overlay with `small/`'s sizes and an image built from `feat/clustering` (`81162fa3`):
 
 - **Forming.** The three pods were ready 9 to 17 seconds after the apply, each listing the same
   three Nodes, all voters, at their stable names. A Collection of 3 Shards was placed one per

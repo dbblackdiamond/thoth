@@ -10,7 +10,7 @@ The second of the three decisions in `replication-wal-design.md`, section 12 (be
 
 The question is whether the cluster layer, where the In-sync design (`feat/ha`) found most of its bugs, holds up well enough to start stage 3: Search-only Replicas (.10), the freshness rule (.11) and the policies at quorum loss (.12).
 
-Branch `feat/new-ha-prototype` at `ae7e9f4b`, 118 commits from `main`.
+Branch `feat/new-ha-prototype` at `bebdc7d6`, 118 commits from `main`.
 
 ## Seeds and bugs
 

@@ -48,12 +48,12 @@ On Linux (ext4 on NVMe) under heavy disk load, we have seen no stall over 1 s. F
 
 ## Where we see it
 
-We hit this in [Thoth](https://github.com/dbblackdiamond/thoth), a search and document database. Its storage engine keeps each shard's primary-key index, operation-id table (used to answer retried writes) and visibility state in fjall keyspaces ([`thoth-engine/src/log/engine.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/engine.rs#L545-L553)). Each shard has a single writer thread. For every batch it:
+We hit this in [Thoth](https://github.com/dbblackdiamond/thoth), a search and document database. Its storage engine keeps each shard's primary-key index, operation-id table (used to answer retried writes) and visibility state in fjall keyspaces ([`thoth-engine/src/log/engine.rs`](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e08be368e60ccd8698a658d0bc1ad9807/thoth-engine/src/log/engine.rs#L545-L553)). Each shard has a single writer thread. For every batch it:
 
-- looks the batch's operation ids up ([`ops.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/ops.rs#L87-L101));
+- looks the batch's operation ids up ([`ops.rs`](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e08be368e60ccd8698a658d0bc1ad9807/thoth-engine/src/log/ops.rs#L87-L101));
 - reads and writes those keyspaces;
-- after the batch, rotates the largest memtables to keep them within a memory budget and counts the sealed ones ([`engine.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/engine.rs#L612-L629)), and waits while too many are sealed ([`engine.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/engine.rs#L583-L605));
-- rotates its memtables once the shard has been quiet for a while ([`writer.rs`](https://github.com/dbblackdiamond/thoth/blob/e38ca4ee9141b340c4f9d99fd1ccfdec915c40b9/thoth-engine/src/log/writer.rs#L606-L613)).
+- after the batch, rotates the largest memtables to keep them within a memory budget and counts the sealed ones ([`engine.rs`](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e08be368e60ccd8698a658d0bc1ad9807/thoth-engine/src/log/engine.rs#L612-L629)), and waits while too many are sealed ([`engine.rs`](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e08be368e60ccd8698a658d0bc1ad9807/thoth-engine/src/log/engine.rs#L583-L605));
+- rotates its memtables once the shard has been quiet for a while ([`writer.rs`](https://github.com/dbblackdiamond/thoth/blob/0f5bb37e08be368e60ccd8698a658d0bc1ad9807/thoth-engine/src/log/writer.rs#L606-L613)).
 
 While one of those keyspaces installs a version, the writer waits on its version lock, so the shard accepts no writes until the install's syncs finish. In a replicated build we are working on, the same writer applies writes the replicas have already agreed on. A 9-13 s stall there held a replica back long enough that a planned hand-over of the primary role to it failed. We have removed the waits on our own locks around these calls; the version lock is the one left.
 

@@ -51,7 +51,7 @@ pub struct Load {
 }
 
 impl Load {
-    /// The 10M soak at f05f5ce (v9h, plexsrv, linux/thoth-10m-v9h): 11,369 reads/s and
+    /// The 10M soak at 0190c93 (v9h, plexsrv, linux/thoth-10m-v9h): 11,369 reads/s and
     /// 122 MB/s written (iostat means over the 172 5-s intervals at util > 90%); 32.2M gets
     /// over the 934 s of ingest (ADR-0011's ~34k/s; 23.5k/s counting only gets during ingest,
     /// ~40k/s early, ~8k/s late); 1.75 cores of `cpu_derived_cores` (Segment builds and

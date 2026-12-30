@@ -211,7 +211,7 @@ search work across Nodes at 4M. [Four-Node benchmark](performance.md#a-cluster-o
 
 ## Benchmark setup and coverage
 
-The December 14, 2026 sizing runs used build `cffc70b`, Xeon Gold 6548N
+The December 14, 2026 sizing runs used build `760e4b3`, Xeon Gold 6548N
 Servers with local SSD, Ubuntu 24.04, and separate 4-vCPU clients on a
 private network. Each Collection used one Shard and a 16 GiB engine budget.
 The 8-vCPU Server capped indexing at two cores and search at six. The

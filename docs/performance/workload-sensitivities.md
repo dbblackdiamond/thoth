@@ -46,7 +46,7 @@ Three kinds of run feed this document:
   ingest, 4 get and 2 search threads), generated or Cohere documents of ~1 KB payload plus one
   1024-dim vector, a quarter of Batches rewritten and some deleted. The soak's ingest rate is
   therefore the rate under mixed load, not ingest alone.
-- **Droplet session 3** (`docs/performance/performance.md`, 2026-11-29, commit `b2f3a62`): the API runs
+- **Droplet session 3** (`docs/performance/performance.md`, 2026-11-29, commit `3640288`): the API runs
   again, the Server alone on a 16 vCPU droplet and the bench on a second droplet, at 1M, 4M and
   9.97M documents, `config/thoth-server-16g.yaml` unless stated. Ingest and search ran
   separately except in block H. Cited as "session 3" with the block's letter.
@@ -139,7 +139,7 @@ below).
   NVMe was 15-18% utilised (72 MB/s written), never over 90%. Index-build threads were running
   (state R) in 86% of samples and blocked on I/O (state D) in ~0%. Derived work used 4.1 of the 8
   indexing cores allowed, and 3 to 6 cores were idle.
-- **M, everest vs plexsrv, 10M soak at `7a3a4fd`, 2026-11-06 (`bd memories host-everest`):**
+- **M, everest vs plexsrv, 10M soak at `eef619d`, 2026-11-06 (`bd memories host-everest`):**
   5,011 docs/s on everest against 10,026 on plexsrv, with the same ~9.5 cores busy on both.
   Commit p99 was 13.5 s against 3.8 s. Both hosts have NVMe drives of the same class, and
   everest is a laptop CPU that throttles under heat, so the halving points at per-core speed.
@@ -294,7 +294,7 @@ applies. In addition:
   saturated at 358 and 270 searches/s (1 and 4 Shards), vector at 464 and 402; bm25 on 1 Shard
   still kept up at 800/s. Vector saturated with only 10 to 13 of the 16 cores busy (hybrid 13 to 14), so
   `max_searching_cores` (12) may bind before the CPU (not tested). An A/B on that host put
-  `b2f3a62` 12-15% below `05b6c88` in 4-Shard CPU per search, from sharing work across a
+  `3640288` 12-15% below `a15fbe2` in 4-Shard CPU per search, from sharing work across a
   search's Shards (thoth-ng-my6s, thoth-ng-w3bg); plexsrv's figures above predate both.
 - **M, Shards on one host cost search CPU (session 3):** 4 Shards cost 25-35% more CPU per
   search than 1 (25 Segments to probe against 7), which lowered hybrid saturation from 358/s
@@ -474,7 +474,7 @@ Linux with NVMe. It holds where fsync is slow.
 
 | | Ingest-heavy | Search-heavy |
 |---|---|---|
-| CPU | Fast cores before many cores: sustained ingest follows one Pack build's latency. About 5 cores for indexing, plus what searches need. | Cores: throughput ≈ cores busy ÷ CPU per search. At 10M on 16 vCPU (`b2f3a62`): ~14 / 26 / 40 ms for bm25 / vector / hybrid on 1 Shard, ~18 / 35 / 53 ms on 4. Use the 16-vCPU figures for smaller hosts too (`docs/performance/performance.md`, "CPU scaling and sizing"). CPU per search grows with the Collection, and 1 Shard per host costs less than 4. |
+| CPU | Fast cores before many cores: sustained ingest follows one Pack build's latency. About 5 cores for indexing, plus what searches need. | Cores: throughput ≈ cores busy ÷ CPU per search. At 10M on 16 vCPU (`3640288`): ~14 / 26 / 40 ms for bm25 / vector / hybrid on 1 Shard, ~18 / 35 / 53 ms on 4. Use the 16-vCPU figures for smaller hosts too (`docs/performance/performance.md`, "CPU scaling and sizing"). CPU per search grows with the Collection, and 1 Shard per host costs less than 4. |
 | RAM | The default 1.5 GiB engine budget is enough. Leave the rest to the OS. | Enough for the data, or at least for what search reads: text index, IVF lists, and the Packs rerank reads at random. Raise `memory.ann_resident_bytes` until every list is resident (~84 B per entry). Under a memory limit, keep the block cache small (64 MiB in the pod config). |
 | Drive | Local NVMe for low fdatasync latency. Size it for capacity: ~3 KB per document on the API set, ~6.5 KB on the soak's. | Local NVMe matters once the data outgrows RAM (random 4-64 KiB reads). |
 | Network | At burst rates the API carries ~3.1 KB per document. GbE likely capped plexsrv at ~36k docs/s; over a faster network the droplets reached 70k. | Small requests and answers; LAN latency adds per request. |

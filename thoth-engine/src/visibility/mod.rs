@@ -163,7 +163,7 @@ const CUT_KILL: u8 = b'c';
 /// `o | kill_seq (BE) | put_seq (BE)`: the `CUT_KILL` entries in kill order, so those no
 /// pending job needs any more (killed at or before every pending cut) go in a walk over them.
 const KILL_ORDER: u8 = b'o';
-/// c506918's `k | job_id | put_seq`, one per pending job per kill (thoth-ng-knfu): removed at
+/// 64775f5's `k | job_id | put_seq`, one per pending job per kill (thoth-ng-knfu): removed at
 /// open.
 const OLD_CUT_KILL: u8 = b'k';
 
@@ -670,7 +670,7 @@ impl VisibilityWorker {
             appended: h.shared.committed_seq(),
             job_waited: false,
         };
-        // shortcut: c506918's entries are dropped, not converted: a job pending across the
+        // shortcut: 64775f5's entries are dropped, not converted: a job pending across the
         // upgrade undercounts the Revisions killed after its cut; fine while only dev Shards
         // hold them.
         let mut batch = h.shared.engine.db.batch();

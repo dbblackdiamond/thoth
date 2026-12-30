@@ -10,7 +10,7 @@ The first of the three decisions in `replication-wal-design.md`, section 12 (bea
 
 The question is whether this core is simpler and sounder than the In-sync design (`feat/ha`), enough to build the cluster on it.
 
-Branch `feat/new-ha-prototype` at `395f7ded`, 44 commits from `main`, and `e4fd5c2a` for the one bug the whole-core run found (.32).
+Branch `feat/new-ha-prototype` at `29151cc9`, 44 commits from `main`, and `c9892404` for the one bug the whole-core run found (.32).
 
 ## Seeds and bugs
 
@@ -33,8 +33,8 @@ After every step, every Replica's records, every write's answer and every get ar
 | .4, before and after its review | 2,000 twice | 0 |
 | .5 | 2,000 | 0 |
 | .7 | 2,000 | 0 |
-| The whole core, at `395f7ded` | 10,000 | 1: seed 6646, bug .32 (4 h 44 min on 14 threads) |
-| After .32's fix, at `e4fd5c2a`: seeds 5,000 to 6,999 | 2,000 | 0 |
+| The whole core, at `29151cc9` | 10,000 | 1: seed 6646, bug .32 (4 h 44 min on 14 threads) |
+| After .32's fix, at `c9892404`: seeds 5,000 to 6,999 | 2,000 | 0 |
 
 **Bugs filed**, as child bugs of the epic:
 
@@ -44,7 +44,7 @@ After every step, every Replica's records, every write's answer and every get ar
 | speculative-data | 0 | 0 | |
 | stale-read | 0 | 1 | .31: a retry of a committed Batch refused by a later vector registration on a Primary Replica behind on the original; present since .1, fixed in .7 |
 | catch-up | 0 | 0 | |
-| liveness | 2 | 1 | .28: a Primary Replica past its leader lease refuses writes while openraft still reports it Leader (for .6). .30: a hand-over to a Data Replica just restarted or power-cut never completes (for .18). .32: a Data Replica cut off for close to an election timeout deposed a healthy Primary Replica when the link healed, because openraft's Pre-Vote was off; fixed in `e4fd5c2a` |
+| liveness | 2 | 1 | .28: a Primary Replica past its leader lease refuses writes while openraft still reports it Leader (for .6). .30: a hand-over to a Data Replica just restarted or power-cut never completes (for .18). .32: a Data Replica cut off for close to an election timeout deposed a healthy Primary Replica when the link healed, because openraft's Pre-Vote was off; fixed in `c9892404` |
 | new | 1 | 0 | .29: openraft keeps a Primary Replica removed from the Data Replicas leading (for .10) |
 
 None of the bugs loses an acknowledged write:

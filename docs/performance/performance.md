@@ -276,7 +276,7 @@ time in both runs. The saturation data used for sizing comes from the unprofiled
 
 | | Session 3 | Session 4 |
 |---|---|---|
-| Code | `b2f3a62`, November 2026 | `cffc70b`, December 2026 |
+| Code | `3640288`, November 2026 | `760e4b3`, December 2026 |
 | Dataset | 9,966,682 MS MARCO v2 passages | 40,000,000 passages from a new nested sample |
 | 1M smoke dataset | First 1M passages of the session 3 set | First 1M passages of the session 4 set |
 | Local disk | 232 GB reported for the Server disk | 480 GiB provisioned for the Server disk |
@@ -305,7 +305,7 @@ see the [40M benchmark runbook](benchmark-runbook-40m.md) and
 
 ## A cluster of 4 Nodes
 
-v0.0.2 (`8f1cae5`) was measured on four Nodes, each a DigitalOcean droplet with 4 dedicated
+v0.0.2 (`ad49474`) was measured on four Nodes, each a DigitalOcean droplet with 4 dedicated
 vCPUs, 16 GB of RAM and local SSD, and a 4-vCPU client, all on one private network (round
 trip 0.22–0.31 ms). The Collection holds the first 4M passages of the session 4 set in four
 Shards. Every Node runs 4 searches at a time (`engine.cpu.max_searching_cores: 4`) and admits

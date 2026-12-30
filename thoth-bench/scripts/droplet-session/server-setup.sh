@@ -7,7 +7,7 @@ set -euo pipefail
 SD=$(cd "$(dirname "$0")" && pwd)
 . "$SD/common.sh"
 REPO=${REPO:-$(git -C "$SD" rev-parse --show-toplevel)}
-BASE_COMMIT=${BASE_COMMIT:-05b6c88}
+BASE_COMMIT=${BASE_COMMIT:-a15fbe2}
 BASE_TREE=${BASE_TREE:-$HOME/thoth-base}
 
 # Binaries (SKIP_BUILD=1: configs and unit only)

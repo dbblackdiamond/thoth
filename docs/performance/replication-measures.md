@@ -1,6 +1,6 @@
 # The replication prototype measured against a Collection of one copy
 
-Bead `thoth-ng-5eyq.15`. Status: **measured on plexsrv on 2026-12-22, at commit `e1ff8dc1`, one
+Bead `thoth-ng-5eyq.15`. Status: **measured on plexsrv on 2026-12-22, at commit `c6bf82f2`, one
 run of each step (three kills a heartbeat in section 9).** Each table cites the results directory
 it came from, `plexsrv:~/repl-results/<dir>`. Every results directory holds the commands run
 (`cmd.txt`), the commit and `uname -a` (`meta.txt`), and the host's `lscpu`, memory and disk
@@ -53,7 +53,7 @@ One host carries all 4 Nodes of (b), so each (b) figure below includes that cont
 | | |
 |---|---|
 | Host | plexsrv: Intel i7-8086K, 6 cores / 12 threads, 31 GB RAM, WD Black SN750 500 GB NVMe (ext4 on LVM, `/dev/mapper/ubuntu--vg-ubuntu--lv`, 50 GB free), Ubuntu 22.04, `Linux plexsrv 5.15.0-187-generic #197-Ubuntu SMP x86_64`, rustc 1.99.1 (`meta/host.txt`) |
-| Commit | `e1ff8dc11822d9d054af03ad6416486f2ebf62a1` (`feat/new-ha-prototype`), working tree clean (`meta/host.txt`); built with `cargo build --release` |
+| Commit | `c6bf82f2a8c08b49af33fe46876c34b771d69166` (`feat/new-ha-prototype`), working tree clean (`meta/host.txt`); built with `cargo build --release` |
 | Run | 2026-12-22, 19:18Z to 20:49Z, each step under `flock /tmp/thoth-bench.lock`, default settings of `run.sh` (`meta.txt` of each step) |
 | Dataset | `~/bench-data/cohere-1m`: 1M × 1024-dim f32 (Cohere Wikipedia embed-multilingual-v3), text from `corpus.jsonl`, `queries.fbin` and `queries.jsonl`, `gt-ip-k10-1M.ibin` |
 | Collection | `bench`: `DOCS` documents (1,000,000 unless stated), `SHARDS` Shards (1), fields `text`, `cohort` (filter) and `embedding` (1024 dims, inner product), filled by the `api` workload in batches of `FILL_BATCH` (100) by 8 clients |
@@ -419,7 +419,7 @@ at 5 s; one run each, so differences of a few points are within noise.
 
 The readiness hints the probes carry (`thoth-ng-5eyq.26.3`), measured on the same step at 500
 Shards a Node, a 1 s heartbeat and a 1 s probe interval, 120 s windows:
-`thoth-bench/scripts/repl-measures/hints-cost.sh` runs the build before them (`d41fa47c`, binary
+`thoth-bench/scripts/repl-measures/hints-cost.sh` runs the build before them (`50cec6fd`, binary
 SHA-256 `8e0f8e77…`) and the build with them (`1579a5ea`, `e0d7c3f6…`) in turn, twice. No run
 held an election.
 
@@ -578,7 +578,7 @@ event window), `f*/an-freshness*.json`.
   Search-only Replica's log revert at each change of its metrics, and openraft sends its metrics
   at every turn of its core, changed or not, so each call woke the loop again. On a laptop, 4
   Nodes, one Shard: 149% of a core on the Primary Replica's Node (log lines filtered), 4.7 GB of
-  log in 4 minutes; 0.5% after the fix (commit c8a57afc on `feat/new-ha-prototype`). Its fix
+  log in 4 minutes; 0.5% after the fix (commit 50717005 on `feat/new-ha-prototype`). Its fix
   re-allows once each half second at most. The figures here are on a commit that holds it.
 - **thoth-ng-5eyq.55 (liveness), from f3.** With the Primary Replica's Node hung, routing kept
   forwarding writes to it: writes sent 8 to 13.5 s after the SIGSTOP were answered about 20.9 s
@@ -589,7 +589,7 @@ event window), `f*/an-freshness*.json`.
 
 ## 15. Re-measured after .55 and .56 (2026-12-24)
 
-f1, f2 and f3 again on configuration (b), on commit 9517f8c8 (`feat/new-ha-prototype` with both
+f1, f2 and f3 again on configuration (b), on commit 5ebb6918 (`feat/new-ha-prototype` with both
 fixes), the same host, dataset and runbook; results in `~/repl-results-fix` on plexsrv. Times are
 from the failure event; "max" is the longest any op sent during the failure waited.
 
