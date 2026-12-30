@@ -87,6 +87,8 @@
 mod common;
 #[path = "cluster_simulation/majority_loss.rs"]
 mod majority_loss;
+#[path = "cluster_simulation/wire.rs"]
+mod wire;
 
 use axum::http::StatusCode;
 use axum::Router;
