@@ -334,6 +334,9 @@ async fn read_chunk(
             return Err(CopyError::Unreachable(failed));
         }
         tracing::debug!(from, name, offset, error = %failed, "a chunk of a file is asked again");
+        // A call to a Node gone fails at once: waited out as long as one waits for a connection, as
+        // a copy begun again loses all it had.
+        transport.while_gone(from).await;
         tokio::time::sleep(wait).await;
         (attempt, wait) = (attempt + 1, (wait * 2).min(Duration::from_secs(1)));
     }

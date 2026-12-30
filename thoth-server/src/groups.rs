@@ -2703,10 +2703,6 @@ impl Groups {
         vector: Option<u16>,
         reached: Option<bool>,
     ) {
-        // shortcut: one not reached is asked again a probe interval later too, so with its Node
-        // powered off some searches wait 2 s on it, and one waiting for its Shard's majority does
-        // for nearly all its wait, its place in the search cap held, until thoth-ng-5eyq.107
-        // passes it over for longer than its call took to fail.
         let (now, mut avoided) = (Instant::now(), lock(&self.search_avoided));
         let mark = avoided.get_mut(&(identity, from, None));
         match (mark.filter(|(until, gone)| *gone && *until > now), reached) {

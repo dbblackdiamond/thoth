@@ -7,11 +7,15 @@
 //! makes one of its own, closed once answered. A call fails unreachable only when no connection
 //! to the Node can be made, within `CONNECT_TIMEOUT`; once one is, a status other than 200 or
 //! 401, a late answer or a failed one, as on a connection closed for a ping it did not answer,
-//! is unanswered. Every call runs on the runtime the Node's side was made on, whichever runtime
-//! its caller runs on: a connection's socket and task live on the runtime that opened it, and
-//! one driven only while its thread waits on a call, as the Codebook thread's, would leave the
-//! connection kept to that Node unserved between two of its calls, every other call on it
-//! waiting (thoth-ng-yyyx.67).
+//! is unanswered. An address from which nothing came back so, no connection made in that time or a
+//! ping unanswered, is gone: every call to it fails unreachable at once, its request never sent,
+//! while one task looks for it (`look`), until it answers or refuses a connection, as a host whose
+//! Node is starting does. So a Node powered off costs its callers that time once, not at each call
+//! (thoth-ng-5eyq.107). Every call runs on the runtime the Node's side was made on, whichever
+//! runtime its caller runs on: a connection's socket and task live on the runtime that opened it,
+//! and one driven only while its thread waits on a call, as the Codebook thread's, would leave the
+//! connection kept to that Node unserved between two of its calls, every other call on it waiting
+//! (thoth-ng-yyyx.67).
 use super::{Answer, CallError, Handler, Network, Transport};
 use axum::body::Bytes;
 use axum::extract::{Request, State};
@@ -22,14 +26,20 @@ use axum::routing::post;
 use axum::Router;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper_util::client::legacy::{connect::HttpConnector, Client};
+use hyper_util::client::legacy::{self, connect::HttpConnector, pool, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use std::collections::HashMap;
+use std::error::Error;
 use std::fmt::Display;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::io::ErrorKind;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use thoth_format::limits::MAX_BATCH_BYTES;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// The largest request the listener reads: a shard op's append carries up to a batch's bytes.
 pub const MAX_MESSAGE_BYTES: usize = 2 * MAX_BATCH_BYTES;
@@ -50,6 +60,15 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
 /// only loaded is not taken for one gone.
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The time from one attempt to reach an address looked for to the next, at least: one that fails
+/// at once, as with no route to it, is not made again at once.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+
+/// An address no call asked for in this time is looked for no more, as that of a Node that left
+/// the cluster: Raft, probes and searches ask for one in it all the time. The next call to a quiet
+/// one waits [`CONNECT_TIMEOUT`] again, once.
+const LOOK_UNASKED: Duration = Duration::from_secs(600);
+
 /// A Node's side of the network between Nodes over HTTP/2: the handler its cluster listener
 /// serves, and the client its calls go through. Both hold the cluster key.
 pub struct Http2 {
@@ -67,7 +86,12 @@ struct Http2Client {
     bearer: HeaderValue,
     /// The runtime every call runs on; `None` when made outside one: the caller's.
     runtime: Option<Handle>,
+    /// The addresses looked for ([`look`]).
+    looked: Arc<watch::Sender<Looked>>,
 }
+
+/// Each address looked for: whether it is gone, or not known yet, and when a call last asked for it.
+type Looked = HashMap<String, (bool, Instant)>;
 
 impl Http2 {
     /// The side of a Node holding the cluster key `key`, its calls run on the runtime this
@@ -92,6 +116,7 @@ impl Http2 {
                 client,
                 bearer,
                 runtime: Handle::try_current().ok(),
+                looked: Arc::default(),
             },
         }))
     }
@@ -147,17 +172,129 @@ fn failed(to: &str, why: &dyn Display, kind: fn(String) -> CallError) -> CallErr
     kind(to.to_owned())
 }
 
+/// What a call that failed tells of its Node.
+#[derive(PartialEq)]
+enum Told {
+    /// Nothing came back from it: no connection was made in [`CONNECT_TIMEOUT`], or for an error of
+    /// the network or of its name, or a ping on one went unanswered.
+    Gone,
+    /// Nothing: the call waited for a connection another was making, given up with that other, as a
+    /// Raft message at its own deadline. It was not sent.
+    Unsent,
+    /// Its host answers: it refused the connection, or took it and closed it.
+    Answers,
+}
+
+fn told(e: &legacy::Error) -> Told {
+    let causes = || std::iter::successors(e.source(), |e| (**e).source());
+    if causes().any(|e| e.is::<pool::Error>()) {
+        return Told::Unsent;
+    }
+    let refused = |e: &std::io::Error| e.kind() == ErrorKind::ConnectionRefused;
+    let refused = causes().any(|e| e.downcast_ref().is_some_and(refused));
+    let unanswered = |e: &hyper::Error| e.is_timeout();
+    let unanswered = causes().any(|e| e.downcast_ref().is_some_and(unanswered));
+    match unanswered || e.is_connect() && !refused {
+        true => Told::Gone,
+        false => Told::Answers,
+    }
+}
+
+/// The Node at `to`, if `looked` holds it, is gone: the calls that wait to know fail.
+fn mark(looked: &watch::Sender<Looked>, to: &str) {
+    let marked = looked.send_if_modified(|looked| {
+        let of = looked.get_mut(to);
+        of.is_some_and(|(gone, _)| !std::mem::replace(gone, true))
+    });
+    if marked {
+        tracing::warn!(to, "a Node is gone: nothing answers at its cluster address, and each call to it fails at once until something does");
+    }
+}
+
+/// Looks for the Node at `to`: asks it for a page it does not serve, answered 405 before any
+/// handler, until something answers there or refuses the connection, or no call asks for it any
+/// more ([`LOOK_UNASKED`]); it leaves `looked` then. Its connection is the one kept for the calls
+/// after it.
+async fn look(
+    client: Client<HttpConnector, Full<Bytes>>,
+    looked: Weak<watch::Sender<Looked>>,
+    to: String,
+) {
+    loop {
+        let next = Instant::now() + LOOK_EVERY;
+        let page = axum::http::Request::get(format!("http://{to}/")).body(Full::default());
+        let asked = client.request(page.expect("a call was made to it")).await;
+        let told = asked.map_or_else(|e| told(&e), |_| Told::Answers);
+        let Some(looked) = looked.upgrade() else {
+            return;
+        };
+        if told == Told::Gone {
+            mark(&looked, &to);
+        }
+        let unasked = |(_, asked): &(bool, Instant)| asked.elapsed() >= LOOK_UNASKED;
+        if told == Told::Answers || looked.borrow().get(&to).is_none_or(unasked) {
+            let mut was = None;
+            looked.send_modify(|looked| was = looked.remove(&to));
+            if told == Told::Answers && was.is_some_and(|(gone, _)| gone) {
+                tracing::info!(to, "a Node gone is back: its cluster address answers, or refuses a connection, and calls to it are made again");
+            }
+            return;
+        }
+        drop(looked);
+        tokio::time::sleep_until(next).await;
+    }
+}
+
 impl Http2Client {
+    /// Whether the Node at `to` is gone: known at once, but for one looked for and not known yet,
+    /// waited for.
+    async fn gone(&self, to: &str) -> bool {
+        self.looked.send_if_modified(|looked| {
+            if let Some((_, asked)) = looked.get_mut(to) {
+                *asked = Instant::now();
+            }
+            false
+        });
+        let mut looked = self.looked.subscribe();
+        let known = looked.wait_for(|looked| looked.get(to).is_none_or(|(gone, _)| *gone));
+        known.await.is_ok_and(|looked| looked.contains_key(to))
+    }
+
+    /// Has the Node at `to` looked for ([`look`]), unless it is already, until the last client of
+    /// this Node's side of the network is dropped: the task then ends, and lets go of the
+    /// connections.
+    fn look_for(&self, to: &str) {
+        let mut new = false;
+        self.looked.send_if_modified(|looked| {
+            looked.entry(to.to_owned()).or_insert_with(|| {
+                new = true;
+                (false, Instant::now())
+            });
+            false
+        });
+        if !new {
+            return;
+        }
+        let (looked, mut held) = (Arc::downgrade(&self.looked), self.looked.subscribe());
+        let look = look(self.client.clone(), looked, to.to_owned());
+        tokio::spawn(async move {
+            tokio::select! {
+                () = look => {}
+                () = async { while held.changed().await.is_ok() {} } => {}
+            }
+        });
+    }
+
     /// `request` as a call to the Node at `to`; unreachable when `to` makes no URI.
     fn post(
         &self,
         to: &str,
-        request: Vec<u8>,
+        request: impl Into<Bytes>,
     ) -> Result<axum::http::Request<Full<Bytes>>, CallError> {
         axum::http::Request::post(format!("http://{to}/"))
             .header(AUTHORIZATION, self.bearer.clone())
             .header(CONTENT_TYPE, "application/cbor")
-            .body(Full::new(Bytes::from(request)))
+            .body(Full::new(request.into()))
             .map_err(|e| failed(to, &e, CallError::Unreachable))
     }
 
@@ -201,15 +338,44 @@ async fn answer(to: &str, response: axum::http::Response<Incoming>) -> Result<Ve
 
 impl Transport for Http2Client {
     fn call(&self, to: &str, request: Vec<u8>) -> Answer {
-        let (this, at) = (self.clone(), to.to_owned());
+        let (this, at, request) = (self.clone(), to.to_owned(), Bytes::from(request));
         self.run(to, async move {
             let to = at;
-            let request = this.post(&to, request)?;
-            match this.client.request(request).await {
-                Ok(response) => answer(&to, response).await,
-                Err(e) if e.is_connect() => Err(failed(&to, &e, CallError::Unreachable)),
-                Err(e) => Err(failed(&to, &e, CallError::Unanswered)),
+            loop {
+                if this.gone(&to).await {
+                    return Err(failed(&to, &"it is gone", CallError::Unreachable));
+                }
+                let call = this.post(&to, request.clone())?;
+                let e = match this.client.request(call).await {
+                    Ok(response) => return answer(&to, response).await,
+                    Err(e) => e,
+                };
+                match told(&e) {
+                    // Sent once the Node is found in the full time a connection may take, where
+                    // before it failed as if that time had passed.
+                    Told::Unsent => {
+                        this.look_for(&to);
+                        continue;
+                    }
+                    Told::Gone => {
+                        this.look_for(&to);
+                        mark(&this.looked, &to);
+                    }
+                    Told::Answers => {}
+                }
+                return Err(match e.is_connect() {
+                    true => failed(&to, &e, CallError::Unreachable),
+                    false => failed(&to, &e, CallError::Unanswered),
+                });
             }
+        })
+    }
+
+    fn while_gone(&self, to: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let (mut looked, to) = (self.looked.subscribe(), to.to_owned());
+        Box::pin(async move {
+            let back = looked.wait_for(|looked| looked.get(&to).is_none_or(|(gone, _)| !gone));
+            let _ = tokio::time::timeout(CONNECT_TIMEOUT, back).await;
         })
     }
 

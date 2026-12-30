@@ -1325,6 +1325,11 @@ impl ShardClient {
         &self.node
     }
 
+    /// [`Transport::while_gone`], of the Node the calls go to.
+    pub(crate) async fn while_gone(&self) {
+        self.transport.while_gone(&self.node).await
+    }
+
     /// [`Self::ask`], a Node that gives no answer taken as an unavailable Shard.
     pub async fn call(&self, request: &ShardRequest) -> Result<ShardResponse, ApiError> {
         (self.ask(request).await).map_err(ApiError::or_unavailable)

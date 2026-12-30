@@ -4,21 +4,25 @@
 mod common;
 use axum::http::StatusCode;
 use common::*;
+use openraft::async_runtime::WatchReceiver;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::{Duration, Instant};
 use thoth_engine::fs::{FaultFs, Fs, OpKind, RealFs};
 use thoth_format::limits::{MAX_ACTIVE_FIELDS, MAX_VECTOR_FIELDS_PER_RECORD};
 use thoth_server::catalog::Cluster;
+use thoth_server::config::Config;
 use thoth_server::coordinator::{Coordinator, Stop, IN_MEMORY_NODES};
+use thoth_server::file_copy::{fetch, CopyError};
 use thoth_server::http;
 use thoth_server::transport::http2::Http2;
-use thoth_server::transport::{Answer, Handler, Network, Transport};
+use thoth_server::transport::{Answer, CallError, Handler, Network, Transport};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::runtime::Runtime;
 
@@ -167,6 +171,11 @@ impl Transport for ReroutedCalls {
 /// A Node over `dir` on the real network, holding a cluster key, its cluster listener on a free
 /// loopback port served on `rt`, its calls rerouted by `routes`: the Node, and its address.
 fn real_node(rt: &Runtime, dir: &Path, routes: &Routes) -> (Arc<Coordinator>, String) {
+    real_node_of(rt, &config(dir), routes)
+}
+
+/// [`real_node`], configured `config`.
+fn real_node_of(rt: &Runtime, config: &Config, routes: &Routes) -> (Arc<Coordinator>, String) {
     const KEY: &str = "cluster-key-for-tests";
     let (http2, address) = rt.block_on(async {
         let http2 = Http2::new(KEY).unwrap();
@@ -180,39 +189,49 @@ fn real_node(rt: &Runtime, dir: &Path, routes: &Routes) -> (Arc<Coordinator>, St
         key: Some(blake3::hash(KEY.as_bytes())),
         offers: Arc::default(),
     };
-    let config = config(dir);
-    let node = Coordinator::open_in(Arc::new(RealFs), &config, cluster, Some(address.clone()));
+    let node = Coordinator::open_in(Arc::new(RealFs), config, cluster, Some(address.clone()));
     (node.unwrap(), address)
 }
 
-/// A listener on `rt` relaying each connection it takes to `to`, until `frozen`: from then it
-/// relays nothing more, either way, and holds its connections open, as a host gone without
-/// closing them. Its address.
-fn relay(rt: &Runtime, to: String, frozen: Arc<AtomicBool>) -> String {
+/// A listener on `rt` relaying each connection it takes to `to`, but while `frozen`: then it relays
+/// nothing, either way, and holds its connections open, as a host gone without closing them. Its
+/// address, and the count of the connections it took.
+fn relay(rt: &Runtime, to: String, frozen: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
     let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let at = listener.local_addr().unwrap().to_string();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&taken);
     rt.spawn(async move {
-        while let Ok((mut inbound, _)) = listener.accept().await {
+        while let Ok((inbound, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
             let (to, frozen) = (to.clone(), Arc::clone(&frozen));
             tokio::spawn(async move {
-                let Ok(mut outbound) = TcpStream::connect(&to).await else {
+                let Ok(outbound) = TcpStream::connect(&to).await else {
                     return;
                 };
-                // Polled first each time a byte arriving on either side wakes the task: once
-                // frozen, no byte is relayed.
-                let freeze = std::future::poll_fn(|_| match frozen.load(Ordering::SeqCst) {
-                    true => Poll::Ready(()),
-                    false => Poll::Pending,
-                });
-                tokio::select! {
-                    biased;
-                    () = freeze => std::future::pending().await,
-                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
-                }
+                let (from_in, to_in) = inbound.into_split();
+                let (from_out, to_out) = outbound.into_split();
+                tokio::join!(
+                    relay_one_way(from_in, to_out, &frozen),
+                    relay_one_way(from_out, to_in, &frozen)
+                );
             });
         }
     });
-    at
+    (at, taken)
+}
+
+/// What `from` reads, written to `to`, each byte held while `frozen`.
+async fn relay_one_way(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, frozen: &AtomicBool) {
+    let mut bytes = vec![0; 1 << 16];
+    while let Ok(n @ 1..) = from.read(&mut bytes).await {
+        while frozen.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if to.write_all(&bytes[..n]).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// An address to which no connection is made, its SYN never answered, as a stopped pod's old
@@ -259,7 +278,7 @@ fn a_search_needing_a_node_gone_silent_or_unreachable_is_answered_503_well_befor
     let (b, b_at) = real_node(&rt, dirs[1].path(), &Routes::default());
     // A reaches B through a relay, which the test freezes.
     let frozen = Arc::new(AtomicBool::new(false));
-    let relayed = relay(&rt, b_at.clone(), Arc::clone(&frozen));
+    let (relayed, _) = relay(&rt, b_at.clone(), Arc::clone(&frozen));
     routes.lock().unwrap().insert(b_at.clone(), relayed);
     rt.block_on(b.join(a_at)).unwrap();
     let start = Instant::now();
@@ -298,6 +317,403 @@ fn a_search_needing_a_node_gone_silent_or_unreachable_is_answered_503_well_befor
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     assert_eq!(answer["error"]["code"], "shard_unavailable", "{answer}");
     assert!(took < well_before, "B unreachable: answered in {took:?}");
+}
+
+/// The transport of a Node, and an address nothing answers at ([`silent`]), with what keeps it so;
+/// time paused from here, so that what waits on a timer alone takes exactly its time.
+async fn paused_beside_a_node_gone() -> (Arc<dyn Transport>, String, impl Sized) {
+    let (at, listener, queued) = silent().await;
+    let transport = Http2::new("cluster-key-for-tests").unwrap().transport("");
+    tokio::time::pause();
+    (transport, at, (listener, queued))
+}
+
+/// How `call` ends, and how long after it was made.
+async fn timed(call: Answer) -> (Result<Vec<u8>, CallError>, Duration) {
+    let asked = tokio::time::Instant::now();
+    (call.await, asked.elapsed())
+}
+
+/// thoth-ng-5eyq.107: at an address nothing answers at, the calls made until the first tells so, in
+/// the 2 s a connection may take, are told with it, and each one after fails at once. Before, each
+/// waited 2 s, for as long as the Node was off.
+#[tokio::test]
+async fn a_node_gone_costs_its_callers_the_time_to_tell_so_once() {
+    let (transport, at, _kept) = paused_beside_a_node_gone().await;
+    let start = tokio::time::Instant::now();
+    let mut calls = Vec::new();
+    for _ in 0..40 {
+        calls.push(tokio::spawn(timed(transport.call(&at, vec![1]))));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let told = Duration::from_millis(2_100);
+    assert!(start.elapsed() > told * 3 / 2);
+    for (i, call) in (0..).zip(calls) {
+        let (answer, took) = call.await.unwrap();
+        assert_eq!(answer, Err(CallError::Unreachable(at.clone())));
+        let sent = Duration::from_millis(100) * i;
+        let most = told.saturating_sub(sent);
+        assert!(took <= most, "sent at {sent:?}: {took:?}");
+    }
+}
+
+/// thoth-ng-5eyq.107: a call that waits for a connection another call was making, which gave up at
+/// its own deadline, as a Raft message does after 375 ms, is not told that the Node is not reached
+/// then: it waits for one attempt of the full time a connection may take. So the Node is found gone
+/// though a Raft message begins each attempt, and the calls after fail at once. Before, the call
+/// failed with the Raft message, and so did the next ones, again and again.
+#[tokio::test]
+async fn a_call_is_not_failed_by_the_deadline_of_another_that_was_making_its_connection() {
+    let (transport, at, _kept) = paused_beside_a_node_gone().await;
+    let raft = {
+        let (transport, at) = (Arc::clone(&transport), at.clone());
+        tokio::spawn(async move {
+            loop {
+                let message = transport.call(&at, vec![1]);
+                let _ = tokio::time::timeout(Duration::from_millis(375), message).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (answer, took) = timed(transport.call(&at, vec![2])).await;
+    assert_eq!(answer, Err(CallError::Unreachable(at.clone())));
+    let full = Duration::from_secs(2);
+    assert!(took >= full, "given up with another call: {took:?}");
+    assert!(took < full * 3 / 2, "{took:?}");
+    raft.abort();
+    let (answer, took) = timed(transport.call(&at, vec![2])).await;
+    assert_eq!(answer, Err(CallError::Unreachable(at)));
+    assert_eq!(took, Duration::ZERO);
+}
+
+/// thoth-ng-5eyq.107: an address is looked for while calls ask for it, and no more once none did for
+/// 10 minutes, as that of a Node that left the cluster: the next call waits for a connection again.
+#[tokio::test]
+async fn a_node_gone_no_call_asks_for_is_looked_for_no_more_after_ten_minutes() {
+    let (transport, at, _kept) = paused_beside_a_node_gone().await;
+    let took = || async { timed(transport.call(&at, vec![1])).await.1.as_secs() };
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    assert_eq!(took().await, 2);
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(590)).await;
+        assert_eq!((took().await, tasks()), (0, 1), "asked for");
+    }
+    tokio::time::sleep(Duration::from_secs(605)).await;
+    assert_eq!(tasks(), 0, "looked for still");
+    assert_eq!(took().await, 2);
+}
+
+/// thoth-ng-5eyq.107: a Node's stop ends the task that looks for another gone, and lets go of what
+/// it holds: once the last of its side of the network is dropped, in the middle of an attempt, no
+/// task is left.
+#[tokio::test]
+async fn a_node_stopped_looks_for_no_other() {
+    let (transport, at, _kept) = paused_beside_a_node_gone().await;
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    assert!(transport.call(&at, vec![1]).await.is_err());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(tasks(), 1);
+    drop(transport);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(tasks(), 0);
+}
+
+/// thoth-ng-5eyq.107: a file's copy goes on asking a source gone for as long as when each call to it
+/// waited for a connection, about 16 s from the first here, as a Move's copy begun again loses all
+/// it had; one whose source refuses the connection gives up in about 2 s, as before.
+#[tokio::test]
+async fn a_file_copy_waits_out_a_source_gone_as_long_as_before() {
+    let (transport, gone, _kept) = paused_beside_a_node_gone().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (fs, to): (Arc<dyn Fs>, _) = (Arc::new(RealFs), dir.path().join("copy"));
+    let copy = async |from: &str| {
+        let asked = tokio::time::Instant::now();
+        let copied = fetch(&fs, &*transport, from, "f", (&[0; 32], 1), &to).await;
+        let given_up = matches!(copied, Err(CopyError::Unreachable(_)));
+        assert!(given_up, "{from}: {copied:?}");
+        asked.elapsed().as_secs()
+    };
+    let took = copy(&gone).await;
+    assert!((16..19).contains(&took), "{took} s");
+    // In real time: a refusal is no timer, and time paused may pass it by.
+    tokio::time::resume();
+    let took = copy("127.0.0.1:1").await;
+    assert!(took < 8, "{took} s");
+}
+
+/// A Node's side of the network that answers each request with itself, served on `listener`.
+fn echo_on(listener: TcpListener) -> tokio::task::JoinHandle<()> {
+    let network = Http2::new("cluster-key-for-tests").unwrap();
+    network.serve("", Arc::new(|request| Box::pin(async move { request })));
+    tokio::spawn(async move { axum::serve(listener, network.router()).await.unwrap() })
+}
+
+/// thoth-ng-5eyq.107: a Node whose host refuses connections, as while its process starts again, is
+/// not gone: the first call once it listens is answered, none held back meanwhile.
+#[tokio::test]
+async fn a_node_that_refused_a_connection_is_called_again_at_once() {
+    let transport = Http2::new("cluster-key-for-tests").unwrap().transport("");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    for _ in 0..3 {
+        let refused = transport.call(&at, vec![1]).await;
+        assert_eq!(refused, Err(CallError::Unreachable(at.clone())));
+        let node = echo_on(TcpListener::bind(&at).await.unwrap());
+        assert_eq!(transport.call(&at, vec![1]).await, Ok(vec![1]));
+        node.abort();
+        let _ = node.await;
+        // Its connection closed, the next call makes one, refused.
+        while transport.call(&at, vec![1]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// thoth-ng-5eyq.107: a Node that answers nothing more on the connection kept to it is gone once a
+/// ping went unanswered, and each call after fails at once; once it goes on, it is called again
+/// within a second, over the connection made to look for it: no call makes another.
+#[test]
+fn a_node_silent_on_its_connection_is_gone_until_it_answers_again() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let node = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let to = node.local_addr().unwrap().to_string();
+    let frozen = Arc::new(AtomicBool::new(false));
+    let (at, taken) = relay(&rt, to, Arc::clone(&frozen));
+    rt.block_on(async {
+        echo_on(node);
+        let transport = Http2::new("cluster-key-for-tests").unwrap().transport("");
+        assert_eq!(transport.call(&at, vec![1]).await, Ok(vec![1]));
+        frozen.store(true, Ordering::SeqCst);
+        let silent = transport.call(&at, vec![2]).await;
+        assert_eq!(silent, Err(CallError::Unanswered(at.clone())));
+        for _ in 0..3 {
+            let (gone, took) = timed(transport.call(&at, vec![3])).await;
+            assert_eq!(gone, Err(CallError::Unreachable(at.clone())));
+            assert!(took < Duration::from_millis(500), "{took:?}");
+        }
+        frozen.store(false, Ordering::SeqCst);
+        let back = Instant::now();
+        while transport.call(&at, vec![4]).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(back.elapsed() < Duration::from_secs(1), "{back:?}");
+        for _ in 0..3 {
+            assert_eq!(transport.call(&at, vec![5]).await, Ok(vec![5]));
+        }
+        assert_eq!(taken.load(Ordering::SeqCst), 2, "connections made");
+    });
+}
+
+/// thoth-ng-5eyq.107: a call that waits beside one given up after 375 ms is answered by a Node whose
+/// connection takes about a second to make, as when its first SYN is lost; and a Node gone, whose
+/// address drops each SYN, is called again within two seconds of answering there. Before, the first
+/// failed as not reached with the call given up. On Linux, which drops the SYN a full accept queue
+/// has no room for ([`silent`]).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_slow_to_connect_answers_the_call_that_waited_beside_one_given_up() {
+    for gone_first in [false, true] {
+        let (at, listener, queued) = silent().await;
+        let transport = Http2::new("cluster-key-for-tests").unwrap().transport("");
+        let given_up = tokio::spawn(tokio::time::timeout(
+            Duration::from_millis(375),
+            transport.call(&at, vec![1]),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waits = tokio::spawn(timed(transport.call(&at, vec![2])));
+        assert!(given_up.await.unwrap().is_err());
+        let mut asked = Instant::now();
+        if gone_first {
+            let (gone, _) = waits.await.unwrap();
+            assert_eq!(gone, Err(CallError::Unreachable(at.clone())));
+            tokio::time::sleep(Duration::from_millis(1_300)).await;
+            asked = Instant::now();
+            drop(queued);
+            echo_on(listener);
+            while transport.call(&at, vec![3]).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(queued);
+            echo_on(listener);
+            let (answer, took) = waits.await.unwrap();
+            assert_eq!(answer, Ok(vec![2]), "{took:?}");
+            assert!(took > Duration::from_millis(600), "{took:?}");
+        }
+        println!(
+            "gone first {gone_first}: answered {:?} after",
+            asked.elapsed()
+        );
+        assert!(asked.elapsed() < Duration::from_secs(2), "{asked:?}");
+    }
+}
+
+/// thoth-ng-5eyq.107: on 4 Nodes over the real network, a Shard's 3 Data Replicas on all but `d`: a
+/// Node holding a Secondary Replica gone, searches through `d` wait on it in the first seconds only,
+/// where one in six waited 2 s for as long as it was off. Then the other gone too, the majority
+/// lost: as many searches by the default policy as `d` has places, each waiting for a Replica to
+/// answer fresh, leave the places to those that allow stale results, where each held its own nearly
+/// all the time, asking the two Nodes gone in turn, and the others were refused 429.
+#[test]
+fn searches_wait_on_a_node_gone_only_at_first_and_hold_no_place_for_it() {
+    const PLACES: u32 = 30;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dirs = [(); 4].map(|_| tempfile::tempdir().unwrap());
+    let routes = [(); 4].map(|_| Routes::default());
+    let nodes: Vec<(Arc<Coordinator>, String)> = (dirs.iter().zip(&routes))
+        .map(|(dir, routes)| {
+            let mut config = config(dir.path());
+            config.engine.log.seal_age = Duration::from_millis(100);
+            config.engine.log.maintenance_interval = Duration::from_millis(50);
+            config.server.search_freshness_bound = Duration::from_secs(5);
+            config.server.max_searches_in_flight = PLACES;
+            real_node_of(&rt, &config, routes)
+        })
+        .collect();
+    for (node, _) in &nodes[1..] {
+        rt.block_on(node.join(nodes[0].1.clone())).unwrap();
+    }
+    let api: Vec<axum::Router> = (nodes.iter())
+        .map(|(node, _)| http::router(Arc::clone(node)))
+        .collect();
+    let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let ok = |method: &str, path: &str, body: &Value, want: StatusCode| {
+        let body = body.to_string();
+        until(path, &mut || {
+            rt.block_on(call(&api[0], method, path, &body)).0 == want
+        });
+    };
+    let decl = json!({ "name": "fresh", "shards": 1, "data_replicas": 3,
+        "fields": { "title": { "text": {} } } });
+    ok("POST", COLLECTIONS, &decl, StatusCode::CREATED);
+    for i in 0..5 {
+        let path = format!("{COLLECTIONS}/fresh/documents/pk-{i}");
+        let doc = json!({ "fields": { "title": "found" } });
+        ok("PUT", &path, &doc, StatusCode::OK);
+    }
+    until("not on each Node", &mut || {
+        (nodes.iter()).all(|(n, _)| n.catalog().collection(1, "fresh").is_some())
+    });
+    let catalog = nodes[0].0.catalog();
+    let replicas = catalog.collection(1, "fresh").unwrap().shards[0].replicas();
+    let holds = |n: usize| replicas.contains(&nodes[n].0.node_id());
+    let d = (0..4).find(|n| !holds(*n)).unwrap();
+    let leads = |n: usize| {
+        let running = nodes[n].0.groups().running_replicas();
+        running.into_iter().any(|(_, r)| {
+            let m = r.raft().metrics().borrow_watched().clone();
+            m.current_leader == Some(m.id)
+        })
+    };
+    let path = format!("{COLLECTIONS}/fresh/search");
+    let search = |options: Value| {
+        let mut body = json!({ "text": { "query": "found" }, "top_k": 10 });
+        for (name, value) in options.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        let (api, path, asked) = (api[d].clone(), path.clone(), Instant::now());
+        rt.spawn(async move {
+            let (status, found) = call(&api, "POST", &path, &body.to_string()).await;
+            let hits = found["hits"].as_array().map_or(0, Vec::len);
+            (status, hits, asked.elapsed())
+        })
+    };
+    let mut whole = 0;
+    until("never settled", &mut || {
+        let (_, hits, _) = rt.block_on(search(json!({}))).unwrap();
+        whole = if hits == 5 { whole + 1 } else { 0 };
+        whole == 60
+    });
+    let gone: Vec<usize> = (0..4).filter(|n| holds(*n) && !leads(*n)).collect();
+    assert_eq!(gone.len(), 2, "one Primary Replica");
+    let (nowhere, _listener, _queued) = rt.block_on(silent());
+    let power_off = |gone: usize| {
+        for n in (0..4).filter(|n| *n != gone) {
+            for (from, to) in [(n, gone), (gone, n)] {
+                let to = nodes[to].1.clone();
+                routes[from].lock().unwrap().insert(to, nowhere.clone());
+            }
+        }
+        Instant::now()
+    };
+    let every = |every: u64, lasts: u64, options: Value| {
+        let start = Instant::now();
+        let mut sent = Vec::new();
+        while start.elapsed() < Duration::from_secs(lasts) {
+            sent.push((start.elapsed(), search(options.clone())));
+            std::thread::sleep(Duration::from_millis(every));
+        }
+        sent.into_iter()
+            .map(|(at, task)| (at, rt.block_on(task).unwrap()))
+            .collect::<Vec<_>>()
+    };
+
+    power_off(gone[0]);
+    let first = Duration::from_secs(3);
+    let answers = every(50, 9, json!({}));
+    let waited = |(_, (.., took)): &&(Duration, (_, _, Duration))| *took > first / 3;
+    for (at, (status, hits, _)) in &answers {
+        assert_eq!((*status, *hits), (StatusCode::OK, 5), "sent at {at:?}");
+    }
+    let after: Vec<_> = (answers.iter())
+        .filter(|(at, _)| *at > first)
+        .filter(waited)
+        .collect();
+    assert!(after.is_empty(), "waited after {first:?}: {after:?}");
+
+    power_off(gone[1]);
+    // Past the Freshness bound, and the two found gone.
+    std::thread::sleep(Duration::from_secs(8));
+    let stale = json!({ "allow_stale": true });
+    let waiting: Vec<_> = (0..PLACES)
+        .map(|_| {
+            // Apart, so that they do not all wake at once, and one finds no place left.
+            std::thread::sleep(Duration::from_millis(30));
+            search(json!({}))
+        })
+        .collect();
+    let answers = every(100, 6, stale);
+    let waited: Vec<_> = (waiting.into_iter())
+        .map(|task| rt.block_on(task).unwrap())
+        .filter(|(_, _, took)| *took > Duration::from_secs(7))
+        .collect();
+    let refused = |(status, ..): &(StatusCode, usize, Duration)| {
+        assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE);
+    };
+    waited.iter().for_each(refused);
+    let still = waited.len();
+    assert!(still * 3 >= PLACES as usize * 2, "{still} waited on");
+    let answered = (answers.iter()).filter(|(_, (status, ..))| *status == StatusCode::OK);
+    let (answered, sent) = (answered.count(), answers.len());
+    assert!(
+        answered * 10 >= sent * 9,
+        "{answered} of {sent} allowing stale results answered beside {still} waiting"
+    );
 }
 
 #[test]

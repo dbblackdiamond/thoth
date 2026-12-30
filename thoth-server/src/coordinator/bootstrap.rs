@@ -618,6 +618,7 @@ impl Parts<'_> {
                 if attempt == ATTEMPTS {
                     return Err(format!("{part:?} of the copy: {failed}"));
                 }
+                client.while_gone().await;
                 tokio::time::sleep(wait).await;
                 (attempt, wait) = (attempt + 1, (wait * 2).min(Duration::from_secs(1)));
             }
@@ -775,4 +776,63 @@ fn hash_file(fs: &dyn Fs, path: &Path) -> Result<(u64, [u8; 32]), FsError> {
         at += n as u64;
     }
     Ok((len, *hasher.finalize().as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{Answer, CallError, Transport};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    /// A source gone: a call to it fails at once, and it does not come back.
+    struct Gone;
+
+    impl Transport for Gone {
+        fn call(&self, to: &str, _: Vec<u8>) -> Answer {
+            Box::pin(std::future::ready(Err(CallError::Unreachable(to.into()))))
+        }
+
+        fn call_fresh(&self, to: &str, request: Vec<u8>, _: Duration) -> Answer {
+            self.call(to, request)
+        }
+
+        fn while_gone(&self, _: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(tokio::time::sleep(Duration::from_secs(2)))
+        }
+    }
+
+    /// thoth-ng-5eyq.107: a part of a Move's copy is asked of a source gone for as long as when each
+    /// call to it waited for a connection, as the copy begun again loses all it had. It fails with
+    /// the calls that fail at once not waited out, given up in 3 s.
+    #[test]
+    fn a_part_of_a_copy_waits_out_a_source_gone_between_its_tries() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let shard = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 1,
+            shard_id: 1,
+        };
+        let parts = Parts {
+            rt: &rt,
+            client: ShardClient::new(Arc::new(Gone), "source"),
+            shard,
+            copy: (1, 1),
+            source: PathBuf::from("source"),
+            pace: Arc::default(),
+        };
+        let now = || rt.block_on(async { tokio::time::Instant::now() });
+        let asked = now();
+        let part = ExportPart::Frames {
+            from: 1,
+            through: 1,
+        };
+        assert!(parts.get(parts.ask(part)).is_err());
+        let took = (now() - asked).as_secs();
+        assert!((16..19).contains(&took), "{took} s");
+    }
 }

@@ -102,11 +102,15 @@ request deadline), in the request's span, and a line for each call that fails in
 with why (`a call to another Node failed`). A call fails there, and its request answers 503,
 when no connection to the Node is made within 2 seconds, as to the old address of a pod gone,
 or when the connection it went on leaves a ping unanswered for 5 seconds, sent once the
-connection had read nothing for 2, as from a Node gone without closing it. A search round's
-call, a get's or a Delete job read's that has no answer by nine tenths of the request deadline
-from the request's start is logged at WARN (`a call to another Node had no answer by nine
-tenths of the request deadline`), with the Node, the op and the wait: most likely the Node took
-it and did not answer. So is a write's call with no answer when the write gives it up, at the
+connection had read nothing for 2, as from a Node gone without closing it. From then that Node
+is gone to this one, which logs it at WARN with its cluster address (`a Node is gone`): each call
+to it fails at once, so a request for a Shard of one copy there answers 503 `shard_unavailable`
+without a wait, and searches of a replicated Shard go to its other Replicas. The Server keeps
+trying the address, and once something answers there or refuses a connection, logs it at INFO
+(`a Node gone is back`) and calls the Node again. A search round's call, a get's or a Delete job
+read's that has no answer by nine tenths of the request deadline from the request's start is
+logged at WARN (`a call to another Node had no answer by nine tenths of the request deadline`),
+with the Node, the op and the wait: most likely the Node took it and did not answer. So is a write's call with no answer when the write gives it up, at the
 request deadline, with the op, the Collection and the Shard: its outcome is unknown
 (`docs/design/clustering-design.md` sections 6.1 and 6.2). DEBUG is verbose: name the targets
 you need.

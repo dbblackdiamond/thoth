@@ -27,6 +27,12 @@ pub trait Transport: Send + Sync {
     /// for the connection, [`CallError::Unreachable`] past it, then up to `wait` again for the
     /// answer, [`CallError::Unanswered`] past it.
     fn call_fresh(&self, to: &str, request: Vec<u8>, wait: Duration) -> Answer;
+    /// Waits while the Node at `to` is gone, each call to it failing at once ([`http2`]), no longer
+    /// than a connection to it may take; not at all where no Node is told gone. For a caller with no
+    /// other Node to turn to, between two tries.
+    fn while_gone(&self, _to: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// Why a call has no answer.
