@@ -2407,7 +2407,8 @@ impl Catalog {
 
     /// The Node that trains a first Codebook version of `c` while the Nodes `down` are counted
     /// down by the Leader: the first of the Shards' [`ShardRange::trainers`], lowest-numbered
-    /// Shard first, on none of them, so the one holding the Primary Replica of the lowest Shard
+    /// Shard first, on none of them nor out of the cluster, as a Node lost for good still placed
+    /// (thoth-ng-5eyq.102), so the one holding the Primary Replica of the lowest Shard
     /// whose Primary Replica is up, or the next Data Replica up of a replicated Collection; the
     /// trainer when it is not down (clustering design section 7.3). A trainer lost before naming
     /// a version is so stood in for, no Primary Replica moving; a version named, nothing
@@ -2416,7 +2417,7 @@ impl Catalog {
         let mut shards: Vec<&ShardRange> = c.shards.iter().collect();
         shards.sort_by_key(|s| s.shard_id);
         let mut trainers = shards.into_iter().flat_map(ShardRange::trainers);
-        trainers.find(|n| !down.contains(n))
+        trainers.find(|n| self.nodes.contains_key(n) && !down.contains(n))
     }
 
     /// Places each of `c`'s Shards on the active Node holding the fewest Replicas, the lowest
@@ -2588,15 +2589,17 @@ impl Catalog {
     /// its disk empty. Each Shard's group replaces them once a Node can, as after a recovery.
     ///
     /// Refused where a copy it may still hold would be needed: a Shard of one copy, or one whose
-    /// other Data Replicas, up and not being rebuilt, are no majority.
+    /// other Data Replicas, up and not being rebuilt, are no majority, whichever Replica it holds:
+    /// a Search-only Replica may hold writes the Data Replica left does not. None of a Collection
+    /// being dropped is needed.
     pub fn removable_lost(&self, node: Uuid, down: &BTreeSet<Uuid>) -> Result<(), String> {
         self.drains(node)?;
         if !down.contains(&node) {
             return Err(format!("Node {node} is up: it is not lost"));
         }
         let (mut only, mut short) = (Vec::new(), Vec::new());
-        let shards = (self.collections.iter()).flat_map(|c| c.shards.iter().map(move |s| (c, s)));
-        for (c, s) in shards {
+        let kept = (self.collections.iter()).filter(|c| c.state != CollectionState::Dropping);
+        for (c, s) in kept.flat_map(|c| c.shards.iter().map(move |s| (c, s))) {
             if !s.placement.contains(&node) && !s.replacements.values().any(|y| *y == node) {
                 continue;
             }
@@ -4572,6 +4575,9 @@ mod tests {
         assert_eq!(catalog.stand_in(&created, &down(&[0])), Some(nodes[1]));
         assert_eq!(catalog.stand_in(&created, &down(&[0, 1])), Some(nodes[2]));
         assert_eq!(catalog.stand_in(&created, &down(&[0, 1, 2])), None);
+        let mut left = catalog.clone();
+        left.nodes.remove(&nodes[0]);
+        assert_eq!(left.stand_in(&created, &down(&[])), Some(nodes[1]), "lost");
         let embedding = vector.definitions(0)[0].definition_id();
         let proposed = |version, node| Change::Codebook {
             id,
@@ -5259,6 +5265,8 @@ mod tests {
             why.contains("only copy") && why.contains("`alone`"),
             "{why}"
         );
+        single.collections[1].state = CollectionState::Dropping;
+        assert_eq!(single.removable_lost(n(1), &down(&[1])), Ok(()));
 
         let node = catalog.nodes.remove(&n(1)).unwrap();
         let replace = Change::ReplaceDataReplica {

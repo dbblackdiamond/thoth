@@ -304,8 +304,8 @@ fn admin(server: &Server, (method, path): (&str, &str), body: &str, again: u16) 
 /// on an empty data directory at the same cluster address it cannot join: the lost Node holds the
 /// address, and cannot leave, no Node being free to replace its Data Replicas. Removed as lost, it
 /// leaves; the Server joins as a new Node, every Shard is given its third Data Replica there, and
-/// holds every write acknowledged before and meanwhile: with another Server killed then, it is
-/// one of the two that take the writes and answer the gets.
+/// holds every write acknowledged before and meanwhile: with another Server killed, the writes
+/// need it; with both others killed, its Replicas alone answer a search with every document.
 #[test]
 fn one_of_three_servers_whose_disk_is_lost_comes_back_empty_at_its_address_and_holds_every_write() {
     let [a, b, c] = start([CLUSTER_KEY; 3]);
@@ -322,12 +322,12 @@ fn one_of_three_servers_whose_disk_is_lost_comes_back_empty_at_its_address_and_h
     };
     let lost = id_at(&listing, &a.cluster).unwrap();
     let notes = json!({ "name": "notes", "shards": 3, "data_replicas": 3,
-        "fields": { "n": { "filter": true } } });
+        "fields": { "n": { "filter": true }, "title": { "text": {} } } });
     created(&b.api, &notes.to_string());
     let collection = "/v1/tenants/default/collections/notes/documents";
     let put = |server: &Server, i: u64| {
         let (path, start) = (format!("{collection}/pk-{i}"), Instant::now());
-        let body = json!({ "fields": { "n": i } }).to_string();
+        let body = json!({ "fields": { "n": i, "title": format!("note {i}") } }).to_string();
         loop {
             let (status, answer) = http(&server.api, "PUT", &path, Some(MANAGEMENT_KEY), &body);
             if status == 200 {
@@ -404,23 +404,27 @@ fn one_of_three_servers_whose_disk_is_lost_comes_back_empty_at_its_address_and_h
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // Another Server gone, the new Node is one of the two left of each Shard's three.
-    let mut c = c;
+    // Another Server gone, each write needs the new Node, one of the two left of three.
+    let (mut b, mut c) = (b, c);
     c.child.kill().unwrap();
     for i in 180..210 {
         put([&b, &back][i as usize % 2], i);
     }
-    for i in 0..210 {
-        let (path, start) = (format!("{collection}/pk-{i}"), Instant::now());
-        loop {
-            let (status, answer) = http(&back.api, "GET", &path, Some(MANAGEMENT_KEY), "");
-            if status == 200 {
-                assert_eq!(answer["fields"]["n"], i, "{answer}");
-                break;
-            }
-            assert!(matches!(status, 503 | 504), "pk-{i}: {status}: {answer}");
-            assert!(start.elapsed() < WAIT, "pk-{i}: {answer}");
+    // The last of the others gone, only its own Replicas can answer.
+    b.child.kill().unwrap();
+    let query = json!({ "text": { "query": "note" }, "top_k": 500, "allow_stale": true });
+    let search = "/v1/tenants/default/collections/notes/search";
+    let start = Instant::now();
+    loop {
+        let body = query.to_string();
+        let (status, found) = http(&back.api, "POST", search, Some(MANAGEMENT_KEY), &body);
+        let hits = found["hits"].as_array();
+        if status == 200 && hits.is_some_and(|hits| hits.len() == 210) {
+            break;
         }
+        let known = matches!(status, 200 | 503 | 504);
+        assert!(known && start.elapsed() < WAIT, "{status}: {found}");
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
