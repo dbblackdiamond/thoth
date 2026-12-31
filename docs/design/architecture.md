@@ -895,7 +895,8 @@ What follows, in the background:
    `get` reads the Put from the active or sealing log.
 2. **Indexing.** `thoth-derived` sees the newly sealed range on its next poll, builds its
    Projection chunks, Rowset and Segment (text, filter, IVF lists), and publishes them. From
-   that manifest on, searches find the Put: `Freshness.indexed_seq` covers it.
+   that manifest on, searches find the Put, once step 3 has consumed it too:
+   `Freshness.indexed_seq` then covers it.
 3. **Visibility.** `thoth-visibility-{n}` consumes the Batch. If the Put superseded a Revision,
    the old one is excluded once the Segments cover the new one.
 4. **Throttle.** `report_visibility` feeds the Indexing lag to the Ingest throttle.
@@ -955,8 +956,9 @@ SearchResults {hits, score_kind, incomplete, freshness per Shard, pagination_tok
   a random set per Shard from a seed kept in the pagination token (`search_random`).
 - Pages are stateless: each page reruns the ranking; its token holds the position and a
   fingerprint of the request.
-- A search reads only what the pinned Segments index: Seqs past `indexed_seq` are not searched,
-  and kills past `visibility_seq` still show.
+- A search reads only what the pinned Segments index and the Visibility generation has consumed:
+  Seqs past `indexed_seq`, the lower of the two, are not searched, and kills past
+  `visibility_seq` still show. So a document replaced shows once throughout.
 
 ### 4.4 A Delete job
 

@@ -215,6 +215,10 @@ pub struct SearchView {
     latest: bool,
     /// What the pinned generation excludes.
     exclusions: Exclusions,
+    /// The Seq a Put shows through: the pinned generation's `visibility_seq`. One past it, which
+    /// the Segments may cover already, may replace a Revision the generation does not exclude
+    /// yet: shown, its document would be found twice (thoth-ng-5eyq.118).
+    shown: u64,
 }
 
 impl SearchView {
@@ -222,7 +226,14 @@ impl SearchView {
         let (m, v) = (pin.manifest(), &pin.manifest().visibility);
         let exclusions = Exclusions::new(m, &[&v.direct, &v.jobs], &v.deferred);
         exclusions.take_cached(shared);
+        // The PK snapshot excludes what a Put replaced at once; and without a visibility worker
+        // (`visibility.interval` 0) nothing ever is, so nothing waits for it.
+        let shown = match latest || shared.engine.config.visibility.interval.is_zero() {
+            true => u64::MAX,
+            false => m.derived_checkpoints.visibility_seq,
+        };
         SearchView {
+            shown,
             pk: shared.engine.db.snapshot(),
             shared: Arc::clone(shared),
             pin,
@@ -235,7 +246,8 @@ impl SearchView {
 impl Shard {
     /// Pins the committed manifest and snapshots the PK directory with it. Exclusions are the
     /// pinned visibility generation's (`Snapshot`): a Revision killed by a mutation the
-    /// visibility worker has not consumed yet still shows.
+    /// visibility worker has not consumed yet still shows, and a Put it has not does not, so a
+    /// document replaced shows once throughout.
     pub fn search_view(&self) -> SearchView {
         self.view_of(false)
     }
@@ -276,7 +288,13 @@ impl SearchView {
         self.pin.manifest()
     }
 
-    /// Whether `key` is visible in this view: not excluded by the pinned visibility
+    /// The Seq this view shows every Put through: covered by the pinned Segments, and consumed by
+    /// the pinned visibility generation.
+    pub(crate) fn shown_through(&self) -> u64 {
+        self.manifest().segment_coverage().min(self.shown)
+    }
+
+    /// Whether `key` is visible in this view: consumed and not excluded by the pinned visibility
     /// generation and, for a `LatestExclusions` view, still its Primary key's Current revision
     /// in the PK snapshot (a Revision whose Put no pinned Pack holds was compacted away, so it
     /// is not).
@@ -287,7 +305,7 @@ impl SearchView {
     /// [`Self::is_current`], given `key`'s Primary key where the caller read its Put through
     /// this view's pin ([`Self::read_puts`]), so the Put is not read again (thoth-ng-e6m).
     pub(crate) fn is_current_put(&self, key: DocKey, pk: Option<&[u8]>) -> Result<bool, LogError> {
-        if self.exclusions.contains(&self.shared, key.put_seq)? {
+        if key.put_seq > self.shown || self.exclusions.contains(&self.shared, key.put_seq)? {
             return Ok(false);
         }
         if !self.latest {

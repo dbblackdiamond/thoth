@@ -2563,6 +2563,57 @@ fn the_shards_worker_gathers_the_log_between_apply_steps() {
     }
 }
 
+/// thoth-ng-5eyq.118: between the Segments covering a Put and the Shard's visibility worker
+/// consuming it, a search showed the document twice, its old Revision and its new. The new one
+/// waits for the worker, so the document shows once throughout, and `indexed_seq` says so.
+#[test]
+fn a_document_replaced_shows_once_while_the_segments_are_ahead_of_the_visibility_worker() {
+    let mut c = config();
+    // The Shard's own worker consumes the first Batch, then lets the log gather for longer than
+    // this test runs: the test steps in its place.
+    c.visibility.interval = std::time::Duration::from_millis(1);
+    c.visibility.apply_interval = std::time::Duration::from_secs(3600);
+    c.validate().unwrap();
+    let h = harness_with(c);
+    let shard = h.open_real();
+    let searcher = Arc::new(searcher(&h, &shard));
+    let t = Setup { h, shard, searcher };
+    // The documents found, and the Seq the search says it covers.
+    let search = || {
+        let q = Query {
+            top_k: 1000,
+            ..Default::default()
+        };
+        let r = t.searcher.search(&t.shard.search_view(), &q).unwrap();
+        let mut found: Vec<DocKey> = r.hits.iter().map(|h| h.doc_key).collect();
+        found.sort_unstable_by_key(|k| k.put_seq);
+        (found, r.freshness.indexed_seq)
+    };
+    append(&t.shard, "a", vec![doc("pk-a", "red"), doc("pk-b", "red")]).unwrap();
+    let first = t.shard.committed_seq();
+    eventually("the first Batch consumed", || {
+        let m = Arc::clone(t.shard.pin().manifest());
+        m.derived_checkpoints.visibility_seq == first
+    });
+    t.index();
+    let old = vec![t.key("pk-a"), t.key("pk-b")];
+    assert_eq!(search(), (old.clone(), first));
+
+    append(&t.shard, "b", vec![doc("pk-a", "red"), doc("pk-c", "red")]).unwrap();
+    t.index();
+    let m = Arc::clone(t.shard.pin().manifest());
+    assert!(m.segment_coverage() > m.derived_checkpoints.visibility_seq);
+    assert_eq!(search(), (old, first), "`pk-a` once, as it was");
+    let new = vec![t.key("pk-b"), t.key("pk-a"), t.key("pk-c")];
+    // A view that checks the PK snapshot excludes the old Revision itself: it waits for nothing.
+    let latest = t.shard.search_view_latest();
+    assert!(new.iter().all(|k| latest.is_current(*k).unwrap()));
+
+    let mut w = VisibilityWorker::new(&t.shard, None, t.h.config.clone()).unwrap();
+    run(&mut w, &t.shard);
+    assert_eq!(search(), (new, t.shard.committed_seq()));
+}
+
 /// Two Segments of three keys each, the first key of each deleted and consumed into one run
 /// spanning both, on a Shard reading through `fs`.
 fn two_segments_with_a_run(

@@ -252,7 +252,7 @@ impl Searcher {
         }
         let freshness = Freshness {
             manifest_id: m.manifest_id,
-            indexed_seq: m.segment_coverage(),
+            indexed_seq: view.shown_through(),
             committed_seq: shared.committed_seq(),
             visibility_seq: m.derived_checkpoints.visibility_seq,
         };

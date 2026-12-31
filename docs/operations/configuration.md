@@ -343,9 +343,10 @@ The visibility worker applies deletes and upserts' predecessors to search, per S
 - `index_wait`: with a lagging derived worker, a Delete job costs a wait rather than a read of
   every unindexed Put. Lower it to resolve Delete jobs sooner at the cost of those reads.
 - `apply_interval`: a delete or an upsert's predecessor can stay visible to Snapshot search up
-  to this much longer. Larger values let each step's flushes serve more records (on macOS each
-  is a full flush that holds up the log's commits). A quiet log with a Delete job pending does
-  not wait.
+  to this much longer, and a new document or Revision can show that much later: a document
+  replaced shows once throughout, so the new Revision waits for the old one to go. Larger
+  values let each step's flushes serve more records (on macOS each is a full flush that holds up
+  the log's commits). A quiet log with a Delete job pending does not wait.
 
 ## 12. `vector`: the IVF/PQ vector index
 

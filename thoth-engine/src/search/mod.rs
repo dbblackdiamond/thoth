@@ -14,7 +14,7 @@
 //!
 //! Visibility: a candidate counts unless the pinned Visibility generation (ds2.8) excludes it,
 //! the [`SearchView`]'s exclusions. A Revision killed by a mutation the visibility worker has
-//! not consumed yet still shows. Only a view from `Shard::search_view_latest` also checks each
+//! not consumed yet still shows, and the Put that replaced it does not yet. Only a view from `Shard::search_view_latest` also checks each
 //! candidate against the PK snapshot taken with the pin; the Server does not use one.
 //!
 //! Definitions come from the schema of the manifest a search pins ([`crate::schema`]): per
@@ -493,8 +493,9 @@ pub enum ScoreKind {
     MaxSim,
 }
 
-/// What a result covers: the Segments of `manifest_id` index Seqs through `indexed_seq`, while
-/// the Shard had committed through `committed_seq`. Later Seqs are not searched.
+/// What a result covers: the Puts of `manifest_id` through `indexed_seq`, which its Segments
+/// index and its visibility generation has consumed, while the Shard had committed through
+/// `committed_seq`. Later Seqs are not searched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Freshness {
     pub manifest_id: u64,

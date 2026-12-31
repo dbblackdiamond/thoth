@@ -49,7 +49,8 @@ pub struct VectorHits {
     /// Nearest first, as `(DocKey, distance)` by the definition's metric (squared L2, negated
     /// inner product, or one minus the cosine); ties by DocKey.
     pub hits: Vec<(DocKey, f32)>,
-    /// The last Seq the searched Segments cover: later Puts are not searchable yet.
+    /// The last Seq the view shows Puts through ([`crate::search::Freshness::indexed_seq`]):
+    /// later ones are not searchable yet.
     pub indexed_through: u64,
     /// Segments without lists of a Codebook the manifest lists, searched exactly.
     pub exact_segments: u32,
@@ -396,7 +397,7 @@ impl<'a> Probe<'a> {
             rerank,
             out: VectorHits {
                 hits: Vec::new(),
-                indexed_through: m.segment_coverage(),
+                indexed_through: view.shown_through(),
                 exact_segments: 0,
                 excluded: 0,
                 incomplete: false,
@@ -931,7 +932,8 @@ fn prepared<'q>(d: &Definition, query: &'q [f32]) -> Result<Cow<'q, [f32]>, Vect
 }
 
 /// The rerank a [`search`] without `rerank` left out: `candidates`, approximate ones such
-/// searches found through this `view` (each checked current there), reranked against their raw
+/// searches found through this `view` or an earlier one (each checked current there, and not
+/// again here), reranked against their raw
 /// vectors, the nearest `k` of them, nearest first, ties by DocKey.
 pub(super) fn rerank_candidates(
     d: &Arc<Definition>,
