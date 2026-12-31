@@ -4736,22 +4736,66 @@ fn a_replicated_definition_waits_for_its_primary_replica_and_activates_once_the_
 ) {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    // The first Node leads the Catalog, the others joined to it.
-    let nodes = cluster(&network, &dirs, Duration::from_secs(30));
+    let nodes: Vec<Node> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .map(|config| up(Arc::new(RealFs), &config, &network))
+        .collect();
+    let join = |node: &Node| {
+        let joined = node.coordinator.join(nodes[0].id().to_string());
+        runtime().block_on(joined).unwrap();
+    };
+    join(&nodes[2]);
+    // No report of the second Node's Replica, the Primary Replica, is taken, whichever Node the
+    // Catalog's Leader moves to on a loaded host: each is held at the others, and so are its
+    // calls for their votes, from before it joins them, so it never leads the Catalog and never
+    // commits one itself (thoth-ng-5eyq.88). Not before the third joins: a join has a Node serve
+    // with a handler of its own again.
+    let held = Arc::new(AtomicU64::new(0));
+    // The reports of the others' Replicas: from which Node, at which, and the report.
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let primary = nodes[1].id().as_u128();
+    let others = [&nodes[0], &nodes[2]];
+    let served = others.map(|at| {
+        let (held, taken, to) = (Arc::clone(&held), Arc::clone(&taken), at.id());
+        wrap(&network, to, move |handler| {
+            Arc::new(move |request: Vec<u8>| {
+                let of_primary =
+                    |id: &ciborium::Value| id.deserialized().is_ok_and(|n: u128| n == primary);
+                let votes = (["Vote", "PreVote"].iter())
+                    .any(|kind| carries(&request, kind, "node_id", of_primary));
+                let from = change_from(&request);
+                let report = carries(&request, "Change", "ShardIndexesActive", |report| {
+                    if from != Some(primary) {
+                        let from = from.map(Uuid::from_u128);
+                        taken.lock().unwrap().push((from, to, report.clone()));
+                    }
+                    true
+                });
+                if from == Some(primary) && report {
+                    held.fetch_add(1, Ordering::SeqCst);
+                }
+                match votes || (from == Some(primary) && report) {
+                    true => Box::pin(std::future::pending()),
+                    false => handler(request),
+                }
+            })
+        })
+    });
+    join(&nodes[1]);
     create(&nodes[0], &decl("activated", 1, 3));
     let identity = same(&nodes).collection(1, "activated").unwrap().identity(0);
-    // The Primary Replica on the second Node, whose Catalog changes go to the first, and kept
-    // there until it is cut off: the others elect none meanwhile, however loaded the host.
-    hand_to(&nodes, 1, identity);
     let elect = |on: bool| {
-        for other in [&nodes[0], &nodes[2]] {
+        for other in others {
             replica_on(other, identity)
                 .raft()
                 .runtime_config()
                 .elect(on);
         }
     };
+    // The Primary Replica on the second Node, and kept there until it is cut off: the others
+    // elect none, from before it is handed over.
     elect(false);
+    hand_to(&nodes, 1, identity);
     runtime().block_on(async {
         for i in 0..10 {
             let (status, written) = until_ok(Duration::from_secs(30), || {
@@ -4761,21 +4805,12 @@ fn a_replicated_definition_waits_for_its_primary_replica_and_activates_once_the_
             assert_eq!(status, StatusCode::OK, "{written}");
         }
     });
-    let held = Arc::new(AtomicU64::new(0));
-    let (counted, primary) = (Arc::clone(&held), nodes[1].id().as_u128());
-    let leader = wrap(&network, nodes[0].id(), move |handler| {
-        Arc::new(move |request: Vec<u8>| {
-            let report = carries(&request, "Change", "ShardIndexesActive", |_| true);
-            if change_from(&request) == Some(primary) && report {
-                counted.fetch_add(1, Ordering::SeqCst);
-                return Box::pin(std::future::pending());
-            }
-            handler(request)
-        })
-    });
     let base = format!("{COLLECTIONS}/activated");
     let alter = json!({ "put_fields": { "author": { "text": {} } } }).to_string();
-    let (status, altered) = runtime().block_on(call(&nodes[0].api, "PATCH", &base, &alter));
+    let altered = until_ok(Duration::from_secs(30), || {
+        call(&nodes[0].api, "PATCH", &base, &alter)
+    });
+    let (status, altered) = runtime().block_on(altered);
     assert_eq!(status, StatusCode::OK, "{altered}");
     let pending = |node: &Node| {
         let c = node
@@ -4807,7 +4842,12 @@ fn a_replicated_definition_waits_for_its_primary_replica_and_activates_once_the_
         },
     );
     let (c, new) = pending(&nodes[0]);
-    assert!(new.is_some(), "active without its Primary Replica: {c:?}");
+    assert!(
+        new.is_some(),
+        "active without its Primary Replica: {c:?}; the Primary Replica is on {:?}, and these reports were taken: {:?}",
+        primary_of(&nodes, identity).map(|p| nodes[p].id()),
+        taken.lock().unwrap()
+    );
     assert_eq!(c.shards[0].reported_primary, None, "{c:?}");
     let by_author = json!({ "text": { "query": "replicated", "fields": [{ "field": "author" }] }, "top_k": 10 });
     let (status, refused) = search(&nodes[0], "activated", &by_author);
@@ -4821,7 +4861,7 @@ fn a_replicated_definition_waits_for_its_primary_replica_and_activates_once_the_
     // The Primary Replica's Node cut off: another Data Replica is elected and reports it.
     elect(true);
     let lost = nodes[1].id().to_string();
-    for other in [&nodes[0], &nodes[2]] {
+    for other in others {
         network.partition(&lost, &other.id().to_string());
     }
     until(
@@ -4839,7 +4879,9 @@ fn a_replicated_definition_waits_for_its_primary_replica_and_activates_once_the_
     );
     let (status, found) = search(&nodes[2], "activated", &by_author);
     assert_eq!(status, StatusCode::OK, "{found}");
-    restore(&network, nodes[0].id(), leader);
+    for (other, handler) in others.into_iter().zip(served) {
+        restore(&network, other.id(), handler);
+    }
     for node in nodes {
         stop(node);
     }
