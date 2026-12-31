@@ -1386,14 +1386,14 @@ impl Sim {
     }
 
     /// Stops a Data Replica, all caught up, while 50 to 150 writes commit through the Primary
-    /// Replica; the third Data Replica builds a snapshot and purges its Replication WAL through
-    /// their last, and the Primary Replica's role passes to it (openraft's Primary Replica purges
-    /// nothing a Data Replica it replicates to may still be sent). Started again, the Data Replica
-    /// stopped is behind the purge: it is sent a Shard snapshot, which it installs over its state
-    /// as a new Replica generation (RS7). One time in two its power is cut at a step of the
-    /// install drawn from [`INSTALL_STEPS`]: it reopens on the one generation its selection
-    /// record names, and is sent a Shard snapshot again if that is the one switched from. It
-    /// catches up and reads alike by the next settle, which checks RS7 again.
+    /// Replica; the third Data Replica is made to build a snapshot and purge its Replication WAL
+    /// through their last, where the Primary Replica keeps [`KEEP`] entries, and the Primary
+    /// Replica's role passes to it. Started again, the Data Replica stopped is behind the purge:
+    /// it is sent a Shard snapshot, which it installs over its state as a new Replica generation
+    /// (RS7). One time in two its power is cut at a step of the install drawn from
+    /// [`INSTALL_STEPS`]: it reopens on the one generation its selection record names, and is
+    /// sent a Shard snapshot again if that is the one switched from. It catches up and reads
+    /// alike by the next settle, which checks RS7 again.
     async fn install_over_state(&mut self) {
         self.log("install over state: links healed, no message lost or delayed".to_owned());
         self.group.net.heal();

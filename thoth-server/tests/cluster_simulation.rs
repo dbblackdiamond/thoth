@@ -3203,8 +3203,7 @@ impl Sim {
     /// the step writes to the Shard until a Data Replica neither kept away nor the Primary
     /// Replica purged its Replication WAL past the last entry any Replica held once the one on
     /// `d` was away, within [`BEHIND_WITHIN`]; the role of Primary Replica then handed to that
-    /// Data Replica, as openraft's Primary Replica purges nothing a Replica it replicates to may
-    /// still be sent; then Node `d` brought back. Its Replica is behind the retained Replication
+    /// Data Replica; then Node `d` brought back. Its Replica is behind the retained Replication
     /// WAL (RS5): it is sent a Shard snapshot over the Node transport, which it installs as a
     /// new Replica generation (RS7), waited for within [`INSTALL_WITHIN`]. With `interrupt`, the
     /// power of Node `d` is cut at that step of the install ([`INSTALL_POINTS`]) once it is back,

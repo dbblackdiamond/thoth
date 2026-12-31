@@ -185,15 +185,19 @@ pub enum Start {
 /// entries at most, however rarely its Engine seals, and a Replica up to 10,000 entries behind,
 /// a Data Replica stopped meanwhile among them, catches up from it, not from a Shard snapshot
 /// (RS5). Every Replica keeps as many, as any may be the next Primary Replica, which knows how
-/// far behind the others are only once elected; openraft's Primary Replica purges nothing a
-/// Replica it replicates to may still be sent. A Replica further behind is sent a Shard
-/// snapshot, installed over its state as a new Replica generation (RS7).
+/// far behind the others are only once elected. A Replica further behind is sent a Shard
+/// snapshot, installed over its state as a new Replica generation (RS7). One that is gone,
+/// stopped, cut off or its answers lost, holds back no purge: openraft puts one off only while it
+/// may read the log for a Replica, until a message to it fails. Its Primary Replica then holds
+/// past those 11,000 only what its group writes while a Shard snapshot is tried on it, a minute
+/// at a time in a Server.
 ///
 /// shortcut: the retention is counted in entries, each up to a Batch's frames, and each costs
-/// the Replication WAL's index some 50 bytes of memory; count it in bytes, and size it per Node
-/// for its many groups (thoth-ng-5eyq.26). An unreachable Replica holds its Primary Replica's
-/// purge until it is reached again or leaves the group, so that Replication WAL grows meanwhile
-/// (thoth-ng-5eyq.26).
+/// the Replication WAL's index some 50 bytes of memory; and in two cases the Primary Replica's
+/// grows past it without a limit: for a Replica that answers but is slower than its group's
+/// writes, which openraft may read the log for all along, and while a Shard snapshot is in
+/// transfer ([`StateMachine::try_create_snapshot_builder`]). Count it in bytes, size it per Node
+/// for its many groups, and bound both cases by it (thoth-ng-5eyq.26.4).
 pub fn config() -> Arc<openraft::Config> {
     let config = openraft::Config {
         cluster_name: "shard".to_owned(),
@@ -2269,8 +2273,11 @@ impl RaftStateMachine<Types> for StateMachine {
     /// [`Self::get_snapshot_builder`], unless openraft would then purge past a Shard snapshot
     /// in transfer, through `keep` entries before the build's: the Replica installing it would
     /// be behind the purge again (RS5). The build waits for openraft's next try, as many entries
-    /// later as its policy says, so the Replication WAL holds more meanwhile; a transfer ends,
-    /// or openraft drops it.
+    /// later as its policy says.
+    ///
+    /// shortcut: the Replication WAL grows for as long as the transfer lasts, without a limit;
+    /// let the purge overtake a transfer past the bound on what a Replica is kept
+    /// (thoth-ng-5eyq.26.4).
     async fn try_create_snapshot_builder(&mut self, _force: bool) -> Option<Checkpointer> {
         let builder = self.get_snapshot_builder().await;
         let at = builder.at.as_ref().and_then(|(_, m)| m.last_log_id);

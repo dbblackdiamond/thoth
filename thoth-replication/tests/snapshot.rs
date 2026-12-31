@@ -265,8 +265,7 @@ fn a_transfer_held_while_2100_writes_commit_installs_once_and_its_replica_catche
 
 /// The Data Replicas of a fresh group of `setup`: the Primary Replica `p`, `d`, stopped after
 /// 10 writes while `n` more commit, and `q`, to which the Primary Replica's role then passes, and
-/// `d` started again. openraft's Primary Replica purges no entry a Replica it replicates to may
-/// still be sent, so `d` is behind only one that purged its Replication WAL as a Data Replica.
+/// `d` started again: `q` purged its Replication WAL as a Data Replica, by the retention alone.
 async fn handed_over_while_down(setup: Setup, n: usize) -> (Group, [NodeId; 3]) {
     let mut g = Group::start(setup).await;
     let p = g.wait_primary(None).await;
@@ -1171,6 +1170,72 @@ fn the_replication_wal_stays_bounded_under_continuous_writes_however_rarely_the_
         let purged = wal.get_log_state().await.unwrap().last_purged_log_id;
         assert_eq!(purged.map(|p| p.index), durable.map(|e| e.index));
     });
+}
+
+/// A Data Replica and a Search-only Replica stopped, cut off or their answers lost, while their
+/// group commits 6,000 entries under a tenth of the production cadence and retention, hold back
+/// no purge of their Primary Replica's Replication WAL (RS5) but until the messages under way to
+/// them fail: it holds 4,000 entries at most, some 3 s of these writes past the retention, and
+/// the retention alone at the end, while each lacks more than those 4,000. Back, each installs a
+/// Shard snapshot and holds the Primary Replica's Canonical log.
+#[test]
+fn a_replica_gone_holds_back_no_purge_of_its_primary_replica() {
+    const EVERY: u64 = 100;
+    const KEEP: u64 = 1_000;
+    const MOST: u64 = 4_000;
+    for gone in [None, Some(Link::Cut), Some(Link::Deaf)] {
+        run(async {
+            let mut setup = unsealed(Setup::paused(35));
+            setup.config = purging(EVERY, KEEP);
+            let mut g = Group::start(setup).await;
+            let p = g.wait_primary(None).await;
+            write_all(&g, p, "before", 10).await;
+            g.add_search_only(p, 4).await;
+            g.wait_all_applied(p).await;
+            let away = [if p == 1 { 2 } else { 1 }, 4];
+            for id in away {
+                match gone {
+                    None => g.stop_member(id).await,
+                    Some(link) => {
+                        for other in g.ids() {
+                            g.net.set(id, other, link);
+                            g.net.set(other, id, link);
+                        }
+                    }
+                }
+            }
+            let mut wal = g.members[&p].wal.clone().unwrap();
+            let (mut held, mut most, mut last) = (0, 0, 0);
+            for i in 0..6_000 {
+                g.write(p, &format!("op-{i}"), "v").await.unwrap();
+                let state = wal.get_log_state().await.unwrap();
+                last = state.last_log_id.map_or(0, |l| l.index);
+                held = last - state.last_purged_log_id.map_or(0, |l| l.index);
+                most = most.max(held);
+            }
+            let replication = g.metrics(p).replication.unwrap();
+            for id in away {
+                let matched = replication[&id].map_or(0, |l| l.index);
+                assert!(
+                    last - matched > MOST,
+                    "{gone:?}: Replica {id} holds entry {matched} of {last}: not behind enough"
+                );
+            }
+            assert!(most <= MOST, "{gone:?}: {most} entries held");
+            assert!(held <= KEEP + 2 * EVERY, "{gone:?}: {held} held at the end");
+            g.net.heal();
+            if gone.is_none() {
+                for id in away {
+                    g.start_member(id).await;
+                }
+            }
+            g.wait_all_applied(p).await;
+            for id in away {
+                assert!(g.generations(id).2 >= Some(1), "{gone:?}: Replica {id}");
+                assert_eq!(records(&g.shard(id)), records(&g.shard(p)));
+            }
+        });
+    }
 }
 
 /// p50, p99 and max of `times`, in ms, and their count.

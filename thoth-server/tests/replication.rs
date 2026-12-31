@@ -3181,10 +3181,9 @@ fn retaining(configs: impl IntoIterator<Item = Config>) -> Vec<Config> {
 
 /// Node `n` stopped as a process killed, while `nodes`, the others, commit `writes` through
 /// their Shard's group; the role of Primary Replica then handed to Node `to`, not the Primary
-/// Replica meanwhile, once it purged its Replication WAL past the entries Node `n` holds
-/// (openraft's Primary Replica purges nothing a Data Replica it replicates to may still be
-/// sent); Node `n` then restarted on `config`, still partitioned from the others, for the
-/// caller to heal. Node `n`'s Replica is behind the retained Replication WAL.
+/// Replica meanwhile, once it purged its Replication WAL past the entries Node `n` holds;
+/// Node `n` then restarted on `config`, still partitioned from the others, for the caller to
+/// heal. Node `n`'s Replica is behind the retained Replication WAL.
 fn behind_the_purge(
     network: &Arc<InMemoryNetwork>,
     nodes: &mut Vec<Node>,
