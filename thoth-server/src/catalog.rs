@@ -1643,15 +1643,15 @@ impl Catalog {
                 let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
                     .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
                 let named = format!("Shard {shard} of Collection {id}");
+                if s.replicated() {
+                    return Err(format!(
+                        "{named} is replicated: its reset starts its Replication group anew"
+                    ));
+                }
                 if read.is_none() && names || read.is_some_and(|read| read != s.primary_term) {
                     return Err(format!(
                         "{named} is at Primary term {}, which is not what the call read: it may be placed elsewhere since: call again",
                         s.primary_term
-                    ));
-                }
-                if s.replicated() {
-                    return Err(format!(
-                        "{named} is replicated: its reset starts its Replication group anew"
                     ));
                 }
                 match (state, &s.moving) {
