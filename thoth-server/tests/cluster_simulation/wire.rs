@@ -51,14 +51,36 @@ static CARRIER: LazyLock<Runtime> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// Two Nodes, `(by, of)`: the first makes the connections.
+type Pair = (String, String);
+
 pub struct Wire {
     network: Arc<InMemoryNetwork>,
     /// The process last started at each address.
     nodes: Mutex<HashMap<String, Listener>>,
     /// When each Node `(by, of)` was brought something of the other on a connection it made, its
     /// making and its end among them.
-    heard: Mutex<HashMap<(String, String), Vec<Instant>>>,
+    heard: Mutex<HashMap<Pair, Vec<Instant>>>,
+    /// From when to when something was under way [`SILENT`] or longer, either way, on a connection
+    /// each Node `(by, of)` made to the other, or the connection itself was being made.
+    stuck: Mutex<HashMap<Pair, Vec<[Instant; 2]>>>,
     start: Instant,
+}
+
+/// Something under way since then, on a connection the first Node makes or made to the second, until
+/// it is dropped: arrived, or its connection over ([`Wire::stuck`]).
+struct UnderWay<'a>(&'a Wire, (&'a str, &'a str), Instant);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        let UnderWay(wire, (by, of), since) = self;
+        let now = Instant::now();
+        if now.duration_since(*since) >= SILENT {
+            let mut stuck = lock(&wire.stuck);
+            let times = stuck.entry(((*by).to_owned(), (*of).to_owned()));
+            times.or_default().push([*since, now]);
+        }
+    }
 }
 
 /// Where a Node's process takes connections, and whether its power was cut.
@@ -95,6 +117,7 @@ impl Wire {
             network,
             nodes: Mutex::default(),
             heard: Mutex::default(),
+            stuck: Mutex::default(),
             start: Instant::now(),
         })
     }
@@ -164,7 +187,11 @@ impl Wire {
             self.message(&to, &from, REOPEN).await;
             node
         };
-        let node = tokio::time::timeout(CONNECT_TIMEOUT, made).await?;
+        let made = async {
+            let _under_way = UnderWay(&self, (&from, &to), Instant::now());
+            tokio::time::timeout(CONNECT_TIMEOUT, made).await
+        };
+        let node = made.await?;
         self.hears(&from, &to);
         let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
         let Listener(takes, its_dark) = node.ok_or_else(refused)?;
@@ -180,24 +207,26 @@ impl Wire {
         let (End(near, near_dark, a), End(far, far_dark, b)) = (near, far);
         let ((from_near, to_near), (from_far, to_far)) = (halves(a), halves(b));
         let hears = || self.hears(&near, &far);
+        let since = || UnderWay(&self, (&near, &far), Instant::now());
         tokio::select! {
-            closed = self.one_way((&near, &near_dark), &far, from_near, to_far, || {}) => {
+            closed = self.one_way((&near, &near_dark), &far, (from_near, to_far), since, || {}) => {
                 if closed {
                     hears();
                 }
             }
-            _ = self.one_way((&far, &far_dark), &near, from_far, to_near, hears) => {}
+            _ = self.one_way((&far, &far_dark), &near, (from_far, to_near), since, hears) => {}
         }
     }
 
     /// Brings `to` what `from` writes to a connection, and its end of it, `arrived` called at each;
-    /// or, no process holding `to`'s end any more, tells `from` so: whether it did.
-    async fn one_way(
+    /// or, no process holding `to`'s end any more, tells `from` so: whether it did. Each flight holds
+    /// what `since` makes as it is sent, until it arrives.
+    async fn one_way<U>(
         &self,
         (from, dark): (&str, &AtomicBool),
         to: &str,
-        mut read: OwnedReadHalf,
-        mut write: OwnedWriteHalf,
+        (mut read, mut write): (OwnedReadHalf, OwnedWriteHalf),
+        since: impl Fn() -> U,
         arrived: impl Fn(),
     ) -> bool {
         let (sent, mut under_way) = unbounded_channel();
@@ -208,14 +237,14 @@ impl Wire {
                 let n = read.read(&mut bytes).await.unwrap_or(0);
                 bytes.truncate(n);
                 let room = Arc::clone(&window).acquire_many_owned(n as u32).await;
-                let _ = sent.send((bytes, self.message(from, to, RESEND), room));
+                let _ = sent.send((bytes, self.message(from, to, RESEND), (room, since())));
                 if n == 0 {
                     return pending().await;
                 }
             }
         };
         let arrives = async {
-            while let Some((bytes, message, _room)) = under_way.recv().await {
+            while let Some((bytes, message, _held)) = under_way.recv().await {
                 message.await;
                 if dark.load(Ordering::SeqCst) {
                     return pending().await;
@@ -245,7 +274,10 @@ impl Wire {
 
     /// The longest Node `by` was brought nothing of Node `of`, on the connections it made, up to `at`
     /// or to a second before it, as it may have reached it again before it logged that it was gone;
-    /// and how often it was brought something in the 7 s before `at`, for a report.
+    /// and how often it was brought something in the 7 s before `at`, for a report. Or, if longer,
+    /// how long something was under way between the two in those 7 s ([`Wire::stuck`]): a ping goes
+    /// unanswered too while what a cut held before it or its answer arrives, late
+    /// (thoth-ng-5eyq.122).
     pub fn silence(&self, by: &str, of: &str, at: Instant) -> (Duration, usize) {
         let heard = lock(&self.heard);
         let times = heard.get(&(by.to_owned(), of.to_owned()));
@@ -263,6 +295,12 @@ impl Wire {
         for t in times[since(1)..].iter().chain([&at]) {
             silence = silence.max(t.saturating_duration_since(last));
             last = *t;
+        }
+        let stuck = lock(&self.stuck);
+        let stuck = stuck.get(&(by.to_owned(), of.to_owned()));
+        let lately = at.checked_sub(Duration::from_secs(7)).unwrap_or(at);
+        for [from, until] in stuck.into_iter().flatten().filter(|[_, u]| *u >= lately) {
+            silence = silence.max((*until).min(at).saturating_duration_since(*from));
         }
         (silence, times.len() - since(7))
     }
@@ -403,6 +441,48 @@ fn answered(from: &Echo, to: &str, request: u8) {
             true
         }
     });
+}
+
+/// thoth-ng-5eyq.122: what is stuck on a connection for [`SILENT`] is a silence too, though other
+/// answers arrive on it meanwhile: a ping behind it goes unanswered, and the Node is marked gone.
+#[test]
+fn what_a_cut_holds_on_a_connection_is_a_silence_while_answers_sent_before_it_arrive() {
+    let (network, wire) = wire();
+    let (a, b) = (echo(&wire, "a"), echo(&wire, "b"));
+    // Each request is answered after as many tenths of a second as it says.
+    network.serve(
+        "b",
+        Arc::new(|request| {
+            Box::pin(async move {
+                tokio::time::sleep(ms(100) * u32::from(request[0])).await;
+                request
+            })
+        }),
+    );
+    answered(&a, "b", 0);
+    let calls = &a.calls;
+    let call = |tenths: u8| calls.call("b", vec![tenths]);
+    runtime().block_on(async {
+        let answers = futures_util::future::join_all([5, 10, 15, 20, 25].map(call));
+        let cut = async {
+            tokio::time::sleep(ms(200)).await;
+            network.cut_one_way("a", "b");
+            let since = Instant::now();
+            let held = async { assert_eq!(call(0).await, Ok(vec![0])) };
+            let heals = async {
+                tokio::time::sleep(ms(2_200)).await;
+                network.uncut_one_way("a", "b");
+            };
+            tokio::join!(held, heals);
+            since
+        };
+        let (answers, since) = tokio::join!(answers, cut);
+        assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+        let silence = |after: u64| wire.silence("a", "b", since + ms(after)).0;
+        assert!(silence(1_000) < SILENT, "{:?}", silence(1_000));
+        assert!(silence(2_100) >= SILENT, "{:?}", silence(2_100));
+    });
+    drop(b);
 }
 
 /// Messages lost are sent again, so no call fails; and a delay is a latency: 2 MiB each way under up

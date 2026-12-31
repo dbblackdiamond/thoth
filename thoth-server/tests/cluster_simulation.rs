@@ -4956,7 +4956,8 @@ fn marks(sim: &Sim) -> Vec<Mark> {
 
 /// Over HTTP/2, the faults healed and every Node up: no Node is marked gone still
 /// [`MARKS_CLEAR_WITHIN`] later; and each marked gone all along had sent the one that marked it
-/// nothing that arrived for [`wire::SILENT`], on the connections that one made.
+/// nothing that arrived for [`wire::SILENT`], on the connections that one made, or something was
+/// under way on one as long.
 fn check_marks(sim: &Arc<Sim>) {
     let Some(wire) = &sim.wire else {
         return;
@@ -4992,7 +4993,7 @@ fn check_marks(sim: &Arc<Sim>) {
         if silence < wire::SILENT {
             let at = m.at.saturating_duration_since(sim.start).as_secs_f64();
             sim.violation(format!(
-                "n{of} was marked gone by n{by} (start {start}) at {at:.3}s, silent to it for {silence:?} at most: n{by} was brought something of it {heard} times in the 7 s before"
+                "n{of} was marked gone by n{by} (start {start}) at {at:.3}s, silent to it, or something under way between them, for {silence:?} at most: n{by} was brought something of it {heard} times in the 7 s before"
             ));
         }
     }
