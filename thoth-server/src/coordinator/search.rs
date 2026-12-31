@@ -2,7 +2,7 @@
 //! per Shard, merged per clause by native score, fused once, then only the page's hits fetched
 //! through the same views. A Shard searched as one on another Node keeps no view past the
 //! clauses: its rerank, rescore and fetch name DocKeys, each on a new view, and a candidate
-//! that died in between is dropped (clustering design section 6.2). Pages are stateless: each
+//! that died in between is read all the same (clustering design section 6.2). Pages are stateless: each
 //! reruns the ranking for `top_k` and its token holds the position reached and a fingerprint of
 //! the request. The empty search (no clause, no filter) draws a random set from each Shard
 //! instead, from a seed the token keeps. Through the transport (`shard_service`), each round is
@@ -714,7 +714,7 @@ fn documents_of(
 ) -> Result<Vec<(DocKey, Document)>, ApiError> {
     let mut documents = Vec::with_capacity(read.len());
     for (key, revision) in read {
-        // Pinned by the view that ranked it, so always there; by key, one that died or was
+        // Pinned by the view that ranked it, so always there; by key, one that died and was
         // compacted away since is not, and is dropped.
         let Some(revision) = revision else { continue };
         let mut document = codec.document(&revision, vectors.is_some())?;
@@ -1888,9 +1888,12 @@ mod tests {
     }
 
     /// Over HTTP nothing runs between two rounds of one search, so the rounds are driven here
-    /// as the coordinator runs them: the clauses, then the rerank, rescore and fetch by key.
+    /// as the coordinator runs them: the clauses, then the rerank, rescore and fetch by key. A
+    /// document replaced between two of them was missing from the answer, as unmarked: its new
+    /// Revision is not ranked (thoth-ng-5eyq.119). Each round reads the Revisions ranked, as a
+    /// search of the Shards of one Node does through its one view.
     #[test]
-    fn a_candidate_deleted_after_the_clauses_round_is_dropped_by_each_later_round() {
+    fn a_candidate_that_dies_after_the_clauses_round_is_kept_by_each_later_round() {
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1934,33 +1937,45 @@ mod tests {
         drop(view);
         let keys: Vec<DocKey> = lists.text.unwrap().iter().map(|h| h.0).collect();
         assert_eq!(keys.len(), 4);
-        let dead = shard_ops::get(shard, b"doc-0").unwrap().unwrap().doc_key;
-        rt.block_on(c.delete_document(("default", "notes", "doc-0"), None))
+        // One replaced, one deleted.
+        let dead = [b"doc-0", b"doc-1"].map(|pk| {
+            let found = shard_ops::get(shard, pk).unwrap();
+            found.unwrap().doc_key
+        });
+        let replacing = json!({ "fields": { "title": "note anew" },
+            "vectors": { "embedding": [1.0, 0.0], "tokens": [[1.0, 0.0]] } });
+        let replaced = c.put_document(("default", "notes", "doc-0"), None, from(replacing));
+        rt.block_on(replaced).unwrap();
+        rt.block_on(c.delete_document(("default", "notes", "doc-1"), None))
             .unwrap();
         let started = Instant::now();
-        while shard.shard.search_view().is_current(dead).unwrap() {
+        while dead
+            .iter()
+            .any(|k| shard.shard.search_view().is_current(*k).unwrap())
+        {
             assert!(
                 started.elapsed() < Duration::from_secs(60),
-                "the delete shows"
+                "the replacement and the delete show"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        // Each later round takes a view of its own, in which the candidate is dead.
-        let live: BTreeSet<DocKey> = keys.iter().copied().filter(|k| *k != dead).collect();
+        // Each later round takes a view of its own, in which both candidates are dead.
+        let ranked: BTreeSet<DocKey> = keys.iter().copied().collect();
         let reranked = shard_ops::rerank_by_key(shard, clauses.clone(), keys.clone()).unwrap();
         let rescored = shard_ops::rescore_by_key(shard, clauses.clone(), keys.clone()).unwrap();
         let fetched = shard_ops::fetch_by_key(shard, keys).unwrap();
-        assert_eq!(reranked.iter().map(|h| h.0).collect::<BTreeSet<_>>(), live);
-        assert_eq!(rescored.iter().map(|h| h.0).collect::<BTreeSet<_>>(), live);
+        let of = |keys: Vec<DocKey>| keys.into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(of(reranked.iter().map(|h| h.0).collect()), ranked);
+        assert_eq!(of(rescored.iter().map(|h| h.0).collect()), ranked);
         let fetched = fetched.iter().filter(|(_, r)| r.is_some());
-        assert_eq!(fetched.map(|(k, _)| *k).collect::<BTreeSet<_>>(), live);
-        // And the search still succeeds, without it.
+        assert_eq!(of(fetched.map(|(k, _)| *k).collect()), ranked);
+        // And the next search has the one replaced, once, and not the one deleted.
         let pks: Vec<String> = (search().unwrap().hits.into_iter())
             .map(|h| h.document.pk)
             .collect();
         assert_eq!(pks.len(), 3);
-        assert!(!pks.contains(&"doc-0".to_owned()), "{pks:?}");
+        assert!(!pks.contains(&"doc-1".to_owned()), "{pks:?}");
     }
 
     /// thoth-ng-5eyq.11: a token naming no Replica encodes as before, 40 or 56 hex digits, and

@@ -1344,8 +1344,11 @@ fn a_rescored_search_rescores_in_one_call_to_each_other_node_holding_part_of_its
     assert_eq!(runtime().block_on(stale), Err(ApiError::Misrouted(version)));
 }
 
+/// thoth-ng-5eyq.119: a document replaced as a search's later round arrives at its Node was
+/// missing from the answer, as unmarked, its new Revision not ranked. The answer is the one of
+/// the documents ranked, as from the one view a single Server keeps: one deleted meanwhile too.
 #[test]
-fn a_hit_that_died_before_the_rerank_the_rescore_or_the_fetch_is_dropped() {
+fn a_hit_replaced_or_deleted_before_the_rerank_the_rescore_or_the_fetch_is_kept() {
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
     let nodes = tuned_cluster(&network, &dirs, Duration::from_secs(30), coded);
@@ -1361,12 +1364,12 @@ fn a_hit_that_died_before_the_rerank_the_rescore_or_the_fetch_is_dropped() {
     let victims: Vec<String> = (0..20)
         .map(|i| format!("doc-{i}"))
         .filter(|pk| c.shard_of(pk.as_bytes()) == at)
-        .take(3)
+        .take(6)
         .collect();
-    // The next op of the name armed that Node 1 is sent, once the clauses round has ranked the
-    // victim armed with it: Node 1 deletes the victim, and serves the op once an op of the same
-    // keys no longer finds it.
-    type Armed = Arc<Mutex<Option<(&'static str, String)>>>;
+    // The next op of the name armed that Node 1 is sent, once the clauses round has ranked both
+    // victims armed with it: Node 1 replaces the first and deletes the second, and serves the op
+    // once a search there shows both.
+    type Armed = Arc<Mutex<Option<(&'static str, [String; 2])>>>;
     let (armed, holder) = (Armed::default(), Arc::downgrade(&nodes[1].coordinator));
     let fired = Arc::clone(&armed);
     network.wrap(&ids[1].to_string(), move |inner| {
@@ -1374,7 +1377,7 @@ fn a_hit_that_died_before_the_rerank_the_rescore_or_the_fetch_is_dropped() {
             move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
                 let (inner, holder) = (Arc::clone(&inner), holder.clone());
                 let op = shard_op(&request);
-                let victim = {
+                let victims = {
                     let mut armed = fired.lock().unwrap();
                     let now = armed
                         .as_ref()
@@ -1382,36 +1385,27 @@ fn a_hit_that_died_before_the_rerank_the_rescore_or_the_fetch_is_dropped() {
                     now.then(|| armed.take().unwrap().1)
                 };
                 Box::pin(async move {
-                    if let Some(pk) = victim {
-                        // How many of its keys the op finds: a dead one is left out.
-                        let found = |answer: Vec<u8>| {
-                            let answer: Result<ShardResponse, ApiError> =
-                                ciborium::from_reader(&answer[..]).unwrap();
-                            match answer {
-                                Ok(ShardResponse::Fetch { revisions }) => {
-                                    let parts = revisions.iter().flatten();
-                                    parts.flatten().filter(|(_, r)| r.is_some()).count()
-                                }
-                                Ok(ShardResponse::Rerank { hits }) => {
-                                    hits.iter().flatten().map(Vec::len).sum()
-                                }
-                                Ok(ShardResponse::Rescore { hits }) => {
-                                    hits.iter().flatten().map(Vec::len).sum()
-                                }
-                                answer => panic!("{answer:?}"),
-                            }
-                        };
-                        let live = found(inner(request.clone()).await);
+                    if let Some([replaced, deleted]) = victims {
                         let node = holder.upgrade().unwrap();
-                        let at = ("default", "articles", pk.as_str());
-                        node.delete_document(at, None).await.unwrap();
-                        drop(node);
+                        let [replaced, deleted] = [replaced.as_str(), deleted.as_str()];
+                        let at = |pk| ("default", "articles", pk);
+                        let anew = json!({ "fields": { "title": "anew" } });
+                        let anew = serde_json::from_value(anew).unwrap();
+                        node.put_document(at(replaced), None, anew).await.unwrap();
+                        node.delete_document(at(deleted), None).await.unwrap();
                         let start = Instant::now();
-                        while found(inner(request.clone()).await) == live {
-                            assert!(
-                                start.elapsed() < Duration::from_secs(60),
-                                "the delete shows"
-                            );
+                        loop {
+                            let every = serde_json::from_value(json!({ "top_k": 100 })).unwrap();
+                            let found = node.search(("default", "articles"), every).await;
+                            let hits = found.unwrap().hits;
+                            let title = |pk: &str| {
+                                let hit = hits.iter().find(|h| h.document.pk == pk);
+                                hit.map(|h| h.document.fields["title"].clone())
+                            };
+                            if title(replaced) == Some("anew".into()) && title(deleted).is_none() {
+                                break;
+                            }
+                            assert!(start.elapsed() < Duration::from_secs(60), "both show");
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
                     }
@@ -1425,18 +1419,20 @@ fn a_hit_that_died_before_the_rerank_the_rescore_or_the_fetch_is_dropped() {
     let vector = json!({ "vector": near, "top_k": 20 });
     let text = json!({ "text": { "query": "search" }, "top_k": 20 });
     let rescored = json!({ "text": { "query": "search" }, "rescore": rescore(20), "top_k": 20 });
-    for (op, request, victim) in [
-        ("Rerank", &vector, &victims[0]),
-        ("Fetch", &text, &victims[1]),
-        ("Rescore", &rescored, &victims[2]),
+    for (op, request, victims) in [
+        ("Rerank", &vector, &victims[0..2]),
+        ("Fetch", &text, &victims[2..4]),
+        ("Rescore", &rescored, &victims[4..6]),
     ] {
         let before = pks(&searched(&nodes[0], "articles", request));
-        assert!(before.contains(victim), "{before:?}");
-        *armed.lock().unwrap() = Some((op, victim.clone()));
+        assert!(victims.iter().all(|v| before.contains(v)), "{before:?}");
+        *armed.lock().unwrap() = Some((op, [victims[0].clone(), victims[1].clone()]));
         let found = pks(&searched(&nodes[0], "articles", request));
         assert!(armed.lock().unwrap().is_none(), "Node 1 was sent a {op}");
-        assert_eq!(found.len(), before.len() - 1, "{found:?}");
-        assert!(!found.contains(victim), "{found:?}");
+        assert_eq!(found, before, "{op}");
+        // The next search ranks neither: one is deleted, the other no longer matches.
+        let after = pks(&searched(&nodes[0], "articles", request));
+        assert!(!victims.iter().any(|v| after.contains(v)), "{after:?}");
     }
 }
 

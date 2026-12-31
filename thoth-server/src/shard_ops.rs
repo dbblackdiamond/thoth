@@ -208,15 +208,15 @@ pub fn fetch(
 
 /// [`rerank`] of `keys`, found by an earlier round, through a new view of the Shard: nothing of
 /// that round is needed, as for a Shard on another Node (clustering design section 6.2). A key
-/// that died since is dropped. Blocking.
+/// that died since is read all the same, as through the view that found it: live in the search's
+/// first round, it is a hit of the search, and a document replaced since would be missing, its
+/// new Revision not ranked (thoth-ng-5eyq.119). One compacted away since is dropped. Blocking.
 pub fn rerank_by_key(
     shard: &ShardHost,
     clauses: Clauses,
     keys: Vec<DocKey>,
 ) -> Result<Vec<(DocKey, f32)>, ApiError> {
-    let view = shard.shard.search_view();
-    let keys = current(&view, keys)?;
-    rerank(shard, &view, clauses, keys)
+    rerank(shard, &shard.shard.search_view(), clauses, keys)
 }
 
 /// [`rescore`] of `keys` through a new view of the Shard, as [`rerank_by_key`]. Blocking.
@@ -225,9 +225,7 @@ pub fn rescore_by_key(
     clauses: Clauses,
     keys: Vec<DocKey>,
 ) -> Result<Vec<(DocKey, f64)>, ApiError> {
-    let view = shard.shard.search_view();
-    let keys = current(&view, keys)?;
-    rescore(shard, &view, clauses, keys)
+    rescore(shard, &shard.shard.search_view(), clauses, keys)
 }
 
 /// [`fetch`] of `keys` through a new view of the Shard, as [`rerank_by_key`]. Blocking.
@@ -235,21 +233,7 @@ pub fn fetch_by_key(
     shard: &ShardHost,
     keys: Vec<DocKey>,
 ) -> Result<Vec<(DocKey, Option<Revision>)>, ApiError> {
-    let view = shard.shard.search_view();
-    let keys = current(&view, keys)?;
-    fetch(&view, keys)
-}
-
-/// Those of `keys` still current in `view`, in their order: the rounds after the clauses check
-/// liveness again, as the engine's rerank and rescore trust their view's clauses to have.
-fn current(view: &SearchView, keys: Vec<DocKey>) -> Result<Vec<DocKey>, ApiError> {
-    let mut live = Vec::with_capacity(keys.len());
-    for key in keys {
-        if view.is_current(key).map_err(read_error)? {
-            live.push(key);
-        }
-    }
-    Ok(live)
+    fetch(&shard.shard.search_view(), keys)
 }
 
 /// The Shard's share of a Codebook training's sample of `field_id`'s vector definition: up to
