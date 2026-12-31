@@ -406,10 +406,10 @@ pub enum Change {
     /// empty; the Shard records the version as its reset ([`ShardRange::reset`]). Lossy: every
     /// document the Shard held is gone. Refused for a Node not in the cluster, draining or placed
     /// already, and for a Shard with a Move listed. `read` is the Primary term of the Shard whose
-    /// Placement the call found lost: refused if another names its Primary Replica since, as each
-    /// change of a Shard's Placement takes one, a Move, a promotion or another reset, and it may
-    /// live there (thoth-ng-5eyq.106). Not set below [`Level::READ`], nor by a release before it,
-    /// and then not checked.
+    /// Placement the call found lost: refused if it took another since, as a Move, a promotion and
+    /// another reset each do, and it may live where that placed it (thoth-ng-5eyq.106). Not set
+    /// below [`Level::READ`], nor by a release before it, and then not checked; at that level,
+    /// refused: the Node that made it had yet to apply the raise, so may be behind a Move too.
     ResetShard {
         id: Uuid,
         shard: u32,
@@ -1638,13 +1638,14 @@ impl Catalog {
                 node,
             } => {
                 let state = self.nodes.get(&node).map(|n| n.state);
+                let names = self.at_least(Level::READ);
                 let c = self.find(id, CollectionState::Active)?;
                 let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
                     .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
                 let named = format!("Shard {shard} of Collection {id}");
-                if let Some(read) = read.filter(|read| *read != s.primary_term) {
+                if read.is_none() && names || read.is_some_and(|read| read != s.primary_term) {
                     return Err(format!(
-                        "{named} is at Primary term {}, and the call read it at {read}: it was placed elsewhere since: call again",
+                        "{named} is at Primary term {}, which is not what the call read: it may be placed elsewhere since: call again",
                         s.primary_term
                     ));
                 }
@@ -7392,6 +7393,28 @@ mod tests {
             ..placed
         };
         assert_eq!(c.shards[0], expected);
+
+        // thoth-ng-5eyq.106: from the level that reads it on, a reset names the Primary term its
+        // checks read the Shard at. Of two that read it alike, the later would remove what the
+        // first made: refused, as one that names none, made by a Node behind the level's raise.
+        let term = expected.primary_term;
+        assert_eq!(catalog.read(term), None);
+        catalog.level = Some(Level::READ);
+        assert_eq!(catalog.read(term), Some(term));
+        let reading = |read, node| Change::ResetShard {
+            id: a,
+            shard: 1,
+            read,
+            node,
+        };
+        catalog.apply(reading(Some(term), held)).unwrap();
+        let first = catalog.clone();
+        for read in [Some(term), None] {
+            let refused = catalog.apply(reading(read, onto)).unwrap_err();
+            assert!(refused.contains("call again"), "{refused}");
+            assert_eq!(catalog, first);
+        }
+        catalog.apply(reading(Some(term + 1), onto)).unwrap();
     }
 
     #[test]

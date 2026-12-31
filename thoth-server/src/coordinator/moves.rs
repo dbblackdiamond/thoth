@@ -4537,7 +4537,7 @@ mod tests {
             [&a, &b, &third, &behind].iter().all(|n| on(n, &b))
         });
 
-        // From now on the fourth Node applies no change, until A has been sent its reset. Then the
+        // From now on the fourth Node applies no change, until the Leader answered its reset. Then the
         // Shard moves on to the third, and B is lost.
         let held = Arc::new(AtomicBool::new(true));
         let holds = Arc::clone(&held);
@@ -4556,29 +4556,32 @@ mod tests {
                 },
             ) as Handler
         });
-        let sent = Arc::clone(&held);
-        network.wrap(&a.node_id().to_string(), move |handler| {
-            Arc::new(
-                move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
-                    let message = ciborium::from_reader(&request[..]);
-                    let reset = matches!(
-                        message,
-                        Ok(crate::raft::Message::Change {
-                            change: Change::ResetShard { .. },
-                            ..
+        // Whichever of the two leads then.
+        for node in [&a, &third] {
+            let sent = Arc::clone(&held);
+            network.wrap(&node.node_id().to_string(), move |handler| {
+                Arc::new(
+                    move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                        let message = ciborium::from_reader(&request[..]);
+                        let reset = matches!(
+                            message,
+                            Ok(crate::raft::Message::Change {
+                                change: Change::ResetShard { .. },
+                                ..
+                            })
+                        );
+                        let (handler, sent) = (Arc::clone(&handler), Arc::clone(&sent));
+                        Box::pin(async move {
+                            let answer = handler(request).await;
+                            if reset {
+                                sent.store(false, Ordering::SeqCst);
+                            }
+                            answer
                         })
-                    );
-                    let (handler, sent) = (Arc::clone(&handler), Arc::clone(&sent));
-                    Box::pin(async move {
-                        let answer = handler(request).await;
-                        if reset {
-                            sent.store(false, Ordering::SeqCst);
-                        }
-                        answer
-                    })
-                },
-            ) as Handler
-        });
+                    },
+                ) as Handler
+            });
+        }
         rt.block_on(a.start_move(c.id, shard, third.node_id()))
             .unwrap();
         eventually("the Shard is on the third Node alone", || {
