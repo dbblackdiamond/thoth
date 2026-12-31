@@ -4586,7 +4586,8 @@ fn a_report_held_from_its_node_holds_back_no_create_drop_or_alter_sent_through_i
     // While `held`, the third Node is sent no Catalog entry from its own report of the
     // definitions its Replica holds Active (`Change::IndexesActive`) on: its commit waits for
     // it. What comes before still reaches it, and the Leader's heartbeats. Released by the
-    // third Node's proposal of a create, a drop or an alter, which needs its entries.
+    // third Node's proposal of a drop, or of the barrier that a create and an alter read the
+    // Catalog past first (thoth-ng-5eyq.106), each of which needs its entries.
     let held = Arc::new(AtomicBool::new(false));
     let asked = Arc::new(AtomicBool::new(false));
     let of_third = Value::serialized(&third).unwrap();
@@ -4615,14 +4616,20 @@ fn a_report_held_from_its_node_holds_back_no_create_drop_or_alter_sent_through_i
         })
     });
     let (released, told, third_id) = (Arc::clone(&held), Arc::clone(&asked), third.as_u128());
+    let nil = Value::serialized(&Uuid::nil()).unwrap();
+    let barrier = move |report: &Value| {
+        let mut fields = report.as_map().into_iter().flatten();
+        fields.any(|(field, id)| field.as_text() == Some("id") && *id == nil)
+    };
     let leader = wrap(&network, nodes[0].id(), move |handler| {
         Arc::new(move |request: Vec<u8>| {
             if change_from(&request) == Some(third_id) {
                 if carries(&request, "Change", "IndexesActive", |_| true) {
                     told.store(true, Ordering::SeqCst);
                 }
-                let change = |c: &&str| carries(&request, "Change", c, |_| true);
-                if ["Create", "Drop", "Alter"].iter().any(change) {
+                if carries(&request, "Change", "Drop", |_| true)
+                    || carries(&request, "Change", "Dropped", &barrier)
+                {
                     released.store(false, Ordering::SeqCst);
                 }
             }

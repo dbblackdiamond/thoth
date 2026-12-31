@@ -5333,7 +5333,7 @@ mod tests {
         });
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(b.join(a.node_id().to_string())).unwrap();
-        // B applies nothing while `held`; `asked` counts the changes it passes to A.
+        // B applies nothing while `held`; `asked` counts the barriers it passes to A.
         let held = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for node in [&a, &b] {
@@ -5342,8 +5342,12 @@ mod tests {
                 Arc::new(
                     move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
                         let message = ciborium::from_reader(&request[..]);
-                        if matches!(message, Ok(crate::raft::Message::Change { .. })) {
-                            asked.fetch_add(1, Ordering::SeqCst);
+                        if let Ok(crate::raft::Message::Change {
+                            change: Change::Dropped { id, .. },
+                            ..
+                        }) = message
+                        {
+                            asked.fetch_add(usize::from(id.is_nil()), Ordering::SeqCst);
                         }
                         let append = matches!(message, Ok(crate::raft::Message::Append(..)));
                         let (handler, held) = (Arc::clone(&handler), Arc::clone(&held));
@@ -5469,12 +5473,63 @@ mod tests {
         eventually("B serves the field", || {
             naming("body").iter().all(Result::is_ok)
         });
-        for refused in naming("never") {
-            let last = matches!(refused, Err(ApiError::InvalidRequest(_)));
-            assert!(last, "{refused:?}");
-        }
+        eventually("a field never declared is refused for good", || {
+            let refused = naming("never");
+            (refused.iter()).all(|r| matches!(r, Err(ApiError::InvalidRequest(_))))
+        });
+        // So B speaks for the Catalog. What a codec of before the alter refuses, as a Node has until
+        // its reconcile took the alter up, is not refused for good all the same.
+        let now = listed(&b, "notes").unwrap();
+        let of_before = crate::codec::Codec::new(&Default::default(), &[]);
+        let refused = Err::<(), _>(ApiError::InvalidRequest("refused".into()));
+        let judged = rt.block_on(b.judged(&now, &of_before, refused));
+        let unsaid = matches!(judged, Err(ApiError::ClusterUnavailable(_)));
+        assert!(unsaid, "{judged:?}");
         stop(b);
         stop(a);
+    }
+
+    /// thoth-ng-5eyq.106: a Leader cut off from the other voters leads still as far as it knows,
+    /// though they may have elected another and changed the Catalog since: it answers neither that
+    /// a Collection exists nor that an alter changes nothing, 503, though its Catalog says so.
+    #[test]
+    fn a_leader_cut_off_answers_neither_a_create_nor_an_alter_from_its_catalog() {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let nodes = three_voters(&dirs, &network);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let notes = || -> crate::coordinator::CollectionDecl {
+            serde_json::from_value(json!({ "name": "notes", "fields": { "title": {} } })).unwrap()
+        };
+        rt.block_on(nodes[0].create_collection("default", notes()))
+            .unwrap();
+        let led = nodes[0].catalog.leader().unwrap();
+        let leader = nodes.iter().find(|n| n.node_id() == led).unwrap();
+        eventually("the Leader lists it", || {
+            leader.catalog().collection(1, "notes").is_some()
+        });
+        let calls = || {
+            let same = json!({ "put_fields": { "title": {} } });
+            let same = serde_json::from_value(same).unwrap();
+            rt.block_on(async {
+                tokio::join!(
+                    leader.create_collection("default", notes()),
+                    leader.alter_collection("default", "notes", same),
+                )
+            })
+        };
+        let (create, alter) = calls();
+        assert_eq!(create.unwrap().id, alter.unwrap().id);
+        for other in nodes.iter().filter(|n| n.node_id() != led) {
+            network.partition(&led.to_string(), &other.node_id().to_string());
+        }
+        let (create, alter) = calls();
+        for refused in [create, alter] {
+            let unsaid = matches!(refused, Err(ApiError::ClusterUnavailable(_)));
+            assert!(unsaid, "{refused:?}");
+        }
+        network.heal();
+        nodes.into_iter().for_each(stop);
     }
 
     /// Collection `name`, of one Shard of `data_replicas` Data Replicas and the field `title`,

@@ -1542,12 +1542,14 @@ impl Coordinator {
     pub async fn drain(self: &Arc<Self>, node: Uuid, draining: bool) -> Result<(), ApiError> {
         let this = Arc::clone(self);
         let drained = tokio::task::spawn_blocking(move || {
-            let catalog = this.catalog.read_fresh(crate::catalog::WAIT)?;
+            let (start, wait) = (Instant::now(), crate::catalog::WAIT);
+            let catalog = this.catalog.read_fresh(wait)?;
             let marked = (catalog.nodes.get(&node)).map(|n| n.state == NodeState::Draining);
             if marked == Some(draining) {
                 return Ok(catalog.version);
             }
-            this.catalog.commit(Change::Drain { node, draining })
+            let left = wait.saturating_sub(start.elapsed());
+            (this.catalog).commit_within(Change::Drain { node, draining }, left)
         });
         let drained = drained
             .await

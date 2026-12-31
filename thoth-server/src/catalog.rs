@@ -3561,12 +3561,23 @@ impl CatalogStore {
         outcome.map_err(|_| late())??.map_err(CatalogError::Refused)
     }
 
-    /// This Node's Catalog read past a barrier of its own: a change every Node refuses alike,
-    /// the drop report of a Collection no id names, committed through the Leader within `wait`,
-    /// so the Catalog returned, once this Node applied it, holds every change committed before
-    /// the call, as a Read barrier does (INVARIANTS.md RS3). Fails as [`Self::commit_within`]
-    /// does, a Leader cut off or this Node behind past `wait`. Blocking.
+    /// This Node's Catalog once it holds every change committed before the call, as a Read barrier
+    /// has it (INVARIANTS.md RS3), within `wait`. The Leader writes nothing for it: a majority of
+    /// the voters confirms that it leads, itself alone where it is the only one, so a single
+    /// Server's disk is not waited for. Another Node reads past a barrier of its own: a change
+    /// every Node refuses alike, the drop report of a Collection no id names, committed through
+    /// the Leader and applied here. Fails as [`Self::commit_within`] does, a Leader cut off or this
+    /// Node behind past `wait`. Blocking.
     pub fn read_fresh(&self, wait: Duration) -> Result<Arc<Catalog>, CatalogError> {
+        let (raft, start) = (self.raft(), std::time::Instant::now());
+        let leads = async {
+            let confirmed = raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex);
+            tokio::time::timeout(wait, confirmed).await
+        };
+        if let Ok(Ok(_)) = self.local.block_on(leads) {
+            return Ok(self.snapshot());
+        }
+        let wait = wait.saturating_sub(start.elapsed());
         let barrier = Change::Dropped {
             id: Uuid::nil(),
             node: self.local.id,
