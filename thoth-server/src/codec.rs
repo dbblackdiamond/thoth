@@ -334,6 +334,12 @@ impl Codec {
         }
     }
 
+    /// Whether it is the codec of a Collection that declares `fields`.
+    pub fn is_of(&self, fields: &BTreeMap<String, FieldDecl>) -> bool {
+        let same = |(name, decl)| matches!(self.by_name.get(name), Some((_, own)) if own == decl);
+        self.by_name.len() == fields.len() && fields.iter().all(same)
+    }
+
     /// The id and the declaration of the field `name`, or why it is refused.
     pub fn declared(&self, name: &str) -> Result<(u16, &FieldDecl), ApiError> {
         match self.by_name.get(name) {

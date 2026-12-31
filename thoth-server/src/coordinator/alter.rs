@@ -131,7 +131,8 @@ impl Coordinator {
     /// Checks the alter against this Node's Catalog and commits it, under `changes`: the
     /// Collection's id, and whether the alter changed it. Made anew, by `until`, on the
     /// Collection as another change left it meanwhile, made through another Node, rather than
-    /// undoing that one ([`Change::Alter`]'s `read`).
+    /// undoing that one ([`Change::Alter`]'s `read`); one that changes nothing changes nothing of
+    /// the Collection as the cluster holds it ([`Coordinator::read_fresh_by`]).
     fn alter_held(
         &self,
         tenant_id: u64,
@@ -139,6 +140,7 @@ impl Coordinator {
         alter: CollectionAlter,
         until: std::time::Instant,
     ) -> Result<(uuid::Uuid, bool), ApiError> {
+        self.read_fresh_by(until)?;
         let _change = self.changes_by(until)?;
         let mut current = self.listed_here(tenant_id, name)?;
         loop {

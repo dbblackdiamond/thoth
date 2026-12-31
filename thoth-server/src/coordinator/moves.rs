@@ -5317,6 +5317,166 @@ mod tests {
         }
     }
 
+    /// thoth-ng-5eyq.106: calls through B, which has yet to apply what was just changed through A.
+    /// Each was answered from the Catalog B held: a create with the Collection dropped since, an
+    /// alter and a drain that change nothing of it as done, nothing committed, and a request naming
+    /// a field declared since with a final 400. The first three are answered from the Catalog as A
+    /// left it; the last is 503 until B knows, and 400 then for a field nobody declared.
+    #[test]
+    fn a_node_behind_the_catalog_answers_nothing_from_what_it_was() {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let [a, b] = [&dirs[0], &dirs[1]].map(|d| {
+            let mut config = config(d.path());
+            config.server.max_collections_per_tenant = 2;
+            Coordinator::open_on(Arc::new(RealFs), &config, Arc::clone(&network)).unwrap()
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(b.join(a.node_id().to_string())).unwrap();
+        // B applies nothing while `held`; `asked` counts the changes it passes to A.
+        let held = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for node in [&a, &b] {
+            let (held, asked) = (Arc::clone(&held), Arc::clone(&asked));
+            network.wrap(&node.node_id().to_string(), move |handler| {
+                Arc::new(
+                    move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                        let message = ciborium::from_reader(&request[..]);
+                        if matches!(message, Ok(crate::raft::Message::Change { .. })) {
+                            asked.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let append = matches!(message, Ok(crate::raft::Message::Append(..)));
+                        let (handler, held) = (Arc::clone(&handler), Arc::clone(&held));
+                        Box::pin(async move {
+                            while append && held.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            handler(request).await
+                        })
+                    },
+                ) as Handler
+            });
+        }
+        let decl = |name: &str| -> crate::coordinator::CollectionDecl {
+            serde_json::from_value(json!({ "name": name, "fields": { "title": {} } })).unwrap()
+        };
+        // Both on A, so that no call through A waits for B.
+        let idb = b.node_id();
+        rt.block_on(a.drain(idb, true)).unwrap();
+        let made = ["gone", "notes"].map(|name| {
+            rt.block_on(a.create_collection("default", decl(name)))
+                .unwrap()
+        });
+        let listed = |node: &Arc<Coordinator>, name| node.catalog().collection(1, name).cloned();
+        for name in ["gone", "notes"] {
+            eventually("B lists it", || listed(&b, name).is_some());
+        }
+        rt.block_on(a.drain(idb, false)).unwrap();
+        // `call` through B, begun after `change` through A and before B applied it.
+        let behind = |change: &dyn Fn(), call: Box<dyn FnOnce() + Send>| {
+            held.store(true, Ordering::SeqCst);
+            change();
+            let before = asked.load(Ordering::SeqCst);
+            let call = std::thread::spawn(call);
+            eventually("B asked A, or answered", || {
+                call.is_finished() || asked.load(Ordering::SeqCst) > before
+            });
+            held.store(false, Ordering::SeqCst);
+            call.join().unwrap();
+        };
+
+        let anew = Arc::new(Mutex::new(None));
+        let (node, answer, gone) = (Arc::clone(&b), Arc::clone(&anew), decl("gone"));
+        behind(
+            &|| {
+                rt.block_on(a.drop_collection("default", "gone")).unwrap();
+                eventually("A dropped it", || listed(&a, "gone").is_none());
+            },
+            Box::new(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                *lock(&answer) = Some(rt.block_on(node.create_collection("default", gone)));
+            }),
+        );
+        let anew = lock(&anew).take().unwrap().unwrap();
+        assert_ne!(anew.id, made[0].id, "the Collection dropped");
+        assert_eq!(listed(&a, "gone").unwrap().id, anew.id);
+
+        // B is asked for the declaration it lists still.
+        let filtered = || {
+            let title = &listed(&a, "notes").unwrap().fields["title"];
+            title.filter
+        };
+        let node = Arc::clone(&b);
+        behind(
+            &|| {
+                let filter = json!({ "put_fields": { "title": { "filter": true } } });
+                altered(&a, filter).join().unwrap().unwrap();
+                assert!(filtered());
+            },
+            Box::new(move || {
+                let plain = json!({ "put_fields": { "title": {} } });
+                altered(&node, plain).join().unwrap().unwrap();
+            }),
+        );
+        assert!(!filtered(), "the alter through B is lost");
+
+        let draining = || a.catalog().nodes[&idb].state == crate::catalog::NodeState::Draining;
+        let node = Arc::clone(&b);
+        behind(
+            &|| {
+                rt.block_on(a.drain(idb, true)).unwrap();
+                assert!(draining());
+            },
+            Box::new(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(node.drain(idb, false)).unwrap();
+            }),
+        );
+        assert!(!draining(), "the mark B was asked to take away stays");
+
+        // Each kind of request that names a field, by what refuses it.
+        let naming = |field: &str| -> [Result<(), ApiError>; 4] {
+            let at = ("default", "notes");
+            let fields = json!({ "fields": { field: "x" } });
+            let documents = json!({ "documents": [{ "pk": "b", "fields": { field: "x" } }] });
+            let search =
+                json!({ "text": { "query": "x", "fields": [{ "field": field }] }, "top_k": 1 });
+            let filter = json!({ "eq": { "field": field, "value": "none" } });
+            let (put, search, filter) = (
+                serde_json::from_value(fields).unwrap(),
+                serde_json::from_value(search).unwrap(),
+                serde_json::from_value(filter).unwrap(),
+            );
+            let documents = documents.to_string();
+            rt.block_on(async {
+                [
+                    (b.put_document((at.0, at.1, "a"), None, put).await).map(drop),
+                    (b.put_documents(at, None, documents.as_bytes()).await).map(drop),
+                    (b.search(at, search).await).map(drop),
+                    (b.submit_delete_job(at, None, filter).await).map(drop),
+                ]
+            })
+        };
+        held.store(true, Ordering::SeqCst);
+        let body = json!({ "put_fields": { "body": { "text": {}, "filter": true } } });
+        altered(&a, body).join().unwrap().unwrap();
+        eventually("B hears A no more", || !b.catalog.speaks_blocking());
+        for refused in naming("body") {
+            let unsaid = matches!(refused, Err(ApiError::ClusterUnavailable(_)));
+            assert!(unsaid, "{refused:?}");
+        }
+        held.store(false, Ordering::SeqCst);
+        eventually("B serves the field", || {
+            naming("body").iter().all(Result::is_ok)
+        });
+        for refused in naming("never") {
+            let last = matches!(refused, Err(ApiError::InvalidRequest(_)));
+            assert!(last, "{refused:?}");
+        }
+        stop(b);
+        stop(a);
+    }
+
     /// Collection `name`, of one Shard of `data_replicas` Data Replicas and the field `title`,
     /// committed through the first Node's Catalog with `field_ids` (`None`: a Collection of
     /// before), as every Node holds it.

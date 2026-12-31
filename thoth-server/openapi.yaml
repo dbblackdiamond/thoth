@@ -27,11 +27,12 @@ paths:
       summary: Create a Collection
       description: >
         Returns once the Collection is committed and its Shards are open. A name that exists
-        with the same declaration returns the existing Collection; a name still dropping is
-        refused (`collection_dropping`). A replicated Collection (`data_replicas` above 1, or
+        with the same declaration returns the existing Collection, unless the cluster has no
+        Leader (`cluster_unavailable`); a name still dropping is refused
+        (`collection_dropping`). A replicated Collection (`data_replicas` above 1, or
         `search_replicas` above it) is refused while the cluster level is below 0.0.4
-        (`level_refused`), the message naming the Node to upgrade, or saying that
-        `POST /cluster/level` on the admin port lifts it. Needs a management key.
+        (`level_refused`), the message naming the Node to upgrade, or saying that `POST
+        /cluster/level` on the admin port lifts it. Needs a management key.
       requestBody:
         required: true
         content:
@@ -107,7 +108,8 @@ paths:
         (`field_dropped`). A vector definition cannot be added to a field, changed or removed
         (`vector_fixed`): a new embedding goes in a new field. Documents already stored are
         not checked against the new declaration; the values that do not fit a new definition
-        are not indexed by it. An alter that changes nothing returns the Collection as it is.
+        are not indexed by it. An alter that changes nothing returns the Collection as it is, and
+        is refused as any other while the cluster has no Leader (`cluster_unavailable`).
       requestBody:
         required: true
         content:

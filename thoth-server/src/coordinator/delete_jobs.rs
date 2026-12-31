@@ -194,7 +194,8 @@ impl Coordinator {
                 // The field ids a write encodes with, on a Node holding none of the Shards too.
                 let codec = self.codec(c)?;
                 let field_id = |name: &str| codec.declared(name).map(|(id, _)| id);
-                filter.to_filter(&field_id, &self.engine_config.text_index)?
+                let filter = filter.to_filter(&field_id, &self.engine_config.text_index);
+                self.judged(c, &codec, filter).await?
             }
         };
         let job_id = job_id_of(&client_op_id(op_id)?);

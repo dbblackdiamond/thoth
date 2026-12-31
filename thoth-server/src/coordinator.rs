@@ -1536,22 +1536,24 @@ impl Coordinator {
     }
 
     /// Marks the Node `node` draining, so that no create places a Shard on it, or takes the mark
-    /// away; a Node in that state already changes nothing (clustering design section 13). 404
-    /// for a Node this Node's Catalog does not list.
+    /// away; a Node in that state already changes nothing (clustering design section 13), as
+    /// every change committed before the call left it, not as this Node last heard
+    /// (thoth-ng-5eyq.106). 404 for a Node the cluster does not list.
     pub async fn drain(self: &Arc<Self>, node: Uuid, draining: bool) -> Result<(), ApiError> {
-        let missing = || ApiError::NotFound(format!("no Node {node} in the cluster"));
-        let state = self.catalog().nodes.get(&node).ok_or_else(missing)?.state;
-        if (state == NodeState::Draining) == draining {
-            return Ok(());
-        }
         let this = Arc::clone(self);
-        let change = Change::Drain { node, draining };
-        let drained = tokio::task::spawn_blocking(move || this.catalog.commit(change));
+        let drained = tokio::task::spawn_blocking(move || {
+            let catalog = this.catalog.read_fresh(crate::catalog::WAIT)?;
+            let marked = (catalog.nodes.get(&node)).map(|n| n.state == NodeState::Draining);
+            if marked == Some(draining) {
+                return Ok(catalog.version);
+            }
+            this.catalog.commit(Change::Drain { node, draining })
+        });
         let drained = drained
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         drained.map(drop).map_err(|e| match e {
-            // Removed meanwhile.
+            // No such Node, or one removed.
             CatalogError::Refused(why) => ApiError::NotFound(why),
             CatalogError::Unavailable(why) => ApiError::ClusterUnavailable(why),
             e => ApiError::Internal(format!("marking a Node draining: {e}")),
@@ -2269,6 +2271,17 @@ impl Coordinator {
         self.catalog.commit_within(change, CHANGE_WAIT.min(left))
     }
 
+    /// Brings this Node's Catalog past every change committed before the call
+    /// ([`CatalogStore::read_fresh`]), waiting as [`Coordinator::commit_by`] does, for a create or
+    /// an alter: each may be answered from it with nothing committed, that the Collection exists or
+    /// that nothing changes, which a drop or an alter this Node has yet to apply may have undone
+    /// (thoth-ng-5eyq.106).
+    fn read_fresh_by(&self, until: Instant) -> Result<(), ApiError> {
+        let left = until.saturating_duration_since(Instant::now());
+        let read = self.catalog.read_fresh(CHANGE_WAIT.min(left));
+        read.map(drop).map_err(catalog_error)
+    }
+
     /// `changes`, for a change a request makes, waited for until `until`, nine tenths of its
     /// deadline: past it, [`ApiError::ClusterUnavailable`], as a commit too late is answered,
     /// so a change queued behind others made here is answered within its deadline, not at it
@@ -2434,6 +2447,7 @@ impl Coordinator {
         if let Some(why) = refused {
             return Err(ApiError::InvalidRequest(why));
         }
+        self.read_fresh_by(until)?;
         let _change = self.changes_by(until)?;
         if let Some(existing) = self.existing(tenant_id, &decl)? {
             // Its Replicas here may wait for this Node's reconcile of a change another made.
@@ -2589,7 +2603,8 @@ impl Coordinator {
         let catalog = self.resolve(tenant, collection).await?;
         let collection = self.active(&catalog, tenant, collection)?;
         let at = collection.shard_of(pk.as_bytes());
-        let mutation = mutation(&*self.codec(collection)?)?;
+        let codec = self.codec(collection)?;
+        let mutation = self.judged(collection, &codec, mutation(&codec)).await?;
         let puts = matches!(mutation, RecordBody::Put(_)) as usize;
         let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
         // shortcut: a request dropped between the hand-off and the Ack leaves its Put
@@ -2651,7 +2666,8 @@ impl Coordinator {
         let collection = self.active(&catalog, tenant, collection)?;
         let codec = self.codec(collection)?;
         let (op_id, wait) = (client_op_id(op_id)?, self.server.ingest_wait);
-        let puts = codec.batch(body, self.server.max_batch_documents)?;
+        let puts = codec.batch(body, self.server.max_batch_documents);
+        let puts = self.judged(collection, &codec, puts).await?;
         // Split by Shard, keeping the request's order within each.
         let mut parts = vec![(0, Vec::new()); collection.shards.len()];
         for put in puts {

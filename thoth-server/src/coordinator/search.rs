@@ -896,11 +896,12 @@ impl Coordinator {
         };
         // The Catalog, not each Shard, decides which definition a field's clause reads, so a
         // definition not active for the Collection is refused alike on every Node and Shard.
+        let checked = clauses(&codec, &request, limits)
+            .and_then(|clauses| check_returned(&codec, &request).map(|()| clauses));
         let clauses = Clauses {
             active: Some(c.active_ids()),
-            ..clauses(&codec, &request, limits)?
+            ..self.judged(c, &codec, checked).await?
         };
-        check_returned(&codec, &request)?;
         let mut slot = self.search_slot()?;
         let empty = clauses.text.is_none() && clauses.vector.is_none() && clauses.filter.is_none();
         if empty && clauses.rescore.is_some() {

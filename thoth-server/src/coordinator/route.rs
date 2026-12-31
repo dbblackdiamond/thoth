@@ -402,6 +402,34 @@ impl Coordinator {
         Ok(Arc::new(Codec::new(&c.fields, &ids)))
     }
 
+    /// `checked`, a request on `c` checked against `codec`, the one [`Self::codec`] gave for it.
+    /// A refusal is final only if no alter since may have declared what it lacks: this Node speaks
+    /// for the Catalog ([`CatalogStore::speaks`]) and `codec` is of the fields that declares now;
+    /// 503 otherwise, for the request to be sent again (thoth-ng-5eyq.106). A Collection this Node
+    /// does not list was asked of another Node for this request ([`Self::resolve`]), or dropped
+    /// since: refused as it is.
+    pub(super) async fn judged<T>(
+        &self,
+        c: &Collection,
+        codec: &Codec,
+        checked: Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let Err(refused @ (ApiError::InvalidRequest(_) | ApiError::NotIndexed(_))) = checked else {
+            return checked;
+        };
+        let speaks = self.catalog.speaks().await;
+        let catalog = self.catalog.snapshot();
+        let now = catalog.collections.iter().find(|now| now.id == c.id);
+        Err(match now {
+            Some(now) if !speaks || !codec.is_of(&now.fields) => {
+                ApiError::ClusterUnavailable(format!(
+                    "{refused}, as far as this Node knows: it has yet to catch up with the cluster, or hears no Leader, and the Collection's fields may have been altered since; send the request again"
+                ))
+            }
+            _ => refused,
+        })
+    }
+
     /// Appends `mutations` as one Batch on Shard `at` of `c`, at its Primary Replica under its
     /// Primary term, both as `catalog` gives them (clustering design section 6.4), sent again on
     /// a stale route ([`Coordinator::served`]).
