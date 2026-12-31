@@ -1356,12 +1356,13 @@ fn a_hit_replaced_or_deleted_before_the_rerank_the_rescore_or_the_fetch_is_kept(
     let catalog = same(&nodes);
     let ids: Vec<Uuid> = nodes.iter().map(|n| n.coordinator.node_id()).collect();
     let (c, at) = placed_on(&catalog, "articles", ids[1]);
-    let body = tokened(0..20).to_string();
+    // Enough of them that six are on Node 1, whichever Shard each falls on.
+    let body = tokened(0..60).to_string();
     let (status, written) = runtime().block_on(call(&nodes[0].api, "POST", &documents(), &body));
     assert_eq!(status, StatusCode::OK, "{written}");
-    indexed(&nodes, "articles", 20);
+    indexed(&nodes, "articles", 60);
     coded_everywhere(&nodes, "articles");
-    let victims: Vec<String> = (0..20)
+    let victims: Vec<String> = (0..60)
         .map(|i| format!("doc-{i}"))
         .filter(|pk| c.shard_of(pk.as_bytes()) == at)
         .take(6)
@@ -1416,9 +1417,9 @@ fn a_hit_replaced_or_deleted_before_the_rerank_the_rescore_or_the_fetch_is_kept(
     });
     let near =
         json!({ "field": "embedding", "values": [0.5, -1.0, 0.25, 2.0, 0.0, 1.5, -0.125, 7.0] });
-    let vector = json!({ "vector": near, "top_k": 20 });
-    let text = json!({ "text": { "query": "search" }, "top_k": 20 });
-    let rescored = json!({ "text": { "query": "search" }, "rescore": rescore(20), "top_k": 20 });
+    let vector = json!({ "vector": near, "top_k": 60 });
+    let text = json!({ "text": { "query": "search" }, "top_k": 60 });
+    let rescored = json!({ "text": { "query": "search" }, "rescore": rescore(60), "top_k": 60 });
     for (op, request, victims) in [
         ("Rerank", &vector, &victims[0..2]),
         ("Fetch", &text, &victims[2..4]),
