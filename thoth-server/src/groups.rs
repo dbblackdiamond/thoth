@@ -949,23 +949,32 @@ impl RaftNetworkV2<Types> for ToReplica {
         let began = Instant::now();
         let send = async {
             let transfer = seed();
-            // Read off the runtime, a chunk waiting at most: the reader stops once the transfer
-            // is given up. The snapshot, its retention pin and its hold on this Replica's purge
-            // with it (RS5), is let go of once the transfer ends, its end answered, or is given
-            // up: let go of once read, the purge passed it while the receiver imported and
-            // installed it, which left that Replica behind the purge again, and sent another.
-            let (tx, mut chunks) = tokio::sync::mpsc::channel(1);
+            // The snapshot, its retention pin and its hold on this Replica's purge with it (RS5),
+            // is let go of once the transfer ends, its end answered, or is given up: let go of
+            // once read, the purge passed it while the receiver imported and installed it, which
+            // left that Replica behind the purge again, and sent another.
             let (snapshot, chunk_bytes) = (snapshot.snapshot, self.chunk_bytes);
-            let _held = tokio::task::spawn_blocking(move || {
-                read_chunks(&snapshot, &tx, chunk_bytes);
-                snapshot
-            });
+            let unread = |n: u64, e: &dyn Display| NotInstalled {
+                why: format!("reading its chunk {n}: {e}"),
+                lasting: true,
+            };
+            // Each chunk is read off the runtime, one ahead of the one sent, on a thread held no
+            // longer than that: held while the receiver is waited for, those of the transfers to a
+            // Node gone were all the runtime has, and no Shard here was captured or, waiting for
+            // that, applied anything, for a minute at a time (thoth-ng-5eyq.125).
+            let read = |mut records: snapshot::Records| {
+                tokio::task::spawn_blocking(move || {
+                    (next_chunk(&mut records, chunk_bytes), records)
+                })
+            };
             let mut n = 0;
-            while let Some(records) = chunks.recv().await {
-                let records = records.map_err(|e| NotInstalled {
-                    why: format!("reading its chunk {n}: {e}"),
-                    lasting: true,
-                })?;
+            let mut next = read(snapshot.records().map_err(|e| unread(n, &e))?);
+            loop {
+                let (chunk, rest) = next.await.map_err(|e| unread(n, &e))?;
+                let Some(records) = chunk.map_err(|e| unread(n, &e))? else {
+                    break;
+                };
+                next = read(rest);
                 let message = || GroupMessage::SnapshotChunk {
                     transfer,
                     n,
@@ -1011,32 +1020,20 @@ impl RaftNetworkV2<Types> for ToReplica {
     }
 }
 
-/// Reads `snapshot`'s records into `chunks`, whole records, at least `chunk_bytes` of them a
-/// chunk but for the last, or the error that stopped them; stops once `chunks` is closed.
-/// Blocking: it reads the snapshot's files.
-fn read_chunks(
-    snapshot: &ShardSnapshot,
-    chunks: &tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+/// The next chunk of a transfer: whole ones of `records`, at least `chunk_bytes` of them but for
+/// the last; none once all are taken. Blocking: it reads the snapshot's files.
+fn next_chunk(
+    records: &mut snapshot::Records,
     chunk_bytes: usize,
-) {
-    let records = match snapshot.records() {
-        Ok(records) => records,
-        Err(e) => return drop(chunks.blocking_send(Err(e))),
-    };
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
-    for record in records {
-        match record {
-            Ok(record) => out.extend_from_slice(&record),
-            Err(e) => return drop(chunks.blocking_send(Err(e))),
-        }
-        let full = out.len() >= chunk_bytes;
-        if full && chunks.blocking_send(Ok(std::mem::take(&mut out))).is_err() {
-            return;
+    while out.len() < chunk_bytes {
+        match records.next() {
+            Some(record) => out.extend_from_slice(&record?),
+            None => break,
         }
     }
-    if !out.is_empty() {
-        let _ = chunks.blocking_send(Ok(out));
-    }
+    Ok((!out.is_empty()).then_some(out))
 }
 
 /// Where the Replica `to` of Shard `shard`'s group is reached: the cluster address `catalog`
@@ -4963,6 +4960,46 @@ mod tests {
         assert_eq!(chunk(9, 1), Ok(Ok(())));
         groups.stop(identity);
         refused(chunk(10, 0), "stopped");
+    }
+
+    /// thoth-ng-5eyq.125: a Shard snapshot's transfer to a Replica that does not answer holds no
+    /// blocking thread of its Node's groups meanwhile: on a runtime of one, another's work runs.
+    /// Fails with the thread that reads the chunks waiting for each to be taken.
+    #[test]
+    fn a_shard_snapshot_s_transfer_not_answered_holds_no_blocking_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (groups, replica) = one_replica(dir.path());
+        let delete = thoth_format::RecordBody::DeleteById { pk: b"pk".to_vec() };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let leads = |m: &openraft::RaftMetrics<Types>| m.current_leader == Some(m.id);
+            let wait = replica.raft().wait(Some(Duration::from_secs(30)));
+            wait.metrics(leads, "the Primary Replica").await.unwrap();
+            replica.write(b"op".to_vec(), vec![delete]).await.unwrap();
+            let snapshot = replica.raft().get_snapshot().await.unwrap().unwrap();
+            assert!(snapshot.snapshot.records().unwrap().count() > 3, "chunks");
+            // Its Node has no Catalog to find the other's address by: no message is answered.
+            let mut network = groups.network(shard_of(1), 0);
+            network.chunk_bytes = 1;
+            let mut to = network.to(9);
+            let vote = replica.raft().metrics().borrow_watched().vote;
+            let option = RPCOption::new(Duration::from_secs(1));
+            let sent = to.full_snapshot(vote, snapshot, std::future::pending(), option);
+            let others = async {
+                // Past what is read ahead.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let ran = tokio::task::spawn_blocking(|| ());
+                tokio::time::timeout(Duration::from_secs(10), ran).await
+            };
+            tokio::select! {
+                _ = sent => panic!("given up before {SNAPSHOT_IDLE:?}"),
+                ran = others => ran.expect("a blocking thread free").unwrap(),
+            }
+        });
     }
 
     /// thoth-ng-5eyq.26.5: a Shard snapshot its import refuses while its Replica runs is answered

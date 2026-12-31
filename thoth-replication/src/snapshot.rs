@@ -703,7 +703,7 @@ enum Inner {
     /// checkpoint covers it.
     Built,
     /// Captured on this Replica.
-    Captured(Box<Captured>),
+    Captured(Arc<Captured>),
     /// Received whole and checked, imported into a Replica generation of its own and opened
     /// there at its Replication checkpoint, with its Node's handles over it made: what the state
     /// machine's install selects.
@@ -842,7 +842,7 @@ impl ShardSnapshot {
         ciborium::into_writer(&head, &mut bytes).map_err(io::Error::other)?;
         captured.head = record(HEAD, &bytes);
         captured.took = started.elapsed();
-        Ok(Self(Inner::Captured(Box::new(captured))))
+        Ok(Self(Inner::Captured(Arc::new(captured))))
     }
 
     /// How long the capture of a snapshot captured here took: its export, the manifest that pins
@@ -854,16 +854,16 @@ impl ShardSnapshot {
         }
     }
 
-    /// The records a transfer sends, each whole, in order, read as they are taken: a snapshot
-    /// captured on this Replica only.
-    pub fn records(&self) -> io::Result<Records<'_>> {
+    /// The records a transfer sends, each whole, in order, read as they are taken, from whichever
+    /// thread: a snapshot captured on this Replica only, held until they are dropped too.
+    pub fn records(&self) -> io::Result<Records> {
         let Inner::Captured(c) = &self.0 else {
             return Err(io::Error::other(
                 "only a Shard snapshot captured here is sent",
             ));
         };
         Ok(Records {
-            c,
+            c: Arc::clone(c),
             stage: Stage::Head,
             count: 0,
         })
@@ -905,8 +905,8 @@ impl ShardSnapshot {
 }
 
 /// A transfer's records ([`ShardSnapshot::records`]).
-pub struct Records<'a> {
-    c: &'a Captured,
+pub struct Records {
+    c: Arc<Captured>,
     stage: Stage,
     /// Those taken.
     count: u64,
@@ -925,7 +925,7 @@ enum Stage {
     Done,
 }
 
-impl Records<'_> {
+impl Records {
     fn step(&mut self) -> io::Result<Option<Vec<u8>>> {
         let (export, through) = (&self.c.export, self.c.export.through());
         loop {
@@ -1027,7 +1027,7 @@ fn invalid_frame(e: impl std::fmt::Display) -> io::Error {
     invalid(format!("a frame does not decode: {e}"))
 }
 
-impl Iterator for Records<'_> {
+impl Iterator for Records {
     type Item = io::Result<Vec<u8>>;
 
     /// An error names the Shard here that could not be read, and its file if one is damaged.
