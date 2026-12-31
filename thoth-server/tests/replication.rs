@@ -1972,6 +1972,24 @@ fn readyz(node: &Node) -> (StatusCode, Value) {
     runtime().block_on(call(&admin, "GET", "/readyz", ""))
 }
 
+/// What `GET /readyz` answers on `node` once it is ready, waited for only while it has its
+/// Replication groups' timing still to decide with the Catalog, as one just started has on a
+/// loaded host.
+fn ready_once_timed(node: &Node) -> Value {
+    let started = Instant::now();
+    loop {
+        let (status, ready) = readyz(node);
+        if status == StatusCode::OK {
+            return ready;
+        }
+        let deciding = ready["waiting"] == json!(["the Replication groups' timing"])
+            && ready["not_open"] == json!([]);
+        let late = started.elapsed() > Duration::from_secs(60);
+        assert!(deciding && !late, "{status}: {ready}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The Shard's Primary Replica's Node, of three holding a Collection of one Shard written
 /// `writes` times, is stopped, `damage` done to its Replication WAL directory, and restarted
 /// on `fs`, each Node configured by `configure`: its Replica does not start, saying one of
@@ -2188,8 +2206,7 @@ fn rebuilt_at_its_restart(
     until(Duration::from_secs(120), "out of the Membership", || {
         membership_on(&nodes[0], identity).0 == others
     });
-    let (status, ready) = readyz(&back);
-    assert_eq!(status, StatusCode::OK, "{ready}");
+    let ready = ready_once_timed(&back);
     let listed = &ready["rebuilding"];
     assert_eq!(listed[0]["collection_id"], json!(c.id), "{ready}");
     let cause = listed[0]["cause"].as_str().unwrap_or_default();
@@ -2224,8 +2241,7 @@ fn rebuilt_at_its_restart(
             assert!(running.is_empty(), "opened before it was placed again");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let (status, ready) = readyz(&back);
-        assert_eq!(status, StatusCode::OK, "{ready}");
+        let ready = ready_once_timed(&back);
         assert_eq!(
             ready["rebuilding"][0]["collection_id"],
             json!(c.id),
@@ -2240,8 +2256,7 @@ fn rebuilt_at_its_restart(
         "placed again and added back",
         || placed(&back) && membership_on(&nodes[0], identity).1 == BTreeSet::from([lost]),
     );
-    let (status, ready) = readyz(&back);
-    assert_eq!(status, StatusCode::OK, "{ready}");
+    let ready = ready_once_timed(&back);
     assert_eq!(ready["rebuilding"][0]["shard"], json!(1), "{ready}");
     assert_eq!(votes.load(Ordering::SeqCst), 0);
     let held = replica_on(&back, identity)
