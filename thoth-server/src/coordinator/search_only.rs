@@ -653,15 +653,19 @@ impl Coordinator {
     /// At its start, for a Node that ran (its id kept) whose store of keyspaces is gone: writes
     /// the selection record that each Replica `catalog` places here lacks, naming Replica
     /// generation 0, so each is told lost (`groups::lost_state`) and rebuilt, never opened empty
-    /// under the id it ran under, which may have voted (INVARIANTS.md RS7). Before any opens.
-    /// Whether each is written, durably.
+    /// under the id it ran under, which may have voted (INVARIANTS.md RS7). So too one replacing a
+    /// Data Replica and not placed: its group may have made it one already, its state told lost
+    /// before the Catalog records that, which places it (thoth-ng-5eyq.93); one that never ran is
+    /// reclaimed, its record with it, once its group confirms so. Before any opens. Whether each
+    /// is written, durably.
     pub(super) fn store_lost(&self, catalog: &Catalog) -> bool {
         let mut written = true;
         let here = self.node_id();
         let active = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active);
         for c in active {
-            let placed = (c.shards.iter().enumerate())
-                .filter(|(_, s)| s.replicated() && s.placement.contains(&here));
+            let placed = (c.shards.iter().enumerate()).filter(|(_, s)| {
+                s.replicated() && (s.placement.contains(&here) || replacing(s, here))
+            });
             for (at, s) in placed {
                 let placement = self.placement(c.id, s.shard_id, c.identity(at));
                 let recorded = placement.selected().map(|g| g.is_some());

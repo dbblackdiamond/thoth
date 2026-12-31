@@ -1875,6 +1875,128 @@ fn a_data_replica_moves_to_a_free_node_its_primary_replica_handing_over_first() 
     alike(&nodes, &now, identity, n);
 }
 
+/// The Catalog change `request` passes to the Catalog's Leader, if it does: `Drop`, `Alter` and
+/// so on.
+fn catalog_change(request: &[u8]) -> Option<String> {
+    use ciborium::Value;
+    let Ok(Value::Map(message)) = ciborium::from_reader::<Value, _>(request) else {
+        return None;
+    };
+    let (Value::Text(name), Value::Map(fields)) = message.first()? else {
+        return None;
+    };
+    let change = fields.iter().find(|(k, _)| k.as_text() == Some("change"));
+    let (_, Value::Map(change)) = change.filter(|_| name == "Change")? else {
+        return None;
+    };
+    change.first()?.0.as_text().map(str::to_owned)
+}
+
+/// thoth-ng-5eyq.93: on 4 Nodes, a Data Replica moves to the fourth, whose Replica its group makes
+/// a Data Replica in its place; before the Catalog records that, that Replica loses its state, and
+/// its Node says so first: the Catalog lists it as replacing the source still, placed nowhere,
+/// while its group counts it. The replacement is then recorded, which places it again: its state is
+/// told lost again, it leaves its group's Membership first, never opened under the id it ran under
+/// with what it lost, and comes back as a new member. The group is whole again, the source out,
+/// and every Data Replica holds every write alike. `twice`, its Node loses the rest before the
+/// record, its store of keyspaces with it, so nothing there says that its Replica ever ran: told
+/// lost at the Node's start all the same, it is neither placed nor opened while its group counts
+/// it. Fails with a Replica not placed left out of what that start marks lost
+/// (`Coordinator::store_lost`): reported as never started, it opened empty and could vote again.
+fn lost_before_the_catalog_records_it(twice: bool) {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| retaining(node_config(d.path(), Duration::from_secs(30))))
+        .collect();
+    let mut nodes = cluster(&network, &configs);
+    create(&nodes[0], &decl("moved", 3, 3));
+    let c = same(&nodes).collection(1, "moved").unwrap().clone();
+    let (identity, data) = (c.identity(0), c.shards[0].data_replicas.clone());
+    for i in 0..50 {
+        write(&nodes[i as usize % 4], "moved", i);
+    }
+    // The Catalog's Leader, so that the group's next Primary Replica is on another Node, and
+    // passes it what it reports.
+    let x = nodes[0].id();
+    assert!(data.contains(&x), "{data:?}");
+    let y = nodes.iter().map(Node::id).find(|n| !data.contains(n));
+    let y = y.unwrap();
+    let unrecorded = refusing_requests(&network, x, |request| {
+        catalog_change(request).as_deref() == Some("DataReplicaReplaced")
+    });
+    let body = json!({ "collection": c.id, "shard": 1, "source": x, "destination": y });
+    let (status, placed) = move_through(&nodes[1], body);
+    assert_eq!(status, StatusCode::OK, "{placed}");
+    let now: BTreeSet<Uuid> = (data.iter().copied())
+        .filter(|d| *d != x)
+        .chain([y])
+        .collect();
+    until(Duration::from_secs(120), "made a Data Replica", || {
+        membership(&nodes, identity).0 == now
+    });
+    let y_at = at(&nodes, y);
+    let k = dir_of(&dirs, &nodes[y_at]);
+    stop(kill(&network, &mut nodes, y_at));
+    let wal = (dirs[k].path().join("collections"))
+        .join(c.id.to_string())
+        .join("shard-1")
+        .join("wal");
+    std::fs::remove_dir_all(wal).unwrap();
+    nodes.insert(y_at, up(&configs[k], &network));
+    // Its group messages refused: nothing it says from now on counts for its group.
+    let mut cut = refusing(&network, y, |_| true);
+    let unplaced = |nodes: &[Node]| {
+        let s = shard_of(nodes, "moved");
+        !s.placement.contains(&y) && s.replacements.get(&x) == Some(&y)
+    };
+    until(
+        Duration::from_secs(60),
+        "its Node says its state is lost",
+        || unplaced(&nodes),
+    );
+    if twice {
+        stop(kill(&network, &mut nodes, y_at));
+        let dir = |dir: &str| (dirs[k].path().join(dir).join(c.id.to_string())).join("shard-1");
+        std::fs::remove_dir_all(dir("collections")).unwrap();
+        std::fs::remove_file(dir("replicas")).unwrap();
+        std::fs::remove_dir_all(dirs[k].path().join("directories")).unwrap();
+        nodes.insert(y_at, up(&configs[k], &network));
+        cut = refusing(&network, y, |_| true);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            assert!(unplaced(&nodes), "placed while its group counts it");
+            assert!(running(&nodes[y_at], identity).is_none(), "opened");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert_eq!(membership(&nodes, identity).0, now, "counted still");
+    restore(&network, x, unrecorded);
+    let others: BTreeSet<Uuid> = now.iter().copied().filter(|d| *d != y).collect();
+    until(Duration::from_secs(120), "out of the Membership", || {
+        membership(&nodes, identity).0 == others
+    });
+    restore(&network, y, cut);
+    for i in 50..60 {
+        write(&nodes[i as usize % 4], "moved", i);
+    }
+    let c = replaced(&nodes, "moved", x);
+    assert_eq!(c.shards[0].data_replicas, now);
+    assert_eq!(c.shards[0].placement, now);
+    assert!(c.shards[0].moving.is_none());
+    alike(&nodes, &now, identity, 60);
+}
+
+#[test]
+fn a_moved_data_replica_lost_before_the_catalog_records_it_leaves_its_group_and_is_rebuilt() {
+    lost_before_the_catalog_records_it(false);
+}
+
+#[test]
+fn a_moved_data_replica_lost_twice_before_the_catalog_records_it_never_opens_while_counted() {
+    lost_before_the_catalog_records_it(true);
+}
+
 /// thoth-ng-5eyq.26.7: on 4 Nodes, a Shard of 3 Data Replicas and a Search-only Replica, a Data
 /// Replica moved to the Search-only Replica's Node: that one is promoted in place, never in the
 /// Membership under its Replica incarnation and its Node's id at once, reopened over the same
