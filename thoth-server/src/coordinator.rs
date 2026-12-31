@@ -1563,8 +1563,11 @@ impl Coordinator {
     }
 
     /// Takes the Node `node` out of the cluster ([`CatalogStore::remove`]). A Node removed
-    /// already succeeds at once; 404 for one this Node's Catalog does not list.
-    pub async fn remove(self: &Arc<Self>, node: Uuid) -> Result<(), ApiError> {
+    /// already succeeds at once; 404 for one this Node's Catalog does not list. One an operator
+    /// says is `lost` for good leaves holding Replicas its Shards go on without, once no
+    /// connection reaches it, as a reset tells a lost Node ([`Coordinator::runs`]): cut off from
+    /// the Leader alone, it may still be a Shard's Primary Replica (thoth-ng-5eyq.102).
+    pub async fn remove(self: &Arc<Self>, node: Uuid, lost: bool) -> Result<(), ApiError> {
         let catalog = self.catalog();
         if catalog.removed.contains(&node) {
             return Ok(());
@@ -1572,8 +1575,24 @@ impl Coordinator {
         if !catalog.nodes.contains_key(&node) {
             return Err(ApiError::NotFound(format!("no Node {node} in the cluster")));
         }
+        if lost {
+            let down = self.down().await;
+            let down =
+                down.ok_or_else(|| ApiError::ClusterUnavailable("no Leader answers".into()))?;
+            // Whichever Shard it is asked of, held there or not, a Node answers with its id.
+            let any = ShardIdentity {
+                tenant_id: 0,
+                collection_id: 0,
+                shard_id: 0,
+            };
+            if let Some(why) = self.runs(&catalog, &down, node, any).await {
+                return Err(ApiError::RemoveRefused(format!(
+                    "Node {node} is not lost: it {why}"
+                )));
+            }
+        }
         let this = Arc::clone(self);
-        let removed = tokio::task::spawn_blocking(move || this.catalog.remove(node));
+        let removed = tokio::task::spawn_blocking(move || this.catalog.remove(node, lost));
         let removed = removed
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?;

@@ -375,6 +375,11 @@ Required, a pod that finds no node without a thoth pod stays `Pending`, its Node
 least as many schedulable nodes as pods, and one more for a node drain, or the drained node's pod
 waits for it to return.
 
+Where you can, run one pod more than your Collections' `data_replicas`, as 4 pods for 3: with a
+Node free, draining a lost one gives each of its replicated Shards its Data Replica back at once,
+before its pod returns. Three pods for 3 is sound too, and better than 2 Data Replicas on three
+pods, which take no write once either is lost.
+
 ### Scale up
 
 ```bash
@@ -412,8 +417,8 @@ kept: delete the claim first (Scale a cluster down, step 6).
 
 When a pod's volume is gone for good (its disk, or its claim deleted):
 
-- **Its Shards' documents are gone.** They answer 503, and so does every search of their
-  Collections. A replicated Shard goes on while a majority of its Data Replicas is left. With fewer
+- **The documents of its Shards of one copy are gone.** They answer 503, and so does every search
+  of their Collections. A replicated Shard goes on while a majority of its Data Replicas is left. With fewer
   it is recovered from the Replica that holds the most of those left, the writes only the lost ones
   held gone (`POST /cluster/collections/{id}/shards/{shard_id}/recover`,
   `docs/design/clustering-design.md` section 13.4); with none left it is reset, empty, by the same
@@ -421,9 +426,12 @@ When a pod's volume is gone for good (its disk, or its claim deleted):
   so that it starts on an empty one.
 - **The StatefulSet starts the pod again** on a new, empty volume, at the same name. Its join is
   refused, 409 `join_refused` (the lost Node still holds the address), and it stays unready.
-- **If the voters left are a majority** (one lost of three), the cluster has a Leader. The lost
-  Node is removed (`POST /cluster/nodes/{id}/drain`, then `DELETE /cluster/nodes/{id}`) once no
-  Placement names it: reset each of its Shards, empty, onto another Node
+- **If the voters left are a majority** (one lost of three), the cluster has a Leader, and the lost
+  Node is removed through another pod: `POST /cluster/nodes/{id}/drain`, then
+  `DELETE /cluster/nodes/{id}?lost=true`. Its replicated Shards need nothing else while each keeps
+  a majority of its Data Replicas up: each has its third again on the new pod once it has joined,
+  which `GET /cluster/placement` shows. Until then one more loss stops its writes. A Shard of one
+  copy there is made again first: reset each, empty, onto another Node
   (`docs/design/clustering-design.md` section 13.4), or drop its Collection, whose drop the Leader
   reports for the lost Node once the new pod at its name answers as another Node
   (`thoth-ng-yyyx.84`). Once the Node is removed, the new pod joins by itself, as a new Node.

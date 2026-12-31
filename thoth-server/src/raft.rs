@@ -875,10 +875,13 @@ pub(crate) enum Message {
         from: NodeId,
         unseat: Unseat,
     },
-    /// To the Leader, from the Node `from`: take the Node `node` out of the cluster.
+    /// To the Leader, from the Node `from`: take the Node `node` out of the cluster, `lost` for
+    /// good or not. A Leader of an earlier release takes it as not lost, and refuses it.
     Remove {
         from: NodeId,
         node: NodeId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lost: bool,
     },
     /// To the Leader: the Nodes it counts down.
     Down,
@@ -1716,7 +1719,8 @@ pub enum Seated {
 ///
 /// A removal is refused unless the Catalog `applied` holds, read with the membership, marks the
 /// Node draining and no Placement names it ([`Catalog::removable`]): a create applied after the
-/// mark places nothing on it, so none can before the Node is out. A voter's seat is filled only
+/// mark places nothing on it, so none can before the Node is out. One `lost` for good may hold
+/// Replicas its Shards go on without ([`Catalog::removable_lost`]). A voter's seat is filled only
 /// when the Nodes left are due as many voters as stay; otherwise its vote just goes. A Node
 /// removed already succeeds at once.
 async fn unseat(
@@ -1724,7 +1728,7 @@ async fn unseat(
     applied: &Mutex<Applied>,
     from: NodeId,
     Unseat { node, successor }: Unseat,
-    remove: bool,
+    (remove, lost): (bool, bool),
 ) -> Seated {
     let m = raft.metrics().borrow_watched().clone();
     let Some(seen) = self::seen(&m) else {
@@ -1756,9 +1760,13 @@ async fn unseat(
         }
         Some(s) => s.voter,
     };
-    let removable = match remove {
-        true => catalog.removable(named),
-        false => Ok(()),
+    let removable = match (remove, lost) {
+        (false, _) => Ok(()),
+        (true, false) => catalog.removable(named),
+        (true, true) => {
+            let down = seen.iter().filter(|(_, s)| s.down);
+            catalog.removable_lost(named, &down.map(|(id, _)| Uuid::from_u128(*id)).collect())
+        }
     };
     if let Err(why) = removable {
         return Seated::Refused(why);
@@ -1791,7 +1799,7 @@ async fn unseat(
         Ok(_) => {
             let successor = to.map(Uuid::from_u128);
             match remove {
-                true => tracing::info!(node = %named, ?successor, "a Node left the cluster"),
+                true => tracing::info!(node = %named, ?successor, lost, "a Node left the cluster"),
                 false => tracing::info!(node = %named, ?successor, "a voter's seat changed hands"),
             }
             Seated::To(to)
@@ -1842,10 +1850,15 @@ pub async fn ask_unseat(raft: &Raft, transport: &dyn Transport, unseat: Unseat) 
     answer.unwrap_or_else(Seated::Retry)
 }
 
-/// Asks the Leader to take the Node `node` out of the cluster, as [`ask_unseat`].
-pub async fn ask_remove(raft: &Raft, transport: &dyn Transport, node: NodeId) -> Seated {
+/// Asks the Leader to take the Node `node` out of the cluster, `lost` for good or not, as
+/// [`ask_unseat`].
+pub async fn ask_remove(
+    raft: &Raft,
+    transport: &dyn Transport,
+    (node, lost): (NodeId, bool),
+) -> Seated {
     let from = raft.metrics().borrow_watched().id;
-    let message = Message::Remove { from, node };
+    let message = Message::Remove { from, node, lost };
     let answer = to_leader(raft, transport, &message, ASK_WAIT).await;
     answer.unwrap_or_else(Seated::Retry)
 }
@@ -1973,16 +1986,16 @@ async fn serve(
             }
             answer(write(raft, applied, change).await)
         }
-        Message::Unseat { from, unseat: u } => {
-            answer(Ok::<_, String>(unseat(raft, applied, from, u, false).await))
-        }
-        Message::Remove { from, node } => {
+        Message::Unseat { from, unseat: u } => answer(Ok::<_, String>(
+            unseat(raft, applied, from, u, (false, false)).await,
+        )),
+        Message::Remove { from, node, lost } => {
             let remove = Unseat {
                 node,
                 successor: None,
             };
             answer(Ok::<_, String>(
-                unseat(raft, applied, from, remove, true).await,
+                unseat(raft, applied, from, remove, (true, lost)).await,
             ))
         }
         Message::Down => answer(down(raft).ok_or("this Node does not lead")),

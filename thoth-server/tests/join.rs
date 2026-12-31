@@ -774,7 +774,7 @@ fn a_new_node_at_the_cluster_address_of_a_listed_node_is_refused_until_that_node
         draining: true,
     };
     a.commit(drain).unwrap();
-    a.remove(b_id).unwrap();
+    a.remove(b_id, false).unwrap();
     c.join(&a_address).unwrap();
     let catalog = agree(&a, &c);
     assert!(!catalog.nodes.contains_key(&b_id));
@@ -1351,7 +1351,7 @@ fn a_removed_node_restarted_on_its_data_directory_has_what_it_asks_of_the_leader
     assert_eq!(agree(&a, &b).collections.len(), 1);
     // Removed, then restarted on its data directory, B still knows the Leader, which refuses
     // what it asks: a create, a vote taken, a removal. Nothing changes.
-    a.remove(b_id).unwrap();
+    a.remove(b_id, false).unwrap();
     drop(b);
     let b = store(Arc::new(RealFs), dirs[1].path(), &network);
     let before = a.snapshot();
@@ -1362,7 +1362,7 @@ fn a_removed_node_restarted_on_its_data_directory_has_what_it_asks_of_the_leader
     let refused = b.unseat(a_id, None);
     let ok = matches!(&refused, Err(CatalogError::SeatRefused(w)) if w.contains(&why));
     assert!(ok, "{refused:?}");
-    let refused = b.remove(a_id);
+    let refused = b.remove(a_id, false);
     let ok = matches!(&refused, Err(CatalogError::RemoveRefused(w)) if w.contains(&why));
     assert!(ok, "{refused:?}");
     assert_eq!(a.snapshot(), before);

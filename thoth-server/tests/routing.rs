@@ -2625,7 +2625,7 @@ fn the_default_search_cap_follows_the_nodes_as_they_join_and_leave_and_an_explic
     let c = nodes[2].coordinator.node_id();
     runtime().block_on(async {
         nodes[0].coordinator.drain(c, true).await.unwrap();
-        nodes[0].coordinator.remove(c).await.unwrap();
+        nodes[0].coordinator.remove(c, false).await.unwrap();
     });
     let catalog = same(&nodes[..2]);
     assert!(catalog.removed.contains(&c));

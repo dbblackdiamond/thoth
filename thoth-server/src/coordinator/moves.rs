@@ -2662,7 +2662,7 @@ mod tests {
             moved(at, &third, &[&a, &b, &third]);
         }
         assert_eq!(a.catalog().removable(idb), Ok(()));
-        rt.block_on(a.remove(idb)).unwrap();
+        rt.block_on(a.remove(idb, false)).unwrap();
         let catalog = a.catalog();
         assert!(!catalog.nodes.contains_key(&idb));
         let placed: Vec<_> = (catalog.collections[0].shards.iter())
@@ -4499,7 +4499,7 @@ mod tests {
         );
         assert_eq!(status, StatusCode::OK, "{answer}");
         rt.block_on(third.drain(ida, true)).unwrap();
-        rt.block_on(third.remove(ida)).unwrap();
+        rt.block_on(third.remove(ida, false)).unwrap();
         eventually("A is removed", || {
             [&b, &third].iter().all(|n| {
                 let catalog = n.catalog();
@@ -5043,7 +5043,7 @@ mod tests {
         // B, still in the cluster, which no Placement names: drained and removed.
         assert!(third.catalog().nodes.contains_key(&idb));
         rt.block_on(third.drain(idb, true)).unwrap();
-        rt.block_on(third.remove(idb)).unwrap();
+        rt.block_on(third.remove(idb, false)).unwrap();
         eventually("B is removed", || {
             [&a, &third].iter().all(|n| {
                 let catalog = n.catalog();

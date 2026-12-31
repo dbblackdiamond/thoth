@@ -8,7 +8,7 @@ use crate::http::ApiPath;
 use crate::shard_service::Holding;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -332,11 +332,13 @@ async fn drain(
 }
 
 /// `DELETE /cluster/nodes/{id}`, with a management key: the Node `id`, draining and holding no
-/// Replica, leaves the cluster, its seat going to another Node if it votes. Answers the Nodes
+/// Replica, leaves the cluster, its seat going to another Node if it votes. With `?lost=true`, a
+/// Node lost for good leaves holding Replicas that its Shards go on without. Answers the Nodes
 /// once this Node's Catalog no longer lists it.
 async fn remove(
     State(started): State<Started>,
     ApiPath(id): ApiPath<Uuid>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     let Some(coordinator) = started.get() else {
@@ -344,7 +346,15 @@ async fn remove(
     };
     let removed = async {
         management(coordinator, &headers)?;
-        coordinator.remove(id).await
+        let lost = match query.as_deref() {
+            None | Some("" | "lost=false") => false,
+            Some("lost=true") => true,
+            Some(other) => {
+                let why = format!("query `{other}`: only `lost=true|false` is known");
+                return Err(ApiError::InvalidRequest(why));
+            }
+        };
+        coordinator.remove(id, lost).await
     };
     match removed.await {
         Ok(()) => listed(coordinator).await,

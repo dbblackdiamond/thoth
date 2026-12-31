@@ -1391,7 +1391,7 @@ fn alike(nodes: &[Node], data: &BTreeSet<Uuid>, identity: ShardIdentity, n: u64)
 /// it holds, only the Catalog's check of it when it leads.
 fn removed(nodes: &[Node], x: Uuid) {
     let other = &nodes[(nodes.iter().position(|n| n.id() == x).map_or(0, |i| i + 1)) % nodes.len()];
-    match runtime().block_on(other.coordinator.remove(x)) {
+    match runtime().block_on(other.coordinator.remove(x, false)) {
         Ok(()) => {}
         Err(e) if format!("{e:?}").contains("leads") => {
             assert_eq!(other.coordinator.catalog().removable(x), Ok(()));
@@ -1499,6 +1499,40 @@ fn a_node_killed_then_drained_has_its_data_replica_replaced_then_is_removed() {
     alike(&nodes, &now, identity, 40);
     removed(&nodes, x);
     searches_find(&nodes, "replaced", 40);
+}
+
+/// thoth-ng-5eyq.102: a Node said to be lost that only the Leader is cut off from may still be a
+/// Shard's Primary Replica: a removal of it as lost, through a Node that reaches it, is refused,
+/// and nothing changes.
+#[test]
+fn a_node_cut_off_from_the_leader_alone_is_not_removed_as_lost() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs: Vec<Config> = (dirs.iter())
+        .map(|d| node_config(d.path(), Duration::from_secs(30)))
+        .collect();
+    let nodes = cluster(&network, &configs);
+    create(&nodes[0], &decl("held", 3, 3));
+    // The first started the cluster, and leads it.
+    let [leader, asked, x] = [0, 1, 2].map(|i| nodes[i].id());
+    let rt = runtime();
+    rt.block_on(nodes[1].coordinator.drain(x, true)).unwrap();
+    network.partition(&leader.to_string(), &x.to_string());
+    until(Duration::from_secs(60), "counted down", || {
+        rt.block_on(nodes[1].coordinator.down())
+            .is_some_and(|down| down.contains(&x))
+    });
+    let refused = rt.block_on(nodes[1].coordinator.remove(x, true));
+    let why = format!("{:?}", refused.unwrap_err());
+    assert!(
+        why.contains("RemoveRefused") && why.contains("it runs"),
+        "{why}"
+    );
+    assert!(nodes[at(&nodes, asked)]
+        .coordinator
+        .catalog()
+        .nodes
+        .contains_key(&x));
 }
 
 /// The data directory of `node`, one of `dirs`.

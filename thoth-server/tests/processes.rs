@@ -50,6 +50,11 @@ fn spawn(dir: tempfile::TempDir, cluster_key: &str) -> Spawned {
 
 /// [`spawn`], `tuned`'s lines (each indented two spaces) added to the engine's configuration.
 fn spawn_tuned(dir: tempfile::TempDir, cluster_key: &str, tuned: &str) -> Spawned {
+    spawn_at(dir, cluster_key, tuned, "127.0.0.1:0")
+}
+
+/// [`spawn_tuned`], its cluster listener at `cluster_bind`.
+fn spawn_at(dir: tempfile::TempDir, cluster_key: &str, tuned: &str, cluster_bind: &str) -> Spawned {
     let d = dir.path().display();
     for (name, key) in [
         ("management.keys", MANAGEMENT_KEY),
@@ -75,7 +80,7 @@ fn spawn_tuned(dir: tempfile::TempDir, cluster_key: &str, tuned: &str) -> Spawne
   data_dir: {d}
   api_bind: 127.0.0.1:0
   admin_bind: 127.0.0.1:0
-  cluster_bind: 127.0.0.1:0
+  cluster_bind: {cluster_bind}
   management_key_file: {d}/management.keys
   document_key_file: {d}/document.keys
   cluster_key_file: {d}/cluster.key
@@ -279,6 +284,144 @@ fn two_servers_join_and_read_the_same_node_listing_from_both() {
     assert_eq!(placed, ids, "{placement}");
     a.stop();
     b.stop();
+}
+
+/// One admin call with the management key through `server`, again while it answers `again`, for
+/// at most two minutes: its first other answer.
+fn admin(server: &Server, (method, path): (&str, &str), body: &str, again: u16) -> (u16, Value) {
+    let start = Instant::now();
+    loop {
+        let answer = server.call(method, path, Some(MANAGEMENT_KEY), body);
+        if answer.0 != again || start.elapsed() > Duration::from_secs(120) {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// thoth-ng-5eyq.102, the steps of clustering design section 13.4: three Servers, every Shard
+/// with a Data Replica on each, one of them, the Catalog's Leader, killed and its disk lost. Back
+/// on an empty data directory at the same cluster address it cannot join: the lost Node holds the
+/// address, and cannot leave, no Node being free to replace its Data Replicas. Removed as lost, it
+/// leaves; the Server joins as a new Node, every Shard is given its third Data Replica there, and
+/// holds every write acknowledged before and meanwhile: with another Server killed then, it is
+/// one of the two that take the writes and answer the gets.
+#[test]
+fn one_of_three_servers_whose_disk_is_lost_comes_back_empty_at_its_address_and_holds_every_write() {
+    let [a, b, c] = start([CLUSTER_KEY; 3]);
+    let join = json!({ "address": a.cluster }).to_string();
+    for server in [&b, &c] {
+        let (status, joined) = server.call("POST", "/cluster/join", Some(MANAGEMENT_KEY), &join);
+        assert_eq!(status, 200, "{joined}");
+    }
+    let listing = same_listing(&[&a, &b, &c]);
+    let id_at = |listing: &Value, address: &str| {
+        let nodes = listing["nodes"].as_array().unwrap();
+        let node = nodes.iter().find(|n| n["cluster"] == address);
+        node.map(|n| n["id"].as_str().unwrap().to_owned())
+    };
+    let lost = id_at(&listing, &a.cluster).unwrap();
+    let notes = json!({ "name": "notes", "shards": 3, "data_replicas": 3,
+        "fields": { "n": { "filter": true } } });
+    created(&b.api, &notes.to_string());
+    let collection = "/v1/tenants/default/collections/notes/documents";
+    let put = |server: &Server, i: u64| {
+        let (path, start) = (format!("{collection}/pk-{i}"), Instant::now());
+        let body = json!({ "fields": { "n": i } }).to_string();
+        loop {
+            let (status, answer) = http(&server.api, "PUT", &path, Some(MANAGEMENT_KEY), &body);
+            if status == 200 {
+                return;
+            }
+            assert!(matches!(status, 503 | 504), "{status}: {answer}");
+            assert!(start.elapsed() < WAIT, "pk-{i}: {answer}");
+        }
+    };
+    for i in 0..60 {
+        put([&a, &b, &c][i as usize % 3], i);
+    }
+    let (drain, node) = (
+        format!("/cluster/nodes/{lost}/drain"),
+        format!("/cluster/nodes/{lost}"),
+    );
+    let as_lost = format!("{node}?lost=true");
+    let refused = |answer: (u16, Value), why: &str| {
+        assert_eq!(answer.0, 409, "{}", answer.1);
+        let message = answer.1["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why), "{message}");
+    };
+    // Up, it is not lost, whatever the operator says.
+    refused(admin(&b, ("DELETE", &as_lost), "", 503), "is up");
+
+    // Its disk lost with it.
+    let (at, mut a) = (a.cluster.clone(), a);
+    a.child.kill().unwrap();
+    a.child.wait().unwrap();
+    drop(a.dir.take());
+    drop(a);
+    for i in 60..120 {
+        put([&b, &c][i as usize % 2], i);
+    }
+    let back = spawn_at(tempfile::tempdir().unwrap(), CLUSTER_KEY, "", &at);
+    let back = ready(back);
+    assert_eq!(back.cluster, at);
+    let join = json!({ "address": b.cluster }).to_string();
+    let joins = ("POST", "/cluster/join");
+    refused(
+        admin(&back, joins, &join, 503),
+        "holds that cluster address",
+    );
+
+    // Drained, no Node is free to replace its Data Replicas: it cannot leave but as lost.
+    let (status, answer) = admin(&b, ("POST", &drain), "", 503);
+    assert_eq!(status, 200, "{answer}");
+    refused(admin(&b, ("DELETE", &node), "", 503), "?lost=true");
+    let (status, listing) = admin(&b, ("DELETE", &as_lost), "", 503);
+    assert_eq!(status, 200, "{listing}");
+    assert_eq!(id_at(&listing, &at), None, "{listing}");
+    for i in 120..180 {
+        put([&b, &c][i as usize % 2], i);
+    }
+
+    let (status, listing) = admin(&back, joins, &join, 503);
+    assert_eq!(status, 200, "{listing}");
+    let new = id_at(&listing, &at).unwrap();
+    assert_ne!(new, lost);
+    let start = Instant::now();
+    loop {
+        let (_, placement) = b.call("GET", "/cluster/placement", None, "");
+        let shards = placement["collections"][0]["shards"].as_array().unwrap();
+        let whole = |s: &Value| {
+            let data = s["data_replicas"].as_array().unwrap();
+            data.len() == 3
+                && data.contains(&json!(new))
+                && s["replacements"].as_object().is_none_or(|r| r.is_empty())
+        };
+        if shards.len() == 3 && shards.iter().all(whole) {
+            break;
+        }
+        assert!(start.elapsed() < WAIT * 3, "{placement:#}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Another Server gone, the new Node is one of the two left of each Shard's three.
+    let mut c = c;
+    c.child.kill().unwrap();
+    for i in 180..210 {
+        put([&b, &back][i as usize % 2], i);
+    }
+    for i in 0..210 {
+        let (path, start) = (format!("{collection}/pk-{i}"), Instant::now());
+        loop {
+            let (status, answer) = http(&back.api, "GET", &path, Some(MANAGEMENT_KEY), "");
+            if status == 200 {
+                assert_eq!(answer["fields"]["n"], i, "{answer}");
+                break;
+            }
+            assert!(matches!(status, 503 | 504), "pk-{i}: {status}: {answer}");
+            assert!(start.elapsed() < WAIT, "pk-{i}: {answer}");
+        }
+    }
 }
 
 #[test]

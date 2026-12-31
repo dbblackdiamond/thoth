@@ -1388,6 +1388,7 @@ fn raft_messages() -> Vec<Message> {
         Message::Remove {
             from: id(2),
             node: id(3),
+            lost: false,
         },
         Message::Down,
         Message::Reconciled(40),

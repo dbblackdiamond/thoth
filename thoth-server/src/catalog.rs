@@ -2522,15 +2522,7 @@ impl Catalog {
     /// create may place a Shard on it meanwhile, a Placement names it, or it replaces a Data
     /// Replica ([`ShardRange::replacements`]).
     pub fn removable(&self, node: Uuid) -> Result<(), String> {
-        if self
-            .nodes
-            .get(&node)
-            .is_none_or(|n| n.state != NodeState::Draining)
-        {
-            return Err(format!(
-                "Node {node} is not draining: mark it draining first"
-            ));
-        }
+        self.drains(node)?;
         let (mut held, mut replicated, mut search_only) = (Vec::new(), Vec::new(), Vec::new());
         let mut replacing = Vec::new();
         let shards = (self.collections.iter()).flat_map(|c| c.shards.iter().map(move |s| (c, s)));
@@ -2552,7 +2544,7 @@ impl Catalog {
         // Each group's Primary Replica replaces it, and reports it once its Membership did.
         if !replicated.is_empty() {
             return Err(format!(
-                "Node {node} holds Data Replicas of the replicated Shards {}, which their Replication groups replace as it drains, each by a Node in the cluster, not draining, that holds no Data Replica of its Shard, so one must be there or join: try again once they have",
+                "Node {node} holds Data Replicas of the replicated Shards {}, which their Replication groups replace as it drains, each by a Node in the cluster, not draining, that holds no Data Replica of its Shard, so one must be there or join: try again once they have; if it is lost for good, remove it as lost (`?lost=true`)",
                 replicated.join(", ")
             ));
         }
@@ -2575,6 +2567,61 @@ impl Catalog {
             false => Err(format!(
                 "Node {node} holds Replicas of the Shards {}: move them off first",
                 held.join(", ")
+            )),
+        }
+    }
+
+    fn drains(&self, node: Uuid) -> Result<(), String> {
+        let state = self.nodes.get(&node).map(|n| n.state);
+        match state == Some(NodeState::Draining) {
+            true => Ok(()),
+            false => Err(format!(
+                "Node {node} is not draining: mark it draining first"
+            )),
+        }
+    }
+
+    /// Why the Node `node`, which an operator says is lost for good, cannot leave the cluster, if
+    /// it cannot, `down` the Nodes the Leader counts down (thoth-ng-5eyq.102). Unlike
+    /// [`Catalog::removable`], the Replicas it holds of replicated Shards do not keep it: with no
+    /// Node free to replace them it could never leave, nor its machine join again at its address,
+    /// its disk empty. Each Shard's group replaces them once a Node can, as after a recovery.
+    ///
+    /// Refused where a copy it may still hold would be needed: a Shard of one copy, or one whose
+    /// other Data Replicas, up and not being rebuilt, are no majority.
+    pub fn removable_lost(&self, node: Uuid, down: &BTreeSet<Uuid>) -> Result<(), String> {
+        self.drains(node)?;
+        if !down.contains(&node) {
+            return Err(format!("Node {node} is up: it is not lost"));
+        }
+        let (mut only, mut short) = (Vec::new(), Vec::new());
+        let shards = (self.collections.iter()).flat_map(|c| c.shards.iter().map(move |s| (c, s)));
+        for (c, s) in shards {
+            if !s.placement.contains(&node) && !s.replacements.values().any(|y| *y == node) {
+                continue;
+            }
+            let serves = |n: &&Uuid| {
+                let rebuilt = s.replacements.get(n) == Some(*n);
+                **n != node && self.nodes.contains_key(n) && !down.contains(n) && !rebuilt
+            };
+            let shard = format!("`{}` ({}) Shard {}", c.name, c.id, s.shard_id);
+            if !s.replicated() {
+                only.push(shard);
+            } else if s.data_replicas.iter().filter(serves).count() * 2 <= s.data_replicas.len() {
+                short.push(shard);
+            }
+        }
+        if !only.is_empty() {
+            return Err(format!(
+                "Node {node} holds the only copy of the Shards {}: reset each, or drop its Collection, first",
+                only.join(", ")
+            ));
+        }
+        match short.is_empty() {
+            true => Ok(()),
+            false => Err(format!(
+                "Node {node} holds Replicas of the replicated Shards {}, whose other Data Replicas that are up are no majority: bring theirs back up, or recover each Shard, first",
+                short.join(", ")
             )),
         }
     }
@@ -3762,9 +3809,10 @@ impl CatalogStore {
     /// one, to the Node [`raft::successor`] chooses. Returns once this Node's Catalog no longer
     /// lists it. A Node removed already succeeds at once, so the call can be repeated. Refused
     /// for this Node itself, which would never see its own removal; for the Leader; unless the
-    /// Node is draining and no Placement names it; and when a seat is due and no Node may take
-    /// it. Blocking.
-    pub fn remove(&self, node: Uuid) -> Result<(), CatalogError> {
+    /// Node is draining and no Placement names it, or, `lost` for good by an operator's word,
+    /// unless [`Catalog::removable_lost`]; and when a seat is due and no Node may take it.
+    /// Blocking.
+    pub fn remove(&self, node: Uuid, lost: bool) -> Result<(), CatalogError> {
         if node == self.local.id {
             let why = "a Node is not removed through itself: make the call on another Node";
             return Err(CatalogError::RemoveRefused(why.into()));
@@ -3774,7 +3822,7 @@ impl CatalogStore {
         // Asked again until the wait is over: the Leader's seat task may end the joint membership
         // before the removal does, keeping the Node as a non-voter, which the next ask removes.
         loop {
-            let asked = raft::ask_remove(&raft, &*transport, node.as_u128());
+            let asked = raft::ask_remove(&raft, &*transport, (node.as_u128(), lost));
             match self.local.block_on(asked) {
                 raft::Seated::Refused(why) => return Err(CatalogError::RemoveRefused(why)),
                 raft::Seated::Retry(why) if start.elapsed() > WAIT => {
@@ -5160,6 +5208,77 @@ mod tests {
         catalog.apply(indexed(id, anew, 0, None, &[])).unwrap();
         catalog.apply(indexed(id, n(3), 0, None, &[d])).unwrap();
         assert_eq!(catalog.collections[0].active_ids(), [d]);
+    }
+
+    /// thoth-ng-5eyq.102: a Node lost for good leaves the cluster holding a Data Replica no Node is
+    /// free to replace, once draining and counted down, and a Node that joins then replaces it.
+    /// Not where a copy it may still hold is needed: its Shard's other Data Replicas that are up,
+    /// one being rebuilt on its own Node not counted, no majority, or a Shard of one copy.
+    #[test]
+    fn a_node_lost_for_good_leaves_the_replicas_its_shards_go_on_without_and_no_other() {
+        let n = Uuid::from_u128;
+        let mut catalog = replicated_on(4);
+        catalog.nodes.remove(&n(4));
+        let (id, shard) = (
+            catalog.collections[0].id,
+            catalog.collections[0].shards[0].shard_id,
+        );
+        let down = |ids: &[u128]| ids.iter().map(|i| n(*i)).collect::<BTreeSet<_>>();
+        let refused = |c: &Catalog, ids: &[u128]| c.removable_lost(n(1), &down(ids)).unwrap_err();
+        assert!(refused(&catalog, &[1]).contains("not draining"));
+        let drain = Change::Drain {
+            node: n(1),
+            draining: true,
+        };
+        catalog.apply(drain).unwrap();
+        let why = catalog.removable(n(1)).unwrap_err();
+        assert!(why.contains("?lost=true"), "{why}");
+        assert!(refused(&catalog, &[]).contains("is up"));
+        assert!(refused(&catalog, &[1, 2]).contains("no majority"));
+        assert_eq!(catalog.removable_lost(n(1), &down(&[1])), Ok(()));
+
+        let mut rebuilding = catalog.clone();
+        let lost = Change::DataReplicaLost {
+            id,
+            shard,
+            node: n(2),
+        };
+        rebuilding.apply(lost).unwrap();
+        assert!(refused(&rebuilding, &[1]).contains("no majority"));
+
+        let mut single = catalog.clone();
+        let alone = Collection {
+            shards: shard_ranges(1),
+            ..collection("alone")
+        };
+        single.apply(creating(alone)).unwrap();
+        let s = &mut single.collections[1].shards[0];
+        s.placement = BTreeSet::from([n(1)]);
+        let why = refused(&single, &[1]);
+        assert!(
+            why.contains("only copy") && why.contains("`alone`"),
+            "{why}"
+        );
+
+        let node = catalog.nodes.remove(&n(1)).unwrap();
+        let replace = Change::ReplaceDataReplica {
+            id,
+            shard,
+            node: n(1),
+            supersedes: None,
+        };
+        catalog.clone().apply(replace.clone()).unwrap_err();
+        let active = NodeState::Active;
+        (catalog.nodes).insert(
+            n(5),
+            NodeRecord {
+                state: active,
+                ..node
+            },
+        );
+        catalog.apply(replace).unwrap();
+        let s = &catalog.collections[0].shards[0];
+        assert_eq!(s.replacements, BTreeMap::from([(n(1), n(5))]));
     }
 
     /// A create's `activation_replicas` is refused on a Collection of one Data Replica per Shard
