@@ -175,10 +175,11 @@ impl Level {
     /// for what it gates.
     pub const REPLICATION: Level = Level(0, 0, 4);
 
-    /// 0.0.4, the release that records in an alter the version of the Collection it was made from
-    /// ([`Change::Alter`]). A Node of an earlier release would pass over it and apply the alter
-    /// the others refuse.
-    pub const ALTER_READ: Level = Level(0, 0, 4);
+    /// 0.0.4, the release that records what the call that made a change had read: in an alter, its
+    /// Collection's version ([`Change::Alter`]); in the reset of a Shard of one Replica, its
+    /// Primary term ([`Change::ResetShard`]). A Node of an earlier release would pass over it and
+    /// apply the change the others refuse.
+    pub const READ: Level = Level(0, 0, 4);
 
     /// The level of `release`, a version as `thoth-server`'s ([`RELEASE`]); `None` for one that
     /// is not `major.minor.patch` with an optional `-` or `+` suffix, which is then below every
@@ -291,7 +292,7 @@ pub enum Change {
     /// An active Collection's declared fields and the names dropped from it, in place of those it
     /// has. `read` is the version of the Collection they were made from: refused if it changed
     /// since, as the change made meanwhile would be undone (thoth-ng-5eyq.105). Not set below
-    /// [`Level::ALTER_READ`], nor by a release before it, and then not checked.
+    /// [`Level::READ`], nor by a release before it, and then not checked.
     Alter {
         id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,8 +405,18 @@ pub enum Change {
     /// Placement, Primary Replica and In-sync set, under the next Primary term, and opens it
     /// empty; the Shard records the version as its reset ([`ShardRange::reset`]). Lossy: every
     /// document the Shard held is gone. Refused for a Node not in the cluster, draining or placed
-    /// already, and for a Shard with a Move listed.
-    ResetShard { id: Uuid, shard: u32, node: Uuid },
+    /// already, and for a Shard with a Move listed. `read` is the Primary term of the Shard whose
+    /// Placement the call found lost: refused if another names its Primary Replica since, as each
+    /// change of a Shard's Placement takes one, a Move, a promotion or another reset, and it may
+    /// live there (thoth-ng-5eyq.106). Not set below [`Level::READ`], nor by a release before it,
+    /// and then not checked.
+    ResetShard {
+        id: Uuid,
+        shard: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read: Option<u64>,
+        node: Uuid,
+    },
     /// Moves are allowed between Nodes of the two `releases` ([`Catalog::moves_between`]),
     /// proposed by a later release that knows its Moves with the other are safe (clustering
     /// design section 13.5). An allowance held already makes no version. Refused for a release
@@ -650,7 +661,7 @@ impl Display for Change {
             Change::PromoteMove { id, shard, move_id } => {
                 write!(f, "Move {move_id} of {id} Shard {shard} promoted")
             }
-            Change::ResetShard { id, shard, node } => {
+            Change::ResetShard { id, shard, node, .. } => {
                 write!(f, "{id} Shard {shard} reset onto {node}")
             }
             Change::AllowMovesBetween { releases: [a, b] } => {
@@ -1252,6 +1263,12 @@ impl Catalog {
             .find(|c| c.tenant_id == tenant_id && c.name == name)
     }
 
+    /// `read` of this Catalog, for a change made from it to name, and be refused if it changed
+    /// since; none below [`Level::READ`].
+    pub fn read(&self, read: u64) -> Option<u64> {
+        self.at_least(Level::READ).then_some(read)
+    }
+
     /// Applies `change` if it holds against this Catalog.
     pub fn apply(&mut self, change: Change) -> Outcome {
         let version = self.version + 1;
@@ -1614,12 +1631,23 @@ impl Catalog {
                 s.moving = None;
                 *c = version;
             }
-            Change::ResetShard { id, shard, node } => {
+            Change::ResetShard {
+                id,
+                shard,
+                read,
+                node,
+            } => {
                 let state = self.nodes.get(&node).map(|n| n.state);
                 let c = self.find(id, CollectionState::Active)?;
                 let s = (c.shards.iter_mut().find(|s| s.shard_id == shard))
                     .ok_or_else(|| format!("Collection {id} has no Shard {shard}"))?;
                 let named = format!("Shard {shard} of Collection {id}");
+                if let Some(read) = read.filter(|read| *read != s.primary_term) {
+                    return Err(format!(
+                        "{named} is at Primary term {}, and the call read it at {read}: it was placed elsewhere since: call again",
+                        s.primary_term
+                    ));
+                }
                 if s.replicated() {
                     return Err(format!(
                         "{named} is replicated: its reset starts its Replication group anew"
@@ -5659,7 +5687,12 @@ mod tests {
         below.level = Some(Level(0, 0, 3));
         assert!(refused(&below, anew(1, survivor)).contains("the cluster level is 0.0.3"));
         let (shard, node) = (1, n(5));
-        let reset = Change::ResetShard { id, shard, node };
+        let reset = Change::ResetShard {
+            id,
+            shard,
+            read: None,
+            node,
+        };
         assert!(refused(&catalog, reset).contains("is replicated"));
     }
 
@@ -7302,7 +7335,12 @@ mod tests {
         let placed = catalog.collections[0].shards[0].clone();
         let held = placed.primary_replica.unwrap();
         let [onto, other] = [0, 1].map(|i| *ids.iter().filter(|id| **id != held).nth(i).unwrap());
-        let reset = |shard, node| Change::ResetShard { id: a, shard, node };
+        let reset = |shard, node| Change::ResetShard {
+            id: a,
+            shard,
+            read: None,
+            node,
+        };
         catalog
             .apply(Change::Drain {
                 node: other,

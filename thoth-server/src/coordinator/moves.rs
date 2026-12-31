@@ -4511,6 +4511,117 @@ mod tests {
         stop(b);
     }
 
+    /// thoth-ng-5eyq.106: a reset made on a Node whose Catalog is of before a Move finds the Shard's
+    /// Node of then lost, and was committed all the same: every Node then took the Shard from the
+    /// Node it had moved to, which removed the one copy of it. It is refused, 409 `reset_refused`.
+    #[test]
+    fn a_reset_on_a_node_that_lists_the_shard_where_it_was_before_a_move_is_refused_and_the_copy_kept(
+    ) {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let tap = Arc::new(Tap::default());
+        let fs: [Arc<dyn Fs>; 2] = [Arc::new(RealFs), Arc::new(RealFs)];
+        let (moving, third) = moving_with_a_third(&dirs[..3], &network, fs, &tap);
+        let Moving {
+            rt, a, b, c, pks, ..
+        } = moving;
+        let behind = open_running(dirs[3].path(), &network, crate::catalog::RELEASE);
+        rt.block_on(behind.join(a.node_id().to_string())).unwrap();
+        let shard = c.shards[0].shard_id;
+        let on = |node: &Coordinator, holder: &Coordinator| {
+            let s = node.catalog().collections[0].shards[0].clone();
+            s.moving.is_none() && s.placement == BTreeSet::from([holder.node_id()])
+        };
+        rt.block_on(a.start_move(c.id, shard, b.node_id())).unwrap();
+        eventually("every Node lists the Shard on B alone", || {
+            [&a, &b, &third, &behind].iter().all(|n| on(n, &b))
+        });
+
+        // From now on the fourth Node applies no change, until A has been sent its reset. Then the
+        // Shard moves on to the third, and B is lost.
+        let held = Arc::new(AtomicBool::new(true));
+        let holds = Arc::clone(&held);
+        network.wrap(&behind.node_id().to_string(), move |handler| {
+            Arc::new(
+                move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                    let message = ciborium::from_reader(&request[..]);
+                    let append = matches!(message, Ok(crate::raft::Message::Append(..)));
+                    let (handler, holds) = (Arc::clone(&handler), Arc::clone(&holds));
+                    Box::pin(async move {
+                        while append && holds.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        handler(request).await
+                    })
+                },
+            ) as Handler
+        });
+        let sent = Arc::clone(&held);
+        network.wrap(&a.node_id().to_string(), move |handler| {
+            Arc::new(
+                move |request: Vec<u8>| -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+                    let message = ciborium::from_reader(&request[..]);
+                    let reset = matches!(
+                        message,
+                        Ok(crate::raft::Message::Change {
+                            change: Change::ResetShard { .. },
+                            ..
+                        })
+                    );
+                    let (handler, sent) = (Arc::clone(&handler), Arc::clone(&sent));
+                    Box::pin(async move {
+                        let answer = handler(request).await;
+                        if reset {
+                            sent.store(false, Ordering::SeqCst);
+                        }
+                        answer
+                    })
+                },
+            ) as Handler
+        });
+        rt.block_on(a.start_move(c.id, shard, third.node_id()))
+            .unwrap();
+        eventually("the Shard is on the third Node alone", || {
+            [&a, &b, &third].iter().all(|n| on(n, &third))
+        });
+        let idb = b.node_id();
+        let b_address = a.catalog().nodes[&idb].addr.cluster.clone().unwrap();
+        stop(b);
+        network.stop(&b_address);
+        eventually("A counts B down", || {
+            a.catalog.down().is_some_and(|d| d.contains(&idb))
+        });
+
+        let asked = |confirm| {
+            let at = (c.id, shard);
+            reset(&rt, &behind, Some(MANAGEMENT), at, (a.node_id(), confirm))
+        };
+        // Its own Catalog alone does not tell: asked, it says what it would make.
+        let (status, body) = asked(false);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["lost"], json!([idb]), "{body}");
+        let (status, body) = asked(true);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "reset_refused", "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("call again"), "{message}");
+        eventually("the fourth Node lists the Shard on the third", || {
+            on(&behind, &third)
+        });
+        // Called again, it finds the copy.
+        let (status, body) = asked(true);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        let up = format!("Node {}, which holds it, is up", third.node_id());
+        assert!(message.contains(&up), "{message}");
+        assert!(on(&a, &third));
+        let got = rt.block_on(a.get_document(("default", "notes", &pks[0]), false));
+        assert_eq!(got.unwrap().pk, pks[0]);
+        stop(behind);
+        stop(third);
+        stop(a);
+    }
+
     #[test]
     fn a_delete_job_submitted_before_a_shard_s_reset_completes_counting_none_of_it_and_one_submitted_after_runs_on_it(
     ) {

@@ -6,7 +6,7 @@
 //! Collection, when each Shard's Primary Replica and enough of its Replicas have (replication
 //! design section 9, "Schema activation").
 use super::{catalog_error, ApiError, CollectionDecl, CollectionInfo, Coordinator};
-use crate::catalog::{CatalogError, Change, Collection, FieldDecl, Level};
+use crate::catalog::{CatalogError, Change, Collection, FieldDecl};
 use crate::codec::Codec;
 use crate::host::{align, CollectionHost};
 use serde::Deserialize;
@@ -146,12 +146,11 @@ impl Coordinator {
             if altered == current {
                 return Ok((current.id, false));
             }
-            let recorded = self.catalog.snapshot().at_least(Level::ALTER_READ);
             // The change is committed by its write to the Catalog's log; the reconcile after it
             // is finished at the next start if the process stops first.
             let change = Change::Alter {
                 id: current.id,
-                read: recorded.then_some(current.version),
+                read: self.catalog.snapshot().read(current.version),
                 fields: altered.fields,
                 dropped_fields: altered.dropped_fields,
             };

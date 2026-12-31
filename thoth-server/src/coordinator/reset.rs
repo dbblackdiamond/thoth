@@ -68,7 +68,9 @@ impl Coordinator {
     /// a Shard with a Move listed, a draining Node, one the Leader counts down, and a Shard
     /// placed on a Node of the cluster that the Leader does not count down, or a connection to
     /// whose cluster address is made within [`crate::raft::ASK_WAIT`], over one made for the
-    /// ask, whether it answers or not, but for another Node answering there: its copy may live. 503, nothing changed, when no Leader
+    /// ask, whether it answers or not, but for another Node answering there: its copy may live;
+    /// and one placed elsewhere since the Catalog those checks read, as this Node's may be behind:
+    /// call again. 503, nothing changed, when no Leader
     /// answers; when no Leader commits the change; and when `node` does not hold it within nine
     /// tenths of the request deadline, the Shard reset.
     pub async fn reset_shard(
@@ -120,6 +122,9 @@ impl Coordinator {
             return Ok(reset);
         }
         let until = Instant::now() + self.server.request_deadline * 9 / 10;
+        // What the checks above are of: the Shard may be placed elsewhere since, on this Node's
+        // Catalog or on a later one it has yet to apply, and live there.
+        let read = catalog.read(s.primary_term);
         let this = Arc::clone(self);
         let made = tokio::task::spawn_blocking(move || {
             let version = {
@@ -127,6 +132,7 @@ impl Coordinator {
                 let change = Change::ResetShard {
                     id: collection,
                     shard,
+                    read,
                     node,
                 };
                 let version = this.commit_by(change, until).map_err(|e| match e {

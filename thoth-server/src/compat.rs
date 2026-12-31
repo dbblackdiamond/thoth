@@ -560,6 +560,7 @@ fn changes() -> Vec<Change> {
         Change::ResetShard {
             id,
             shard: 1,
+            read: None,
             node: n2,
         },
         Change::AllowMovesBetween {
@@ -688,6 +689,13 @@ fn changes_0_0_4() -> Vec<Change> {
             read: Some(43),
             fields: fields(),
             dropped_fields: BTreeSet::from(["subtitle".to_string()]),
+        },
+        // And a reset of a Shard of one Replica (thoth-ng-5eyq.106).
+        Change::ResetShard {
+            id: collection_id(1),
+            shard: 1,
+            read: Some(3),
+            node: n4,
         },
     ]
 }
