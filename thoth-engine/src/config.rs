@@ -394,8 +394,9 @@ pub struct VisibilityConfig {
     /// After an apply step that caught up with the log, the Shard's background worker lets
     /// this much more gather before the next, so a step's flushes serve more records (on
     /// macOS each is a full flush that holds up the log's commits). A delete or an upsert's
-    /// predecessor leaves Snapshot search up to this much later. A quiet log with a Delete job
-    /// pending does not wait: the job resolves next. Zero steps at once.
+    /// predecessor leaves Snapshot search up to this much later, and a Put shows up to this
+    /// much later. A quiet log with a Delete job pending does not wait: the job resolves next.
+    /// Zero steps at once.
     #[serde(with = "humantime_serde")]
     pub apply_interval: Duration,
 }

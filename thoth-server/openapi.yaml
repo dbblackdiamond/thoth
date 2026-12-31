@@ -429,7 +429,7 @@ paths:
         with that token for the next page. Each page reruns the ranking for `top_k`, so pages
         are slices of one ranking but not a snapshot: a change between pages can repeat or
         skip a document. A token sent with other parameters is refused. A search reads what
-        each Shard's Segments index (`freshness`). A definition some Shard is still building
+        each Shard has indexed and made visible (`freshness`). A definition some Shard is still building
         is refused as not ready (503 `index_not_ready`, with `Retry-After`); too many searches
         in flight, or waiting at once for a replicated Shard's Replica to answer
         (`server.max_searches_waiting`), are refused with 429 `overloaded` and `Retry-After`. In a cluster a Shard on
@@ -1000,7 +1000,8 @@ components:
           description: >
             What each Shard's part covered, for each Shard that answered: Seqs through
             `indexed_seq` of the `committed_seq` committed (applied, on a Shard of several Data
-            Replicas); kills through `visibility_seq` are excluded. On a Shard of several Data
+            Replicas); kills through `visibility_seq` are excluded. A write shows once
+            `indexed_seq` reaches it; a document replaced shows once throughout. On a Shard of several Data
             Replicas, `replica` is the Node whose Replica answered and `confirmation_age_ms` the
             age of the Confirmation it answered under, within the Freshness bound; none when it
             answered stale (`failover`).
@@ -1031,9 +1032,8 @@ components:
             write its Primary Replica had committed that long ago; null when the view covers
             none of those the Replica holds (up to 64, spaced by age): none since its start or since its
             Replica generation was installed, or a view behind all of them. `applied_seq`,
-            `indexed_seq` and `visibility_seq` are the Seqs the Replica applied, its Segments
-            index and its Visibility generation excludes the kills of: the writes through the
-            lower of the last two are searched.
+            `indexed_seq` and `visibility_seq` are the Seqs the Replica applied, its part
+            searched the writes through and its Visibility generation excludes the kills of.
           items:
             type: object
             required: [shard, confirmation_age_ms, applied_seq, indexed_seq, visibility_seq]

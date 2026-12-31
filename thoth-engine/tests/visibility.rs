@@ -2614,6 +2614,87 @@ fn a_document_replaced_shows_once_while_the_segments_are_ahead_of_the_visibility
     assert_eq!(search(), (new, t.shard.committed_seq()));
 }
 
+/// A mutation of one key of three, each a Batch of its own; every Put sealed and in Segments;
+/// or a step of the visibility worker, of so many records.
+#[derive(Debug, Clone)]
+enum Ahead {
+    Put(u8),
+    Delete(u8),
+    Index,
+    Step(u32),
+}
+
+fn ahead() -> impl Strategy<Value = Ahead> {
+    prop_oneof![
+        4 => (0..3u8).prop_map(Ahead::Put),
+        1 => (0..3u8).prop_map(Ahead::Delete),
+        3 => Just(Ahead::Index),
+        3 => (1..4u32).prop_map(Ahead::Step),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 16, ..ProptestConfig::default() })]
+
+    /// thoth-ng-5eyq.118: however far the Segments and the visibility worker are ahead of each
+    /// other, a search finds each key as it was at the Seq it says it covers, once at most:
+    /// its last Put by then, unless the worker has consumed a delete after it.
+    #[test]
+    fn each_key_shows_once_at_most_and_as_it_was_at_the_seq_the_search_covers(
+        ops in proptest::collection::vec(ahead(), 1..24)
+    ) {
+        let mut c = config();
+        // As in the test above: the Shard's own worker consumes the first Batch alone.
+        c.visibility.interval = std::time::Duration::from_millis(1);
+        c.visibility.apply_interval = std::time::Duration::from_secs(3600);
+        c.validate().unwrap();
+        let h = harness_with(c);
+        let shard = h.open_real();
+        let searcher = Arc::new(searcher(&h, &shard));
+        let t = Setup { h, shard, searcher };
+        append(&t.shard, "first", vec![doc("pk-other", "red")]).unwrap();
+        let consumed = || t.shard.pin().manifest().derived_checkpoints.visibility_seq;
+        eventually("the first Batch consumed", || consumed() == t.shard.committed_seq());
+        // Each mutation's Seq, key and whether it is a Put.
+        let mut log: Vec<(u64, u8, bool)> = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            match op {
+                Ahead::Put(k) | Ahead::Delete(k) => {
+                    let pk = format!("pk-{k}");
+                    let put = matches!(op, Ahead::Put(_));
+                    let record = if put { doc(&pk, "red") } else { delete(&pk) };
+                    append(&t.shard, &format!("op-{i}"), vec![record]).unwrap();
+                    // Between its Batch's first record and its last.
+                    log.push((t.shard.committed_seq() - 1, *k, put));
+                }
+                Ahead::Index => t.index(),
+                Ahead::Step(records) => {
+                    let mut c = t.h.config.clone();
+                    c.visibility.step_records = *records;
+                    VisibilityWorker::new(&t.shard, None, c).unwrap().step(&t.shard).unwrap();
+                }
+            }
+            let q = Query { top_k: 1000, ..Default::default() };
+            let r = t.searcher.search(&t.shard.search_view(), &q).unwrap();
+            let covered = t.shard.pin().manifest().segment_coverage().min(consumed());
+            prop_assert_eq!(r.freshness.indexed_seq, covered);
+            let shows = |k: u8| {
+                let of = || log.iter().filter(move |(_, key, _)| *key == k);
+                let deleted = of().filter(|(seq, _, put)| !put && *seq <= consumed());
+                let deleted = deleted.map(|(seq, ..)| *seq).max().unwrap_or(0);
+                let put = of().filter(|(seq, _, put)| *put && *seq <= covered);
+                put.map(|(seq, ..)| *seq).max().filter(|seq| *seq > deleted)
+            };
+            let expected: BTreeSet<u64> = (0..3).filter_map(shows).collect();
+            let mut found: Vec<u64> = r.hits.iter().map(|h| h.doc_key.put_seq).collect();
+            found.sort_unstable();
+            // The first Batch's Put is at Seq 2.
+            found.retain(|seq| *seq != 2);
+            prop_assert_eq!(found, expected.into_iter().collect::<Vec<_>>(), "after {:?}", op);
+        }
+    }
+}
+
 /// Two Segments of three keys each, the first key of each deleted and consumed into one run
 /// spanning both, on a Shard reading through `fs`.
 fn two_segments_with_a_run(

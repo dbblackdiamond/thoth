@@ -1476,8 +1476,9 @@ fn nearest(
 
 impl Searcher {
     /// The rescore stage: the fused candidates rescored, best first, ties by DocKey; those
-    /// without a score dropped ([`Rescore::MaxSim`]). The candidates are current in `view`
-    /// (each clause checked them), so no dead Revision comes back. Each one's rows are read
+    /// without a score dropped ([`Rescore::MaxSim`]). The candidates are current in `view`, or
+    /// in the earlier one that found them: each clause checked them, this does not. Each one's
+    /// rows are read
     /// and scored on this thread and the rerank readers together, each taking the next, so a
     /// window spreads over the readers; skips are counted here, in the caller's metrics scope.
     fn rescore(

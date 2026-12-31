@@ -293,11 +293,12 @@ mod tests {
         });
     }
 
-    /// Waits until the Shard's Segments cover `seq`: until then a definition has nothing to
-    /// backfill there, and a search does not see the document.
+    /// Waits until the Shard's Segments cover `seq` and its visibility worker consumed it: until
+    /// then a definition has nothing to backfill there, or a search does not see the document.
     fn wait_indexed(c: &Coordinator, seq: u64) {
-        wait("the Segments cover the documents", || {
-            host(c).shards[0].shard.pin().manifest().segment_coverage() >= seq
+        wait("the documents indexed and visible", || {
+            let m = host(c).shards[0].shard.pin().manifest().clone();
+            (m.segment_coverage()).min(m.derived_checkpoints.visibility_seq) >= seq
         });
     }
 

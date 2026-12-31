@@ -5624,7 +5624,7 @@ fn policy(ask: &Ask) -> &'static str {
 ///   its key within the view's Visibility generation a delete or an indexed put;
 /// - unless the answer is cut short, each revision the view shows answering the clauses is a hit;
 ///   or, fetched by DocKey through a new view (a Replica on another Node), was written again
-///   before the answer, and dropped as dead by then;
+///   before the answer, and its Put compacted away by then;
 /// - answered unflagged, the view covers every write to the Shard acknowledged more than the
 ///   Freshness bound before the search was sent (RS9): one it misses is a stale read;
 ///   flagged, what it misses is counted, not judged (RS10).
@@ -5746,7 +5746,9 @@ fn judge_searches(history: &History, pair_cuts: &[PairCut]) -> (Vec<String>, Sea
                     // written again by a put the Segments cover, as the PK directory says
                     // (`thoth_engine::log::compaction`), never for a put they do not cover yet.
                     // Fetched by DocKey through a new view, one whose next write committed before
-                    // the answer may have died since the clauses round, and is dropped.
+                    // the answer may have been compacted away since the clauses round. Dead alone,
+                    // it is a hit all the same (thoth-ng-5eyq.119): `tests/routing.rs` judges that,
+                    // as an answer does not say which of the two a missing one was.
                     // shortcut: by DocKey, excused by any such write, as the answer reports the
                     // clauses round's view, not the fetch's; narrow it to the writes the fetch's
                     // view covers once an answer reports that view
