@@ -663,7 +663,7 @@ When to change them:
   `heartbeat_ms`, and the `election_ms` its election timeouts are three to four times.
 - **`replication_log_bytes`**: how long a Node may be away before its Shards need whole Shard
   snapshots: about the budget over the bytes written to this Node's Shards a second, and never
-  more than the last 10,000 writes of each Shard. Raise it if short restarts end in Shard
+  more than the last 100,000 writes of each Shard. Raise it if short restarts end in Shard
   snapshots and the disk has room. Set it by hand where the file system shows more than this Node
   may use: a quota, a container's storage limit, a disk shared with other processes. The Node
   reads only what the file system reports. If that does not read, it logs so and uses the value

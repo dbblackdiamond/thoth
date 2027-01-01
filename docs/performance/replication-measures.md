@@ -106,8 +106,8 @@ log alike.
 49 GB were free on `/` before and after the run; no Node or work directory was left.
 
 **Disk.** Each step estimates what it adds (`DIMS` × 4 bytes a document on each Replica, in its
-Shard and, on (b), its Replication WAL, which keeps about the last 11,000 entries of `FILL_BATCH`
-documents: about 15% over what 1M documents measured) and refuses to start unless that plus
+Shard and, on (b), its Replication WAL, which kept about the last 11,000 entries of `FILL_BATCH`
+documents then, and 101,000 since thoth-ng-5eyq.26.4: about 15% over what 1M documents measured) and refuses to start unless that plus
 `MIN_FREE_GB` (8) is free on `W`'s filesystem. At 1M documents: `fill one` 5 GB, `fill repl`
 33 GB (so 41 GB free), `writes` 2 GB on (a) and 5 GB on (b), `f5` and `f5i` 6 GB (a staged
 Shard snapshot beside the old data), the others 1 GB. A watchdog runs beside every step but
@@ -313,7 +313,7 @@ two timelines named above.
 Caught up: the returning Replica applied as many entries as the most advanced other Replica had
 when it started, read from its `/metrics` at the time scraped. "After start" counts from its
 restart (`restart X`; in f5i the restart after the interrupted install). f5's recipe: the Data
-Replica X is killed; `ENTRIES` (15,000) writes commit; the other Data Replica Y purges past X's
+Replica X is killed; `ENTRIES` (15,000 here, 115,000 by default since a Shard keeps 100,000) writes commit; the other Data Replica Y purges past X's
 position; the Primary Replica's Node P stops by SIGTERM, handing the role to Y, and starts again;
 X starts and Y sends it a Shard snapshot. P's stop has two events, `SIGTERM P sent` and `P gone
 (term returned)`: no figure counts from them, and no client load runs before P is back. f5i

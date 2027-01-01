@@ -3507,7 +3507,7 @@ fn a_shard_snapshot_tried_on_a_node_gone_holds_no_purge_once_a_try_is_not_answer
 }
 
 /// A Node's Replication WALs are kept within one budget of bytes, of few entries, each of some
-/// 1 MiB, where each Shard would keep its last 10,000 (RS5, thoth-ng-5eyq.26.4): the larger is cut
+/// 1 MiB, where each Shard would keep its last 100,000 (RS5, thoth-ng-5eyq.26.4): the larger is cut
 /// and the smaller keeps all it has. So a Data Replica down meanwhile catches up on the smaller
 /// from its Replication WAL, and on the larger through a Shard snapshot. Fails with nothing cut,
 /// 48 MiB and more held.

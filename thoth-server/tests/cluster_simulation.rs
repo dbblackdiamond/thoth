@@ -205,7 +205,7 @@ const SEED_WITHIN: Duration = Duration::from_secs(15 * 60);
 /// A run aborted past its bound, its threads' own bounds at most.
 const ABORTED_WITHIN: Duration = Duration::from_secs(5 * 60);
 /// Each Replication group builds a snapshot every 16 entries and keeps the 16 before each, where
-/// a Server keeps 10,000 (`server.replication_retention`, for tests): a Data Replica kept away
+/// a Server keeps 100,000 (`server.replication_retention`, for tests): a Data Replica kept away
 /// for a few dozen writes is behind the retained Replication WAL, one away for a Node's usual
 /// hold of 1 to 10 s, the clients writing a Shard about once a second, not.
 const RETENTION: (u64, u64) = (16, 16);

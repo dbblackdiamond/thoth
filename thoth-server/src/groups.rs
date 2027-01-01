@@ -1919,7 +1919,7 @@ impl Groups {
     }
 
     /// Its groups snapshot every `every` entries, the `keep` before each kept, where
-    /// `group::config` keeps 10,000: tests only, so a Replica falls behind the retained
+    /// `group::config` keeps `group::ENTRIES_KEPT`: tests only, so a Replica falls behind the retained
     /// Replication WAL in a few hundred writes.
     pub(crate) fn retaining(mut self, retention: Option<(u64, u64)>) -> Self {
         if let Some((every, keep)) = retention {

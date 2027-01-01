@@ -39,8 +39,8 @@
 # R (results, ./results), W (the Nodes' data, $HOME/repl-work), DOCS (1000000), SHARDS (1),
 # FILL_BATCH (100), SEARCH_REPLICAS (4: a Search-only Replica beside the 3 Data Replicas; 3:
 # none), DUR (seconds a load run, 60), IDLE (seconds an idle window, 120), SETTLE (seconds
-# before it, 60), OUTAGE (f4, 30), ENTRIES (f5 writes while a Replica is down, 15000: past the
-# retention of 1,000 + 10,000 entries), SHARD_COUNTS ("0 1 100 500", all-idle), HB_COUNTS ("100
+# before it, 60), OUTAGE (f4, 30), ENTRIES (f5 writes while a Replica is down, 115000: past the
+# retention of 1,000 + 100,000 entries), SHARD_COUNTS ("0 1 100 500", all-idle), HB_COUNTS ("100
 # 500": its counts at a 2 s and 5 s heartbeat, the last also at a 5 s probe interval),
 # MIN_FREE_GB (8), SETTLE_BPS (1048576: the write rate under which `writes` counts the Nodes'
 # writing settled), PORT (18080), BIN (thoth-server), BENCH (the thoth-bench binaries' dir),
@@ -55,7 +55,7 @@ R=${R:-$PWD/results}
 W=${W:-$HOME/repl-work}
 DOCS=${DOCS:-1000000} SHARDS=${SHARDS:-1} FILL_BATCH=${FILL_BATCH:-100}
 SEARCH_REPLICAS=${SEARCH_REPLICAS:-4}
-DUR=${DUR:-60} IDLE=${IDLE:-120} SETTLE=${SETTLE:-60} OUTAGE=${OUTAGE:-30} ENTRIES=${ENTRIES:-15000}
+DUR=${DUR:-60} IDLE=${IDLE:-120} SETTLE=${SETTLE:-60} OUTAGE=${OUTAGE:-30} ENTRIES=${ENTRIES:-115000}
 SHARD_COUNTS=${SHARD_COUNTS:-0 1 100 500} HB_COUNTS=${HB_COUNTS:-100 500} MIN_FREE_GB=${MIN_FREE_GB:-8}
 SETTLE_BPS=${SETTLE_BPS:-1048576}
 export PORT=${PORT:-18080}
@@ -254,8 +254,9 @@ fill() {
   [ "$cfg" = repl ] && n=4 dr=3
   step "fill-$cfg"
   if [ "$cfg" = repl ]; then
-    # Each Replica's Replication WAL keeps about the last 11,000 entries, FILL_BATCH documents each.
-    local wal=$((11000 * FILL_BATCH))
+    # Each Replica's Replication WAL keeps about the last 101,000 entries, FILL_BATCH documents
+    # each, within its Node's budget.
+    local wal=$((101000 * FILL_BATCH))
     [ "$wal" -le "$DOCS" ] || wal=$DOCS
     need=$(need_gb "$DOCS" "$SEARCH_REPLICAS" "$wal")
   else

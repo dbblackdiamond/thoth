@@ -190,7 +190,7 @@ pub struct ServerConfig {
     #[serde(skip)]
     pub release: Option<String>,
     /// Tests only, never read from the file: each Replication group snapshots every `.0`
-    /// entries and keeps the `.1` before each, where it keeps 10,000, so a Replica falls behind
+    /// entries and keeps the `.1` before each, where it keeps 100,000, so a Replica falls behind
     /// the retained Replication WAL, and is sent a Shard snapshot, within a few hundred writes.
     #[doc(hidden)]
     #[serde(skip)]

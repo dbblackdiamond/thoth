@@ -174,8 +174,9 @@ pub enum Start {
 }
 
 /// The entries of its Replication WAL each Replica keeps before its last snapshot ([`config`]),
-/// its Node's budget allowing ([`Replica::log_cut`]).
-pub const ENTRIES_KEPT: u64 = 10_000;
+/// its Node's budgets allowing ([`Replica::log_cut`]): what a Replica may miss and still catch up
+/// from it, some 20 s of a Shard's 5,000 writes a second.
+pub const ENTRIES_KEPT: u64 = 100_000;
 
 /// The bytes of its Replication WAL each Replica keeps whatever its Node's budget
 /// ([`Replica::log_cut`]).
@@ -195,17 +196,17 @@ const CUT_BUILT_WITHIN: Duration = Duration::from_secs(5);
 /// Every 1,000 entries committed, a Replica builds a snapshot: it publishes a manifest, which
 /// makes its live Replication checkpoint durable (a Shard snapshot's data is captured only for a
 /// Replica that needs one, [`StateMachine::get_current_snapshot`]). openraft then purges its
-/// Replication WAL through the 10,000th entry before that checkpoint, never past the durable one
-/// ([`LogStore::hold_purge_to`]), nor while that would pass a Shard snapshot it sends
-/// ([`StateMachine::try_create_snapshot_builder`]): a Replica's Replication WAL holds some 11,000
-/// entries at most, however rarely its Engine seals, and a Replica up to 10,000 entries behind,
-/// a Data Replica stopped meanwhile among them, catches up from it, not from a Shard snapshot
-/// (RS5). Every Replica keeps as many, as any may be the next Primary Replica, which knows how
+/// Replication WAL through the [`ENTRIES_KEPT`]th entry before that checkpoint, never past the
+/// durable one ([`LogStore::hold_purge_to`]), nor while that would pass a Shard snapshot it sends
+/// ([`StateMachine::try_create_snapshot_builder`]): a Replica's Replication WAL holds as many
+/// entries and some 1,000 more at most, however rarely its Engine seals, and a Replica as far
+/// behind, a Data Replica stopped meanwhile among them, catches up from it, not from a Shard
+/// snapshot (RS5). Every Replica keeps as many, as any may be the next Primary Replica, which knows how
 /// far behind the others are only once elected. A Replica further behind is sent a Shard
 /// snapshot, installed over its state as a new Replica generation (RS7). One that is gone,
 /// stopped, cut off or its answers lost, holds back no purge: openraft puts one off only while it
 /// may read the log for a Replica, until a message to it fails. Its Primary Replica then holds
-/// past those 11,000 only what its group writes until a Shard snapshot tried on it is found
+/// past those only what its group writes until a Shard snapshot tried on it is found
 /// unanswered ([`snapshot::PurgeHold`]), 10 s at most in a Server.
 ///
 /// Counted in entries, each up to a Batch's frames on the disk and some 130 bytes of memory

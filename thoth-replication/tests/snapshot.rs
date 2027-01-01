@@ -886,7 +886,7 @@ fn a_data_replica_whose_node_cannot_make_its_handles_over_an_import_refuses_the_
 
 /// A Data Replica stopped while 2,100 entries commit, past the 1,000 a retention of 1,000
 /// entries keeps once a snapshot is built near entry 2,000, catches up from the Replication WAL of
-/// a Primary Replica that purged it as a Data Replica meanwhile, which keeps 10,000 entries
+/// a Primary Replica that purged it as a Data Replica meanwhile, which keeps 100,000 entries
 /// before each snapshot (`group::config`): it is sent no Shard snapshot (RS5).
 #[test]
 fn a_data_replica_down_for_2100_entries_catches_up_from_the_replication_wal() {
