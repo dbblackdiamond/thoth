@@ -36,7 +36,8 @@ fn stats_counts_the_documents_acknowledged_once_whatever_the_op_id_retries_and_t
         admin::Started::new(OnceLock::from(coordinator)),
         telemetry.clone(),
     );
-    let batch = json!({ "documents": (0..10).map(batch_article).collect::<Vec<_>>() });
+    // So many that each of the two Shards has one, whatever the Collection's id spreads them by.
+    let batch = json!({ "documents": (0..40).map(batch_article).collect::<Vec<_>>() });
     let batch = batch.to_string();
     let documents = format!("{COLLECTIONS}/articles/documents");
     let (stats, metrics) = telemetry.in_scope(|| {
@@ -84,7 +85,7 @@ fn stats_counts_the_documents_acknowledged_once_whatever_the_op_id_retries_and_t
             "uptime_seconds"
         ]
     );
-    assert_eq!(stats["documents_ingested"], 11, "{stats}");
+    assert_eq!(stats["documents_ingested"], 41, "{stats}");
     assert_eq!(stats["searches_served"], 1, "{stats}");
     // Whole seconds: 0 while up under half a second.
     assert!(stats["uptime_seconds"].as_u64().is_some(), "{stats}");
@@ -104,7 +105,7 @@ fn stats_counts_the_documents_acknowledged_once_whatever_the_op_id_retries_and_t
     let counted = metrics
         .lines()
         .find_map(|l| l.strip_prefix("thoth_api_documents_ingested_total "));
-    assert_eq!(counted, Some("11"), "{metrics}");
+    assert_eq!(counted, Some("41"), "{metrics}");
 }
 
 #[test]
