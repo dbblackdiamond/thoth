@@ -429,10 +429,10 @@ A receiver that starts again, a longer cut or a new Primary Replica still starts
 
 Paced in `thoth-ng-5eyq.126` (INVARIANTS.md RS5, RS6). A Node that comes back with many Shards behind was sent a Shard snapshot for each at once. They shared its disk and network, and every sender held its purge until its own ended. Now the receiving Node counts, as the senders are on several Nodes and none sees the others:
 
-- **Four at a time.** The sender asks for a turn before its first chunk. The Node says yes, or how many Shards go first and when to ask again. Data Replicas go before Search-only Replicas, then whoever asked first.
+- **Eight at a time.** Measured on plexsrv, a Node back with 40 Shards of 80 MB: the last was whole after 87 s with eight, 115 s with four and 92 s with no limit, and the others wrote 784, 734 and 655 Batches a second meanwhile. The sender asks for a turn before its first chunk. The Node says yes, or how many Shards go first and when to ask again. Data Replicas go before Search-only Replicas, then whoever asked first.
 - **Waiting costs nothing.** OpenRaft captures a Shard snapshot before it calls the network, so the sender drops it when told to wait, and its hold on the purge with it. When its turn comes, OpenRaft captures another. So a Shard that waits is captured twice, which costs its Primary Replica up to three manifests more.
 - **Turns come back.** A turn ends with its transfer, when the Replica stops, or when the sender was not heard for a minute. A transfer that failed goes behind those that wait.
-- **Slow transfers.** One slower than 1 MiB a second after its first minute does not count among the four, up to eight in all. Without that, four large Shards over a slow link would keep the others one Replica short for days. Eight slow ones still keep a ninth waiting until one ends.
+- **Slow transfers.** One slower than 1 MiB a second after its first minute does not count among the eight, up to sixteen in all. Without that, eight large Shards over a slow link would keep the others one Replica short for days. Sixteen slow ones still keep the next waiting until one ends.
 - **Not done.** A Data Replica does not interrupt a Search-only Replica's transfer: it waits for one to end.
 
 Slow Secondary Replicas now catch up through Raft. Local Canonical compaction still respects recovery evidence and Shard snapshot pins, but a Search-only Replica behind the retained Replication WAL can take a fresh Shard snapshot without holding Canonical history indefinitely.

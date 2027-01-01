@@ -914,6 +914,7 @@ impl Coordinator {
         let groups = groups.beating(config.server.replication_heartbeat);
         let groups = groups.retaining(config.server.replication_retention);
         let groups = groups.chunked(config.server.snapshot_chunk_bytes);
+        let groups = groups.taking_at_once(config.server.snapshots_at_once);
         let groups = groups.within(LogBudget {
             set: config.server.replication_log_bytes,
             dir: dir.clone(),

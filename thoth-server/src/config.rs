@@ -200,6 +200,11 @@ pub struct ServerConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub snapshot_chunk_bytes: Option<usize>,
+    /// Tests only: how many Shard snapshots this Node takes at once, where it takes 8, so that few
+    /// Shards make some wait.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub snapshots_at_once: Option<usize>,
 }
 
 /// `server.raise_cluster_level`.
@@ -274,6 +279,7 @@ impl Default for ServerConfig {
             release: None,
             replication_retention: None,
             snapshot_chunk_bytes: None,
+            snapshots_at_once: None,
         }
     }
 }

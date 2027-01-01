@@ -3506,8 +3506,8 @@ fn a_shard_snapshot_for_a_node_gone_holds_no_purge_once_an_ask_is_not_answered()
     }
 }
 
-/// A Node back with 6 Shards behind the retained Replication WAL, whose Primary Replicas are on
-/// two Nodes, is sent four Shard snapshots at once, each Shard's in its turn, and ends with every
+/// A Node that takes four Shard snapshots at once, back with 6 Shards behind the retained
+/// Replication WAL, whose Primary Replicas are on two Nodes, is sent four Shard snapshots at once, each Shard's in its turn, and ends with every
 /// write (thoth-ng-5eyq.126). Those that wait hold no purge: while the four are held, the two
 /// other Primary Replicas' Replication WALs stay at what they retain, as their groups commit on
 /// (RS5). Fails with no limit, six at once.
@@ -3520,6 +3520,7 @@ fn a_node_back_with_six_shards_behind_is_sent_four_shard_snapshots_at_once_and_o
     let configs = (dirs.iter()).map(|d| {
         let mut config = node_config(d.path(), Duration::from_secs(30));
         config.server.max_shards_per_collection = SHARDS;
+        config.server.snapshots_at_once = Some(4);
         config
     });
     let configs = retaining(configs);
@@ -3565,7 +3566,8 @@ fn a_node_back_with_six_shards_behind_is_sent_four_shard_snapshots_at_once_and_o
         all = write(&nodes[0], all);
     }
     nodes.push(up(Arc::new(RealFs), &configs[2], &network));
-    // The transfers under way, and the most at once; each holds its second chunk while `held`.
+    // The Shards whose transfer is under way, and the most at once; each holds its second chunk
+    // while `held`, for less than its sender sends it, a minute.
     let under_way = Arc::new(Mutex::new((BTreeSet::<u64>::new(), 0)));
     let asked = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
     let held = Arc::new(AtomicBool::new(true));
@@ -3578,24 +3580,24 @@ fn a_node_back_with_six_shards_behind_is_sent_four_shard_snapshots_at_once_and_o
         Arc::new(move |request: Vec<u8>| {
             let (handler, (under_way, asked, held)) = (Arc::clone(&handler), seen.clone());
             Box::pin(async move {
-                let transfer = snapshot_transfer(&request);
-                match (group_message(&request).as_deref(), transfer) {
-                    (Some("TakesSnapshot"), Some(transfer)) => {
-                        asked.lock().unwrap().insert(transfer);
+                let shard = transfer_to(&request);
+                match (group_message(&request).as_deref(), shard) {
+                    (Some("TakesSnapshot"), Some(shard)) => {
+                        asked.lock().unwrap().insert(shard);
                     }
-                    (Some("SnapshotChunk"), Some(transfer)) => {
+                    (Some("SnapshotChunk"), Some(shard)) => {
                         {
                             let mut u = under_way.lock().unwrap();
-                            u.0.insert(transfer);
+                            u.0.insert(shard);
                             u.1 = u.1.max(u.0.len());
                         }
                         while chunk_field(&request, "n") == Some(1) && held.load(Ordering::SeqCst) {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
                     }
-                    (Some("SnapshotEnd"), Some(transfer)) => {
+                    (Some("SnapshotEnd"), Some(shard)) => {
                         let answer = handler(request).await;
-                        under_way.lock().unwrap().0.remove(&transfer);
+                        under_way.lock().unwrap().0.remove(&shard);
                         return answer;
                     }
                     _ => {}
@@ -3614,25 +3616,23 @@ fn a_node_back_with_six_shards_behind_is_sent_four_shard_snapshots_at_once_and_o
         .map(|s| metrics(&nodes[primary(s)], *s).0)
         .collect();
     let committed = || {
-        let on = |(s, at): (&ShardIdentity, &u64)| metrics(&nodes[primary(s)], *s).0 >= at + 60;
+        let on = |(s, at): (&ShardIdentity, &u64)| metrics(&nodes[primary(s)], *s).0 >= at + 40;
         shards.iter().zip(&at).all(on)
     };
-    let since = Instant::now();
-    while !committed() {
-        all = write(&nodes[0], all);
-    }
     let kept = || {
         let of = |s: &ShardIdentity| {
             let (last, purged) = metrics(&nodes[primary(s)], *s);
             last - purged
         };
-        let kept: Vec<u64> = shards.iter().map(of).collect();
-        (kept.iter().filter(|k| **k <= 48).count(), kept)
+        shards.iter().map(of).collect::<Vec<u64>>()
     };
-    until(Duration::from_secs(15), "those that wait purge", || {
-        kept().0 == 2
-    });
-    println!("held for {:?}, kept {:?}", since.elapsed(), kept().1);
+    // Those that wait purge as they commit on; a held one keeps every entry since.
+    let since = Instant::now();
+    while !committed() || kept().iter().filter(|k| **k <= 48).count() != 2 {
+        assert!(since.elapsed() < Duration::from_secs(40), "{:?}", kept());
+        all = write(&nodes[0], all);
+    }
+    println!("held for {:?}, kept {:?}", since.elapsed(), kept());
     assert_eq!(under_way.lock().unwrap().0.len(), 4);
     held.store(false, Ordering::SeqCst);
     until(Duration::from_secs(120), "each installed", || {
@@ -3650,8 +3650,9 @@ fn a_node_back_with_six_shards_behind_is_sent_four_shard_snapshots_at_once_and_o
     });
 }
 
-/// The Shard snapshot transfer `request` is of, if of one: an ask for it, a chunk or its end.
-fn snapshot_transfer(request: &[u8]) -> Option<u64> {
+/// The Shard that `request` transfers a Shard snapshot to, if it does: an ask for its turn, a chunk
+/// or its end.
+fn transfer_to(request: &[u8]) -> Option<u64> {
     use ciborium::Value;
     let field = |of: &Value, key: &str| {
         let fields = of.as_map()?;
@@ -3659,9 +3660,10 @@ fn snapshot_transfer(request: &[u8]) -> Option<u64> {
         Some(value.clone())
     };
     let call: Value = ciborium::from_reader(request).ok()?;
-    let message = field(&field(&call, "ShardGroup")?, "message")?;
-    let (_, of) = message.as_map()?.first()?;
-    u64::try_from(field(of, "transfer")?.as_integer()?).ok()
+    let call = field(&call, "ShardGroup")?;
+    let message = field(&call, "message")?;
+    field(&message.as_map()?.first()?.1, "transfer")?;
+    u64::try_from(field(&field(&call, "shard")?, "shard_id")?.as_integer()?).ok()
 }
 
 /// A Node's Replication WALs are kept within one budget of bytes, of few entries, each of some
