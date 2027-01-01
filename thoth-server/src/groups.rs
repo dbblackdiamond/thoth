@@ -1157,7 +1157,7 @@ impl RaftNetworkV2<Types> for ToReplica {
         self.transfer = None;
         let (shard, node) = (self.shard.label(), Uuid::from_u128(self.to));
         tracing::info!(%shard, %node, "a Shard snapshot's transfer begins");
-        let (began, done) = (Instant::now(), AtomicU64::new(0));
+        let (began, done) = (Instant::now(), snapshot.snapshot.sends(self.to));
         let (files, given_up) = (snapshot.snapshot.file_bytes(), snapshot.snapshot.given_up());
         let sent = tokio::select! {
             sent = self.send_whole(transfer, vote, snapshot.snapshot, &done) => sent,
@@ -1168,7 +1168,7 @@ impl RaftNetworkV2<Types> for ToReplica {
                 let ended = self.send(end, SNAPSHOT_ANSWER_WITHIN).await;
                 ended.map_err(|_| {
                     metrics::counter!(SNAPSHOTS_GIVEN_UP).increment(1);
-                    let (sent, took) = (done.into_inner(), began.elapsed().as_secs_f64());
+                    let (sent, took) = (done.load(Ordering::Relaxed), began.elapsed().as_secs_f64());
                     let why = format!(
                         "given up, as its Shard's Replication WAL took its share of this Node's budget for them first (server.replication_log_bytes): some {} MB of it left to send, at {:.1} MB/s",
                         files.saturating_sub(sent) / 1_000_000,
@@ -2319,7 +2319,7 @@ impl Groups {
         if let Some(budget) = self.log_budget.clone() {
             let (fs, members) = (Arc::clone(&self.fs), Arc::downgrade(&self.members));
             let replicas = move || members.upgrade().map(|m| running_in(&m));
-            runtime.spawn(log_budget::keep(budget, fs, replicas));
+            runtime.spawn(log_budget::keep(budget, fs, self.catalog.clone(), replicas));
         }
         // Only the reconcile starts groups, one at a time: no other start makes one meanwhile.
         let _ = self.running.set(Running { runtime, syncer });

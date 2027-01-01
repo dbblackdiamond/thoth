@@ -751,6 +751,8 @@ struct State<C: RaftTypeConfig> {
     /// The index the log is durably purged through: segments are removed only up to it.
     removable: Option<u64>,
     active: Active<C>,
+    /// The bytes written since the open ([`LogStore::written`]).
+    written: u64,
     /// The callbacks of the writes the next sync covers, in write order.
     pending: Vec<IOFlushed<C>>,
     /// Whether this store is queued on its Syncer, or being synced by it.
@@ -903,6 +905,7 @@ where
                 log,
                 sealed,
                 active,
+                written: 0,
                 pending: Vec::new(),
                 queued: false,
                 cap: None,
@@ -1043,6 +1046,23 @@ where
     /// one filled in order is), and 10 more until its segment has an index ([`Rows`]).
     pub fn entries(&self) -> u64 {
         self.shared.state().log.entries.len() as u64
+    }
+
+    /// The bytes it wrote since it opened, and its last entry: how fast it is written, by what each
+    /// of two looks finds.
+    pub fn written(&self) -> (u64, u64) {
+        let s = self.shared.state();
+        let last = s.log.entries.last_key_value().map_or(0, |(last, _)| *last);
+        (s.written, last)
+    }
+
+    /// The bytes of the segments a purge through `index` would leave, and its entries after it.
+    pub fn after(&self, index: u64) -> (u64, u64) {
+        let s = self.shared.state();
+        let purged = s.sealed.iter().filter(|g| g.max <= Some(index));
+        let last = s.log.entries.last_key_value().map_or(0, |(last, _)| *last);
+        let bytes = s.bytes() - purged.map(|g| g.bytes).sum::<u64>();
+        (bytes, last.saturating_sub(index))
     }
 
     /// The entry to purge through to hold the last `most` alone; `None` if it holds no more.
@@ -1255,6 +1275,7 @@ impl<C: RaftTypeConfig> Shared<C> {
         let at = s.active.file.len();
         s.active.file.append(bytes).map_err(|e| self.poison(e))?;
         s.active.max = s.active.max.max(max);
+        s.written += bytes.len() as u64;
         Ok((s.active.n, at))
     }
 

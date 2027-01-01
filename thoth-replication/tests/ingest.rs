@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::log::{Ack, Engine, Shard};
 use thoth_format::RecordBody;
-use thoth_replication::group::{Budget, NodeId, WriteError, Written, QUORUM_LOST_AFTER};
+use thoth_replication::group::{Budget, NodeId, WriteError, Writes, Written, QUORUM_LOST_AFTER};
 
 /// More than any Engine's ingest bytes: the whole of them.
 const ALL: u64 = u64::MAX;
@@ -379,9 +379,10 @@ fn a_write_sent_again_through_a_primary_replica_with_it_still_to_apply_is_answer
     });
 }
 
-/// A write that waits is refused at once as its Primary Replica hands the role over, for its router
-/// to send on, and as it stops; one whose caller leaves gives its place back to the next. Fails
-/// with the wait for the throttle alone watched: each waits it out.
+/// A write that waits, for the throttle or for its turn at the rate writes are held to, is refused at
+/// once as its Primary Replica hands the role over, for its router to send on, and as it stops; one
+/// whose caller leaves gives its place back to the next. Fails with the wait for the throttle alone
+/// watched: each waits it out.
 #[test]
 fn a_waiting_write_ends_as_its_primary_replica_changes_or_stops_or_its_caller_leaves() {
     run(async {
@@ -402,16 +403,20 @@ fn a_waiting_write_ends_as_its_primary_replica_changes_or_stops_or_its_caller_le
         assert!(whole.is_ok(), "the write that left holds ingest bytes");
         drop(whole);
         // The role goes.
+        group.replica(p).slow_writes(Some(SLOWLY));
+        group.write(p, "first", "v").await.unwrap();
         let before = logged(&group, p);
         group.shard(p).shut_throttle(true);
-        let waits = spawn(&group, p, "waits", long);
+        let waits = ["turn", "waits"].map(|op| spawn(&group, p, op, long));
         tokio::time::sleep(Duration::from_millis(100)).await;
         let to = others(&group, p)[0];
         group.transfer(p, to).await;
-        let ended = tokio::time::timeout(Duration::from_secs(2), waits).await;
-        let refused = ended.expect("its wait outlasts the role").unwrap();
-        let none = matches!(refused, Err(WriteError::NotPrimaryReplica { .. }));
-        assert!(none, "{refused:?}");
+        for waits in waits {
+            let ended = tokio::time::timeout(Duration::from_secs(2), waits).await;
+            let refused = ended.expect("its wait outlasts the role").unwrap();
+            let none = matches!(refused, Err(WriteError::NotPrimaryReplica { .. }));
+            assert!(none, "{refused:?}");
+        }
         // It stops.
         group.shard(to).shut_throttle(true);
         let waits = spawn(&group, to, "waits", long);
@@ -423,6 +428,99 @@ fn a_waiting_write_ends_as_its_primary_replica_changes_or_stops_or_its_caller_le
         assert!(none, "{refused:?}");
         // The next Primary Replica's blank entry alone.
         assert_eq!(logged(&group, to), before + 1, "nothing proposed");
+    });
+}
+
+/// A rate writes are held to, far under what one takes: 200 ms each at some 4 entries a second.
+const SLOWLY: Writes = Writes {
+    bytes: f64::MAX,
+    entries: 5.0,
+};
+
+/// Writes held to a rate go one after another, each once those before it took their part of it, in
+/// the order they asked, a Delete job's Batch among them; by their bytes and by their number,
+/// whichever takes longer. One whose wait is over before its turn is refused, nothing proposed,
+/// with how long until the next may go, and takes no part; one that the throttle then holds back
+/// gives its part back. Once they are held no more they all go at once. Fails with a part kept by a
+/// write refused.
+#[test]
+fn writes_held_to_a_rate_go_in_order_each_in_its_turn_and_at_once_when_it_is_lifted() {
+    run(async {
+        let group = Arc::new(Group::start(Setup::paused(91)).await);
+        let p = group.wait_primary(None).await;
+        let long = Duration::from_secs(60);
+        let replica = group.replica(p);
+        replica.slow_writes(Some(SLOWLY));
+        let since = tokio::time::Instant::now();
+        let mut writes = Vec::new();
+        for i in 0..10 {
+            writes.push(match i {
+                5 => {
+                    let group = Arc::clone(&group);
+                    let records = vec![RecordBody::DeleteById { pk: b"k".to_vec() }];
+                    tokio::spawn(async move {
+                        group.replica(p).write_engine("job", records, None).await
+                    })
+                }
+                _ => spawn(&group, p, &format!("op-{i}"), long),
+            });
+            // Each asked before the next.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Nine before it: refused after its second, the sixth then a second from its turn or less.
+        let late = spawn(&group, p, "late", INGEST_WAIT).await.unwrap();
+        let Err(WriteError::Backpressure { retry_after }) = late else {
+            panic!("{late:?}");
+        };
+        let after = retry_after.expect("when to come back");
+        assert!(after <= Duration::from_millis(200), "{after:?}");
+        let mut seqs = Vec::new();
+        for write in writes {
+            seqs.push(write.await.unwrap().unwrap().appended.ack.first_seq);
+        }
+        let took = since.elapsed();
+        assert!(seqs.is_sorted(), "{seqs:?}");
+        let turns = Duration::from_millis(1_800)..Duration::from_millis(2_100);
+        assert!(turns.contains(&took), "ten took {took:?}");
+        assert!(replica.written().1, "they waited");
+        assert!(!replica.written().1, "told once");
+        // By its bytes: a Batch of some 200 KB at 100 KB a second, and the next one's wait.
+        replica.slow_writes(Some(Writes {
+            bytes: 100e3,
+            entries: f64::MAX,
+        }));
+        let since = tokio::time::Instant::now();
+        let large = "x".repeat(100 << 10);
+        group.write(p, "large", &large).await.unwrap();
+        spawn(&group, p, "next", long).await.unwrap().unwrap();
+        let took = since.elapsed().as_secs_f64();
+        assert!((1.9..2.6).contains(&took), "{took} s");
+        // The throttle holds this one back for its second, its turn taken, which is 20 s long.
+        replica.slow_writes(None);
+        replica.slow_writes(Some(Writes {
+            bytes: f64::MAX,
+            entries: 0.05,
+        }));
+        group.shard(p).shut_throttle(true);
+        let shut = spawn(&group, p, "shut", INGEST_WAIT).await.unwrap();
+        assert!(held_back(&shut));
+        group.shard(p).shut_throttle(false);
+        let since = tokio::time::Instant::now();
+        spawn(&group, p, "opened", long).await.unwrap().unwrap();
+        assert!(since.elapsed() < Duration::from_millis(100), "a turn kept");
+        replica.slow_writes(None);
+        replica.slow_writes(Some(SLOWLY));
+        // Lifted.
+        let waiting: Vec<_> = (0..20)
+            .map(|i| spawn(&group, p, &format!("lifted-{i}"), long))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let since = tokio::time::Instant::now();
+        replica.slow_writes(None);
+        for write in waiting {
+            write.await.unwrap().unwrap();
+        }
+        assert!(since.elapsed() < Duration::from_millis(100));
     });
 }
 

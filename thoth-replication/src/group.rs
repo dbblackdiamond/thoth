@@ -184,7 +184,7 @@ pub const LOG_BYTES_KEPT: u64 = 8 << 20;
 
 /// The entries it keeps whatever its Node's bound on them ([`Replica::log_cut`]): as many as its
 /// policy lets by between two snapshots ([`config`]), which a cut is to be behind.
-const LEAST_ENTRIES: u64 = 1_000;
+pub const LEAST_ENTRIES: u64 = 1_000;
 
 /// How long a cut waits for the snapshot it purges behind ([`Replica::cut_log`]): one longer is
 /// cut at a later pass.
@@ -693,6 +693,7 @@ pub struct Replica {
     /// Read only, for what it holds ([`Self::held`], [`Self::log_bytes`]), but for the size of its
     /// segments: its Raft writes it.
     wal: LogStore<Types>,
+    pace: Arc<Pace>,
     /// Its state machine's: the Shard snapshots in transfer that hold its purge.
     transfers: Arc<snapshot::Transfers>,
 }
@@ -848,6 +849,7 @@ impl Replica {
             freshness: Freshness::new(freshness_clock),
             shard_incarnation,
             wal,
+            pace: Arc::default(),
             transfers,
         })
     }
@@ -893,6 +895,38 @@ impl Replica {
         let bytes = self.wal.purge_point(bytes, LOG_BYTES_KEPT, upto);
         let entries = self.wal.entry_point(entries.max(LEAST_ENTRIES));
         bytes.max(entries.map(|e| e.min(upto)))
+    }
+
+    /// The Shard snapshots it sends, their turn come.
+    pub fn sending(&self) -> Vec<snapshot::Progress> {
+        self.transfers.under_way()
+    }
+
+    /// What its Replication WAL holds that no cut may take while a Shard snapshot of entry `entry` is
+    /// in transfer ([`Self::log_cut`]).
+    pub fn kept_since(&self, entry: u64) -> Writes {
+        let built = self.raft.metrics().borrow_watched().snapshot;
+        let through = entry.min(built.map_or(0, |s| s.index));
+        self.wal.after(through).into()
+    }
+
+    /// Holds the writes proposed here to `rate` a second, or to none any more: while it sends a Shard
+    /// snapshot that they would outrun, by its Node's disk ([`Self::give_up_transfers`]).
+    pub fn slow_writes(&self, rate: Option<Writes>) {
+        self.pace.set(rate);
+    }
+
+    /// The rate its writes are held to ([`Self::slow_writes`]): for tests.
+    #[doc(hidden)]
+    pub fn slowed(&self) -> Option<Writes> {
+        *self.pace.rate.borrow()
+    }
+
+    /// What its Replication WAL took since it opened, and whether a write waited for
+    /// [`Self::slow_writes`] since this was last asked.
+    pub fn written(&self) -> (Writes, bool) {
+        let waited = std::mem::take(&mut self.pace.state().waited);
+        (self.wal.written().into(), waited)
     }
 
     /// Gives up the Shard snapshots in transfer without which its Replication WAL could be cut to
@@ -1376,6 +1410,8 @@ impl Replica {
         let units = (u32::try_from(bytes).ok())
             .filter(|&b| u64::from(b) <= self.budget.bytes)
             .ok_or(too_large)?;
+        let place = self.pace.take(bytes, deadline).await;
+        let place = place.map_err(|retry_after| WriteError::Backpressure { retry_after })?;
         let passed = match (client, deadline) {
             (Some(mutations), Some(deadline)) => {
                 let passed = shard.pass_throttle(mutations, deadline).await;
@@ -1402,6 +1438,7 @@ impl Replica {
                 .map_err(|_| WriteError::Backpressure { retry_after: None })?,
         };
         Ok(Admitted {
+            place,
             passed,
             budget,
             share,
@@ -1459,6 +1496,7 @@ impl Replica {
         claim: Option<Claim>,
     ) -> Result<Written, WriteError> {
         let Admitted {
+            place,
             passed,
             budget,
             share,
@@ -1471,6 +1509,9 @@ impl Replica {
             op_id_retention_ms: self.op_id_retention_ms,
             held: InMemory(Some(Arc::new(share))),
         };
+        if let Some(place) = place {
+            place.spend();
+        }
         if let Some(passed) = passed {
             passed.spend();
         }
@@ -1774,9 +1815,122 @@ pub struct Reserved<T> {
 
 /// What a write took before it is proposed ([`Replica::admit`]): nothing is proposed without.
 struct Admitted {
+    place: Option<Place>,
     passed: Option<Passed>,
     budget: [OwnedSemaphorePermit; 2],
     share: Share,
+}
+
+/// An amount of writes, as a Replication WAL holds them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Writes {
+    pub bytes: f64,
+    pub entries: f64,
+}
+
+impl From<(u64, u64)> for Writes {
+    fn from((bytes, entries): (u64, u64)) -> Self {
+        Self {
+            bytes: bytes as f64,
+            entries: entries as f64,
+        }
+    }
+}
+
+/// Holds a Primary Replica's writes to a rate ([`Replica::slow_writes`]), each waiting until those
+/// before it took their part of it, in the order they asked.
+#[derive(Default)]
+struct Pace {
+    /// What they may add a second, if they are held.
+    rate: tokio::sync::watch::Sender<Option<Writes>>,
+    /// Of the write that waits for [`PaceState::free`]: the others wait for it, so that a turn wakes
+    /// one of them, not each.
+    turn: tokio::sync::Mutex<()>,
+    state: Mutex<PaceState>,
+}
+
+#[derive(Default)]
+struct PaceState {
+    /// When the next write may go.
+    free: Option<tokio::time::Instant>,
+    /// Whether one waited ([`Replica::written`]).
+    waited: bool,
+}
+
+impl Pace {
+    fn state(&self) -> MutexGuard<'_, PaceState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, rate: Option<Writes>) {
+        if rate.is_none() {
+            self.state().free = None;
+        }
+        self.rate
+            .send_if_modified(|was| std::mem::replace(was, rate) != rate);
+    }
+
+    /// The place of a write of `bytes`, waited for until `deadline`, if any; past it, how long until
+    /// the next may go. None, and nothing but this look, where writes are not held.
+    async fn take(
+        self: &Arc<Self>,
+        bytes: usize,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<Place>, Option<Duration>> {
+        if self.rate.borrow().is_none() {
+            return Ok(None);
+        }
+        let mut rate = self.rate.subscribe();
+        let took = async {
+            let _turn = self.turn.lock().await;
+            loop {
+                let r = (*rate.borrow_and_update())?;
+                let free = {
+                    let (now, mut state) = (tokio::time::Instant::now(), self.state());
+                    let Some(free) = state.free.filter(|free| *free > now) else {
+                        let took = (bytes as f64 / r.bytes).max(1.0 / r.entries);
+                        let took = Duration::from_secs_f64(took);
+                        state.free = Some(now + took);
+                        return Some(took);
+                    };
+                    state.waited = true;
+                    free
+                };
+                let _ = select(pin!(tokio::time::sleep_until(free)), pin!(rate.changed())).await;
+            }
+        };
+        let took = match deadline {
+            None => took.await,
+            Some(deadline) => (tokio::time::timeout_at(deadline, took).await).map_err(|_| {
+                let free = self.state().free;
+                free.map(|free| free.saturating_duration_since(tokio::time::Instant::now()))
+            })?,
+        };
+        Ok(took.map(|took| Place {
+            pace: Arc::clone(self),
+            took,
+        }))
+    }
+}
+
+/// What a write took of its Primary Replica's [`Pace`]: given back once dropped, unless it is
+/// proposed.
+struct Place {
+    pace: Arc<Pace>,
+    took: Duration,
+}
+
+impl Place {
+    fn spend(mut self) {
+        self.took = Duration::ZERO;
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut state = self.pace.state();
+        state.free = state.free.and_then(|free| free.checked_sub(self.took));
+    }
 }
 
 /// The writes a Replica proposed that openraft has not answered, by Op id, each with the hash of

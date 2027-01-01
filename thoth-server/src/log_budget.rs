@@ -5,7 +5,9 @@
 //! disk. Once a second ([`keep`]) this adds up what its Replicas' logs take, and, over the budget,
 //! cuts the largest to one level: the small and the idle keep all they have. So it does by
 //! entries past [`ENTRIES`], for the memory each takes.
+use crate::catalog::CatalogStore;
 use crate::groups::Backoff;
+use crate::slowing::Slowing;
 use futures_util::StreamExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -14,6 +16,7 @@ use thoth_engine::fs::Fs;
 use thoth_engine::log::ShardIdentity;
 use thoth_replication::group::{Replica, LOG_BYTES_KEPT};
 use thoth_replication::SEGMENT_BYTES;
+use uuid::Uuid;
 
 /// The bytes the Replication WALs of this Node take on its disk.
 pub const LOG_BYTES: &str = "thoth_replication_log_bytes";
@@ -58,11 +61,13 @@ const ENTRIES: u64 = 4_000_000;
 /// How long the logs are over the budget before it is told: a burst's cuts take less.
 const OVER_FOR: Duration = Duration::from_secs(60);
 
-/// `server.replication_log_bytes`, and the directory on the disk it is a budget of.
+/// `server.replication_log_bytes`, and the directory on the disk it is a budget of; and for how long
+/// writes may be slowed for a Node's transfers to fit it ([`crate::slowing::ALLOWANCE`], or a test's).
 #[derive(Clone)]
 pub(crate) struct LogBudget {
     pub(crate) set: u64,
     pub(crate) dir: PathBuf,
+    pub(crate) slowing: Duration,
 }
 
 impl LogBudget {
@@ -79,7 +84,7 @@ impl LogBudget {
 }
 
 /// The most each log of `sizes` may take for all to take `total`, the smaller ones whole.
-fn level(mut sizes: Vec<u64>, total: u64) -> u64 {
+pub(crate) fn level(mut sizes: Vec<u64>, total: u64) -> u64 {
     sizes.sort_unstable();
     let (mut left, mut logs) = (total, sizes.len() as u64);
     for size in sizes {
@@ -124,10 +129,13 @@ impl Over {
     }
 }
 
-/// Keeps the logs of `replicas`, asked for at each look, within `budget`, until it gives `None`.
+/// Keeps the logs of `replicas`, asked for at each look, within `budget`, until it gives `None`:
+/// their writes slowed where a transfer to a Data Replica needs it ([`Slowing::look`]), which has the
+/// id of a Node that `catalog` lists, as a Search-only Replica, an incarnation's, never has.
 pub(crate) async fn keep(
     budget: LogBudget,
     fs: Arc<dyn Fs>,
+    catalog: Weak<CatalogStore>,
     replicas: impl Fn() -> Option<Vec<(ShardIdentity, Arc<Replica>)>>,
 ) {
     let (taken, allowed) = (
@@ -137,6 +145,7 @@ pub(crate) async fn keep(
     let mut every = tokio::time::interval(EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut unread, mut over) = (Backoff::default(), Over::default());
+    let mut slowing = Slowing::new(budget.slowing);
     loop {
         every.tick().await;
         let (fs, dir) = (Arc::clone(&fs), budget.dir.clone());
@@ -168,6 +177,12 @@ pub(crate) async fn keep(
         for (_, replica) in &replicas {
             replica.set_segment_bytes(segment);
         }
+        let Some(catalog) = catalog.upgrade().map(|store| store.snapshot()) else {
+            return;
+        };
+        let data = |id| catalog.nodes.contains_key(&Uuid::from_u128(id));
+        let logs = ([&sizes[..], &counts[..]], [bytes, ENTRIES]);
+        slowing.look(Instant::now(), &replicas, logs, data);
         let (to_bytes, to_entries) = (cut_to(&sizes, bytes), cut_to(&counts, ENTRIES));
         let is_over = to_bytes.is_some() || to_entries.is_some();
         if over.told(is_over, Instant::now()) {
@@ -208,7 +223,8 @@ mod tests {
     fn the_budget_is_the_setting_or_a_tenth_of_the_disk_and_half_of_the_room_at_most() {
         let budget = |set, disk, held| {
             let dir = PathBuf::new();
-            LogBudget { set, dir }.bytes(disk, held)
+            let slowing = Duration::ZERO;
+            LogBudget { set, dir, slowing }.bytes(disk, held)
         };
         assert_eq!(budget(0, Some((500 * GIB, 1_000 * GIB)), 0), 100 * GIB);
         assert_eq!(budget(7 * GIB, Some((500 * GIB, 1_000 * GIB)), 0), 7 * GIB);

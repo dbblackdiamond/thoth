@@ -922,6 +922,7 @@ impl Coordinator {
         let groups = groups.within(LogBudget {
             set: config.server.replication_log_bytes,
             dir: dir.clone(),
+            slowing: config.server.slowing.unwrap_or(crate::slowing::ALLOWANCE),
         });
         let groups = Arc::new(groups.fresh_by(FreshnessRule::of(&config.server)));
         let service = Arc::new(ShardService {

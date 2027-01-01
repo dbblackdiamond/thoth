@@ -39,7 +39,7 @@
 //! import refused or given up by the import itself, the one switched from and an import never
 //! installed once its last handle goes (`Shard::on_close`), and any left as the Replica opens
 //! next.
-use crate::group::{Publish, Published, Types};
+use crate::group::{NodeId, Publish, Published, Types};
 use openraft::type_config::alias::SnapshotMetaOf;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -718,10 +718,22 @@ enum Inner {
 pub(crate) struct Transfers(Mutex<BTreeMap<String, Sending>>);
 
 /// The entry a Shard snapshot in transfer is of, and where its sender is told to give it up
-/// ([`ShardSnapshot::given_up`]).
+/// ([`ShardSnapshot::given_up`]); and how far it is, once its turn came.
 struct Sending {
     entry: u64,
     given_up: watch::Sender<bool>,
+    under_way: Option<(Progress, Arc<AtomicU64>)>,
+}
+
+/// A Shard snapshot being sent to Replica `to` ([`Replica::sending`](crate::group::Replica::sending)).
+#[derive(Debug, Clone, Copy)]
+pub struct Progress {
+    pub to: NodeId,
+    pub began: Instant,
+    pub entry: u64,
+    /// The bytes of its files ([`ShardSnapshot::file_bytes`]), and those of the chunks answered.
+    pub files: u64,
+    pub sent: u64,
 }
 
 impl Transfers {
@@ -732,6 +744,17 @@ impl Transfers {
     /// The entry of the oldest one: no purge passes it.
     pub(crate) fn oldest(&self) -> Option<u64> {
         self.lock().values().map(|s| s.entry).min()
+    }
+
+    /// Those whose turn came.
+    pub(crate) fn under_way(&self) -> Vec<Progress> {
+        let sending = self.lock();
+        let under_way = sending.values().filter_map(|s| s.under_way.as_ref());
+        let now = |(p, sent): &(Progress, Arc<AtomicU64>)| Progress {
+            sent: sent.load(Ordering::Relaxed),
+            ..*p
+        };
+        under_way.map(now).collect()
     }
 
     /// Gives up those of an entry before `through`, for a purge through it: none holds it back from
@@ -829,6 +852,7 @@ impl ShardSnapshot {
         let sending = Sending {
             entry: meta.last_log_id.map_or(0, |l| l.index),
             given_up: give_up,
+            under_way: None,
         };
         transfers.lock().insert(holder.clone(), sending);
         let export = match shard.export(&holder) {
@@ -917,6 +941,26 @@ impl ShardSnapshot {
             }
             std::future::pending().await
         }
+    }
+
+    /// Counts a snapshot captured here among those being sent, to Replica `to`, from now on: where its
+    /// sender adds the bytes of the chunks answered.
+    pub fn sends(&self, to: NodeId) -> Arc<AtomicU64> {
+        let sent = Arc::<AtomicU64>::default();
+        if let Inner::Captured(c) = &self.0 {
+            let progress = Progress {
+                to,
+                began: Instant::now(),
+                entry: 0,
+                files: self.file_bytes(),
+                sent: 0,
+            };
+            if let Some(s) = c.transfers.lock().get_mut(&c.holder) {
+                let entry = s.entry;
+                s.under_way = Some((Progress { entry, ..progress }, Arc::clone(&sent)));
+            }
+        }
+        sent
     }
 
     /// The bytes of the files a snapshot captured here sends, as its Manifest records them: most of

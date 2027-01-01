@@ -422,6 +422,43 @@ fn a_shard_snapshot_in_transfer_is_given_up_once_it_keeps_its_log_over_its_share
     });
 }
 
+/// What its Node slows writes by, while a Shard snapshot is in transfer: to which Replica it goes, of
+/// which entry, its files' bytes, and what the log holds since, each write counted; and none once
+/// the Primary Replica's role is gone, its transfer with it (thoth-ng-5eyq.26.4).
+#[test]
+fn a_transfer_under_way_is_told_with_what_the_log_holds_since_until_the_role_goes() {
+    run(async {
+        let (mut g, p, _) = purged_group(Setup::paused(75)).await;
+        // A Pack sealed, for the Shard to have files.
+        g.maintain(p, Duration::from_secs(60));
+        g.net.plan_transfers([Transfer::Held(1)]);
+        let before = g.replica(p).written().0;
+        assert!(g.replica(p).sending().is_empty());
+        start_adding(&mut g, p, 4).await;
+        until_held(&g).await;
+        write_large(&g, p, "held", 4).await;
+        let [sent] = g.replica(p).sending()[..] else {
+            panic!("one transfer");
+        };
+        // Its head alone was answered, which is none of its files.
+        assert!(sent.to == 4 && sent.sent > 0 && sent.files > 0, "{sent:?}");
+        let (written, since) = (
+            g.replica(p).written().0,
+            g.replica(p).kept_since(sent.entry),
+        );
+        for large in [since.bytes, written.bytes - before.bytes] {
+            assert!(large > (4 << 20) as f64, "{large}");
+        }
+        assert!((4.0..8.0).contains(&since.entries), "{since:?}");
+        assert!(written.entries - before.entries >= since.entries);
+        let to = g.ids().into_iter().find(|&id| id != p && id != 4).unwrap();
+        g.transfer(p, to).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(g.replica(p).sending().is_empty(), "its transfer goes on");
+        g.net.release();
+    });
+}
+
 /// The Data Replicas of a fresh group of `setup`: the Primary Replica `p`, `d`, stopped after
 /// 10 writes while `n` more commit, and `q`, to which the Primary Replica's role then passes, and
 /// `d` started again: `q` purged its Replication WAL as a Data Replica, by the retention alone.

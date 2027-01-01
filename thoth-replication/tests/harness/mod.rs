@@ -715,6 +715,7 @@ impl Conn {
         let before = files_under(&target.root);
         let mut peak = before;
         let capture = snapshot.snapshot.capture_time().expect("captured here");
+        let sent = snapshot.snapshot.sends(self.to);
         let records = snapshot.snapshot.records().map_err(unreachable)?;
         for (i, record) in records.enumerate() {
             let mut record = record.map_err(unreachable)?;
@@ -735,6 +736,7 @@ impl Conn {
                 .map_err(unreachable)?;
             peak = peak.max(files_under(&target.root));
             bytes += record.len() as u64;
+            sent.fetch_add(record.len() as u64, Ordering::SeqCst);
             self.net.records.fetch_add(1, Ordering::SeqCst);
             // Other tasks go on meanwhile: writes, heartbeats.
             tokio::task::yield_now().await;

@@ -34,6 +34,7 @@ pub mod log_budget;
 pub mod raft;
 pub mod shard_ops;
 pub mod shard_service;
+pub mod slowing;
 pub mod stats;
 pub mod transport;
 

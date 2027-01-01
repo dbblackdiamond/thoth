@@ -205,6 +205,10 @@ pub struct ServerConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub snapshots_at_once: Option<usize>,
+    /// Tests only: for how long writes may be slowed for the transfers to a Node, where it is an hour.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub slowing: Option<Duration>,
 }
 
 /// `server.raise_cluster_level`.
@@ -280,6 +284,7 @@ impl Default for ServerConfig {
             replication_retention: None,
             snapshot_chunk_bytes: None,
             snapshots_at_once: None,
+            slowing: None,
         }
     }
 }

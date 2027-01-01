@@ -2453,3 +2453,221 @@ fn write_acknowledgement_latency_during_a_search_only_replica_s_bootstrap() {
         summary(after)
     );
 }
+
+/// Whom a Shard snapshot goes to, under a load that would fill its Shard's share of the budget for
+/// the Replication WALs before it is whole ([`sent_under_load`]).
+#[derive(Clone, Copy, PartialEq)]
+enum To {
+    /// A Data Replica back from a stop.
+    Back,
+    /// A Data Replica added in place of one whose Node drains, no voter of its group yet.
+    Added,
+    SearchOnly,
+    /// A Data Replica, little left of the allowance for its Node.
+    Spent,
+}
+
+/// Four clients write 256 KiB documents all along, each pausing 250 ms after one, so that they fill
+/// the share in no less than 5 s, which is decided on once a second; while a Shard snapshot of 60 is
+/// sent to a Replica of their Shard, each chunk late by as much as makes the
+/// transfer need it. To a Data Replica, the writes are slowed for it: it is whole while they go on,
+/// and they are let go of then. To a Search-only Replica, or a Data Replica with too little left of
+/// the allowance, they never are, though the transfer is given up, and another is whole once they
+/// stop. Either way the log stays within the budget, but for 3 s of writes.
+fn sent_under_load(to: To) {
+    const DOCUMENT: u64 = 256 << 10;
+    const BUDGET: u64 = 192 * DOCUMENT;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let config = |dir: &tempfile::TempDir| {
+        let mut config = node_config(dir.path(), Duration::from_secs(30));
+        config.server.replication_log_bytes = BUDGET;
+        config.server.replication_retention = Some((16, 16));
+        config.server.snapshot_chunk_bytes = Some(DOCUMENT as usize);
+        config.server.ingest_wait = Duration::from_millis(100);
+        config.server.slowing = (to == To::Spent).then_some(Duration::from_secs(2));
+        config
+    };
+    let configs: Vec<Config> = dirs.iter().map(config).collect();
+    let mut nodes = cluster(&network, &configs);
+    let replicas = if to == To::SearchOnly { 4 } else { 3 };
+    create(&nodes[0], &decl("large", 3, replicas));
+    let c = same(&nodes).collection(1, "large").unwrap().clone();
+    let (identity, data) = (c.identity(0), c.shards[0].data_replicas.clone());
+    let ids: Vec<Uuid> = nodes.iter().map(Node::id).collect();
+    // Led by one whose Node stays.
+    let p = led(&nodes, identity);
+    let other = |n: &usize| data.contains(&ids[*n]) && *n != p;
+    let target = match to {
+        To::Back | To::Spent => (0..4).find(other).unwrap(),
+        To::Added | To::SearchOnly => (0..4).find(|&n| !data.contains(&ids[n])).unwrap(),
+    };
+    let (api, replica) = (nodes[p].api.clone(), replica_on(&nodes[p], identity));
+    let (next, going) = (AtomicU64::new(0), AtomicBool::new(true));
+    let text = "x".repeat(DOCUMENT as usize);
+    // Writes until `done`, and how many were acknowledged.
+    let load = |done: &(dyn Fn(u64) -> bool + Sync)| {
+        let acked = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !done(acked.load(Ordering::SeqCst)) {
+                        let i = next.fetch_add(1, Ordering::SeqCst);
+                        let body = json!({ "fields": { "title": text, "year": i } }).to_string();
+                        let to = path("large", i);
+                        let put = call(&api, "PUT", &to, &body);
+                        let (status, answer) = runtime().block_on(put);
+                        match status {
+                            StatusCode::OK => drop(acked.fetch_add(1, Ordering::SeqCst)),
+                            StatusCode::TOO_MANY_REQUESTS => {}
+                            _ => panic!("{status}: {answer}"),
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                });
+            }
+        });
+    };
+    if to != To::Added {
+        until(Duration::from_secs(60), "its Replica runs", || {
+            running(&nodes[target], identity).is_some()
+        });
+        stop(kill(&network, &mut nodes, target));
+    }
+    let since = Instant::now();
+    load(&|acked| acked >= 60);
+    let took = since.elapsed();
+    // The files it sends, once its Engine is done with them.
+    let files = || {
+        let view = replica.shard().unwrap().search_view();
+        let sums = view.manifest().file_sums().filter_map(|(_, sum)| sum);
+        sums.map(|sum| sum.0).sum::<u64>()
+    };
+    let (mut sent, mut before) = (files(), 0);
+    while sent != before {
+        std::thread::sleep(Duration::from_secs(1));
+        (before, sent) = (sent, files());
+    }
+    // More than the 168 its log may take, at the rate those 60 were written, in chunks of one's size:
+    // past any doubt where it is to be given up.
+    let needed = matches!(to, To::Back | To::Added);
+    let outrun = if needed { 1.2 } else { 1.6 };
+    let each = took.mul_f64(outrun * 168.0 / 60.0 / (sent / DOCUMENT).max(1) as f64);
+    let on_time = if to == To::Added {
+        let drains = (0..4).find(other).unwrap();
+        let on_time = late_chunks(&network, ids[target], each);
+        let drained = nodes[0].coordinator.drain(ids[drains], true);
+        runtime().block_on(drained).unwrap();
+        on_time
+    } else {
+        nodes.insert(target, up(&configs[target], &network));
+        late_chunks(&network, ids[target], each)
+    };
+    let whole = || {
+        let to = running(&nodes[target], identity);
+        to.is_some_and(|r| r.shard().is_some_and(|s| s.generation() > 0))
+    };
+    let (mut slowed, mut tried, mut most) = (false, BTreeSet::new(), 0);
+    let (mut logged, mut burst) = (Vec::new(), 0);
+    let whole_meanwhile = std::thread::scope(|s| {
+        s.spawn(|| load(&|_| !going.load(Ordering::SeqCst)));
+        let since = Instant::now();
+        let ended = loop {
+            slowed |= replica.slowed().is_some();
+            tried.extend(replica.sending().iter().map(|s| s.began));
+            most = most.max(replica.log_bytes());
+            // Each entry one document.
+            let m = replica.raft().metrics().borrow_watched().last_log_index;
+            let (now, written) = (Instant::now(), m.unwrap_or(0) * DOCUMENT);
+            logged.retain(|(at, _)| now - *at < Duration::from_secs(3));
+            logged.push((now, written));
+            burst = burst.max(written - logged[0].1);
+            // One given up is enough where none is waited for.
+            if whole() || (!needed && tried.len() > 1) {
+                break whole();
+            }
+            if since.elapsed() > Duration::from_secs(120) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Stopped first, or a failure here waits for them for ever.
+        if !ended {
+            going.store(false, Ordering::SeqCst);
+        } else {
+            let lifted = Instant::now();
+            while replica.slowed().is_some() && lifted.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            going.store(false, Ordering::SeqCst);
+        }
+        ended
+    });
+    println!(
+        "each chunk late by {each:?}; {} transfers, {} documents held, {} written in 3 s",
+        tried.len(),
+        most / DOCUMENT,
+        burst / DOCUMENT
+    );
+    // And a segment, a quarter of it.
+    assert!(most <= BUDGET / 4 * 5 + burst, "{most} bytes held");
+    assert_eq!(slowed, needed, "{} transfers", tried.len());
+    assert!(whole_meanwhile || !needed, "{} transfers", tried.len());
+    assert!(replica.slowed().is_none(), "slowed still");
+    restore(&network, ids[target], on_time);
+    until(
+        Duration::from_secs(180),
+        "whole once the writes stop",
+        whole,
+    );
+}
+
+/// Node `to` takes each chunk of a Shard snapshot later by `each`; returns the handler it served
+/// with before, to serve with again ([`restore`]).
+fn late_chunks(network: &InMemoryNetwork, to: Uuid, each: Duration) -> Handler {
+    let saved = Arc::new(Mutex::new(None));
+    let keep = Arc::clone(&saved);
+    network.wrap(&to.to_string(), move |handler| {
+        *keep.lock().unwrap() = Some(Arc::clone(&handler));
+        Arc::new(move |request: Vec<u8>| {
+            let late = group_message(&request).as_deref() == Some("SnapshotChunk");
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                if late {
+                    tokio::time::sleep(each).await;
+                }
+                handler(request).await
+            })
+        })
+    });
+    let saved = saved.lock().unwrap().take();
+    saved.expect("the Node serves")
+}
+
+/// RS5, thoth-ng-5eyq.26.4: fails with no write slowed: each transfer is given up, and none is whole
+/// while they go on.
+#[test]
+fn writes_are_slowed_for_a_shard_snapshot_to_a_data_replica_back_from_a_stop() {
+    sent_under_load(To::Back);
+}
+
+/// RS5, thoth-ng-5eyq.26.4: told from a Search-only Replica by its id, its Node's, as it is no voter
+/// yet. Fails with that decided by the group's Membership.
+#[test]
+fn writes_are_slowed_for_a_shard_snapshot_to_a_data_replica_being_added() {
+    sent_under_load(To::Added);
+}
+
+/// RS5, thoth-ng-5eyq.26.4 (the owner's decision of 2026-12-31). Fails with its transfer taken for a
+/// Data Replica's.
+#[test]
+fn writes_are_never_slowed_for_a_shard_snapshot_to_a_search_only_replica() {
+    sent_under_load(To::SearchOnly);
+}
+
+/// RS5, thoth-ng-5eyq.26.4: 2 s are left, where the transfer needs more. Fails with the allowance
+/// not asked.
+#[test]
+fn writes_are_not_slowed_for_a_node_with_too_little_left_of_its_allowance() {
+    sent_under_load(To::Spent);
+}
