@@ -3891,8 +3891,8 @@ fn a_write_whose_first_answer_was_lost_is_answered_504_never_429_while_it_is_hel
     assert_eq!(status, StatusCode::OK);
 }
 
-/// thoth-ng-5eyq.129: a write proposed through its Primary Replica's own Node, which is cut off from
-/// the others then, and steps down: it refuses it itself as of unknown outcome, the one sign that it
+/// thoth-ng-5eyq.129: a write proposed through its Primary Replica's own Node, which the others take
+/// no entry from, and which is cut off from them once its log holds the write, and steps down: it refuses it itself as of unknown outcome, the one sign that it
 /// was proposed, the others not reached. The one they elected holds it back once the cut heals, and
 /// it is answered 504. Fails with that refusal taken for one that says it was not proposed: 429.
 #[test]
@@ -3903,12 +3903,35 @@ fn a_write_its_primary_replica_stepped_down_with_is_answered_504_never_429_while
     let (nodes, identity, none) = held_back_cluster(&network, &dirs, limits);
     let p = led(&nodes, identity);
     let others: Vec<usize> = (0..4).filter(|&n| n != p && n != none).collect();
-    for &n in &others {
-        shut(&nodes[n], identity, true);
-        network.partition(&nodes[p].id().to_string(), &nodes[n].id().to_string());
-    }
+    // Heartbeats reach them: its lease holds, however long the write takes to be proposed.
+    let taken: Vec<(Uuid, Handler)> = (others.iter())
+        .map(|&n| {
+            shut(&nodes[n], identity, true);
+            let id = nodes[n].id();
+            let saved = wrap(&network, id, |handler| {
+                Arc::new(move |request: Vec<u8>| match appends_entries(&request) {
+                    true => Box::pin(async { Vec::new() }),
+                    false => handler(request),
+                })
+            });
+            (id, saved)
+        })
+        .collect();
+    let logged = || {
+        let m = replica_on(&nodes[p], identity).raft().metrics();
+        let last = m.borrow_watched().last_log_index;
+        last
+    };
+    let before = logged();
     std::thread::scope(|s| {
         let write = s.spawn(|| put_once(&nodes[p], 7, "op-unknown"));
+        until(Duration::from_secs(10), "proposed", || logged() > before);
+        for &n in &others {
+            network.partition(&nodes[p].id().to_string(), &nodes[n].id().to_string());
+        }
+        for (id, saved) in taken {
+            restore(&network, id, saved);
+        }
         // It steps down 3.6 s after the last answer of a majority.
         std::thread::sleep(Duration::from_millis(5_500));
         assert!(!write.is_finished(), "{:?}", write.join());

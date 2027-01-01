@@ -333,6 +333,30 @@ fn a_primary_replica_cut_off_refuses_the_writes_it_would_hold_back_as_no_primary
     }
 }
 
+/// A write whose wait and whose Primary Replica's lease end within 10 ms of each other, nothing of
+/// the Replica's metrics changing between the two, is refused as no Primary Replica's, not held
+/// back: its group may have elected another. Fails where the lease is looked at only as they change.
+#[test]
+fn a_write_whose_wait_ends_just_past_its_primary_replica_s_lease_is_not_told_it_is_held_back() {
+    run(async {
+        let group = Arc::new(Group::start(Setup::paused(92)).await);
+        let p = group.wait_primary(None).await;
+        group.write(p, "before", "v").await.unwrap();
+        group.wait_all_applied(p).await;
+        group.net.isolate(p, group.ids());
+        group.shard(p).shut_throttle(true);
+        let lease = Duration::from_millis(group.replica(p).raft().config().election_timeout_max);
+        let (close, wait) = (Duration::from_millis(5), Duration::from_millis(10));
+        // The last answers of a majority, one on its way at the cut among them.
+        tokio::time::sleep(lease / 2).await;
+        let acked = group.metrics(p).last_quorum_acked.expect("it led");
+        tokio::time::sleep(lease - openraft::Instant::elapsed(&*acked) - close).await;
+        let refused = spawn(&group, p, "op", wait).await.unwrap();
+        let none = matches!(refused, Err(WriteError::NotPrimaryReplica { .. }));
+        assert!(none, "{refused:?}");
+    });
+}
+
 /// Two writes alike whose Op id names other content already are both told so: the second, which
 /// waited for the first, is proposed once that one was answered without being applied. Fails with
 /// it taken for dropped: its outcome unknown, which its router sends on to the other Replicas.
