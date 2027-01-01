@@ -1128,11 +1128,11 @@ fn seed() -> u64 {
     std::hash::RandomState::new().hash_one(0u8)
 }
 
-/// The Replication WALs a Node's starts open at once. An open reads each segment whole, up to
-/// [`SEGMENT_BYTES`], so these take 256 MiB at most, and the entry each decodes, beside what the
-/// logs then hold in memory, where a Node that opened every Shard's at once held one segment of
-/// each (thoth-ng-5eyq.26.4). Few cost a start little: one log of large Batches read alone took
-/// all a disk of 1 GB/s gives (plexsrv).
+/// The Replication WALs a Node's starts open at once. An open reads the last segment whole, and each
+/// without an index (`LogStore::write_indexes`), up to [`SEGMENT_BYTES`], so these take 256 MiB at
+/// most, and the entry each decodes, beside what the logs then hold in memory, where a Node that
+/// opened every Shard's at once held one segment of each (thoth-ng-5eyq.26.4). Few cost a start
+/// little: one log of large Batches read alone took all a disk of 1 GB/s gives (plexsrv).
 const OPENING: usize = 4;
 
 /// A Replica of this Node, by its Shard.

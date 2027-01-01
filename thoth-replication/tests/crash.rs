@@ -1,6 +1,8 @@
 //! Power cuts through `FaultFs` at every write and sync of the Replication WAL: a reopen holds
 //! every entry whose flush was reported, drops a torn tail, never returns an older vote, and
-//! returns one consistent log, the log as it stood after some prefix of what was written.
+//! returns one consistent log, the log as it stood after some prefix of what was written. The
+//! indexes of the segments sealed are written after each step, so the cuts fall on each of their
+//! operations too, and every reopen holds the same log as one of the segments alone.
 mod common;
 
 use common::*;
@@ -8,7 +10,7 @@ use openraft::storage::RaftLogStorage;
 use openraft::RaftLogReader;
 use std::path::Path;
 use std::sync::Arc;
-use thoth_engine::fs::{FaultFs, Fs, OpKind};
+use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, OpKind};
 use thoth_replication::{LogStore, Syncer};
 
 /// A record or two a segment, so most steps seal one and a purge removes files.
@@ -126,8 +128,70 @@ async fn read_back(store: &mut LogStore<Types>) -> Held {
     held
 }
 
+/// Files that lose what they did not sync at a cut of the power, but for the indexes, each of which
+/// stays whole as it was: nothing syncs them, and what a disk keeps by itself is most often all.
+struct WholeIndexes {
+    fault: Arc<FaultFs>,
+    /// The files under `fault`, which knows nothing of the indexes here.
+    files: Arc<MemFs>,
+}
+
+impl WholeIndexes {
+    fn of(&self, path: &Path) -> Result<&dyn Fs, FsError> {
+        match path.extension().is_some_and(|e| e == "index") {
+            true if self.fault.crashed() => Err(FsError::Crashed),
+            true => Ok(&*self.files),
+            false => Ok(&*self.fault),
+        }
+    }
+}
+
+impl Fs for WholeIndexes {
+    fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.of(path)?.create(path)
+    }
+    fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.of(path)?.open(path)
+    }
+    fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+        self.of(path)?.open_append(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        self.fault.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> Result<(), FsError> {
+        self.of(path)?.remove(path)
+    }
+    fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+        self.fault.list(dir)
+    }
+    fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        self.fault.create_dir_all(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+        self.fault.sync_dir(dir)
+    }
+}
+
+/// The files of the store over `fs` but its indexes, in memory.
+fn without_indexes(fs: &dyn Fs) -> Arc<dyn Fs> {
+    let copy = MemFs::new();
+    for name in fs.list(Path::new(DIR)).unwrap() {
+        if name.ends_with(".index") {
+            continue;
+        }
+        let path = Path::new(DIR).join(name);
+        let file = fs.open(&path).unwrap();
+        let mut bytes = vec![0; file.len() as usize];
+        file.read_at(0, &mut bytes).unwrap();
+        copy.create(&path).unwrap().append(&bytes).unwrap();
+    }
+    copy
+}
+
 /// Runs `script` on a store opened over `fs`, up to the first failure: the last state whose
-/// durability was reported, and the last state the step that failed could have reached.
+/// durability was reported, and the last state the step that failed could have reached. After each
+/// step, the indexes of the segments sealed are written, as once a checkpoint covers them.
 async fn drive(
     fs: Arc<dyn Fs>,
     syncer: &Syncer,
@@ -187,6 +251,7 @@ async fn drive(
         if done.is_err() {
             return (acked, end);
         }
+        store.write_indexes();
         (acked, start) = (end, end);
     }
     (acked, acked)
@@ -197,25 +262,55 @@ type Counts = Vec<(OpKind, u64)>;
 
 /// Runs `script` over `fault`, armed or not, then cuts the power: what the disk holds, the
 /// last state whose durability was reported, the last state the run reached, and the count of
-/// each operation it made.
-fn cut(fault: FaultFs, script: &[Step]) -> (Arc<dyn Fs>, (usize, usize), Counts) {
+/// each operation it made. With `whole`, the files under `fault`, each index stays whole.
+fn cut(
+    fault: FaultFs,
+    whole: Option<Arc<MemFs>>,
+    script: &[Step],
+) -> (Arc<dyn Fs>, (usize, usize), Counts) {
     let (_, ends) = states(script);
     let fault = Arc::new(fault);
     let syncer = Syncer::new(1).unwrap();
-    let reached = run(drive(fault.clone(), &syncer, script, &ends));
+    let fs: Arc<dyn Fs> = match whole {
+        None => fault.clone(),
+        Some(files) => Arc::new(WholeIndexes {
+            fault: fault.clone(),
+            files,
+        }),
+    };
+    let reached = run(drive(fs, &syncer, script, &ends));
     let counts = OpKind::ALL.map(|op| (op, fault.op_count(op))).to_vec();
     (fault.recover(), reached, counts)
 }
 
 /// Checks that a reopen over `fs` holds one of `script`'s states from `acked`, the last one
 /// reported durable, to `reached`, and that the log goes on from there through another reopen.
-fn check(what: &str, fs: Arc<dyn Fs>, script: &[Step], (acked, reached): (usize, usize)) {
+/// Whether the first read a segment from its index.
+fn check(what: &str, fs: Arc<dyn Fs>, script: &[Step], (acked, reached): (usize, usize)) -> bool {
     let (states, _) = states(script);
     let syncer = Syncer::new(1).unwrap();
     let reopen = || LogStore::<Types>::open(Arc::clone(&fs), Path::new(DIR), &syncer, SEGMENT);
+    let alone = without_indexes(&*fs);
     run(async {
+        let alone = LogStore::<Types>::open(alone, Path::new(DIR), &syncer, SEGMENT);
+        let segments = |names: &[String]| names.iter().filter(|n| n.ends_with(".segment")).count();
+        let alone = read_back(&mut alone.unwrap()).await;
         let mut store = reopen().unwrap_or_else(|e| panic!("{what}: the reopen failed: {e}"));
         let held = read_back(&mut store).await;
+        assert_eq!(
+            held, alone,
+            "{what}: with the indexes, then the segments alone"
+        );
+        // Each sealed segment read whole has its index to write again: none has, all were believed.
+        let sealed = segments(&fs.list(Path::new(DIR)).unwrap()) > 1;
+        let believed = sealed && !store.index_due();
+        let names = fs.list(Path::new(DIR)).unwrap();
+        let last = names.iter().rfind(|n| n.ends_with(".segment")).unwrap();
+        for index in names.iter().filter(|n| n.ends_with(".index")) {
+            let segment = index.replace(".index", ".segment");
+            let sealed = names.contains(&segment) && segment != *last;
+            assert!(sealed, "{what}: {index} is left without a sealed segment");
+        }
         let allowed = &states[acked..=reached];
         assert!(
             allowed.contains(&held),
@@ -241,32 +336,33 @@ fn check(what: &str, fs: Arc<dyn Fs>, script: &[Step], (acked, reached): (usize,
             more,
             "{what}: after an append past the reopen"
         );
-    });
+        believed
+    })
 }
 
 /// A cut at every operation `script` makes, each with all unsynced bytes lost, with a seeded
-/// prefix of them kept, and with a seeded subset of unsynced directory changes kept; then a torn
-/// append at every append, cut in its head, in its body, and later. The count of cuts.
-fn sweep(script: &[Step]) -> usize {
-    let (fs, reached, counts) = cut(FaultFs::new(MemFs::new()), script);
+/// prefix of them kept, with a seeded subset of unsynced directory changes kept, and with every
+/// index whole beside the unsynced bytes lost; then a torn append at every append, cut in its head,
+/// in its body, and later. The count of cuts, and of those after which every segment before the last
+/// was read from its index.
+fn sweep(script: &[Step]) -> (usize, usize) {
+    let (fs, reached, counts) = cut(FaultFs::new(MemFs::new()), None, script);
     check("a cut after the last step", fs, script, reached);
-    let mut runs = 0;
+    let (mut runs, mut believed) = (0, 0);
     for (op, count) in counts {
         for nth in 1..=count {
+            let whole = MemFs::new();
             let variants = [
-                FaultFs::new(MemFs::new()),
-                FaultFs::with_partial_writes(MemFs::new(), nth),
-                FaultFs::with_partial_dir_entries(MemFs::new(), nth),
+                (FaultFs::new(MemFs::new()), None),
+                (FaultFs::with_partial_writes(MemFs::new(), nth), None),
+                (FaultFs::with_partial_dir_entries(MemFs::new(), nth), None),
+                (FaultFs::new(whole.clone()), Some(whole)),
             ];
-            for (variant, fault) in variants.into_iter().enumerate() {
+            for (variant, (fault, whole)) in variants.into_iter().enumerate() {
                 fault.crash_at(op, nth);
-                let (fs, reached, _) = cut(fault, script);
-                check(
-                    &format!("a cut at {op:?} #{nth}, variant {variant}"),
-                    fs,
-                    script,
-                    reached,
-                );
+                let (fs, reached, _) = cut(fault, whole, script);
+                let what = format!("a cut at {op:?} #{nth}, variant {variant}");
+                believed += usize::from(check(&what, fs, script, reached));
                 runs += 1;
             }
         }
@@ -275,7 +371,7 @@ fn sweep(script: &[Step]) -> usize {
                 for keep in [4, 12, 30] {
                     let fault = FaultFs::new(MemFs::new());
                     fault.tear_append(nth, keep);
-                    let (fs, reached, _) = cut(fault, script);
+                    let (fs, reached, _) = cut(fault, None, script);
                     check(
                         &format!("append #{nth} torn after {keep} bytes"),
                         fs,
@@ -287,20 +383,22 @@ fn sweep(script: &[Step]) -> usize {
             }
         }
     }
-    runs
+    (runs, believed)
 }
 
 #[test]
 fn a_power_cut_at_any_write_or_sync_reopens_to_one_log_holding_every_flushed_entry_and_vote() {
-    let runs = sweep(LIFE);
+    let (runs, believed) = sweep(LIFE);
+    println!("{runs} cuts, {believed} reopened from indexes alone but for the last segment");
     assert!(runs > 500, "only {runs} cuts");
+    assert!(believed > 100, "only {believed} of {runs} from indexes");
 }
 
 /// A reopen after a torn append cuts the tail, and may give the last segment its BEGIN again:
 /// a cut at any of its operations leaves what the next reopen repairs alike.
 #[test]
 fn a_power_cut_while_a_reopen_repairs_a_torn_tail_leaves_the_same_log() {
-    let (_, _, counts) = cut(FaultFs::new(MemFs::new()), LIFE);
+    let (_, _, counts) = cut(FaultFs::new(MemFs::new()), None, LIFE);
     let appends = counts
         .iter()
         .find(|(op, _)| *op == OpKind::Append)
@@ -312,7 +410,7 @@ fn a_power_cut_while_a_reopen_repairs_a_torn_tail_leaves_the_same_log() {
         let torn = MemFs::new();
         let fault = FaultFs::new(torn.clone());
         fault.tear_append(nth, 12);
-        let (_, reached, _) = cut(fault, LIFE);
+        let (_, reached, _) = cut(fault, None, LIFE);
         let probe = Arc::new(FaultFs::new(torn.copy()));
         drop(LogStore::<Types>::open(probe.clone(), Path::new(DIR), &syncer, SEGMENT).unwrap());
         for op in OpKind::ALL {

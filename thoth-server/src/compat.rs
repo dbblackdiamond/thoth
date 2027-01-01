@@ -104,10 +104,10 @@ const FILES_0_0_3: [&str; 3] = ["api-errors.cbor", "data/raft-log", "data/raft-s
 const FIXTURES_0_0_4: &str = "tests/fixtures/v0.0.4";
 
 /// Every file of [`FIXTURES_0_0_4`], each read by a test below but `replicas/*` (a Replica's
-/// selection record), `wal/*` (a Replication WAL segment) and `shard-snapshot` (a Shard
+/// selection record), `wal/*` (a Replication WAL segment and its index) and `shard-snapshot` (a Shard
 /// snapshot's transfer), which thoth-replication's `0_0_4` tests read beside the values they
 /// hold.
-const FILES_0_0_4: [&str; 13] = [
+const FILES_0_0_4: [&str; 14] = [
     "MANIFEST-000007",
     "collection-asked.cbor",
     "data/raft-committed",
@@ -120,6 +120,7 @@ const FILES_0_0_4: [&str; 13] = [
     "shard-requests.cbor",
     "shard-responses.cbor",
     "shard-snapshot",
+    "wal/00000000000000000001.index",
     "wal/00000000000000000001.segment",
 ];
 

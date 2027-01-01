@@ -282,6 +282,128 @@ fn a_data_replica_cut_off_power_with_a_membership_change_before_a_batch_unsynced
     });
 }
 
+/// The segment of the Replication WAL in `dir` that holds entry `index`, and where its record ends.
+fn holding(dir: &std::path::Path, index: u64) -> (std::path::PathBuf, usize) {
+    let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+    let mut segments: Vec<_> = files
+        .filter(|p| p.extension().is_some_and(|e| e == "segment"))
+        .collect();
+    segments.sort();
+    // The last that holds it: one before may hold an entry it replaced.
+    for segment in segments.into_iter().rev() {
+        let bytes = std::fs::read(&segment).unwrap();
+        let mut at = 0;
+        while at < bytes.len() {
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let end = at + 8 + len as usize;
+            // An ENTRY, its body an entry (`wal`'s docs).
+            if bytes[at + 9] == 3 {
+                let entry: openraft::type_config::alias::EntryOf<Types> =
+                    ciborium::from_reader(&bytes[at + 10..end]).unwrap();
+                if entry.log_id.index == index {
+                    return (segment, end);
+                }
+            }
+            at = end;
+        }
+    }
+    panic!("no segment holds entry {index}");
+}
+
+/// A Replica whose Replication WAL opens from its indexes is not read but for the entries openraft
+/// asks for as its Raft starts: the first held, and those around each change of leader. One of them
+/// damaged, the Replica does not open and its state is lost, as where the open itself finds the
+/// damage, so its Node rebuilds it (RS7, thoth-ng-5eyq.26.4). Fails with openraft's error passed on
+/// as it is, its storage failed: nothing would rebuild the Replica.
+#[test]
+fn an_entry_openraft_reads_as_it_starts_damaged_in_an_indexed_segment_is_a_state_lost() {
+    for change in [false, true] {
+        run(async {
+            let mut setup = Setup::paused(91);
+            setup.segment_bytes = 1;
+            let mut group = Group::start(setup).await;
+            let first = group.wait_primary(None).await;
+            let data = others(&group, first);
+            let (second, victim) = (data[0], data[1]);
+            for i in 0..6 {
+                write(&group, first, &format!("a{i}")).await;
+            }
+            group.wait_all_applied(first).await;
+            group.transfer(first, second).await;
+            for i in 0..6 {
+                write(&group, second, &format!("b{i}")).await;
+            }
+            group.wait_all_applied(second).await;
+            // Its checkpoint covers them, and the apply after it has their indexes written.
+            publish(&group, victim);
+            write(&group, second, "last").await;
+            group.wait_all_applied(second).await;
+            let index = {
+                let mut wal = group.members[&victim].wal.clone().unwrap();
+                let held = wal.try_get_log_entries(..).await.unwrap();
+                let term = |i: usize| held[i].log_id.leader_id.term;
+                let at = match change {
+                    false => 0,
+                    true => (1..held.len()).rfind(|&i| term(i - 1) < term(i)).unwrap(),
+                };
+                held[at].log_id.index
+            };
+            group.stop_member(victim).await;
+            let (segment, end) = holding(&group.members[&victim].wal_dir(), index);
+            let of = segment.with_extension("index");
+            assert!(of.exists(), "entry {index} in a segment without an index");
+            let mut bytes = std::fs::read(&segment).unwrap();
+            bytes[end - 1] ^= 1;
+            std::fs::write(&segment, bytes).unwrap();
+            let why = group.try_start_member(victim).await.unwrap_err();
+            assert!(why.contains("holds no entry"), "entry {index}: {why}");
+            assert!(group.members[&victim].lost, "entry {index}: {why}");
+            assert!(!of.exists(), "entry {index}: its index stays");
+        });
+    }
+}
+
+/// A Replica stopped while the index of a segment is written, held as on a slow disk, is not let go
+/// of until it is: what removes its files next finds no file made after it (RS7,
+/// thoth-ng-5eyq.26.4). Fails with the writer holding the Shard alone, which an install replaces.
+#[test]
+fn a_replica_stopped_is_let_go_of_once_an_index_being_written_is() {
+    run_threaded(async {
+        let mut setup = Setup::threaded(92);
+        setup.segment_bytes = 1;
+        let mut group = Group::start(setup).await;
+        let primary = group.wait_primary(None).await;
+        let data = others(&group, primary)[0];
+        let wal_fs = Arc::clone(&group.members[&data].wal_fs);
+        let held = hold(&wal_fs.indexes);
+        for i in 0..4 {
+            write(&group, primary, &format!("w{i}")).await;
+        }
+        group.wait_all_applied(primary).await;
+        publish(&group, data);
+        write(&group, primary, "last").await;
+        group.wait_all_applied(primary).await;
+        let until = async |what: &str, is: &dyn Fn() -> bool| {
+            for _ in 0..1_000 {
+                if is() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{what}");
+        };
+        until("an index written", &|| wal_fs.indexes.count() > 0).await;
+        let replica = Arc::clone(group.members[&data].replica.as_ref().unwrap());
+        replica.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!replica.let_go(), "let go of with an index being written");
+        drop(held);
+        until("let go of", &|| replica.let_go()).await;
+        drop(replica);
+        group.stop_member(data).await;
+    });
+}
+
 /// openraft's purge of the Replication WAL reaches no further than the durable Replication
 /// checkpoint, which a reopen starts from; the rest waits for a newer one. Cut off power once
 /// purged, the Replica reopens at that checkpoint, which covers the purge, and catches up (RS5).

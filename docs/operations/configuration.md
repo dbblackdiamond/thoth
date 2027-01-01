@@ -668,10 +668,11 @@ When to change them:
   may use: a quota, a container's storage limit, a disk shared with other processes. The Node
   reads only what the file system reports. If that does not read, it logs so and uses the value
   set, or 10 GiB. Each Shard keeps 8 MiB whatever the budget, so 1,000 Shards may take 8 GiB.
-  In memory each write kept takes some 130 bytes, and a Node keeps 4,000,000 at most, 520 MB. A
-  start takes up to 256 MiB more while it reads the logs. The process may also stay larger than
-  what it uses, as the allocator keeps freed memory: a test of the logs alone showed it, and it
-  was not seen in a Server.
+  In memory each write kept takes some 130 bytes, and a Node keeps 4,000,000 at most, 520 MB,
+  and up to 40 MB more for those not indexed yet. A start takes up to 256 MiB more while it reads
+  the logs: each Shard's last segment, up to 64 MiB, and what its last checkpoint did not cover.
+  The process may also stay larger than what it uses, as the allocator keeps freed memory: a test
+  of the logs alone showed it, and it was not seen in a Server.
   A Shard snapshot in transfer, or a Replica slower than its Shard's writes, can hold the logs
   over the budget: the Node logs one warning after a minute. `GET /metrics` gives
   `thoth_replication_log_bytes`, what they take, and `thoth_replication_log_budget_bytes`, the

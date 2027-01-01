@@ -3583,6 +3583,199 @@ fn a_node_s_replication_wals_are_kept_within_one_budget_the_largest_cut() {
     assert!(installed > Some(0), "{installed:?}: a Shard snapshot");
 }
 
+/// A Shard of three Data Replicas written until the first segment of Node `p`'s Replication WAL,
+/// that of its large writes, has its index (thoth-ng-5eyq.26.4).
+struct Indexed {
+    network: Arc<InMemoryNetwork>,
+    configs: Vec<Config>,
+    /// In their order, but `down` while it is stopped.
+    nodes: Vec<Node>,
+    ids: Vec<Uuid>,
+    identity: ShardIdentity,
+    p: usize,
+    down: usize,
+    writes: u64,
+    /// The segment, and its index.
+    segment: PathBuf,
+    index: PathBuf,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+impl Indexed {
+    /// With a Node stopped before the writes if `down`, which then lacks them.
+    fn new(down: bool) -> Self {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let config = |dir: &tempfile::TempDir| {
+            let mut config = node_config(dir.path(), Duration::from_secs(30));
+            // Segments of 2 MiB once its first look sets them, and none cut.
+            config.server.replication_log_bytes = 8 << 20;
+            config
+        };
+        let configs: Vec<Config> = dirs.iter().map(config).collect();
+        let nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+        create(&nodes[0], &decl("replicated", 1, 3));
+        let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+        let identity = c.identity(0);
+        let p = led(&nodes, identity);
+        let wal = (dirs[p].path().join("collections").join(c.id.to_string())).join("shard-1/wal");
+        let first = wal.join(format!("{:020}.segment", 1));
+        let mut this = Self {
+            ids: nodes.iter().map(Node::id).collect(),
+            network,
+            configs,
+            nodes,
+            identity,
+            p,
+            down: (p + 1) % 3,
+            writes: 0,
+            index: first.with_extension("index"),
+            segment: first,
+            _dirs: dirs,
+        };
+        if down {
+            this.stop(this.down);
+        }
+        // Until it is sealed and the Replication checkpoint covers it.
+        while this.writes < 6 || !this.index.exists() {
+            assert!(this.writes < 500, "its first segment has no index");
+            this.write(0);
+        }
+        this
+    }
+
+    fn text(i: u64) -> String {
+        format!("{i} {}", "x".repeat(if i < 6 { 1 << 20 } else { 1 }))
+    }
+
+    fn write(&mut self, through: usize) {
+        let i = self.writes;
+        let body = json!({ "fields": { "title": Self::text(i), "year": i } }).to_string();
+        let path = path("replicated", &format!("pk-{i}"));
+        let put = || call(&self.nodes[through].api, "PUT", &path, &body);
+        let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+        assert_eq!(status, StatusCode::OK, "{written}");
+        self.writes += 1;
+    }
+
+    /// Where Node `k` is among `nodes`.
+    fn at(&self, k: usize) -> usize {
+        (self.nodes.iter().position(|n| n.id() == self.ids[k])).expect("it runs")
+    }
+
+    fn stop(&mut self, k: usize) {
+        let node = self.nodes.remove(self.at(k));
+        self.network.stop(&self.ids[k].to_string());
+        stop(node);
+    }
+
+    /// Node `k`, the only one stopped, again.
+    fn start(&mut self, k: usize) {
+        let node = up(Arc::new(RealFs), &self.configs[k], &self.network);
+        self.nodes.insert(k, node);
+    }
+
+    /// Changes byte `at` of the segment.
+    fn damage(&self, at: impl FnOnce(&[u8]) -> usize) {
+        let mut bytes = std::fs::read(&self.segment).unwrap();
+        let at = at(&bytes);
+        bytes[at] ^= 1;
+        std::fs::write(&self.segment, &bytes).unwrap();
+    }
+
+    /// Waits until Node `p` rebuilt its Replica and every Replica applied as much, no Node
+    /// stopping; then every write reads back through each, as the Primary Replica.
+    fn rebuilt_and_whole(&self) {
+        let applied = |n: &Node| {
+            let running = n.coordinator.groups().running_replicas();
+            let (_, replica) = (running.into_iter()).find(|(i, _)| *i == self.identity)?;
+            let applied = replica.raft().metrics().borrow_watched().last_applied;
+            applied.map(|l| l.index)
+        };
+        until(Duration::from_secs(120), "rebuilt and caught up", || {
+            let all: BTreeSet<_> = self.nodes.iter().map(applied).collect();
+            let rebuilding = self.nodes[self.p].coordinator.rebuilding();
+            rebuilding.is_empty() && all.len() == 1 && !all.contains(&None)
+        });
+        for (k, node) in self.nodes.iter().enumerate() {
+            assert!(node.coordinator.stopping().is_none(), "Node {k}");
+            hand_to(&self.nodes, k, self.identity);
+            runtime().block_on(async {
+                for i in 0..self.writes {
+                    let get = || get(node, "replicated", i);
+                    let (status, found) = until_ok(Duration::from_secs(60), get).await;
+                    assert_eq!(status, StatusCode::OK, "pk-{i} through Node {k}");
+                    let title = &found["fields"]["title"];
+                    assert_eq!(*title, json!(Self::text(i)), "pk-{i}, Node {k}");
+                }
+            });
+        }
+    }
+}
+
+/// A byte damaged on disk in a segment of the Primary Replica's Replication WAL that its index
+/// stands for, and that a Data Replica down meanwhile needs (thoth-ng-5eyq.26.4). It is found as the
+/// entry is read to be sent, which sends nothing: the Primary Replica's group stops there, and its
+/// Node with it, the index gone. Another leads, and the one that was down catches up from it. The
+/// Node started again reads the segment whole, finds its Replica's state lost, and rebuilds it from
+/// the others, and serves on. Every acknowledged write reads back through each of the three. Fails
+/// with the index kept: the Node opens on it again, its Replica not lost.
+#[test]
+fn damage_in_an_indexed_segment_stops_its_node_once_and_its_replica_is_rebuilt_at_the_restart() {
+    let mut t = Indexed::new(true);
+    let (p, down) = (t.p, t.down);
+    // An election since its first writes may have moved the role: the damage is for who sends.
+    hand_to(&t.nodes, t.at(p), t.identity);
+    t.damage(|bytes| bytes.len() / 2);
+    t.start(down);
+    until(Duration::from_secs(60), "the damage stops its Node", || {
+        t.nodes[p].coordinator.stopping().is_some()
+    });
+    assert!(!t.index.exists(), "its index stays");
+    // The two others go on, the one that was down caught up from the other.
+    t.stop(p);
+    t.write(0);
+    t.start(p);
+    t.rebuilt_and_whole();
+}
+
+/// The first entry of a Replication WAL damaged on disk while its Node was down, in a segment whose
+/// index stands for it: the open does not read it, and openraft does as the Replica's Raft starts
+/// (thoth-ng-5eyq.26.4). That is the Replica's state lost, as where the open finds the damage: its
+/// Node is ready, naming the Shard among those it rebuilds, and rebuilds it. Fails where it is taken
+/// for a disk that failed: the Node lists its Shard not open and is not ready, and nothing rebuilds
+/// it until the Node starts again.
+#[test]
+fn damage_openraft_finds_as_it_starts_in_an_indexed_segment_has_its_replica_rebuilt_at_once() {
+    let mut t = Indexed::new(false);
+    let p = t.p;
+    t.stop(p);
+    // The last byte of the segment's second record, after its BEGIN: the log's first entry.
+    let after = |bytes: &[u8], at: usize| {
+        at + 8 + u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+    };
+    t.damage(|bytes| after(bytes, after(bytes, 0)) - 1);
+    t.start(p);
+    // Not ready while it reads the log back, and never for a Shard that did not open. Named by any
+    // answer, as the rebuild may not have begun by the first that is ready, or have ended.
+    let mut cause = None;
+    until(
+        Duration::from_secs(60),
+        "ready, its Replica rebuilt",
+        || {
+            let (status, ready) = readyz(&t.nodes[p]);
+            assert_eq!(ready["not_open"], json!([]), "{ready}");
+            let named = ready["rebuilding"][0]["cause"].as_str();
+            cause = cause.take().or(named.map(str::to_owned));
+            status == StatusCode::OK && cause.is_some()
+        },
+    );
+    let cause = cause.unwrap();
+    assert!(cause.contains("holds no entry"), "{cause}");
+    t.write(0);
+    t.rebuilt_and_whole();
+}
+
 /// A Data Replica behind the retained Replication WAL takes 11 s over the first chunk of each Shard
 /// snapshot, as one whose disk is slow, longer than a try waits, while its group commits past what
 /// it retains again and again. The purge, let go of at the first try, is past the snapshot at the

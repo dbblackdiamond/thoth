@@ -101,6 +101,8 @@ pub struct DiskFs {
     pub syncs: Arc<Syncs>,
     /// Its files' reads, held as syncs are.
     pub reads: Arc<Syncs>,
+    /// The creations of an index of a Replication WAL's segment, held as syncs are.
+    pub indexes: Syncs,
     /// The bytes of the longest read of its files from past their first byte, so not a whole
     /// file's, until a test sets it back.
     pub longest_read: Arc<AtomicU64>,
@@ -128,6 +130,7 @@ impl DiskFs {
         Arc::new(Self {
             syncs: Arc::default(),
             reads: Arc::default(),
+            indexes: Syncs::default(),
             longest_read: Arc::default(),
             read: Arc::default(),
             full: Mutex::default(),
@@ -147,6 +150,9 @@ impl Fs for DiskFs {
     fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
         if (*self.full.lock().unwrap()).is_some_and(|full| full(path)) {
             return Err(FsError::Io(std::io::Error::from_raw_os_error(28)));
+        }
+        if path.extension().is_some_and(|e| e == "index") {
+            self.indexes.pass();
         }
         Ok(self.wrap(RealFs.create(path)?))
     }
@@ -866,6 +872,8 @@ pub struct Member {
     pub wal: Option<LogStore<Types>>,
     /// Bumped at each start, so a restarted Replica draws from a seed of its own.
     starts: u64,
+    /// Whether its last start was refused as its state is lost.
+    pub lost: bool,
     /// The crash point its power is cut at again as it reopens after its next power cut, if any
     /// ([`Group::arm_at_reopen`]).
     reopen_crash: Option<&'static str>,
@@ -893,6 +901,7 @@ impl Member {
             replica: None,
             wal: None,
             starts: 0,
+            lost: false,
             reopen_crash: None,
         };
         if setup.power {
@@ -1209,7 +1218,9 @@ impl Group {
             network,
             options,
         );
-        let replica = opened.await.map_err(|e| e.to_string())?;
+        let opened = opened.await;
+        member.lost = (opened.as_ref().err()).is_some_and(thoth_replication::state_lost);
+        let replica = opened.map_err(|e| e.to_string())?;
         member.wal = Some(wal);
         let replica = Arc::new(replica);
         let target = Target {

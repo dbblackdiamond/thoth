@@ -797,14 +797,17 @@ impl Replica {
         let entered = machine.enter_incarnation(id, shard_incarnation, start);
         let shard_incarnation = entered.await?;
         let raft = Raft::new(id, config, network, wal.clone(), machine);
-        // openraft keeps only the text of what its storage failed for: a state lost is told
-        // from the record its state machine kept of it.
-        let raft = Runtime::scope(seed, raft)
-            .await
-            .map_err(|e| match applying.lost.get() {
-                Some(why) => crate::lost(why.clone()),
+        // openraft keeps only the text of what its storage failed for: a state lost is told from
+        // the record its state machine kept of it, or the Replication WAL, whose first entry held and
+        // those around each change of leader openraft reads as it starts, in segments the open may
+        // have known by their indexes alone.
+        let raft = Runtime::scope(seed, raft).await.map_err(|e| {
+            let lost = applying.lost.get().map(String::as_str);
+            match lost.or_else(|| wal.damage()) {
+                Some(why) => crate::lost(why.to_owned()),
                 None => io::Error::other(e),
-            })?;
+            }
+        })?;
         serving.store(true, Ordering::Release);
         let bytes = budget.bytes.min(Semaphore::MAX_PERMITS as u64) as usize;
         Ok(Self {
@@ -1738,6 +1741,26 @@ impl Drop for Flight {
 }
 
 impl StateMachine {
+    /// Has the indexes of its Replication WAL that are due written, on a thread of the runtime's
+    /// blocking pool: nothing waits for them but this Replica's stop, before its files may go. It
+    /// waits until its slot is let go of, whatever Shard an install put there meanwhile
+    /// ([`Replica::let_go`]), and its Shard.
+    fn index_log(&self) {
+        if !self.wal.index_due() {
+            return;
+        }
+        let held = (Arc::clone(&self.shard), self.shard.get());
+        let wal = self.wal.clone();
+        let write = move || {
+            wal.write_indexes();
+            drop(held);
+        };
+        match self.blocking {
+            true => write(),
+            false => drop(tokio::task::spawn_blocking(write)),
+        }
+    }
+
     fn order(&self) -> MutexGuard<'_, Order> {
         self.order.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -2376,7 +2399,9 @@ impl RaftStateMachine<Types> for StateMachine {
         };
         applied.unwrap_or_else(|panic| Err(self.applying.panicked(panic)))?;
         // A purge held back for the durable Replication checkpoint, if one now covers more.
-        self.wal.purge_deferred().await
+        self.wal.purge_deferred().await?;
+        self.index_log();
+        Ok(())
     }
 
     /// At the live Replication checkpoint, between two applies.

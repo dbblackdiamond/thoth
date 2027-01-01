@@ -39,8 +39,9 @@ const LEAST_SEGMENT: u64 = 2 << 20;
 const UNREAD_DISK: u64 = 10 << 30;
 
 /// The entries the logs of a Node may hold: each takes some 130 bytes of memory
-/// (`Replica::log_entries`), so 520 MB, beside the Engine's budget. Every Shard's `ENTRIES_KEPT` up
-/// to some 40 Shards of small writes; past that, one level as for the bytes.
+/// (`Replica::log_entries`), so 520 MB, beside the Engine's budget, and 10 more until its segment
+/// has an index, 40 MB where none has. Every Shard's `ENTRIES_KEPT` up to some 40 Shards of small
+/// writes; past that, one level as for the bytes.
 ///
 /// So much is in use once the logs are open. A start takes up to 256 MiB more while it reads their
 /// segments (`groups::OPENING`). And more may stay resident, as glibc keeps freed pages: about
