@@ -48,6 +48,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -1127,12 +1128,20 @@ fn seed() -> u64 {
     std::hash::RandomState::new().hash_one(0u8)
 }
 
+/// The Replication WALs a Node's starts open at once. An open reads each segment whole, up to
+/// [`SEGMENT_BYTES`], so these take 256 MiB at most, and the entry each decodes, beside what the
+/// logs then hold in memory, where a Node that opened every Shard's at once held one segment of
+/// each (thoth-ng-5eyq.26.4). Few cost a start little: one log of large Batches read alone took
+/// all a disk of 1 GB/s gives (plexsrv).
+const OPENING: usize = 4;
+
 /// A Replica of this Node, by its Shard.
 enum Member {
     /// For the start numbered so, over its Shard: deciding its group's timing, or waiting for
-    /// another Replica's open to, then opening its Replication WAL and Raft under its Shard's
-    /// gate, holding its Shard only from there ([`Groups::start`]), under its id in its group and
-    /// the Shard incarnation its Catalog names.
+    /// another Replica's open to, then, under its Shard's gate, waiting its turn to open its
+    /// Replication WAL ([`OPENING`]), then opening it and its Raft, holding its Shard only from
+    /// there ([`Groups::start`]), under its id in its group and the Shard incarnation its Catalog
+    /// names.
     Starting(u64, Weak<Shard>, NodeId, u64),
     Running(Arc<Replica>),
     /// Did not open, logged with why then.
@@ -1189,6 +1198,11 @@ pub struct Groups {
     /// before it to end, so two Replicas never hold one Replication WAL. Kept while the Shard's
     /// Collection is active or a Replica of it is here ([`Self::prune`]).
     gates: Mutex<HashMap<ShardIdentity, Arc<tokio::sync::Mutex<()>>>>,
+    /// A start's turn to open its Replication WAL, [`OPENING`] at once.
+    opening: Arc<tokio::sync::Semaphore>,
+    /// Told once a stop took its Replica out of `members`: a start waiting its turn looks whether
+    /// it is its own.
+    overtaken: Arc<tokio::sync::Notify>,
     /// The Shard snapshot in transfer to each Replica here, one per Shard: a transfer's first
     /// chunk drops the one before it, and its end takes it.
     incoming: Mutex<HashMap<ShardIdentity, Incoming>>,
@@ -1861,6 +1875,8 @@ impl Groups {
             handed_over: OnceLock::new(),
             starts: AtomicU64::new(0),
             gates: Mutex::default(),
+            opening: Arc::new(tokio::sync::Semaphore::new(OPENING)),
+            overtaken: Arc::default(),
             incoming: Mutex::default(),
             raft: group::config(),
             file: ServerConfig::default().replication_heartbeat,
@@ -2149,6 +2165,7 @@ impl Groups {
         let failures = (!self.unwatched.load(Ordering::SeqCst)).then(|| self.failures.clone());
         let (rule, node, hints) = (self.freshness.clone(), self.node, Arc::clone(&self.hints));
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
+        let (opening, stops) = (Arc::clone(&self.opening), Arc::clone(&self.overtaken));
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
         let (kept, decision, timed) = (
             self.catalog.clone(),
@@ -2163,10 +2180,12 @@ impl Groups {
         let lost = |what: &str, e: std::io::Error| {
             (format!("{what}{e}"), thoth_replication::state_lost(&e))
         };
-        let open = move |raft| async move {
+        let open = move |raft, turn| async move {
             let closed = || other("its Shard closed before it opened".into());
             let shard = shard.upgrade().ok_or_else(closed)?;
             let opened = tokio::task::spawn_blocking(move || {
+                // Given back as the read ends, whatever it comes to and whoever still waits for it.
+                let _turn = turn;
                 LogStore::open(fs, &wal, &syncer, SEGMENT_BYTES)
             });
             let wal = opened.await.map_err(|e| other(e.to_string()))?;
@@ -2209,12 +2228,24 @@ impl Groups {
             };
             // Held until its Replica runs, or, overtaken by a stop, has stopped.
             let _one = gate.lock_owned().await;
-            // Stopped before it opened: it does not.
-            if !current(&lock(&members)) {
-                return;
-            }
+            // The last thing waited for: a turn held while it waited for its gate, a stuck stop
+            // would keep from every other Shard.
+            let mut turn = pin!(opening.acquire_owned());
+            let turn = loop {
+                // Before the look, so it misses no stop after it.
+                let stop = stops.notified();
+                // Stopped before it opened: it does not, and lets go of its gate, which its stop
+                // waits for, now, not once every start before it had its turn.
+                if !current(&lock(&members)) {
+                    return;
+                }
+                tokio::select! {
+                    turn = &mut turn => break turn.expect("never closed"),
+                    () = stop => {}
+                }
+            };
             let opened = match raft {
-                Ok(raft) => open(raft).await,
+                Ok(raft) => open(raft, turn).await,
                 Err(why) => Err(why),
             };
             let stopped = {
@@ -3011,11 +3042,11 @@ impl Groups {
 
     /// Stops this Node's Replica of Shard `identity`, if any, one starting included, and
     /// returns once it no longer holds its Shard. Blocking: waits for its Raft to stop, which
-    /// waits on its storage. An open under way ends first, under the Shard's gate, and finding
-    /// its start overtaken stops its Replica itself; a start after this one opens only once
-    /// this stop has passed the gate, so no two opens of one Replication WAL overlap: the gate
-    /// stays, one per Shard, as long as a start may follow. It waits [`LET_GO_WITHIN`] at most
-    /// for its Shard to be let go once its Raft stopped.
+    /// waits on its storage. A start waiting its turn to open ends at once; an open under way ends
+    /// first, under the Shard's gate, and finding its start overtaken stops its Replica itself; a
+    /// start after this one opens only once this stop has passed the gate, so no two opens of one
+    /// Replication WAL overlap: the gate stays, one per Shard, as long as a start may follow. It
+    /// waits [`LET_GO_WITHIN`] at most for its Shard to be let go once its Raft stopped.
     pub fn stop(&self, identity: ShardIdentity) {
         self.stop_by(identity, None);
     }
@@ -3031,6 +3062,7 @@ impl Groups {
     fn stop_by(&self, identity: ShardIdentity, by: Option<Instant>) {
         // Before its transfer: one begins only to a Replica among the members ([`Self::taking`]).
         let member = lock(&self.members).remove(&identity);
+        self.overtaken.notify_waiters();
         let transfer = match by {
             None => lock(&self.incoming).remove(&identity),
             Some(_) => {
@@ -3244,6 +3276,7 @@ impl Drop for Groups {
                 _ => None,
             })
             .collect();
+        self.overtaken.notify_waiters();
         let transfers = std::mem::take(&mut *lock(&self.incoming));
         // Neither waiting on a runtime nor dropping one may happen on an async thread: on a
         // thread of its own.
@@ -4452,6 +4485,8 @@ pub(crate) fn get_error(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use thoth_engine::fs::{FsError, FsFile, RealFs};
+    use thoth_engine::log::Engine;
 
     /// A Delete job's resolver goes on past each Batch committed, holds where nothing was
     /// proposed, and begins again from its Replica's log after an outcome it does not know or
@@ -4918,50 +4953,220 @@ mod tests {
         assert_eq!(waits.next(), Some(SNAPSHOT_AGAIN_AFTER));
     }
 
-    /// The groups of a Node alone, its one Replica, of Shard 1, running as the Primary Replica.
-    fn one_replica(dir: &Path) -> (Groups, Arc<Replica>) {
-        let node = Uuid::from_u128(2);
-        let groups = groups_of(node);
-        let decided = (Timing::of(1_000), group::config());
-        assert!(groups.timed.decided.set(decided).is_ok());
-        let fs: Arc<dyn Fs> = Arc::new(thoth_engine::fs::RealFs);
-        let directories = dir.join("directories");
-        let engine = thoth_engine::log::Engine::open(&directories, EngineConfig::default());
-        let (engine, identity) = (engine.unwrap(), shard_of(1));
-        let (root, clock) = (dir.join("collections/c/shard-1"), Arc::new(SystemClock));
+    /// An Engine under `dir`.
+    fn engine_in(dir: &Path) -> Engine {
+        Engine::open(&dir.join("directories"), EngineConfig::default()).unwrap()
+    }
+
+    /// Starts the Replica of Shard `shard_id` under `dir`, the only one of its group, on `groups`,
+    /// whose timing is decided. Its Shard, as its host holds it until the Replica does.
+    fn start_one(groups: &Groups, engine: &Engine, dir: &Path, shard_id: u32) -> Arc<Shard> {
+        let (fs, identity): (Arc<dyn Fs>, _) = (Arc::new(RealFs), shard_of(shard_id));
+        let root = dir.join(format!("collections/c/shard-{shard_id}"));
+        let clock = Arc::new(SystemClock);
         let open = engine.open_replicated_shard(Arc::clone(&fs), &root, identity, clock.clone());
         let shard = Arc::new(open.unwrap());
         let placement = Placement {
-            engine,
+            engine: engine.clone(),
             fs,
             root: root.clone(),
             identity,
             clock,
-            record: dir.join("replicas/c/shard-1"),
+            record: dir.join(format!("replicas/c/shard-{shard_id}")),
         };
         let published: Published = Arc::new(|_| unreachable!("nothing is installed"));
-        let (wal, voters) = (root.join("wal"), BTreeSet::from([node]));
-        let id = node.as_u128();
-        // As its host holds its Shard until the Replica does.
-        let _host = Arc::clone(&shard);
         groups.start(
             identity,
-            id,
-            shard,
+            groups.node.as_u128(),
+            Arc::clone(&shard),
             placement,
-            wal,
-            &voters,
+            root.join("wal"),
+            &BTreeSet::from([groups.node]),
             published,
             (0, Start::Member),
         );
+        shard
+    }
+
+    fn until(what: &str, is: impl Fn() -> bool) {
         let began = Instant::now();
-        loop {
-            if let Some((_, replica)) = groups.running_replicas().pop() {
-                return (groups, replica);
-            }
-            assert!(began.elapsed() < Duration::from_secs(30), "not running");
+        while !is() {
+            assert!(began.elapsed() < Duration::from_secs(30), "{what}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// The groups of a Node alone, its one Replica, of Shard 1, running as the Primary Replica.
+    fn one_replica(dir: &Path) -> (Groups, Arc<Replica>) {
+        let groups = groups_of(Uuid::from_u128(2));
+        let decided = (Timing::of(1_000), group::config());
+        assert!(groups.timed.decided.set(decided).is_ok());
+        let _host = start_one(&groups, &engine_in(dir), dir, 1);
+        until("it runs", || !groups.running_replicas().is_empty());
+        let (_, replica) = groups.running_replicas().pop().unwrap();
+        (groups, replica)
+    }
+
+    /// Files on the disk, but that each open of a Replication WAL waits, as it lists its segments,
+    /// while `held`; then it fails, or panics, for each of `fail` left.
+    struct HeldOpens {
+        held: AtomicBool,
+        fail: AtomicU64,
+        /// Those waiting now, and the most that did at once.
+        now: Mutex<(Vec<PathBuf>, usize)>,
+    }
+
+    impl HeldOpens {
+        /// The groups of a Node alone over it, no Replica started yet.
+        fn groups() -> (Arc<Self>, Groups) {
+            let fs = Arc::new(Self {
+                held: AtomicBool::new(true),
+                fail: AtomicU64::new(0),
+                now: Mutex::default(),
+            });
+            let mut groups = groups_of(Uuid::from_u128(2));
+            groups.fs = Arc::clone(&fs) as Arc<dyn Fs>;
+            let decided = (Timing::of(1_000), group::config());
+            assert!(groups.timed.decided.set(decided).is_ok());
+            (fs, groups)
+        }
+
+        /// Of the Shards `of`, those whose start does not open yet, once [`OPENING`] do.
+        fn waiting(&self, of: std::ops::RangeInclusive<u32>) -> Vec<u32> {
+            until("as many open as may", || lock(&self.now).0.len() >= OPENING);
+            std::thread::sleep(Duration::from_millis(300));
+            let now = lock(&self.now).0.clone();
+            let opens = |s: &u32| now.iter().any(|d| d.ends_with(format!("shard-{s}/wal")));
+            of.filter(|s| !opens(s)).collect()
+        }
+    }
+
+    impl Fs for HeldOpens {
+        fn list(&self, dir: &Path) -> Result<Vec<String>, FsError> {
+            if dir.ends_with("wal") {
+                let waiting = {
+                    let mut now = lock(&self.now);
+                    now.0.push(dir.to_owned());
+                    now.1 = now.1.max(now.0.len());
+                    move || lock(&self.now).0.retain(|d| d != dir)
+                };
+                while self.held.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                waiting();
+                let left = (self.fail)
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                match left {
+                    Ok(n) if n % 2 == 0 => return Err(std::io::Error::other("injected").into()),
+                    Ok(_) => panic!("injected: a panic opening a Replication WAL"),
+                    Err(_) => {}
+                }
+            }
+            RealFs.list(dir)
+        }
+        fn create(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.create(path)
+        }
+        fn open(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open(path)
+        }
+        fn open_append(&self, path: &Path) -> Result<Box<dyn FsFile>, FsError> {
+            RealFs.open_append(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+            RealFs.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.remove(path)
+        }
+        fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
+            RealFs.create_dir_all(path)
+        }
+        fn sync_dir(&self, dir: &Path) -> Result<(), FsError> {
+            RealFs.sync_dir(dir)
+        }
+    }
+
+    /// thoth-ng-5eyq.26.4: a Node opens [`OPENING`] Replication WALs at once, each read whole a
+    /// segment at a time, however many Shards it starts; and a turn is given back by an open that
+    /// fails or panics, so the Shards after it open. Fails with no turn waited for, all nine at
+    /// once, and with one kept by an open that fails, where no other opens.
+    #[test]
+    fn a_node_opens_four_replication_wals_at_once_whatever_becomes_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fs, groups) = HeldOpens::groups();
+        let engine = engine_in(dir.path());
+        let start = |s| start_one(&groups, &engine, dir.path(), s);
+        let _hosts: Vec<_> = (1..=9).map(start).collect();
+        assert_eq!(fs.waiting(1..=9).len(), 9 - OPENING);
+        fs.fail.store(OPENING as u64, Ordering::SeqCst);
+        fs.held.store(false, Ordering::SeqCst);
+        let after = 9 - OPENING;
+        until("those after run", || {
+            groups.running_replicas().len() == after
+        });
+        let failed = |m: &&Member| matches!(m, Member::Failed);
+        assert_eq!(
+            lock(&groups.members).values().filter(failed).count(),
+            OPENING
+        );
+        assert_eq!(lock(&fs.now).1, OPENING, "at once");
+    }
+
+    /// thoth-ng-5eyq.26.4: a start that waits its turn to open its Replication WAL holds its
+    /// Shard's gate, which its stop waits for: the stop ends the wait and returns while every open
+    /// before it is still held, and the Shard is let go of; another start waiting keeps its place.
+    /// Fails with the turn waited for whatever stops it: the stop waits behind them all.
+    #[test]
+    fn a_start_waiting_its_turn_to_open_is_let_go_of_at_once_by_its_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fs, groups) = HeldOpens::groups();
+        let engine = engine_in(dir.path());
+        let start = |s| start_one(&groups, &engine, dir.path(), s);
+        let hosts: Vec<_> = (1..=6).map(start).collect();
+        let waiting = fs.waiting(1..=6);
+        assert_eq!(waiting.len(), 2);
+        let (told, stopped) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                groups.stop(shard_of(waiting[0]));
+                told.send(()).unwrap();
+            });
+            let stopped = stopped.recv_timeout(Duration::from_secs(5));
+            let held = lock(&fs.now).0.len();
+            // Before the assertions, or the stop never ends where they fail.
+            fs.held.store(false, Ordering::SeqCst);
+            assert!(stopped.is_ok(), "the stop waits behind the opens held");
+            assert_eq!(held, OPENING);
+        });
+        assert_eq!(Arc::strong_count(&hosts[waiting[0] as usize - 1]), 1);
+        until("the others run", || groups.running_replicas().len() == 5);
+        assert!(groups.replica(shard_of(waiting[1])).is_ok());
+    }
+
+    /// thoth-ng-5eyq.26.4: starts that wait for their Shards' gates, each held by a stop that does
+    /// not end, as on a stalled disk, keep no turn to open: another Shard opens meanwhile. Fails
+    /// with the turn taken before the gate: as many as there are turns, and no other ever opens.
+    #[test]
+    fn starts_waiting_for_a_stuck_stop_keep_no_other_shard_from_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fs, groups) = HeldOpens::groups();
+        fs.held.store(false, Ordering::SeqCst);
+        let engine = engine_in(dir.path());
+        let start = |s| start_one(&groups, &engine, dir.path(), s);
+        let stuck = 1..=OPENING as u32;
+        let gates = stuck
+            .clone()
+            .map(|s| groups.gate(shard_of(s)).try_lock_owned());
+        let gates: Vec<_> = gates.map(Result::unwrap).collect();
+        let mut hosts: Vec<_> = stuck.map(start).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let other = OPENING as u32 + 1;
+        hosts.push(start(other));
+        until("the other runs", || groups.replica(shard_of(other)).is_ok());
+        assert_eq!(groups.running_replicas().len(), 1);
+        drop(gates);
+        until("all run", || groups.running_replicas().len() == hosts.len());
     }
 
     /// thoth-ng-5eyq.26.5: a chunk of a Shard snapshot sent again is answered as it was, one out

@@ -42,6 +42,11 @@ const UNREAD_DISK: u64 = 10 << 30;
 /// (`Replica::log_entries`), so 520 MB, beside the Engine's budget. Every Shard's `ENTRIES_KEPT` up
 /// to some 40 Shards of small writes; past that, one level as for the bytes.
 ///
+/// So much is in use once the logs are open. A start takes up to 256 MiB more while it reads their
+/// segments (`groups::OPENING`). And more may stay resident, as glibc keeps freed pages: about
+/// twice what was in use in a heap test that wrote every log over, until a `malloc_trim`, which the
+/// Engine runs only above its budget. Seen in that test, not in a Server.
+///
 /// shortcut: the same on a Node of any memory; store where an entry lies in some 24 bytes, not in a
 /// `BTreeMap`, if 520 MB is too much for one (thoth-ng-5eyq.26.4).
 const ENTRIES: u64 = 4_000_000;
