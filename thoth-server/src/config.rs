@@ -34,6 +34,7 @@
 //!   search_probe_interval: 1s     # Confirmation asked for within the bound, less the margin
 //!   search_clock_margin: 100ms
 //!   replication_heartbeat: 1s     # a new cluster's Replication groups' heartbeat (the Catalog's after)
+//!   replication_log_bytes: 0      # a tenth of the data disk
 //! ```
 use crate::catalog::valid_name;
 use serde::Deserialize;
@@ -42,6 +43,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use thoth_engine::config::{ConfigError, EngineConfig};
 use thoth_format::limits::MAX_BATCH_RECORDS;
+use thoth_replication::group::LOG_BYTES_KEPT;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -158,6 +160,12 @@ pub struct ServerConfig {
     /// on (`Catalog::replication_heartbeat_ms`); read again only while the Catalog records none.
     #[serde(with = "humantime_serde")]
     pub replication_heartbeat: Duration,
+    /// What the Replication WALs of this Node may take on its disk, all its Shards together: past
+    /// it the largest are cut to one level, and a Replica behind what its Shard's keeps is sent a
+    /// Shard snapshot. 0 is a tenth of the data disk; never more than half of what is free and
+    /// what they take (replication design section 9; INVARIANTS.md RS5).
+    #[serde(deserialize_with = "thoth_engine::config::byte_size::deserialize")]
+    pub replication_log_bytes: u64,
     /// Tests only, never read from the file: the clock this Node ages its Confirmations on runs
     /// this far ahead, so the Nodes of one process read clocks hours apart.
     #[doc(hidden)]
@@ -259,6 +267,7 @@ impl Default for ServerConfig {
             // Confirmation came near the bound
             search_clock_margin: Duration::from_millis(100),
             replication_heartbeat: Duration::from_secs(1),
+            replication_log_bytes: 0,
             freshness_clock_offset: Duration::ZERO,
             search_rounds_by_key: false,
             shard_ops_through_transport: false,
@@ -344,6 +353,13 @@ impl Config {
             return Err(invalid(
                 "server.replication_heartbeat",
                 "must be 1ms to 60s",
+            ));
+        }
+        // Each Shard keeps as much whatever the budget.
+        if (1..LOG_BYTES_KEPT).contains(&s.replication_log_bytes) {
+            return Err(invalid(
+                "server.replication_log_bytes",
+                "must be 0 or at least 8Mi",
             ));
         }
         // Otherwise a Confirmation expires before the next is asked for.
@@ -461,6 +477,11 @@ mod tests {
             let c = Config::from_yaml(&yaml).unwrap();
             assert_eq!(c.server.move_bytes_per_second, bytes, "{pace}");
         }
+        for (budget, bytes) in [("0", 0), ("8Mi", 8 << 20), ("20Gi", 20 << 30)] {
+            let yaml = format!("server:\n  data_dir: d\n  replication_log_bytes: {budget}\n{KEYS}");
+            let c = Config::from_yaml(&yaml).unwrap();
+            assert_eq!(c.server.replication_log_bytes, bytes, "{budget}");
+        }
         let err = Config::from_yaml(&format!(
             "engine:\n  memory:\n    engine_budget_bytes: 2GB\nserver:\n  data_dir: d\n{KEYS}"
         ))
@@ -512,6 +533,7 @@ mod tests {
             "server:\n  data_dir: d\n  search_probe_interval: 0s\n",
             "server:\n  data_dir: d\n  replication_heartbeat: 0s\n",
             "server:\n  data_dir: d\n  replication_heartbeat: 61s\n",
+            "server:\n  data_dir: d\n  replication_log_bytes: 4Mi\n",
             // A Confirmation would expire before the next is asked for.
             "server:\n  data_dir: d\n  search_freshness_bound: 1s\n",
             "server:\n  data_dir: d\n  search_freshness_bound: 2s\n  search_clock_margin: 1s\n",

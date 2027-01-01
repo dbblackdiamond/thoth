@@ -30,6 +30,7 @@ pub mod filter;
 pub mod groups;
 pub mod host;
 pub mod http;
+pub mod log_budget;
 pub mod raft;
 pub mod shard_ops;
 pub mod shard_service;

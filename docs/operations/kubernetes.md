@@ -144,6 +144,11 @@ The base asks for 8 CPUs, 8 GiB and 100 GiB, as Guaranteed QoS (requests equal l
   reads once the data no longer fits in memory. Set `storageClassName` in the volume claim to
   choose one. Which class on AWS, GCP and DigitalOcean, and how to measure it:
   `docs/operations/kubernetes-storage.md`.
+  With replicated Collections, leave room for the Replication WALs: up to a tenth of the volume,
+  10 GiB of the base's 100 (`server.replication_log_bytes`, `docs/operations/configuration.md`).
+  The Server reads the size from the volume's file system. Set the value by hand if the pod may
+  use less than that shows, as on a `hostPath` or a local volume it shares, or under an
+  `ephemeral-storage` limit.
 - **The small overlay** sets 250m CPU requested and 1 CPU limit, 768 MiB, a 1 GiB volume, and an
   engine budget of 512 MiB (the `gate-512m` pools) with a 64 MiB request budget. At 1 CPU the
   engine runs 1 indexing core, 2 searching cores and 1 rerank reader, and takes 8 searches at once.

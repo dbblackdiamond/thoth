@@ -197,6 +197,9 @@ impl Fs for CountingFs {
     fn available(&self, path: &Path) -> Result<u64, FsError> {
         self.inner.available(path)
     }
+    fn size(&self, path: &Path) -> Result<u64, FsError> {
+        self.inner.size(path)
+    }
 }
 
 struct CountingFile {

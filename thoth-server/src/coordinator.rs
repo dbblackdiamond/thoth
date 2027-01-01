@@ -10,6 +10,7 @@ use crate::codec::{check_pk, Codec, Document, DocumentIn};
 use crate::config::{Config, ServerConfig};
 use crate::groups::{FreshnessRule, Groups};
 use crate::host::{CollectionHost, ShardHost};
+use crate::log_budget::LogBudget;
 use crate::shard_ops;
 use crate::shard_service::{ShardClient, ShardRequest, ShardService};
 use crate::stats::ApiStats;
@@ -913,6 +914,10 @@ impl Coordinator {
         let groups = groups.beating(config.server.replication_heartbeat);
         let groups = groups.retaining(config.server.replication_retention);
         let groups = groups.chunked(config.server.snapshot_chunk_bytes);
+        let groups = groups.within(LogBudget {
+            set: config.server.replication_log_bytes,
+            dir: dir.clone(),
+        });
         let groups = Arc::new(groups.fresh_by(FreshnessRule::of(&config.server)));
         let service = Arc::new(ShardService {
             hosts: Arc::clone(&hosts),

@@ -24,6 +24,7 @@ use crate::catalog::{
 use crate::config::ServerConfig;
 use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
+use crate::log_budget::{self, LogBudget};
 use crate::shard_ops::Clauses;
 use crate::transport::{call_paced, deadline, Handler, Transport};
 use openraft::async_runtime::WatchReceiver;
@@ -1200,6 +1201,8 @@ pub struct Groups {
     /// The bytes a chunk of a Shard snapshot sent from here carries, at least:
     /// [`SNAPSHOT_CHUNK_BYTES`], or a test's.
     chunk_bytes: usize,
+    /// What its Replication WALs may take on its disk ([`Self::within`]).
+    log_budget: Option<LogBudget>,
     /// The Node each replicated Shard's next op goes to, and the Raft term it was heard at: its
     /// Primary Replica as last heard of.
     routes: Mutex<HashMap<ShardIdentity, (u64, Uuid)>>,
@@ -1863,6 +1866,7 @@ impl Groups {
             file: ServerConfig::default().replication_heartbeat,
             timed: Arc::default(),
             chunk_bytes: SNAPSHOT_CHUNK_BYTES,
+            log_budget: None,
             routes: Mutex::default(),
             freshness: FreshnessRule::of(&ServerConfig::default()),
             search_avoided: Mutex::default(),
@@ -1884,6 +1888,13 @@ impl Groups {
     /// [`SNAPSHOT_CHUNK_BYTES`]: tests only, so a small Shard's snapshot goes in many.
     pub(crate) fn chunked(mut self, chunk_bytes: Option<usize>) -> Self {
         self.chunk_bytes = chunk_bytes.unwrap_or(self.chunk_bytes);
+        self
+    }
+
+    /// Its Replication WALs are kept within `budget` ([`log_budget::keep`]), where they keep what
+    /// `group::config` says.
+    pub(crate) fn within(mut self, budget: LogBudget) -> Self {
+        self.log_budget = Some(budget);
         self
     }
 
@@ -2049,6 +2060,11 @@ impl Groups {
             .build()?;
         // A Replica whose disk holds its sync holds one thread: the others sync the other groups.
         let syncer = Syncer::new(4)?;
+        if let Some(budget) = self.log_budget.clone() {
+            let (fs, members) = (Arc::clone(&self.fs), Arc::downgrade(&self.members));
+            let replicas = move || members.upgrade().map(|m| running_in(&m));
+            runtime.spawn(log_budget::keep(budget, fs, replicas));
+        }
         // Only the reconcile starts groups, one at a time: no other start makes one meanwhile.
         let _ = self.running.set(Running { runtime, syncer });
         Ok(self.running.get().expect("set above"))
@@ -3196,13 +3212,20 @@ impl Groups {
     /// The Replicas running here, by Shard: what tests and measures read.
     #[doc(hidden)]
     pub fn running_replicas(&self) -> Vec<(ShardIdentity, Arc<Replica>)> {
-        let members = lock(&self.members);
-        let running = members.iter().filter_map(|(identity, m)| match m {
-            Member::Running(replica) => Some((*identity, Arc::clone(replica))),
-            _ => None,
-        });
-        running.collect()
+        running_in(&self.members)
     }
+}
+
+/// The Replicas of `members` that run, by Shard.
+fn running_in(
+    members: &Mutex<HashMap<ShardIdentity, Member>>,
+) -> Vec<(ShardIdentity, Arc<Replica>)> {
+    let members = lock(members);
+    let running = members.iter().filter_map(|(identity, m)| match m {
+        Member::Running(replica) => Some((*identity, Arc::clone(replica))),
+        _ => None,
+    });
+    running.collect()
 }
 
 impl Drop for Groups {

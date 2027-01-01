@@ -567,6 +567,7 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `search_probe_interval` | `1s` | How often each Replica of a replicated Shard asks its Primary Replica for a Confirmation (a probe): every Replica, searched lately or not, each Shard on its own, as a Replica not probed holds no Confirmation to answer the next search under. A probe rides the group's next heartbeat. |
 | `search_clock_margin` | `100ms` | Taken off `search_freshness_bound`: how much the clock a Replica ages its Confirmations on may run slow over the bound, as NTP slews it. |
 | `replication_heartbeat` | `1s` | The heartbeat interval of every Shard's Replication group, on a Collection created with `data_replicas` above 1 (`docs/design/replication-wal-design.md` section 11), **for a new cluster only**: the Node that starts a cluster records it in the Catalog, and from then on every Node builds its groups from the Catalog's value, whatever its own file says (a Node whose file disagrees logs it once, as its first group starts); an operator changes it with `PUT /cluster/replication-heartbeat` (below). A Data Replica that hears nothing from its Primary Replica for seven to eight times it (openraft's lease, four times it, then an election timeout of three to four times it) starts an election, so it sets how long writes and gets wait after a Primary Replica's Node is lost; a Primary Replica that hears no majority for twelve times it steps down. A search of a Shard none of whose Replicas answers it, for a lost majority or any other refusal (a Codebook or a Schema not installed yet, a Search-only Replica installing a Shard snapshot, the Nodes holding its Replicas restarting), waits for one that does twice its longest election timeout, heartbeat and probe interval, of this Node's timing and every other's in use (ten times it and two probe intervals, 12 s at the defaults, while every Node runs one value), at most nine tenths of `request_deadline`, then is answered 503, with `Retry-After` only when a Replica last refused it as not eligible, as one not fresh does. The Catalog's own Raft keeps its settings. Collections of one copy have no Replication group and ignore it. |
+| `replication_log_bytes` | `0` | The disk budget, in bytes, of this Node's Replication WALs: what every replicated Shard (`data_replicas` above 1) here keeps of its group's recent writes, together, so that a Replica that was away catches up from them (`docs/design/replication-wal-design.md` section 9). `0` is a tenth of the disk that holds `data_dir`. Whatever is set, never more than half of what that disk has free plus what they take. Over it, the largest are cut to one level and the others keep all they have; a Replica that lacks more than its Shard's log is sent a whole Shard snapshot instead. |
 
 Constraints:
 
@@ -585,6 +586,7 @@ Constraints:
   set must hold a key.
 - `raise_cluster_level` must be `auto` or `manual`.
 - `replication_heartbeat` must be 1ms to 60s.
+- `replication_log_bytes` must be `0` or at least 8 MiB, what each Shard keeps whatever the budget.
 - `search_probe_interval` must be > 0, and `search_freshness_bound` longer than
   `search_probe_interval` and `search_clock_margin` together (otherwise a Confirmation expires
   before the next is asked for).
@@ -659,6 +661,17 @@ When to change them:
   (`DELETE /cluster/nodes/{id}`). `GET /cluster/nodes` lists the Catalog's value,
   `replication_heartbeat_ms`, and each Node's timing in use, `heartbeat_in_use`: its
   `heartbeat_ms`, and the `election_ms` its election timeouts are three to four times.
+- **`replication_log_bytes`**: how long a Node may be away before its Shards need whole Shard
+  snapshots: about the budget over the bytes written to this Node's Shards a second, and never
+  more than the last 10,000 writes of each Shard. Raise it if short restarts end in Shard
+  snapshots and the disk has room. Set it by hand where the file system shows more than this Node
+  may use: a quota, a container's storage limit, a disk shared with other processes. The Node
+  reads only what the file system reports. If that does not read, it logs so and uses the value
+  set, or 10 GiB. Each Shard keeps 8 MiB whatever the budget, so 1,000 Shards may take 8 GiB.
+  A Shard snapshot in transfer, or a Replica slower than its Shard's writes, can hold the logs
+  over the budget: the Node logs one warning after a minute. `GET /metrics` gives
+  `thoth_replication_log_bytes`, what they take, and `thoth_replication_log_budget_bytes`, the
+  budget in force, both once a second.
 - **`search_freshness_bound`, `search_probe_interval`, `search_clock_margin`**: measured on one
   host of 4 Nodes (`docs/performance/replication-measures.md` sections 9 and 10). Under 50
   writes a second the Confirmation a search was answered under was 3.0 s old p50 and 5.8 s p99:

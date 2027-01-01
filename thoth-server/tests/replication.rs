@@ -24,6 +24,7 @@ use thoth_replication::group::GetError;
 use thoth_server::catalog::{Catalog, CodebookVersion, Collection, CollectionState, Timing};
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator, Stop};
+use thoth_server::log_budget::{LOG_BUDGET_BYTES, LOG_BYTES};
 use thoth_server::shard_ops::Clauses;
 use thoth_server::shard_service::{ShardClient, ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
@@ -3503,6 +3504,83 @@ fn a_shard_snapshot_tried_on_a_node_gone_holds_no_purge_once_a_try_is_not_answer
             network.resume(&id);
         }
     }
+}
+
+/// A Node's Replication WALs are kept within one budget of bytes, of few entries, each of some
+/// 1 MiB, where each Shard would keep its last 10,000 (RS5, thoth-ng-5eyq.26.4): the larger is cut
+/// and the smaller keeps all it has. So a Data Replica down meanwhile catches up on the smaller
+/// from its Replication WAL, and on the larger through a Shard snapshot. Fails with nothing cut,
+/// 48 MiB and more held.
+#[test]
+fn a_node_s_replication_wals_are_kept_within_one_budget_the_largest_cut() {
+    const MIB: u64 = 1 << 20;
+    const BUDGET: u64 = 24 * MIB;
+    let telemetry = global_telemetry();
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let config = |dir: &tempfile::TempDir| {
+        let mut config = node_config(dir.path(), Duration::from_secs(30));
+        config.server.replication_log_bytes = BUDGET;
+        config
+    };
+    let configs: Vec<Config> = dirs.iter().map(config).collect();
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    for name in ["small", "large"] {
+        create(&nodes[0], &decl(name, 1, 3));
+    }
+    let catalog = same(&nodes);
+    let of = |name: &str| catalog.collection(1, name).unwrap().identity(0);
+    let (small, large) = (of("small"), of("large"));
+    let gone = nodes.remove(2);
+    network.stop(&gone.id().to_string());
+    stop(gone);
+    let text = "x".repeat(MIB as usize);
+    let write = |name: &str, n: u64| {
+        for i in 0..n {
+            let body = json!({ "fields": { "title": text, "year": i } }).to_string();
+            let path = path(name, &format!("pk-{i}"));
+            let put = || call(&nodes[0].api, "PUT", &path, &body);
+            let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    };
+    write("small", 4);
+    write("large", 44);
+    let log = |node: &Node, shard| replica_on(node, shard).log_bytes();
+    until(Duration::from_secs(30), "within the budget", || {
+        (nodes.iter()).all(|n| log(n, small) + log(n, large) <= BUDGET)
+    });
+    for node in &nodes {
+        let (small_log, large_log) = (log(node, small), log(node, large));
+        println!("{small_log} and {large_log} bytes");
+        assert!(small_log > 4 * MIB, "the smaller cut to {small_log}");
+        assert!(large_log > 8 * MIB, "the larger cut to {large_log}");
+    }
+    // Of the process's one recorder, which the Nodes of other tests set too.
+    let says = |name: &str, is: &dyn Fn(f64) -> bool| {
+        until(Duration::from_secs(30), name, || {
+            let metrics = telemetry.snapshot().prometheus();
+            let line = metrics.lines().find(|l| l.starts_with(&format!("{name} ")));
+            line.is_some_and(|l| is(l.rsplit(' ').next().unwrap().parse().unwrap()))
+        })
+    };
+    says(LOG_BYTES, &|taken| taken > (16 * MIB) as f64);
+    says(LOG_BUDGET_BYTES, &|budget| budget == BUDGET as f64);
+    nodes.push(up(Arc::new(RealFs), &configs[2], &network));
+    until(Duration::from_secs(120), "the third Node caught up", || {
+        [small, large].iter().all(|&shard| {
+            let applied = |n: &Node| {
+                let m = replica_on(n, shard).raft().metrics();
+                let applied = m.borrow_watched().last_applied;
+                applied.map(|l| l.index)
+            };
+            generation_on(&nodes[2], shard).is_some() && applied(&nodes[2]) >= applied(&nodes[0])
+        })
+    });
+    assert_eq!(generation_on(&nodes[2], small), Some(0), "from the log");
+    // Past 1 where a transfer tried while it was gone was overtaken by a cut and started again.
+    let installed = generation_on(&nodes[2], large);
+    assert!(installed > Some(0), "{installed:?}: a Shard snapshot");
 }
 
 /// A Data Replica behind the retained Replication WAL takes 11 s over the first chunk of each Shard
