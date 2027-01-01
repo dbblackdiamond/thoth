@@ -184,6 +184,37 @@ fn entries_are_read_back_from_their_segments_and_damage_there_is_found() {
     });
 }
 
+/// What openraft sends a Replica in one message (thoth-ng-5eyq.128): 1 MiB of entries from the first
+/// asked for, or that one alone, however large, never none of those held; and never past the range
+/// asked for, as for a probe's few.
+#[test]
+fn a_message_carries_a_mebibyte_of_entries_or_one() {
+    let syncer = Syncer::new(1).unwrap();
+    run(async {
+        let mut store = open(MemFs::new(), &syncer, SEGMENT_BYTES).unwrap();
+        const KIB: usize = 1 << 10;
+        let sizes = [1, 600 * KIB, 400 * KIB, 3_000 * KIB, 1, 1, 600 * KIB];
+        let sized =
+            |(i, &n): (usize, &usize)| Entry::new_normal(log_id(1, i as u64), "x".repeat(n));
+        append(&mut store, sizes.iter().enumerate().map(sized).collect()).await;
+        for (start, end, want) in [
+            (0, 7, 0..3),
+            (1, 2, 1..2),
+            (2, 7, 2..3),
+            (3, 7, 3..4),
+            (3, 4, 3..4),
+            (4, 7, 4..7),
+            (4, 6, 4..6),
+            (6, 7, 6..7),
+            (6, 6, 6..6),
+        ] {
+            let sent = store.limited_get_log_entries(start, end).await.unwrap();
+            let sent: Vec<u64> = sent.iter().map(|e| e.index()).collect();
+            assert_eq!(sent, want.collect::<Vec<u64>>(), "of {start}..{end}");
+        }
+    });
+}
+
 /// A segment of six entries, each in a record of its own.
 fn six_entries() -> (Arc<MemFs>, PathBuf, Vec<u8>) {
     let fs = MemFs::new();

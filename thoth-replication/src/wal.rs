@@ -101,6 +101,13 @@ use tokio::sync::watch;
 /// The size past which a segment takes no more records and the next one starts.
 pub const SEGMENT_BYTES: u64 = 64 << 20;
 
+/// The entries one message to another Replica carries, in bytes, but for one entry larger alone
+/// ([`RaftLogReader::limited_get_log_entries`]). openraft counts entries (`max_payload_entries`):
+/// 64 Batches of 1,000 documents were more than another Node reads in one message and than a
+/// message's deadline leaves time for, so a Data Replica behind by as many was sent the same again
+/// and again and never caught up (thoth-ng-5eyq.128).
+const MESSAGE_BYTES: usize = 1 << 20;
+
 /// The format version of every record written.
 const FORMAT_VERSION: u8 = 1;
 const BEGIN: u8 = 1;
@@ -1002,6 +1009,23 @@ where
             runs = rest;
         }
         Ok(entries)
+    }
+
+    /// What openraft sends a Replica in one message, its only caller, of the entries held in
+    /// `start..end`: the first, and those after it while they make [`MESSAGE_BYTES`] at most. The
+    /// next message starts after them.
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<C::Entry>> {
+        let mut bytes = 0;
+        let last = {
+            let s = self.shared.state();
+            let fit = s.log.entries.range(start..end).take_while(|(_, loc)| {
+                let first = bytes == 0;
+                bytes += loc.len;
+                first || bytes <= MESSAGE_BYTES
+            });
+            fit.last().map(|(&index, _)| index)
+        };
+        (self.try_get_log_entries(start..last.map_or(start, |l| l + 1))).await
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<VoteOf<C>>> {

@@ -206,7 +206,8 @@ pub fn config() -> Arc<openraft::Config> {
         election_timeout_max: 4_000,
         snapshot_policy: SnapshotPolicy::LogsSinceLast(1_000),
         max_in_snapshot_log_to_keep: 10_000,
-        // A message carries at most 64 Batches, not openraft's 300: what a lagging Data Replica
+        // A message carries at most 64 Batches, not openraft's 300, and about 1 MiB of them, or
+        // one larger alone (`LogStore::limited_get_log_entries`): what a lagging Data Replica
         // takes per AppendEntries, in memory and in one commit advance, stays a few Batches'
         // worth (openraft still merges adjacent commit advances into one apply).
         max_payload_entries: 64,
