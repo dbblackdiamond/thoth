@@ -475,14 +475,24 @@ where
                 }
                 return answer::<()>(Err(why));
             }
-            let raft = replica.raft();
+            let raft = replica.raft().clone();
             match message {
-                GroupMessage::Append(rpc) => answer(
-                    (raft.append_entries(rpc).await)
-                        .map(|r| -> StreamAppendResult<Types> { r.map_err(Into::into) }),
-                ),
-                GroupMessage::Vote(rpc) => answer(raft.vote(rpc).await),
-                GroupMessage::PreVote(rpc) => answer(raft.pre_vote(rpc).await),
+                // An append and a vote wait on this Node's disk, whose stop lets go of both.
+                GroupMessage::Append(rpc) => {
+                    drop((groups, replica));
+                    answer(
+                        (raft.append_entries(rpc).await)
+                            .map(|r| -> StreamAppendResult<Types> { r.map_err(Into::into) }),
+                    )
+                }
+                GroupMessage::Vote(rpc) => {
+                    drop((groups, replica));
+                    answer(raft.vote(rpc).await)
+                }
+                GroupMessage::PreVote(rpc) => {
+                    drop((groups, replica));
+                    answer(raft.pre_vote(rpc).await)
+                }
                 GroupMessage::TransferLeader(rpc) => {
                     // Even one its Node answered `TakesRole` to before its stop began: only the
                     // message naming it, so the others still drop their lease for the target.
@@ -513,7 +523,6 @@ where
                 }
                 GroupMessage::SnapshotEnd { transfer, vote } => {
                     let taking = groups.taking(shard, &replica, transfer, 0);
-                    let raft = raft.clone();
                     drop((groups, replica));
                     answer(match taking {
                         Ok(taking) => taking.end(shard, raft, vote).await,
@@ -5513,6 +5522,53 @@ mod tests {
                 ran = others => ran.expect("a blocking thread free").unwrap(),
             }
         });
+    }
+
+    /// thoth-ng-5eyq.126: an append or a vote being answered, which waits on its Node's disk, holds
+    /// neither the Node's groups nor its Replica: over the in-memory transport it runs on its
+    /// sender's runtime, so a Node stopped meanwhile would keep its Engine open past its stop, and
+    /// could not start again on its data. Fails with either held until the answer.
+    #[test]
+    fn a_message_being_answered_holds_none_of_its_node_s_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let (groups, replica) = one_replica(dir.path());
+        drop(replica);
+        let groups = Arc::new(groups);
+        let held = Arc::downgrade(&groups);
+        let found = Weak::clone(&held);
+        let rest: Handler = Arc::new(|_| unreachable!("a group's message"));
+        let handler = handler(move || found.upgrade().ok_or("gone".to_owned()), rest);
+        let call = |message| {
+            handler(cbor(&GroupCall::ShardGroup {
+                shard: shard_of(1),
+                to: 2,
+                message,
+                shard_incarnation: 0,
+            }))
+        };
+        // Another Node's, elected since.
+        let append = AppendEntriesRequest {
+            vote: VoteOf::<Types>::new_committed(1_000, 9),
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        };
+        let stands = || VoteRequest::new(VoteOf::<Types>::new(1_001, 9), None);
+        let messages = [
+            GroupMessage::Append(append),
+            GroupMessage::Vote(stands()),
+            GroupMessage::PreVote(stands()),
+        ];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for message in messages {
+            let mut answer = call(message);
+            let pending = async { futures_util::poll!(&mut answer).is_pending() };
+            assert!(runtime.block_on(pending), "answered at once");
+            assert_eq!(held.strong_count(), 1);
+            let replicas = groups.running_replicas();
+            // The groups' own, and this one.
+            assert_eq!(Arc::strong_count(&replicas[0].1), 2);
+        }
     }
 
     /// thoth-ng-5eyq.26.5: a Shard snapshot its import refuses while its Replica runs is answered
