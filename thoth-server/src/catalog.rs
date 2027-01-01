@@ -3148,8 +3148,8 @@ fn newest(fs: &dyn Fs, dir: &Path, files: &[&String]) -> Result<Option<Catalog>,
 fn config() -> Arc<openraft::Config> {
     let config = openraft::Config {
         // An append or a heartbeat waits for its answer three quarters of it (`raft::ToNode`),
-        // 375 ms: 1.3 times three writes at 93 ms, four times one. Past it the follower is
-        // backed off, though its append lands.
+        // 375 ms, and as long as its bytes take: 1.3 times three writes at 93 ms, four times
+        // one. Past it the follower is backed off, though its append lands.
         heartbeat_interval: 500,
         // A Leader's heartbeat is late by its own writes, a follower's answer by its own: 1 s
         // of stall before an election, 3.6 times three writes at 93 ms.

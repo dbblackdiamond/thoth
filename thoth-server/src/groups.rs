@@ -25,7 +25,7 @@ use crate::config::ServerConfig;
 use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
 use crate::shard_ops::Clauses;
-use crate::transport::{call_paced, Handler, Transport};
+use crate::transport::{call_paced, deadline, Handler, Transport};
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{
     LinearizableReadError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
@@ -37,7 +37,9 @@ use openraft::raft::{
 };
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use openraft::ReadPolicy;
-use openraft::{EmptyNode, LinearizerOption, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
+use openraft::{
+    EmptyNode, EntryPayload, LinearizerOption, OptionalSend, RaftNetworkFactory, RaftNetworkV2,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -763,8 +765,9 @@ impl RaftNetworkFactory<Types> for Network {
 }
 
 /// The messages to the Replica on Node `to`. An answer that does not come back within the
-/// deadline openraft gives (`RPCOption::soft_ttl`), or that is an error, makes the Replica
-/// unreachable to openraft, as for the Catalog's group (`raft::ToNode`).
+/// deadline openraft gives (`RPCOption::soft_ttl`), longer by the entries a message carries
+/// ([`deadline`]), or that is an error, makes the Replica unreachable to openraft, as for the
+/// Catalog's group (`raft::ToNode`).
 struct ToReplica {
     shard: ShardIdentity,
     to: NodeId,
@@ -894,10 +897,15 @@ impl RaftNetworkV2<Types> for ToReplica {
         rpc: AppendEntriesRequest<Types>,
         option: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
+        let frames = rpc.entries.iter().map(|e| match &e.payload {
+            EntryPayload::Normal(proposal) => proposal.frames.len(),
+            _ => 0,
+        });
+        let ttl = deadline(option.soft_ttl(), frames.sum());
         // No conflict hint on the wire, as for the Catalog's group: the Primary Replica finds the
         // matching entry by search.
         let appended: StreamAppendResult<Types> =
-            self.call(GroupMessage::Append(rpc), &option).await?;
+            self.call_within(GroupMessage::Append(rpc), ttl).await?;
         Ok(appended.map_err(Into::into))
     }
 

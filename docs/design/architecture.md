@@ -408,7 +408,8 @@ changed it.
   records it with `ChangeMembers::SetNodes`, a Catalog change, refused for a cluster address
   another Node holds; openraft dials each Node at the address its membership holds), and the
   Catalog as its state machine (section 2.5). A message waits for
-  its answer as long as openraft's deadline (`RPCOption::soft_ttl`), a join 10 seconds; past
+  its answer as long as openraft's deadline (`RPCOption::soft_ttl`) and as its bytes take at
+  4 MiB a second (`transport::deadline`), a join 10 seconds; past
   it the Node is unreachable. Without a cluster key the Node is alone on an in-memory network,
   reached at its id; the Nodes of a test share one through `Coordinator::open_on`, each at its
   id. Its runtime

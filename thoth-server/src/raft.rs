@@ -935,9 +935,10 @@ impl RaftNetworkFactory<Types> for Network {
 }
 
 /// The messages to one Node, `id`, at its cluster address `to`. An answer that does not come
-/// back within the deadline openraft gives (`RPCOption::soft_ttl`), or that is an error, makes
-/// the Node unreachable to openraft, which then backs off: openraft waits on a call for as long
-/// as it runs, so a Node that never answers would otherwise hold its replication for good.
+/// back within the deadline openraft gives (`RPCOption::soft_ttl`), longer by the message's size
+/// ([`transport::deadline`]), or that is an error, makes the Node unreachable to openraft, which
+/// then backs off: openraft waits on a call for as long as it runs, so a Node that never answers
+/// would otherwise hold its replication for good.
 pub struct ToNode {
     transport: Arc<dyn Transport>,
     to: String,
@@ -951,8 +952,9 @@ impl ToNode {
         option: &RPCOption,
     ) -> Result<T, Unreachable<Types>> {
         let unreachable = |e: &dyn Display| Unreachable::from_string(e);
-        let ttl = option.soft_ttl();
-        let answer = transport::call_paced(&*self.transport, &self.to, cbor(message));
+        let message = cbor(message);
+        let ttl = transport::deadline(option.soft_ttl(), message.len());
+        let answer = transport::call_paced(&*self.transport, &self.to, message);
         let answer = tokio::time::timeout(ttl, answer).await;
         let late = |_| unreachable(&format!("no answer from `{}` within {ttl:?}", self.to));
         let answer = answer.map_err(late)?;
@@ -2059,6 +2061,31 @@ mod tests {
             assert!(node.call::<()>(&Message::Down, &option).await.is_err());
             let waited = option.soft_ttl().min(Duration::from_secs(2));
             assert_eq!(asked.elapsed(), waited, "{ms}");
+        }
+    }
+
+    /// thoth-ng-5eyq.128: a Raft message waits for its answer as long as openraft's deadline says and
+    /// as its bytes take at 4 MiB a second: 16 s more for the most a Batch holds, and for one that
+    /// carries next to nothing no longer, so that a Node that answers none holds its replication no
+    /// longer than it did.
+    #[tokio::test(start_paused = true)]
+    async fn a_raft_message_waits_for_its_answer_longer_by_its_size() {
+        let network = transport::InMemoryNetwork::new(0, Default::default());
+        network.serve("mute", Arc::new(|_| Box::pin(std::future::pending())));
+        let node = ToNode {
+            transport: network.transport("here"),
+            to: "mute".into(),
+            id: 2,
+        };
+        let option = RPCOption::new(Duration::from_millis(500));
+        for (mib, longer) in [(0, 0), (1, 250), (64, 16_000)] {
+            let (id, names) = (Uuid::nil(), vec!["x".repeat(mib << 20)]);
+            let change = Change::FieldDictionary { id, names };
+            let message = Message::Change { from: 1, change };
+            let asked = tokio::time::Instant::now();
+            assert!(node.call::<()>(&message, &option).await.is_err());
+            let waited = asked.elapsed().as_millis();
+            assert_eq!(waited, 375 + longer, "{mib} MiB");
         }
     }
 

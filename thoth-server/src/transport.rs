@@ -49,6 +49,24 @@ pub(crate) async fn call_paced(
     answer
 }
 
+/// The slowest the bytes of an openraft message are taken to be sent, synced and answered, a
+/// second ([`deadline`]). Of the sizes that leave the largest Batch (`MAX_BATCH_BYTES`, 64 MiB)
+/// time to commit within a request's 30 s, the lowest power of two: 16 s and the rest. So two Data
+/// Replicas are sent one at once over 100 Mbit/s, and the eleven other Replicas of the largest group
+/// designed for over 1 Gbit/s, with room for other traffic. Over a link slower still, one of more
+/// than a few MiB never commits.
+const SLOWEST: u64 = 4 << 20;
+
+/// How long an openraft message of `bytes` waits for its answer, where one that carries nothing
+/// waits `least`, openraft's `RPCOption::soft_ttl`: and for its bytes to travel at [`SLOWEST`].
+/// Under one deadline whatever the size, an entry too large for it is sent again and again, never
+/// commits, and its Shard takes no write after it (thoth-ng-5eyq.128). openraft ends no message
+/// sooner. Heartbeats are messages of their own, and a stop, a Membership change and a change of
+/// Primary Replica close a stream without waiting for its message. A purge waits for it.
+pub(crate) fn deadline(least: Duration, bytes: usize) -> Duration {
+    least + Duration::from_millis(bytes as u64 * 1_000 / SLOWEST)
+}
+
 /// Why a call has no answer.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CallError {

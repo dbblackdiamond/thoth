@@ -100,6 +100,8 @@ pub struct Relay {
     /// Set, it relays nothing more, either way, and holds its connections open, taking others, as
     /// a host gone without closing them whose listener's queue has room.
     pub frozen: Arc<AtomicBool>,
+    /// The bytes a second each connection carries each way, at most; 0 for no limit.
+    pub rate: Arc<AtomicUsize>,
     /// The searches' rounds sent to it.
     pub searches: Arc<AtomicUsize>,
 }
@@ -110,13 +112,15 @@ pub fn relay(rt: &Runtime, to: String) -> Relay {
     let relay = Relay {
         at: listener.local_addr().unwrap().to_string(),
         frozen: Arc::default(),
+        rate: Arc::default(),
         searches: Arc::default(),
     };
     let (frozen, searches) = (Arc::clone(&relay.frozen), Arc::clone(&relay.searches));
+    let rate = Arc::clone(&relay.rate);
     rt.spawn(async move {
         while let Ok((inbound, _)) = listener.accept().await {
             let (to, searches) = (to.clone(), Arc::clone(&searches));
-            let frozen = Arc::clone(&frozen);
+            let (frozen, rate) = (Arc::clone(&frozen), Arc::clone(&rate));
             tokio::spawn(async move {
                 let Ok(outbound) = TcpStream::connect(&to).await else {
                     return;
@@ -125,8 +129,8 @@ pub fn relay(rt: &Runtime, to: String) -> Relay {
                 let (from_in, to_in) = inbound.into_split();
                 let (from_out, to_out) = outbound.into_split();
                 tokio::join!(
-                    one_way(from_in, to_out, &frozen, &searches),
-                    one_way(from_out, to_in, &frozen, &answers)
+                    one_way(from_in, to_out, (&frozen, &rate), &searches),
+                    one_way(from_out, to_in, (&frozen, &rate), &answers)
                 );
             });
         }
@@ -134,16 +138,22 @@ pub fn relay(rt: &Runtime, to: String) -> Relay {
     relay
 }
 
-/// What `from` sends, written to `to` unless `frozen`; the searches' rounds in it counted, each a
-/// shard op whose CBOR names it `Search`.
+/// What `from` sends, written to `to` unless `frozen`, at `rate` bytes a second; the searches'
+/// rounds in it counted, each a shard op whose CBOR names it `Search`.
 async fn one_way(
     mut from: OwnedReadHalf,
     mut to: OwnedWriteHalf,
-    frozen: &AtomicBool,
+    (frozen, rate): (&AtomicBool, &AtomicUsize),
     searches: &AtomicUsize,
 ) {
     let mut bytes = vec![0; 1 << 16];
+    let mut free = tokio::time::Instant::now();
     while let Ok(n @ 1..) = from.read(&mut bytes).await {
+        if let rate @ 1.. = rate.load(Ordering::SeqCst) {
+            let takes = Duration::from_secs_f64(n as f64 / rate as f64);
+            free = free.max(tokio::time::Instant::now()) + takes;
+            tokio::time::sleep_until(free).await;
+        }
         let rounds = bytes[..n].windows(7).filter(|w| w == b"\x66Search");
         searches.fetch_add(rounds.count(), Ordering::SeqCst);
         if !frozen.load(Ordering::SeqCst) && to.write_all(&bytes[..n]).await.is_err() {
