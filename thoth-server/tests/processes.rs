@@ -670,7 +670,7 @@ fn offering_process() {
         network.serve("", files);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         println!("offering at {}", listener.local_addr().unwrap());
-        axum::serve(listener, network.router()).await.unwrap();
+        network.listen(listener).await.unwrap();
     });
 }
 

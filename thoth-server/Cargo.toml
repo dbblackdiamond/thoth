@@ -33,7 +33,8 @@ openraft.workspace = true
 futures-util.workspace = true
 # The cluster listener's client: HTTP/2 without TLS, one pooled connection per Node.
 hyper = { workspace = true, features = ["client", "http2"] }
-hyper-util = { workspace = true, features = ["client-legacy", "http2", "tokio"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http2", "server-auto", "tokio"] }
+tower.workspace = true
 http-body-util.workspace = true
 
 [dev-dependencies]
@@ -42,7 +43,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # To check that a drop left none of its keyspaces in the Engine's Database.
 fjall.workspace = true
-tower.workspace = true
 proptest.workspace = true
 # The CPU time of the process, which the idle cost of Replication groups is measured in.
 libc.workspace = true

@@ -212,7 +212,7 @@ impl Server {
                 let listener = listener.tap_io(|tcp| {
                     let _ = tcp.set_nodelay(true);
                 });
-                let served = axum::serve(listener, network.router()).into_future();
+                let served = Arc::clone(&network).listen(listener);
                 let cluster = Cluster {
                     network,
                     key: Some(blake3::hash(key.as_bytes())),

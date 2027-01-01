@@ -1,6 +1,6 @@
 //! Nodes over the real network, HTTP/2 on loopback, and what comes between them.
 use std::collections::HashMap;
-use std::future::{Future, IntoFuture};
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -81,7 +81,7 @@ pub fn counted_node(
         let http2 = Http2::new(KEY).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        tokio::spawn(axum::serve(listener, http2.router()).into_future());
+        tokio::spawn(Arc::clone(&http2).listen(listener));
         (http2, address)
     });
     let cluster = Cluster {

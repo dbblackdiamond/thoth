@@ -26,9 +26,11 @@ use axum::routing::post;
 use axum::Router;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::service::service_fn;
 use hyper_util::client::legacy::connect::{Connect, HttpConnector};
 use hyper_util::client::legacy::{self, pool, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Display;
@@ -41,6 +43,7 @@ use thoth_format::limits::MAX_BATCH_BYTES;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tower::ServiceExt;
 
 /// The largest request the listener reads: a shard op's append carries up to a batch's bytes.
 pub const MAX_MESSAGE_BYTES: usize = 2 * MAX_BATCH_BYTES;
@@ -52,6 +55,15 @@ pub const MAX_MESSAGE_BYTES: usize = 2 * MAX_BATCH_BYTES;
 /// test's own connections, which may take as long.
 #[doc(hidden)]
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many calls from another Node a connection carries at once. Its calls share one, Raft's
+/// among them, and some wait here: a write for the Ingest throttle or its group's commit, a get
+/// for a majority. At hyper's own limit, 200, as many waiting hold up every call behind them, a
+/// heartbeat too, past an election timeout if they wait as long (thoth-ng-5eyq.129). The bytes of the
+/// writes among them are bounded by what the Node that sends them may hold of its clients'
+/// (`server.request_bytes`), as they were; a call's own state, some 10 KiB at the two ends, by this
+/// alone: 0.7 GB at most a connection.
+const MAX_CALLS: u32 = 1 << 16;
 
 /// A connection to another Node that has read nothing for this long, idle or not, is pinged.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -128,6 +140,29 @@ impl<C: Connect + Clone + Send + Sync + 'static> Http2<C> {
         Router::new()
             .route("/", post(call::<C>))
             .with_state(Arc::clone(self))
+    }
+
+    /// Serves the calls that come to `listener`, for ever. As [`axum::serve`] does, but for the
+    /// calls a connection carries at once ([`MAX_CALLS`]), which it has no setting for.
+    pub async fn listen<L>(self: Arc<Self>, mut listener: L) -> std::io::Result<()>
+    where
+        L: axum::serve::Listener,
+    {
+        let router = self.router();
+        loop {
+            let (io, _) = listener.accept().await;
+            let router = router.clone();
+            tokio::spawn(async move {
+                let answer = move |request: axum::http::Request<Incoming>| {
+                    router.clone().oneshot(request.map(axum::body::Body::new))
+                };
+                let mut builder = auto::Builder::new(TokioExecutor::new());
+                builder.http2().max_concurrent_streams(MAX_CALLS);
+                let served = builder.serve_connection(TokioIo::new(io), service_fn(answer));
+                // A connection closed or broken: its calls are unanswered at the other end.
+                let _ = served.await;
+            });
+        }
     }
 
     fn handler(&self) -> Option<Handler> {
@@ -459,7 +494,6 @@ mod tests {
     use axum::serve::ListenerExt;
     use futures_util::future::join_all;
     use hyper_util::client::legacy::connect::{Connected, Connection};
-    use std::future::IntoFuture;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
     use thoth_engine::fs::{Fs, RealFs};
@@ -851,8 +885,50 @@ mod tests {
         let listener = listener.tap_io(move |_| {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-        tokio::spawn(axum::serve(listener, network.router()).into_future());
+        tokio::spawn(network.listen(listener));
         (address, accepted)
+    }
+
+    /// thoth-ng-5eyq.129: calls that wait on the Node they reach, as writes do for its Ingest
+    /// throttle, hold up no other on the connection they share, a heartbeat of a Replication group
+    /// among them, however many they are. Fails with hyper's own limit, 200 calls at once: the
+    /// next waits until one of those is answered.
+    #[tokio::test]
+    async fn three_hundred_calls_waiting_on_a_node_hold_up_no_other_to_it() {
+        let network = Http2::new("the-key").unwrap();
+        let (waiting, done) = (Arc::new(AtomicUsize::new(0)), watch::Sender::new(false));
+        let (counted, until) = (Arc::clone(&waiting), done.subscribe());
+        let handler: Handler = Arc::new(move |request: Vec<u8>| {
+            let (counted, mut until) = (Arc::clone(&counted), until.clone());
+            Box::pin(async move {
+                if request == [0] {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    until.wait_for(|done| *done).await.unwrap();
+                }
+                request
+            })
+        });
+        network.serve("", handler);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap().to_string();
+        tokio::spawn(network.listen(listener));
+        let transport = Http2::new("the-key").unwrap().transport("");
+        let held: Vec<_> = (0..300)
+            .map(|_| tokio::spawn(transport.call(&to, vec![0])))
+            .collect();
+        let all = async {
+            while waiting.load(Ordering::SeqCst) < held.len() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            transport.call(&to, vec![1]).await
+        };
+        let other = tokio::time::timeout(Duration::from_secs(10), all).await;
+        let waited = waiting.load(Ordering::SeqCst);
+        assert_eq!(other, Ok(Ok(vec![1])), "{waited} waiting");
+        done.send_replace(true);
+        for call in held {
+            assert_eq!(call.await.unwrap(), Ok(vec![0]));
+        }
     }
 
     #[tokio::test]

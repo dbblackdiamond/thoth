@@ -17,7 +17,7 @@
 use super::*;
 use axum::http::Uri;
 use hyper_util::rt::TokioIo;
-use std::future::{pending, Future, IntoFuture};
+use std::future::{pending, Future};
 use std::io;
 use std::os::unix::net::UnixStream as Socket;
 use std::pin::Pin;
@@ -147,7 +147,7 @@ impl Wire {
             let _on = runtime.enter();
             Http2::over(CLUSTER_KEY, connector).unwrap()
         };
-        runtime.spawn(axum::serve(Takes(takes), http2.router()).into_future());
+        runtime.spawn(Arc::clone(&http2).listen(Takes(takes)));
         let side = Side {
             wire: Arc::clone(self),
             http2,
