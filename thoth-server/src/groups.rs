@@ -1245,6 +1245,23 @@ fn seed() -> u64 {
     std::hash::RandomState::new().hash_one(0u8)
 }
 
+/// What a Replica that had a Replication WAL as its Node started has still to do before its group
+/// can do without another Data Replica ([`Groups::returning`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Returning {
+    /// To read it back.
+    Reading,
+    /// To catch up with its group, since it ran.
+    Behind(Instant),
+    /// Nothing, or nothing its Node waits for.
+    Done,
+}
+
+/// How long after the last of its Replicas read back its Replication WAL a Node waits at most for
+/// them to catch up before it is ready: a group whose majority is lost, or that writes faster than
+/// a Replica catches up, would else keep it from its clients for good.
+const CATCH_UP_WITHIN: Duration = Duration::from_secs(300);
+
 /// The Replication WALs a Node's starts open at once. An open reads the last segment whole, and each
 /// without an index (`LogStore::write_indexes`), up to [`SEGMENT_BYTES`], so these take 256 MiB at
 /// most, and the entry each decodes, beside what the logs then hold in memory, where a Node that
@@ -1320,9 +1337,9 @@ pub struct Groups {
     /// Told once a stop took its Replica out of `members`: a start waiting its turn looks whether
     /// it is its own.
     overtaken: Arc<tokio::sync::Notify>,
-    /// Whether the Replica of each Shard started here since this Node's start has its Replication
-    /// WAL still to read back ([`Self::opening`]).
-    unread: Arc<Mutex<HashMap<ShardIdentity, bool>>>,
+    /// What the Replica of each Shard started here since this Node's start has still to do
+    /// ([`Self::returning`]).
+    returning: Arc<Mutex<HashMap<ShardIdentity, Returning>>>,
     /// The Shard snapshot in transfer to each Replica here, one per Shard: a transfer's turn
     /// replaces the one before it.
     incoming: Mutex<HashMap<ShardIdentity, Incoming>>,
@@ -1489,13 +1506,14 @@ fn labels(identity: ShardIdentity) -> [(&'static str, String); 2] {
     [("collection", collection), ("shard", identity.label())]
 }
 
-/// How long a probe waits for its Read barrier on `replica`, its Primary Replica: a get's wait,
-/// [`GET_WITHIN`], or two heartbeat intervals if longer, as the probe rides the next heartbeat
-/// (`server.replication_heartbeat`, [`Groups::beating`]).
+/// How long a probe waits for its Read barrier on `replica`, its Primary Replica, and a
+/// Confirmation counts as new: a get's wait, [`GET_WITHIN`], or two heartbeat intervals if longer,
+/// as the probe rides the Primary Replica's next heartbeat (`server.replication_heartbeat`,
+/// [`Groups::beating`]). Of the longer interval while a change of it rolls out, which the election
+/// timeouts are reckoned from ([`Timing`]), as the Primary Replica's Node may still run it.
 fn probe_within(replica: &Replica) -> Duration {
-    GET_WITHIN.max(Duration::from_millis(
-        2 * replica.raft().config().heartbeat_interval,
-    ))
+    let interval = replica.raft().config().election_timeout_min / 3;
+    GET_WITHIN.max(Duration::from_millis(2 * interval))
 }
 
 /// Asks Shard `network.shard`'s Primary Replica for a Confirmation for `replica`, this Node's
@@ -1519,11 +1537,15 @@ fn probe_within(replica: &Replica) -> Duration {
 /// before them (`hints-cost.sh`, the same section): no CPU or context switches the runs tell
 /// apart from the host's drift, and the loopback 476 KB/s more (2,117.2 against 1,640.9, 29 %),
 /// about 320 bytes for each probe and its answer.
+///
+/// And it tells in `returning` once the Replica has caught up with its group, or halted
+/// ([`Groups::returning`]).
 async fn probe(
     replica: Weak<Replica>,
     network: Network,
     rule: FreshnessRule,
     (node, hints): (Uuid, Arc<Hints>),
+    returning: Arc<Mutex<HashMap<ShardIdentity, Returning>>>,
 ) {
     let gauges = Gauges::of(network.shard);
     let Gauges {
@@ -1537,6 +1559,11 @@ async fn probe(
     let first = rule.interval.mul_f64((seed() % 1_000) as f64 / 1_000.0);
     let mut every = tokio::time::interval_at(tokio::time::Instant::now() + first, rule.interval);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let done = || {
+        if let Some(r @ Returning::Behind(_)) = lock(&returning).get_mut(&network.shard) {
+            *r = Returning::Done;
+        }
+    };
     loop {
         every.tick().await;
         // Held only across its own Read barrier: a Replica stopped lets go of its Shard.
@@ -1546,6 +1573,10 @@ async fn probe(
             };
             let m = replica.raft().metrics().borrow_watched().clone();
             if m.running_state.is_err() {
+                // Not one stopped to be reopened.
+                if replica.halted().is_some() {
+                    done();
+                }
                 return;
             }
             let shard = replica.shard();
@@ -1620,7 +1651,12 @@ async fn probe(
             continue;
         };
         let applied = shard.applied();
-        replica.freshness().map(applied, shard.generation());
+        let (freshness, generation) = (replica.freshness(), shard.generation());
+        freshness.map(applied, generation);
+        // Whatever its view covers: its group needs what it applied.
+        if (freshness.check(applied, generation, u64::MAX, waits)).is_ok() {
+            done();
+        }
         let committed =
             (replica.raft().metrics().borrow_watched().local_committed).map_or(0, |c| c.index);
         let (applied_index, applied_seq) = applied
@@ -2002,7 +2038,7 @@ impl Groups {
             gates: Mutex::default(),
             opening: Arc::new(tokio::sync::Semaphore::new(OPENING)),
             overtaken: Arc::default(),
-            unread: Arc::default(),
+            returning: Arc::default(),
             incoming: Mutex::default(),
             waiting: Mutex::default(),
             taken_at_once: TAKEN_AT_ONCE,
@@ -2155,15 +2191,42 @@ impl Groups {
         self.timing().is_none() && lock(&self.members).values().any(starting)
     }
 
-    /// The Shards whose Replica here has yet to run since this Node's start and had a Replication
-    /// WAL to read back: until it has read it whole, about 1 s a GB from a fast disk, it
-    /// acknowledges nothing and does not vote (thoth-ng-5eyq.130). One new here has none to read,
-    /// and one that ran and is reopened, as when promoted in place, is left out: neither makes a
-    /// Node that was ready unready.
-    pub(crate) fn opening(&self) -> HashSet<ShardIdentity> {
-        let unread = lock(&self.unread);
-        let opening = unread.iter().filter(|(_, unread)| **unread);
-        opening.map(|(identity, _)| *identity).collect()
+    /// The Shards whose Replica here had a Replication WAL as this Node started and its group
+    /// cannot yet count on, so that another Data Replica stopped now would hold up its writes:
+    ///
+    /// - those with it still to read back: until a Replica has, whole, about 1 s a GB from a fast
+    ///   disk, it acknowledges nothing and does not vote (thoth-ng-5eyq.130);
+    /// - then those of Data Replicas behind their group, which a majority without the other waits
+    ///   for (thoth-ng-5eyq.134): until one applied through a Confirmation asked for no longer ago
+    ///   than a probe may take ([`probe_within`]), and for [`CATCH_UP_WITHIN`] at most, warned of
+    ///   once. Not one its Primary Replica has a Shard snapshot for, as a Node is ready while a
+    ///   Replica of its is rebuilt, nor one that halted, as it is then too.
+    ///
+    /// One new here is in neither, nor one that ran and is reopened, as when promoted in place:
+    /// neither makes a Node that was ready unready.
+    pub(crate) fn returning(&self) -> (HashSet<ShardIdentity>, HashSet<ShardIdentity>) {
+        let mut returning = lock(&self.returning);
+        let reading = |r: &Returning| *r == Returning::Reading;
+        let since = |r: &Returning| match r {
+            Returning::Behind(since) => Some(*since),
+            _ => None,
+        };
+        let last = returning.values().filter_map(since).max();
+        let late = last.is_some_and(|last| last.elapsed() >= CATCH_UP_WITHIN);
+        if late && !returning.values().any(reading) {
+            let mut behind = Vec::new();
+            for (identity, r) in returning.iter_mut().filter(|(_, r)| since(r).is_some()) {
+                behind.push(identity.label());
+                *r = Returning::Done;
+            }
+            let (count, shards) = (behind.len(), behind[..behind.len().min(10)].join(", "));
+            tracing::warn!(count, shards, within = ?CATCH_UP_WITHIN, "this Node's Replicas of these Shards, the first 10 named, have not caught up with their groups: it is ready without them, and a Node stopped next may hold up their writes");
+        }
+        let of = |is: &dyn Fn(&Returning) -> bool| {
+            let those = returning.iter().filter(|(_, r)| is(r));
+            those.map(|(identity, _)| *identity).collect()
+        };
+        (of(&reading), of(&|r| since(r).is_some()))
     }
 
     /// This Node's id, its Replicas' id in their groups.
@@ -2269,7 +2332,11 @@ impl Groups {
         // Its directory is there for a new Replica too, made before its Shard opened, and empty.
         let held = std::fs::read_dir(&wal).is_ok_and(|mut files| files.next().is_some());
         // Of the first start here alone: one that overtakes it has as much to read.
-        lock(&self.unread).entry(identity).or_insert(held);
+        let first = match held {
+            true => Returning::Reading,
+            false => Returning::Done,
+        };
+        lock(&self.returning).entry(identity).or_insert(first);
         {
             let mut members = lock(&self.members);
             if matches!(
@@ -2291,7 +2358,7 @@ impl Groups {
                 lock(&self.members).insert(identity, Member::Failed);
                 // Listed first, so its Node is at no moment ready between the two.
                 not_open(&self.not_open, &self.catalog, identity, (why, false));
-                lock(&self.unread).insert(identity, false);
+                lock(&self.returning).insert(identity, Returning::Done);
                 return;
             }
         };
@@ -2318,7 +2385,7 @@ impl Groups {
         let (rule, node, hints) = (self.freshness.clone(), self.node, Arc::clone(&self.hints));
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let (opening, stops) = (Arc::clone(&self.opening), Arc::clone(&self.overtaken));
-        let unread = Arc::clone(&self.unread);
+        let returning = Arc::clone(&self.returning);
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
         let (kept, decision, timed) = (
             self.catalog.clone(),
@@ -2413,7 +2480,8 @@ impl Groups {
                             let replica = Arc::new(replica);
                             let weak = Arc::downgrade(&replica);
                             prober.shard_incarnation = replica.shard_incarnation();
-                            tokio::spawn(probe(weak, prober, rule, (node, hints)));
+                            let behind = Arc::clone(&returning);
+                            tokio::spawn(probe(weak, prober, rule, (node, hints), behind));
                             let raft = replica.raft().clone();
                             let held = Arc::downgrade(&replica);
                             tokio::spawn(keep_membership(raft, held, identity, kept));
@@ -2441,9 +2509,17 @@ impl Groups {
                             Member::Failed
                         }
                     };
+                    // It runs, or is listed as not open or rebuilt. A majority needs no Search-only
+                    // Replica.
+                    let counts = matches!(member, Member::Running(_)) && id == node.as_u128();
+                    if let Some(r) = lock(&returning).get_mut(&identity) {
+                        *r = match (counts, *r) {
+                            (true, Returning::Reading) => Returning::Behind(Instant::now()),
+                            (true, as_it_was) => as_it_was,
+                            (false, _) => Returning::Done,
+                        };
+                    }
                     members.insert(identity, member);
-                    // It runs, or is listed as not open or rebuilt.
-                    lock(&unread).insert(identity, false);
                     None
                 }
             };
@@ -2589,6 +2665,7 @@ impl Groups {
             Some(Member::Running(running)) if Arc::ptr_eq(running, replica) => {}
             _ => return Err("the receiving Replica stopped".to_owned()),
         }
+        lock(&self.returning).insert(shard, Returning::Done);
         let mut blocked = false;
         if let Some(before) = incoming.get_mut(&shard) {
             if before.transfer == transfer && before.under_way(now) {
@@ -3137,7 +3214,17 @@ impl Groups {
         lock(&self.incoming).retain(|_, i| !i.idle(Instant::now()));
         let held = |identity: &ShardIdentity| crate::coordinator::locate(catalog, *identity);
         lock(&self.routes).retain(|identity, _| held(identity).is_some());
-        lock(&self.unread).retain(|identity, _| held(identity).is_some());
+        lock(&self.returning).retain(|identity, r| match held(identity) {
+            Some((c, at)) => {
+                // Placed elsewhere since, its Replica stopped as it was read back: kept, so one
+                // placed here again makes no Node that was ready unready.
+                if !c.shards[at].placement.contains(&self.node) {
+                    *r = Returning::Done;
+                }
+                true
+            }
+            None => false,
+        });
         lock(&self.hints.0).retain(|identity, of| match held(identity) {
             Some((c, at)) => {
                 let replicas = c.shards[at].replicas();
@@ -5376,11 +5463,11 @@ mod tests {
     fn a_replica_is_named_from_its_node_s_start_until_it_first_read_its_log_back() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_in(dir.path());
-        let named = |groups: &Groups| groups.opening() == HashSet::from([shard_of(1)]);
+        let named = |groups: &Groups| groups.returning().0 == HashSet::from([shard_of(1)]);
         {
             let (fs, groups) = HeldOpens::groups();
             let _host = start_one(&groups, &engine, dir.path(), 1);
-            assert!(groups.opening().is_empty(), "new");
+            assert!(groups.returning().0.is_empty(), "new");
             fs.held.store(false, Ordering::SeqCst);
             until("it runs", || groups.running_replicas().len() == 1);
             groups.stop(shard_of(1));
@@ -5405,14 +5492,62 @@ mod tests {
         assert!(named(&groups));
         fs.held.store(false, Ordering::SeqCst);
         until("it runs", || groups.running_replicas().len() == 1);
-        until("named no more", || groups.opening().is_empty());
+        until("named no more", || groups.returning().0.is_empty());
         groups.stop(shard_of(1));
         drop(again);
         fs.held.store(true, Ordering::SeqCst);
         let _host = start_one(&groups, &engine, dir.path(), 1);
-        assert!(groups.opening().is_empty(), "it ran before");
+        assert!(groups.returning().0.is_empty(), "it ran before");
         fs.held.store(false, Ordering::SeqCst);
         until("it runs", || groups.running_replicas().len() == 1);
+    }
+
+    /// thoth-ng-5eyq.134: a Node waits for its Replicas to catch up with their groups for
+    /// [`CATCH_UP_WITHIN`] after the last of them read back its Replication WAL, then for none, and
+    /// says once which. Fails with no bound, or one counted from each.
+    #[test]
+    fn replicas_that_do_not_catch_up_are_waited_for_five_minutes_and_warned_of_once() {
+        let groups = groups_of(Uuid::from_u128(2));
+        let set = |s, r| {
+            lock(&groups.returning).insert(shard_of(s), r);
+        };
+        let ago = |by: Duration| Returning::Behind(Instant::now() - by);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let file = Arc::new(std::fs::File::create(&log).unwrap());
+        let logs = crate::json_logs(file, crate::log_filter(None).unwrap());
+        let _logs = tracing::subscriber::set_default(logs);
+        set(1, ago(CATCH_UP_WITHIN * 2));
+        set(2, Returning::Reading);
+        let (one, two) = (shard_of(1), shard_of(2));
+        assert_eq!(groups.returning(), ([two].into(), [one].into()));
+        set(2, ago(CATCH_UP_WITHIN - Duration::from_secs(30)));
+        assert_eq!(groups.returning(), ([].into(), [one, two].into()));
+        set(2, ago(CATCH_UP_WITHIN));
+        for _ in 0..2 {
+            assert_eq!(groups.returning(), ([].into(), [].into()));
+        }
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(log.matches("\"WARN\"").count(), 1, "{log}");
+        assert!(log.contains(&one.label()) && log.contains(&two.label()));
+        // Placed elsewhere as it was read back, one is waited for no more, by the bound either.
+        set(1, ago(CATCH_UP_WITHIN));
+        set(2, Returning::Reading);
+        let placed = |shard_id, on| {
+            let mut s = shard(on, &BTreeMap::new(), None);
+            s.shard_id = shard_id;
+            s
+        };
+        let mut c = collection(Vec::new());
+        c.shards = vec![placed(1, [1, 2, 3]), placed(2, [1, 3, 4])];
+        let catalog = Catalog {
+            collections: vec![c],
+            ..Default::default()
+        };
+        assert_eq!(groups.returning(), ([two].into(), [one].into()));
+        groups.prune(&catalog);
+        assert_eq!(groups.returning(), ([].into(), [].into()));
+        assert_eq!(lock(&groups.returning).len(), 2);
     }
 
     /// thoth-ng-5eyq.26.4: starts that wait for their Shards' gates, each held by a stop that does

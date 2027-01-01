@@ -3108,10 +3108,18 @@ fn a_data_replica_halted_by_a_panic_applying_an_entry_applies_it_once_its_node_r
         assert_eq!(status, StatusCode::NOT_FOUND, "{got}");
     });
     serving_and_ready(&nodes, 2);
-    let down = nodes.remove(k);
-    network.stop(&down.id().to_string());
-    stop(down);
-    let back = up(Arc::new(RealFs), &configs[k], &network);
+    let restart = |down: Node, fs| {
+        network.stop(&down.id().to_string());
+        stop(down);
+        up(fs, &configs[k], &network)
+    };
+    // Halted again, it does not keep its Node from being ready (thoth-ng-5eyq.134).
+    let still = Arc::new(Held(Arc::clone(&disks[k])));
+    let back = restart(nodes.remove(k), still);
+    until(Duration::from_secs(60), "halted again, not ready", || {
+        replica_on(&back, identity).halted().is_some() && readyz(&back).0 == StatusCode::OK
+    });
+    let back = restart(back, Arc::new(RealFs));
     let replica = replica_on(&back, identity);
     until(
         Duration::from_secs(60),
@@ -3611,6 +3619,10 @@ fn a_node_back_with_six_shards_behind_is_sent_four_shard_snapshots_at_once_and_o
         under_way.lock().unwrap().0.len() >= 4 && asked.lock().unwrap().len() == SHARDS as usize
     });
     assert_eq!(under_way.lock().unwrap().0.len(), 4, "at once");
+    // None of them waited for: a Node is ready while its Replicas are sent Shard snapshots.
+    until(Duration::from_secs(10), "not ready", || {
+        readyz(&nodes[2]).0 == StatusCode::OK
+    });
     let primary = |s: &ShardIdentity| led(&nodes, *s);
     let at: Vec<u64> = (shards.iter())
         .map(|s| metrics(&nodes[primary(s)], *s).0)
@@ -3650,20 +3662,30 @@ fn a_node_back_with_six_shards_behind_is_sent_four_shard_snapshots_at_once_and_o
     });
 }
 
+/// Field `key` of map `of`.
+fn field(of: &ciborium::Value, key: &str) -> Option<ciborium::Value> {
+    let fields = of.as_map()?;
+    let (_, value) = fields.iter().find(|(k, _)| k.as_text() == Some(key))?;
+    Some(value.clone())
+}
+
 /// The Shard that `request` transfers a Shard snapshot to, if it does: an ask for its turn, a chunk
 /// or its end.
 fn transfer_to(request: &[u8]) -> Option<u64> {
-    use ciborium::Value;
-    let field = |of: &Value, key: &str| {
-        let fields = of.as_map()?;
-        let (_, value) = fields.iter().find(|(k, _)| k.as_text() == Some(key))?;
-        Some(value.clone())
-    };
-    let call: Value = ciborium::from_reader(request).ok()?;
-    let call = field(&call, "ShardGroup")?;
+    let call = field(&ciborium::from_reader(request).ok()?, "ShardGroup")?;
     let message = field(&call, "message")?;
     field(&message.as_map()?.first()?.1, "transfer")?;
     u64::try_from(field(&field(&call, "shard")?, "shard_id")?.as_integer()?).ok()
+}
+
+/// Whether `request` appends entries to a Shard's Replication WAL, not a heartbeat alone.
+fn appends_entries(request: &[u8]) -> bool {
+    let entries = || {
+        let call = field(&ciborium::from_reader(request).ok()?, "ShardGroup")?;
+        let append = field(&field(&call, "message")?, "Append")?;
+        Some(field(&append, "entries")?.as_array()?.len())
+    };
+    entries().is_some_and(|n| n > 0)
 }
 
 /// A Node's Replication WALs are kept within one budget of bytes, of few entries, each of some
@@ -5802,12 +5824,12 @@ fn a_node_restarted_is_not_ready_until_its_replicas_read_back_their_replication_
         let running = back.coordinator.groups().running_replicas();
         running.iter().any(|(s, _)| *s == c.identity(at))
     };
-    until(Duration::from_secs(60), "Shard 2 not running", || {
-        runs(&c, 1)
-    });
     let says = json!([
         "1 Replication WALs to read back, that of Shard 1 of Collection `replicated` first"
     ]);
+    until(Duration::from_secs(60), "Shard 2 not caught up", || {
+        runs(&c, 1) && readyz(back).1["waiting"] == says
+    });
     let held_back = || {
         let (status, ready) = readyz(back);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
@@ -5825,6 +5847,79 @@ fn a_node_restarted_is_not_ready_until_its_replicas_read_back_their_replication_
         readyz(back).0 == StatusCode::OK
     });
     assert!(runs(&c, 0));
+    for node in nodes {
+        stop(node);
+    }
+}
+
+/// thoth-ng-5eyq.134: a Node restarted is not ready while a Data Replica of its lacks what its group
+/// committed meanwhile, and says so: with another stopped then, a write would wait until it has it.
+/// It hears from its Primary Replica and holds a Confirmation all along. Fails with the Node ready
+/// once its Replicas run, or once they heard from their Primary Replicas.
+#[test]
+fn a_node_restarted_is_not_ready_until_its_data_replicas_caught_up_with_their_groups() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let mut nodes = cluster(&network, &dirs, deadline);
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let identity = c.identity(0);
+    written(&nodes[0], 0);
+    holds_wals(dirs[2].path(), c.id, 1);
+    let back = nodes.remove(2);
+    let id = back.id().to_string();
+    planned_stop(&network, back);
+    for i in 1..20 {
+        written(&nodes[i as usize % 2], i);
+    }
+    let last = |node: &Node| {
+        let m = replica_on(node, identity).raft().metrics();
+        let m = m.borrow_watched().clone();
+        m.last_applied.map_or(0, |l| l.index)
+    };
+    let committed = last(&nodes[led(&nodes, identity)]);
+    for node in &nodes {
+        network.partition(&id, &node.id().to_string());
+    }
+    let config = node_config(dirs[2].path(), deadline);
+    nodes.push(up(Arc::new(RealFs), &config, &network));
+    // No entry reaches it, but heartbeats and the answers to its probes do.
+    let held = Arc::new(AtomicBool::new(true));
+    let holds = Arc::clone(&held);
+    wrap(&network, nodes[2].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let (handler, holds) = (Arc::clone(&handler), Arc::clone(&holds));
+            Box::pin(async move {
+                while appends_entries(&request) && holds.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                handler(request).await
+            })
+        })
+    });
+    network.heal();
+    let says = json!([
+        "1 Replicas to catch up with their groups, that of Shard 1 of Collection `replicated` first"
+    ]);
+    let node = &nodes[2];
+    let confirmed = || replica_on(node, identity).freshness().age().is_some();
+    until(Duration::from_secs(60), "no Confirmation", || {
+        readyz(node).1["waiting"] == says && confirmed()
+    });
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(5) {
+        let (status, ready) = readyz(node);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+        assert_eq!((&ready["waiting"], &ready["not_open"]), (&says, &json!([])));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(last(node) < committed);
+    held.store(false, Ordering::SeqCst);
+    until(Duration::from_secs(60), "not ready", || {
+        readyz(node).0 == StatusCode::OK
+    });
+    assert!(last(node) >= committed);
     for node in nodes {
         stop(node);
     }
@@ -7036,6 +7131,40 @@ fn beating(dirs: &[tempfile::TempDir], heartbeats: [u64; 3]) -> Vec<Config> {
             config
         })
         .collect()
+}
+
+/// thoth-ng-5eyq.134: a Node restarted whose Primary Replica's heartbeat is longer than the probes'
+/// interval is ready soon after, its Shard idle, as each Confirmation is up to one heartbeat old as
+/// it comes: where both run 5 s, and where the Node alone runs 1 s, a change of it rolling out.
+/// Fails with one of 2 s or less asked for, or of two of its own heartbeats: it is ready after 5
+/// minutes.
+#[test]
+fn a_node_restarted_under_a_slow_heartbeat_is_ready_once_its_idle_replica_is_confirmed() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs = beating(&dirs, [5_000; 3]);
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let identity = c.identity(0);
+    written(&nodes[0], 0);
+    holds_wals(dirs[2].path(), c.id, 1);
+    for own in [5_000, 1_000] {
+        let body = json!({ "replication_heartbeat_ms": own }).to_string();
+        until(Duration::from_secs(60), "the heartbeat not set", || {
+            set_heartbeat(&nodes[0], Some(MANAGEMENT_KEY), &body).0 == StatusCode::OK
+        });
+        planned_stop(&network, nodes.remove(2));
+        nodes.push(up(Arc::new(RealFs), &configs[2], &network));
+        until(Duration::from_secs(90), "not ready", || {
+            readyz(&nodes[2]).0 == StatusCode::OK
+        });
+        let timing = running_timing(&nodes[2], identity);
+        assert_eq!((timing.heartbeat_ms, timing.election_ms), (own, 5_000));
+    }
+    for node in nodes {
+        stop(node);
+    }
 }
 
 #[test]

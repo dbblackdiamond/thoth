@@ -46,7 +46,7 @@ The image is built by the multi-stage `Dockerfile` at the repo root:
   LAN exposes operational numbers and nothing that changes data.
 - **Health check:** `GET /readyz` on 8081 every 10 s, after a 60 s start period. The Server
   answers 503 until its Coordinator is open and its Replicas have read back their Replication
-  WALs, then 200. On a slow disk that may take longer than the start period: the container is
+  WALs and caught up with their groups, 5 minutes at most for that, then 200. On a slow disk that may take longer than the start period: the container is
   listed `unhealthy` until then, which stops nothing by itself.
 - **Stopping:** the Server is PID 1 and handles SIGTERM itself. It stops taking requests, lets
   the requests in flight finish, and exits 0. `docker stop` sends SIGTERM and waits 10 s by

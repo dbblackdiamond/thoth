@@ -96,7 +96,8 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   starts the thread that reconciles after each change the Node applies (`Coordinator::follow`).
   Only then does the API router serve.
   `/livez` passes from the first moment, `/readyz` only once the Coordinator is open, every
-  Shard is open and every Replica has read back its Replication WAL.
+  Shard is open, every Replica has read back its Replication WAL, and every Data Replica
+  restarted has caught up with its group, waited for 5 minutes at most (`Groups::returning`).
 - **Stop.** On SIGTERM the Coordinator records `Stop::Terminated`; readiness fails, the API
   listener stops accepting, requests in flight get up to `server.request_deadline`, then
   `Coordinator::close` drops every host so each Shard's writer drains its queue: the replicated

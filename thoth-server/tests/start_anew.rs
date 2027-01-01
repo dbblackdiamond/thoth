@@ -394,10 +394,11 @@ fn restored(nodes: &[Node], c: &Collection, (data, search_only): (usize, usize),
                     && held.nodes().map(|(id, _)| *id).collect::<BTreeSet<_>>() == ids
             })
     });
+    // One restarted meanwhile once its Data Replica knows that it caught up, by a probe or two.
     for node in nodes {
-        let (status, ready) = readyz(node);
-        assert_eq!(status, StatusCode::OK, "{ready}");
-        assert_eq!(ready["not_open"], json!([]), "{ready}");
+        until(Duration::from_secs(10), "ready", || {
+            readyz(node).0 == StatusCode::OK
+        });
     }
 }
 

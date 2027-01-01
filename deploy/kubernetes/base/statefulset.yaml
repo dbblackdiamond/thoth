@@ -56,7 +56,8 @@ spec:
               exec:
                 command: ["sleep", "5"]
           # /readyz answers 503 until the Coordinator is open (recovery included) and the Replicas
-          # of replicated Shards have read back their recent writes, then 200.
+          # of replicated Shards have read back their recent writes and taken those they missed,
+          # then 200.
           readinessProbe:
             httpGet:
               path: /readyz
