@@ -341,6 +341,10 @@ pub enum ApiError {
         from: Uuid,
         leader: Option<Uuid>,
         term: u64,
+        /// It says that the write it refuses was not proposed: without it, it may have been, and
+        /// may commit still, as one whose Primary Replica changed before it answered.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unproposed: bool,
     },
     /// A search's round on replicated Shard `shard` refused by Node `from`'s Replica, which is
     /// not eligible for it, and says `why`: it holds no Confirmation recent enough that its view

@@ -390,6 +390,14 @@ impl ShardRequest {
         })
     }
 
+    /// How long a write may wait at its Shard for the ingest limits; none for any other op.
+    pub(crate) fn held_back(&self) -> Option<Duration> {
+        match self {
+            Self::Append { wait, .. } | Self::SubmitDeleteJob { wait, .. } => Some(*wait),
+            _ => None,
+        }
+    }
+
     /// The Shards a search's round names, in its order, each one's outcome in the answer in
     /// that order ([`ShardResponse::refusals`]); none for an op of one Shard.
     pub fn named(&self) -> Vec<ShardIdentity> {
@@ -1331,10 +1339,18 @@ impl ShardClient {
         (self.ask(request).await).map_err(ApiError::or_unavailable)
     }
 
-    /// `request`, answered by the Node, or [`ApiError::NotReached`]. Logged at DEBUG once it ends,
-    /// with the op and how long it took: answered, failed, or dropped by its caller first, as at a
-    /// deadline.
+    /// `request`, answered by the Node, or [`ApiError::NotReached`].
     async fn ask(&self, request: &ShardRequest) -> Result<ShardResponse, ApiError> {
+        (self.sent(request).await).unwrap_or(Err(ApiError::NotReached))
+    }
+
+    /// What the Node answers `request`, or why no answer came. Logged at DEBUG once it ends, with
+    /// the op and how long it took: answered, failed, or dropped by its caller first, as at a
+    /// deadline.
+    pub(crate) async fn sent(
+        &self,
+        request: &ShardRequest,
+    ) -> Result<Result<ShardResponse, ApiError>, CallError> {
         let mut ended = Ended {
             node: &self.node,
             op: request.op(),
@@ -1346,8 +1362,8 @@ impl ShardClient {
             .call(&self.node, encode(&Call::ShardOp(request)));
         let answer = answer.await;
         ended.outcome = if answer.is_ok() { "answered" } else { "failed" };
-        let answer = answer.map_err(|_| ApiError::NotReached)?;
-        decode::<Result<ShardResponse, ApiError>>(&answer, "a shard answer")?
+        let answer = decode::<Result<ShardResponse, ApiError>>(&answer?, "a shard answer");
+        Ok(answer.and_then(|answer| answer))
     }
 
     pub async fn append(
@@ -2136,6 +2152,7 @@ mod tests {
             from: Uuid::from_u128(2),
             leader: None,
             term: 3,
+            unproposed: false,
         }
     }
 

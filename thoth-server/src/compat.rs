@@ -1183,11 +1183,12 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
         from: node(4),
         why: "it holds no Confirmation within the Freshness bound that its view covers".into(),
     };
-    let not_primary = |leader| ApiError::NotPrimaryReplica {
+    let not_primary = |leader, unproposed| ApiError::NotPrimaryReplica {
         shard: group_shard(),
         from: node(2),
         leader,
         term: 4,
+        unproposed,
     };
     vec![
         Ok(ShardResponse::Search {
@@ -1200,8 +1201,8 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
             failover: vec![false, true, false],
             hints: Vec::new(),
         }),
-        Err(not_primary(Some(node(1)))),
-        Err(not_primary(None)),
+        Err(not_primary(Some(node(1)), false)),
+        Err(not_primary(None, false)),
         Err(not_eligible),
         // With the readiness hints of the second Shard's Replicas, which the call asked for
         // (thoth-ng-5eyq.26.3).
@@ -1211,6 +1212,8 @@ fn shard_responses_0_0_4() -> Vec<Result<ShardResponse, ApiError>> {
             failover: Vec::new(),
             hints: vec![Vec::new(), hints()],
         }),
+        // A write's, which says that it was not proposed (thoth-ng-5eyq.129).
+        Err(not_primary(Some(node(1)), true)),
     ]
     .into_iter()
     .chain(holdings())

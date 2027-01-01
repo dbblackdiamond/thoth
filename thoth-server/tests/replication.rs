@@ -3694,6 +3694,306 @@ fn appends_entries(request: &[u8]) -> bool {
     entries().is_some_and(|n| n > 0)
 }
 
+/// A cluster of 4 Nodes, a Shard of 3 Data Replicas on three of them, whose writes wait `wait` for
+/// their ingest limits, within a request deadline of `deadline`; the Shard, and the Node holding
+/// none. An election takes 1.2 s at the least.
+fn held_back_cluster(
+    network: &Arc<InMemoryNetwork>,
+    dirs: &[tempfile::TempDir],
+    (wait, deadline): (Duration, Duration),
+) -> (Vec<Node>, ShardIdentity, usize) {
+    let config = |dir: &tempfile::TempDir| {
+        let mut config = node_config(dir.path(), deadline);
+        config.server.ingest_wait = wait;
+        config.server.replication_heartbeat = Duration::from_millis(300);
+        config
+    };
+    let configs: Vec<Config> = dirs.iter().map(config).collect();
+    let nodes = cluster_on(network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let holds = &c.shards[0].data_replicas;
+    let none = nodes.iter().position(|n| !holds.contains(&n.id())).unwrap();
+    for node in &nodes {
+        written(node, 0);
+    }
+    (nodes, c.identity(0), none)
+}
+
+/// 300 ms for the ingest limits, of 8 s ([`held_back_cluster`]).
+const BRIEFLY: (Duration, Duration) = (Duration::from_millis(300), Duration::from_secs(8));
+
+/// Shuts the Ingest throttle of Shard `identity` on `node`, as its Segments falling behind engages
+/// it; or opens it.
+fn shut(node: &Node, identity: ShardIdentity, shut: bool) {
+    replica_on(node, identity)
+        .shard()
+        .unwrap()
+        .shut_throttle(shut);
+}
+
+/// A put of `doc(i)` through `node` under Op id `op`, sent once: its status, its error's code, its
+/// `Retry-After`, and how long it took.
+fn put_once(node: &Node, i: u64, op: &str) -> (StatusCode, Value, Option<String>, Duration) {
+    let (path, since) = (path("replicated", &format!("pk-{i}")), Instant::now());
+    let body = doc(i).to_string();
+    let headers = [("Op-Id", op)];
+    let sent = send_once_as(
+        &node.api,
+        Some(MANAGEMENT_KEY),
+        "PUT",
+        &path,
+        &headers,
+        &body,
+    );
+    let (status, headers, answer) = runtime().block_on(sent);
+    let after = headers.get("retry-after");
+    let after = after.map(|v| v.to_str().unwrap().to_owned());
+    (
+        status,
+        answer["error"]["code"].clone(),
+        after,
+        since.elapsed(),
+    )
+}
+
+/// thoth-ng-5eyq.129: a write to a replicated Shard whose Primary Replica's Ingest throttle holds
+/// it back waits there for its ingest wait, then is answered 429 with `Retry-After`, through any
+/// Node, its Primary Replica's, another's and one holding none; nothing of it is written. Sent
+/// again under an Op id written before, it is answered at once; a Delete job is not held back; and
+/// once the throttle opens within its wait, a write goes on. Fails with the throttle not waited
+/// for, every write answered 200; and, through the Node holding none, with that wait, longer than
+/// an election here, taken for a Primary Replica that does not answer: 504.
+#[test]
+fn a_replicated_write_waits_for_its_ingest_throttle_through_any_node_then_is_429() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let wait = Duration::from_secs(2);
+    let limits = (wait, Duration::from_secs(8));
+    let (nodes, identity, _) = held_back_cluster(&network, &dirs, limits);
+    let (status, ..) = put_once(&nodes[0], 1, "op-before");
+    assert_eq!(status, StatusCode::OK);
+    let p = led(&nodes, identity);
+    shut(&nodes[p], identity, true);
+    for (n, node) in nodes.iter().enumerate() {
+        let (status, code, after, took) = put_once(node, 2, &format!("op-{n}"));
+        assert_eq!(
+            (status, &code),
+            (StatusCode::TOO_MANY_REQUESTS, &json!("backpressure"))
+        );
+        assert_eq!(after.as_deref(), Some("1"));
+        assert!(took >= wait, "{took:?} through Node {n}");
+        let (status, ..) = put_once(node, 1, "op-before");
+        assert_eq!(status, StatusCode::OK, "sent again through Node {n}");
+    }
+    runtime().block_on(async {
+        let documents = [2, 3].map(|i| {
+            let mut document = doc(i);
+            document["pk"] = json!(format!("pk-{i}"));
+            document
+        });
+        let body = json!({ "documents": documents }).to_string();
+        let path = format!("{COLLECTIONS}/replicated/documents");
+        let (key, headers) = (Some(MANAGEMENT_KEY), [("Op-Id", "op-batch")]);
+        let sent = send_once_as(&nodes[0].api, key, "POST", &path, &headers, &body).await;
+        assert_eq!(sent.0, StatusCode::TOO_MANY_REQUESTS, "{}", sent.2);
+        assert_eq!(
+            get(&nodes[0], "replicated", 2).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let job = json!({ "filter": { "all": true } }).to_string();
+        let path = format!("{COLLECTIONS}/replicated/delete-jobs");
+        let (status, _, answer) =
+            send_once_as(&nodes[0].api, key, "POST", &path, &[("Op-Id", "job")], &job).await;
+        assert!(status.is_success(), "{status}: {answer}");
+    });
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| put_once(&nodes[(p + 1) % 4], 4, "op-waits"));
+        std::thread::sleep(Duration::from_millis(100));
+        shut(&nodes[p], identity, false);
+        assert_eq!(waits.join().unwrap().0, StatusCode::OK);
+    });
+}
+
+/// thoth-ng-5eyq.129: a write's first try is proposed and its answer lost, its Primary Replica cut
+/// off from the others then, and the one they elect holds it back: it is never told 429, which
+/// would say that nothing was proposed, but sent again until nine tenths of the request deadline,
+/// then answered 504, its outcome unknown; sent again under its Op id once the throttle opens, it
+/// is written once. One whose every refusal says that it was not proposed is told 429. Fails with
+/// the 429 of a later try passed on, and with the last try, cut off in its wait, moving the route.
+#[test]
+fn a_write_whose_first_answer_was_lost_is_answered_504_never_429_while_it_is_held_back() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, identity, none) = held_back_cluster(&network, &dirs, BRIEFLY);
+    let p = led(&nodes, identity);
+    let others: Vec<usize> = (0..4).filter(|&n| n != p && n != none).collect();
+    for &n in &others {
+        shut(&nodes[n], identity, true);
+    }
+    let (cut, lost) = (Arc::clone(&network), Arc::new(AtomicU64::new(0)));
+    let (from, to) = (nodes[p].id(), others.iter().map(|&n| nodes[n].id()));
+    let (to, was) = (to.collect::<Vec<_>>(), Arc::clone(&lost));
+    wrap(&network, from, move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let (handler, cut) = (Arc::clone(&handler), Arc::clone(&cut));
+            let first = shard_op(&request).as_deref() == Some("Append")
+                && was.fetch_add(1, Ordering::SeqCst) == 0;
+            let to = to.clone();
+            Box::pin(async move {
+                if !first {
+                    return handler(request).await;
+                }
+                for other in to {
+                    cut.partition(&from.to_string(), &other.to_string());
+                }
+                tokio::spawn(handler(request));
+                // Its answer is lost.
+                Vec::new()
+            })
+        })
+    });
+    let (status, code, _, took) = put_once(&nodes[none], 7, "op-lost");
+    let reached = lost.load(Ordering::SeqCst);
+    assert!(reached > 0, "its first try reached another Node");
+    assert_eq!(
+        (status, &code),
+        (StatusCode::GATEWAY_TIMEOUT, &json!("deadline"))
+    );
+    assert!(
+        took > Duration::from_secs(6),
+        "answered after {took:?} of 8 s"
+    );
+    // Nothing of this one was proposed anywhere, and each refusal says so. It goes straight to the
+    // Primary Replica that held the other back: its last try, cut off within its wait, moved no
+    // route.
+    let (status, code, after, _) = put_once(&nodes[none], 8, "op-new");
+    assert_eq!(
+        (status, &code),
+        (StatusCode::TOO_MANY_REQUESTS, &json!("backpressure"))
+    );
+    assert!(after.is_some());
+    assert_eq!(
+        lost.load(Ordering::SeqCst),
+        reached,
+        "sent to the one cut off"
+    );
+    network.heal();
+    for &n in &others {
+        shut(&nodes[n], identity, false);
+    }
+    let sent = || put(&nodes[none], "replicated", 7, "op-lost");
+    let (status, first) = runtime().block_on(until_ok(Duration::from_secs(30), sent));
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (_, again) = runtime().block_on(sent());
+    assert_eq!(first["seq"], again["seq"], "written once");
+    let (status, _) = runtime().block_on(get(&nodes[none], "replicated", 7));
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// thoth-ng-5eyq.129: a write proposed through its Primary Replica's own Node, which is cut off from
+/// the others then, and steps down: it refuses it itself as of unknown outcome, the one sign that it
+/// was proposed, the others not reached. The one they elected holds it back once the cut heals, and
+/// it is answered 504. Fails with that refusal taken for one that says it was not proposed: 429.
+#[test]
+fn a_write_its_primary_replica_stepped_down_with_is_answered_504_never_429_while_it_is_held_back() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let limits = (BRIEFLY.0, Duration::from_secs(16));
+    let (nodes, identity, none) = held_back_cluster(&network, &dirs, limits);
+    let p = led(&nodes, identity);
+    let others: Vec<usize> = (0..4).filter(|&n| n != p && n != none).collect();
+    for &n in &others {
+        shut(&nodes[n], identity, true);
+        network.partition(&nodes[p].id().to_string(), &nodes[n].id().to_string());
+    }
+    std::thread::scope(|s| {
+        let write = s.spawn(|| put_once(&nodes[p], 7, "op-unknown"));
+        // It steps down 3.6 s after the last answer of a majority.
+        std::thread::sleep(Duration::from_millis(5_500));
+        assert!(!write.is_finished(), "{:?}", write.join());
+        network.heal();
+        let (status, code, ..) = write.join().unwrap();
+        assert_eq!(
+            (status, &code),
+            (StatusCode::GATEWAY_TIMEOUT, &json!("deadline"))
+        );
+    });
+}
+
+/// thoth-ng-5eyq.129: a write whose router finds its Primary Replica's Node gone, no connection to
+/// it made, was not proposed there: held back by the next Primary Replica, it is told 429 after its
+/// wait. Fails with a Node not reached taken for one that did not answer: 504 at nine tenths of the
+/// request deadline.
+#[test]
+fn a_write_that_finds_its_primary_replica_s_node_gone_is_told_429_once_the_next_holds_it_back() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut nodes, identity, none) = held_back_cluster(&network, &dirs, BRIEFLY);
+    let through = nodes[none].id();
+    let gone = nodes.remove(led(&nodes, identity));
+    for node in nodes.iter().filter(|n| n.id() != through) {
+        shut(node, identity, true);
+    }
+    network.stop(&gone.id().to_string());
+    stop(gone);
+    let through = nodes.iter().find(|n| n.id() == through).unwrap();
+    let (status, code, after, _) = put_once(through, 7, "op-gone");
+    assert_eq!(
+        (status, &code),
+        (StatusCode::TOO_MANY_REQUESTS, &json!("backpressure"))
+    );
+    assert!(after.is_some());
+}
+
+/// thoth-ng-5eyq.129: a write's first try is answered so, and its Primary Replica holds back every
+/// later one: only a refusal that says itself that nothing was proposed lets it be told 429. An
+/// answer lost, and a refusal that does not say, leave its outcome unknown: 504. Fails with either
+/// taken for not proposed.
+#[test]
+fn only_a_refusal_that_says_so_counts_a_write_as_not_proposed() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, identity, none) = held_back_cluster(&network, &dirs, BRIEFLY);
+    let p = led(&nodes, identity);
+    shut(&nodes[p], identity, true);
+    let next = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let (from, first) = (nodes[p].id(), Arc::clone(&next));
+    wrap(&network, from, move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let append = shard_op(&request).as_deref() == Some("Append");
+            match first.lock().unwrap().take_if(|_| append) {
+                Some(answer) => Box::pin(async move { answer }),
+                None => handler(request),
+            }
+        })
+    });
+    let refused = |unproposed| {
+        let refusal = ApiError::NotPrimaryReplica {
+            shard: identity,
+            from,
+            leader: None,
+            term: 1,
+            unproposed,
+        };
+        let mut answer = Vec::new();
+        ciborium::into_writer(&Err::<ShardResponse, _>(refusal), &mut answer).unwrap();
+        answer
+    };
+    let unknown = (StatusCode::GATEWAY_TIMEOUT, json!("deadline"));
+    let not_written = (StatusCode::TOO_MANY_REQUESTS, json!("backpressure"));
+    for (name, answer, told) in [
+        ("lost", Vec::new(), &unknown),
+        ("unsaid", refused(false), &unknown),
+        ("said", refused(true), &not_written),
+    ] {
+        *next.lock().unwrap() = Some(answer);
+        let (status, code, ..) = put_once(&nodes[none], 9, &format!("op-{name}"));
+        assert!(next.lock().unwrap().is_none(), "{name}: not its first try");
+        assert_eq!(&(status, code), told, "{name}");
+    }
+}
+
 /// A Node's Replication WALs are kept within one budget of bytes, of few entries, each of some
 /// 1 MiB, where each Shard would keep its last 100,000 (RS5, thoth-ng-5eyq.26.4): the larger is cut
 /// and the smaller keeps all it has. So a Data Replica down meanwhile catches up on the smaller

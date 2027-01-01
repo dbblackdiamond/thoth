@@ -1131,6 +1131,7 @@ impl Coordinator {
                     from,
                     leader: None,
                     term: 0,
+                    unproposed: false,
                 }
             }
             (e, _) => e.or_unavailable(),

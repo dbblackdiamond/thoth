@@ -878,12 +878,12 @@ One job per Shard, all with the same job id. The Collection-level state is not f
 | Delete by filter | Asynchronous. Per Shard: exactly the matches live at its Snapshot cut, all-or-nothing visibility. Not atomic across Shards. |
 | Create, alter | Committed when the call returns. A new definition serves once its `index_state` is `active`: from the Catalog version that activates it, on every Shard at once. |
 | Drop | Asynchronous and irreversible. The Collection is unreachable when the call returns; its space is freed later. |
-| A 429 on a write | The refused put, delete or Shard's part of a batch appended nothing. Retry after the `Retry-After` delay, with the same Op id. |
+| A 429 on a write | The refused put, delete or Shard's part of a batch appended nothing, on a replicated Shard too. Retry after the `Retry-After` delay, with the same Op id. |
 | A 429 on a search or on a Delete job submit | Nothing was started. Retry after the `Retry-After` delay. |
-| A 503 with `Retry-After` on a write or a get | No Replica served the Shard's writes for the ingest wait, or until nine tenths of the request deadline if that came first, or, at a Move's hand-over, until nine tenths of the request deadline; the write appended nothing. Retry after the delay, a write with the same Op id. |
+| A 503 with `Retry-After` on a write or a get | No Replica served the Shard's writes for the ingest wait, or until nine tenths of the request deadline if that came first, or, at a Move's hand-over, until nine tenths of the request deadline; the write appended nothing, but on a replicated Shard, where an earlier try of it may have been proposed and may still commit. Retry after the delay, a write with the same Op id. |
 | Retry with the same Op id | Same outcome, nothing appended twice, inside the dedupe retention window. |
 
-A request that times out while its Batch is queued may still commit. That is why a client that cares retries with the same Op id. The same holds for a create, an alter or a drop answered 504: the change may still commit, and a get of the Collection says whether it did.
+A request that times out while its Batch is queued may still commit. That is why a client that cares retries with the same Op id. A write to a replicated Shard is answered 504 too, at nine tenths of the request deadline, when a first try of it may have been proposed, its Primary Replica having changed or its answer having been lost, and the next Primary Replica holds it back until then: a 429 would say that nothing was appended. The same holds for a create, an alter or a drop answered 504: the change may still commit, and a get of the Collection says whether it did.
 
 ## 11. Errors
 
@@ -904,7 +904,7 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | In a cluster, a page of a search with `allow_partial` ranked without other Shards than its token's page was, fewer or more (section 6.7) | 409 | `coverage_changed` |
 | A create of a replicated Collection, `data_replicas` above 1 or `search_replicas` above it, while the cluster level is below 0.0.4 (section 6.8) | 409 | `level_refused` |
 | A body over its route's limit, more documents in a batch than `max_batch_documents`, a Shard's part of a batch over 64 MiB encoded, `BatchBytesTooLarge` | 413 | `too_large` |
-| A write held by the Ingest throttle or an ingest budget for the whole ingest wait; a Delete job submit held by an ingest budget for it | 429 + `Retry-After` | `backpressure` |
+| A write held by the Ingest throttle or an ingest budget for the whole ingest wait, on a replicated Shard those of its Primary Replica's Node and its group; a Delete job submit held by an ingest budget for it | 429 + `Retry-After` | `backpressure` |
 | Request memory budget, search cap or pending-job cap not obtained | 429 + `Retry-After` | `overloaded` |
 | `SearchError::IndexNotReady` (a definition some Shard is still building) | 503 + `Retry-After` | `index_not_ready` |
 | In a cluster, a write's, a get's or a Delete job's Shard refused by every Node the Catalog routed it to for the ingest wait, or until nine tenths of the request deadline from the request's start if that comes first, or, at a Move's hand-over, until nine tenths of the request deadline (`docs/design/clustering-design.md` sections 6.1 and 8) | 503 + `Retry-After` | `shard_unavailable` |
@@ -919,7 +919,7 @@ One body shape: `{ "error": { "code": "op_id_conflict", "message": "..." } }`. A
 | Admin port, a raise of the cluster level refused: a Node is recorded at a release earlier than the Node the call is made on, or with none (section 6.10) | 409 | `level_refused` |
 | Admin port, a Shard not recovered, the call confirmed or only asked: it has one copy, its group goes on by itself, no Replica of it is left, a Node it names does not say what it holds and is not named lost, its Replica on a Node is not open, the Replica to keep halted and one that did not halt is left, a Node named lost is up as the Leader counts it or runs, or its Collection changed as the call was made (section 6.10) | 409 | `recovery_refused` |
 | Admin port, a recovery refused: a Leader is reachable, a join is under way, a lost Node that is the Node itself or not in its Catalog, voters left that are a majority, a Node not named lost that does not answer or does not promise, a Node that holds a later Catalog, or a Node named lost that runs: reached at its cluster address, answering or not (section 6.10) | 409 | `recovery_refused` |
-| The request deadline passed: a Batch handed to the writer with no outcome yet, or any other call still running | 504 | `deadline` |
+| The request deadline passed: a Batch handed to the writer with no outcome yet, or any other call still running; a write to a replicated Shard that may have been proposed once and is held back since, at nine tenths of it | 504 | `deadline` |
 | Corruption, filesystem errors, a catalog write that failed. The cause is logged, not sent | 500 | `internal` |
 
 `Retry-After` is in whole seconds. For `backpressure` it is the Ingest throttle's estimate of the delay, rounded up and at least 1, when the throttle held the write, and 1 when an ingest budget did. For `overloaded`, `index_not_ready` and a `shard_unavailable` that carries one it is 1.
@@ -937,6 +937,7 @@ A `shard_unavailable` answer for a failed Shard is the last thing a failing Serv
   - A write may wait on these for the ingest wait in all, `server.ingest_wait`, 1 s by default, so a brief pause costs the client nothing.
   - A write still waiting after that is refused with 429 `backpressure` and a `Retry-After` header giving the delay in whole seconds: the throttle's own estimate when the throttle held it, otherwise 1. The estimate is the time the throttle needs to admit the Batch at its current rate: a lower bound, not a promise. Nothing was appended, and the Op id is not remembered.
   - Once a Batch is handed to the Shard's writer, the Server waits for its outcome up to the request deadline. Past the deadline the answer is 504 and the outcome is unknown (section 10).
+  - A write to a replicated Shard waits the same on its Primary Replica, whichever Node took the request, before it is proposed to the Replication group: on that Replica's Ingest throttle, on its group's budget, then on its Node's ingest bytes (INVARIANTS.md RS2, L10, L12; `thoth-ng-5eyq.129`). If the Primary Replica changes meanwhile, the write goes on to the next one under the same Op id and may wait there for the ingest wait again. One sent again that is committed already, or on its way, waits for none of it.
   - The write is not refused the moment the throttle engages. The throttle is a rate limit and most Batches pass at once while it is on; refusing them all would turn a slowdown into a storm of retries. An ingest wait of 0 gives that behaviour to whoever wants it.
   - This is engine change 7. It covers a put, a delete by Primary key and each Shard's part of a batch. A Delete job's command has its own entry point, bounded on the two budgets but not the throttle (section 6.6).
   - The configuration refuses an ingest wait at or over the request deadline: a held write would then be answered 504 before it could be answered 429.

@@ -14,7 +14,7 @@ use super::*;
 use crate::catalog::{MoveStep, ShardRange};
 use crate::groups::Read;
 use crate::shard_service::{self, ShardRequest, ShardResponse};
-use crate::transport::{Handler, Network, Transport};
+use crate::transport::{CallError, Handler, Network, Transport};
 use std::sync::{OnceLock, Weak};
 use thoth_engine::log::{Appended, ShardIdentity};
 
@@ -551,6 +551,13 @@ impl Coordinator {
     /// the op again each election timeout. A write not answered, or refused with its outcome
     /// unknown, is sent again under its Op id, which deduplicates it.
     ///
+    /// A write held back there past its ingest wait is refused [`ApiError::Backpressure`], 429, as
+    /// nothing was proposed: unless an earlier try of it may have been, which any answer but a
+    /// refusal that says otherwise leaves open, one lost among them. It is then sent again until it
+    /// is answered or, past nine tenths of the request deadline, [`ApiError::Deadline`], its
+    /// outcome unknown (thoth-ng-5eyq.129). It waits `wait` anew at each Primary Replica, as a
+    /// Shard of one copy's does across its Move.
+    ///
     /// [`Groups::route`]: crate::groups::Groups::route
     /// [`Groups::given_up`]: crate::groups::Groups::given_up
     pub(crate) async fn on_group(
@@ -566,7 +573,16 @@ impl Coordinator {
         let (mut pause, mut hops) = (Duration::from_millis(10), 0);
         // A call may still be given up for an election timeout ([`Groups::given_up`]).
         let mut elect = true;
-        let no_primary = || {
+        // How long it may wait there, if a write; whether an earlier try of it may have been
+        // proposed; and whether one since was held back.
+        let write = request.held_back();
+        let held = write.unwrap_or_default();
+        let (mut proposed, mut held_back) = (false, false);
+        let unserved = |held_back: bool| {
+            if held_back {
+                tracing::warn!(shard = %identity.label(), "a write whose first try may have been proposed was held back by its Shard's ingest limits until nine tenths of the request deadline: answered 504, its outcome unknown");
+                return Err(ApiError::Deadline);
+            }
             tracing::warn!(shard = %identity.label(), "no Data Replica served a replicated Shard's op as its Primary Replica by nine tenths of the request deadline: answered 503");
             Err(ApiError::NoPrimaryReplica)
         };
@@ -578,16 +594,30 @@ impl Coordinator {
                 match (to == here, self.remote()) {
                     (true, Some(remote)) => remote.call(&request).await,
                     (true, None) => self.service.serve(request.clone()).await,
-                    (false, _) => self.client(&catalog, Some(to))?.call(&request).await,
+                    (false, _) => {
+                        let sent = self.client(&catalog, Some(to))?.sent(&request).await;
+                        sent.unwrap_or_else(|e| match e {
+                            // Nothing reached it, as its Node is gone: nothing was proposed there.
+                            CallError::Unreachable(_) => Err(ApiError::NotPrimaryReplica {
+                                shard: identity,
+                                from: to,
+                                leader: None,
+                                term: 0,
+                                unproposed: true,
+                            }),
+                            _ => Err(ApiError::ShardUnavailable),
+                        })
+                    }
                 }
             };
             let now = Instant::now();
-            let attempt = now + bound.saturating_duration_since(now) / 2;
+            let waits = now + held;
+            let attempt = (waits + bound.saturating_duration_since(waits) / 2).min(bound);
             // A call to a Data Replica hung is not held to the attempt's end ([`Groups::given_up`]).
             let given_up = async {
                 loop {
                     tokio::time::sleep(ROUTE_CHECK).await;
-                    let waited = now.elapsed();
+                    let waited = (now.elapsed(), held);
                     if (self.groups).given_up(identity, replicas, (to, sent), waited, &mut elect) {
                         return;
                     }
@@ -598,18 +628,30 @@ impl Coordinator {
                 () = given_up => {
                     tracing::debug!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica had not answered a replicated Shard's op once another was known Primary Replica: the op is sent on");
                     self.groups.refused(identity, replicas, (to, 0), None);
+                    proposed = true;
                     if Instant::now() >= bound {
-                        return no_primary();
+                        return unserved(held_back);
                     }
                     continue;
                 }
             };
+            // Cut off by the bound within the time it may wait there, where one before was held
+            // back: no sign that the Replica is gone.
+            let cut = held_back && waits > bound;
             let answer = answer.unwrap_or_else(|_| {
-                tracing::warn!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica did not answer a replicated Shard's op within half the time left: the next is asked");
+                if !cut {
+                    tracing::warn!(node = %to, op = request.op(), shard = %identity.label(), "a Data Replica did not answer a replicated Shard's op within half the time left: the next is asked");
+                }
                 Err(ApiError::Deadline)
             });
             match answer {
-                Err(ApiError::NotPrimaryReplica { leader, term, .. }) => {
+                Err(ApiError::NotPrimaryReplica {
+                    leader,
+                    term,
+                    unproposed,
+                    ..
+                }) => {
+                    proposed |= !unproposed;
                     self.groups.refused(identity, replicas, (to, term), leader);
                     // A Primary Replica named elsewhere is asked at once, a few times.
                     if leader.is_some_and(|l| l != to && replicas.contains(&l)) && hops < 3 {
@@ -621,10 +663,16 @@ impl Coordinator {
                 Err(e @ ApiError::ShardFailed(_)) if to == here => {
                     return Err(self.failed(c, at, e))
                 }
-                // Not reached, not answering, its Replica not open there, or failed there,
-                // which stops that Node, and the group elects among the others.
+                Err(ApiError::Deadline) if cut => {}
+                // Not answering, its Replica not open there, or failed there, which stops that
+                // Node, and the group elects among the others.
                 Err(ApiError::ShardUnavailable | ApiError::Deadline | ApiError::ShardFailed(_)) => {
+                    proposed = true;
                     self.groups.refused(identity, replicas, (to, 0), None)
+                }
+                // Nothing of this try was proposed, but what came of an earlier one is not known.
+                Err(ApiError::Backpressure { .. }) if write.is_some() && proposed => {
+                    held_back = true;
                 }
                 // Its Catalog is behind this one's, or this one's behind it.
                 Err(ApiError::Misrouted(version)) => {
@@ -636,7 +684,7 @@ impl Coordinator {
             }
             let now = Instant::now();
             if now >= bound {
-                return no_primary();
+                return unserved(held_back);
             }
             tokio::time::sleep_until((now + pause).min(bound).into()).await;
             (pause, hops) = ((pause * 2).min(Duration::from_millis(500)), 0);

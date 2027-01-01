@@ -2539,6 +2539,7 @@ impl Groups {
                 from: self.node,
                 leader: None,
                 term: 0,
+                unproposed: true,
             }),
             // Unavailable here, as one not reached: the routing Node asks the next Data
             // Replica. One that did not open is listed among the Shards not open, or rebuilt
@@ -2782,17 +2783,18 @@ impl Groups {
     /// timeout, the longest, so the next Data Replica it asks names the next Primary Replica
     /// once elected (thoth-ng-5eyq.26.3: before, a call to one hung waited out the attempt);
     /// only while `elect`, which this clears, so once an op: a Primary Replica slow, not lost, is
-    /// not sent the op again each election timeout, each send appending it once more.
+    /// not sent the op again each election timeout. Counted from the end of the time `held` that a
+    /// write may wait there for its ingest limits, which a Primary Replica that runs spends too.
     pub(crate) fn given_up(
         &self,
         identity: ShardIdentity,
         replicas: &BTreeSet<Uuid>,
         (to, sent): (Uuid, u64),
-        waited: Duration,
+        (waited, held): (Duration, Duration),
         elect: &mut bool,
     ) -> bool {
         let known = self.known(identity);
-        self.given_up_by(identity, replicas, (to, sent), waited, known, elect)
+        self.given_up_by(identity, replicas, (to, sent), (waited, held), known, elect)
     }
 
     /// [`Self::given_up`], this Node's Replica at term `known.0` naming `known.1` Primary Replica.
@@ -2801,7 +2803,7 @@ impl Groups {
         identity: ShardIdentity,
         replicas: &BTreeSet<Uuid>,
         (to, sent): (Uuid, u64),
-        waited: Duration,
+        (waited, held): (Duration, Duration),
         known: (u64, Option<Uuid>),
         elect: &mut bool,
     ) -> bool {
@@ -2813,7 +2815,7 @@ impl Groups {
         if (seen > sent && now != to) || (other && waited >= heartbeat) {
             return true;
         }
-        let timed_out = *elect && known == (0, None) && waited >= election;
+        let timed_out = *elect && known == (0, None) && waited >= election + held;
         *elect &= !timed_out;
         timed_out
     }
@@ -3185,8 +3187,10 @@ impl Groups {
         if let Some(leader) = leader.filter(|l| replicas.contains(l)) {
             if heard.is_none_or(|(at, _)| term >= at) {
                 routes.insert(identity, (term, leader));
+                return;
             }
-            return;
+            // Of an earlier term, as from a Replica cut off since: nothing to follow, but it is
+            // not the Primary Replica either, so a route to it moves on.
         }
         if heard.is_some_and(|(_, node)| node != from) {
             return;
@@ -4675,6 +4679,7 @@ pub(crate) fn not_primary(
         from: here,
         leader: leader.map(Uuid::from_u128),
         term,
+        unproposed: false,
     }
 }
 
@@ -4721,9 +4726,14 @@ pub(crate) fn write_error(
             crate::shard_ops::append_error(AppendError::Backpressure { retry_after })
         }
         e @ WriteError::TooLarge { .. } => ApiError::TooLarge(e.to_string()),
-        WriteError::NotPrimaryReplica { leader } | WriteError::Unknown { leader } => {
-            not_primary(replica, identity, here, leader)
+        WriteError::NotPrimaryReplica { leader } => {
+            let mut refused = not_primary(replica, identity, here, leader);
+            if let ApiError::NotPrimaryReplica { unproposed, .. } = &mut refused {
+                *unproposed = true;
+            }
+            refused
         }
+        WriteError::Unknown { leader } => not_primary(replica, identity, here, leader),
         WriteError::Stopped(why) => stopped(replica, identity, why),
     }
 }
@@ -6895,6 +6905,10 @@ mod tests {
         assert_eq!(groups.route(identity, &replicas).0, n(2));
         groups.refused(identity, &replicas, (n(1), 4), Some(n(3)));
         assert_eq!(groups.route(identity, &replicas).0, n(2), "an earlier term");
+        // So named by the one the route goes to, cut off since that term: the route moves on.
+        groups.refused(identity, &replicas, (n(2), 4), Some(n(1)));
+        assert_eq!(groups.route(identity, &replicas), (n(3), 5), "off Node 2");
+        groups.refused(identity, &replicas, (n(3), 5), Some(n(2)));
         groups.refused(identity, &replicas, (n(2), 5), Some(n(9)));
         assert_eq!(
             groups.route(identity, &replicas).0,
@@ -6981,7 +6995,7 @@ mod tests {
         let replicas = BTreeSet::from([n(1), n(2), n(3)]);
         let (now, beat) = (Duration::ZERO, Duration::from_secs(1));
         let given_up = |call, waited, known| {
-            groups.given_up_by(identity, &replicas, call, waited, known, &mut true)
+            groups.given_up_by(identity, &replicas, call, (waited, now), known, &mut true)
         };
         // Sent to Node 1, the Primary Replica of term 4 this Node's Replica names: held, however
         // long, until it names Node 3 at term 5.
@@ -7058,7 +7072,9 @@ mod tests {
     /// timeout (4 heartbeats here), and the route moves to the next Data Replica; a Node whose
     /// Replica names the one called, or none during an election, still holds it. Once an op:
     /// the next call is held to the attempt's end, so a Primary Replica slow, not lost, is not
-    /// sent the op again each election timeout.
+    /// sent the op again each election timeout. A write's is counted from the end of the wait it
+    /// may spend there for its ingest limits (thoth-ng-5eyq.129): fails without, one held back by
+    /// its Primary Replica taken for one unanswered.
     #[test]
     fn a_node_holding_no_replica_gives_up_a_call_once_it_waited_an_election_timeout() {
         let n = Uuid::from_u128;
@@ -7066,12 +7082,15 @@ mod tests {
         let identity = shard_of(0);
         let replicas = BTreeSet::from([n(1), n(2), n(3)]);
         let mut elect = true;
-        let mut given_up = |call, waited, known| {
-            groups.given_up_by(identity, &replicas, call, waited, known, &mut elect)
+        let mut given_up_past = |held, call, waited, known| {
+            groups.given_up_by(identity, &replicas, call, (waited, held), known, &mut elect)
         };
         let election = Duration::from_millis(groups.config().election_timeout_max);
         assert_eq!(election, Duration::from_secs(4));
         assert_eq!(groups.route_by(identity, &replicas, (0, None)), (n(1), 0));
+        let held = Duration::from_secs(1);
+        assert!(!given_up_past(held, (n(1), 0), election, (0, None)));
+        let mut given_up = |call, waited, known| given_up_past(Duration::ZERO, call, waited, known);
         let waited = election - Duration::from_millis(1);
         assert!(!given_up((n(1), 0), waited, (0, None)));
         assert!(!given_up((n(1), 0), election * 30, (4, Some(n(1)))));

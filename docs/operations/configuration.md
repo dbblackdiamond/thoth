@@ -428,7 +428,9 @@ The IVF/PQ index (ADR-0012), its Codebooks (ADR-0015) and how searches probe it 
   120 s to 30 s on 2026-11-10: at 120 s, ingest could burst past it and the lag reached about
   500 s (thoth-ng-q6s). Raising it lets ingest run faster for longer before the throttle, at the
   cost of staler search. A throttled write waits up to `server.ingest_wait`, then gets 429
-  (section 16).
+  (section 16), to a replicated Shard as to one of a single copy. There the Primary Replica's own
+  lag decides: the other Replicas index at their own pace, and one that falls too far behind is
+  left out of searches instead.
 
 ## 14. `text_index`: BM25 text and filter indexes
 
@@ -508,7 +510,9 @@ What each pool does when it is full:
 - `frame_table_cache` and `ann_resident` admit an entry only into free room: nothing is
   evicted for a newcomer, and what does not fit is read from disk each time it is needed.
 - `ingest_bytes` backpressures writes: a Batch waits for room (in the Server, up to
-  `server.ingest_wait`, then 429).
+  `server.ingest_wait`, then 429). All the Shards of a Node share it, the replicated ones too: a
+  write to one holds its bytes until its Replication WAL holds it, and each Replica takes them again
+  while it applies it. Applying may go past the budget by 1 MiB, or by one Batch larger than that.
 - `index_build`: a build that finds no room waits `projection.backoff_interval` and tries
   again, so a small pool slows indexing and can raise the Indexing lag.
 - `query_bytes`: a hold the pool has no room for is charged nothing and counted in
@@ -555,7 +559,7 @@ The Server's own settings (`docs/design/api-layer-design.md`, sections 4.2 and 1
 | `cluster_address` | the address `cluster_bind` binds | Where the other Nodes reach this one, `host:port`, as the cluster records it; a host name is resolved when a connection is made. Required when `cluster_bind` binds every interface. A Node started with another one is recorded at it through the Leader (section 13 there, Joining). In Kubernetes, each pod's stable name (`docs/operations/kubernetes.md`). |
 | `raise_cluster_level` | `auto` | Who raises the cluster level, the earliest release every Node runs (`docs/design/clustering-design.md` section 13.5): `auto`, the Leader, by itself, once every Node is recorded at the new release; `manual`, only an operator, with `POST /cluster/level` (`docs/design/api-layer-design.md` section 6.10), and a new Server then starts with no level and does not wait for one. Until the level is raised the Nodes can go back to the earlier release: `manual` holds that window open through an upgrade. What a release adds that an earlier one cannot read waits for its level: replicated Collections (`data_replicas` above 1) and `PUT /cluster/replication-heartbeat` are refused, 409 `level_refused`, until the level is 0.0.4. Until then too, as in earlier releases, one of two alters of a Collection sent at once through two Nodes may undo the other, and a reset confirmed on a Node whose Catalog is behind may remove a live copy of the Shard: compare `GET /cluster/placement` on several Nodes first. **Set the same value on every Node**: any Node may lead, and one of `auto` that leads raises the level. |
 | `request_deadline` | `30s` | A call still running past it is answered 504; a write's outcome is then unknown. |
-| `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. |
+| `ingest_wait` | `1s` | How long a write may wait on the Ingest throttle and the ingest budgets before it is refused with 429 `backpressure`. `0s` refuses it the moment one of them holds it. A write to a replicated Shard waits on its Primary Replica's Node, and waits again, as long at most, if the Primary Replica changes meanwhile. |
 | `request_bytes` | `268435456` (256 MiB) | Budget for the bodies of document writes being read, encoded and appended. A request it cannot hold is refused at once with 429 `overloaded`. |
 | `max_pending_delete_jobs` | `8` | Delete jobs pending per Collection; one more submit is answered 429. |
 | `max_searches_in_flight` | `0` | Searches in flight, in a cluster with the search rounds other Nodes send; one more search sent to this Node is refused at once with 429 `overloaded`. A round another Node sends is never refused for want of a place: it takes one while under twice the cap, and otherwise waits for one, up to `request_deadline`. A search waiting between its rounds for a replicated Shard's Replica to answer it, whatever they refused for, holds no place while it waits, and takes one again for each round it runs again, refused 429 then if none is free, or answered 503 as past its wait if that wait is over; so a long wait against a small cap can still refuse some searches 429; how many wait at once is `max_searches_waiting`'s. `0` is `searches_per_search_turn` x the Engine's searching cores x the Nodes in the cluster, as this Node's Catalog lists them (1 on a single Server); it follows the cluster as Nodes join and leave. Reported as `thoth_api_max_searches_in_flight`. |
