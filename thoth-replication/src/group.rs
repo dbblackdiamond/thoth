@@ -206,8 +206,8 @@ const CUT_BUILT_WITHIN: Duration = Duration::from_secs(5);
 /// snapshot, installed over its state as a new Replica generation (RS7). One that is gone,
 /// stopped, cut off or its answers lost, holds back no purge: openraft puts one off only while it
 /// may read the log for a Replica, until a message to it fails. Its Primary Replica then holds
-/// past those only what its group writes until a Shard snapshot tried on it is found
-/// unanswered ([`snapshot::PurgeHold`]), 10 s at most in a Server.
+/// past those only what its group writes until the Replica's Node is found not to answer whether
+/// it takes a Shard snapshot, which is dropped then: 10 s at most in a Server.
 ///
 /// Counted in entries, each up to a Batch's frames on the disk and some 130 bytes of memory
 /// ([`LogStore::entries`]): its Node cuts it to one budget of bytes and one of entries for all its

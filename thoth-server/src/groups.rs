@@ -96,9 +96,16 @@ pub(crate) enum GroupMessage {
     Vote(VoteRequest<Types>),
     PreVote(VoteRequest<Types>),
     TransferLeader(TransferLeaderRequest<Types>),
-    /// The `n`th chunk of Shard snapshot transfer `transfer`, the first starting it: whole
-    /// records, one after another, as a CBOR byte string; sent under the sender's vote, and again
-    /// while it is not answered. Answered with an [`Imported`], once the receiver wrote it.
+    /// Asks a Replica's Node whether it takes Shard snapshot transfer `transfer` now, under the
+    /// sender's vote: it takes a few at a time ([`Groups::takes_snapshot`]). Answered with a
+    /// [`Turn`]; no chunk is taken before.
+    TakesSnapshot {
+        transfer: u64,
+        vote: VoteOf<Types>,
+    },
+    /// The `n`th chunk of Shard snapshot transfer `transfer`: whole records, one after another, as
+    /// a CBOR byte string; sent under the sender's vote, and again while it is not answered.
+    /// Answered with an [`Imported`], once the receiver wrote it.
     SnapshotChunk {
         transfer: u64,
         n: u64,
@@ -141,9 +148,9 @@ impl GroupMessage {
             GroupMessage::Append(rpc) => &rpc.vote,
             GroupMessage::Vote(rpc) | GroupMessage::PreVote(rpc) => &rpc.vote,
             GroupMessage::TransferLeader(rpc) => rpc.from_leader(),
-            GroupMessage::SnapshotChunk { vote, .. } | GroupMessage::SnapshotEnd { vote, .. } => {
-                vote
-            }
+            GroupMessage::TakesSnapshot { vote, .. }
+            | GroupMessage::SnapshotChunk { vote, .. }
+            | GroupMessage::SnapshotEnd { vote, .. } => vote,
             GroupMessage::Membership | GroupMessage::Probe { .. } | GroupMessage::TakesRole => {
                 return None
             }
@@ -161,6 +168,15 @@ impl GroupMessage {
 ///   the transfer is over, and the next is likely to be refused alike, so it waits longer each time
 ///   ([`ToReplica::failed`]); `Ok`: imported, or installed.
 pub(crate) type Imported<T> = Result<T, String>;
+
+/// The answer to a [`GroupMessage::TakesSnapshot`].
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Turn {
+    /// The transfer is begun, its first chunk waited for up to [`SNAPSHOT_IDLE`].
+    Yours,
+    /// Not yet, `ahead` others going first: to be asked again after `again_ms`.
+    Wait { ahead: u64, again_ms: u64 },
+}
 
 /// The answer to a [`GroupMessage::Probe`].
 #[derive(Serialize, Deserialize)]
@@ -367,10 +383,39 @@ const SNAPSHOT_AGAIN_AFTER: Duration = Duration::from_millis(200);
 /// short of room above all, may be put right minutes later.
 const SNAPSHOT_REFUSED_AT_MOST: Duration = Duration::from_secs(600);
 
+/// How many Shard snapshots a Node takes at once ([`Groups::takes_snapshot`]), whichever Nodes
+/// send them: a Node back with many Shards behind the retained Replication WAL would else be sent
+/// one for each at once, every sender holding its purge until the last ends (RS5).
+const TAKEN_AT_ONCE: usize = 4;
+
+/// How many it takes at once at most, those that come slowly among them ([`Incoming::slow`]),
+/// which count for none of [`TAKEN_AT_ONCE`]: they leave its disk and its network idle, and a
+/// large Shard over a slow link would keep the others waiting for days.
+const TAKEN_AT_MOST: usize = 8;
+
+/// How long after an ask for a turn a Shard waiting for one asks again, one more in
+/// [`TURN_EACH`] later for each Shard going first and [`TURN_AT_MOST`] at most: about when its turn
+/// comes where each transfer is short, so 1,000 Shards ask fewer than 120 times a second in all.
+fn turn_again(ahead: usize) -> Duration {
+    (SNAPSHOT_AGAIN_AFTER + TURN_EACH * u32::try_from(ahead).unwrap_or(u32::MAX)).min(TURN_AT_MOST)
+}
+const TURN_EACH: Duration = Duration::from_millis(50);
+const TURN_AT_MOST: Duration = Duration::from_secs(30);
+
+/// How long after a Shard waiting for its turn was to ask again it keeps its place: past an ask
+/// not answered within [`SNAPSHOT_ANSWER_WITHIN`]. Its sender stopped or cut off, it holds back no
+/// other for longer.
+const TURN_ASKED_WITHIN: Duration = Duration::from_secs(15);
+
+/// How long the sender of a Shard snapshot waits at most before it asks again a Node that does not
+/// answer, as one gone, or that refuses: twice as long each time from [`SNAPSHOT_AGAIN_AFTER`].
+const TURN_UNANSWERED_AT_MOST: Duration = Duration::from_secs(5);
+
 /// How long a chunk of a Shard snapshot is sent for, again while it is not answered, before its
 /// sender gives the transfer up; and how long a transfer to a Replica here waits to hear of its
-/// sender before what it imported is dropped ([`Groups::prune`]). A receiver cut off, or whose
-/// disk holds a write, for less costs the transfer nothing it sent.
+/// sender, for its first chunk too, before it gives back its turn and what it imported is dropped
+/// ([`Groups::prune`]). A receiver cut off, or whose disk holds a write, for less costs the
+/// transfer nothing it sent.
 ///
 /// shortcut: past it, or once the receiving Replica starts again, the group's Primary Replica
 /// changes or openraft pauses a transfer whose Primary Replica lost its quorum, the next transfer
@@ -448,14 +493,17 @@ where
                     }
                 }
                 GroupMessage::TakesRole => answer(groups.refuses_hand_over().map_or(Ok(()), Err)),
+                GroupMessage::TakesSnapshot { transfer, vote } => {
+                    answer(groups.takes_snapshot(shard, &replica, transfer, vote))
+                }
                 GroupMessage::SnapshotChunk {
                     transfer,
                     n,
                     records,
-                    vote,
+                    vote: _,
                 } => {
-                    let first = (n == 0).then_some(vote);
-                    let taking = groups.taking(shard, &replica, transfer, first);
+                    let bytes = records.as_bytes().map_or(0, Vec::len);
+                    let taking = groups.taking(shard, &replica, transfer, bytes);
                     // Its Node's stop lets go of both while it waits on a disk.
                     drop((groups, replica));
                     answer(match taking {
@@ -464,7 +512,7 @@ where
                     })
                 }
                 GroupMessage::SnapshotEnd { transfer, vote } => {
-                    let taking = groups.taking(shard, &replica, transfer, None);
+                    let taking = groups.taking(shard, &replica, transfer, 0);
                     let raft = raft.clone();
                     drop((groups, replica));
                     answer(match taking {
@@ -524,13 +572,26 @@ where
     })
 }
 
-/// A Shard snapshot in transfer to a Replica here: its number, the Replica it is for, when its
-/// sender was last heard, by a chunk or its end, one sent again too, and how far it is.
+/// A Shard snapshot in transfer to a Replica here, begun as its turn came: its number, the Replica
+/// it is for, when it began and the bytes of its chunks since, when its sender was last heard, by
+/// an ask, a chunk or its end, one sent again too, and how far it is.
 struct Incoming {
     transfer: u64,
     replica: Weak<Replica>,
+    began: Instant,
+    bytes: u64,
     heard: Instant,
     state: Arc<tokio::sync::Mutex<Transfer>>,
+}
+
+/// A Shard whose Replica here waits for its turn to be sent a Shard snapshot
+/// ([`Groups::takes_snapshot`]).
+struct Waiting {
+    /// Its place, the lowest first: Data Replicas, one being added in place of another among them,
+    /// before Search-only Replicas, then by when it first asked.
+    place: (bool, Instant),
+    /// Until when it keeps it, unless it asks again.
+    until: Instant,
 }
 
 /// How far a Shard snapshot in transfer to a Replica here is. The one message of it being taken
@@ -556,21 +617,36 @@ impl Incoming {
         silent >= SNAPSHOT_IDLE && self.state.try_lock().is_ok()
     }
 
+    /// Whether it still has its turn: neither over nor given up, by its sender neither.
+    fn under_way(&self, now: Instant) -> bool {
+        let silent = now.saturating_duration_since(self.heard);
+        (self.state.try_lock()).map_or(true, |state| {
+            matches!(*state, Transfer::Next(..)) && silent < SNAPSHOT_IDLE
+        })
+    }
+
+    /// Whether it comes slower than 1 MiB a second, a minute after it began or later: from a slow
+    /// sender or link, to a disk that holds a write, or its end being installed.
+    fn slow(&self, now: Instant) -> bool {
+        let took = now.saturating_duration_since(self.began).as_secs();
+        took >= 60 && self.bytes < took << 20
+    }
+
     /// Gives the transfer up, waiting for nothing: its import ends and removes its generation by
-    /// itself. One a message is being taken of ends as its Replica stopped, or as [`Self::ended`]
-    /// has it.
-    fn give_up(&self) {
-        if let Ok(mut state) = self.state.try_lock() {
-            state.give_up();
-        }
+    /// itself. One a message is being taken of is not, but as its Replica stopped. Whether nothing
+    /// of it is left.
+    fn given_up(&self) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        state.give_up();
+        !matches!(&*state, Transfer::GivenUp(Some(import)) if !import.is_finished())
     }
 
     /// Gives the transfer up, and waits until what of it was being taken is, and its import ended
     /// and removed its generation.
     async fn ended(&self) {
-        let mut state = self.state.lock().await;
-        state.give_up();
-        while matches!(&*state, Transfer::GivenUp(Some(import)) if !import.is_finished()) {
+        while !self.given_up() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -597,8 +673,6 @@ struct Taking {
     /// this future runs on the sender's, whose end would wait for this Node's disk.
     on: tokio::runtime::Handle,
     state: Arc<tokio::sync::Mutex<Transfer>>,
-    /// The transfer to the same Replica that this one's first chunk ends.
-    replaced: Option<Incoming>,
 }
 
 impl Taking {
@@ -626,7 +700,7 @@ impl Taking {
             Transfer::Over(why) => return why.clone().answer(),
             Transfer::GivenUp(_) => return Err(GIVEN_UP.to_owned()),
         }
-        let (replica, replaced) = (self.replica, self.replaced);
+        let replica = self.replica;
         let take = move || {
             let panicked = NotInstalled {
                 why: format!("taking chunk {n} panicked"),
@@ -646,14 +720,7 @@ impl Taking {
             *state = Transfer::Next(n + 1, receiver);
             Ok(Ok(()))
         };
-        let taken = self.on.spawn(async move {
-            // The disk holds one import of a Shard at a time: the transfer before goes first.
-            if let Some(replaced) = replaced {
-                replaced.ended().await;
-            }
-            tokio::task::spawn_blocking(take).await
-        });
-        let taken = taken.await.and_then(|taken| taken);
+        let taken = self.on.spawn_blocking(take).await;
         taken.unwrap_or_else(|e| Err(e.to_string()))
     }
 
@@ -753,7 +820,7 @@ impl Network {
             chunk_bytes: self.chunk_bytes,
             refusals: Backoff::default(),
             wait: Arc::new(Mutex::new(SNAPSHOT_AGAIN_AFTER)),
-            late: AtomicBool::new(false),
+            transfer: None,
             shard_incarnation: self.shard_incarnation,
         }
     }
@@ -781,9 +848,9 @@ struct ToReplica {
     refusals: Backoff,
     /// How long after the last message that failed openraft sends the next ([`Self::backoff`]).
     wait: Arc<Mutex<Duration>>,
-    /// The last Shard snapshot's receiver took its first chunk only once the purge had passed it:
-    /// the next holds the purge however late it is answered.
-    late: AtomicBool,
+    /// The transfer whose turn is asked for, or came while its Shard snapshot is captured
+    /// ([`Self::turn`]).
+    transfer: Option<u64>,
     shard_incarnation: u64,
 }
 
@@ -856,12 +923,10 @@ impl ToReplica {
     /// again where no answer came within [`SNAPSHOT_ANSWER_WITHIN`], `within` in all, as the
     /// receiver answers one it has as it did, or waits for its disk to be done with it
     /// ([`Transfer`]). So neither a message lost nor a disk that held a write costs the transfer.
-    /// `unanswered` is called before it is sent again.
     async fn send<T: DeserializeOwned>(
         &self,
         message: impl Fn() -> GroupMessage,
         within: Duration,
-        unanswered: impl Fn() + Send,
     ) -> Result<T, NotInstalled> {
         let by = Instant::now() + within;
         loop {
@@ -872,7 +937,6 @@ impl ToReplica {
                 Ok(Ok(Err(why))) => (why, true),
                 Ok(Err(why)) => (why, false),
                 Err(_) if Instant::now() + SNAPSHOT_AGAIN_AFTER < by => {
-                    unanswered();
                     tokio::time::sleep(SNAPSHOT_AGAIN_AFTER).await;
                     continue;
                 }
@@ -880,6 +944,88 @@ impl ToReplica {
             };
             return Err(NotInstalled { why, lasting });
         }
+    }
+
+    /// Waits until the Node of the Replica takes transfer `transfer` ([`Groups::takes_snapshot`]):
+    /// `snapshot`, if it does at the first ask. Else it is dropped there, before the wait, and with
+    /// it its retention pin and its hold on this Replica's purge (RS5), so a wait holds nothing and
+    /// is a task asleep; and none is returned once it does, for openraft to capture another. So too
+    /// where no answer comes, as from a Node gone, however long it is.
+    async fn turn(
+        &self,
+        transfer: u64,
+        vote: VoteOf<Types>,
+        snapshot: SnapshotOf<Types, ShardSnapshot>,
+    ) -> Option<SnapshotOf<Types, ShardSnapshot>> {
+        let mut snapshot = Some(snapshot);
+        let mut unanswered = SNAPSHOT_AGAIN_AFTER;
+        loop {
+            let ask = GroupMessage::TakesSnapshot { transfer, vote };
+            let answer = self.ask::<Turn>(ask, SNAPSHOT_ANSWER_WITHIN).await;
+            let (why, again) = match answer.unwrap_or_else(|e| Err(e.to_string())) {
+                Ok(Turn::Yours) => return snapshot,
+                Ok(Turn::Wait { ahead, again_ms }) => {
+                    unanswered = SNAPSHOT_AGAIN_AFTER;
+                    let again = Duration::from_millis(again_ms);
+                    (format!("{ahead} to go first"), again)
+                }
+                Err(why) => {
+                    let again = unanswered;
+                    unanswered = (again * 2).min(TURN_UNANSWERED_AT_MOST);
+                    (why, again)
+                }
+            };
+            if snapshot.take().is_some() {
+                let (shard, node) = (self.shard.label(), Uuid::from_u128(self.to));
+                tracing::info!(%shard, %node, why, "a Shard snapshot waits until the Node takes it, dropped meanwhile");
+            }
+            tokio::time::sleep(again).await;
+        }
+    }
+
+    /// Sends Shard snapshot `snapshot` as transfer `transfer`, whose turn it is: its chunks, one in
+    /// flight, then its end, each again while it is not answered ([`Self::send`]).
+    async fn send_whole(
+        &self,
+        transfer: u64,
+        vote: VoteOf<Types>,
+        snapshot: ShardSnapshot,
+    ) -> Result<SnapshotResponse<Types>, NotInstalled> {
+        // The snapshot, its retention pin and its hold on this Replica's purge with it (RS5),
+        // is let go of once the transfer ends, its end answered, or is given up: let go of
+        // once read, the purge passed it while the receiver imported and installed it, which
+        // left that Replica behind the purge again, and sent another.
+        let chunk_bytes = self.chunk_bytes;
+        let unread = |n: u64, e: &dyn Display| NotInstalled {
+            why: format!("reading its chunk {n}: {e}"),
+            lasting: true,
+        };
+        // Each chunk is read off the runtime, one ahead of the one sent, on a thread held no
+        // longer than that: held while the receiver is waited for, those of the transfers to a
+        // Node gone were all the runtime has, and no Shard here was captured or, waiting for
+        // that, applied anything, for a minute at a time (thoth-ng-5eyq.125).
+        let read = |mut records: snapshot::Records| {
+            tokio::task::spawn_blocking(move || (next_chunk(&mut records, chunk_bytes), records))
+        };
+        let mut n = 0;
+        let mut next = read(snapshot.records().map_err(|e| unread(n, &e))?);
+        loop {
+            let (chunk, rest) = next.await.map_err(|e| unread(n, &e))?;
+            let Some(records) = chunk.map_err(|e| unread(n, &e))? else {
+                break;
+            };
+            next = read(rest);
+            let message = || GroupMessage::SnapshotChunk {
+                transfer,
+                n,
+                records: ciborium::Value::Bytes(records.clone()),
+                vote,
+            };
+            let () = self.send(message, SNAPSHOT_IDLE).await?;
+            n += 1;
+        }
+        let message = || GroupMessage::SnapshotEnd { transfer, vote };
+        self.send(message, SNAPSHOT_END_WITHIN).await
     }
 
     /// A Shard snapshot, begun `took` ago, was not installed: openraft sends the next after
@@ -950,7 +1096,8 @@ impl RaftNetworkV2<Types> for ToReplica {
 
     /// Sends a Shard snapshot to a Replica behind the retained Replication WAL, a Data Replica
     /// or a Search-only Replica its Primary Replica just added, at its Replica incarnation's
-    /// Node (INVARIANTS.md RS8): its records read off the runtime, in chunks of about
+    /// Node (INVARIANTS.md RS8), once that Node takes it ([`Self::turn`]): its records read off the
+    /// runtime, in chunks of about
     /// [`SNAPSHOT_CHUNK_BYTES`], one in flight, each imported on the receiver into a new Replica
     /// generation as it comes; then its end, which the receiver opens and installs
     /// (INVARIANTS.md RS7). Each is sent again while it is not answered ([`Self::send`]).
@@ -963,69 +1110,25 @@ impl RaftNetworkV2<Types> for ToReplica {
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        let began = Instant::now();
-        let late = std::mem::take(self.late.get_mut());
-        let send = async {
-            let transfer = seed();
-            // The snapshot, its retention pin and its hold on this Replica's purge with it (RS5),
-            // is let go of once the transfer ends, its end answered, or is given up: let go of
-            // once read, the purge passed it while the receiver imported and installed it, which
-            // left that Replica behind the purge again, and sent another. The purge alone is let
-            // go of once a first try of the first chunk is not answered, as by a Node gone, tried
-            // for a minute at a time, and held again at the answer: past the snapshot by then, the
-            // transfer starts again, and holds it throughout, as each from a receiver that answers
-            // so late would be overtaken.
-            let (snapshot, chunk_bytes) = (snapshot.snapshot, self.chunk_bytes);
-            let unread = |n: u64, e: &dyn Display| NotInstalled {
-                why: format!("reading its chunk {n}: {e}"),
-                lasting: true,
-            };
-            // Each chunk is read off the runtime, one ahead of the one sent, on a thread held no
-            // longer than that: held while the receiver is waited for, those of the transfers to a
-            // Node gone were all the runtime has, and no Shard here was captured or, waiting for
-            // that, applied anything, for a minute at a time (thoth-ng-5eyq.125).
-            let read = |mut records: snapshot::Records| {
-                tokio::task::spawn_blocking(move || {
-                    (next_chunk(&mut records, chunk_bytes), records)
-                })
-            };
-            let mut n = 0;
-            let hold = snapshot.purge_hold().map_err(|e| unread(n, &e))?;
-            let mut next = read(snapshot.records().map_err(|e| unread(n, &e))?);
-            loop {
-                let (chunk, rest) = next.await.map_err(|e| unread(n, &e))?;
-                let Some(records) = chunk.map_err(|e| unread(n, &e))? else {
-                    break;
-                };
-                next = read(rest);
-                let message = || GroupMessage::SnapshotChunk {
-                    transfer,
-                    n,
-                    records: ciborium::Value::Bytes(records.clone()),
-                    vote,
-                };
-                let unanswered = || {
-                    if n == 0 && !late {
-                        hold.release();
-                    }
-                };
-                let () = self.send(message, SNAPSHOT_IDLE, unanswered).await?;
-                if n == 0 && !hold.take() {
-                    self.late.store(true, Ordering::Relaxed);
-                    return Err(NotInstalled {
-                        why: "its receiver took the first chunk only once the Replication WAL was \
-                              purged past it"
-                            .to_owned(),
-                        lasting: false,
-                    });
-                }
-                n += 1;
-            }
-            let message = || GroupMessage::SnapshotEnd { transfer, vote };
-            self.send(message, SNAPSHOT_END_WITHIN, || {}).await
+        let transfer = *self.transfer.get_or_insert_with(seed);
+        let mut cancel = pin!(cancel);
+        let snapshot = tokio::select! {
+            snapshot = self.turn(transfer, vote, snapshot) => snapshot,
+            closed = &mut cancel => return Err(StreamingError::Closed(closed)),
         };
+        let Some(snapshot) = snapshot else {
+            // No failure: openraft captures the next at once, well within the time its turn is
+            // kept ([`SNAPSHOT_IDLE`]).
+            *lock(&self.wait) = Duration::ZERO;
+            let why = "its turn came: another is captured";
+            return Err(Unreachable::<Types>::from_string(why).into());
+        };
+        self.transfer = None;
+        let (shard, node) = (self.shard.label(), Uuid::from_u128(self.to));
+        tracing::info!(%shard, %node, "a Shard snapshot's transfer begins");
+        let began = Instant::now();
         let sent = tokio::select! {
-            sent = send => sent,
+            sent = self.send_whole(transfer, vote, snapshot.snapshot) => sent,
             closed = cancel => return Err(StreamingError::Closed(closed)),
         };
         let NotInstalled { why, lasting } = match sent {
@@ -1033,11 +1136,8 @@ impl RaftNetworkV2<Types> for ToReplica {
             Err(e) => e,
         };
         let warn = self.failed(lasting, began.elapsed());
-        let (shard, wait) = (self.shard.label(), *lock(&self.wait));
-        let why = format!(
-            "a Shard snapshot to Node {}: {why}",
-            Uuid::from_u128(self.to)
-        );
+        let wait = *lock(&self.wait);
+        let why = format!("a Shard snapshot to Node {node}: {why}");
         match warn {
             true => {
                 tracing::warn!(%shard, why, ?wait, "Shard snapshot refused by the Replica it is for, or not read here: sent again after a longer wait each time")
@@ -1206,9 +1306,12 @@ pub struct Groups {
     /// Whether the Replica of each Shard started here since this Node's start has its Replication
     /// WAL still to read back ([`Self::opening`]).
     unread: Arc<Mutex<HashMap<ShardIdentity, bool>>>,
-    /// The Shard snapshot in transfer to each Replica here, one per Shard: a transfer's first
-    /// chunk drops the one before it, and its end takes it.
+    /// The Shard snapshot in transfer to each Replica here, one per Shard: a transfer's turn
+    /// replaces the one before it.
     incoming: Mutex<HashMap<ShardIdentity, Incoming>>,
+    /// The Shards whose Replica here waits for its turn, locked after `incoming`. Neither is held
+    /// across a wait on a disk.
+    waiting: Mutex<HashMap<ShardIdentity, Waiting>>,
     /// Each group's openraft configuration before its timing: `group::config`, or a test's.
     raft: Arc<openraft::Config>,
     /// This Node's `server.replication_heartbeat`.
@@ -1882,6 +1985,7 @@ impl Groups {
             overtaken: Arc::default(),
             unread: Arc::default(),
             incoming: Mutex::default(),
+            waiting: Mutex::default(),
             raft: group::config(),
             file: ServerConfig::default().replication_heartbeat,
             timed: Arc::default(),
@@ -2424,56 +2528,105 @@ impl Groups {
                 .is_some_and(|(c, at)| c.shards[at].data_replicas.contains(&node))
     }
 
-    /// What a chunk or the end of Shard snapshot transfer `transfer` to `replica`, this Node's
-    /// Replica of Shard `shard`, is taken with. Its first chunk, sent under vote `first`, begins
-    /// it, in place of any to the Shard before, unless that vote is behind the Replica's own: a
-    /// sender that is no longer its Primary Replica imports nothing. Any other message must be of
-    /// the transfer begun, to this Replica: one started again meanwhile lost what it imported.
+    /// Whether this Node takes Shard snapshot transfer `transfer` to `replica`, its Replica of Shard
+    /// `shard`, asked under `vote`, now: it is begun then, unless that vote is behind the Replica's
+    /// own, as a sender that is no longer its Primary Replica imports nothing. It takes
+    /// [`TAKEN_AT_ONCE`], [`TAKEN_AT_MOST`] with those that come slowly; the others wait, each in
+    /// its place ([`Waiting::place`]), which a Shard keeps as its Primary Replica changes.
+    ///
+    /// Any other transfer to the Shard is given up, its sender having begun this one or lost its
+    /// role. This one waits until nothing of that one is left, as the disk holds one import of a
+    /// Shard at a time: where it holds a write for good, the sender so captures no other meanwhile.
+    fn takes_snapshot(
+        &self,
+        shard: ShardIdentity,
+        replica: &Arc<Replica>,
+        transfer: u64,
+        vote: VoteOf<Types>,
+    ) -> Result<Turn, String> {
+        let (own, id) = {
+            let m = replica.raft().metrics();
+            let m = m.borrow_watched();
+            (m.vote, m.id)
+        };
+        if vote < own {
+            return Err(format!(
+                "transfer {transfer} under vote {vote}, behind this Replica's {own}"
+            ));
+        }
+        let now = Instant::now();
+        let mut incoming = lock(&self.incoming);
+        let mut waiting = lock(&self.waiting);
+        // Its stop takes it out of the members, then forgets both: none begins or waits after.
+        match lock(&self.members).get(&shard) {
+            Some(Member::Running(running)) if Arc::ptr_eq(running, replica) => {}
+            _ => return Err("the receiving Replica stopped".to_owned()),
+        }
+        let mut left = false;
+        if let Some(before) = incoming.get_mut(&shard) {
+            if before.transfer == transfer && before.under_way(now) {
+                before.heard = now;
+                return Ok(Turn::Yours);
+            }
+            left = !before.given_up();
+        }
+        waiting.retain(|_, w| now < w.until);
+        let first_asked = (id != self.node.as_u128(), now);
+        let place = waiting.get(&shard).map_or(first_asked, |w| w.place);
+        let ahead = waiting.values().filter(|w| w.place < place).count();
+        let under_way = incoming.values().filter(|i| i.under_way(now));
+        let (slow, fast): (Vec<_>, Vec<_>) = under_way.partition(|i| i.slow(now));
+        let free = (TAKEN_AT_ONCE.saturating_sub(fast.len()))
+            .min(TAKEN_AT_MOST.saturating_sub(fast.len() + slow.len()));
+        if left || ahead >= free {
+            let again = turn_again(ahead);
+            let until = now + again + TURN_ASKED_WITHIN;
+            waiting.insert(shard, Waiting { place, until });
+            return Ok(Turn::Wait {
+                ahead: ahead as u64,
+                again_ms: again.as_millis() as u64,
+            });
+        }
+        waiting.remove(&shard);
+        let begun = Transfer::Next(0, Box::new(replica.receive_snapshot()));
+        let begun = Incoming {
+            transfer,
+            replica: Arc::downgrade(replica),
+            began: now,
+            bytes: 0,
+            heard: now,
+            state: Arc::new(tokio::sync::Mutex::new(begun)),
+        };
+        incoming.insert(shard, begun);
+        Ok(Turn::Yours)
+    }
+
+    /// What a chunk of `bytes`, or the end, of Shard snapshot transfer `transfer` to `replica`, this
+    /// Node's Replica of Shard `shard`, is taken with. It must be of the transfer begun
+    /// ([`Self::takes_snapshot`]), to this Replica: one started again meanwhile lost what it
+    /// imported.
     fn taking(
         &self,
         shard: ShardIdentity,
         replica: &Arc<Replica>,
         transfer: u64,
-        first: Option<VoteOf<Types>>,
+        bytes: usize,
     ) -> Result<Taking, String> {
-        let own = replica.raft().metrics().borrow_watched().vote;
-        if let Some(vote) = first.filter(|vote| *vote < own) {
-            return Err(format!(
-                "transfer {transfer} under vote {vote}, behind this Replica's {own}"
-            ));
-        }
         let running = self.running.get().ok_or("no group runs here")?;
-        let taking = |state, replaced| Taking {
-            replica: Arc::downgrade(replica),
-            on: running.runtime.handle().clone(),
-            state,
-            replaced,
-        };
         let mut incoming = lock(&self.incoming);
         let ours = |i: &&mut Incoming| {
             i.transfer == transfer && std::ptr::eq(i.replica.as_ptr(), Arc::as_ptr(replica))
         };
-        if let Some(i) = incoming.get_mut(&shard).filter(ours) {
-            i.heard = Instant::now();
-            return Ok(taking(Arc::clone(&i.state), None));
-        }
-        if first.is_none() {
+        let Some(i) = incoming.get_mut(&shard).filter(ours) else {
             return Err(format!("transfer {transfer}, not begun here"));
-        }
-        // Its stop takes it out of the members, then gives up the transfer to it: none begins after.
-        match lock(&self.members).get(&shard) {
-            Some(Member::Running(running)) if Arc::ptr_eq(running, replica) => {}
-            _ => return Err("the receiving Replica stopped".to_owned()),
-        }
-        let begun = Transfer::Next(0, Box::new(replica.receive_snapshot()));
-        let state = Arc::new(tokio::sync::Mutex::new(begun));
-        let begun = Incoming {
-            transfer,
-            replica: Arc::downgrade(replica),
-            heard: Instant::now(),
-            state: Arc::clone(&state),
         };
-        Ok(taking(state, incoming.insert(shard, begun)))
+        i.heard = Instant::now();
+        i.bytes += bytes as u64;
+        Ok(Taking {
+            replica: Arc::downgrade(replica),
+            on: running.runtime.handle().clone(),
+            state: Arc::clone(&i.state),
+        })
     }
 
     /// The Node the next op of replicated Shard `identity`, of the Data Replicas `replicas`,
@@ -3085,15 +3238,17 @@ impl Groups {
     /// open removes (INVARIANTS.md RS7). Another stop, whose caller may remove the Replica's
     /// state next, waits [`LET_GO_WITHIN`] at most.
     fn stop_by(&self, identity: ShardIdentity, by: Option<Instant>) {
-        // Before its transfer: one begins only to a Replica among the members ([`Self::taking`]).
+        // Before its transfer and its place among those waiting for one, as either is only a
+        // Replica's among the members ([`Self::takes_snapshot`]).
         let member = lock(&self.members).remove(&identity);
         self.overtaken.notify_waiters();
+        lock(&self.waiting).remove(&identity);
         let transfer = match by {
             None => lock(&self.incoming).remove(&identity),
             Some(_) => {
                 // Kept until the groups' drop, which a process's end does not wait for either.
                 if let Some(transfer) = lock(&self.incoming).get(&identity) {
-                    transfer.give_up();
+                    transfer.given_up();
                 }
                 None
             }
@@ -4986,6 +5141,17 @@ mod tests {
     /// Starts the Replica of Shard `shard_id` under `dir`, the only one of its group, on `groups`,
     /// whose timing is decided. Its Shard, as its host holds it until the Replica does.
     fn start_one(groups: &Groups, engine: &Engine, dir: &Path, shard_id: u32) -> Arc<Shard> {
+        start_as(groups, engine, dir, shard_id, groups.node.as_u128())
+    }
+
+    /// [`start_one`], its Replica under `id`: a Search-only Replica's where not its Node's.
+    fn start_as(
+        groups: &Groups,
+        engine: &Engine,
+        dir: &Path,
+        shard_id: u32,
+        id: NodeId,
+    ) -> Arc<Shard> {
         let (fs, identity): (Arc<dyn Fs>, _) = (Arc::new(RealFs), shard_of(shard_id));
         let root = dir.join(format!("collections/c/shard-{shard_id}"));
         let clock = Arc::new(SystemClock);
@@ -5002,7 +5168,7 @@ mod tests {
         let published: Published = Arc::new(|_| unreachable!("nothing is installed"));
         groups.start(
             identity,
-            groups.node.as_u128(),
+            id,
             Arc::clone(&shard),
             placement,
             root.join("wal"),
@@ -5021,11 +5187,17 @@ mod tests {
         }
     }
 
-    /// The groups of a Node alone, its one Replica, of Shard 1, running as the Primary Replica.
-    fn one_replica(dir: &Path) -> (Groups, Arc<Replica>) {
+    /// The groups of a Node alone, their timing decided, no Replica started yet.
+    fn timed_groups() -> Groups {
         let groups = groups_of(Uuid::from_u128(2));
         let decided = (Timing::of(1_000), group::config());
         assert!(groups.timed.decided.set(decided).is_ok());
+        groups
+    }
+
+    /// The groups of a Node alone, its one Replica, of Shard 1, running as the Primary Replica.
+    fn one_replica(dir: &Path) -> (Groups, Arc<Replica>) {
+        let groups = timed_groups();
         let _host = start_one(&groups, &engine_in(dir), dir, 1);
         until("it runs", || !groups.running_replicas().is_empty());
         let (_, replica) = groups.running_replicas().pop().unwrap();
@@ -5237,10 +5409,11 @@ mod tests {
     }
 
     /// thoth-ng-5eyq.26.5: a chunk of a Shard snapshot sent again is answered as it was, one out
-    /// of order refused, and a transfer another's first chunk replaced takes no more. A transfer
+    /// of order refused, and a transfer another's turn replaced takes no more. A transfer
     /// is given up as idle once its sender was not heard for [`SNAPSHOT_IDLE`]: a chunk sent
     /// again is heard, and one whose chunk or end is being taken is not idle, however long its
-    /// disk holds it. None begins to a Replica stopped.
+    /// disk holds it. None begins to a Replica stopped, under a vote behind the Replica's, or by a
+    /// chunk whose turn was not asked for.
     #[test]
     fn a_shard_snapshot_s_chunk_sent_again_is_answered_and_keeps_its_transfer_and_none_is_idle_while_taken(
     ) {
@@ -5251,15 +5424,21 @@ mod tests {
         let vote = || replica.raft().metrics().borrow_watched().vote;
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let none = || ciborium::Value::Bytes(Vec::new());
+        let ask = |transfer, vote| groups.takes_snapshot(identity, &replica, transfer, vote);
         let chunk = |transfer, n: u64| {
-            let first = (n == 0).then(vote);
-            let taking = groups.taking(identity, &replica, transfer, first)?;
+            let taking = groups.taking(identity, &replica, transfer, 0)?;
             runtime.block_on(taking.chunk(n, none()))
         };
         let refused = |answer: Result<Imported<()>, String>, why: &str| {
             let said = answer.unwrap_err();
             assert!(said.contains(why), "{said}");
         };
+        refused(chunk(7, 0), "not begun here");
+        until("it stood for election", || vote().leader_id.term > 0);
+        let stale = ask(7, VoteOf::<Types>::new(0, 9)).unwrap_err();
+        assert!(stale.contains("behind this Replica's"), "{stale}");
+        refused(chunk(7, 0), "not begun here");
+        assert_eq!(ask(7, vote()), Ok(Turn::Yours));
         assert_eq!(chunk(7, 0), Ok(Ok(())));
         assert_eq!(chunk(7, 1), Ok(Ok(())));
         assert_eq!(chunk(7, 1), Ok(Ok(())), "sent again");
@@ -5284,12 +5463,17 @@ mod tests {
         silence();
         groups.prune(&catalog);
         refused(chunk(7, 4), "not begun here");
+        assert_eq!(ask(8, vote()), Ok(Turn::Yours));
         assert_eq!(chunk(8, 0), Ok(Ok(())));
-        assert_eq!(chunk(9, 0), Ok(Ok(())));
+        assert_eq!(ask(9, vote()), Ok(Turn::Yours));
         refused(chunk(8, 1), "not begun here");
-        assert_eq!(chunk(9, 1), Ok(Ok(())));
+        assert_eq!(chunk(9, 0), Ok(Ok(())));
         groups.stop(identity);
-        refused(chunk(10, 0), "stopped");
+        assert_eq!(
+            ask(10, vote()),
+            Err("the receiving Replica stopped".to_owned())
+        );
+        refused(chunk(9, 1), "not begun here");
     }
 
     /// thoth-ng-5eyq.125: a Shard snapshot's transfer to a Replica that does not answer holds no
@@ -5315,10 +5499,9 @@ mod tests {
             // Its Node has no Catalog to find the other's address by: no message is answered.
             let mut network = groups.network(shard_of(1), 0);
             network.chunk_bytes = 1;
-            let mut to = network.to(9);
+            let to = network.to(9);
             let vote = replica.raft().metrics().borrow_watched().vote;
-            let option = RPCOption::new(Duration::from_secs(1));
-            let sent = to.full_snapshot(vote, snapshot, std::future::pending(), option);
+            let sent = to.send_whole(7, vote, snapshot.snapshot);
             let others = async {
                 // Past what is read ahead.
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -5342,8 +5525,10 @@ mod tests {
         let vote = || replica.raft().metrics().borrow_watched().vote;
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let chunk = |transfer, n: u64, records: &[u8]| {
-            let first = (n == 0).then(vote);
-            let taking = groups.taking(shard_of(1), &replica, transfer, first)?;
+            if n == 0 {
+                groups.takes_snapshot(shard_of(1), &replica, transfer, vote())?;
+            }
+            let taking = groups.taking(shard_of(1), &replica, transfer, 0)?;
             runtime.block_on(taking.chunk(n, ciborium::Value::Bytes(records.to_vec())))
         };
         let damaged = [0; 3];
@@ -5355,6 +5540,253 @@ mod tests {
         runtime.block_on(replica.shutdown());
         assert_eq!(chunk(8, 1, &damaged), Err(why.clone()));
         assert_eq!(chunk(8, 1, &damaged), Err(why), "sent again");
+    }
+
+    /// A Node that answers each ask for a turn as scripted, and takes every chunk and end; the
+    /// messages it was sent, by kind and transfer, and how many Shard snapshots of `shard`, their
+    /// sender's, were held then.
+    struct Scripted {
+        turns: Mutex<std::collections::VecDeque<Turn>>,
+        sent: Mutex<Vec<(&'static str, u64)>>,
+        held: Mutex<Vec<usize>>,
+        shard: Arc<Shard>,
+    }
+
+    impl Transport for Scripted {
+        fn call(&self, _: &str, request: Vec<u8>) -> crate::transport::Answer {
+            let call = ciborium::from_reader::<GroupCall, _>(&request[..]).unwrap();
+            let GroupCall::ShardGroup { message, .. } = call;
+            let taken = Ok::<Imported<()>, String>(Ok(()));
+            let (kind, transfer, answer) = match message {
+                GroupMessage::TakesSnapshot { transfer, .. } => {
+                    let turn = lock(&self.turns).pop_front().expect("one ask more");
+                    ("ask", transfer, cbor(&Ok::<_, String>(turn)))
+                }
+                GroupMessage::SnapshotChunk { transfer, .. } => ("chunk", transfer, cbor(&taken)),
+                GroupMessage::SnapshotEnd { transfer, vote } => {
+                    let installed = SnapshotResponse::<Types>::new(vote);
+                    let installed = Ok::<Imported<_>, String>(Ok(installed));
+                    ("end", transfer, cbor(&installed))
+                }
+                _ => unreachable!("no other message"),
+            };
+            lock(&self.sent).push((kind, transfer));
+            lock(&self.held).push(self.shard.retention_pins().len());
+            Box::pin(async move { Ok(answer) })
+        }
+        fn call_fresh(&self, _: &str, _: Vec<u8>, _: Duration) -> crate::transport::Answer {
+            unreachable!("no message of a group goes so")
+        }
+        fn while_gone(&self, _: &str) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async {})
+        }
+    }
+
+    /// thoth-ng-5eyq.126: the sender of a Shard snapshot told to wait for its turn drops it, its pin
+    /// and its hold on the purge with it, and has openraft capture another once its turn comes, with
+    /// no wait before it, however long the one after its last failure: its turn is kept for
+    /// [`SNAPSHOT_IDLE`] only. The same transfer then goes, and the next asks under a number of its
+    /// own. It tells once that it waits, once as each transfer begins, and warns of nothing, as it
+    /// is no failure. Fails with the snapshot kept while it waits, and with the wait left as the
+    /// failure set it, ten minutes.
+    #[test]
+    fn a_sender_told_to_wait_holds_no_shard_snapshot_and_has_one_captured_at_once_as_its_turn_comes(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_groups, replica) = one_replica(dir.path());
+        let addr = crate::catalog::NodeAddr {
+            release: Some(Level::REPLICATION.to_string()),
+            ..Default::default()
+        };
+        let cluster = crate::catalog::Cluster::default();
+        let (fs, at) = (Arc::new(RealFs), dir.path().join("catalog"));
+        let store = Arc::new(CatalogStore::open(fs, &at, addr, cluster).unwrap());
+        let node = store.id().as_u128();
+        let reached = || address_of(&store.snapshot(), shard_of(1), node).is_ok();
+        until("its address, at the level of Replication", reached);
+        let there = Arc::new(Scripted {
+            turns: Mutex::default(),
+            sent: Mutex::default(),
+            held: Mutex::default(),
+            shard: replica.shard().unwrap(),
+        });
+        let network = Network {
+            shard: shard_of(1),
+            transport: Arc::clone(&there) as Arc<dyn Transport>,
+            catalog: Arc::downgrade(&store),
+            chunk_bytes: SNAPSHOT_CHUNK_BYTES,
+            shard_incarnation: 0,
+        };
+        // Long enough for a pin to be released.
+        let (ahead, again_ms) = (2, 1_000);
+        let wait = || Turn::Wait { ahead, again_ms };
+        lock(&there.turns).extend([wait(), wait(), Turn::Yours, Turn::Yours, Turn::Yours]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut to = network.to(node);
+        let mut waits = to.backoff().unwrap();
+        to.failed(true, Duration::from_secs(3 * 3_600));
+        assert_eq!(waits.next(), Some(SNAPSHOT_REFUSED_AT_MOST));
+        let mut send = || {
+            runtime.block_on(async {
+                let leads = |m: &openraft::RaftMetrics<Types>| m.current_leader == Some(m.id);
+                let wait = replica.raft().wait(Some(Duration::from_secs(30)));
+                wait.metrics(leads, "the Primary Replica").await.unwrap();
+                let snapshot = replica.raft().get_snapshot().await.unwrap().unwrap();
+                let vote = replica.raft().metrics().borrow_watched().vote;
+                let option = RPCOption::new(Duration::from_secs(1));
+                let sent = to.full_snapshot(vote, snapshot, std::future::pending(), option);
+                sent.await.is_ok()
+            })
+        };
+        let log = dir.path().join("log");
+        let file = Arc::new(std::fs::File::create(&log).unwrap());
+        let logs = crate::json_logs(file, crate::log_filter(None).unwrap());
+        let _logs = tracing::subscriber::set_default(logs);
+        assert!(!send(), "told to wait: another is to be captured");
+        assert_eq!(waits.next(), Some(Duration::ZERO));
+        let asked = std::mem::take(&mut *lock(&there.sent));
+        let transfer = asked[0].1;
+        assert_eq!(asked, [("ask", transfer); 3]);
+        let held = std::mem::take(&mut *lock(&there.held));
+        assert_eq!((held[0], held[2]), (1, 0), "while it waits");
+        assert!(send(), "its turn came");
+        let sent = std::mem::take(&mut *lock(&there.sent));
+        assert_eq!(sent.first(), Some(&("ask", transfer)));
+        assert_eq!(sent.last(), Some(&("end", transfer)));
+        assert!(sent.len() > 2, "{sent:?}");
+        assert!(send());
+        assert_ne!(lock(&there.sent)[0].1, transfer, "the next transfer");
+        let log = std::fs::read_to_string(&log).unwrap();
+        let ours = |l: &&str| l.contains("\"thoth_server::groups\"");
+        let told = |what: &str| {
+            log.lines()
+                .filter(ours)
+                .filter(|l| l.contains(what))
+                .count()
+        };
+        let (waits, begins) = (
+            "a Shard snapshot waits",
+            "a Shard snapshot's transfer begins",
+        );
+        assert_eq!((told(waits), told(begins), told("")), (1, 2, 3), "{log}");
+        assert!(!log.contains("\"WARN\""), "{log}");
+    }
+
+    /// thoth-ng-5eyq.126: a Node takes [`TAKEN_AT_ONCE`] Shard snapshots at once, whichever Nodes
+    /// send them, the others waiting in their place: a Data Replica's before a Search-only
+    /// Replica's, then whichever asked first. A turn is given back once its transfer is refused, its
+    /// Replica stops, its sender is not heard for [`SNAPSHOT_IDLE`], its first chunk not either, or
+    /// asks for another; one a message is being taken of keeps it, and its Shard waits until that
+    /// is done. One that waits is forgotten at once as its Replica stops, and once it does not ask
+    /// again. Those that come slowly keep no other waiting, up to [`TAKEN_AT_MOST`] at once.
+    #[test]
+    fn a_node_takes_four_shard_snapshots_at_once_in_their_order_and_each_turn_is_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (groups, engine) = (timed_groups(), engine_in(dir.path()));
+        // Shard 5's is a Search-only Replica.
+        let id = |s| match s {
+            5 => 99,
+            _ => groups.node.as_u128(),
+        };
+        let start = |s| start_as(&groups, &engine, dir.path(), s, id(s));
+        let hosts: Vec<_> = (1..=12).map(start).collect();
+        until("they run", || groups.running_replicas().len() == 12);
+        // Or a stop waits for them.
+        drop(hosts);
+        let replicas: HashMap<_, _> = groups.running_replicas().into_iter().collect();
+        let ask = |s: u32, transfer| {
+            let replica = &replicas[&shard_of(s)];
+            let vote = replica.raft().metrics().borrow_watched().vote;
+            groups.takes_snapshot(shard_of(s), replica, transfer, vote)
+        };
+        let yours = |s, transfer| assert_eq!(ask(s, transfer), Ok(Turn::Yours), "Shard {s}");
+        let waits = |s, transfer, ahead: u64| {
+            let again_ms = turn_again(ahead as usize).as_millis() as u64;
+            let wait = Turn::Wait { ahead, again_ms };
+            assert_eq!(ask(s, transfer), Ok(wait), "Shard {s}");
+        };
+        let ago = |secs| Instant::now() - Duration::from_secs(secs);
+        let silent = |s| lock(&groups.incoming).get_mut(&shard_of(s)).unwrap().heard = ago(60);
+        let began = |s, at, bytes| {
+            let mut incoming = lock(&groups.incoming);
+            let i = incoming.get_mut(&shard_of(s)).unwrap();
+            (i.began, i.bytes) = (at, bytes);
+        };
+        (1..=4).for_each(|s| yours(s, 1));
+        yours(1, 1);
+        waits(5, 1, 0);
+        waits(6, 1, 0);
+        waits(7, 1, 1);
+        waits(5, 1, 2);
+        // Shard 1's is refused.
+        let damaged = ciborium::Value::Bytes(vec![0; 3]);
+        let taking = groups.taking(shard_of(1), &replicas[&shard_of(1)], 1, 3);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let refused = runtime.block_on(taking.unwrap().chunk(0, damaged));
+        assert!(matches!(refused, Ok(Err(_))), "{refused:?}");
+        waits(7, 1, 1);
+        yours(6, 1);
+        waits(7, 1, 0);
+        // Shard 2's Replica stops.
+        groups.stop(shard_of(2));
+        yours(7, 1);
+        waits(5, 1, 0);
+        // The senders of Shards 7, no chunk of it sent, and 3 are not heard.
+        silent(7);
+        yours(8, 1);
+        waits(5, 1, 0);
+        silent(3);
+        yours(5, 1);
+        // Shard 4's sender asks for another, behind those that wait.
+        waits(9, 1, 0);
+        waits(4, 2, 1);
+        yours(9, 1);
+        waits(4, 2, 0);
+        waits(10, 1, 1);
+        lock(&groups.waiting).get_mut(&shard_of(4)).unwrap().until = ago(0);
+        waits(10, 1, 0);
+        waits(11, 1, 1);
+        groups.stop(shard_of(10));
+        assert!(!lock(&groups.waiting).contains_key(&shard_of(10)));
+        waits(11, 1, 0);
+        // A chunk of Shard 6's is being taken, however long.
+        let state = Arc::clone(&lock(&groups.incoming)[&shard_of(6)].state);
+        let being_taken = state.try_lock().unwrap();
+        silent(6);
+        waits(11, 1, 0);
+        silent(8);
+        waits(6, 2, 1);
+        yours(11, 1);
+        drop(being_taken);
+        yours(6, 2);
+        // Four under way, Shards 5, 6, 9 and 11, for two minutes: as fast as 1 MiB a second, ...
+        let under_way = [5, 6, 9, 11];
+        let all = |of: [u32; 4], bytes| of.iter().for_each(|s| began(*s, ago(120), bytes));
+        all(under_way, 121 << 20);
+        waits(12, 1, 0);
+        // ... then slower.
+        all(under_way, 119 << 20);
+        for s in [12, 3, 4, 7] {
+            yours(s, 3);
+        }
+        waits(8, 3, 0);
+        all([12, 3, 4, 7], 0);
+        waits(8, 3, 0);
+        groups.stop(shard_of(5));
+        yours(8, 3);
+    }
+
+    /// thoth-ng-5eyq.126: however many Shards wait for their turn on a Node, they ask it fewer than
+    /// 120 times a second in all, and the first of them within 0.2 s.
+    #[test]
+    fn a_thousand_shards_waiting_for_their_turn_ask_fewer_than_120_times_a_second() {
+        assert_eq!(turn_again(0), SNAPSHOT_AGAIN_AFTER);
+        let asks = |ahead| 1.0 / turn_again(ahead).as_secs_f64();
+        for (shards, most) in [(40, 51.0), (400, 96.0), (1_000, 120.0)] {
+            let rate: f64 = (0..shards).map(asks).sum();
+            println!("{shards} Shards: {rate:.0} asks a second");
+            assert!(rate < most, "{shards} Shards: {rate}");
+        }
     }
 
     /// thoth-ng-5eyq.26.11: a Node has one report of a Replica's definitions in flight per Shard

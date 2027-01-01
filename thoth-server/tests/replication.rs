@@ -3461,12 +3461,12 @@ fn written(node: &Node, i: u64) {
 }
 
 /// A Data Replica's Node stopped, or hung, and past the retained Replication WAL: its Primary
-/// Replica keeps trying a Shard snapshot on it, a minute at a time, and lets go of its purge once a
-/// first try is not answered, at once or after 10 s: its Replication WAL is back to what it
-/// retains (RS5, thoth-ng-5eyq.26.4). Fails with the purge held for as long as the snapshot is
-/// tried: every entry committed since is kept.
+/// Replica keeps asking it to take a Shard snapshot, and drops the one captured once the first ask
+/// is not answered, at once or after 10 s: its Replication WAL is back to what it retains (RS5,
+/// thoth-ng-5eyq.126). Fails with the snapshot kept while the Node is asked: every entry committed
+/// since is kept.
 #[test]
-fn a_shard_snapshot_tried_on_a_node_gone_holds_no_purge_once_a_try_is_not_answered() {
+fn a_shard_snapshot_for_a_node_gone_holds_no_purge_once_an_ask_is_not_answered() {
     for hung in [false, true] {
         let network = InMemoryNetwork::new(0, Faults::default());
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -3491,8 +3491,8 @@ fn a_shard_snapshot_tried_on_a_node_gone_holds_no_purge_once_a_try_is_not_answer
             let m = m.borrow_watched().clone();
             m.last_log_index.unwrap() - m.purged.map_or(0, |l| l.index)
         };
-        // A snapshot is first tried within 20 s: let go of 10 s later, where one nothing lets go of
-        // holds the purge for a minute, so past 45 s.
+        // A snapshot is first captured within 20 s: dropped 10 s later, where one kept holds the
+        // purge, so past 45 s.
         let (since, mut i) = (Instant::now(), 10);
         while since.elapsed() < Duration::from_secs(20) || i < 200 || kept() > 64 {
             let (took, kept) = (since.elapsed(), kept());
@@ -3504,6 +3504,164 @@ fn a_shard_snapshot_tried_on_a_node_gone_holds_no_purge_once_a_try_is_not_answer
             network.resume(&id);
         }
     }
+}
+
+/// A Node back with 6 Shards behind the retained Replication WAL, whose Primary Replicas are on
+/// two Nodes, is sent four Shard snapshots at once, each Shard's in its turn, and ends with every
+/// write (thoth-ng-5eyq.126). Those that wait hold no purge: while the four are held, the two
+/// other Primary Replicas' Replication WALs stay at what they retain, as their groups commit on
+/// (RS5). Fails with no limit, six at once.
+#[test]
+fn a_node_back_with_six_shards_behind_is_sent_four_shard_snapshots_at_once_and_one_waiting_holds_no_purge(
+) {
+    const SHARDS: u32 = 6;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let configs = (dirs.iter()).map(|d| {
+        let mut config = node_config(d.path(), Duration::from_secs(30));
+        config.server.max_shards_per_collection = SHARDS;
+        config
+    });
+    let configs = retaining(configs);
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", SHARDS, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    let shards: Vec<ShardIdentity> = (0..SHARDS as usize).map(|s| c.identity(s)).collect();
+    let metrics = |node: &Node, shard| {
+        let m = replica_on(node, shard).raft().metrics();
+        let m = m.borrow_watched().clone();
+        let purged = m.purged.map_or(0, |l| l.index);
+        (m.last_log_index.unwrap_or(0), purged)
+    };
+    // 30 documents more, at once, past the `from` written: how many are then.
+    let write = |node: &Node, from: u64| {
+        let puts = (from..from + 30).map(|i| {
+            until_ok(Duration::from_secs(60), move || {
+                put(node, "replicated", i, "")
+            })
+        });
+        for (status, answer) in runtime().block_on(futures_util::future::join_all(puts)) {
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        from + 30
+    };
+    let mut all = write(&nodes[0], 0);
+    let down = nodes.remove(2);
+    let id = down.id().to_string();
+    network.stop(&id);
+    for node in &nodes {
+        network.partition(&id, &node.id().to_string());
+    }
+    let held: Vec<u64> = (shards.iter()).map(|s| metrics(&down, *s).0).collect();
+    stop(down);
+    let behind = |nodes: &[Node]| {
+        let each =
+            |(s, held): (&ShardIdentity, &u64)| nodes.iter().all(|n| metrics(n, *s).1 > held + 1);
+        shards.iter().zip(&held).all(each)
+    };
+    let since = Instant::now();
+    while !behind(&nodes) {
+        assert!(since.elapsed() < Duration::from_secs(120), "not behind");
+        all = write(&nodes[0], all);
+    }
+    nodes.push(up(Arc::new(RealFs), &configs[2], &network));
+    // The transfers under way, and the most at once; each holds its second chunk while `held`.
+    let under_way = Arc::new(Mutex::new((BTreeSet::<u64>::new(), 0)));
+    let asked = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
+    let held = Arc::new(AtomicBool::new(true));
+    let seen = (
+        Arc::clone(&under_way),
+        Arc::clone(&asked),
+        Arc::clone(&held),
+    );
+    wrap(&network, nodes[2].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let (handler, (under_way, asked, held)) = (Arc::clone(&handler), seen.clone());
+            Box::pin(async move {
+                let transfer = snapshot_transfer(&request);
+                match (group_message(&request).as_deref(), transfer) {
+                    (Some("TakesSnapshot"), Some(transfer)) => {
+                        asked.lock().unwrap().insert(transfer);
+                    }
+                    (Some("SnapshotChunk"), Some(transfer)) => {
+                        {
+                            let mut u = under_way.lock().unwrap();
+                            u.0.insert(transfer);
+                            u.1 = u.1.max(u.0.len());
+                        }
+                        while chunk_field(&request, "n") == Some(1) && held.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                    (Some("SnapshotEnd"), Some(transfer)) => {
+                        let answer = handler(request).await;
+                        under_way.lock().unwrap().0.remove(&transfer);
+                        return answer;
+                    }
+                    _ => {}
+                }
+                handler(request).await
+            })
+        })
+    });
+    network.heal();
+    until(Duration::from_secs(60), "four held, all asked for", || {
+        under_way.lock().unwrap().0.len() >= 4 && asked.lock().unwrap().len() == SHARDS as usize
+    });
+    assert_eq!(under_way.lock().unwrap().0.len(), 4, "at once");
+    let primary = |s: &ShardIdentity| led(&nodes, *s);
+    let at: Vec<u64> = (shards.iter())
+        .map(|s| metrics(&nodes[primary(s)], *s).0)
+        .collect();
+    let committed = || {
+        let on = |(s, at): (&ShardIdentity, &u64)| metrics(&nodes[primary(s)], *s).0 >= at + 60;
+        shards.iter().zip(&at).all(on)
+    };
+    let since = Instant::now();
+    while !committed() {
+        all = write(&nodes[0], all);
+    }
+    let kept = || {
+        let of = |s: &ShardIdentity| {
+            let (last, purged) = metrics(&nodes[primary(s)], *s);
+            last - purged
+        };
+        let kept: Vec<u64> = shards.iter().map(of).collect();
+        (kept.iter().filter(|k| **k <= 48).count(), kept)
+    };
+    until(Duration::from_secs(15), "those that wait purge", || {
+        kept().0 == 2
+    });
+    println!("held for {:?}, kept {:?}", since.elapsed(), kept().1);
+    assert_eq!(under_way.lock().unwrap().0.len(), 4);
+    held.store(false, Ordering::SeqCst);
+    until(Duration::from_secs(120), "each installed", || {
+        (shards.iter()).all(|s| generation_on(&nodes[2], *s) == Some(1))
+    });
+    assert_eq!(under_way.lock().unwrap().1, 4, "at once");
+    let found = |i: u64| {
+        let pk = format!("pk-{i}");
+        let of = |s: &ShardIdentity| replica_on(&nodes[2], *s).shard();
+        let mut of = shards.iter().filter_map(of);
+        of.any(|shard| shard.get(pk.as_bytes()).unwrap().is_some())
+    };
+    until(Duration::from_secs(60), "every write there", || {
+        (0..all).all(found)
+    });
+}
+
+/// The Shard snapshot transfer `request` is of, if of one: an ask for it, a chunk or its end.
+fn snapshot_transfer(request: &[u8]) -> Option<u64> {
+    use ciborium::Value;
+    let field = |of: &Value, key: &str| {
+        let fields = of.as_map()?;
+        let (_, value) = fields.iter().find(|(k, _)| k.as_text() == Some(key))?;
+        Some(value.clone())
+    };
+    let call: Value = ciborium::from_reader(request).ok()?;
+    let message = field(&field(&call, "ShardGroup")?, "message")?;
+    let (_, of) = message.as_map()?.first()?;
+    u64::try_from(field(of, "transfer")?.as_integer()?).ok()
 }
 
 /// A Node's Replication WALs are kept within one budget of bytes, of few entries, each of some
@@ -3776,15 +3934,14 @@ fn damage_openraft_finds_as_it_starts_in_an_indexed_segment_has_its_replica_rebu
     t.rebuilt_and_whole();
 }
 
-/// A Data Replica behind the retained Replication WAL takes 11 s over the first chunk of each Shard
-/// snapshot, as one whose disk is slow, longer than a try waits, while its group commits past what
-/// it retains again and again. The purge, let go of at the first try, is past the snapshot at the
-/// answer, so the transfer starts again, and then holds it throughout: the Replica installs that
-/// one and catches up from the Replication WAL, sent no other (RS5, thoth-ng-5eyq.26.4). Fails with
-/// the purge not held again at the answer, the Replica behind it once it installed one, and with it
-/// let go of each time, none ever installed.
+/// A Data Replica behind the retained Replication WAL takes 11 s over the first chunk of a Shard
+/// snapshot, as one whose disk is slow, longer than an answer is waited for, while its group
+/// commits past what it retains again and again. The purge is held from the capture on, so the
+/// Replica installs that one and catches up from the Replication WAL, sent no other (RS5,
+/// thoth-ng-5eyq.126). Fails with the purge let go of as the chunk is not answered: overtaken, it
+/// is sent another.
 #[test]
-fn a_receiver_slow_to_take_its_first_chunk_is_not_overtaken_again_and_again() {
+fn a_receiver_slow_to_take_its_first_chunk_is_not_overtaken() {
     const SLOW: Duration = Duration::from_secs(11);
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -3830,7 +3987,7 @@ fn a_receiver_slow_to_take_its_first_chunk_is_not_overtaken_again_and_again() {
     }
     let installed = state();
     println!("{} sent over {i} documents", installed.1);
-    assert!(installed.1 <= 3, "{installed:?}");
+    assert_eq!(installed, (Some(1), 1), "sent again");
     // Past the purge, were the one installed behind it.
     for i in i..i + 40 {
         written(&nodes[primary], i);
@@ -3840,8 +3997,8 @@ fn a_receiver_slow_to_take_its_first_chunk_is_not_overtaken_again_and_again() {
     assert_eq!(state(), installed, "overtaken once installed");
 }
 
-/// `request`, if it carries a chunk of a Shard snapshot, with `edit` applied to the chunk's
-/// fields.
+/// `request`, if it carries a chunk of a Shard snapshot, or asks whether one is taken, with `edit`
+/// applied to its fields.
 fn chunk_edited(
     request: &[u8],
     edit: impl FnOnce(&mut Vec<(ciborium::Value, ciborium::Value)>),
@@ -3863,7 +4020,7 @@ fn chunk_edited(
     let (name, Value::Map(chunk)) = message.first_mut()? else {
         return None;
     };
-    if name.as_text() != Some("SnapshotChunk") {
+    if !matches!(name.as_text(), Some("SnapshotChunk" | "TakesSnapshot")) {
         return None;
     }
     edit(chunk);
@@ -3872,7 +4029,8 @@ fn chunk_edited(
     Some(out)
 }
 
-/// Field `key` of the chunk of a Shard snapshot `request` carries, an integer.
+/// Field `key` of the chunk of a Shard snapshot `request` carries, or of an ask for one, an
+/// integer.
 fn chunk_field(request: &[u8], key: &str) -> Option<u64> {
     let mut found = None;
     chunk_edited(request, |chunk| {
@@ -3920,11 +4078,11 @@ fn refusal(answer: &[u8]) -> Option<String> {
 }
 
 /// A Shard snapshot crossing the Node transport in many chunks to a Data Replica behind the
-/// retained Replication WAL, beside which chunks are injected: one sent again is answered as the
-/// first was, and one out of order and a first one under a vote behind the Replica's are each
-/// refused, and the transfer goes on; another transfer's first chunk drops it, so its next chunk
-/// is refused; the Shard snapshot sent again installs, as the third Replica generation begun,
-/// nothing left of the two before.
+/// retained Replication WAL, beside which messages are injected: a chunk sent again is answered as
+/// the first was, and one out of order and an ask for a turn under a vote behind the Replica's are
+/// each refused, and the transfer goes on; another transfer's ask drops it, so its next chunk is
+/// refused; the Shard snapshot sent again installs, as the second Replica generation begun,
+/// nothing left of the one before.
 #[test]
 fn a_shard_snapshot_s_chunk_sent_again_is_answered_and_one_out_of_order_under_a_stale_vote_or_of_a_replaced_transfer_refused(
 ) {
@@ -3971,22 +4129,24 @@ fn a_shard_snapshot_s_chunk_sent_again_is_answered_and_one_out_of_order_under_a_
                 }
             };
             Box::pin(async move {
+                if group_message(&request).as_deref() == Some("TakesSnapshot") {
+                    *first.lock().unwrap() = Some(request.clone());
+                }
                 match (chunk_field(&request, "n"), step.load(Ordering::SeqCst)) {
-                    (Some(0), 0) => *first.lock().unwrap() = Some(request.clone()),
                     (Some(1), 0) => {
                         step.store(1, Ordering::SeqCst);
                         let answer = handler(request.clone()).await;
                         let again = ask(request.clone()).await;
                         let later = ask(chunk_with(&request, "n", Value::Integer(3.into()))).await;
-                        let chunk0: Vec<u8> = first.lock().unwrap().clone().unwrap();
+                        let first: Vec<u8> = first.lock().unwrap().clone().unwrap();
                         let mut vote = None;
-                        chunk_edited(&chunk0, |c| {
+                        chunk_edited(&first, |c| {
                             vote = c
                                 .iter()
                                 .find(|(k, _)| k.as_text() == Some("vote"))
                                 .map(|(_, v)| behind(v))
                         });
-                        let stale = ask(chunk_with(&chunk0, "vote", vote.unwrap())).await;
+                        let stale = ask(chunk_with(&first, "vote", vote.unwrap())).await;
                         let mut seen = seen.lock().unwrap();
                         seen.extend([("sent again", again), ("out of order", later)]);
                         seen.push(("under a stale vote", stale));
@@ -3994,9 +4154,9 @@ fn a_shard_snapshot_s_chunk_sent_again_is_answered_and_one_out_of_order_under_a_
                     }
                     (Some(2), 1) => {
                         step.store(2, Ordering::SeqCst);
-                        let chunk0: Vec<u8> = first.lock().unwrap().clone().unwrap();
-                        let other = chunk_field(&chunk0, "transfer").unwrap() ^ 1;
-                        let other = chunk_with(&chunk0, "transfer", Value::Integer(other.into()));
+                        let first: Vec<u8> = first.lock().unwrap().clone().unwrap();
+                        let other = chunk_field(&first, "transfer").unwrap() ^ 1;
+                        let other = chunk_with(&first, "transfer", Value::Integer(other.into()));
                         let replacing = ask(other).await;
                         let answer = handler(request).await;
                         let replaced = refusal(&answer);
@@ -4011,25 +4171,27 @@ fn a_shard_snapshot_s_chunk_sent_again_is_answered_and_one_out_of_order_under_a_
         })
     });
     network.heal();
-    until(Duration::from_secs(120), "generation 3 served", || {
-        generation_on(&nodes[d], identity) == Some(3)
+    until(Duration::from_secs(120), "generation 2 served", || {
+        generation_on(&nodes[d], identity) == Some(2)
     });
     let shard = (dirs[d].path().join("collections"))
         .join(c.id.to_string())
         .join("shard-1");
-    assert!(shard.join("gen-3").exists());
-    assert!(!shard.join("gen-1").exists() && !shard.join("gen-2").exists());
+    assert!(shard.join("gen-2").exists());
+    assert!(!shard.join("gen-1").exists());
     let answers = answers.lock().unwrap().clone();
-    let refused = |what: &str, why: &str| {
+    let refused = |what: &str, whys: &[&str]| {
         let answer = answers.iter().find(|(w, _)| *w == what);
         let said = answer.and_then(|(_, r)| r.as_deref());
-        assert!(said.is_some_and(|r| r.contains(why)), "{what}: {answers:?}");
+        let said = said.is_some_and(|r| whys.iter().any(|why| r.contains(why)));
+        assert!(said, "{what}: {answers:?}");
     };
     assert!(answers.contains(&("sent again", None)), "{answers:?}");
-    refused("out of order", "where chunk 2 comes next");
-    refused("under a stale vote", "behind this Replica's");
+    refused("out of order", &["where chunk 2 comes next"]);
+    refused("under a stale vote", &["behind this Replica's"]);
     assert!(answers.contains(&("replacing", None)), "{answers:?}");
-    refused("replaced", "not begun here");
+    // The other begun already, or waiting until what was imported of this one is removed.
+    refused("replaced", &["not begun here", "given up here"]);
 }
 
 /// [`node_config`], its Codebooks of [`LISTS`] lists, trained once the Shards hold 64 vectors,

@@ -710,50 +710,34 @@ enum Inner {
     Imported(Arc<Shard>, Prepared),
 }
 
-/// The Shard snapshots a Replica captured that hold its purge: while one is in transfer, its
-/// Replica's snapshot builds wait rather than let openraft purge past it (RS5), or the Replica
-/// installing it would be behind the purge again.
+/// The entries of the Shard snapshots a Replica captured and has not dropped, by their pins'
+/// holders: while one is in transfer, its Replica's snapshot builds wait rather than let openraft
+/// purge past it (RS5), or the Replica installing it would be behind the purge again.
 #[derive(Default)]
-pub(crate) struct Transfers(Mutex<Holds>);
-
-#[derive(Default)]
-struct Holds {
-    /// The entry of each, by its pin's holder.
-    entries: BTreeMap<String, u64>,
-    /// The entry that a build or a cut let openraft purge through, at the furthest.
-    allowed: u64,
-}
+pub(crate) struct Transfers(Mutex<BTreeMap<String, u64>>);
 
 impl Transfers {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Holds> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The entry of the oldest that holds the purge: none passes it.
+    /// The entry of the oldest one: no purge passes it.
     pub(crate) fn oldest(&self) -> Option<u64> {
-        self.lock().entries.values().min().copied()
+        self.lock().values().min().copied()
     }
 
     /// Whether openraft may purge through entry `through`, as after a build or a cut
-    /// ([`Replica::cut_log`](crate::group::Replica::cut_log)): no snapshot of one before holds the
-    /// purge. Once it may, none holds it again ([`PurgeHold::take`]).
+    /// ([`Replica::cut_log`](crate::group::Replica::cut_log)): no snapshot is of one before.
     pub(crate) fn allow(&self, through: u64) -> bool {
-        let mut holds = self.lock();
-        let allowed = holds.entries.values().all(|&entry| through <= entry);
-        if allowed {
-            holds.allowed = holds.allowed.max(through);
-        }
-        allowed
+        self.oldest().is_none_or(|entry| through <= entry)
     }
 }
 
 /// A Shard's export, under a retention pin released once it is dropped (RS6), and counted in its
-/// Replica's [`Transfers`] until then, but while it lets go of the purge ([`PurgeHold`]).
+/// Replica's [`Transfers`] until then.
 struct Captured {
     shard: Arc<Shard>,
     identity: ShardIdentity,
-    /// The entry it is at.
-    entry: u64,
     holder: String,
     export: ShardExport,
     fs: Arc<dyn Fs>,
@@ -768,7 +752,7 @@ struct Captured {
 
 impl Drop for Captured {
     fn drop(&mut self) {
-        self.transfers.lock().entries.remove(&self.holder);
+        self.transfers.lock().remove(&self.holder);
         let (shard, holder) = (Arc::clone(&self.shard), std::mem::take(&mut self.holder));
         let release = move || {
             // Not fatal: a pin left behind is released when the Replica opens next.
@@ -821,11 +805,11 @@ impl ShardSnapshot {
             NEXT_HOLDER.fetch_add(1, Ordering::Relaxed)
         );
         let entry = meta.last_log_id.map_or(0, |l| l.index);
-        transfers.lock().entries.insert(holder.clone(), entry);
+        transfers.lock().insert(holder.clone(), entry);
         let export = match shard.export(&holder) {
             Ok(export) => export,
             Err(e) => {
-                transfers.lock().entries.remove(&holder);
+                transfers.lock().remove(&holder);
                 return Err(log(e));
             }
         };
@@ -834,7 +818,6 @@ impl ShardSnapshot {
         let mut captured = Captured {
             shard,
             identity: placement.identity,
-            entry,
             holder,
             export,
             fs: Arc::clone(&placement.fs),
@@ -892,16 +875,6 @@ impl ShardSnapshot {
         })
     }
 
-    /// The hold on this Replica's purge of a snapshot captured here, as [`Self::records`].
-    pub fn purge_hold(&self) -> io::Result<PurgeHold> {
-        let Inner::Captured(c) = &self.0 else {
-            return Err(io::Error::other(
-                "only a Shard snapshot captured here holds a purge",
-            ));
-        };
-        Ok(PurgeHold(Arc::clone(c)))
-    }
-
     /// The Replication checkpoint of a snapshot captured here, which its Manifest holds.
     pub fn checkpoint(&self) -> Option<ReplicationCheckpoint> {
         match &self.0 {
@@ -934,39 +907,6 @@ impl ShardSnapshot {
             Inner::Imported(_, prepared) => prepared.publish.take(),
             _ => None,
         }
-    }
-}
-
-/// A Shard snapshot's hold on the purge of the Replica that captured it, from its capture until it
-/// is dropped (RS5), but while it is let go of.
-pub struct PurgeHold(Arc<Captured>);
-
-impl PurgeHold {
-    /// Lets go of the purge: while the snapshot's receiver answers nothing, a Node gone among them,
-    /// there is none to leave behind it.
-    pub fn release(&self) {
-        let Captured {
-            transfers, holder, ..
-        } = &*self.0;
-        transfers.lock().entries.remove(holder);
-    }
-
-    /// Holds the purge back again, the receiver having answered. `false` where a build let it past
-    /// the snapshot's entry meanwhile: the receiver, once it installed it, would be behind the
-    /// purge, and another is to be captured.
-    pub fn take(&self) -> bool {
-        let Captured {
-            transfers,
-            holder,
-            entry,
-            ..
-        } = &*self.0;
-        let mut holds = transfers.lock();
-        let held = holds.allowed <= *entry;
-        if held {
-            holds.entries.insert(holder.clone(), *entry);
-        }
-        held
     }
 }
 

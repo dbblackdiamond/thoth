@@ -17,7 +17,7 @@ use crate::catalog::join::Joining;
 use crate::catalog::*;
 use crate::coordinator::ApiError;
 use crate::file_copy::{Chunk, FileRequest, Offered};
-use crate::groups::{GroupCall, GroupMessage, Imported, ProbeAnswer};
+use crate::groups::{GroupCall, GroupMessage, Imported, ProbeAnswer, Turn};
 use crate::raft::{
     self, Applied, Join, JoinAnswer, Listed, Log, Message, NodeId, Promised, Seated, Types, Unseat,
 };
@@ -957,6 +957,9 @@ fn group_messages() -> Vec<GroupCall> {
             id(2),
             Some(group_log_id(4, 102)),
         )),
+        // Whether a Replica's Node takes a Shard snapshot now (thoth-ng-5eyq.126), answered with
+        // `turn`.
+        GroupMessage::TakesSnapshot { transfer: 77, vote },
         GroupMessage::SnapshotChunk {
             transfer: 77,
             n: 3,
@@ -1002,6 +1005,7 @@ struct GroupAnswers {
     append: Vec<Result<StreamAppendResult<GroupTypes>, String>>,
     vote: Result<VoteResponse<GroupTypes>, String>,
     transfer_leader: Vec<Result<TransferLeaderResponse<GroupTypes>, String>>,
+    turn: Vec<Result<Turn, String>>,
     /// Taken, refused by the receiving Replica's import, and not taken there.
     chunk: Vec<Result<Imported<()>, String>>,
     /// Installed, and refused by the import.
@@ -1032,6 +1036,14 @@ fn group_answers() -> GroupAnswers {
                 expected: Some(group_log_id(4, 102)),
                 actual: None,
             })),
+        ],
+        turn: vec![
+            Ok(Turn::Yours),
+            Ok(Turn::Wait {
+                ahead: 3,
+                again_ms: 350,
+            }),
+            Err("the receiving Replica stopped".into()),
         ],
         chunk: vec![
             Ok(Ok(())),
