@@ -251,6 +251,24 @@ fn entries_to_apply_are_streamed_blank_and_loaded_whole_or_not_at_all() {
     });
 }
 
+/// Entries to apply that the log no longer holds are an error in place of those after them, which
+/// openraft would count applied with them (thoth-ng-5eyq.26.4).
+#[test]
+fn entries_to_apply_that_are_not_held_are_an_error_not_passed_over() {
+    let syncer = Syncer::new(1).unwrap();
+    run(async {
+        let mut store = open(MemFs::new(), &syncer, SEGMENT_BYTES).unwrap();
+        append(&mut store, (0..6).map(|i| entry(1, i)).collect()).await;
+        store.purge(log_id(1, 3)).await.unwrap();
+        let given: Result<Vec<Entry>, _> = store.entries_stream(2..6).await.try_collect().await;
+        let e = given.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("entries 2 to 3"), "{e}");
+        let given: Vec<Entry> = (store.entries_stream(4..6).await.try_collect().await).unwrap();
+        assert_eq!(given.len(), 2);
+    });
+}
+
 /// A segment of six entries, each in a record of its own.
 fn six_entries() -> (Arc<MemFs>, PathBuf, Vec<u8>) {
     let fs = MemFs::new();

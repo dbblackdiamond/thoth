@@ -1553,15 +1553,33 @@ pub struct StateMachine {
     shard_incarnation: u64,
 }
 
-/// How far a state machine has handed entries to its Engine and seen Batches answered, which a
-/// debug build checks as it applies (RS2): each entry the one right after the last, so in order
-/// and none twice, and each new Batch's Seqs right after the last Batch's, without a gap.
+/// How far a state machine has handed entries to its Engine and seen Batches answered, checked as
+/// it applies (RS2): each entry the one right after the last, so in order, none twice and none
+/// skipped ([`Self::hand`]), and, in a debug build, each new Batch's Seqs right after the last
+/// Batch's, without a gap.
 #[derive(Debug, Default)]
 struct Order {
     /// The last entry handed over; at startup, the Shard's Applied position's.
     entry: Option<LogId>,
     /// The last Seq a new Batch was answered with; at startup, the Shard's.
     seq: u64,
+}
+
+impl Order {
+    /// Takes `entry` as handed over. An error, as for one damaged, where it is not the one after
+    /// the last: openraft counts the entries between them applied.
+    fn hand(&mut self, entry: &LogId) -> io::Result<()> {
+        let after = |last: &LogId| {
+            entry.index == last.index + 1 && entry.leader_id.term >= last.leader_id.term
+        };
+        if let Some(last) = self.entry.filter(|last| !after(last)) {
+            return Err(crate::lost(format!(
+                "entry {entry} handed over after {last}: out of order, twice, or one skipped"
+            )));
+        }
+        self.entry = Some(*entry);
+        Ok(())
+    }
 }
 
 /// The Engine's answer to an entry handed to it: its Batch's, `None` for one without.
@@ -1630,22 +1648,6 @@ impl Drop for Flight {
 impl StateMachine {
     fn order(&self) -> MutexGuard<'_, Order> {
         self.order.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Takes `entry` as handed over: in a debug build, it must be the one after the last. A
-    /// release build keeps no order.
-    fn handing(&self, entry: &LogId) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let mut order = self.order();
-        if let Some(last) = &order.entry {
-            debug_assert!(
-                entry.index == last.index + 1 && entry.leader_id.term >= last.leader_id.term,
-                "entry {entry} handed over after {last}: out of order, twice, or one skipped"
-            );
-        }
-        order.entry = Some(*entry);
     }
 
     /// Takes a Batch answered at Seqs `first..=last`: in a debug build, a new one must start
@@ -1805,7 +1807,7 @@ impl StateMachine {
             // Only what this Replica's own Replication WAL holds durably (RS2, spec/recovery).
             (self.answering(flight, self.wal.durable(entry.log_id.index))).await??;
             let log_id = entry.log_id;
-            self.handing(&log_id);
+            self.order().hand(&log_id)?;
             let id = entry_id(&log_id);
             let mut answer: Answer = match entry.payload {
                 EntryPayload::Normal(p) => {
@@ -2410,6 +2412,25 @@ mod tests {
         applying.panicked(Box::new("an Engine bug"));
         let halted = applying.halted.get().expect("halted");
         assert!(halted.contains("an Engine bug"), "{halted}");
+    }
+
+    /// An entry is refused, whatever the build, unless it is the one after the last handed over:
+    /// openraft counts those skipped applied (thoth-ng-5eyq.26.4).
+    #[test]
+    fn an_entry_that_is_not_the_one_after_the_last_is_refused() {
+        use super::{LogId, Order};
+        let mut order = Order::default();
+        for (term, index, taken) in [
+            (1, 5, true),
+            (1, 7, false),
+            (1, 5, false),
+            (0, 6, false),
+            (2, 6, true),
+            (2, 7, true),
+        ] {
+            let handed = order.hand(&LogId::new_term_index(term, index));
+            assert_eq!(handed.is_ok(), taken, "{term}.{index}: {handed:?}");
+        }
     }
 
     /// A Shard snapshot's capture, build or install that fails on a disk stops its Replica's

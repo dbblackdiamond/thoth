@@ -91,7 +91,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 use std::io;
-use std::ops::RangeBounds;
+use std::ops::{Bound, RangeBounds};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1074,7 +1074,12 @@ where
     /// the first of it, up to 1,024 entries and as many again behind, whatever their size. It reads
     /// of them their log ids and, for the answer to who changed it, the Membership, without which a
     /// change panics; and its state machine, a Replica's, loads each itself as it applies it
-    /// ([`LogStore::load`]). openraft's replay at its start reads whole entries, 64 at a time.
+    /// ([`LogStore::load`]).
+    ///
+    /// An error, as for one that cannot be loaded, in place of entries of the range that it holds
+    /// none of before one it does hold: openraft would count them applied. Those it lacks past the
+    /// last it holds are only missing here, as openraft's storage suite asks: the state machine
+    /// refuses the entry after them.
     async fn entries_stream<RB>(
         &mut self,
         range: RB,
@@ -1082,12 +1087,23 @@ where
     where
         RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
     {
-        let s = self.shared.state();
-        let blank = |(_, l): (&u64, &Loc<C>)| match l.membership.as_deref() {
-            Some(m) => C::Entry::new_membership(l.log_id.clone(), m.clone()),
-            None => C::Entry::new_blank(l.log_id.clone()),
+        let mut next = match range.start_bound() {
+            Bound::Included(&first) => Some(first),
+            Bound::Excluded(&before) => Some(before + 1),
+            Bound::Unbounded => None,
         };
-        let blanks: Vec<_> = s.log.entries.range(range).map(blank).map(Ok).collect();
+        let s = self.shared.state();
+        let blank = |(&index, l): (&u64, &Loc<C>)| {
+            if let Some(missing) = next.replace(index + 1).filter(|&n| n != index) {
+                let why = format!("entries {missing} to {} to apply are not held", index - 1);
+                return Err(invalid(why));
+            }
+            Ok(match l.membership.as_deref() {
+                Some(m) => C::Entry::new_membership(l.log_id.clone(), m.clone()),
+                None => C::Entry::new_blank(l.log_id.clone()),
+            })
+        };
+        let blanks: Vec<_> = s.log.entries.range(range).map(blank).collect();
         futures_util::stream::iter(blanks)
     }
 
