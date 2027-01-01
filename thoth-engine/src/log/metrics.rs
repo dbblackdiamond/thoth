@@ -346,8 +346,9 @@ impl Budget {
     }
 }
 
-/// A share of one of the Engine's budgets ([`super::Shard::ingest_share`]).
-pub struct Share(Option<OwnedSemaphorePermit>, Budget);
+/// A share of one of the Engine's budgets ([`super::Shard::ingest_share`]), or of what stands in
+/// for one ([`super::Shard::apply_share`]).
+pub struct Share(pub(super) Option<OwnedSemaphorePermit>, pub(super) Budget);
 
 impl Drop for Share {
     fn drop(&mut self) {

@@ -3481,7 +3481,7 @@ impl Group {
 
     /// Commits the engine Batch `name`; its last Seq.
     fn engine(&self, name: &str, records: Vec<RecordBody>) -> Result<u64, AppendError> {
-        let batch = self.shard.prepare_engine_replicated(name, records).unwrap();
+        let (batch, _) = self.shard.prepare_engine_replicated(name, records).unwrap();
         self.commit(batch).map(|a| a.ack.last_seq)
     }
 

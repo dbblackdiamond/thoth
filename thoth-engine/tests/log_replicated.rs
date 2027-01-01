@@ -1245,7 +1245,7 @@ fn a_retry_of_a_batch_committed_before_a_vector_registration_is_answered_its_ack
     };
     let batch = |op: &str, pk, at| {
         let prepared = s.prepare_replicated(op.into(), vectored(pk), at, RETENTION_MS);
-        let (batch, refused) = prepared.unwrap();
+        let (batch, refused, _) = prepared.unwrap();
         refused.map_or(Ok(batch), Err)
     };
     let first = CommittedBatch {
@@ -1551,4 +1551,57 @@ fn together(answers: Vec<Pending>) -> Vec<Result<Option<Appended>, AppendError>>
         }
     }));
     answers.into_iter().map(|(_, got)| got.unwrap()).collect()
+}
+
+/// Asserts that `of`, the `n`th to ask, still waits for a share.
+fn waits(n: &str, of: &mut Pin<Box<impl Future<Output = thoth_engine::log::Share>>>) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(of.as_mut().poll(&mut cx).is_pending(), "the {n} loads");
+}
+
+/// Entries to apply load past an ingest bytes budget that others hold whole, as writes proposed
+/// and not appended yet do, one run at a time on an Engine, in the order they asked: each takes the
+/// spare as the one before gives it back, or its share once there is one (L10). Fails with applies
+/// that wait for a share alone: none ever loads.
+#[test]
+fn entries_to_apply_load_one_run_at_a_time_past_a_budget_held_whole_in_their_order() {
+    let h = harness();
+    let shard = open_replicated(&h, Arc::new(RealFs)).unwrap();
+    block_on(async {
+        let all = shard.ingest_share(u64::MAX).await;
+        let first = shard.apply_share(1).await;
+        let mut second = Box::pin(shard.apply_share(1));
+        let mut third = Box::pin(shard.apply_share(1));
+        let mut fourth = Box::pin(shard.apply_share(1));
+        waits("second", &mut second);
+        waits("third", &mut third);
+        waits("fourth", &mut fourth);
+        drop(first);
+        waits("third", &mut third);
+        let second = second.await;
+        waits("third", &mut third);
+        // A share there is goes first, the spare still taken.
+        drop(all);
+        drop((third.await, fourth.await));
+        drop(second);
+    });
+}
+
+/// A Batch applied already is found by its Op id and its content alone, as its apply would answer
+/// it (`Shard::applied_batch`): not one of other content, nor one whose Op id expired.
+#[test]
+fn an_applied_batch_is_found_by_its_op_id_and_content_until_it_expires() {
+    let h = harness();
+    let shard = open_replicated(&h, Arc::new(RealFs)).unwrap();
+    let c = committed(&shard, 1, 1_000, 7, 2);
+    let found = |content, at| {
+        let of = shard.prepare_replicated(b"op-7".to_vec(), mutations(7, content), at, 1);
+        let (batch, _, hash) = of.unwrap();
+        (shard.applied_batch((&batch.op_id, &hash), at, RETENTION_MS)).unwrap()
+    };
+    assert_eq!(found(2, 1_000), None, "not applied yet");
+    let applied = apply(&shard, &c).unwrap();
+    assert_eq!(found(2, 1_001), Some(applied.ack));
+    assert_eq!(found(3, 1_001), None, "other content");
+    assert_eq!(found(2, 1_000 + RETENTION_MS + 1), None, "expired");
 }

@@ -100,6 +100,9 @@ pub(crate) struct EngineInner {
     pub db: Database,
     pub backlog: Budget,
     pub ingest: Budget,
+    /// Taken in place of a share of `ingest` by one run of entries to apply at a time
+    /// ([`super::Shard::apply_share`]).
+    pub spare: Arc<tokio::sync::Semaphore>,
     /// The block and `.dir` caches of every Shard.
     /// Shared with each Shard's Searchers and vector indexes.
     pub caches: Arc<Caches>,
@@ -172,6 +175,7 @@ impl Engine {
                     config.memory.ingest_bytes,
                     ::metrics::gauge!(POOL_BYTES, "pool" => Pool::Ingest.name()),
                 ),
+                spare: Arc::new(tokio::sync::Semaphore::new(1)),
                 caches: Arc::new(Caches::new(&config)),
                 next_cache_tag: AtomicU64::new(0),
                 compaction: Arc::new(CompactionPool::new(

@@ -107,6 +107,28 @@ pub struct Appended {
     pub deduped: bool,
 }
 
+/// What a client Batch took of its Shard's Ingest throttle ([`Shard::pass_throttle`]): given back
+/// once dropped, unless the Batch is appended or proposed.
+pub struct Passed {
+    shared: Arc<Shared>,
+    seqs: u64,
+}
+
+impl Passed {
+    /// The Batch is appended, or proposed to its Replication group.
+    pub fn spend(mut self) {
+        self.seqs = 0;
+    }
+}
+
+impl Drop for Passed {
+    fn drop(&mut self) {
+        if self.seqs > 0 {
+            self.shared.throttle.give_back(self.seqs);
+        }
+    }
+}
+
 /// A Batch as its Shard's Primary Replica encodes it for the Replication group
 /// ([`Shard::prepare_replicated`]): its Op id and its mutation frames at Seq 0, which every
 /// Replica applies alike ([`Shard::apply_committed`]).
@@ -1486,7 +1508,6 @@ impl Shard {
         mutations: Vec<RecordBody>,
         wait: Duration,
     ) -> Result<Appended, AppendError> {
-        use tokio::time::timeout_at;
         // As `append_batch` prepares it.
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
             return Err(AppendError::ReservedOpId);
@@ -1500,25 +1521,44 @@ impl Shard {
             ..prepare(op_id, mutations, true, &rules)?
         };
         let tx = self.tx.as_ref().expect("sender lives as long as the Shard");
-        let (shared, engine) = (&*self.shared, &self.shared.engine);
-        let (seqs, bytes) = (
-            prepared.frame_lens.len() as u64 + 2,
-            prepared.frames.len() as u64,
-        );
-        // A wait that is ready when first polled is not cut short, whatever the deadline.
+        let bytes = prepared.frames.len() as u64;
         let deadline = tokio::time::Instant::now() + wait;
-        let admitted = shared.throttle.admit_taking(seqs, &*shared.clock);
-        let Ok(took) = timeout_at(deadline, admitted).await else {
-            let retry_after = shared.throttle.retry_after(shared.clock.now_ms());
-            return Err(AppendError::Backpressure { retry_after });
-        };
-        let Some(permits) = budgets_within(engine, bytes, deadline).await else {
-            if took {
-                shared.throttle.give_back(seqs);
-            }
+        let passed = (self.pass_throttle(prepared.frame_lens.len(), deadline)).await?;
+        let Some(permits) = budgets_within(&self.shared.engine, bytes, deadline).await else {
             return Err(AppendError::Backpressure { retry_after: None });
         };
-        submit(shared, tx, prepared, permits).await
+        passed.spend();
+        submit(&self.shared, tx, prepared, permits).await
+    }
+
+    /// Waits until `deadline` for the Ingest throttle to admit a client Batch of `mutations`
+    /// mutations, at once unless throttled: [`AppendError::Backpressure`] past it, with the
+    /// throttle's estimate of when to come back. A wait that is ready when first polled is not cut
+    /// short, whatever the deadline. Dropped while it waits, it took nothing. For a Shard with a
+    /// Replication group, whose Primary Replica waits for it before it proposes a write (L12).
+    pub async fn pass_throttle(
+        &self,
+        mutations: usize,
+        deadline: tokio::time::Instant,
+    ) -> Result<Passed, AppendError> {
+        let (throttle, clock) = (&self.shared.throttle, &*self.shared.clock);
+        // BatchStart, the mutations, BatchCommit.
+        let seqs = mutations as u64 + 2;
+        let admitted = tokio::time::timeout_at(deadline, throttle.admit_taking(seqs, clock));
+        let Ok(took) = admitted.await else {
+            let retry_after = throttle.retry_after(clock.now_ms());
+            return Err(AppendError::Backpressure { retry_after });
+        };
+        Ok(Passed {
+            shared: Arc::clone(&self.shared),
+            seqs: if took { seqs } else { 0 },
+        })
+    }
+
+    /// Tests only: this Shard's Ingest throttle engages and admits no Batch while `shut`.
+    #[doc(hidden)]
+    pub fn shut_throttle(&self, shut: bool) {
+        self.shared.throttle.shut(shut);
     }
 
     /// [`Shard::append_batch_within`] under the caller's Primary term: one below this
@@ -1554,14 +1594,15 @@ impl Shard {
     /// the refusal until it has applied every entry committed and looked again. The apply
     /// decides, here as for every Op id: one it finds expired, past entries this Replica had
     /// not applied, is written anew, vector and all, as a Batch committed just before the
-    /// registration is (SC7).
+    /// registration is (SC7). The hash of the Batch's content comes last, for
+    /// [`Self::applied_batch`].
     pub fn prepare_replicated(
         &self,
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
         proposed_at_ms: u64,
         op_id_retention_ms: u64,
-    ) -> Result<(ReplicatedBatch, Option<AppendError>), AppendError> {
+    ) -> Result<(ReplicatedBatch, Option<AppendError>, [u8; 32]), AppendError> {
         if op_id.starts_with(RESERVED_OP_ID_PREFIX) {
             return Err(AppendError::ReservedOpId);
         }
@@ -1580,7 +1621,7 @@ impl Shard {
             op_id: prepared.op_id,
             frames: prepared.frames,
         };
-        Ok((batch, refused))
+        Ok((batch, refused, prepared.payload_hash))
     }
 
     /// [`Self::prepare_replicated`] for the engine's own Batch `name` (a Delete job's command,
@@ -1591,13 +1632,14 @@ impl Shard {
         &self,
         name: &str,
         records: Vec<RecordBody>,
-    ) -> Result<ReplicatedBatch, AppendError> {
+    ) -> Result<(ReplicatedBatch, [u8; 32]), AppendError> {
         let op_id = [RESERVED_OP_ID_PREFIX, name.as_bytes()].concat();
         let prepared = prepare(op_id, records, true, &[])?;
-        Ok(ReplicatedBatch {
+        let batch = ReplicatedBatch {
             op_id: prepared.op_id,
             frames: prepared.frames,
-        })
+        };
+        Ok((batch, prepared.payload_hash))
     }
 
     /// The Ack of the live Batch `op_id` names in this Replica's Operation directory, looked up
@@ -1610,6 +1652,31 @@ impl Shard {
         proposed_at_ms: u64,
         op_id_retention_ms: u64,
     ) -> Result<Option<Ack>, AppendError> {
+        let record = self.live_record(op_id, proposed_at_ms, op_id_retention_ms)?;
+        Ok(record.map(|r| r.ack))
+    }
+
+    /// [`Self::op_id_ack`], if that live Batch is of the content whose hash is `payload_hash`
+    /// ([`Self::prepare_replicated`]): what the apply of the same Batch would answer, as it adds
+    /// nothing. None for one of other content, which the apply refuses
+    /// ([`AppendError::OpIdConflict`]).
+    pub fn applied_batch(
+        &self,
+        (op_id, payload_hash): (&[u8], &[u8; 32]),
+        proposed_at_ms: u64,
+        op_id_retention_ms: u64,
+    ) -> Result<Option<Ack>, AppendError> {
+        let record = self.live_record(op_id, proposed_at_ms, op_id_retention_ms)?;
+        let same = record.filter(|r| r.payload_hash == *payload_hash);
+        Ok(same.map(|r| r.ack))
+    }
+
+    fn live_record(
+        &self,
+        op_id: &[u8],
+        proposed_at_ms: u64,
+        op_id_retention_ms: u64,
+    ) -> Result<Option<ops::Record>, AppendError> {
         let Some(c) = self.shared.live_checkpoint() else {
             return Ok(None);
         };
@@ -1617,8 +1684,7 @@ impl Shard {
         let through =
             (c.op_ids_expired_through_ms).max(ops::expired_through(at, op_id_retention_ms));
         let failed = |e| AppendError::Failed(Arc::new(LogError::OpDirectory(e)));
-        let record = self.shared.ops.lookup_at(op_id, through).map_err(failed)?;
-        Ok(record.map(|r| r.ack))
+        self.shared.ops.lookup_at(op_id, through).map_err(failed)
     }
 
     /// `op_id`'s record in this Shard's Operation directory, expired or not: the Ack and commit
@@ -1701,17 +1767,33 @@ impl Shard {
         (self.shared.job_records).load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// A share of `bytes` of the Engine's ingest bytes budget, which this Shard's Replication
-    /// group holds the entries it applies under, from before it reads them until the Engine has
-    /// answered them ([`Self::apply_committed`] takes none itself). Waited for behind every Batch
-    /// and share asked for before it, and the whole budget at most, so an entry of any size gets
-    /// one (L10).
-    ///
-    /// Whoever waits for a share must let go of those it holds meanwhile, as the Engine answers
-    /// their entries: everything that holds bytes then lets go of them without any more, and the
-    /// first waiting is always served.
+    /// A share of `bytes` of the Engine's ingest bytes budget, which this Shard's Primary Replica
+    /// holds a write's frames under from before it proposes it until its Replication WAL holds
+    /// them. Waited for behind every Batch and share asked for before it, and the whole budget at
+    /// most, so a Batch of any size gets one (L10).
     pub async fn ingest_share(&self, bytes: u64) -> Share {
         self.shared.engine.ingest.share(bytes).await
+    }
+
+    /// [`Self::ingest_share`] for entries this Shard's Replication group applies, from before it
+    /// reads them until the Engine has answered them ([`Self::apply_committed`] takes none
+    /// itself); or the Engine's one spare, whichever comes first, which lets one run of entries at
+    /// a time load past a budget that others hold, in the order they asked.
+    ///
+    /// So entries are always applied: writes proposed hold shares until their Replica appends
+    /// them, which may itself wait for it to apply (openraft appends nothing while 1,024 commands
+    /// wait for its state machine, nor while a purge waits for a snapshot), and without the spare
+    /// each would wait for the other. Whoever waits here must let go of the shares it holds
+    /// meanwhile, as the Engine answers their entries, so the spare always comes back.
+    pub async fn apply_share(&self, bytes: u64) -> Share {
+        let engine = &self.shared.engine;
+        tokio::select! {
+            biased;
+            share = engine.ingest.share(bytes) => share,
+            spare = Arc::clone(&engine.spare).acquire_owned() => {
+                Share(Some(spare.expect("never closed")), engine.ingest.clone())
+            }
+        }
     }
 
     /// Applies a committed entry that carries no Batch, a Membership change (`membership`, its

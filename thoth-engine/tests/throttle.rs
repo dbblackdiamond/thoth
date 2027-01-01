@@ -13,7 +13,7 @@ use std::time::Duration;
 use thoth_engine::clock::{Clock, ManualClock};
 use thoth_engine::derived::{Deriver, Step};
 use thoth_engine::fs::RealFs;
-use thoth_engine::log::{metric_names, Engine, Shard, ShardIdentity};
+use thoth_engine::log::{metric_names, AppendError, Engine, Shard, ShardIdentity};
 use thoth_engine::search::{Filter, FilterValue};
 use thoth_engine::telemetry::Telemetry;
 use thoth_engine::visibility::{submit_delete_job, VisibilityStep, VisibilityWorker};
@@ -900,4 +900,31 @@ fn a_bounded_append_the_throttle_admits_within_its_bound_succeeds() {
         (ack.first_seq, ack.last_seq),
         (committed + 1, committed + 12)
     );
+}
+
+/// A write of a Shard with a Replication group passes the throttle before it is proposed
+/// (`Shard::pass_throttle`, L12): its tokens are given back where it is not, and taken where it
+/// is; past its deadline it is refused with the throttle's estimate of when to come back. Fails
+/// with the tokens of a write not proposed kept: the next waits for them.
+#[test]
+fn a_pass_through_the_throttle_gives_its_tokens_back_unless_it_is_spent() {
+    let mut m = multi(1);
+    m.warm_up(&[0]);
+    append(&m.rigs[0].shard, "lag", heavy("lag", 10)).unwrap();
+    m.seal(31 * SECOND, &[0]);
+    eventually("throttled", || m.throttled(0));
+    let shard = Arc::clone(&m.rigs[0].shard);
+    let pass = || block_on(shard.pass_throttle(10_000, tokio::time::Instant::now()));
+    let refused = |why: &str| match pass() {
+        Err(AppendError::Backpressure { retry_after }) => retry_after.expect("an estimate"),
+        Err(e) => panic!("{why}: {e}"),
+        Ok(_) => panic!("{why}: admitted"),
+    };
+    assert_eq!(refused("no tokens yet"), Duration::ZERO);
+    m.clock.advance(SECOND);
+    let passed = pass().expect("a second's tokens");
+    assert!(refused("taken") > SECOND);
+    drop(passed);
+    pass().expect("given back").spend();
+    assert!(refused("spent") > SECOND);
 }

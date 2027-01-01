@@ -71,6 +71,8 @@ impl Backlogged {
 pub(crate) struct Throttle {
     /// Appends are rate limited: the only thing an unthrottled append reads.
     on: AtomicBool,
+    /// Tests only: no Batch is admitted ([`Self::shut`]).
+    shut: AtomicBool,
     /// Derivers attached to the Shard. Without one nothing is derived: no lag is tracked.
     derivers: Arc<AtomicUsize>,
     /// Woken by every update while throttled, and on release.
@@ -157,6 +159,7 @@ impl Throttle {
         metrics.throttle[2].set(1.0);
         Self {
             on: AtomicBool::new(false),
+            shut: AtomicBool::new(false),
             derivers: Arc::default(),
             wake: tokio::sync::Notify::new(),
             state: Mutex::default(),
@@ -206,7 +209,7 @@ impl Throttle {
             return true;
         }
         s.refill(now);
-        if s.tokens <= 0.0 {
+        if s.tokens <= 0.0 || self.shut.load(Ordering::Relaxed) {
             s.waited = true;
             #[cfg(any(test, feature = "test-util"))]
             {
@@ -216,6 +219,14 @@ impl Throttle {
         }
         s.tokens -= seqs as f64;
         true
+    }
+
+    /// Tests only: engages and admits no Batch while `shut`, whatever the lag.
+    pub fn shut(&self, shut: bool) {
+        let _s = self.state();
+        self.shut.store(shut, Ordering::Relaxed);
+        self.on.store(shut, Ordering::Release);
+        self.wake.notify_waiters();
     }
 
     /// How many client Batches found no tokens, and the clock time the last one did.
@@ -412,6 +423,7 @@ impl Throttle {
             // The capacity is measured again whenever the lag is at or above the resume.
             s.rate = s.rate.min(CEILING * s.capacity);
         }
+        let on = on || self.shut.load(Ordering::Relaxed);
         self.on.store(on, Ordering::Release);
         let [lag_seconds, throttled, factor, _, capacity] = &self.metrics;
         lag_seconds.set(lag as f64 / 1000.0);

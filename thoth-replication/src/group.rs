@@ -1178,7 +1178,8 @@ impl Replica {
         let shard = self.the_shard()?;
         let prepared =
             shard.prepare_replicated(op_id, mutations, proposed_at_ms, op_id_retention_ms);
-        let (ReplicatedBatch { op_id, frames }, refused) = prepared.map_err(WriteError::Refused)?;
+        let (ReplicatedBatch { op_id, frames }, refused, _) =
+            prepared.map_err(WriteError::Refused)?;
         if let Some(refused) = refused {
             // A Primary Replica newly elected may not have applied the Batch a retry names yet:
             // it looks again once applied through every entry committed, as a get waits (SC7).
@@ -1213,7 +1214,7 @@ impl Replica {
         }
         let shard = self.the_shard()?;
         let prepared = shard.prepare_engine_replicated(name, records);
-        let ReplicatedBatch { op_id, frames } = prepared.map_err(WriteError::Refused)?;
+        let (ReplicatedBatch { op_id, frames }, _) = prepared.map_err(WriteError::Refused)?;
         self.propose(op_id, frames, proposed_at_ms, op_id_retention_ms)
             .await
     }
