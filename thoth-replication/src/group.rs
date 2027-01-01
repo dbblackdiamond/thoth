@@ -189,8 +189,8 @@ pub enum Start {
 /// snapshot, installed over its state as a new Replica generation (RS7). One that is gone,
 /// stopped, cut off or its answers lost, holds back no purge: openraft puts one off only while it
 /// may read the log for a Replica, until a message to it fails. Its Primary Replica then holds
-/// past those 11,000 only what its group writes while a Shard snapshot is tried on it, a minute
-/// at a time in a Server.
+/// past those 11,000 only what its group writes until a Shard snapshot tried on it is found
+/// unanswered ([`snapshot::PurgeHold`]), 10 s at most in a Server.
 ///
 /// shortcut: the retention is counted in entries, each up to a Batch's frames, and each costs
 /// the Replication WAL's index some 50 bytes of memory; and in two cases the Primary Replica's
@@ -2306,10 +2306,7 @@ impl RaftStateMachine<Types> for StateMachine {
         let builder = self.get_snapshot_builder().await;
         let at = builder.at.as_ref().and_then(|(_, m)| m.last_log_id);
         let purge = at.map_or(0, |l| l.index).saturating_sub(self.keep);
-        match self.transfers.oldest() {
-            Some(sent) if purge > sent => None,
-            _ => Some(builder),
-        }
+        self.transfers.allow(purge).then_some(builder)
     }
 
     /// Installs a Shard snapshot received, which the receiving end imported into a new Replica

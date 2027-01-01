@@ -751,6 +751,7 @@ impl Network {
             chunk_bytes: self.chunk_bytes,
             refusals: Backoff::default(),
             wait: Arc::new(Mutex::new(SNAPSHOT_AGAIN_AFTER)),
+            late: AtomicBool::new(false),
             shard_incarnation: self.shard_incarnation,
         }
     }
@@ -778,6 +779,9 @@ struct ToReplica {
     refusals: Backoff,
     /// How long after the last message that failed openraft sends the next ([`Self::backoff`]).
     wait: Arc<Mutex<Duration>>,
+    /// The last Shard snapshot's receiver took its first chunk only once the purge had passed it:
+    /// the next holds the purge however late it is answered.
+    late: AtomicBool,
     shard_incarnation: u64,
 }
 
@@ -850,10 +854,12 @@ impl ToReplica {
     /// again where no answer came within [`SNAPSHOT_ANSWER_WITHIN`], `within` in all, as the
     /// receiver answers one it has as it did, or waits for its disk to be done with it
     /// ([`Transfer`]). So neither a message lost nor a disk that held a write costs the transfer.
+    /// `unanswered` is called before it is sent again.
     async fn send<T: DeserializeOwned>(
         &self,
         message: impl Fn() -> GroupMessage,
         within: Duration,
+        unanswered: impl Fn() + Send,
     ) -> Result<T, NotInstalled> {
         let by = Instant::now() + within;
         loop {
@@ -864,6 +870,7 @@ impl ToReplica {
                 Ok(Ok(Err(why))) => (why, true),
                 Ok(Err(why)) => (why, false),
                 Err(_) if Instant::now() + SNAPSHOT_AGAIN_AFTER < by => {
+                    unanswered();
                     tokio::time::sleep(SNAPSHOT_AGAIN_AFTER).await;
                     continue;
                 }
@@ -955,12 +962,17 @@ impl RaftNetworkV2<Types> for ToReplica {
         _option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
         let began = Instant::now();
+        let late = std::mem::take(self.late.get_mut());
         let send = async {
             let transfer = seed();
             // The snapshot, its retention pin and its hold on this Replica's purge with it (RS5),
             // is let go of once the transfer ends, its end answered, or is given up: let go of
             // once read, the purge passed it while the receiver imported and installed it, which
-            // left that Replica behind the purge again, and sent another.
+            // left that Replica behind the purge again, and sent another. The purge alone is let
+            // go of once a first try of the first chunk is not answered, as by a Node gone, tried
+            // for a minute at a time, and held again at the answer: past the snapshot by then, the
+            // transfer starts again, and holds it throughout, as each from a receiver that answers
+            // so late would be overtaken.
             let (snapshot, chunk_bytes) = (snapshot.snapshot, self.chunk_bytes);
             let unread = |n: u64, e: &dyn Display| NotInstalled {
                 why: format!("reading its chunk {n}: {e}"),
@@ -976,6 +988,7 @@ impl RaftNetworkV2<Types> for ToReplica {
                 })
             };
             let mut n = 0;
+            let hold = snapshot.purge_hold().map_err(|e| unread(n, &e))?;
             let mut next = read(snapshot.records().map_err(|e| unread(n, &e))?);
             loop {
                 let (chunk, rest) = next.await.map_err(|e| unread(n, &e))?;
@@ -989,11 +1002,25 @@ impl RaftNetworkV2<Types> for ToReplica {
                     records: ciborium::Value::Bytes(records.clone()),
                     vote,
                 };
-                let () = self.send(message, SNAPSHOT_IDLE).await?;
+                let unanswered = || {
+                    if n == 0 && !late {
+                        hold.release();
+                    }
+                };
+                let () = self.send(message, SNAPSHOT_IDLE, unanswered).await?;
+                if n == 0 && !hold.take() {
+                    self.late.store(true, Ordering::Relaxed);
+                    return Err(NotInstalled {
+                        why: "its receiver took the first chunk only once the Replication WAL was \
+                              purged past it"
+                            .to_owned(),
+                        lasting: false,
+                    });
+                }
                 n += 1;
             }
             let message = || GroupMessage::SnapshotEnd { transfer, vote };
-            self.send(message, SNAPSHOT_END_WITHIN).await
+            self.send(message, SNAPSHOT_END_WITHIN, || {}).await
         };
         let sent = tokio::select! {
             sent = send => sent,

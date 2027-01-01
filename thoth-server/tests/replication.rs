@@ -11,7 +11,7 @@ use axum::Router;
 use common::*;
 use openraft::async_runtime::WatchReceiver;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -3433,6 +3433,140 @@ fn a_shard_snapshot_holds_its_primary_replica_s_purge_until_its_transfer_ends() 
         Some(1),
         "caught up through another Shard snapshot, not the Replication WAL"
     );
+}
+
+/// Three Nodes over `dirs`, their groups keeping 16 entries before each snapshot, and a Shard of
+/// three Data Replicas that holds 10 documents: the Nodes, their configurations, and the Shard.
+fn retaining_cluster(
+    network: &Arc<InMemoryNetwork>,
+    dirs: &[tempfile::TempDir],
+) -> (Vec<Node>, Vec<Config>, ShardIdentity) {
+    let deadline = Duration::from_secs(30);
+    let configs = retaining(dirs.iter().map(|d| node_config(d.path(), deadline)));
+    let nodes = cluster_on(network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let identity = (same(&nodes).collection(1, "replicated").unwrap()).identity(0);
+    for i in 0..10 {
+        written(&nodes[i as usize % 3], i);
+    }
+    (nodes, configs, identity)
+}
+
+/// Writes document `i` through `node`, until it is acknowledged.
+fn written(node: &Node, i: u64) {
+    let put = || put(node, "replicated", i, "");
+    let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+    assert_eq!(status, StatusCode::OK, "{written}");
+}
+
+/// A Data Replica's Node stopped, or hung, and past the retained Replication WAL: its Primary
+/// Replica keeps trying a Shard snapshot on it, a minute at a time, and lets go of its purge once a
+/// first try is not answered, at once or after 10 s: its Replication WAL is back to what it
+/// retains (RS5, thoth-ng-5eyq.26.4). Fails with the purge held for as long as the snapshot is
+/// tried: every entry committed since is kept.
+#[test]
+fn a_shard_snapshot_tried_on_a_node_gone_holds_no_purge_once_a_try_is_not_answered() {
+    for hung in [false, true] {
+        let network = InMemoryNetwork::new(0, Faults::default());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (mut nodes, _configs, identity) = retaining_cluster(&network, &dirs);
+        let p = led(&nodes, identity);
+        let gone = nodes.remove((p + 1) % 3);
+        let p = led(&nodes, identity);
+        let id = gone.id().to_string();
+        let gone = match hung {
+            true => {
+                network.hang(&id);
+                Some(gone)
+            }
+            false => {
+                network.stop(&id);
+                stop(gone);
+                None
+            }
+        };
+        let kept = || {
+            let m = replica_on(&nodes[p], identity).raft().metrics();
+            let m = m.borrow_watched().clone();
+            m.last_log_index.unwrap() - m.purged.map_or(0, |l| l.index)
+        };
+        // A snapshot is first tried within 20 s: let go of 10 s later, where one nothing lets go of
+        // holds the purge for a minute, so past 45 s.
+        let (since, mut i) = (Instant::now(), 10);
+        while since.elapsed() < Duration::from_secs(20) || i < 200 || kept() > 64 {
+            let (took, kept) = (since.elapsed(), kept());
+            assert!(took.as_secs() < 45, "hung {hung}: {kept} kept of {i}");
+            written(&nodes[p], i);
+            i += 1;
+        }
+        if gone.is_some() {
+            network.resume(&id);
+        }
+    }
+}
+
+/// A Data Replica behind the retained Replication WAL takes 11 s over the first chunk of each Shard
+/// snapshot, as one whose disk is slow, longer than a try waits, while its group commits past what
+/// it retains again and again. The purge, let go of at the first try, is past the snapshot at the
+/// answer, so the transfer starts again, and then holds it throughout: the Replica installs that
+/// one and catches up from the Replication WAL, sent no other (RS5, thoth-ng-5eyq.26.4). Fails with
+/// the purge not held again at the answer, the Replica behind it once it installed one, and with it
+/// let go of each time, none ever installed.
+#[test]
+fn a_receiver_slow_to_take_its_first_chunk_is_not_overtaken_again_and_again() {
+    const SLOW: Duration = Duration::from_secs(11);
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (mut nodes, configs, identity) = retaining_cluster(&network, &dirs);
+    let p = led(&nodes, identity);
+    let (d, to) = ((p + 1) % 3, nodes[(p + 2) % 3].id());
+    let at = (d, &configs[d], to);
+    behind_the_purge(&network, &mut nodes, at, identity, 10..100, written);
+    // When the first chunk of each transfer first came.
+    let began = Arc::new(Mutex::new(BTreeMap::<u64, Instant>::new()));
+    let came = Arc::clone(&began);
+    wrap(&network, nodes[d].id(), move |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let (handler, came) = (Arc::clone(&handler), Arc::clone(&came));
+            Box::pin(async move {
+                if chunk_field(&request, "n") == Some(0) {
+                    let transfer = chunk_field(&request, "transfer").unwrap();
+                    let first = *(came.lock().unwrap())
+                        .entry(transfer)
+                        .or_insert_with(Instant::now);
+                    tokio::time::sleep_until((first + SLOW).into()).await;
+                }
+                handler(request).await
+            })
+        })
+    });
+    network.heal();
+    let primary = led(&nodes, identity);
+    let (since, mut i) = (Instant::now(), 100);
+    let applied = |n: usize| {
+        let m = replica_on(&nodes[n], identity).raft().metrics();
+        let applied = m.borrow_watched().last_applied;
+        applied.map_or(0, |l| l.index)
+    };
+    let state = || {
+        let sent = began.lock().unwrap().len();
+        (generation_on(&nodes[d], identity), sent)
+    };
+    while state().0 == Some(0) {
+        assert!(since.elapsed() < Duration::from_secs(90), "{:?}", state());
+        written(&nodes[primary], i);
+        i += 1;
+    }
+    let installed = state();
+    println!("{} sent over {i} documents", installed.1);
+    assert!(installed.1 <= 3, "{installed:?}");
+    // Past the purge, were the one installed behind it.
+    for i in i..i + 40 {
+        written(&nodes[primary], i);
+    }
+    let all = applied(primary);
+    until(Duration::from_secs(60), "caught up", || applied(d) >= all);
+    assert_eq!(state(), installed, "overtaken once installed");
 }
 
 /// `request`, if it carries a chunk of a Shard snapshot, with `edit` applied to the chunk's
