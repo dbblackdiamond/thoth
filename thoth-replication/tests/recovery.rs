@@ -42,7 +42,8 @@ fn publish(group: &Group, id: NodeId) {
 
 /// Writes `op` through `primary`; its entry's index.
 async fn write(group: &Group, primary: NodeId, op: &str) -> u64 {
-    group.write(primary, op, "v").await.unwrap().entry.index
+    let written = group.write(primary, op, "v").await.unwrap();
+    written.entry.unwrap().index
 }
 
 /// Every acknowledged write once, at its Seqs, on every Replica; the three copies alike, read
@@ -523,6 +524,7 @@ fn a_replica_whose_replication_wal_lost_its_tail_does_not_serve_and_names_the_en
                 .await
                 .unwrap()
                 .entry
+                .unwrap()
                 .index;
         }
         group.wait_all_applied(primary).await;
@@ -611,12 +613,12 @@ fn entries_without_a_batch_after_the_last_then_a_power_cut_report_that_membershi
         raft.add_learner(9, EmptyNode {}, false).await.unwrap();
         let next = others(&group, primary)[0];
         group.transfer(primary, next).await;
-        let dup = group.write(next, "w", "v").await.unwrap();
+        let dup = group.propose(next, "w", mutations("w", "v")).await.unwrap();
         assert!(dup.appended.deduped);
         group.wait_all_applied(next).await;
         let last = group.metrics(next).last_log_index.unwrap();
         assert!(
-            last > w.entry.index + 2,
+            last > w.entry.unwrap().index + 2,
             "a change, a blank entry, a duplicate"
         );
         let membership = group.metrics(next).membership_config;
@@ -634,7 +636,7 @@ fn entries_without_a_batch_after_the_last_then_a_power_cut_report_that_membershi
             let reopened = group.shard(id).reopened().unwrap();
             match id == published {
                 true => assert_eq!(reopened.position.unwrap().index, last),
-                false => assert_eq!(reopened.position.unwrap().index, w.entry.index),
+                false => assert_eq!(reopened.position, w.entry),
             }
             let wait = group.replica(id).raft().wait(Some(Duration::from_secs(10)));
             let through = wait.applied_index_at_least(Some(last), "applied through them");

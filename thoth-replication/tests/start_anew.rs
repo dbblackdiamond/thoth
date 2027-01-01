@@ -107,7 +107,9 @@ async fn majority_lost(
     for op in ["tail0", "tail1"] {
         let replica = Arc::clone(g.members[&p].replica.as_ref().unwrap());
         pending.push(tokio::spawn(async move {
-            let written = replica.write(op.into(), mutations(op, "v")).await;
+            let written = replica
+                .write(op.into(), mutations(op, "v"), INGEST_WAIT)
+                .await;
             assert!(written.is_err(), "{op} acknowledged: {written:?}");
         }));
         tokio::time::sleep(Duration::from_millis(10)).await;

@@ -919,6 +919,7 @@ fn proposal() -> Proposal {
         frames: [frame(0, put()), frame(0, delete)].concat(),
         proposed_at_ms: 1_700_000_000_000,
         op_id_retention_ms: 3_600_000,
+        held: Default::default(),
     }
 }
 

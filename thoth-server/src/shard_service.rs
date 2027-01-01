@@ -1018,7 +1018,7 @@ impl ShardService {
                         appended.await.map_err(|e| self.stale(e))?
                     }
                     Err(replica) => {
-                        let written = replica.write(op_id, mutations).await;
+                        let written = replica.write(op_id, mutations, wait).await;
                         let here = (identity, self.groups.node());
                         let written = written.map_err(|e| groups::write_error(&replica, here, e));
                         written?.appended
@@ -1172,13 +1172,9 @@ impl ShardService {
                         submitted.await.map_err(|e| self.stale(e))?;
                     }
                     // Its command through the group's history, as a write (INVARIANTS.md RS11).
-                    // shortcut: `wait` is not waited: past the group's budget the submit is
-                    // refused at once, 429 with a 1 s retry hint, as a replicated write is;
-                    // wait for the budget once a Node's groups share the Engine's
-                    // (thoth-ng-5eyq.26.4).
                     Err(replica) => {
                         let (name, records) = shard_ops::delete_job_batch(config, job_id, &filter)?;
-                        let written = replica.write_engine(&name, records).await;
+                        let written = replica.write_engine(&name, records, Some(wait)).await;
                         let here = (shard, self.groups.node());
                         written.map_err(|e| groups::write_error(&replica, here, e))?;
                     }

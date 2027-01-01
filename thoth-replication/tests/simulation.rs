@@ -135,7 +135,8 @@ const RETENTIONS: [Duration; 4] = [
 #[derive(Debug, Clone, PartialEq)]
 enum Answer {
     Acked {
-        entry: EntryId,
+        /// None where its Replica had applied the same Batch before, and proposed nothing.
+        entry: Option<EntryId>,
         first: u64,
         last: u64,
         deduped: bool,
@@ -470,7 +471,8 @@ impl Sim {
         }
     }
 
-    /// A write of `value` under `op` through `through`, its answer recorded once it comes.
+    /// A write of `value` under `op` through `through`, its answer recorded once it comes: every
+    /// other one an entry of the log even where that Replica applied the same one before.
     fn write(
         &self,
         through: NodeId,
@@ -480,6 +482,10 @@ impl Sim {
         let replica: Arc<Replica> =
             Arc::clone(self.group.members[&through].replica.as_ref().unwrap());
         let (shared, start) = (Arc::clone(&self.shared), self.start);
+        let (clock, retention) = (
+            self.group.clock(through),
+            self.group.members[&through].retention,
+        );
         let index = {
             let mut s = lock(&shared);
             s.in_flight += 1;
@@ -493,7 +499,13 @@ impl Sim {
         };
         self.log(format!("write #{index} {op}={value} through {through}"));
         async move {
-            let write = replica.write(op.clone().into(), mutations(&op, &value));
+            let write = async {
+                let holds = mutations(&op, &value);
+                match index % 2 {
+                    0 => replica.write(op.clone().into(), holds, INGEST_WAIT).await,
+                    _ => propose(&replica, &*clock, retention, &op, holds).await,
+                }
+            };
             let answer = match tokio::time::timeout(CLIENT_TIMEOUT, write).await {
                 Ok(Ok(w)) => Answer::Acked {
                     entry: w.entry,
@@ -502,9 +514,9 @@ impl Sim {
                     deduped: w.appended.deduped,
                 },
                 Ok(Err(WriteError::OpIdConflict { entry })) => Answer::Conflict { entry },
-                Ok(Err(e @ (WriteError::NotPrimaryReplica { .. } | WriteError::Backpressure))) => {
-                    Answer::NotTaken(e.to_string())
-                }
+                Ok(Err(
+                    e @ (WriteError::NotPrimaryReplica { .. } | WriteError::Backpressure { .. }),
+                )) => Answer::NotTaken(e.to_string()),
                 Ok(Err(WriteError::Unknown { .. } | WriteError::Stopped(_))) | Err(_) => {
                     Answer::Unanswered
                 }
@@ -916,7 +928,10 @@ impl Sim {
         let index = lock(&self.shared).attempts.len();
         self.write(old, op.clone(), "v".into()).await;
         let answer = lock(&self.shared).attempts[index].answer.clone();
-        let Some(Answer::Acked { entry, .. }) = answer else {
+        let Some(Answer::Acked {
+            entry: Some(entry), ..
+        }) = answer
+        else {
             return self.log(format!("election retry: {op} not acknowledged"));
         };
         self.log(format!("election retry: the Primary Replica {old} cut off"));
@@ -981,7 +996,7 @@ impl Sim {
         let shared = lock(&self.shared);
         let acked = shared.attempts.iter().filter_map(|a| match a.answer {
             Some(Answer::Acked {
-                entry,
+                entry: Some(entry),
                 deduped: false,
                 ..
             }) if entry.index <= applied => Some(entry.index),
@@ -1747,9 +1762,33 @@ impl Sim {
         let s = lock(&self.shared);
         let mut terms: BTreeMap<u64, NodeId> = BTreeMap::new();
         for (i, a) in s.attempts.iter().enumerate() {
+            let ours = |entry: &EntryId| {
+                model.proposed.get(entry).is_some_and(|(op, frames)| {
+                    op == a.op.as_bytes() && decode(frames) == mutations(&a.op, &a.value)
+                })
+            };
             let (entry, want) = match &a.answer {
+                // From what its Replica applied before: that Batch, whose entry wrote it.
                 Some(Answer::Acked {
-                    entry,
+                    entry: None,
+                    first,
+                    last,
+                    deduped,
+                }) => {
+                    let (first, last) = (*first, *last);
+                    let wrote = Decision::New { first, last };
+                    let mut decided = model.decided.iter();
+                    assert!(
+                        *deduped && decided.any(|(entry, d)| *d == wrote && ours(entry)),
+                        "write #{i} {}={} answered {first} to {last} of a Batch sent before, which \
+                         no entry of the committed history wrote",
+                        a.op,
+                        a.value
+                    );
+                    continue;
+                }
+                Some(Answer::Acked {
+                    entry: Some(entry),
                     first,
                     last,
                     deduped,
@@ -1773,11 +1812,8 @@ impl Sim {
                 a.value
             );
             let proposed = model.proposed.get(entry);
-            let ours = proposed.is_some_and(|(op, frames)| {
-                op == a.op.as_bytes() && decode(frames) == mutations(&a.op, &a.value)
-            });
             assert!(
-                ours,
+                ours(entry),
                 "write #{i} {}={} answered at {entry:?}, which holds another write's: {:?}",
                 a.op,
                 a.value,

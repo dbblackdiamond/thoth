@@ -92,7 +92,16 @@ fn holding(op: &str) -> Vec<RecordBody> {
 }
 
 async fn send(group: &Group, through: NodeId, op: &str) -> Written {
-    let written = group.replica(through).write(op.into(), holding(op)).await;
+    let written = group
+        .replica(through)
+        .write(op.into(), holding(op), INGEST_WAIT)
+        .await;
+    written.unwrap_or_else(|e| panic!("{op}: {e}"))
+}
+
+/// [`send`] for an Op id sent before, as an entry of the log: every Replica's apply decides it.
+async fn send_again(group: &Group, through: NodeId, op: &str) -> Written {
+    let written = group.propose(through, op, holding(op)).await;
     written.unwrap_or_else(|e| panic!("{op}: {e}"))
 }
 
@@ -129,7 +138,7 @@ fn clocks_apart_past_retention_both_ways_keep_and_expire_op_ids_alike_through_sw
         group.wait_all_applied(p).await;
         maintain_and_rebuild(&mut group, p, fast).await;
         for (op, ack) in ops.iter().zip(&acks) {
-            let again = send(&group, p, op).await;
+            let again = send_again(&group, p, op).await;
             assert!(again.appended.deduped, "{op} written anew");
             assert_eq!(again.appended.ack, ack.appended.ack, "{op}");
         }
@@ -155,7 +164,7 @@ fn clocks_apart_past_retention_both_ways_keep_and_expire_op_ids_alike_through_sw
             );
         }
         group.wait_all_applied(p).await;
-        let held = batches_past(&group, next.entry.index);
+        let held = batches_past(&group, next.entry.unwrap().index);
         assert_eq!(held[0].len(), ops.len(), "{held:?}");
         alike(&held);
         reads_alike(&group, &["op-0", "op-1", "dead"]);
@@ -173,9 +182,9 @@ async fn retry_around_an_election(seed: u64, past_commit_ms: u64) -> (Written, W
     group.wait_all_applied(old).await;
     group.net.isolate(old, group.ids());
     let new = group.wait_primary(Some(old)).await;
-    let committed_at = commit_time(&records(&group.shard(new)), first.entry);
+    let committed_at = commit_time(&records(&group.shard(new)), first.entry.unwrap());
     group.set_now(new, committed_at + past_commit_ms);
-    let again = group.write(new, "around", "v").await.unwrap();
+    let again = send_again(&group, new, "around").await;
     group.net.heal();
     group.wait_all_applied(new).await;
     let logs: Vec<_> = (group.ids().into_iter())
@@ -231,7 +240,7 @@ fn a_longer_retention_after_a_shorter_one_expired_an_op_id_finds_it_expired_on_e
         let cut = [1, 2].into_iter().find(|&id| id != p).unwrap();
         let first = group.write(p, "op-1", "v").await.unwrap();
         group.wait_all_applied(p).await;
-        let t0 = commit_time(&records(&group.shard(p)), first.entry);
+        let t0 = commit_time(&records(&group.shard(p)), first.entry.unwrap());
         for id in group.ids() {
             group.shard(id).publish(Default::default()).unwrap();
         }
@@ -243,7 +252,7 @@ fn a_longer_retention_after_a_shorter_one_expired_an_op_id_finds_it_expired_on_e
         let reopened = group.shard(cut).reopened().unwrap();
         assert_eq!(
             (reopened.cut, reopened.position),
-            (Some(first.entry), Some(expiring.entry)),
+            (first.entry, expiring.entry),
             "reopened past its Replication checkpoint"
         );
         group.wait_all_applied(p).await;
@@ -252,7 +261,7 @@ fn a_longer_retention_after_a_shorter_one_expired_an_op_id_finds_it_expired_on_e
         let again = group.write(long, "op-1", "v").await.unwrap();
         assert!(!again.appended.deduped, "{again:?}");
         group.wait_all_applied(long).await;
-        let held = batches_past(&group, expiring.entry.index);
+        let held = batches_past(&group, expiring.entry.unwrap().index);
         assert_eq!(held[0].len(), 1, "{held:?}");
         alike(&held);
         reads_alike(&group, &["op-1", "op-2"]);
@@ -283,7 +292,7 @@ fn a_replica_installed_from_a_shard_snapshot_expires_op_ids_as_its_exporter_did(
         }
         let old = send(&group, p, "op-old").await;
         group.wait_all_applied(p).await;
-        let t0 = commit_time(&records(&group.shard(p)), old.entry);
+        let t0 = commit_time(&records(&group.shard(p)), old.entry.unwrap());
         group.set_now(p, t0 + 72 * MINUTE_MS);
         let live = send(&group, p, "op-live").await;
         group.wait_all_applied(p).await;
@@ -318,7 +327,7 @@ fn a_replica_installed_from_a_shard_snapshot_expires_op_ids_as_its_exporter_did(
         group.set_now(long, t0 + 90 * MINUTE_MS);
         let anew = send(&group, long, "op-old").await;
         assert!(!anew.appended.deduped, "{anew:?}");
-        let again = send(&group, long, "op-live").await;
+        let again = send_again(&group, long, "op-live").await;
         assert!(again.appended.deduped, "{again:?}");
         assert_eq!(again.appended.ack, live.appended.ack);
         group.wait_all_applied(long).await;
@@ -357,12 +366,20 @@ fn a_retry_through_a_new_primary_replica_behind_on_a_batch_before_a_vector_regis
         let definition = IndexDefinition::vector(DENSE, 4, Metric::L2);
         group.shard(b).add_index(definition).unwrap();
         let held = hold(&group.members[&b].engine_fs.syncs);
-        let first = group.replica(a).write("op-v".into(), vectored()).await;
+        let first = group
+            .replica(a)
+            .write("op-v".into(), vectored(), INGEST_WAIT)
+            .await;
         let first = first.unwrap();
         group.transfer(a, b).await;
         let again = {
             let group = Arc::clone(&group);
-            tokio::spawn(async move { group.replica(b).write("op-v".into(), vectored()).await })
+            tokio::spawn(async move {
+                group
+                    .replica(b)
+                    .write("op-v".into(), vectored(), INGEST_WAIT)
+                    .await
+            })
         };
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(

@@ -42,7 +42,7 @@ fn a_probe_reads_at_or_past_the_primary_replica_s_commit_when_it_arrived() {
         for n in 0..3 {
             let written = group.write(a, &format!("k{n}"), "v").await.unwrap();
             let before = committed(&group, a);
-            assert!(before >= written.entry);
+            assert!(before >= written.entry.unwrap());
             let position = group.replica(a).confirm(WITHIN).await.unwrap();
             assert!(position >= before, "{position:?} short of {before:?}");
         }

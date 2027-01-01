@@ -434,7 +434,7 @@ fn measure_get_latency_and_rate_beside_a_shard_of_one_copy() {
         let replica = running(&group, primary);
         let writes = (0..DOCS).map(|i| {
             let op = format!("d{i}");
-            replica.write(op.clone().into_bytes(), mutations(&op, "v"))
+            replica.write(op.clone().into_bytes(), mutations(&op, "v"), INGEST_WAIT)
         });
         for w in join_all(writes).await {
             w.unwrap();

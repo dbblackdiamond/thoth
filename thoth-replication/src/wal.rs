@@ -1768,6 +1768,7 @@ mod tests {
                 frames,
                 proposed_at_ms: 1_700_000_000_000,
                 op_id_retention_ms: 3_600_000,
+                held: Default::default(),
             })
         };
         // Data Replicas 1 to 3, and a Search-only Replica.

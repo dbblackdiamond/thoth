@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 use thoth_engine::clock::{Clock, SystemClock};
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::Fs;
-use thoth_engine::log::{Shard, ShardIdentity};
+use thoth_engine::log::{AppendError, Shard, ShardIdentity};
 use thoth_engine::search::{IndexDefinition, IndexKind};
 use thoth_format::EntryId;
 use thoth_replication::freshness::{BootClock, ProbeId, Stale};
@@ -4447,7 +4447,9 @@ impl Session {
                 ..self
             }),
             Err(
-                WriteError::Backpressure | WriteError::Refused(_) | WriteError::TooLarge { .. },
+                WriteError::Backpressure { .. }
+                | WriteError::Refused(_)
+                | WriteError::TooLarge { .. },
             ) => Some(self),
             Err(
                 WriteError::OpIdConflict { .. }
@@ -4570,14 +4572,12 @@ async fn resolve_next(
     let Some((name, records)) = batch else {
         return Ok(busy);
     };
-    let outcome = r.write_engine(&name, records).await;
+    // In its turn for the budgets, however long, so ingest that keeps them full does not hold the
+    // job back; until this Replica leads no more.
+    let outcome = r.write_engine(&name, records, None).await;
     *session = s.after(&outcome);
     match outcome {
         Ok(_) => Ok(Duration::ZERO),
-        // shortcut: past the group's budget, a job's Batch is refused at once and tried again
-        // a Visibility interval on, so ingest that keeps the budget full holds the job back;
-        // queue it for the budget once a Node's groups share the Engine's (thoth-ng-5eyq.26.4).
-        Err(WriteError::Backpressure) => Ok(busy),
         // Its next session decides.
         Err(
             WriteError::NotPrimaryReplica { .. }
@@ -4717,11 +4717,9 @@ pub(crate) fn write_error(
     match e {
         WriteError::Refused(e) => crate::shard_ops::append_error(e),
         WriteError::OpIdConflict { .. } => ApiError::OpIdConflict,
-        // shortcut: refused at once, where `main` waits the ingest wait for its budget; wait as
-        // it does once a Node's groups share the Engine's budget (thoth-ng-5eyq.26.4).
-        WriteError::Backpressure => ApiError::Backpressure {
-            retry_after_secs: 1,
-        },
+        WriteError::Backpressure { retry_after } => {
+            crate::shard_ops::append_error(AppendError::Backpressure { retry_after })
+        }
         e @ WriteError::TooLarge { .. } => ApiError::TooLarge(e.to_string()),
         WriteError::NotPrimaryReplica { leader } | WriteError::Unknown { leader } => {
             not_primary(replica, identity, here, leader)
@@ -4808,10 +4806,10 @@ mod tests {
                     },
                     deduped: false,
                 },
-                entry: EntryId {
+                entry: Some(EntryId {
                     primary_term: 3,
                     index: 9,
-                },
+                }),
                 wal_commit: Duration::ZERO,
                 canonical_commit: Duration::ZERO,
             })
@@ -4822,7 +4820,7 @@ mod tests {
         let deduped = on.after(&written(12)).expect("goes on");
         assert_eq!((deduped.last, deduped.consumed()), (57, 57));
         let nothing_proposed = [
-            WriteError::Backpressure,
+            WriteError::Backpressure { retry_after: None },
             WriteError::Refused(thoth_engine::log::AppendError::EmptyOpId),
             WriteError::TooLarge {
                 bytes: 9,
@@ -5675,7 +5673,8 @@ mod tests {
             let leads = |m: &openraft::RaftMetrics<Types>| m.current_leader == Some(m.id);
             let wait = replica.raft().wait(Some(Duration::from_secs(30)));
             wait.metrics(leads, "the Primary Replica").await.unwrap();
-            replica.write(b"op".to_vec(), vec![delete]).await.unwrap();
+            let written = replica.write(b"op".to_vec(), vec![delete], Duration::ZERO);
+            written.await.unwrap();
             let snapshot = replica.raft().get_snapshot().await.unwrap().unwrap();
             assert!(snapshot.snapshot.records().unwrap().count() > 3, "chunks");
             // Its Node has no Catalog to find the other's address by: no message is answered.

@@ -771,7 +771,9 @@ fn an_install_holds_the_shard_once_beside_the_generation_served() {
         g.stop_member(d).await;
         for i in 0..40 {
             let put = incompressible(&format!("pk-big-{i}"), 256 << 10, i);
-            let written = g.replica(p).write(format!("big-{i}").into(), vec![put]);
+            let written = g
+                .replica(p)
+                .write(format!("big-{i}").into(), vec![put], INGEST_WAIT);
             written.await.unwrap();
         }
         g.transfer(p, q).await;
@@ -1413,7 +1415,7 @@ fn measure_the_disk_an_install_over_a_data_replica_s_state_holds() {
                 for i in from..to {
                     let put = incompressible(&format!("pk-big-{i}"), BATCH, i as u64);
                     let op = format!("big-{i}").into();
-                    primary.write(op, vec![put]).await.unwrap();
+                    primary.write(op, vec![put], INGEST_WAIT).await.unwrap();
                 }
             }
         };
@@ -1486,7 +1488,7 @@ fn measure_a_shard_snapshot_of_a_gigabyte() {
                     for i in (t..BATCHES).step_by(16) {
                         let put = incompressible(&format!("pk-big-{i}"), BATCH, i as u64);
                         primary
-                            .write(format!("big-{i}").into(), vec![put])
+                            .write(format!("big-{i}").into(), vec![put], INGEST_WAIT)
                             .await
                             .unwrap();
                     }
@@ -1524,7 +1526,7 @@ fn measure_a_shard_snapshot_of_a_gigabyte() {
                     let sent = std::time::Instant::now();
                     let op = format!("during-{i}");
                     primary
-                        .write(op.clone().into(), mutations(&op, "v"))
+                        .write(op.clone().into(), mutations(&op, "v"), INGEST_WAIT)
                         .await
                         .unwrap();
                     times[now as usize].push(sent.elapsed());

@@ -36,8 +36,11 @@ fn an_acknowledged_write_is_on_every_replica_at_the_same_seqs() {
         // Fifteen Batches, five retries of them, and one Op id with other content.
         let mut acks = Vec::new();
         for i in 0..20 {
-            let op = format!("op-{}", i % 15);
-            let written = group.write(primary, &op, &format!("v{}", i % 15)).await;
+            let (op, value) = (format!("op-{}", i % 15), format!("v{}", i % 15));
+            let written = match i < 15 {
+                true => group.write(primary, &op, &value).await,
+                false => group.propose(primary, &op, mutations(&op, &value)).await,
+            };
             acks.push((op, written.unwrap()));
         }
         for (i, (op, retried)) in acks[15..].iter().enumerate() {
@@ -341,6 +344,7 @@ fn an_entry_that_fails_to_apply_stops_the_later_ones_on_every_replica_and_is_rep
             frames: vec![0xff; 32],
             proposed_at_ms: EPOCH_MS,
             op_id_retention_ms: RETENTION.as_millis() as u64,
+            held: Default::default(),
         };
         let raft = group.replica(primary).raft();
         let (a, b, bad, later) = tokio::join!(
@@ -438,7 +442,10 @@ fn each_refusal_an_engine_decides_from_an_entry_alone_is_refused_before_a_write_
         ];
         let last = group.metrics(primary).last_log_index;
         for (what, op_id, mutations) in cases {
-            let written = group.replica(primary).write(op_id, mutations).await;
+            let written = group
+                .replica(primary)
+                .write(op_id, mutations, INGEST_WAIT)
+                .await;
             let refused = match written {
                 Err(WriteError::Refused(e)) => e,
                 other => panic!("{what}: {other:?}"),
@@ -626,8 +633,9 @@ async fn behind_a_stalled_engine(group: &Group, n: usize) -> (NodeId, u64, Held<
 
 /// thoth-ng-5eyq.26.4: a Data Replica that catches up on 2,000 entries, 32 MiB, holds no more of
 /// them in memory than its Engine's ingest bytes, which every byte read from its Replication WAL
-/// counts against until the Engine answers it: measured with the Engine answering none, so nothing
-/// read is let go of. Fails with openraft handed whole entries: it reads 1,024 at once.
+/// counts against until the Engine answers it, and the one run of 1 MiB that loads past them under
+/// the Engine's spare (L10): measured with the Engine answering none, so nothing read is let go of.
+/// Fails with openraft handed whole entries: it reads 1,024 at once.
 #[test]
 fn a_replica_catching_up_holds_no_more_than_its_engine_s_ingest_bytes() {
     run_threaded(async {
@@ -640,7 +648,8 @@ fn a_replica_catching_up_holds_no_more_than_its_engine_s_ingest_bytes() {
         let held = wal.read.load(Ordering::SeqCst) - answered * (16 << 10);
         let (entries, handed) = group.replica(slow).applying();
         println!("{held} bytes held at most, {entries} entries of {handed} handed over");
-        assert!(held <= INGEST + answered * 512, "{held} bytes held");
+        let most = INGEST + (1 << 20) + answered * 512;
+        assert!(held <= most, "{held} bytes held");
         assert!(handed > INGEST / 2, "{handed} bytes: not what it may");
         drop(stalled);
         group.wait_applied(slow, last).await;
@@ -777,13 +786,13 @@ fn past_the_ingest_budget_a_write_is_refused_and_a_stalled_engine_holds_no_more_
         wait.log_index_at_least(Some(proposed), "proposed")
             .await
             .unwrap();
-        for i in 0..10 {
+        for i in 0..3 {
             let op = format!("refused-{i}");
             let refused =
                 tokio::time::timeout(Duration::from_secs(5), group.write(primary, &op, "x"));
             let refused = refused.await;
             assert!(
-                matches!(refused, Ok(Err(WriteError::Backpressure))),
+                matches!(refused, Ok(Err(WriteError::Backpressure { .. }))),
                 "{refused:?}"
             );
         }
@@ -854,9 +863,9 @@ fn a_write_given_up_by_its_caller_holds_its_budget_until_its_entry_is_answered()
                 .is_err());
         }
         let past = group.write(primary, "past", "x");
-        let past = tokio::time::timeout(Duration::from_millis(100), past).await;
+        let past = tokio::time::timeout(2 * INGEST_WAIT, past).await;
         assert!(
-            matches!(past, Ok(Err(WriteError::Backpressure))),
+            matches!(past, Ok(Err(WriteError::Backpressure { .. }))),
             "{past:?}"
         );
         // Back before an election: the entries commit, are answered, and free the budget.

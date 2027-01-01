@@ -26,7 +26,7 @@ use crate::freshness::Freshness;
 use crate::snapshot::{self, Generations, Placement, ShardSnapshot, Target};
 use crate::wal::LogStore;
 use crate::Runtime;
-use futures_util::future::Either;
+use futures_util::future::{select, Either};
 use futures_util::stream::FuturesOrdered;
 use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt};
 use openraft::async_runtime::WatchReceiver;
@@ -45,7 +45,7 @@ use openraft::{
     RaftNetworkFactory, RaftSnapshotBuilder, ReadPolicy, SnapshotPolicy, StoredMembership,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -58,7 +58,7 @@ use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::FsError;
 use thoth_engine::log::{
-    Ack, AppendError, Appended, CommittedBatch, LogError, MembershipRecord, Reopened,
+    Ack, AppendError, Appended, CommittedBatch, LogError, MembershipRecord, Passed, Reopened,
     ReplicatedBatch, ReplicationCheckpoint, Revision, Shard, Share,
 };
 use thoth_format::{EntryId, RecordBody};
@@ -251,7 +251,31 @@ pub struct Proposal {
     pub frames: Vec<u8>,
     pub proposed_at_ms: u64,
     pub op_id_retention_ms: u64,
+    /// On the Primary Replica that proposes it, and nowhere else.
+    #[serde(skip)]
+    pub held: InMemory,
 }
+
+/// A proposal's share of the Engine's ingest bytes (L10), held for as long as its frames are in
+/// memory: until the entry is written to its Replica's Replication WAL and dropped, which needs no
+/// other Replica, so a group without a majority holds none of what its Node's others need.
+#[derive(Clone, Default)]
+pub struct InMemory(Option<Arc<Share>>);
+
+impl std::fmt::Debug for InMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InMemory({})", self.0.is_some())
+    }
+}
+
+/// No part of what is proposed.
+impl PartialEq for InMemory {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for InMemory {}
 
 impl std::fmt::Display for Proposal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -328,12 +352,13 @@ pub(crate) mod bytes {
 /// How much of its Shard's writes a Replica holds in flight, in entries and in frame bytes
 /// (design section 9, Backpressure, control 1). On the Primary Replica, each write reserves its
 /// share before it is proposed, and its entry holds it until openraft answers the entry or drops
-/// it, whatever became of the write's caller ([`Reserved`]): past the budget a write is refused at
-/// once ([`WriteError::Backpressure`]), so the entries proposed and not yet answered stay within
+/// it, whatever became of the write's caller ([`Reserved`]): past the budget a write waits, then is
+/// refused ([`WriteError::Backpressure`]), so the entries proposed and not yet answered stay within
 /// it. On every Replica, the state machine hands its Engine at most this much at a time.
 ///
-/// What the state machine holds of them in memory is bounded by the Engine's ingest bytes, one
-/// budget for a Node's groups ([`StateMachine::hand_over`]). The Replication WAL holds in memory
+/// What a group holds of them in memory is bounded by the Engine's ingest bytes, one budget for a
+/// Node's groups: until its Primary Replica wrote each to its Replication WAL ([`InMemory`]), and
+/// again as a Replica applies it ([`StateMachine::hand_over`]). The Replication WAL holds in memory
 /// only where each entry it keeps lies (`LogStore`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
@@ -343,11 +368,7 @@ pub struct Budget {
 
 impl Budget {
     /// The bounds the Engine puts on a Shard's ingest on `main`: its group-commit backlog and its
-    /// ingest bytes.
-    ///
-    /// shortcut: each Replication group holds a budget of its own, where on `main` a Node's
-    /// Shards share one; share the Engine's once a Node runs many groups under load
-    /// (thoth-ng-5eyq.26.4, memory, retention and write budgets).
+    /// ingest bytes. A group's alone: one without a majority fills it and holds back no other.
     pub fn of(config: &EngineConfig) -> Self {
         Self {
             entries: config.log.group_commit_max_backlog_batches,
@@ -398,8 +419,9 @@ pub type Publish = Box<dyn FnOnce() + Send>;
 pub struct Written {
     pub appended: Appended,
     /// The write's own entry: proposed under its Primary term by the Replica that answers it.
-    /// A deduplicated write's entry is not the one that wrote its Batch.
-    pub entry: EntryId,
+    /// A deduplicated write's entry is not the one that wrote its Batch. None for a write sent
+    /// again that its Replica had applied already: nothing was proposed ([`Replica::write`]).
+    pub entry: Option<EntryId>,
     /// The rest of the write's time from its proposal: the Replication WAL's commit on a
     /// majority of Data Replicas, its wait behind the entries applied before it, and its answer's
     /// way back.
@@ -417,9 +439,10 @@ pub enum WriteError {
     /// Committed at `entry`, where its Op id named other content inside retention: refused alike
     /// on every Replica, and no Batch written (`AppendError::OpIdConflict`).
     OpIdConflict { entry: EntryId },
-    /// Past the Shard's ingest [`Budget`]: nothing was proposed. Retry later, as
-    /// `AppendError::Backpressure` (HTTP 429).
-    Backpressure,
+    /// Held back by the Shard's Ingest throttle, its ingest [`Budget`] or its Node's ingest bytes
+    /// for as long as the write could wait: nothing was proposed. Retry later, after `retry_after`
+    /// where the throttle has an estimate, as `AppendError::Backpressure` (HTTP 429).
+    Backpressure { retry_after: Option<Duration> },
     /// The Batch's frames alone are past the Shard's ingest budget in bytes: it is never taken,
     /// so a retry fails alike. Nothing was proposed.
     TooLarge { bytes: u64, budget: u64 },
@@ -443,7 +466,7 @@ impl std::fmt::Display for WriteError {
                 f,
                 "its Op id names other content inside retention, decided at entry {entry:?}"
             ),
-            Self::Backpressure => f.write_str("past the Shard's ingest budget"),
+            Self::Backpressure { .. } => f.write_str("held back by the Shard's ingest limits"),
             Self::TooLarge { bytes, budget } => write!(
                 f,
                 "a Batch of {bytes} frame bytes is past the Shard's ingest budget of {budget} \
@@ -660,9 +683,10 @@ pub struct Replica {
     op_id_retention_ms: u64,
     clock: Arc<dyn Clock>,
     applying: Arc<Applying>,
-    /// Raised each time this Replica steps down ([`Self::step_down`]): its pending writes are
-    /// answered then.
-    stepped_down: tokio::sync::watch::Sender<u64>,
+    /// The Primary term this Replica last stepped down in ([`Self::step_down`]), which its metrics
+    /// go on saying it leads: its pending writes are answered then, and one sent again after.
+    stepped_down: tokio::sync::watch::Sender<Option<u64>>,
+    proposing: Arc<Proposing>,
     /// Where a Shard snapshot sent to it is imported.
     target: Target,
     /// Its Confirmations since its start, for searches (design section 6).
@@ -822,7 +846,8 @@ impl Replica {
             op_id_retention_ms: op_id_retention.as_millis() as u64,
             clock,
             applying,
-            stepped_down: tokio::sync::watch::Sender::new(0),
+            stepped_down: tokio::sync::watch::Sender::new(None),
+            proposing: Arc::default(),
             target,
             freshness: Freshness::new(freshness_clock),
             shard_incarnation,
@@ -996,7 +1021,7 @@ impl Replica {
                     if raft.trigger().transfer_leader(to).await.is_err() {
                         return;
                     }
-                    stepped_down.send_modify(|n| *n += 1);
+                    stepped_down.send_replace(led.map(|(term, ..)| term));
                 }
                 // A heartbeat: a Primary Replica that hears from no one sees its metrics change
                 // no more.
@@ -1162,7 +1187,16 @@ impl Replica {
     /// Writes one Batch through this Replica, which must be the Shard's Primary Replica, and
     /// answers once the group committed it and this Replica's Engine applied it. A retry under
     /// the same Op id and content, through whichever Replica is then the Primary Replica,
-    /// answers the original Seq range, deduplicated, as long as the Op id is inside retention.
+    /// answers the original Seq range, deduplicated, as long as the Op id is inside retention; where
+    /// it would have to wait, as below, from the one this Replica applied, or has to apply, as it
+    /// adds nothing.
+    ///
+    /// Waits `wait` at most in all, on the Shard's Ingest throttle, the group's [`Budget`] and the
+    /// Node's ingest bytes in that order ([`Self::admit`]), then is refused
+    /// [`WriteError::Backpressure`], nothing proposed: no bound holds once it is. It holds nothing
+    /// while it waits for the throttle, and ends its wait at once, refused
+    /// [`WriteError::NotPrimaryReplica`], once this Replica leads no more.
+    ///
     /// A Primary Replica cut off from its group answers its pending writes
     /// [`WriteError::Unknown`] once it steps down ([`Self::step_down`]), or once it hears of a
     /// later Primary term, whichever comes first.
@@ -1170,31 +1204,26 @@ impl Replica {
         &self,
         op_id: Vec<u8>,
         mutations: Vec<RecordBody>,
+        wait: Duration,
     ) -> Result<Written, WriteError> {
         let (proposed_at_ms, op_id_retention_ms) = (self.clock.now_ms(), self.op_id_retention_ms);
         if outside(&self.raft.metrics().borrow_watched()) {
             return Err(WriteError::NotPrimaryReplica { leader: None });
         }
-        let shard = self.the_shard()?;
+        let (shard, client) = (self.the_shard()?, Some(mutations.len()));
         let prepared =
             shard.prepare_replicated(op_id, mutations, proposed_at_ms, op_id_retention_ms);
-        let (ReplicatedBatch { op_id, frames }, refused, _) =
-            prepared.map_err(WriteError::Refused)?;
+        let (batch, refused, hash) = prepared.map_err(WriteError::Refused)?;
         if let Some(refused) = refused {
             // A Primary Replica newly elected may not have applied the Batch a retry names yet:
             // it looks again once applied through every entry committed, as a get waits (SC7).
-            self.barrier(None).await.map_err(|e| match e {
-                GetError::NotPrimaryReplica { leader } => WriteError::NotPrimaryReplica { leader },
-                GetError::Stopped(why) => WriteError::Stopped(why),
-                _ => WriteError::NotPrimaryReplica { leader: None },
-            })?;
-            let ack = shard.op_id_ack(&op_id, proposed_at_ms, op_id_retention_ms);
+            self.barrier(None).await.map_err(not_read)?;
+            let ack = shard.op_id_ack(&batch.op_id, proposed_at_ms, op_id_retention_ms);
             if ack.map_err(WriteError::Refused)?.is_none() {
                 return Err(WriteError::Refused(refused));
             }
         }
-        self.propose(op_id, frames, proposed_at_ms, op_id_retention_ms)
-            .await
+        self.commit(&shard, batch, hash, client, Some(wait)).await
     }
 
     /// [`Self::write`] for the Engine's own Batch `name`, a Delete job's command, chunk or
@@ -1202,52 +1231,248 @@ impl Replica {
     /// proposes (design section 9, "Background mutations"; INVARIANTS.md RS11): committed under
     /// its name, so the same Batch proposed again, by this Primary Replica or a later one, is
     /// deduplicated, and one of other content under the name is refused
-    /// [`WriteError::OpIdConflict`], each applied by every Replica alike in log order.
+    /// [`WriteError::OpIdConflict`], each applied by every Replica alike in log order. Never held
+    /// back by the Ingest throttle, whose lag waits on it (L12), but by the two budgets, for
+    /// `wait` at most if given.
     pub async fn write_engine(
         &self,
         name: &str,
         records: Vec<RecordBody>,
+        wait: Option<Duration>,
     ) -> Result<Written, WriteError> {
-        let (proposed_at_ms, op_id_retention_ms) = (self.clock.now_ms(), self.op_id_retention_ms);
         if outside(&self.raft.metrics().borrow_watched()) {
             return Err(WriteError::NotPrimaryReplica { leader: None });
         }
         let shard = self.the_shard()?;
         let prepared = shard.prepare_engine_replicated(name, records);
-        let (ReplicatedBatch { op_id, frames }, _) = prepared.map_err(WriteError::Refused)?;
-        self.propose(op_id, frames, proposed_at_ms, op_id_retention_ms)
-            .await
+        let (batch, hash) = prepared.map_err(WriteError::Refused)?;
+        self.commit(&shard, batch, hash, None, wait).await
     }
 
-    /// Proposes one prepared Batch to the group and answers once committed and applied here
-    /// ([`Self::write`]).
-    async fn propose(
+    /// Proposes `batch`, of content hash `payload_hash`, once admitted within `wait`, the Ingest
+    /// throttle among what it waits on for a `client`'s, of so many mutations; or answers it from
+    /// the same Batch sent before ([`Self::write`]).
+    async fn commit(
         &self,
-        op_id: Vec<u8>,
-        frames: Vec<u8>,
-        proposed_at_ms: u64,
-        op_id_retention_ms: u64,
+        shard: &Shard,
+        batch: ReplicatedBatch,
+        payload_hash: [u8; 32],
+        client: Option<usize>,
+        wait: Option<Duration>,
     ) -> Result<Written, WriteError> {
         self.first_answer().await;
-        let budget = self.reserve(frames.len())?;
+        let (named, bytes) = ((&batch.op_id[..], &payload_hash), batch.frames.len());
+        let deadline = wait.map(|w| tokio::time::Instant::now() + w);
+        loop {
+            // Admitted at once, as most are, it is proposed whatever the metrics say, for openraft to
+            // decide, and one sent before for its apply to find: looked for only before a wait, as
+            // that reads the Operation directory.
+            let admitted = self.admit(shard, client, bytes, deadline).now_or_never();
+            let admitted = match admitted {
+                Some(Ok(admitted)) => admitted,
+                Some(Err(e @ WriteError::TooLarge { .. })) => return Err(e),
+                _ => {
+                    if let Some(written) = self.sent_before(shard, named).await? {
+                        return Ok(written);
+                    }
+                    let admitted = pin!(self.admit(shard, client, bytes, deadline));
+                    match select(admitted, pin!(self.moved_on())).await {
+                        // For its router to send on, where its lease ran out as it waited.
+                        Either::Left((Err(held @ WriteError::Backpressure { .. }), _)) => {
+                            return Err(self.takes_none().unwrap_or(held))
+                        }
+                        Either::Left((admitted, _)) => admitted?,
+                        Either::Right((Some(refused), _)) => return Err(refused),
+                        Either::Right((None, _)) => continue,
+                    }
+                }
+            };
+            // The same Batch is proposed already: answered from it, holding nothing meanwhile.
+            let Ok(claim) = self.proposing.claim(named) else {
+                drop(admitted);
+                match self.sent_before(shard, named).await? {
+                    Some(written) => return Ok(written),
+                    None => continue,
+                }
+            };
+            return self.propose(batch, admitted, claim).await;
+        }
+    }
+
+    /// The answer to the Batch of Op id and content hash `named` from the same one this Replica
+    /// applied, or proposed and applies now, if any. An applied one is answered only as a get reads
+    /// it, past a Read barrier: a Primary Replica cut off from its group for good, as one whose
+    /// group started anew without it (RS12), speaks for none of its history, and its outcome is
+    /// unknown here. So it is of one openraft dropped, as the role changed, or still holds once
+    /// this Replica stepped down, this write's with it. None for one that committed and was not
+    /// applied, as its Op id names other content.
+    async fn sent_before(
+        &self,
+        shard: &Shard,
+        named: (&[u8], &[u8; 32]),
+    ) -> Result<Option<Written>, WriteError> {
+        loop {
+            // Looked for first: openraft answers an entry only once it is applied.
+            let proposed = self.proposing.answered(named);
+            let applied = shard.applied_batch(named, self.clock.now_ms(), self.op_id_retention_ms);
+            if let Some(ack) = applied.map_err(WriteError::Refused)? {
+                let confirmed = self.barrier(Some(SENT_BEFORE_WITHIN)).await;
+                confirmed.map_err(|e| match not_read(e) {
+                    WriteError::NotPrimaryReplica { leader } => WriteError::Unknown { leader },
+                    e => e,
+                })?;
+                return Ok(Some(Written {
+                    appended: Appended { ack, deduped: true },
+                    entry: None,
+                    wal_commit: Duration::ZERO,
+                    canonical_commit: Duration::ZERO,
+                }));
+            }
+            let Some(mut proposed) = proposed else {
+                return Ok(None);
+            };
+            let term = self.raft.metrics().borrow_watched().current_term;
+            let mut stepped_down = self.stepped_down.subscribe();
+            let stepped_down = pin!(stepped_down.wait_for(|t| *t >= Some(term)));
+            if let Either::Right(_) = select(pin!(proposed.changed()), stepped_down).await {
+                return Err(WriteError::Unknown { leader: None });
+            }
+            if !*proposed.borrow() {
+                return Err(self.unanswered());
+            }
+        }
+    }
+
+    /// Waits until `deadline`, if any, for what a Batch of `bytes` frame bytes needs before it is
+    /// proposed, in this order: its Seqs of the Ingest throttle, for a `client`'s Batch of so many
+    /// mutations (L12); one entry and its bytes of the group's [`Budget`], given back once openraft
+    /// answers it; its bytes of the Engine's, given back once it is in the Replication WAL (L10).
+    /// Each is served in the order asked. Refused [`WriteError::Backpressure`] past `deadline`, or
+    /// [`WriteError::TooLarge`] if `bytes` alone are past the group's budget; all is given back then,
+    /// and where the wait is dropped.
+    async fn admit(
+        &self,
+        shard: &Shard,
+        client: Option<usize>,
+        bytes: usize,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Admitted, WriteError> {
+        let too_large = WriteError::TooLarge {
+            bytes: bytes as u64,
+            budget: self.budget.bytes,
+        };
+        let units = (u32::try_from(bytes).ok())
+            .filter(|&b| u64::from(b) <= self.budget.bytes)
+            .ok_or(too_large)?;
+        let passed = match (client, deadline) {
+            (Some(mutations), Some(deadline)) => {
+                let passed = shard.pass_throttle(mutations, deadline).await;
+                Some(passed.map_err(|e| match e {
+                    AppendError::Backpressure { retry_after } => {
+                        WriteError::Backpressure { retry_after }
+                    }
+                    e => WriteError::Refused(e),
+                })?)
+            }
+            _ => None,
+        };
+        let budgets = async {
+            let entry = Arc::clone(&self.entries).acquire_owned().await;
+            let bytes_ = Arc::clone(&self.bytes).acquire_many_owned(units).await;
+            let share = shard.ingest_share(bytes as u64).await;
+            let never = "the semaphores are never closed";
+            ([entry.expect(never), bytes_.expect(never)], share)
+        };
+        // A wait that is ready when first polled is not cut short, whatever the deadline.
+        let (budget, share) = match deadline {
+            None => budgets.await,
+            Some(deadline) => (tokio::time::timeout_at(deadline, budgets).await)
+                .map_err(|_| WriteError::Backpressure { retry_after: None })?,
+        };
+        Ok(Admitted {
+            passed,
+            budget,
+            share,
+        })
+    }
+
+    /// Why this Replica takes no write as the Primary Replica now, if so, by what openraft refuses
+    /// one proposed for: it does not lead, or as no Data Replica; or its lease ran out, no majority
+    /// of the Data Replicas having answered it for as long, where they may have elected another: so
+    /// it did before this Replica stepped down ([`Self::step_down`]), which its metrics do not say.
+    fn takes_none(&self) -> Option<WriteError> {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        let leads = m.running_state.is_ok() && m.current_leader == Some(self.id) && !outside(&m);
+        let lease = Duration::from_millis(self.raft.config().election_timeout_max);
+        let acked = m.last_quorum_acked.as_ref();
+        let leased = acked.is_some_and(|at| openraft::Instant::elapsed(&**at) < lease)
+            || furthest_first(&m, |v| *v != self.id).is_empty();
+        let leader = elsewhere(self.id, m.current_leader);
+        (!leads || !leased).then_some(WriteError::NotPrimaryReplica { leader })
+    }
+
+    /// Ends once this Replica takes no write as the Primary Replica any more, its Node stopping
+    /// among them, with the refusal of a write that waits: at once where it takes none already; or,
+    /// with none, once it applied an entry of its own Primary term, if it had not as this began:
+    /// every entry its log held of an earlier Primary Replica's is applied then, where a write sent
+    /// again may be.
+    async fn moved_on(&self) -> Option<WriteError> {
+        let (mut metrics, mut stepped_down) = (self.raft.metrics(), self.stepped_down.subscribe());
+        let own = |m: &RaftMetrics<Types>| {
+            let applied = m.last_applied.as_ref().map(|l| l.leader_id.term);
+            applied == Some(m.current_term)
+        };
+        let applied = own(&metrics.borrow_watched());
+        loop {
+            if let Some(refused) = self.takes_none() {
+                return Some(refused);
+            }
+            if !applied && own(&metrics.borrow_watched()) {
+                return None;
+            }
+            let (changed, stepped_down) = (pin!(metrics.changed()), pin!(stepped_down.changed()));
+            if let Either::Left((Err(_), _)) = select(changed, stepped_down).await {
+                return Some(WriteError::NotPrimaryReplica { leader: None });
+            }
+        }
+    }
+
+    /// Proposes `batch` to the group, `admitted`, and answers once committed and applied here
+    /// ([`Self::write`]): no refusal of it says that nothing was proposed but openraft's own.
+    async fn propose(
+        &self,
+        batch: ReplicatedBatch,
+        admitted: Admitted,
+        claim: Option<Claim>,
+    ) -> Result<Written, WriteError> {
+        let Admitted {
+            passed,
+            budget,
+            share,
+        } = admitted;
         let started = Instant::now();
         let proposal = Proposal {
-            op_id,
-            frames,
-            proposed_at_ms,
-            op_id_retention_ms,
+            op_id: batch.op_id,
+            frames: batch.frames,
+            proposed_at_ms: self.clock.now_ms(),
+            op_id_retention_ms: self.op_id_retention_ms,
+            held: InMemory(Some(Arc::new(share))),
         };
+        if let Some(passed) = passed {
+            passed.spend();
+        }
         let (tx, answer) = oneshot::channel();
         let responder = Reserved {
             _budget: budget,
+            claim,
             tx,
         };
         let mut stepped_down = self.stepped_down.subscribe();
         (self.raft.client_write_ff(proposal, Some(responder)).await)
             .map_err(|e| WriteError::Stopped(e.to_string()))?;
         // Its entry stays with openraft, holding its budget, and may still commit.
-        let answer = match futures_util::future::select(answer, pin!(stepped_down.changed())).await
-        {
+        let answer = match select(answer, pin!(stepped_down.changed())).await {
             Either::Left((answer, _)) => answer,
             Either::Right(_) => return Err(WriteError::Unknown { leader: None }),
         };
@@ -1281,7 +1506,7 @@ impl Replica {
                     },
                     deduped,
                 },
-                entry,
+                entry: Some(entry),
                 wal_commit,
                 canonical_commit,
             }),
@@ -1504,24 +1729,6 @@ impl Replica {
         }
     }
 
-    /// One entry and `bytes` of the ingest budget, [`WriteError::Backpressure`] while they are
-    /// taken, or [`WriteError::TooLarge`] if `bytes` alone are past it.
-    fn reserve(&self, bytes: usize) -> Result<[OwnedSemaphorePermit; 2], WriteError> {
-        let too_large = WriteError::TooLarge {
-            bytes: bytes as u64,
-            budget: self.budget.bytes,
-        };
-        let bytes = (u32::try_from(bytes).ok())
-            .filter(|&b| u64::from(b) <= self.budget.bytes)
-            .ok_or(too_large)?;
-        let entry = Arc::clone(&self.entries).try_acquire_owned();
-        let bytes = Arc::clone(&self.bytes).try_acquire_many_owned(bytes);
-        match (entry, bytes) {
-            (Ok(entry), Ok(bytes)) => Ok([entry, bytes]),
-            _ => Err(WriteError::Backpressure),
-        }
-    }
-
     /// Whether its stop began ([`Self::shutdown`]), as it does before it is opened again.
     pub fn stopping(&self) -> bool {
         self.target.generations.stopped.load(Ordering::SeqCst)
@@ -1549,10 +1756,103 @@ impl Replica {
 /// up still counts against the budget while its entry may commit.
 pub struct Reserved<T> {
     _budget: [OwnedSemaphorePermit; 2],
+    claim: Option<Claim>,
     tx: oneshot::Sender<T>,
 }
 
+/// What a write took before it is proposed ([`Replica::admit`]): nothing is proposed without.
+struct Admitted {
+    passed: Option<Passed>,
+    budget: [OwnedSemaphorePermit; 2],
+    share: Share,
+}
+
+/// The writes a Replica proposed that openraft has not answered, by Op id, each with the hash of
+/// its content: the same one sent again waits for its answer, and proposes nothing
+/// ([`Replica::sent_before`]).
+#[derive(Default)]
+struct Proposing(Mutex<Proposals>);
+
+type Proposals = HashMap<Vec<u8>, ([u8; 32], Resolved)>;
+
+/// Told once openraft answered a write's entry or dropped it, as its sender goes: whether it
+/// committed, and so was applied first.
+type Resolved = tokio::sync::watch::Receiver<bool>;
+
+impl Proposing {
+    fn lock(&self) -> MutexGuard<'_, Proposals> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Of the Batch `named`, if it is proposed here.
+    fn answered(&self, (op_id, hash): (&[u8], &[u8; 32])) -> Option<Resolved> {
+        let proposing = self.lock();
+        let (of, answered) = proposing.get(op_id)?;
+        (of == hash).then(|| answered.clone())
+    }
+
+    /// The Batch `named` as the one proposed under its Op id, until the claim is dropped; refused
+    /// where the same one is. None for one of other content than the one proposed, which its apply
+    /// refuses.
+    fn claim(
+        self: &Arc<Self>,
+        (op_id, hash): (&[u8], &[u8; 32]),
+    ) -> Result<Option<Claim>, Proposed> {
+        let mut proposing = self.lock();
+        if let Some((of, _)) = proposing.get(op_id) {
+            return if of == hash { Err(Proposed) } else { Ok(None) };
+        }
+        let (committed, answered) = tokio::sync::watch::channel(false);
+        proposing.insert(op_id.to_vec(), (*hash, answered));
+        Ok(Some(Claim {
+            of: Arc::clone(self),
+            op_id: op_id.to_vec(),
+            committed,
+        }))
+    }
+}
+
+/// The same Batch is proposed already.
+struct Proposed;
+
+/// A write's place among those [`Proposing`].
+struct Claim {
+    of: Arc<Proposing>,
+    op_id: Vec<u8>,
+    /// Dropped after the claim is out of the map, which wakes those that wait for its answer.
+    committed: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.of.lock().remove(&self.op_id);
+    }
+}
+
+/// How long a write sent again waits for a majority to confirm the Primary Replica that applied it
+/// before, as a get does in a Server.
+const SENT_BEFORE_WITHIN: Duration = Duration::from_secs(2);
+
+/// Why a Read barrier a write waited for before it was proposed refuses it.
+fn not_read(e: GetError) -> WriteError {
+    match e {
+        GetError::NotPrimaryReplica { leader } => WriteError::NotPrimaryReplica { leader },
+        GetError::Stopped(why) => WriteError::Stopped(why),
+        _ => WriteError::NotPrimaryReplica { leader: None },
+    }
+}
+
 impl<T: OptionalSend + 'static> Responder<Types, T> for Reserved<T> {
+    /// Kept for those that wait for its answer, which wakes them, once it is applied.
+    fn on_commit(&mut self, _: LogId) {
+        if let Some(claim) = &self.claim {
+            claim.committed.send_if_modified(|committed| {
+                *committed = true;
+                false
+            });
+        }
+    }
+
     fn on_complete(self, result: T) {
         let _ = self.tx.send(result);
     }
@@ -1878,11 +2178,11 @@ impl StateMachine {
     /// openraft gives `entries` blank but for a Membership, gathered whole before this runs
     /// ([`LogStore`]'s `entries_stream`). Each is loaded from the Replication WAL here, about
     /// 1 MiB of them at a time, under a share of the Engine's ingest bytes that each holds until
-    /// it is answered, one budget for the Shards of a Node. No wait for a share lasts for ever: it
-    /// holds no other but those of entries handed over, which the Engine answers without one, and
-    /// lets go of them meanwhile ([`Self::answering`]); so does every other group's, and a Batch
-    /// of a Shard without a group waits on its writer alone. So all that is held is given back,
-    /// and the first waiting gets its share, the whole budget at most.
+    /// it is answered, one budget for the Shards of a Node; or under the Engine's spare, where
+    /// writes proposed and not appended yet hold the budget (`Shard::apply_share`), which may
+    /// themselves wait for this. No wait for either lasts for ever: it holds no other but those of
+    /// entries handed over, which the Engine answers without one, and lets go of them meanwhile
+    /// ([`Self::answering`]); so does every other group's.
     async fn hand_over<S>(
         &self,
         shard: &Shard,
@@ -1901,7 +2201,7 @@ impl StateMachine {
                 // The last run's is its entries' alone now: none is held here while one is waited
                 // for.
                 share = None;
-                let waited = self.answering(flight, shard.ingest_share(bytes)).await?;
+                let waited = self.answering(flight, shard.apply_share(bytes)).await?;
                 share.replace(Arc::new(waited));
                 let loading = self.target.placement.fs.crash_point("apply.loading");
                 loading.map_err(io::Error::other)?;

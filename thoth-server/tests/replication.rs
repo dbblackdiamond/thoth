@@ -2731,7 +2731,7 @@ fn a_search_finds_a_replica_s_group_failed(through: usize) {
     // write the Primary Replica just handed the role refuses at first is written again.
     let replica = replica_on(&nodes[2], identity);
     until(Duration::from_secs(10), "its group runs", || {
-        let write = replica.write(b"past-the-server".to_vec(), Vec::new());
+        let write = replica.write(b"past-the-server".to_vec(), Vec::new(), Duration::ZERO);
         let written = runtime().block_on(write);
         assert!(written.is_err(), "{written:?}");
         replica
@@ -2823,6 +2823,7 @@ fn a_shard_whose_replicas_halt_at_an_entry_their_engines_refuse_answers_503_and_
         frames: vec![0xff; 32],
         proposed_at_ms: now.unwrap().as_millis() as u64,
         op_id_retention_ms: 60_000,
+        held: Default::default(),
     };
     let replica = replica_on(&nodes[p], identity);
     let written = runtime().block_on(replica.raft().client_write(crafted));
@@ -3026,7 +3027,7 @@ fn a_primary_replica_that_alone_panics_applying_an_entry_halts_and_the_others_se
     let p = led(&nodes, identity);
     let replica = replica_on(&nodes[p], identity);
     replica.panic_applying(b"poison");
-    let written = runtime().block_on(replica.write(b"poison".to_vec(), Vec::new()));
+    let written = runtime().block_on(replica.write(b"poison".to_vec(), Vec::new(), Duration::ZERO));
     assert!(written.is_err(), "{written:?}");
     // No later entry: nothing but the panic stops its Raft.
     until(
@@ -3050,7 +3051,7 @@ fn a_primary_replica_that_alone_panics_applying_an_entry_halts_and_the_others_se
     });
     let q = (0..3).find(|&k| k != p && leads(k)).unwrap();
     let primary = replica_on(&nodes[q], identity);
-    let again = runtime().block_on(primary.write(b"poison".to_vec(), Vec::new()));
+    let again = runtime().block_on(primary.write(b"poison".to_vec(), Vec::new(), Duration::ZERO));
     let again = again.expect("written again");
     assert!(again.appended.deduped, "{again:?}");
     // Through the halted Replica's Node first: it routes as a Node holding no Replica, though

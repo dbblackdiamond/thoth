@@ -6,7 +6,9 @@
 
 use crate::common::Syncs;
 use openraft::async_runtime::WatchReceiver;
-use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::errors::{
+    ClientWriteError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
+};
 use openraft::network::RPCOption;
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
@@ -23,11 +25,14 @@ use std::time::Duration;
 use thoth_engine::clock::Clock;
 use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::{FaultFs, Fs, FsError, FsFile, RealFs};
-use thoth_engine::log::{Engine, LogError, ReplicationCheckpoint, Shard, ShardIdentity};
+use thoth_engine::log::{
+    Ack, Appended, Engine, LogError, ReplicationCheckpoint, Shard, ShardIdentity,
+};
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::{LogRecord, PayloadEncoding, Put, RecordBody};
 use thoth_replication::group::{
-    self, Budget, NodeId, Options, Published, Raft, Replica, Start, Types, WriteError, Written,
+    self, Budget, NodeId, Options, Outcome, Proposal, Published, Raft, Replica, Start, Types,
+    WriteError, Written,
 };
 use thoth_replication::snapshot::{Placement, Receiver, ShardSnapshot};
 use thoth_replication::{LogStore, Syncer, SEGMENT_BYTES};
@@ -1106,7 +1111,7 @@ impl Group {
     }
 
     /// Replica `id`'s clock.
-    fn clock(&self, id: NodeId) -> Arc<TokioClock> {
+    pub fn clock(&self, id: NodeId) -> Arc<TokioClock> {
         Arc::new(TokioClock {
             start: self.start,
             skew_ms: Arc::clone(&self.members[&id].skew_ms),
@@ -1460,8 +1465,20 @@ impl Group {
         value: &str,
     ) -> Result<Written, WriteError> {
         self.replica(through)
-            .write(op.into(), mutations(op, value))
+            .write(op.into(), mutations(op, value), INGEST_WAIT)
             .await
+    }
+
+    /// [`Self::write`] as an entry of the log whatever its Replica applied before, as where it has
+    /// that Batch still to apply: what each Replica's apply decides of its Op id (RS1).
+    pub async fn propose(
+        &self,
+        through: NodeId,
+        op: &str,
+        mutations: Vec<RecordBody>,
+    ) -> Result<Written, WriteError> {
+        let (replica, retention) = (self.replica(through), self.members[&through].retention);
+        propose(replica, &*self.clock(through), retention, op, mutations).await
     }
 
     /// Hands the Primary Replica's role from `from` to `to`, a planned hand-over.
@@ -1487,6 +1504,65 @@ pub fn mutations(op: &str, value: &str) -> Vec<RecordBody> {
         false => vec![put(&format!("pk-{op}"), value), shared],
     }
 }
+
+/// [`Group::propose`], through `replica` at `clock`'s time.
+pub async fn propose(
+    replica: &Replica,
+    clock: &dyn Clock,
+    retention: Duration,
+    op: &str,
+    mutations: Vec<RecordBody>,
+) -> Result<Written, WriteError> {
+    let (at, retention) = (clock.now_ms(), retention.as_millis() as u64);
+    let shard = (replica.shard()).ok_or(WriteError::NotPrimaryReplica { leader: None })?;
+    let batch = shard.prepare_replicated(op.into(), mutations, at, retention);
+    let batch = batch.map_err(WriteError::Refused)?.0;
+    let proposal = Proposal {
+        op_id: batch.op_id,
+        frames: batch.frames,
+        proposed_at_ms: at,
+        op_id_retention_ms: retention,
+        held: Default::default(),
+    };
+    let written = match replica.raft().client_write(proposal).await {
+        Ok(written) => written,
+        Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => {
+            return Err(WriteError::NotPrimaryReplica {
+                leader: f.leader_id,
+            })
+        }
+        Err(RaftError::APIError(ClientWriteError::LogEntryDiscarded(f))) => {
+            return Err(WriteError::Unknown {
+                leader: f.leader_id,
+            })
+        }
+        Err(e) => return Err(WriteError::Stopped(e.to_string())),
+    };
+    let entry = group::entry_id(&written.log_id);
+    match written.data.outcome {
+        Outcome::Batch {
+            first_seq,
+            last_seq,
+            deduped,
+        } => Ok(Written {
+            appended: Appended {
+                ack: Ack {
+                    first_seq,
+                    last_seq,
+                },
+                deduped,
+            },
+            entry: Some(entry),
+            wal_commit: Duration::ZERO,
+            canonical_commit: written.data.canonical_commit,
+        }),
+        Outcome::OpIdConflict => Err(WriteError::OpIdConflict { entry }),
+        Outcome::NoBatch => unreachable!("a proposal's entry carries a Batch"),
+    }
+}
+
+/// How long a write waits for the ingest limits, as a Server's by default.
+pub const INGEST_WAIT: Duration = Duration::from_secs(1);
 
 /// Holds `syncs` until dropped, so a test that fails lets its Engines close.
 pub fn hold(syncs: &Syncs) -> Held<'_> {
