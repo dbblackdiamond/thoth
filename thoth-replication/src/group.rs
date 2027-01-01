@@ -173,6 +173,18 @@ pub enum Start {
     Empty,
 }
 
+/// The entries of its Replication WAL each Replica keeps before its last snapshot ([`config`]),
+/// its Node's budget allowing ([`Replica::log_cut`]).
+pub const ENTRIES_KEPT: u64 = 10_000;
+
+/// The bytes of its Replication WAL each Replica keeps whatever its Node's budget
+/// ([`Replica::log_cut`]).
+pub const LOG_BYTES_KEPT: u64 = 8 << 20;
+
+/// How long a cut waits for the snapshot it purges behind ([`Replica::cut_log`]): one longer is
+/// cut at a later pass.
+const CUT_BUILT_WITHIN: Duration = Duration::from_secs(5);
+
 /// The Raft configuration of a Shard's Replication group: a heartbeat every second and an
 /// election timeout of 3 to 4 s (design section 11, from spike thoth-ng-5eyq.20).
 ///
@@ -192,12 +204,15 @@ pub enum Start {
 /// past those 11,000 only what its group writes until a Shard snapshot tried on it is found
 /// unanswered ([`snapshot::PurgeHold`]), 10 s at most in a Server.
 ///
-/// shortcut: the retention is counted in entries, each up to a Batch's frames, and each costs
-/// the Replication WAL's index some 50 bytes of memory; and in two cases the Primary Replica's
-/// grows past it without a limit: for a Replica that answers but is slower than its group's
-/// writes, which openraft may read the log for all along, and while a Shard snapshot is in
-/// transfer ([`StateMachine::try_create_snapshot_builder`]). Count it in bytes, size it per Node
-/// for its many groups, and bound both cases by it (thoth-ng-5eyq.26.4).
+/// Counted in entries, each up to a Batch's frames: in bytes, its Node cuts it to one budget for
+/// all its Replicas ([`Replica::cut_log`]).
+///
+/// shortcut: each entry costs the Replication WAL's index some 50 bytes of memory, which no budget
+/// counts; and in two cases the Primary Replica's grows past the retention and its Node's budget
+/// without a limit: for a Replica that answers but is slower than its group's writes, which
+/// openraft may read the log for all along, and while a Shard snapshot is in transfer
+/// ([`StateMachine::try_create_snapshot_builder`]). Bound both cases by the budget
+/// (thoth-ng-5eyq.26.4).
 pub fn config() -> Arc<openraft::Config> {
     let config = openraft::Config {
         cluster_name: "shard".to_owned(),
@@ -205,7 +220,7 @@ pub fn config() -> Arc<openraft::Config> {
         election_timeout_min: 3_000,
         election_timeout_max: 4_000,
         snapshot_policy: SnapshotPolicy::LogsSinceLast(1_000),
-        max_in_snapshot_log_to_keep: 10_000,
+        max_in_snapshot_log_to_keep: ENTRIES_KEPT,
         // A message carries at most 64 Batches, not openraft's 300, and about 1 MiB of them, or
         // one larger alone (`LogStore::limited_get_log_entries`): what a lagging Data Replica
         // takes per AppendEntries, in memory and in one commit advance, stays a few Batches'
@@ -648,8 +663,13 @@ pub struct Replica {
     /// Its Confirmations since its start, for searches (design section 6).
     freshness: Freshness,
     shard_incarnation: u64,
-    /// Read only, for what it holds ([`Self::held`]): its Raft writes it.
+    /// Read only, for what it holds ([`Self::held`], [`Self::log_bytes`]), but for the size of its
+    /// segments: its Raft writes it.
     wal: LogStore<Types>,
+    /// Its state machine's: the Shard snapshots in transfer that hold its purge.
+    transfers: Arc<snapshot::Transfers>,
+    /// The entry its last cut purged through ([`Self::cut_log`]).
+    cut: AtomicU64,
 }
 
 /// How long a Primary Replica goes without an answer from a majority of its Data Replicas before
@@ -756,6 +776,7 @@ impl Replica {
             checkpoint.entry.map(|e| e.index)
         }));
         let serving = Arc::new(AtomicBool::new(false));
+        let transfers = Arc::<snapshot::Transfers>::default();
         let mut machine = StateMachine {
             shard: Arc::clone(&slot),
             target: target.clone(),
@@ -765,7 +786,7 @@ impl Replica {
             budget,
             applying: Arc::clone(&applying),
             order: Mutex::default(),
-            transfers: Arc::default(),
+            transfers: Arc::clone(&transfers),
             keep,
             shard_incarnation: 0,
         };
@@ -798,7 +819,67 @@ impl Replica {
             freshness: Freshness::new(freshness_clock),
             shard_incarnation,
             wal,
+            transfers,
+            cut: AtomicU64::new(0),
         })
+    }
+
+    /// The bytes its Replication WAL takes on the disk.
+    pub fn log_bytes(&self) -> u64 {
+        self.wal.bytes()
+    }
+
+    /// The size of the segments its Replication WAL writes from now on
+    /// ([`LogStore::set_segment_bytes`]): a cut gives back whole ones only.
+    pub fn set_segment_bytes(&self, bytes: u64) {
+        self.wal.set_segment_bytes(bytes);
+    }
+
+    /// The entry [`Self::cut_log`] may purge through to leave its Replication WAL `level` bytes, or
+    /// as near as it may: never fewer than [`LOG_BYTES_KEPT`], nor past an entry applied here,
+    /// nor, while a Shard snapshot in transfer holds the purge, past it or the last snapshot built,
+    /// as the next one may wait for the transfer. `None` where that gives nothing back, or the last
+    /// cut purges as far.
+    pub fn log_cut(&self, level: u64) -> Option<u64> {
+        let (applied, built) = {
+            let m = self.raft.metrics();
+            let m = m.borrow_watched();
+            (m.last_applied?.index, m.snapshot.map_or(0, |s| s.index))
+        };
+        let upto = match self.transfers.oldest() {
+            Some(sent) => sent.min(built),
+            None => applied,
+        };
+        let point = self.wal.purge_point(level, LOG_BYTES_KEPT, upto);
+        point.filter(|&through| through > self.cut.load(Ordering::Relaxed))
+    }
+
+    /// Purges its Replication WAL through entry `through` ([`Self::log_cut`]), past the entries kept
+    /// for a Replica behind ([`ENTRIES_KEPT`]): one further behind is sent a Shard snapshot. Behind
+    /// the last snapshot built, or one it has built, which publishes a manifest: so never past the
+    /// durable Replication checkpoint (RS4), nor past a Shard snapshot in transfer (RS5). openraft
+    /// does it once it reads the log for no other Replica. Nothing where no snapshot came within
+    /// [`CUT_BUILT_WITHIN`], or the Replica stops.
+    pub async fn cut_log(&self, through: u64) {
+        let built = |m: &RaftMetrics<Types>| m.snapshot.is_some_and(|s| s.index >= through);
+        let covered = built(&self.raft.metrics().borrow_watched());
+        if !covered {
+            if self.raft.trigger().snapshot().await.is_err() {
+                return;
+            }
+            let wait = self.raft.wait(Some(CUT_BUILT_WITHIN));
+            if wait
+                .metrics(built, "a snapshot to cut behind")
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        // A Shard snapshot captured since is at an entry applied, so past it.
+        if self.transfers.allow(through) && self.raft.trigger().purge_log(through).await.is_ok() {
+            self.cut.store(through, Ordering::Relaxed);
+        }
     }
 
     /// The Shard incarnation it runs under: its Node's Catalog's as it opened, or the one it

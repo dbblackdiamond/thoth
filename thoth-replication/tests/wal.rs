@@ -269,6 +269,74 @@ fn entries_to_apply_that_are_not_held_are_an_error_not_passed_over() {
     });
 }
 
+/// The bytes of the segments on the disk.
+fn on_disk(fs: &dyn Fs) -> u64 {
+    (segments(fs).iter())
+        .map(|path| fs.open(path).unwrap().len())
+        .sum()
+}
+
+/// A store given a smaller segment size seals the larger one it writes at the next record, and
+/// those after at the new size; the log reads as before, and once reopened, its segments of two
+/// sizes; what it says it takes is what they take on the disk (thoth-ng-5eyq.26.4).
+#[test]
+fn a_smaller_segment_size_holds_from_the_next_record_and_an_older_log_still_reads() {
+    let (fs, syncer) = (MemFs::new(), Syncer::new(1).unwrap());
+    run(async {
+        let all: Vec<Entry> = (0..12).map(|i| entry(1, i)).collect();
+        let mut store = open(fs.clone(), &syncer, SEGMENT_BYTES).unwrap();
+        append(&mut store, all[..6].to_vec()).await;
+        assert_eq!(segments(&*fs).len(), 1);
+        assert_eq!(store.bytes(), on_disk(&*fs));
+        store.set_segment_bytes(1);
+        for e in &all[6..9] {
+            append(&mut store, vec![e.clone()]).await;
+        }
+        assert_eq!(segments(&*fs).len(), 4);
+        assert_eq!(store.bytes(), on_disk(&*fs));
+        assert_eq!(store.try_get_log_entries(0..9).await.unwrap(), all[..9]);
+        drop(store);
+        let mut store = open(fs.clone(), &syncer, SEGMENT_BYTES).unwrap();
+        assert_eq!(store.try_get_log_entries(0..9).await.unwrap(), all[..9]);
+        append(&mut store, all[9..].to_vec()).await;
+        assert_eq!(segments(&*fs).len(), 4, "the size it is opened with");
+        assert_eq!(store.bytes(), on_disk(&*fs));
+        store.purge(log_id(1, 7)).await.unwrap();
+        assert_eq!(segments(&*fs).len(), 1);
+        assert_eq!(store.bytes(), on_disk(&*fs));
+    });
+}
+
+/// A cut's entry is the last of a segment: of the fewest oldest ones whose removal leaves the level,
+/// never less than the least, nor one past the entry given; none where no segment can go.
+#[test]
+fn a_cut_gives_back_whole_segments_down_to_the_level_and_leaves_the_least() {
+    let (fs, syncer) = (MemFs::new(), Syncer::new(1).unwrap());
+    run(async {
+        // Ten entries, each alone in a segment of the same size but the first and the last, open.
+        let mut store = open(fs.clone(), &syncer, 1).unwrap();
+        for i in 0..10 {
+            append(&mut store, vec![entry(1, i)]).await;
+        }
+        let all = store.bytes();
+        let one = fs.open(&segments(&*fs)[5]).unwrap().len();
+        let point = |level: u64, least: u64, upto: u64| store.purge_point(level, least, upto);
+        assert_eq!(point(all, 0, 99), None, "within the level");
+        assert_eq!(point(all - 1, 0, 99), Some(0), "over it by a byte");
+        assert_eq!(point(4 * one, 0, 99), Some(5));
+        assert_eq!(point(0, 4 * one, 99), Some(5), "the least left");
+        assert_eq!(point(0, 0, 99), Some(8), "never the one written");
+        assert_eq!(point(0, 0, 3), Some(3), "nor past the entry given");
+        assert_eq!(point(0, all, 99), None);
+        let through = point(4 * one, 0, 99).unwrap();
+        // The purge's own record in the segment written, not one of its own.
+        store.set_segment_bytes(SEGMENT_BYTES);
+        store.purge(log_id(1, through)).await.unwrap();
+        let left = store.bytes();
+        assert!(left < 5 * one && left > 3 * one, "{left} of {all}");
+    });
+}
+
 /// A segment of six entries, each in a record of its own.
 fn six_entries() -> (Arc<MemFs>, PathBuf, Vec<u8>) {
     let fs = MemFs::new();

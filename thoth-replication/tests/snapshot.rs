@@ -263,6 +263,93 @@ fn a_transfer_held_while_2100_writes_commit_installs_once_and_its_replica_catche
     });
 }
 
+/// `n` writes of some 1 MiB each through `p`.
+async fn write_large(g: &Group, p: NodeId, prefix: &str, n: usize) {
+    let value = "x".repeat(512 << 10);
+    for i in 0..n {
+        let op = format!("{prefix}-{i}");
+        g.write(p, &op, &value).await.unwrap();
+    }
+}
+
+/// Cuts Replica `id`'s Replication WAL towards `level` bytes as its Node does, and gives the entry
+/// it was cut through, once it purged it.
+async fn cut(g: &Group, id: NodeId, level: u64) -> Option<u64> {
+    let through = g.replica(id).log_cut(level)?;
+    g.replica(id).cut_log(through).await;
+    let wait = g.replica(id).raft().wait(Some(Duration::from_secs(10)));
+    let purged = |m: &openraft::RaftMetrics<_>| m.purged.is_some_and(|p| p.index >= through);
+    wait.metrics(purged, "cut").await.unwrap();
+    Some(through)
+}
+
+/// A Replica's Replication WAL of a few large entries, far fewer than it keeps or than make a
+/// snapshot, cut by bytes, on the Primary Replica and on a Data Replica (RS5, thoth-ng-5eyq.26.4):
+/// to the level, and no further than 8 MiB; behind a snapshot built for it, so never past its
+/// durable Replication checkpoint, from which it reopens (RS4); once only, until more is written.
+#[test]
+fn a_replication_wal_of_few_large_entries_is_cut_to_a_level_of_bytes_and_keeps_8_mib() {
+    const MIB: u64 = 1 << 20;
+    run(async {
+        let mut setup = Setup::paused(71);
+        setup.segment_bytes = 2 * MIB;
+        let mut g = Group::start(setup).await;
+        let p = g.wait_primary(None).await;
+        write_large(&g, p, "large", 24).await;
+        g.wait_all_applied(p).await;
+        let d = g.ids().into_iter().find(|&id| id != p).unwrap();
+        for id in [p, d] {
+            let held = g.replica(id).log_bytes();
+            assert!(held > 24 * MIB && g.metrics(id).snapshot.is_none());
+            assert_eq!(g.replica(id).log_cut(held), None, "within the level");
+            for (level, least) in [(16 * MIB, 13 * MIB), (0, 8 * MIB)] {
+                let through = cut(&g, id, level).await.expect("over the level");
+                let left = g.replica(id).log_bytes();
+                let most = level.max(least + 3 * MIB);
+                assert!((least..=most).contains(&left), "{left} left for {level}");
+                let durable = g.shard(id).durable_checkpoint().unwrap().entry;
+                assert!(durable.unwrap().index >= through);
+                assert_eq!(g.replica(id).log_cut(level), None, "cut twice");
+            }
+        }
+        g.stop_member(d).await;
+        g.start_member(d).await;
+        write_large(&g, p, "after", 2).await;
+        g.wait_all_applied(p).await;
+        assert_eq!(records(&g.shard(d)), records(&g.shard(p)));
+    });
+}
+
+/// While a Shard snapshot is in transfer, a cut by bytes purges nothing past it, though far over
+/// its level: the Replica that installs it catches up from the Replication WAL, sent no other; and
+/// the next cut goes past it (RS5, thoth-ng-5eyq.26.4). Fails where the cut asks no transfer.
+#[test]
+fn a_cut_by_bytes_goes_no_further_than_a_shard_snapshot_in_transfer() {
+    const MIB: u64 = 1 << 20;
+    run(async {
+        let mut setup = Setup::paused(72);
+        setup.segment_bytes = 2 * MIB;
+        let (mut g, p, _) = purged_group(setup).await;
+        g.net.plan_transfers([Transfer::Held(1)]);
+        start_adding(&mut g, p, 4).await;
+        until_held(&g).await;
+        write_large(&g, p, "held", 24).await;
+        cut(&g, p, 0).await;
+        let purged = g.metrics(p).purged.map(|l| l.index);
+        let held = g.replica(p).log_bytes();
+        g.net.release();
+        g.wait_all_applied(p).await;
+        let sent = g.net.captured.lock().unwrap()[0].entry.map(|e| e.index);
+        assert!(purged <= sent, "purged through {purged:?}, sent {sent:?}");
+        assert!(held > 24 * MIB, "{held} bytes held");
+        assert_eq!(g.net.sent.load(Ordering::SeqCst), 1, "one transfer");
+        assert_eq!(records(&g.shard(4)), records(&g.shard(p)));
+        let through = cut(&g, p, 0).await;
+        assert!(through > sent, "{through:?}, sent {sent:?}");
+        assert!(g.replica(p).log_bytes() < 11 * MIB);
+    });
+}
+
 /// The Data Replicas of a fresh group of `setup`: the Primary Replica `p`, `d`, stopped after
 /// 10 writes while `n` more commit, and `q`, to which the Primary Replica's role then passes, and
 /// `d` started again: `q` purged its Replication WAL as a Data Replica, by the retention alone.

@@ -720,7 +720,7 @@ pub(crate) struct Transfers(Mutex<Holds>);
 struct Holds {
     /// The entry of each, by its pin's holder.
     entries: BTreeMap<String, u64>,
-    /// The entry that a build let openraft purge through, at the furthest.
+    /// The entry that a build or a cut let openraft purge through, at the furthest.
     allowed: u64,
 }
 
@@ -729,8 +729,14 @@ impl Transfers {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether a build may let openraft purge through entry `through`: no snapshot of one before
-    /// holds the purge. Once it may, none holds it again ([`PurgeHold::take`]).
+    /// The entry of the oldest that holds the purge: none passes it.
+    pub(crate) fn oldest(&self) -> Option<u64> {
+        self.lock().entries.values().min().copied()
+    }
+
+    /// Whether openraft may purge through entry `through`, as after a build or a cut
+    /// ([`Replica::cut_log`](crate::group::Replica::cut_log)): no snapshot of one before holds the
+    /// purge. Once it may, none holds it again ([`PurgeHold::take`]).
     pub(crate) fn allow(&self, through: u64) -> bool {
         let mut holds = self.lock();
         let allowed = holds.entries.values().all(|&entry| through <= entry);

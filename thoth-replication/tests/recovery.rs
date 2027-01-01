@@ -85,7 +85,9 @@ const CUT_AT: [OpKind; 4] = [
     OpKind::Rename,
 ];
 
-/// Six writes, Replica `victim` publishing its Replication checkpoint after the third, cut off
+/// Six writes, Replica `victim` publishing its Replication checkpoint after the third and its
+/// segments then made so small that each record after seals one early, as its Node's budget does
+/// ([`Replica::set_segment_bytes`](thoth_replication::group::Replica::set_segment_bytes)), cut off
 /// power at `cut` if given, and restarted then, each write retried until acknowledged, as a
 /// client does; then the checks. The victim's disk's operations and step calls the run made.
 async fn run_cut(
@@ -132,6 +134,7 @@ async fn run_cut(
     for i in 0..6 {
         if i == 3 && !disk(&group).crashed() {
             let _ = group.shard(victim).publish(ManifestDelta::default());
+            group.replica(victim).set_segment_bytes(1);
         }
         let op = format!("w{i}");
         for attempt in 0.. {
@@ -169,6 +172,11 @@ async fn run_cut(
         let served = group.power_cut(victim, false).await;
         assert!(served.is_ok(), "the victim does not serve: {served:?}");
     }
+    let segments = std::fs::read_dir(group.members[&victim].wal_dir()).unwrap();
+    assert!(
+        cut.is_some() || segments.count() >= 4,
+        "no segment sealed early"
+    );
     assert!(
         cut.is_none() || cuts == 1,
         "{cut:?} cut the power {cuts} times"

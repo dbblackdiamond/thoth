@@ -94,12 +94,13 @@ use std::io;
 use std::ops::{Bound, RangeBounds};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use thoth_engine::fs::{Fs, FsError, FsFile};
 use tokio::sync::watch;
 
-/// The size past which a segment takes no more records and the next one starts.
+/// The size past which a segment takes no more records and the next one starts, unless its store is
+/// given a smaller one ([`LogStore::set_segment_bytes`]).
 pub const SEGMENT_BYTES: u64 = 64 << 20;
 
 /// The entries read at once for a message to another Replica
@@ -482,7 +483,7 @@ impl<C: RaftTypeConfig> Clone for LogStore<C> {
 struct Shared<C: RaftTypeConfig> {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
-    segment_bytes: u64,
+    segment_bytes: AtomicU64,
     syncer: Syncer,
     state: Mutex<State<C>>,
     /// Held across every sync of this store's segments, so no sync runs beside one that fails:
@@ -527,9 +528,16 @@ struct State<C: RaftTypeConfig> {
     cap: Option<Option<u64>>,
 }
 
+impl<C: RaftTypeConfig> State<C> {
+    fn bytes(&self) -> u64 {
+        self.sealed.iter().map(|s| s.bytes).sum::<u64>() + self.active.file.len()
+    }
+}
+
 /// A segment before the active one.
 struct Sealed {
     n: u64,
+    bytes: u64,
     /// The highest entry index in it.
     max: Option<u64>,
     /// Entries are read back through it.
@@ -634,6 +642,7 @@ where
                 let file = Arc::from(fs.open(&path).map_err(io)?);
                 sealed.push_back(Sealed {
                     n,
+                    bytes: bytes.len() as u64,
                     max: scanned.max,
                     file,
                 });
@@ -652,7 +661,7 @@ where
         let shared = Shared {
             fs,
             dir: dir.to_owned(),
-            segment_bytes,
+            segment_bytes: AtomicU64::new(segment_bytes),
             syncer: syncer.clone(),
             state: Mutex::new(State {
                 removable: log.purged.as_ref().map(|p| p.index()),
@@ -742,6 +751,33 @@ where
             s.removable = s.removable.max(Some(index));
         }
         self.shared.remove_purged()
+    }
+
+    /// The bytes of its segments on the disk.
+    pub fn bytes(&self) -> u64 {
+        self.shared.state().bytes()
+    }
+
+    /// From now on a segment takes records until they would take it past `bytes`, the active one
+    /// too: one past it already is sealed at the next record. Those sealed stay as they are.
+    pub fn set_segment_bytes(&self, bytes: u64) {
+        self.shared.segment_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The entry to purge through, `upto` at the furthest, to leave its segments `level` bytes at
+    /// most, or as few as it may while it leaves `least`; `None` if that removes none. Always the
+    /// last entry of a segment, as a purge gives back whole segments only.
+    pub fn purge_point(&self, level: u64, least: u64, upto: u64) -> Option<u64> {
+        let s = self.shared.state();
+        let (mut left, mut point) = (s.bytes(), None);
+        for segment in &s.sealed {
+            if left <= level || left - segment.bytes < least || segment.max > Some(upto) {
+                break;
+            }
+            left -= segment.bytes;
+            point = point.max(segment.max);
+        }
+        point
     }
 
     /// The first entries held in `start..end`, adjacent, that make [`RUN_BYTES`] at most, or the
@@ -857,7 +893,8 @@ impl<C: RaftTypeConfig> Shared<C> {
     fn write(&self, s: &mut State<C>, bytes: &[u8], max: Option<u64>) -> io::Result<(u64, u64)> {
         self.check()?;
         let len = s.active.file.len();
-        if len > s.active.begin_end && len + bytes.len() as u64 > self.segment_bytes {
+        let full = self.segment_bytes.load(Ordering::Relaxed);
+        if len > s.active.begin_end && len + bytes.len() as u64 > full {
             self.seal(s).map_err(|e| self.poison(e))?;
         }
         let at = s.active.file.len();
@@ -879,6 +916,7 @@ impl<C: RaftTypeConfig> Shared<C> {
         let sealed = std::mem::replace(&mut s.active, next);
         s.sealed.push_back(Sealed {
             n: sealed.n,
+            bytes: sealed.file.len(),
             max: sealed.max,
             file: sealed.sync,
         });
