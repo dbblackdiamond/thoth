@@ -116,7 +116,9 @@ async fn run_cut(
     let points = ["commit.appended", "commit.synced", "commit.recorded"]
         .into_iter()
         .chain(["manifest.synced", "manifest.dir_synced", "current.synced"])
-        .chain(["current.renamed", "current.dir_synced"]);
+        .chain(["current.renamed", "current.dir_synced"])
+        // Between openraft's being handed an entry blank and its loading to apply it.
+        .chain(["apply.loading"]);
     let points: BTreeMap<_, _> = points
         .map(|p| (p.to_owned(), fault.crash_point_hits(p)))
         .collect();
@@ -187,6 +189,8 @@ fn sweep(seed: u64, primary_victim: bool) {
         cuts.extend((1..=n).map(|n| Cut::Point(p.clone(), n)));
     }
     assert!(cuts.len() > 20, "{cuts:?}");
+    let loading = |c: &&Cut| matches!(c, Cut::Point(p, _) if p == "apply.loading");
+    assert!(cuts.iter().filter(loading).count() >= 6, "{cuts:?}");
     println!("{} power cuts: {cuts:?}", cuts.len());
     for cut in cuts {
         let label = format!(

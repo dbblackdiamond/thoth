@@ -9,11 +9,13 @@ mod harness;
 use harness::*;
 use openraft::EmptyNode;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use thoth_engine::log::Engine;
 use thoth_engine::vector::kmeans::Rng;
 use thoth_format::RecordBody;
-use thoth_replication::group::{self, Budget, Proposal, WriteError};
+use thoth_replication::group::{self, Budget, NodeId, Proposal, WriteError};
 
 /// The `BatchCommit` entry ids of a Canonical log, in Seq order.
 fn entries(records: &[thoth_format::LogRecord]) -> Vec<(u64, u64)> {
@@ -571,9 +573,180 @@ fn a_replica_restarted_after_duplicates_past_its_last_batch_matches_one_that_nev
     });
 }
 
+/// The Engine's ingest bytes of [`behind_a_stalled_engine`]: less than a maximal Batch, which a
+/// configuration must hold, and far more than any entry here.
+const INGEST: u64 = 2 << 20;
+
+fn ingesting(seed: u64) -> Setup {
+    let mut setup = Setup::threaded(seed);
+    setup.engine.memory.ingest_bytes = INGEST;
+    setup
+}
+
+/// Cuts a Data Replica of `group` off while `n` entries of some 16 KiB commit, holds its Engine on
+/// its disk, and reaches it again: its Replication WAL holds them all, it has heard that they are
+/// committed, and, the first message's applied, openraft has it apply the others at once, of which
+/// it has loaded what it may while its Engine answers none. The Replica, the last entry, and what
+/// holds its Engine.
+async fn behind_a_stalled_engine(group: &Group, n: usize) -> (NodeId, u64, Held<'_>) {
+    let primary = group.wait_primary(None).await;
+    group.write(primary, "before", "1").await.unwrap();
+    group.wait_all_applied(primary).await;
+    let slow = others(group, primary)[0];
+    group.net.isolate(slow, group.ids());
+    let value = "x".repeat(8 << 10);
+    for i in 0..n {
+        let written = group.write(primary, &format!("w{i}"), &value).await;
+        written.unwrap();
+    }
+    let last = group.metrics(primary).last_log_index.unwrap();
+    let wal = &group.members[&slow].wal_fs;
+    let stalled = hold(&group.members[&slow].engine_fs.syncs);
+    wal.longest_read.store(0, Ordering::SeqCst);
+    wal.read.store(0, Ordering::SeqCst);
+    group.net.heal();
+    let raft = group.replica(slow).raft();
+    let heard = |m: &openraft::RaftMetrics<_>| m.local_committed.is_some_and(|c| c.index >= last);
+    let wait = raft.wait(Some(Duration::from_secs(60)));
+    wait.metrics(heard, "committed").await.unwrap();
+    // A message carries 64 entries at most. One sync at a time passes until it applies more, then
+    // none, until it loads no more.
+    let (mut read, mut before) = (0, 1);
+    while read != before {
+        before = read;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        read = wal.read.load(Ordering::SeqCst);
+        if group.replica(slow).applying().0 <= 64 {
+            group.members[&slow].engine_fs.syncs.let_one_pass();
+            before = read + 1;
+        }
+    }
+    (slow, last, stalled)
+}
+
+/// thoth-ng-5eyq.26.4: a Data Replica that catches up on 2,000 entries, 32 MiB, holds no more of
+/// them in memory than its Engine's ingest bytes, which every byte read from its Replication WAL
+/// counts against until the Engine answers it: measured with the Engine answering none, so nothing
+/// read is let go of. Fails with openraft handed whole entries: it reads 1,024 at once.
+#[test]
+fn a_replica_catching_up_holds_no_more_than_its_engine_s_ingest_bytes() {
+    run_threaded(async {
+        let group = Group::start(ingesting(31)).await;
+        let (slow, last, stalled) = behind_a_stalled_engine(&group, 2_000).await;
+        let wal = &group.members[&slow].wal_fs;
+        // All it read but the entries its Engine answered, which hold 16 KiB each, and some more.
+        let applied = group.shard(slow).applied().unwrap().entry.unwrap().index;
+        let answered = applied - (last - 2_000);
+        let held = wal.read.load(Ordering::SeqCst) - answered * (16 << 10);
+        let (entries, handed) = group.replica(slow).applying();
+        println!("{held} bytes held at most, {entries} entries of {handed} handed over");
+        assert!(held <= INGEST + answered * 512, "{held} bytes held");
+        assert!(handed > INGEST / 2, "{handed} bytes: not what it may");
+        drop(stalled);
+        group.wait_applied(slow, last).await;
+        let longest = wal.longest_read.load(Ordering::SeqCst);
+        assert!(longest <= 1 << 20, "{longest} bytes read at once");
+        let primary = group.wait_primary(None).await;
+        assert_eq!(records(&group.shard(slow)), records(&group.shard(primary)));
+    });
+}
+
+/// An entry damaged on disk once openraft holds its log id and before the Replica loads it stops
+/// the Replica there, as one read damaged at any time does: an error of its storage, which names
+/// the entry, and nothing at or after it applied; the others go on (RS2, RS4). Fails with openraft
+/// handed whole entries, read before the damage, which goes unseen until the next reopen.
+#[test]
+fn an_entry_damaged_before_it_is_loaded_to_be_applied_stops_the_replica_there() {
+    use std::os::unix::fs::FileExt;
+    run_threaded(async {
+        let group = Group::start(ingesting(32)).await;
+        let (slow, last, stalled) = behind_a_stalled_engine(&group, 400).await;
+        let segments = std::fs::read_dir(group.members[&slow].wal_dir()).unwrap();
+        let segment = segments.map(|f| f.unwrap().path()).max().unwrap();
+        let bytes = std::fs::read(&segment).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"w390").expect("held");
+        let file = std::fs::OpenOptions::new().write(true).open(&segment);
+        file.unwrap().write_at(b"W", at as u64).unwrap();
+        drop(stalled);
+        let replica = group.replica(slow);
+        let wait = replica.raft().wait(Some(Duration::from_secs(60)));
+        let stopped = wait.metrics(|m| m.running_state.is_err(), "stopped").await;
+        let why = stopped.unwrap().running_state.unwrap_err().to_string();
+        assert!(why.contains("holds no entry"), "{why}");
+        assert_eq!(replica.halted(), None, "its storage's failure");
+        assert_eq!(replica.applying(), (0, 0));
+        let log = records(&group.shard(slow));
+        assert!(batch_of(&log, "w300").is_some(), "stopped too early");
+        assert!(batch_of(&log, "w390").is_none(), "applied, of {last}");
+        let primary = group.wait_primary(None).await;
+        group.write(primary, "after", "x").await.unwrap();
+    });
+}
+
+/// Two Replicas of one Node, of two groups, each have several loads of 1 MiB to apply, under ingest
+/// bytes that hold one: neither holds a share while it waits for its next, but of entries its
+/// Engine answers meanwhile, so each gets its turn. Hangs where a Replica keeps the share of the
+/// entries it loaded last while it waits, or waits without answering those it handed over.
+#[test]
+fn replicas_of_one_node_catch_up_under_ingest_bytes_that_hold_one_load() {
+    within(Duration::from_secs(120), || {
+        run_threaded(async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = engine_config();
+            config.memory.ingest_bytes = 3 << 19;
+            let engine = |n| Engine::open(&dir.path().join(format!("{n}")), config.clone());
+            let engines: Vec<Engine> = (1..=3).map(|n| engine(n).unwrap()).collect();
+            let (net, mut groups) = (Net::new(33), Vec::new());
+            for g in 0..2 {
+                let setup = Setup::threaded(33);
+                let mut group = Group::open(setup, Arc::clone(&net), g, Some(&engines));
+                group.start_replicas().await;
+                group.initialize().await;
+                let primary = group.wait_primary(None).await;
+                group.write(primary, "before", "1").await.unwrap();
+                groups.push((group, primary));
+            }
+            let leads = |id: &NodeId| groups.iter().any(|(_, p)| p == id);
+            let slow = (1..=3).find(|id| !leads(id)).unwrap();
+            net.isolate(slow, [1, 2, 3]);
+            // Some 32 KiB each.
+            let value = "x".repeat(16 << 10);
+            for (group, primary) in &groups {
+                for i in 0..100 {
+                    let written = group.write(*primary, &format!("w{i}"), &value).await;
+                    written.unwrap();
+                }
+            }
+            // Held until all is heard committed: past the first message's, each group's entries are
+            // then applied in one go.
+            let stalled = (groups.iter()).map(|(g, _)| hold(&g.members[&slow].engine_fs.syncs));
+            let stalled: Vec<_> = stalled.collect();
+            net.heal();
+            for (group, primary) in &groups {
+                let last = group.metrics(*primary).last_log_index;
+                let heard =
+                    |m: &openraft::RaftMetrics<_>| m.local_committed.map(|c| c.index) >= last;
+                let wait = group
+                    .replica(slow)
+                    .raft()
+                    .wait(Some(Duration::from_secs(60)));
+                wait.metrics(heard, "committed").await.unwrap();
+            }
+            drop(stalled);
+            for (group, primary) in &groups {
+                let last = group.metrics(*primary).last_log_index.unwrap();
+                group.wait_applied(slow, last).await;
+                let log = records(&group.shard(*primary));
+                assert_eq!(records(&group.shard(slow)), log);
+            }
+        })
+    });
+}
+
 /// What the budget bounds: the writes proposed and not yet answered on the Primary Replica, and
-/// the entries each Replica's state machine has handed its Engine. Not the entries openraft
-/// reads for an apply, nor the Replication WAL, both held in memory (RS2).
+/// the entries each Replica's state machine has handed its Engine. Not the log ids openraft
+/// gathers for an apply, nor where each entry of the Replication WAL lies, both held in memory
+/// (RS2).
 #[test]
 fn past_the_ingest_budget_a_write_is_refused_and_a_stalled_engine_holds_no_more_than_it() {
     run_threaded(async {
@@ -621,8 +794,7 @@ fn past_the_ingest_budget_a_write_is_refused_and_a_stalled_engine_holds_no_more_
             held.await.unwrap().unwrap();
         }
         // A Data Replica catches up on forty entries with its Engine stalled: it hands its Engine
-        // its budget, and the rest wait in openraft's apply range and its Replication WAL, both
-        // in memory.
+        // its budget, and the rest wait in its Replication WAL.
         let slow = others(&group, primary)[0];
         group.net.isolate(slow, group.ids());
         for i in 0..40 {

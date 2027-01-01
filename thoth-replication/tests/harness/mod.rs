@@ -104,6 +104,8 @@ pub struct DiskFs {
     /// The bytes of the longest read of its files from past their first byte, so not a whole
     /// file's, until a test sets it back.
     pub longest_read: Arc<AtomicU64>,
+    /// The bytes of all such reads, until a test sets it back.
+    pub read: Arc<AtomicU64>,
     /// While set, it has no room for a new file whose path this says: creating one fails as a
     /// full disk does (ENOSPC).
     pub full: Mutex<Option<Full>>,
@@ -118,7 +120,7 @@ struct DiskFile(
     Arc<Syncs>,
     bool,
     Arc<Syncs>,
-    Arc<AtomicU64>,
+    [Arc<AtomicU64>; 2],
 );
 
 impl DiskFs {
@@ -127,6 +129,7 @@ impl DiskFs {
             syncs: Arc::default(),
             reads: Arc::default(),
             longest_read: Arc::default(),
+            read: Arc::default(),
             full: Mutex::default(),
             available: Mutex::default(),
             durable,
@@ -135,8 +138,8 @@ impl DiskFs {
 
     fn wrap(&self, file: Box<dyn FsFile>) -> Box<dyn FsFile> {
         let (syncs, reads) = (Arc::clone(&self.syncs), Arc::clone(&self.reads));
-        let longest = Arc::clone(&self.longest_read);
-        Box::new(DiskFile(file, syncs, self.durable, reads, longest))
+        let bytes = [&self.longest_read, &self.read].map(Arc::clone);
+        Box::new(DiskFile(file, syncs, self.durable, reads, bytes))
     }
 }
 
@@ -189,7 +192,9 @@ impl FsFile for DiskFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
         self.3.pass();
         if offset > 0 {
-            self.4.fetch_max(buf.len() as u64, Ordering::SeqCst);
+            let [longest, all] = &self.4;
+            longest.fetch_max(buf.len() as u64, Ordering::SeqCst);
+            all.fetch_add(buf.len() as u64, Ordering::SeqCst);
         }
         self.0.read_at(offset, buf)
     }

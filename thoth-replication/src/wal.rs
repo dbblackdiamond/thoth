@@ -80,6 +80,7 @@
 //!   superseded or truncated since. openraft may hand the state machine a committed entry before
 //!   this Replica's own sync of it; the state machine waits here first (INVARIANTS.md RS2).
 use crate::syncer::{Flush, Syncer};
+use futures_util::Stream;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, LogState, RaftLogStorage};
 use openraft::type_config::alias::{LogIdOf, VoteOf};
@@ -101,12 +102,13 @@ use tokio::sync::watch;
 /// The size past which a segment takes no more records and the next one starts.
 pub const SEGMENT_BYTES: u64 = 64 << 20;
 
-/// The entries one message to another Replica carries, in bytes, but for one entry larger alone
-/// ([`RaftLogReader::limited_get_log_entries`]). openraft counts entries (`max_payload_entries`):
-/// 64 Batches of 1,000 documents were more than another Node reads in one message and than a
-/// message's deadline leaves time for, so a Data Replica behind by as many was sent the same again
-/// and again and never caught up (thoth-ng-5eyq.128).
-const MESSAGE_BYTES: usize = 1 << 20;
+/// The entries read at once for a message to another Replica
+/// ([`RaftLogReader::limited_get_log_entries`]) or to be applied ([`LogStore::load`]), in bytes,
+/// but for one entry larger alone. openraft counts entries (`max_payload_entries`): 64 Batches of
+/// 1,000 documents were more than another Node reads in one message and than a message's deadline
+/// leaves time for, so a Data Replica behind by as many was sent the same again and again and never
+/// caught up (thoth-ng-5eyq.128).
+const RUN_BYTES: u64 = 1 << 20;
 
 /// The format version of every record written.
 const FORMAT_VERSION: u8 = 1;
@@ -206,15 +208,30 @@ fn read(fs: &dyn Fs, path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Where the record of an entry the log holds lies: its segment, offset and length; and the
-/// entry's log id. The entry itself is read back from there ([`LogStore::try_get_log_entries`]),
-/// so the store holds in memory only this much of each entry it keeps.
+/// Where the record of an entry the log holds lies: its segment, offset and length; the entry's log
+/// id; and its Membership, if it changes the group's ([`RaftLogReader::entries_stream`]). The entry
+/// itself is read back from there ([`LogStore::try_get_log_entries`]), so the store holds in memory
+/// only this much of each entry it keeps.
 #[derive(Clone)]
 struct Loc<C: RaftTypeConfig> {
     n: u64,
     at: u64,
     len: usize,
     log_id: LogIdOf<C>,
+    membership: Option<Box<C::Membership>>,
+}
+
+impl<C: RaftTypeConfig> Loc<C> {
+    fn new(n: u64, at: u64, len: usize, entry: &C::Entry) -> Self {
+        let (log_id, membership) = (entry.log_id(), entry.get_membership().map(Box::new));
+        Loc {
+            n,
+            at,
+            len,
+            log_id,
+            membership,
+        }
+    }
 }
 
 /// The log as the records written so far have made it: what the store serves, and what a reopen
@@ -403,8 +420,7 @@ impl<C: RaftTypeConfig> Replay<C> {
                     self.keep_missing_through(index.checked_sub(1));
                 }
                 self.entered = true;
-                let log_id = entry.log_id();
-                self.log.hold(Loc { n, at, len, log_id });
+                self.log.hold(Loc::new(n, at, len, &entry));
                 return Ok(Some(index));
             }
             TRUNCATE => {
@@ -728,6 +744,41 @@ where
         self.shared.remove_purged()
     }
 
+    /// The first entries held in `start..end`, adjacent, that make [`RUN_BYTES`] at most, or the
+    /// first alone if larger: how many, and their bytes.
+    pub(crate) fn run(&self, start: u64, end: u64) -> (u64, u64) {
+        let s = self.shared.state();
+        let (mut entries, mut bytes) = (0, 0);
+        for (_, loc) in s.log.entries.range(start..end) {
+            let len = loc.len as u64;
+            if entries > 0 && bytes + len > RUN_BYTES {
+                break;
+            }
+            (entries, bytes) = (entries + 1, bytes + len);
+        }
+        (entries, bytes)
+    }
+
+    /// The entries `ids` names, adjacent, whole, for the state machine handed them blank
+    /// ([`RaftLogReader::entries_stream`]). An error, as for a damaged one, where this log holds
+    /// another at one's index, or none: it was committed, and is never passed over.
+    pub async fn load(&self, ids: &[LogIdOf<C>]) -> io::Result<Vec<C::Entry>> {
+        let Some((first, last)) = ids.first().zip(ids.last()) else {
+            return Ok(Vec::new());
+        };
+        let range = first.index()..=last.index();
+        let entries = self.clone().try_get_log_entries(range).await?;
+        let held = |i: usize| entries.get(i).map(|e| e.log_id());
+        match (0..ids.len()).find(|&i| held(i).as_ref() != Some(&ids[i])) {
+            None => Ok(entries),
+            Some(i) => Err(invalid(format!(
+                "committed entry {} is not held, but {:?} where it was",
+                ids[i],
+                held(i)
+            ))),
+        }
+    }
+
     /// Whether every wait on this store's disk blocks the thread ([`Syncer::blocking`]).
     pub fn blocking(&self) -> bool {
         self.shared.syncer.is_inline()
@@ -1012,20 +1063,32 @@ where
     }
 
     /// What openraft sends a Replica in one message, its only caller, of the entries held in
-    /// `start..end`: the first, and those after it while they make [`MESSAGE_BYTES`] at most. The
-    /// next message starts after them.
+    /// `start..end`: a run of them ([`LogStore::run`]). The next message starts after them.
     async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<C::Entry>> {
-        let mut bytes = 0;
-        let last = {
-            let s = self.shared.state();
-            let fit = s.log.entries.range(start..end).take_while(|(_, loc)| {
-                let first = bytes == 0;
-                bytes += loc.len;
-                first || bytes <= MESSAGE_BYTES
-            });
-            fit.last().map(|(&index, _)| index)
+        let (entries, _) = self.run(start, end);
+        self.try_get_log_entries(start..start + entries).await
+    }
+
+    /// The entries held in `range`, blank but for a Membership: nothing read from a disk. Its only
+    /// caller, openraft's state machine worker, gathers a whole range in memory before it applies
+    /// the first of it, up to 1,024 entries and as many again behind, whatever their size. It reads
+    /// of them their log ids and, for the answer to who changed it, the Membership, without which a
+    /// change panics; and its state machine, a Replica's, loads each itself as it applies it
+    /// ([`LogStore::load`]). openraft's replay at its start reads whole entries, 64 at a time.
+    async fn entries_stream<RB>(
+        &mut self,
+        range: RB,
+    ) -> impl Stream<Item = io::Result<C::Entry>> + OptionalSend
+    where
+        RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
+    {
+        let s = self.shared.state();
+        let blank = |(_, l): (&u64, &Loc<C>)| match l.membership.as_deref() {
+            Some(m) => C::Entry::new_membership(l.log_id.clone(), m.clone()),
+            None => C::Entry::new_blank(l.log_id.clone()),
         };
-        (self.try_get_log_entries(start..last.map_or(start, |l| l + 1))).await
+        let blanks: Vec<_> = s.log.entries.range(range).map(blank).map(Ok).collect();
+        futures_util::stream::iter(blanks)
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<VoteOf<C>>> {
@@ -1084,12 +1147,8 @@ where
                 }
             }
             for (i, entry) in entries.iter().enumerate() {
-                s.log.hold(Loc {
-                    n,
-                    at: at + starts[i] as u64,
-                    len: starts[i + 1] - starts[i],
-                    log_id: entry.log_id(),
-                });
+                let (at, len) = (at + starts[i] as u64, starts[i + 1] - starts[i]);
+                s.log.hold(Loc::new(n, at, len, entry));
             }
             s.pending.push(callback);
             Shared::enqueue(&self.shared, &mut s)?

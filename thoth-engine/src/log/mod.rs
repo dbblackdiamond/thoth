@@ -53,6 +53,7 @@ pub use compaction::PoolHold;
 pub use compaction::{CompactionOutcome, CompactionReport};
 pub use engine::{Engine, Memtables, MEMTABLE_ENTRY_BYTES};
 pub use metrics::names as metric_names;
+pub use metrics::Share;
 pub use pack::PackInfo;
 pub(crate) use read::FieldRead;
 pub use read::Revision;
@@ -1698,6 +1699,19 @@ impl Shard {
     /// one (INVARIANTS.md RS11).
     pub fn job_records_applied_through(&self) -> u64 {
         (self.shared.job_records).load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A share of `bytes` of the Engine's ingest bytes budget, which this Shard's Replication
+    /// group holds the entries it applies under, from before it reads them until the Engine has
+    /// answered them ([`Self::apply_committed`] takes none itself). Waited for behind every Batch
+    /// and share asked for before it, and the whole budget at most, so an entry of any size gets
+    /// one (L10).
+    ///
+    /// Whoever waits for a share must let go of those it holds meanwhile, as the Engine answers
+    /// their entries: everything that holds bytes then lets go of them without any more, and the
+    /// first waiting is always served.
+    pub async fn ingest_share(&self, bytes: u64) -> Share {
+        self.shared.engine.ingest.share(bytes).await
     }
 
     /// Applies a committed entry that carries no Batch, a Membership change (`membership`, its

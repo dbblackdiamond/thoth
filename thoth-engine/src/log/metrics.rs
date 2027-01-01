@@ -236,6 +236,12 @@ impl Budget {
         budget
     }
 
+    /// [`Self::acquire`], for a holder outside the Engine: given back, and the gauge told, once
+    /// dropped.
+    pub async fn share(&self, units: u64) -> Share {
+        Share(Some(self.acquire(units).await), self.clone())
+    }
+
     /// Granules for `units`, at most the whole budget.
     fn granules(&self, units: u64) -> u32 {
         units.div_ceil(self.granule).min(self.granules) as u32
@@ -337,6 +343,16 @@ impl Budget {
     pub fn report(&self) {
         let held = (self.granules - self.sem.available_permits() as u64) * self.granule;
         self.gauge.set(held.min(self.total) as f64);
+    }
+}
+
+/// A share of one of the Engine's budgets ([`super::Shard::ingest_share`]).
+pub struct Share(Option<OwnedSemaphorePermit>, Budget);
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.0 = None;
+        self.1.report();
     }
 }
 

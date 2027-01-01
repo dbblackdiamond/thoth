@@ -45,7 +45,7 @@ use openraft::{
     RaftNetworkFactory, RaftSnapshotBuilder, ReadPolicy, SnapshotPolicy, StoredMembership,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -59,7 +59,7 @@ use thoth_engine::config::EngineConfig;
 use thoth_engine::fs::FsError;
 use thoth_engine::log::{
     Ack, AppendError, Appended, CommittedBatch, LogError, MembershipRecord, Reopened,
-    ReplicatedBatch, ReplicationCheckpoint, Revision, Shard,
+    ReplicatedBatch, ReplicationCheckpoint, Revision, Shard, Share,
 };
 use thoth_format::{EntryId, RecordBody};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
@@ -312,13 +312,9 @@ pub(crate) mod bytes {
 /// once ([`WriteError::Backpressure`]), so the entries proposed and not yet answered stay within
 /// it. On every Replica, the state machine hands its Engine at most this much at a time.
 ///
-/// It bounds no other memory. The Replication WAL holds in memory only where each entry it keeps
-/// lies (`LogStore`).
-///
-/// shortcut: openraft reads each committed range it applies into memory whole, and reads ahead
-/// up to 1,024 entries, counted in entries, not bytes, so a Replica catching up holds up to
-/// 1,024 Batches' frames; bound it in bytes, in the log reader openraft is given
-/// (thoth-ng-5eyq.26).
+/// What the state machine holds of them in memory is bounded by the Engine's ingest bytes, one
+/// budget for a Node's groups ([`StateMachine::hand_over`]). The Replication WAL holds in memory
+/// only where each entry it keeps lies (`LogStore`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
     pub entries: u32,
@@ -1576,6 +1572,8 @@ struct InFlight {
     entry: LogId,
     responder: Option<ApplyResponder<Types>>,
     bytes: u64,
+    /// Of the Engine's ingest bytes, with the entries it was loaded with.
+    _share: Option<Arc<Share>>,
     sent: Instant,
 }
 
@@ -1730,26 +1728,23 @@ impl StateMachine {
         Ok(())
     }
 
-    /// Waits until this Replica's Replication WAL holds `index` durably, answering meanwhile
-    /// each entry in flight as its Engine answers it.
-    async fn durable(&self, flight: &mut Flight, index: u64) -> io::Result<()> {
+    /// Waits for `future`, answering meanwhile each entry in flight as its Engine answers it, which
+    /// lets go of what it holds.
+    async fn answering<F: Future>(&self, flight: &mut Flight, future: F) -> io::Result<F::Output> {
         self.answer_ready(flight)?;
-        if self.blocking {
-            return block_on(self.wal.durable(index));
-        }
-        let mut durable = pin!(self.wal.durable(index));
+        let mut future = pin!(future);
         loop {
             let next = poll_fn(|cx| {
-                if let Poll::Ready(durable) = durable.as_mut().poll(cx) {
-                    return Poll::Ready(Either::Left(durable));
+                if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                    return Poll::Ready(Either::Left(output));
                 }
                 match flight.answers.poll_next_unpin(cx) {
                     Poll::Ready(Some(answered)) => Poll::Ready(Either::Right(answered)),
                     _ => Poll::Pending,
                 }
             });
-            match next.await {
-                Either::Left(durable) => return durable,
+            match self.wait(next).await {
+                Either::Left(output) => return Ok(output),
                 Either::Right(answered) => self.answer(flight, answered)?,
             }
         }
@@ -1759,7 +1754,16 @@ impl StateMachine {
     /// Replication WAL holds it durably and the [`Budget`] has room: its Batch, or its
     /// Membership change, or nothing, so its Replication checkpoint moves past it (RS4); and
     /// answers the entries in flight as their Engine does. An error on the first entry that
-    /// fails, or that cannot be made durable: none after it is handed over.
+    /// fails, or that cannot be read or made durable: none after it is handed over.
+    ///
+    /// openraft gives `entries` blank but for a Membership, gathered whole before this runs
+    /// ([`LogStore`]'s `entries_stream`). Each is loaded from the Replication WAL here, about
+    /// 1 MiB of them at a time, under a share of the Engine's ingest bytes that each holds until
+    /// it is answered, one budget for the Shards of a Node. No wait for a share lasts for ever: it
+    /// holds no other but those of entries handed over, which the Engine answers without one, and
+    /// lets go of them meanwhile ([`Self::answering`]); so does every other group's, and a Batch
+    /// of a Shard without a group waits on its writer alone. So all that is held is given back,
+    /// and the first waiting gets its share, the whole budget at most.
     async fn hand_over<S>(
         &self,
         shard: &Shard,
@@ -1769,7 +1773,25 @@ impl StateMachine {
     where
         S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + OptionalSend,
     {
-        while let Some((entry, responder)) = entries.try_next().await? {
+        let mut blank: VecDeque<_> = entries.try_collect().await?;
+        let (mut loaded, mut share) = (VecDeque::new(), None);
+        while let Some((next, responder)) = blank.pop_front() {
+            if loaded.is_empty() {
+                let index = next.log_id.index;
+                let (run, bytes) = self.wal.run(index, index + 1 + blank.len() as u64);
+                // The last run's is its entries' alone now: none is held here while one is waited
+                // for.
+                share = None;
+                let waited = self.answering(flight, shard.ingest_share(bytes)).await?;
+                share.replace(Arc::new(waited));
+                let loading = self.target.placement.fs.crash_point("apply.loading");
+                loading.map_err(io::Error::other)?;
+                let after = blank.iter().map(|(e, _)| e.log_id);
+                let ids = std::iter::once(next.log_id).chain(after);
+                let ids: Vec<LogId> = ids.take(run.max(1) as usize).collect();
+                loaded.extend(self.wal.load(&ids).await?);
+            }
+            let entry = loaded.pop_front().expect("one at least was loaded");
             let bytes = match &entry.payload {
                 EntryPayload::Normal(p) => p.frames.len() as u64,
                 _ => 0,
@@ -1781,7 +1803,7 @@ impl StateMachine {
                 self.answer_oldest(flight).await?;
             }
             // Only what this Replica's own Replication WAL holds durably (RS2, spec/recovery).
-            self.durable(flight, entry.log_id.index).await?;
+            (self.answering(flight, self.wal.durable(entry.log_id.index))).await??;
             let log_id = entry.log_id;
             self.handing(&log_id);
             let id = entry_id(&log_id);
@@ -1822,6 +1844,7 @@ impl StateMachine {
                 entry: log_id,
                 responder,
                 bytes,
+                _share: share.clone(),
                 sent: Instant::now(),
             };
             flight.push(entry, answer);

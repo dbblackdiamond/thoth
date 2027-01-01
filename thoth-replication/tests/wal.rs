@@ -2,11 +2,11 @@
 mod common;
 
 use common::*;
-use futures_util::FutureExt;
+use futures_util::{FutureExt, TryStreamExt};
 use openraft::entry::RaftEntry;
 use openraft::storage::RaftLogStorage;
-use openraft::RaftLogReader;
-use std::collections::VecDeque;
+use openraft::{Membership, RaftLogReader};
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -212,6 +212,42 @@ fn a_message_carries_a_mebibyte_of_entries_or_one() {
             let sent: Vec<u64> = sent.iter().map(|e| e.index()).collect();
             assert_eq!(sent, want.collect::<Vec<u64>>(), "of {start}..{end}");
         }
+    });
+}
+
+/// What openraft's state machine worker gathers in memory is each entry's log id, whatever it
+/// carries, and its Membership, which it answers a change of it with, after a reopen too; its state
+/// machine loads them whole. One the log holds another entry in place of, or none, is an error that
+/// names it, never passed over (thoth-ng-5eyq.26.4).
+#[test]
+fn entries_to_apply_are_streamed_blank_and_loaded_whole_or_not_at_all() {
+    let syncer = Syncer::new(1).unwrap();
+    run(async {
+        let fs = MemFs::new();
+        let mut store = open(fs.clone(), &syncer, SEGMENT_BYTES).unwrap();
+        let mut all: Vec<Entry> = (0..6).map(|i| entry(1, i)).collect();
+        let changed = Membership::new_with_defaults(vec![BTreeSet::from([0, 1])], []);
+        all[3] = Entry::new_membership(log_id(1, 3), changed);
+        append(&mut store, all.clone()).await;
+        let mut blanks: Vec<Entry> = (2..6).map(|i| Entry::new_blank(log_id(1, i))).collect();
+        blanks[1] = all[3].clone();
+        let mut again = open(fs, &syncer, SEGMENT_BYTES).unwrap();
+        let blank: Vec<Entry> = (again.entries_stream(2..9).await.try_collect().await).unwrap();
+        assert_eq!(blank, blanks, "reopened");
+        drop(again);
+        let blank: Vec<Entry> = (store.entries_stream(2..9).await.try_collect().await).unwrap();
+        assert_eq!(blank, blanks);
+        let ids: Vec<LogId> = blank.iter().map(|e| e.log_id()).collect();
+        assert_eq!(store.load(&ids).await.unwrap(), all[2..]);
+        assert_eq!(store.load(&[]).await.unwrap(), []);
+        // Entry 4 replaced, as no committed one is, and entry 5 gone with it.
+        append(&mut store, vec![entry(2, 4)]).await;
+        for (ids, named) in [(&ids[..], "T1-N0.4"), (&ids[3..], "T1-N0.5")] {
+            let e = store.load(ids).await.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+            assert!(e.to_string().contains(named), "{e}");
+        }
+        assert_eq!(store.load(&ids[..2]).await.unwrap(), all[2..4]);
     });
 }
 
