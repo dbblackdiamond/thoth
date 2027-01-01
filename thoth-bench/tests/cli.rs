@@ -205,9 +205,11 @@ fn the_soak_workload_writes_a_csv_and_a_plot_and_reports_its_checks() {
         "log:\n  seal_age: 200ms\n  maintenance_interval: 5ms\n",
     );
     let workload = dir.path().join("workload.yaml");
+    // Enough that the writers outlive several ticks on a fast disk: the CPU of one gone before it
+    // was seen is in no column (thoth-ng-5eyq.131).
     std::fs::write(
         &workload,
-        "docs: 60\nbatch_docs: 5\npayload_bytes: 100\nvector_dims: 8\nvocab_size: 100\n\
+        "docs: 1200\nbatch_docs: 5\npayload_bytes: 100\nvector_dims: 8\nvocab_size: 100\n\
          ingest_threads: 2\nget_threads: 1\nsearch_threads: 1\ndelete_every: 0\n\
          final_search_checks: 8\ntick_interval: 10ms\n",
     )
@@ -230,7 +232,7 @@ fn the_soak_workload_writes_a_csv_and_a_plot_and_reports_its_checks() {
     ]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     // At this size only correctness is judged: memory criteria need gate-scale runs.
-    assert!(stderr.contains("soak: 60 docs"), "{stderr}");
+    assert!(stderr.contains("soak: 1200 docs"), "{stderr}");
     assert!(
         stderr.contains("0 misses, 0 stale, 0 resurrected, 0 mismatches")
             && stderr.contains("0 search misses, 0 stale hits, 0 phantoms"),
