@@ -181,6 +181,10 @@ pub const ENTRIES_KEPT: u64 = 10_000;
 /// ([`Replica::log_cut`]).
 pub const LOG_BYTES_KEPT: u64 = 8 << 20;
 
+/// The entries it keeps whatever its Node's bound on them ([`Replica::log_cut`]): as many as its
+/// policy lets by between two snapshots ([`config`]), which a cut is to be behind.
+const LEAST_ENTRIES: u64 = 1_000;
+
 /// How long a cut waits for the snapshot it purges behind ([`Replica::cut_log`]): one longer is
 /// cut at a later pass.
 const CUT_BUILT_WITHIN: Duration = Duration::from_secs(5);
@@ -204,11 +208,11 @@ const CUT_BUILT_WITHIN: Duration = Duration::from_secs(5);
 /// past those 11,000 only what its group writes until a Shard snapshot tried on it is found
 /// unanswered ([`snapshot::PurgeHold`]), 10 s at most in a Server.
 ///
-/// Counted in entries, each up to a Batch's frames: in bytes, its Node cuts it to one budget for
-/// all its Replicas ([`Replica::cut_log`]).
+/// Counted in entries, each up to a Batch's frames on the disk and some 130 bytes of memory
+/// ([`LogStore::entries`]): its Node cuts it to one budget of bytes and one of entries for all its
+/// Replicas ([`Replica::cut_log`]).
 ///
-/// shortcut: each entry costs the Replication WAL's index some 50 bytes of memory, which no budget
-/// counts; and in two cases the Primary Replica's grows past the retention and its Node's budget
+/// shortcut: in two cases the Primary Replica's grows past the retention and its Node's budgets
 /// without a limit: for a Replica that answers but is slower than its group's writes, which
 /// openraft may read the log for all along, and while a Shard snapshot is in transfer
 /// ([`StateMachine::try_create_snapshot_builder`]). Bound both cases by the budget
@@ -829,18 +833,23 @@ impl Replica {
         self.wal.bytes()
     }
 
+    /// The entries its Replication WAL holds ([`LogStore::entries`]).
+    pub fn log_entries(&self) -> u64 {
+        self.wal.entries()
+    }
+
     /// The size of the segments its Replication WAL writes from now on
     /// ([`LogStore::set_segment_bytes`]): a cut gives back whole ones only.
     pub fn set_segment_bytes(&self, bytes: u64) {
         self.wal.set_segment_bytes(bytes);
     }
 
-    /// The entry [`Self::cut_log`] may purge through to leave its Replication WAL `level` bytes, or
-    /// as near as it may: never fewer than [`LOG_BYTES_KEPT`], nor past an entry applied here,
-    /// nor, while a Shard snapshot in transfer holds the purge, past it or the last snapshot built,
-    /// as the next one may wait for the transfer. `None` where that gives nothing back, or the last
-    /// cut purges as far.
-    pub fn log_cut(&self, level: u64) -> Option<u64> {
+    /// The entry [`Self::cut_log`] may purge through to leave its Replication WAL `bytes`, never
+    /// fewer than [`LOG_BYTES_KEPT`], and `entries`, never fewer than [`LEAST_ENTRIES`], or as near
+    /// as it may: not past an entry applied here, nor, while a Shard snapshot in transfer holds the
+    /// purge, past it or the last snapshot built, as the next one may wait for the transfer. `None`
+    /// where that gives nothing back, or the last cut purges as far.
+    pub fn log_cut(&self, bytes: u64, entries: u64) -> Option<u64> {
         let (applied, built) = {
             let m = self.raft.metrics();
             let m = m.borrow_watched();
@@ -850,8 +859,10 @@ impl Replica {
             Some(sent) => sent.min(built),
             None => applied,
         };
-        let point = self.wal.purge_point(level, LOG_BYTES_KEPT, upto);
-        point.filter(|&through| through > self.cut.load(Ordering::Relaxed))
+        let bytes = self.wal.purge_point(bytes, LOG_BYTES_KEPT, upto);
+        let entries = self.wal.entry_point(entries.max(LEAST_ENTRIES));
+        let through = bytes.max(entries.map(|e| e.min(upto)));
+        through.filter(|&through| through > self.cut.load(Ordering::Relaxed))
     }
 
     /// Purges its Replication WAL through entry `through` ([`Self::log_cut`]), past the entries kept

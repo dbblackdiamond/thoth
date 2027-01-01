@@ -3,7 +3,8 @@
 //! Replica keeps its last entries for one that falls behind (`group::ENTRIES_KEPT`), up to a
 //! Batch's frames each, so by entries alone a Node of many Shards under large Batches fills its
 //! disk. Once a second ([`keep`]) this adds up what its Replicas' logs take, and, over the budget,
-//! cuts the largest to one level: the small and the idle keep all they have.
+//! cuts the largest to one level: the small and the idle keep all they have. So it does by
+//! entries past [`ENTRIES`], for the memory each takes.
 use crate::groups::Backoff;
 use futures_util::StreamExt;
 use std::path::PathBuf;
@@ -36,6 +37,14 @@ const LEAST_SEGMENT: u64 = 2 << 20;
 
 /// The budget where the setting is 0 and the disk's size does not read.
 const UNREAD_DISK: u64 = 10 << 30;
+
+/// The entries the logs of a Node may hold: each takes some 130 bytes of memory
+/// (`Replica::log_entries`), so 520 MB, beside the Engine's budget. Every Shard's `ENTRIES_KEPT` up
+/// to some 40 Shards of small writes; past that, one level as for the bytes.
+///
+/// shortcut: the same on a Node of any memory; store where an entry lies in some 24 bytes, not in a
+/// `BTreeMap`, if 520 MB is too much for one (thoth-ng-5eyq.26.4).
+const ENTRIES: u64 = 4_000_000;
 
 /// How long the logs are over the budget before it is told: a burst's cuts take less.
 const OVER_FOR: Duration = Duration::from_secs(60);
@@ -72,6 +81,12 @@ fn level(mut sizes: Vec<u64>, total: u64) -> u64 {
         (left, logs) = (left - size, logs - 1);
     }
     u64::MAX
+}
+
+/// What each log may take for all to be an eighth under `most`, so that the next second's writes do
+/// not ask for the next cut; `None` where they take no more than `most`.
+fn cut_to(sizes: &[u64], most: u64) -> Option<u64> {
+    (sizes.iter().sum::<u64>() > most).then(|| level(sizes.to_vec(), most / 8 * 7))
 }
 
 /// Those of `cuts` to make now, each with its log's size: [`CUTS`] at most, the largest first.
@@ -135,6 +150,7 @@ pub(crate) async fn keep(
             return;
         };
         let sizes: Vec<u64> = replicas.iter().map(|(_, r)| r.log_bytes()).collect();
+        let counts: Vec<u64> = replicas.iter().map(|(_, r)| r.log_entries()).collect();
         let (held, shards) = (sizes.iter().sum::<u64>(), sizes.len() as u64);
         let bytes = budget.bytes(disk, held);
         taken.set(held as f64);
@@ -143,17 +159,20 @@ pub(crate) async fn keep(
         for (_, replica) in &replicas {
             replica.set_segment_bytes(segment);
         }
-        if over.told(held > bytes, Instant::now()) {
-            let least = shards * LOG_BYTES_KEPT;
-            tracing::warn!(held, budget = bytes, shards, least, "the Replication WALs take more than their budget (server.replication_log_bytes), and no more of them can go: each Shard keeps 8 MiB (`least` in all), and what a Replica slower than its Shard's writes, or a Shard snapshot in transfer, may still need");
+        let (to_bytes, to_entries) = (cut_to(&sizes, bytes), cut_to(&counts, ENTRIES));
+        let is_over = to_bytes.is_some() || to_entries.is_some();
+        if over.told(is_over, Instant::now()) {
+            let (least, entries) = (shards * LOG_BYTES_KEPT, counts.iter().sum::<u64>());
+            tracing::warn!(held, budget = bytes, entries, shards, least, "the Replication WALs take more than their budget (server.replication_log_bytes) or 4,000,000 entries, and no more of them can go: each Shard keeps 8 MiB (`least` in all), and what a Replica slower than its Shard's writes, or a Shard snapshot in transfer, may still need");
         }
-        if held <= bytes {
+        if !is_over {
             continue;
         }
-        // An eighth under the budget, so that the next second's writes do not ask for the next cut.
-        let level = level(sizes.clone(), bytes / 8 * 7);
-        let cuts = (sizes.iter().zip(&replicas))
-            .filter_map(|(size, (_, r))| Some((*size, (Arc::downgrade(r), r.log_cut(level)?))));
+        let largest = if to_bytes.is_some() { &sizes } else { &counts };
+        let to = (to_bytes.unwrap_or(u64::MAX), to_entries.unwrap_or(u64::MAX));
+        let cuts = (largest.iter().zip(&replicas)).filter_map(|(size, (_, r))| {
+            Some((*size, (Arc::downgrade(r), r.log_cut(to.0, to.1)?)))
+        });
         let cuts = futures_util::stream::iter(due(cuts.collect()));
         drop(replicas);
         let cut = |(_, (replica, through)): (u64, (Weak<Replica>, u64))| async move {
@@ -205,6 +224,17 @@ mod tests {
             let cut = sizes.iter().map(|s| s.min(&found)).sum::<u64>();
             assert!(cut <= total && (found == u64::MAX || cut + 4 > total));
         }
+    }
+
+    /// Nothing is cut until the whole is over; then to an eighth under it: a thousand Shards of
+    /// 10,000 entries to 3,500 each, where one of 100,000 beside two small ones keeps them all.
+    #[test]
+    fn logs_are_cut_once_they_are_over_what_they_may_take_in_all_and_to_an_eighth_under() {
+        assert_eq!(cut_to(&[100_000; 40], ENTRIES), None);
+        assert_eq!(cut_to(&[100_000; 41], ENTRIES), Some(3_500_000 / 41));
+        assert_eq!(cut_to(&[10_000; 1_000], ENTRIES), Some(3_500));
+        assert_eq!(cut_to(&[100_000, 1_000, 1_000], ENTRIES), None);
+        assert_eq!(cut_to(&[], 0), None);
     }
 
     /// A thousand logs over the level are cut a hundred at a look, the largest first.

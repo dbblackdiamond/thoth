@@ -758,6 +758,23 @@ where
         self.shared.state().bytes()
     }
 
+    /// The entries it holds, each some 130 bytes of memory ([`Loc`], in a `BTreeMap` half full as
+    /// one filled in order is).
+    pub fn entries(&self) -> u64 {
+        self.shared.state().log.entries.len() as u64
+    }
+
+    /// The entry to purge through to hold the last `most` alone; `None` if it holds no more.
+    pub fn entry_point(&self, most: u64) -> Option<u64> {
+        let s = self.shared.state();
+        let (first, last) = (
+            s.log.entries.first_key_value(),
+            s.log.entries.last_key_value(),
+        );
+        let through = last?.0.checked_sub(most)?;
+        (through >= *first?.0).then_some(through)
+    }
+
     /// From now on a segment takes records until they would take it past `bytes`, the active one
     /// too: one past it already is sealed at the next record. Those sealed stay as they are.
     pub fn set_segment_bytes(&self, bytes: u64) {

@@ -667,7 +667,7 @@ When to change them:
   snapshots and the disk has room. Set it by hand where the file system shows more than this Node
   may use: a quota, a container's storage limit, a disk shared with other processes. The Node
   reads only what the file system reports. If that does not read, it logs so and uses the value
-  set, or 10 GiB. Each Shard keeps 8 MiB whatever the budget, so 1,000 Shards may take 8 GiB.
+  set, or 10 GiB. Each Shard keeps 8 MiB whatever the budget, so 1,000 Shards may take 8 GiB. In memory each write kept takes some 130 bytes, and a Node keeps 4,000,000 at most, 520 MB.
   A Shard snapshot in transfer, or a Replica slower than its Shard's writes, can hold the logs
   over the budget: the Node logs one warning after a minute. `GET /metrics` gives
   `thoth_replication_log_bytes`, what they take, and `thoth_replication_log_budget_bytes`, the

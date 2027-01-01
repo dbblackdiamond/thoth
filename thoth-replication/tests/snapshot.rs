@@ -275,12 +275,17 @@ async fn write_large(g: &Group, p: NodeId, prefix: &str, n: usize) {
 /// Cuts Replica `id`'s Replication WAL towards `level` bytes as its Node does, and gives the entry
 /// it was cut through, once it purged it.
 async fn cut(g: &Group, id: NodeId, level: u64) -> Option<u64> {
-    let through = g.replica(id).log_cut(level)?;
+    let through = g.replica(id).log_cut(level, u64::MAX)?;
+    purge_through(g, id, through).await;
+    Some(through)
+}
+
+/// [`Replica::cut_log`](group::Replica::cut_log), and its purge done.
+async fn purge_through(g: &Group, id: NodeId, through: u64) {
     g.replica(id).cut_log(through).await;
     let wait = g.replica(id).raft().wait(Some(Duration::from_secs(10)));
     let purged = |m: &openraft::RaftMetrics<_>| m.purged.is_some_and(|p| p.index >= through);
     wait.metrics(purged, "cut").await.unwrap();
-    Some(through)
 }
 
 /// A Replica's Replication WAL of a few large entries, far fewer than it keeps or than make a
@@ -301,7 +306,8 @@ fn a_replication_wal_of_few_large_entries_is_cut_to_a_level_of_bytes_and_keeps_8
         for id in [p, d] {
             let held = g.replica(id).log_bytes();
             assert!(held > 24 * MIB && g.metrics(id).snapshot.is_none());
-            assert_eq!(g.replica(id).log_cut(held), None, "within the level");
+            let cut_to = |level| g.replica(id).log_cut(level, u64::MAX);
+            assert_eq!(cut_to(held), None, "within the level");
             for (level, least) in [(16 * MIB, 13 * MIB), (0, 8 * MIB)] {
                 let through = cut(&g, id, level).await.expect("over the level");
                 let left = g.replica(id).log_bytes();
@@ -309,13 +315,43 @@ fn a_replication_wal_of_few_large_entries_is_cut_to_a_level_of_bytes_and_keeps_8
                 assert!((least..=most).contains(&left), "{left} left for {level}");
                 let durable = g.shard(id).durable_checkpoint().unwrap().entry;
                 assert!(durable.unwrap().index >= through);
-                assert_eq!(g.replica(id).log_cut(level), None, "cut twice");
+                assert_eq!(cut_to(level), None, "cut twice");
             }
         }
         g.stop_member(d).await;
         g.start_member(d).await;
         write_large(&g, p, "after", 2).await;
         g.wait_all_applied(p).await;
+        assert_eq!(records(&g.shard(d)), records(&g.shard(p)));
+    });
+}
+
+/// A Replica's Replication WAL of many small entries, which take little disk and 130 bytes of
+/// memory each, is cut by entries (RS5, thoth-ng-5eyq.26.4): to the level, through an entry inside
+/// a segment, and no further than the last 1,000; the log reads on from there, and once reopened.
+#[test]
+fn a_replication_wal_of_many_small_entries_is_cut_to_a_level_of_entries_and_keeps_1000() {
+    run(async {
+        let mut g = Group::start(Setup::paused(73)).await;
+        let p = g.wait_primary(None).await;
+        write_all(&g, p, "small", 3_000).await;
+        g.wait_all_applied(p).await;
+        let d = g.ids().into_iter().find(|&id| id != p).unwrap();
+        for id in [p, d] {
+            assert!(g.replica(id).log_entries() > 3_000);
+            assert_eq!(g.replica(id).log_cut(u64::MAX, 4_000), None);
+            for (level, left) in [(2_000, 2_000), (0, 1_000)] {
+                let through = g.replica(id).log_cut(u64::MAX, level).unwrap();
+                purge_through(&g, id, through).await;
+                assert_eq!(g.replica(id).log_entries(), left);
+                assert_eq!(g.replica(id).log_cut(u64::MAX, level), None);
+            }
+        }
+        g.stop_member(d).await;
+        g.start_member(d).await;
+        write_all(&g, p, "after", 2).await;
+        g.wait_all_applied(p).await;
+        assert!((1_000..1_010).contains(&g.replica(d).log_entries()));
         assert_eq!(records(&g.shard(d)), records(&g.shard(p)));
     });
 }
