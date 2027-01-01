@@ -110,12 +110,14 @@ fn metrics(telemetry: &Telemetry, started: &Started) -> impl IntoResponse {
 /// whose Replica here is `rebuilding`, its state lost, is named too, and keeps no Node from
 /// being ready ([`Coordinator::rebuilding`](crate::coordinator::Coordinator::rebuilding)).
 async fn ready(State(started): State<Started>) -> (StatusCode, Json<Value>) {
-    let (starting, not_open, waiting, stopping, rebuilding) = match started.get() {
+    // `waiting` before `not_open`: a Replica opening as the first is read and failed by the second
+    // is then in one of them.
+    let (starting, waiting, not_open, stopping, rebuilding) = match started.get() {
         None => (true, Vec::new(), Vec::new(), false, Vec::new()),
         Some(c) => (
             false,
-            c.not_open(),
             c.waiting(),
+            c.not_open(),
             c.stopping().is_some(),
             c.rebuilding(),
         ),

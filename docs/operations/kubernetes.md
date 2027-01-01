@@ -304,7 +304,11 @@ name to finish the join.
   ordinal first, each once the one before is ready, each serving 5 seconds more before it stops
   (Why a pod waits 5 seconds to stop, above). Each pod's Shards are unavailable while it
   restarts: about 5 seconds a pod on kind with little data (Tested, below), longer with more
-  Shards to open.
+  Shards to open. Its Replicas of replicated Shards read back what they keep of the recent
+  writes first, about a second a GB from a fast disk, and the pod is not ready until they have
+  (`/readyz` counts them under `waiting`): the next pod stopped before that would leave their
+  Shards without a majority. So an update takes longer the more they keep
+  (`server.replication_log_bytes`).
 - **Moves and an upgrade.** Finish or cancel the Moves under way (`GET /cluster/placement`,
   `DELETE /cluster/moves/{id}`) before a new image upgrades a Node in one. A Move between Nodes of
   different releases is refused (409 `move_refused`), or, under way when a Node in it restarts
@@ -449,6 +453,7 @@ When a pod's volume is gone for good (its disk, or its claim deleted):
   Node can then be dropped: its drop no longer waits for that Node.
 - **Pod 0** on an empty volume starts a cluster of its own when no other pod is ready, as when
   every pod lost its volume. Should that happen while the cluster's pods are only restarting,
+  which lasts as long as their Replicas read back their recent writes (An update, above),
   pod 0 turns ready as an empty cluster, which the Services send clients to: once the others are
   ready, delete pod 0's claim and pod again, losing what clients wrote to that cluster. Pod 0
   then starts on an empty volume once more and is refused while its old Node holds its name:

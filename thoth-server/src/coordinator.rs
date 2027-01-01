@@ -2249,8 +2249,10 @@ impl Coordinator {
     /// Replication groups' timing its first Replica's open decides ([`Groups::deciding`]), the
     /// field dictionary of each Collection of before whose Replicas here wait for the
     /// Catalog to record it ([`Coordinator::record_dictionaries`]), by name (thoth-ng-5eyq.79),
-    /// and each Shard it holds back until it has caught up with the Catalog
-    /// ([`Coordinator::held_back`]).
+    /// each Shard it holds back until it has caught up with the Catalog
+    /// ([`Coordinator::held_back`]), and its Replicas still reading back their Replication WALs
+    /// ([`Groups::opening`]), as how many and the first: a rolling restart that went on before
+    /// they run would leave their Shards without a majority (thoth-ng-5eyq.130).
     pub fn waiting(&self) -> Vec<String> {
         let timing = (self.groups.deciding()).then(|| "the Replication groups' timing".into());
         let catalog = self.catalog.snapshot();
@@ -2260,6 +2262,14 @@ impl Coordinator {
             .map(|c| format!("Collection `{}`'s field dictionary", c.name));
         let active = (catalog.collections.iter()).filter(|c| c.state == CollectionState::Active);
         let shards = active.flat_map(|c| (0..c.shards.len()).map(move |at| (c, at)));
+        let opening = self.groups.opening();
+        let mut opening = (shards.clone())
+            .filter(|(c, at)| c.shards[*at].placement.contains(&self.node_id()))
+            .filter(|(c, at)| opening.contains(&c.identity(*at)));
+        let opening = opening.next().map(|(c, at)| {
+            let (shard, name, more) = (c.shards[at].shard_id, &c.name, opening.count());
+            format!("{} Replication WALs to read back, that of Shard {shard} of Collection `{name}` first", 1 + more)
+        });
         let held_back = shards
             .filter(|(c, at)| c.shards[*at].hosted_on(self.node_id()) && self.held_back(c, *at))
             .map(|(c, at)| {
@@ -2268,7 +2278,8 @@ impl Coordinator {
                     c.shards[at].shard_id, c.name
                 )
             });
-        timing.into_iter().chain(named).chain(held_back).collect()
+        let waiting = timing.into_iter().chain(opening).chain(named);
+        waiting.chain(held_back).collect()
     }
 
     /// Commits a Catalog change; returns the version it made.

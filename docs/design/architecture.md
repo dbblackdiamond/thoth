@@ -95,8 +95,8 @@ The dependency direction is one way: `format <- engine <- server <- bench`.
   `CatalogStore::open`, and reconcile every Collection placed on this Node; `open_in` then
   starts the thread that reconciles after each change the Node applies (`Coordinator::follow`).
   Only then does the API router serve.
-  `/livez` passes from the first moment, `/readyz` only once the Coordinator is open and every
-  Shard is open.
+  `/livez` passes from the first moment, `/readyz` only once the Coordinator is open, every
+  Shard is open and every Replica has read back its Replication WAL.
 - **Stop.** On SIGTERM the Coordinator records `Stop::Terminated`; readiness fails, the API
   listener stops accepting, requests in flight get up to `server.request_deadline`, then
   `Coordinator::close` drops every host so each Shard's writer drains its queue: the replicated

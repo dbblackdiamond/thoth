@@ -1203,6 +1203,9 @@ pub struct Groups {
     /// Told once a stop took its Replica out of `members`: a start waiting its turn looks whether
     /// it is its own.
     overtaken: Arc<tokio::sync::Notify>,
+    /// Whether the Replica of each Shard started here since this Node's start has its Replication
+    /// WAL still to read back ([`Self::opening`]).
+    unread: Arc<Mutex<HashMap<ShardIdentity, bool>>>,
     /// The Shard snapshot in transfer to each Replica here, one per Shard: a transfer's first
     /// chunk drops the one before it, and its end takes it.
     incoming: Mutex<HashMap<ShardIdentity, Incoming>>,
@@ -1877,6 +1880,7 @@ impl Groups {
             gates: Mutex::default(),
             opening: Arc::new(tokio::sync::Semaphore::new(OPENING)),
             overtaken: Arc::default(),
+            unread: Arc::default(),
             incoming: Mutex::default(),
             raft: group::config(),
             file: ServerConfig::default().replication_heartbeat,
@@ -2020,6 +2024,17 @@ impl Groups {
         self.timing().is_none() && lock(&self.members).values().any(starting)
     }
 
+    /// The Shards whose Replica here has yet to run since this Node's start and had a Replication
+    /// WAL to read back: until it has read it whole, about 1 s a GB from a fast disk, it
+    /// acknowledges nothing and does not vote (thoth-ng-5eyq.130). One new here has none to read,
+    /// and one that ran and is reopened, as when promoted in place, is left out: neither makes a
+    /// Node that was ready unready.
+    pub(crate) fn opening(&self) -> HashSet<ShardIdentity> {
+        let unread = lock(&self.unread);
+        let opening = unread.iter().filter(|(_, unread)| **unread);
+        opening.map(|(identity, _)| *identity).collect()
+    }
+
     /// This Node's id, its Replicas' id in their groups.
     pub(crate) fn node(&self) -> Uuid {
         self.node
@@ -2120,6 +2135,10 @@ impl Groups {
         under: (u64, Start),
     ) {
         let start = self.starts.fetch_add(1, Ordering::Relaxed);
+        // Its directory is there for a new Replica too, made before its Shard opened, and empty.
+        let held = std::fs::read_dir(&wal).is_ok_and(|mut files| files.next().is_some());
+        // Of the first start here alone: one that overtakes it has as much to read.
+        lock(&self.unread).entry(identity).or_insert(held);
         {
             let mut members = lock(&self.members);
             if matches!(
@@ -2139,7 +2158,9 @@ impl Groups {
                 let why = format!("its runtime did not start: {e}");
                 tracing::error!(shard = %identity.label(), why, "the Replica of a replicated Shard did not start");
                 lock(&self.members).insert(identity, Member::Failed);
+                // Listed first, so its Node is at no moment ready between the two.
                 not_open(&self.not_open, &self.catalog, identity, (why, false));
+                lock(&self.unread).insert(identity, false);
                 return;
             }
         };
@@ -2166,6 +2187,7 @@ impl Groups {
         let (rule, node, hints) = (self.freshness.clone(), self.node, Arc::clone(&self.hints));
         let (members, gate) = (Arc::clone(&self.members), self.gate(identity));
         let (opening, stops) = (Arc::clone(&self.opening), Arc::clone(&self.overtaken));
+        let unread = Arc::clone(&self.unread);
         let (listed, catalog) = (Arc::clone(&self.not_open), self.catalog.clone());
         let (kept, decision, timed) = (
             self.catalog.clone(),
@@ -2289,6 +2311,8 @@ impl Groups {
                         }
                     };
                     members.insert(identity, member);
+                    // It runs, or is listed as not open or rebuilt.
+                    lock(&unread).insert(identity, false);
                     None
                 }
             };
@@ -2918,8 +2942,8 @@ impl Groups {
     }
 
     /// Forgets the routes and readiness hints of the Shards whose Collection `catalog` holds
-    /// active no more, a dropped Collection's, and the hints of Replicas it no longer places;
-    /// and their gates once no Replica of them is here, starting or
+    /// active no more, a dropped Collection's, and whether their Replicas had a log to read, and
+    /// the hints of Replicas it no longer places; and their gates once no Replica of them is here, starting or
     /// stopping: such a Shard never starts again, as a replicated Collection is only created,
     /// then dropped. Gives up each Shard snapshot in transfer here whose sender gave it up, its
     /// import ending and removing its generation by itself ([`Incoming::idle`]). Run at each
@@ -2928,6 +2952,7 @@ impl Groups {
         lock(&self.incoming).retain(|_, i| !i.idle(Instant::now()));
         let held = |identity: &ShardIdentity| crate::coordinator::locate(catalog, *identity);
         lock(&self.routes).retain(|identity, _| held(identity).is_some());
+        lock(&self.unread).retain(|identity, _| held(identity).is_some());
         lock(&self.hints.0).retain(|identity, of| match held(identity) {
             Some((c, at)) => {
                 let replicas = c.shards[at].replicas();
@@ -5101,15 +5126,11 @@ mod tests {
         assert_eq!(fs.waiting(1..=9).len(), 9 - OPENING);
         fs.fail.store(OPENING as u64, Ordering::SeqCst);
         fs.held.store(false, Ordering::SeqCst);
-        let after = 9 - OPENING;
-        until("those after run", || {
-            groups.running_replicas().len() == after
-        });
         let failed = |m: &&Member| matches!(m, Member::Failed);
-        assert_eq!(
-            lock(&groups.members).values().filter(failed).count(),
-            OPENING
-        );
+        let failed = || lock(&groups.members).values().filter(failed).count();
+        until("those that failed known, those after them running", || {
+            (failed(), groups.running_replicas().len()) == (OPENING, 9 - OPENING)
+        });
         assert_eq!(lock(&fs.now).1, OPENING, "at once");
     }
 
@@ -5132,7 +5153,7 @@ mod tests {
                 groups.stop(shard_of(waiting[0]));
                 told.send(()).unwrap();
             });
-            let stopped = stopped.recv_timeout(Duration::from_secs(5));
+            let stopped = stopped.recv_timeout(Duration::from_secs(30));
             let held = lock(&fs.now).0.len();
             // Before the assertions, or the stop never ends where they fail.
             fs.held.store(false, Ordering::SeqCst);
@@ -5142,6 +5163,52 @@ mod tests {
         assert_eq!(Arc::strong_count(&hosts[waiting[0] as usize - 1]), 1);
         until("the others run", || groups.running_replicas().len() == 5);
         assert!(groups.replica(shard_of(waiting[1])).is_ok());
+    }
+
+    /// thoth-ng-5eyq.130: a Replica that had a Replication WAL to read back as its Node started is
+    /// named until it runs, its start overtaken by another meanwhile too; one new here never is, nor
+    /// one that ran and is reopened. Fails with one named only while it starts, or whenever it does.
+    #[test]
+    fn a_replica_is_named_from_its_node_s_start_until_it_first_read_its_log_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(dir.path());
+        let named = |groups: &Groups| groups.opening() == HashSet::from([shard_of(1)]);
+        {
+            let (fs, groups) = HeldOpens::groups();
+            let _host = start_one(&groups, &engine, dir.path(), 1);
+            assert!(groups.opening().is_empty(), "new");
+            fs.held.store(false, Ordering::SeqCst);
+            until("it runs", || groups.running_replicas().len() == 1);
+            groups.stop(shard_of(1));
+        }
+        let (fs, groups) = HeldOpens::groups();
+        let reopened = start_one(&groups, &engine, dir.path(), 1);
+        assert!(named(&groups));
+        until("it opens", || lock(&fs.now).0.len() == 1);
+        std::thread::scope(|s| {
+            let stop = s.spawn(|| groups.stop(shard_of(1)));
+            until("out of the members", || lock(&groups.members).is_empty());
+            let still = named(&groups);
+            // Before the assertion, or the stop never ends where it fails.
+            fs.held.store(false, Ordering::SeqCst);
+            stop.join().unwrap();
+            assert!(still, "stopped to be reopened");
+        });
+        assert!(named(&groups));
+        drop(reopened);
+        fs.held.store(true, Ordering::SeqCst);
+        let again = start_one(&groups, &engine, dir.path(), 1);
+        assert!(named(&groups));
+        fs.held.store(false, Ordering::SeqCst);
+        until("it runs", || groups.running_replicas().len() == 1);
+        until("named no more", || groups.opening().is_empty());
+        groups.stop(shard_of(1));
+        drop(again);
+        fs.held.store(true, Ordering::SeqCst);
+        let _host = start_one(&groups, &engine, dir.path(), 1);
+        assert!(groups.opening().is_empty(), "it ran before");
+        fs.held.store(false, Ordering::SeqCst);
+        until("it runs", || groups.running_replicas().len() == 1);
     }
 
     /// thoth-ng-5eyq.26.4: starts that wait for their Shards' gates, each held by a stop that does

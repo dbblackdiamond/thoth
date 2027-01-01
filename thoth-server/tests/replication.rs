@@ -5415,6 +5415,64 @@ fn caught_up(nodes: &[&Node], node: &Node, c: &thoth_server::catalog::Collection
     }
 }
 
+/// Where the Node over `dir` keeps the Replication WAL of Shard 1 of `c`.
+fn shard_1_wal(dir: &Path, c: &thoth_server::catalog::Collection) -> PathBuf {
+    let collection = dir.join("collections").join(c.id.to_string());
+    collection.join("shard-1").join("wal")
+}
+
+/// thoth-ng-5eyq.130: a Node restarted is not ready while a Replica of its reads back its
+/// Replication WAL, and says so, as it acknowledges nothing and does not vote until then; one of
+/// a Collection created meanwhile, with none to read, is not waited for. Fails with `/readyz`
+/// answering 200 as soon as the Node serves.
+#[test]
+fn a_node_restarted_is_not_ready_until_its_replicas_read_back_their_replication_wals() {
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let deadline = Duration::from_secs(30);
+    let mut nodes = cluster(&network, &dirs, deadline);
+    create(&nodes[0], &decl("replicated", 2, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    holds_wals(dirs[2].path(), c.id, 2);
+    planned_stop(&network, nodes.remove(2));
+    let disk = Arc::new(HeldFs::default());
+    disk.hold(shard_1_wal(dirs[2].path(), &c));
+    let config = node_config(dirs[2].path(), deadline);
+    nodes.push(up(Arc::new(Held(Arc::clone(&disk))), &config, &network));
+    let _released = Releases(Arc::clone(&disk));
+    let back = &nodes[2];
+    let runs = |c: &thoth_server::catalog::Collection, at| {
+        let running = back.coordinator.groups().running_replicas();
+        running.iter().any(|(s, _)| *s == c.identity(at))
+    };
+    until(Duration::from_secs(60), "Shard 2 not running", || {
+        runs(&c, 1)
+    });
+    let says = json!([
+        "1 Replication WALs to read back, that of Shard 1 of Collection `replicated` first"
+    ]);
+    let held_back = || {
+        let (status, ready) = readyz(back);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+        assert_eq!((&ready["waiting"], &ready["not_open"]), (&says, &json!([])));
+    };
+    held_back();
+    create(&nodes[0], &decl("later", 1, 3));
+    let later = same(&nodes).collection(1, "later").unwrap().clone();
+    until(Duration::from_secs(60), "the later one not running", || {
+        held_back();
+        runs(&later, 0)
+    });
+    disk.release();
+    until(Duration::from_secs(60), "not ready", || {
+        readyz(back).0 == StatusCode::OK
+    });
+    assert!(runs(&c, 0));
+    for node in nodes {
+        stop(node);
+    }
+}
+
 #[test]
 fn three_nodes_restarted_one_after_another_by_a_planned_stop_fail_no_write_or_get() {
     let network = InMemoryNetwork::new(0, Faults::default());
@@ -5481,12 +5539,12 @@ fn three_nodes_restarted_one_after_another_by_a_planned_stop_fail_no_write_or_ge
         // Replica back sooner takes its role back at once (openraft restores it), which would
         // hide what a stop that hands nothing over costs.
         std::thread::sleep(ELECTION_TIMEOUT_MAX);
-        let back = up(
-            Arc::new(RealFs),
-            &node_config(dir.path(), deadline),
-            &network,
-        );
-        caught_up(&nodes.iter().collect::<Vec<_>>(), &back, &c);
+        let config = node_config(dir.path(), deadline);
+        let back = up(Arc::new(RealFs), &config, &network);
+        // Paced by `/readyz` alone, as Kubernetes does (thoth-ng-5eyq.130).
+        until(Duration::from_secs(60), "not ready", || {
+            readyz(&back).0 == StatusCode::OK
+        });
         serving.blocking_write().push((back.id(), back.api.clone()));
         nodes.insert(k, back);
     }
