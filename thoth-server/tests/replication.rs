@@ -965,10 +965,15 @@ fn what_a_replicated_collection_does_not_serve_is_refused_saying_so() {
         // there naming the Primary Replica, as a get is (thoth-ng-5eyq.26.12).
         let p = led(&nodes, identity);
         let other = &nodes[(p + 1) % 3];
-        // Once its Replica runs: a create returns once a majority of the Data Replicas elected,
-        // and one still opening refuses every op as not the Primary Replica, naming none
-        // (thoth-ng-5eyq.59).
-        replica_on(other, identity);
+        // Once its Replica heard from its Primary Replica: a create returns once a majority of the
+        // Data Replicas elected, and one still opening, or that has yet to hear, refuses every op
+        // as not the Primary Replica, naming none (thoth-ng-5eyq.59).
+        let replica = replica_on(other, identity);
+        until(Duration::from_secs(60), "no Primary Replica heard", || {
+            let m = replica.raft().metrics();
+            let led_by = m.borrow_watched().current_leader;
+            led_by == Some(nodes[p].id().as_u128())
+        });
         let key = Some(blake3::hash(CLUSTER_KEY.as_bytes()));
         let transport = network.keyed(key).transport("test");
         let client = ShardClient::new(transport, &other.id().to_string());
