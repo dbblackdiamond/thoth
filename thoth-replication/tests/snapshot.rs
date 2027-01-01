@@ -386,6 +386,42 @@ fn a_cut_by_bytes_goes_no_further_than_a_shard_snapshot_in_transfer() {
     });
 }
 
+/// A Shard snapshot in transfer is given up once its Replica's Replication WAL could be cut to its
+/// share without it, and not before: its sender is told, and the cut purges past it, where the log
+/// would grow for as long as the transfer lasts. The next is of a later entry, and its Replica
+/// catches up after it from the log (RS5, thoth-ng-5eyq.26.4). Fails with it kept: over 24 MiB held.
+#[test]
+fn a_shard_snapshot_in_transfer_is_given_up_once_it_keeps_its_log_over_its_share() {
+    const MIB: u64 = 1 << 20;
+    run(async {
+        let mut setup = Setup::paused(74);
+        setup.segment_bytes = 2 * MIB;
+        let (mut g, p, _) = purged_group(setup).await;
+        g.net.plan_transfers([Transfer::Held(1)]);
+        start_adding(&mut g, p, 4).await;
+        until_held(&g).await;
+        write_large(&g, p, "held", 12).await;
+        // Within a share of 16 MiB, whatever it held before the snapshot; and the last 8 MiB are
+        // no share's.
+        g.replica(p).give_up_transfers(16 * MIB, u64::MAX);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(g.net.refused.lock().unwrap().is_empty(), "given up early");
+        write_large(&g, p, "more", 12).await;
+        g.replica(p).give_up_transfers(16 * MIB, u64::MAX);
+        cut(&g, p, 16 * MIB).await.expect("nothing holds it");
+        let left = g.replica(p).log_bytes();
+        assert!(left <= 16 * MIB, "{left} bytes held");
+        g.wait_all_applied(p).await;
+        let refused = g.net.refused.lock().unwrap().clone();
+        assert!(refused.len() == 1 && refused[0].contains("given up"));
+        assert_eq!(g.net.sent.load(Ordering::SeqCst), 1, "the next, whole");
+        let sent = g.net.captured.lock().unwrap().last().unwrap().entry;
+        let purged = g.metrics(p).purged.map(|l| l.index);
+        assert!(purged <= sent.map(|e| e.index), "{purged:?}, {sent:?}");
+        assert_eq!(records(&g.shard(4)), records(&g.shard(p)));
+    });
+}
+
 /// The Data Replicas of a fresh group of `setup`: the Primary Replica `p`, `d`, stopped after
 /// 10 writes while `n` more commit, and `q`, to which the Primary Replica's role then passes, and
 /// `d` started again: `q` purged its Replication WAL as a Data Replica, by the retention alone.

@@ -24,7 +24,7 @@ use crate::catalog::{
 use crate::config::ServerConfig;
 use crate::coordinator::{ApiError, NotOpen};
 use crate::host::ShardHost;
-use crate::log_budget::{self, LogBudget};
+use crate::log_budget::{self, LogBudget, SNAPSHOTS_GIVEN_UP};
 use crate::shard_ops::Clauses;
 use crate::transport::{call_paced, deadline, Handler, Transport};
 use openraft::async_runtime::WatchReceiver;
@@ -824,6 +824,8 @@ struct Network {
     chunk_bytes: usize,
     /// The Shard incarnation its messages are sent under: its Replica's.
     shard_incarnation: u64,
+    /// Its Replica's Replication WAL's ([`LogStore::cut`]).
+    cut: Arc<AtomicU64>,
 }
 
 impl Network {
@@ -839,6 +841,7 @@ impl Network {
             wait: Arc::new(Mutex::new(SNAPSHOT_AGAIN_AFTER)),
             transfer: None,
             shard_incarnation: self.shard_incarnation,
+            cut: Arc::clone(&self.cut),
         }
     }
 }
@@ -869,6 +872,7 @@ struct ToReplica {
     /// ([`Self::turn`]).
     transfer: Option<u64>,
     shard_incarnation: u64,
+    cut: Arc<AtomicU64>,
 }
 
 /// Why a Shard snapshot was not installed.
@@ -876,8 +880,8 @@ struct ToReplica {
 struct NotInstalled {
     why: String,
     /// The next is likely to fail alike: the receiving Replica's import refused it, short of room
-    /// or failing a check, or its sender could not read it whole. Not one whose Replica stops, or
-    /// whose transfer was replaced.
+    /// or failing a check, or its sender could not read it whole or gave it up for its own disk. Not
+    /// one whose Replica stops, or whose transfer was replaced.
     lasting: bool,
 }
 
@@ -1001,12 +1005,14 @@ impl ToReplica {
     }
 
     /// Sends Shard snapshot `snapshot` as transfer `transfer`, whose turn it is: its chunks, one in
-    /// flight, then its end, each again while it is not answered ([`Self::send`]).
+    /// flight, then its end, each again while it is not answered ([`Self::send`]); the bytes of those
+    /// answered added to `sent`.
     async fn send_whole(
         &self,
         transfer: u64,
         vote: VoteOf<Types>,
         snapshot: ShardSnapshot,
+        sent: &AtomicU64,
     ) -> Result<SnapshotResponse<Types>, NotInstalled> {
         // The snapshot, its retention pin and its hold on this Replica's purge with it (RS5),
         // is let go of once the transfer ends, its end answered, or is given up: let go of
@@ -1039,6 +1045,7 @@ impl ToReplica {
                 vote,
             };
             let () = self.send(message, SNAPSHOT_IDLE).await?;
+            sent.fetch_add(records.len() as u64, Ordering::Relaxed);
             n += 1;
         }
         let message = || GroupMessage::SnapshotEnd { transfer, vote };
@@ -1069,6 +1076,13 @@ impl RaftNetworkV2<Types> for ToReplica {
         rpc: AppendEntriesRequest<Types>,
         option: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
+        // openraft puts a purge off while a Replica is sent entries before it, for as long as one
+        // slower than its group's writes lasts: refused once, it is sent a Shard snapshot.
+        let (after, cut) = (rpc.prev_log_id.map_or(0, |l| l.index), &self.cut);
+        if !rpc.entries.is_empty() && after < cut.load(Ordering::Relaxed) {
+            let why = "it lacks entries past its Shard's share of this Node's budget for the Replication WALs: it is sent a Shard snapshot";
+            return Err(Unreachable::<Types>::from_string(why).into());
+        }
         let frames = rpc.entries.iter().map(|e| match &e.payload {
             EntryPayload::Normal(proposal) => proposal.frames.len(),
             _ => 0,
@@ -1143,10 +1157,26 @@ impl RaftNetworkV2<Types> for ToReplica {
         self.transfer = None;
         let (shard, node) = (self.shard.label(), Uuid::from_u128(self.to));
         tracing::info!(%shard, %node, "a Shard snapshot's transfer begins");
-        let began = Instant::now();
+        let (began, done) = (Instant::now(), AtomicU64::new(0));
+        let (files, given_up) = (snapshot.snapshot.file_bytes(), snapshot.snapshot.given_up());
         let sent = tokio::select! {
-            sent = self.send_whole(transfer, vote, snapshot.snapshot) => sent,
+            sent = self.send_whole(transfer, vote, snapshot.snapshot, &done) => sent,
             closed = cancel => return Err(StreamingError::Closed(closed)),
+            () = given_up => {
+                // Its end, early: refused there as cut short, which gives back its place at once.
+                let end = || GroupMessage::SnapshotEnd { transfer, vote };
+                let ended = self.send(end, SNAPSHOT_ANSWER_WITHIN).await;
+                ended.map_err(|_| {
+                    metrics::counter!(SNAPSHOTS_GIVEN_UP).increment(1);
+                    let (sent, took) = (done.into_inner(), began.elapsed().as_secs_f64());
+                    let why = format!(
+                        "given up, as its Shard's Replication WAL took its share of this Node's budget for them first (server.replication_log_bytes): some {} MB of it left to send, at {:.1} MB/s",
+                        files.saturating_sub(sent) / 1_000_000,
+                        sent as f64 / 1e6 / took
+                    );
+                    NotInstalled { why, lasting: true }
+                })
+            }
         };
         let NotInstalled { why, lasting } = match sent {
             Ok(installed) => return Ok(installed),
@@ -1157,7 +1187,7 @@ impl RaftNetworkV2<Types> for ToReplica {
         let why = format!("a Shard snapshot to Node {node}: {why}");
         match warn {
             true => {
-                tracing::warn!(%shard, why, ?wait, "Shard snapshot refused by the Replica it is for, or not read here: sent again after a longer wait each time")
+                tracing::warn!(%shard, why, ?wait, "Shard snapshot not installed, and the next may fare alike: sent again after a longer wait each time")
             }
             false => tracing::info!(%shard, why, ?wait, "Shard snapshot not installed yet"),
         }
@@ -2243,6 +2273,7 @@ impl Groups {
             catalog: self.catalog.clone(),
             chunk_bytes: self.chunk_bytes,
             shard_incarnation,
+            cut: Arc::default(),
         }
     }
 
@@ -2413,6 +2444,7 @@ impl Groups {
             let held = group::held_incarnation(&mut wal, Some(&shard)).await;
             let held = held.map_err(|e| lost("its Replication WAL: ", e))?;
             network.shard_incarnation = held.max(under.0);
+            network.cut = Arc::clone(wal.cut());
             let options = Options { raft, ..options };
             let replica = Replica::open(id, Some(shard), placement, wal, network, options).await;
             let replica = replica.map_err(|e| lost("", e))?;
@@ -5692,7 +5724,8 @@ mod tests {
             network.chunk_bytes = 1;
             let to = network.to(9);
             let vote = replica.raft().metrics().borrow_watched().vote;
-            let sent = to.send_whole(7, vote, snapshot.snapshot);
+            let bytes = AtomicU64::new(0);
+            let sent = to.send_whole(7, vote, snapshot.snapshot, &bytes);
             let others = async {
                 // Past what is read ahead.
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -5859,6 +5892,7 @@ mod tests {
             catalog: Arc::downgrade(&store),
             chunk_bytes: SNAPSHOT_CHUNK_BYTES,
             shard_incarnation: 0,
+            cut: Arc::default(),
         };
         // Long enough for a pin to be released.
         let (ahead, again_ms) = (2, 1_000);
@@ -5913,6 +5947,67 @@ mod tests {
         );
         assert_eq!((told(waits), told(begins), told("")), (1, 2, 3), "{log}");
         assert!(!log.contains("\"WARN\""), "{log}");
+    }
+
+    /// thoth-ng-5eyq.26.4: a sender that gives its transfer up sends its end at once, which the
+    /// Node refuses as cut short: its place goes to the Shard that waits, where a sender no longer
+    /// heard kept it for a minute.
+    #[test]
+    fn a_transfer_ended_early_by_its_sender_gives_its_place_to_the_next_shard_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let groups = timed_groups().taking_at_once(Some(1));
+        let engine = engine_in(dir.path());
+        let id = groups.node.as_u128();
+        let hosts: Vec<_> = (1..=2)
+            .map(|s| start_as(&groups, &engine, dir.path(), s, id))
+            .collect();
+        until("they run", || groups.running_replicas().len() == 2);
+        drop(hosts);
+        let replicas: HashMap<_, _> = groups.running_replicas().into_iter().collect();
+        let vote = |s| {
+            let m = replicas[&shard_of(s)].raft().metrics();
+            let vote = m.borrow_watched().vote;
+            vote
+        };
+        let ask = |s| groups.takes_snapshot(shard_of(s), &replicas[&shard_of(s)], 1, vote(s));
+        assert_eq!(ask(1), Ok(Turn::Yours));
+        assert!(matches!(ask(2), Ok(Turn::Wait { .. })));
+        let (shard, replica) = (shard_of(1), &replicas[&shard_of(1)]);
+        let taking = groups.taking(shard, replica, 1, 0).unwrap();
+        let end = taking.end(shard, replica.raft().clone(), vote(1));
+        let ended = tokio::runtime::Runtime::new().unwrap().block_on(end);
+        let why = ended.unwrap().unwrap_err();
+        assert!(why.contains("before END"), "{why}");
+        assert_eq!(ask(2), Ok(Turn::Yours));
+    }
+
+    /// thoth-ng-5eyq.26.4: a Replica that lacks entries the last cut purges is refused them here,
+    /// so that openraft lets go of the log and sends it a Shard snapshot; never a heartbeat, or it
+    /// would stand for election, nor the entries after the cut.
+    #[test]
+    fn a_replica_is_refused_entries_before_the_cut_and_no_heartbeat() {
+        let groups = groups_of(Uuid::from_u128(1));
+        let network = groups.network(shard_of(1), 0);
+        network.cut.store(10, Ordering::Relaxed);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let refused = |after: u64, entries: u64| {
+            let id =
+                |index| openraft::type_config::alias::LogIdOf::<Types>::new_term_index(1, index);
+            let blank = |i| openraft::entry::RaftEntry::new_blank(id(after + i));
+            let rpc = AppendEntriesRequest::<Types> {
+                vote: VoteOf::<Types>::new_committed(1, 1),
+                prev_log_id: Some(id(after)),
+                entries: (1..=entries).map(blank).collect(),
+                leader_commit: None,
+            };
+            let option = RPCOption::new(Duration::from_secs(1));
+            let sent = runtime.block_on(network.to(9).append_entries(rpc, option));
+            // Sent, it is not answered either: there is no Catalog here to find its Node by.
+            sent.unwrap_err().to_string().contains("share")
+        };
+        assert!(refused(9, 1));
+        assert!(!refused(9, 0), "a heartbeat");
+        assert!(!refused(10, 1), "after the cut");
     }
 
     /// thoth-ng-5eyq.126: a Node that takes four Shard snapshots at once takes no more, whichever

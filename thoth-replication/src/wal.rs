@@ -733,6 +733,8 @@ struct Shared<C: RaftTypeConfig> {
     bound: OnceLock<PurgeBound>,
     /// A purge asked for past the bound, done once the bound reaches it.
     deferred: Mutex<Option<LogIdOf<C>>>,
+    /// The entry its last cut purges through ([`LogStore::cut`]).
+    cut: Arc<AtomicU64>,
     /// Whether a thread writes indexes ([`LogStore::write_indexes`]).
     indexing: AtomicBool,
     /// What the first read that found damage said ([`LogStore::damage`]).
@@ -911,6 +913,7 @@ where
             durable,
             bound: OnceLock::new(),
             deferred: Mutex::new(None),
+            cut: Arc::default(),
             indexing: AtomicBool::new(false),
             damage: OnceLock::new(),
         };
@@ -1051,6 +1054,13 @@ where
         );
         let through = last?.0.checked_sub(most)?;
         (through >= *first?.0).then_some(through)
+    }
+
+    /// The entry the last cut of its Replica purges it through, 0 before any
+    /// ([`Replica::cut_log`](crate::group::Replica::cut_log)): openraft may put that purge off while
+    /// a Replica slower than its group's writes is sent entries before it.
+    pub fn cut(&self) -> &Arc<AtomicU64> {
+        &self.shared.cut
     }
 
     /// From now on a segment takes records until they would take it past `bytes`, the active one

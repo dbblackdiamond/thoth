@@ -832,7 +832,14 @@ impl RaftNetworkV2<Types> for Conn {
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        let send = std::pin::pin!(self.send_snapshot(vote, snapshot, &option));
+        let given_up = snapshot.snapshot.given_up();
+        let send = async {
+            tokio::select! {
+                sent = self.send_snapshot(vote, snapshot, &option) => sent,
+                () = given_up => Err(unreachable("given up")),
+            }
+        };
+        let send = std::pin::pin!(send);
         let cancel = std::pin::pin!(cancel);
         match futures_util::future::select(cancel, send).await {
             futures_util::future::Either::Left((closed, _)) => Err(StreamingError::Closed(closed)),

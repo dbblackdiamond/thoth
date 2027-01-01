@@ -57,6 +57,7 @@ use thoth_engine::log::{
 use thoth_engine::manifest::{pack_files, read_committed, Manifest};
 use thoth_format::limits::MAX_FRAME_BYTES;
 use thoth_format::LogRecord;
+use tokio::sync::watch;
 
 /// The format version of a transfer.
 const VERSION: u32 = 1;
@@ -710,20 +711,39 @@ enum Inner {
     Imported(Arc<Shard>, Prepared),
 }
 
-/// The entries of the Shard snapshots a Replica captured and has not dropped, by their pins'
+/// The Shard snapshots a Replica captured and has neither dropped nor given up, by their pins'
 /// holders: while one is in transfer, its Replica's snapshot builds wait rather than let openraft
 /// purge past it (RS5), or the Replica installing it would be behind the purge again.
 #[derive(Default)]
-pub(crate) struct Transfers(Mutex<BTreeMap<String, u64>>);
+pub(crate) struct Transfers(Mutex<BTreeMap<String, Sending>>);
+
+/// The entry a Shard snapshot in transfer is of, and where its sender is told to give it up
+/// ([`ShardSnapshot::given_up`]).
+struct Sending {
+    entry: u64,
+    given_up: watch::Sender<bool>,
+}
 
 impl Transfers {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Sending>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The entry of the oldest one: no purge passes it.
     pub(crate) fn oldest(&self) -> Option<u64> {
-        self.lock().values().min().copied()
+        self.lock().values().map(|s| s.entry).min()
+    }
+
+    /// Gives up those of an entry before `through`, for a purge through it: none holds it back from
+    /// now on.
+    pub(crate) fn give_up(&self, through: u64) {
+        self.lock().retain(|_, s| {
+            let kept = s.entry >= through;
+            if !kept {
+                s.given_up.send_replace(true);
+            }
+            kept
+        });
     }
 
     /// Whether openraft may purge through entry `through`, as after a build or a cut
@@ -744,6 +764,7 @@ struct Captured {
     root: PathBuf,
     head: Vec<u8>,
     transfers: Arc<Transfers>,
+    given_up: watch::Receiver<bool>,
     /// Every wait on a disk blocks the thread (`Syncer::blocking`).
     blocking: bool,
     /// The capture's time: the export's, its manifest published.
@@ -804,8 +825,12 @@ impl ShardSnapshot {
             "{PIN_HOLDER}{}",
             NEXT_HOLDER.fetch_add(1, Ordering::Relaxed)
         );
-        let entry = meta.last_log_id.map_or(0, |l| l.index);
-        transfers.lock().insert(holder.clone(), entry);
+        let (give_up, given_up) = watch::channel(false);
+        let sending = Sending {
+            entry: meta.last_log_id.map_or(0, |l| l.index),
+            given_up: give_up,
+        };
+        transfers.lock().insert(holder.clone(), sending);
         let export = match shard.export(&holder) {
             Ok(export) => export,
             Err(e) => {
@@ -824,6 +849,7 @@ impl ShardSnapshot {
             root,
             head: Vec::new(),
             transfers: Arc::clone(transfers),
+            given_up,
             blocking,
             took: Duration::ZERO,
         };
@@ -873,6 +899,34 @@ impl ShardSnapshot {
             stage: Stage::Head,
             count: 0,
         })
+    }
+
+    /// Returns once its sender is to give it up, as it kept its Replica's Replication WAL from a cut
+    /// ([`Replica::give_up_transfers`](crate::group::Replica::give_up_transfers)): never for one
+    /// dropped first.
+    pub fn given_up(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let given_up = match &self.0 {
+            Inner::Captured(c) => Some(c.given_up.clone()),
+            _ => None,
+        };
+        async move {
+            if let Some(mut given_up) = given_up {
+                if given_up.wait_for(|g| *g).await.is_ok() {
+                    return;
+                }
+            }
+            std::future::pending().await
+        }
+    }
+
+    /// The bytes of the files a snapshot captured here sends, as its Manifest records them: most of
+    /// what it sends, its directories and its last frames beside them.
+    pub fn file_bytes(&self) -> u64 {
+        let Inner::Captured(c) = &self.0 else {
+            return 0;
+        };
+        let files = Files::of(c.export.manifest());
+        files.left.values().filter_map(|(len, _)| *len).sum()
     }
 
     /// The Replication checkpoint of a snapshot captured here, which its Manifest holds.

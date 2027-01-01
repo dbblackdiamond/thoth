@@ -24,7 +24,7 @@ use thoth_replication::group::GetError;
 use thoth_server::catalog::{Catalog, CodebookVersion, Collection, CollectionState, Timing};
 use thoth_server::config::Config;
 use thoth_server::coordinator::{ApiError, Coordinator, Stop};
-use thoth_server::log_budget::{LOG_BUDGET_BYTES, LOG_BYTES};
+use thoth_server::log_budget::{LOG_BUDGET_BYTES, LOG_BYTES, SNAPSHOTS_GIVEN_UP};
 use thoth_server::shard_ops::Clauses;
 use thoth_server::shard_service::{ShardClient, ShardRequest, ShardResponse};
 use thoth_server::transport::{Faults, Handler, InMemoryNetwork};
@@ -4069,6 +4069,122 @@ fn a_node_s_replication_wals_are_kept_within_one_budget_the_largest_cut() {
     // Past 1 where a transfer tried while it was gone was overtaken by a cut and started again.
     let installed = generation_on(&nodes[2], large);
     assert!(installed > Some(0), "{installed:?}: a Shard snapshot");
+}
+
+/// A Shard of three Data Replicas whose Nodes give their Replication WALs 24 MiB, written in 1 MiB
+/// Batches while each message to one of them that `slow` picks takes `each` longer: that Node
+/// stopped first, for its Replica to need a Shard snapshot, if `behind`. Its log stays within the
+/// budget on each Node all along, but for a segment and what is written until the next look cut it,
+/// some 3 s at the rate this machine writes, where it would hold every write since the Shard
+/// snapshot, or that the slow Replica lacks. Once the writes are over, the Replica holds all, from a
+/// Shard snapshot.
+fn the_log_stays_within_its_budget(behind: bool, slow: fn(&[u8]) -> bool, each: Duration) {
+    const MIB: u64 = 1 << 20;
+    const BUDGET: u64 = 24 * MIB;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let config = |dir: &tempfile::TempDir| {
+        let mut config = node_config(dir.path(), Duration::from_secs(30));
+        config.server.replication_log_bytes = BUDGET;
+        config
+    };
+    let configs: Vec<Config> = dirs.iter().map(config).collect();
+    let mut nodes = cluster_on(&network, &configs, |_| Arc::new(RealFs));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let identity = (same(&nodes).collection(1, "replicated").unwrap()).identity(0);
+    hand_to(&nodes, 0, identity);
+    let text = "x".repeat(MIB as usize);
+    // The most any Node held, and when each write was answered.
+    let seen = Mutex::new((0, Vec::new()));
+    // Four clients at once: more than the slow Node takes, on a machine however busy.
+    let write = |nodes: &[Node], from: u64, n: u64| {
+        let next = AtomicU64::new(from);
+        let client = || loop {
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            if i >= from + n {
+                return;
+            }
+            let body = json!({ "fields": { "title": text, "year": i } }).to_string();
+            let path = path("replicated", &format!("pk-{i}"));
+            let put = || call(&nodes[0].api, "PUT", &path, &body);
+            let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+            assert_eq!(status, StatusCode::OK, "{written}");
+            let held = nodes.iter().map(|n| replica_on(n, identity).log_bytes());
+            let held = held.max().unwrap();
+            let mut seen = seen.lock().unwrap();
+            seen.0 = seen.0.max(held);
+            seen.1.push(Instant::now());
+            drop(seen);
+            // Nor so many that what is written in 3 s is most of it.
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        std::thread::scope(|s| (0..4).for_each(|_| drop(s.spawn(client))));
+    };
+    if behind {
+        let gone = nodes.remove(2);
+        network.stop(&gone.id().to_string());
+        stop(gone);
+        write(&nodes, 0, 40);
+        nodes.push(up(Arc::new(RealFs), &configs[2], &network));
+    }
+    let saved = wrap(&network, nodes[2].id(), |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let (handler, late) = (Arc::clone(&handler), slow(&request));
+            Box::pin(async move {
+                if late {
+                    tokio::time::sleep(each).await;
+                }
+                handler(request).await
+            })
+        })
+    });
+    write(&nodes[..2], 100, 120);
+    let (most, at) = seen.into_inner().unwrap();
+    let held = most / MIB;
+    let in_3_s = |i: usize| {
+        let since = at[..=i].iter();
+        since
+            .filter(|a| at[i] - **a < Duration::from_secs(3))
+            .count() as u64
+    };
+    let written = (0..at.len()).map(in_3_s).max().unwrap();
+    let allowed = BUDGET / MIB + 8 + written;
+    println!("{held} MiB held of 24, {written} written in 3 s");
+    assert!(held <= allowed, "{held} MiB held, {allowed} allowed");
+    restore(&network, nodes[2].id(), saved);
+    until(Duration::from_secs(120), "the third Node caught up", || {
+        let applied = |n: &Node| {
+            let running = n.coordinator.groups().running_replicas();
+            let (_, replica) = running.into_iter().find(|(i, _)| *i == identity)?;
+            let applied = replica.raft().metrics().borrow_watched().last_applied;
+            applied.map(|l| l.index)
+        };
+        applied(&nodes[2]).is_some() && applied(&nodes[2]) == applied(&nodes[0])
+    });
+    let installed = generation_on(&nodes[2], identity);
+    assert!(installed > Some(0), "{installed:?}: a Shard snapshot");
+}
+
+/// RS5, thoth-ng-5eyq.26.4: a Shard snapshot taken slower than its Shard's writes fill the budget
+/// is given up, not its log let grow for as long as the transfer lasts; the next is sent once the
+/// writes ease. Fails with it kept: every write since the snapshot held, 120 MiB.
+#[test]
+fn a_shard_snapshot_that_would_take_its_shard_s_log_past_the_budget_is_given_up_and_sent_again() {
+    let telemetry = global_telemetry();
+    let chunk = |r: &[u8]| group_message(r).as_deref() == Some("SnapshotChunk");
+    the_log_stays_within_its_budget(true, chunk, Duration::from_millis(700));
+    let metrics = telemetry.snapshot().prometheus();
+    let line = metrics.lines().find(|l| l.starts_with(SNAPSHOTS_GIVEN_UP));
+    assert!(line.is_some(), "counted");
+}
+
+/// RS5, thoth-ng-5eyq.26.4: a Data Replica that answers, slower than its Shard is written, is
+/// refused the entries its Primary Replica's Node has no more room for, and sent a Shard snapshot.
+/// Fails with it sent them: openraft purges none it lacks, and the log holds them all.
+#[test]
+fn a_data_replica_slower_than_its_shard_s_writes_does_not_take_its_log_past_the_budget() {
+    let entries = |r: &[u8]| r.len() > 1 << 19 && group_message(r).as_deref() == Some("Append");
+    the_log_stays_within_its_budget(false, entries, Duration::from_millis(700));
 }
 
 /// A Shard of three Data Replicas written until the first segment of Node `p`'s Replication WAL,

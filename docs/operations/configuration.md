@@ -677,10 +677,17 @@ When to change them:
   the logs: each Shard's last segment, up to 64 MiB, and what its last checkpoint did not cover.
   The process may also stay larger than what it uses, as the allocator keeps freed memory: a test
   of the logs alone showed it, and it was not seen in a Server.
-  A Shard snapshot in transfer, or a Replica slower than its Shard's writes, can hold the logs
-  over the budget: the Node logs one warning after a minute. `GET /metrics` gives
-  `thoth_replication_log_bytes`, what they take, and `thoth_replication_log_budget_bytes`, the
-  budget in force, both once a second.
+  Logs over the budget for a minute, as 8 MiB of each Shard are more than it, are warned of once.
+  `GET /metrics` gives `thoth_replication_log_bytes`, what they take, and
+  `thoth_replication_log_budget_bytes`, the budget in force, both once a second.
+  A Shard's log must keep every write since a Shard snapshot it sends was captured. One that would
+  take the log past the Shard's share of the budget is given up, so its Shard stays one Replica
+  short: the Node warns, once a minute at most, `Shard snapshot not installed` with the Shard, the
+  Node it was for, the bytes left to send and the speed, counts it in
+  `thoth_replication_snapshots_given_up_total`, and sends another after a longer wait each time, 10
+  minutes at most. If it repeats, the budget is less than what the Shard is written while a
+  transfer lasts: raise it, have clients write less until the Replica is whole, or find why the
+  transfer is slow, in the network or on that Node's disk.
 - **`search_freshness_bound`, `search_probe_interval`, `search_clock_margin`**: measured on one
   host of 4 Nodes (`docs/performance/replication-measures.md` sections 9 and 10). Under 50
   writes a second the Confirmation a search was answered under was 3.0 s old p50 and 5.8 s p99:

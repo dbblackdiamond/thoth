@@ -19,6 +19,9 @@ use thoth_replication::SEGMENT_BYTES;
 pub const LOG_BYTES: &str = "thoth_replication_log_bytes";
 /// The most they are to take.
 pub const LOG_BUDGET_BYTES: &str = "thoth_replication_log_budget_bytes";
+/// The Shard snapshots this Node gave up sending, as their Shards' Replication WALs took their
+/// shares of that first.
+pub const SNAPSHOTS_GIVEN_UP: &str = "thoth_replication_snapshots_given_up_total";
 
 /// How often they are added up.
 const EVERY: Duration = Duration::from_secs(1);
@@ -169,13 +172,16 @@ pub(crate) async fn keep(
         let is_over = to_bytes.is_some() || to_entries.is_some();
         if over.told(is_over, Instant::now()) {
             let (least, entries) = (shards * LOG_BYTES_KEPT, counts.iter().sum::<u64>());
-            tracing::warn!(held, budget = bytes, entries, shards, least, "the Replication WALs take more than their budget (server.replication_log_bytes) or 4,000,000 entries, and no more of them can go: each Shard keeps 8 MiB (`least` in all), and what a Replica slower than its Shard's writes, or a Shard snapshot in transfer, may still need");
+            tracing::warn!(held, budget = bytes, entries, shards, least, "the Replication WALs take more than their budget (server.replication_log_bytes) or 4,000,000 entries, and no more of them can go: each Shard keeps 8 MiB (`least` in all), and what its Engine has not made durable yet");
         }
         if !is_over {
             continue;
         }
         let largest = if to_bytes.is_some() { &sizes } else { &counts };
         let to = (to_bytes.unwrap_or(u64::MAX), to_entries.unwrap_or(u64::MAX));
+        for (_, replica) in &replicas {
+            replica.give_up_transfers(to.0, to.1);
+        }
         let cuts = (largest.iter().zip(&replicas)).filter_map(|(size, (_, r))| {
             Some((*size, (Arc::downgrade(r), r.log_cut(to.0, to.1)?)))
         });
