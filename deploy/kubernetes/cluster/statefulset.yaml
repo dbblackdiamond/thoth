@@ -58,6 +58,11 @@ spec:
               trap 'exit 0' TERM;
               sh /etc/thoth/config/join.sh & wait $! && touch /run/thoth/joined || exit 1;
               sleep infinity & wait
+          env:
+            # How many pods pod 0 hears from before it starts a new cluster: `replicas` above, or
+            # fewer. Not to be raised with them, which would restart every pod.
+            - name: THOTH_PODS
+              value: "3"
           readinessProbe:
             exec:
               command: ["test", "-e", "/run/thoth/joined"]

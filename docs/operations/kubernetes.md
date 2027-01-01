@@ -270,8 +270,18 @@ still at version 0, and joins.
 
 - **A Node past version 0** does nothing: a member restarted on its volume rejoins by itself,
   whichever pods are up, and a Server of the base keeps its Collections as the first Node.
-- **Pod 0 on an empty volume** starts a new cluster when no ready pod answers past version 0
-  (through `thoth-admin`): a new deploy.
+- **Pod 0 on an empty volume** asks every other pod at its address, ready or not
+  (`thoth-headless`), what it holds (`thoth-ng-5eyq.132`):
+  - all new too: a new deploy, and pod 0 starts its cluster;
+  - one past version 0: there is a cluster, and pod 0 joins it as any other pod;
+  - one whose Server is still starting: pod 0 waits until it says;
+  - fewer pods with an address than `THOTH_PODS` (the `join` container's, 3 as `replicas`), or one
+    that does not answer: pod 0 waits for 5 minutes, naming them in its log, then starts its
+    cluster without them. So a new deploy with a pod that cannot start comes up 5 minutes later.
+    To deploy fewer than 3 pods, set `THOTH_PODS` to as many, or the first start waits that long.
+    Leave it when you scale up: a change of it restarts every pod. Pod 0 then starts a cluster
+    once two other pods are new too, so where more than one pod lost its volume, start the pods
+    that kept theirs first.
 - **Any other pod on an empty volume** joins through `thoth-join`: `POST /cluster/join` on its
   own admin port, naming `thoth-join:8082`. That Service's endpoints are the ready pods, all of
   them members, so a pod never joins one that is itself waiting to join, as pod 0 back on an
@@ -457,14 +467,14 @@ When a pod's volume is gone for good (its disk, or its claim deleted):
   that runs on the lost Node's volume is not lost. The recovered cluster no longer lists the lost
   Nodes, so the new pods at their names join by themselves. A Collection with a Shard on a lost
   Node can then be dropped: its drop no longer waits for that Node.
-- **Pod 0** on an empty volume starts a cluster of its own when no other pod is ready, as when
-  every pod lost its volume. Should that happen while the cluster's pods are only restarting,
-  which lasts until their Replicas have read back their recent writes and taken those they missed
-  (An update, above),
-  pod 0 turns ready as an empty cluster, which the Services send clients to: once the others are
-  ready, delete pod 0's claim and pod again, losing what clients wrote to that cluster. Pod 0
-  then starts on an empty volume once more and is refused while its old Node holds its name:
-  remove that Node, as above, and pod 0 joins by itself.
+- **Pod 0** on an empty volume starts a cluster of its own when every pod lost its volume, and when
+  the others give no answer for 5 minutes (How a pod joins, above), as where an outage keeps their
+  machines away for longer. Should the cluster's pods come back after that, pod 0 is an empty
+  cluster beside theirs, and the Services send clients to both: delete pod 0's claim and pod
+  again, losing what clients wrote to it. Pod 0 then starts on an empty volume once more and is
+  refused while its old Node holds its name: remove that Node, as above, and pod 0 joins by
+  itself. `kubectl -n thoth logs thoth-0 -c join` says whether it started a cluster, and without
+  which pods.
 
 ## Scale a cluster down
 
