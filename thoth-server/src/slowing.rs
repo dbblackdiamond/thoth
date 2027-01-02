@@ -29,12 +29,13 @@ const SPEED_OVER: Duration = Duration::from_secs(10);
 
 /// Before that much of it is known, its last second's speed counts where it is faster, for the begin
 /// alone, since a look as long ago as this at the least. The rate and the letting go are by what is
-/// known, which a burst sways for no longer than [`SPEED_OVER`].
+/// known, which a burst sways for no longer than [`SPEED_OVER`]. What writes add a second is measured
+/// over no less either.
 const LAST: Duration = Duration::from_millis(500);
 
 /// A transfer that its Shard's writes outrun begins to slow them at once, but for its first seconds: so
-/// long it waits while it would fit even if it took [`SLACK`] squared as long, as one with room for them
-/// all looks as if it had none until it is at speed.
+/// long it waits while it would still fit at their end, even if it took [`SLACK`] squared as long, as
+/// one with room for them all looks as if it had none until it is at speed.
 const BEGINS_WITHIN: Duration = Duration::from_secs(5);
 
 /// What a transfer takes past its files' last byte: its last frames and its install, which do not
@@ -200,7 +201,12 @@ impl Transfer {
             true => (time_at(mean.max(last)), 1.0),
             false => (time, SLACK),
         };
-        let waits = known < BEGINS_WITHIN && fits(time_then * SLACK * SLACK, room(DURING));
+        let waiting = BEGINS_WITHIN.saturating_sub(known).as_secs_f64();
+        let room_then = Writes {
+            bytes: room(DURING).bytes - wrote.bytes * waiting,
+            entries: room(DURING).entries - wrote.entries * waiting,
+        };
+        let waits = waiting > 0.0 && fits(time_then * SLACK * SLACK, room_then);
         let in_time = fits(time_then * slack, room(DURING)) && spared(time_then * slack);
         self.slows = match self.slows {
             Slows::NotYet if outrun(time_then) && in_time && !waits => Slows::Now,
@@ -337,6 +343,7 @@ impl Slowing {
     ) -> Vec<Option<Writes>> {
         let secs = now
             .duration_since(std::mem::replace(&mut self.at, now))
+            .max(LAST)
             .as_secs_f64();
         let (before, mut sending) = (std::mem::take(&mut self.wrote), Vec::new());
         let mut waited = HashSet::new();
@@ -743,6 +750,31 @@ mod tests {
         }
     }
 
+    /// One whose writes fill the share in 6 to 10 s, which are held before there is no room left: it is
+    /// installed wherever a tenth of them from its 6th second on would leave it the room. Fails where it
+    /// waits for as long as it would fit if it began at once.
+    #[test]
+    fn a_transfer_whose_share_fills_in_seconds_does_not_wait_until_it_is_full() {
+        let (mut savable, mut lost) = (0, Vec::new());
+        for lasts in 4..=30 {
+            for fills in 12..=20 {
+                let (lasts, fills) = (f64::from(lasts), f64::from(fills) / 2.0);
+                let writes = steady(of(75.0 * MB));
+                let speed = |_| 250.0 * MB;
+                let share = share(fills * 75.0 * MB);
+                let ended = run(lasts * 250.0 * MB, speed, writes, share, ALLOWANCE);
+                if 6.0 + 0.1 * (lasts + 3.0 - 6.0).max(0.0) <= fills {
+                    savable += 1;
+                    lost.extend((!ended.installed).then_some((lasts, fills)));
+                }
+            }
+        }
+        assert!(
+            savable > 100 && lost.is_empty(),
+            "{savable}, lost: {lost:?}"
+        );
+    }
+
     /// One slow for as long as writes go at full speed, and some three times faster once they are held,
     /// as on another machine, where the begin fell 2 to 22 s on and at 22 s left the writes a tenth:
     /// whatever its speed and theirs waver by, it begins within 10 s, nearly always within 7, and is
@@ -803,7 +835,8 @@ mod tests {
     }
 
     /// Two looks may come close to each other, where the disk was slow to say how full it is: a chunk
-    /// answered between them is no speed. Fails with the last second taken from the last look.
+    /// answered between them is no speed. Fails with the last second taken from the last look, and with
+    /// what was written measured over no time.
     #[test]
     fn a_chunk_answered_between_two_looks_close_to_each_other_is_no_speed() {
         let (began, mut transfer) = (Instant::now(), Transfer::new());
@@ -814,6 +847,23 @@ mod tests {
             let rate = transfer.look(now, (sent, files), of(34.0 * MB), logs, ALLOWANCE);
             assert!(rate.is_none(), "{at} ms: {rate:?}");
         }
+        // Nor is what was written between them: at one instant, a speed without end, kept for good.
+        let (mut slowing, now) = (Slowing::new(ALLOWANCE), Instant::now());
+        let shard = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 1,
+            shard_id: 0,
+        };
+        for written in [of(0.0), of(MB)] {
+            let (written, sending) = ((written, false), Vec::new());
+            let seen = Seen {
+                shard,
+                written,
+                sending,
+            };
+            slowing.decide(now, &[seen], ([&[0], &[0]], [1, 1]));
+        }
+        assert!(slowing.wrote[&shard].1.bytes <= 2.0 * MB);
     }
 
     /// A receiver whose speed halves midway is waited for, its Shard's writes slowed further: what a
