@@ -2472,7 +2472,7 @@ enum To {
 
 /// Four clients write 256 KiB documents all along, each pausing 250 ms after one, so that they fill
 /// the share in no less than 5 s, which is decided on once a second; while a Shard snapshot of 60 is
-/// sent to a Replica of their Shard, each chunk late by as much as makes the
+/// sent to a Replica of their Shard, each chunk late by its size, by as much as makes the
 /// transfer need it. To a Data Replica, the writes are slowed for it: it is whole while they go on,
 /// and they are let go of then. To a Search-only Replica, or a Data Replica with too little left of
 /// the allowance, they never are, though the transfer is given up, and another is whole once they
@@ -2551,7 +2551,7 @@ fn sent_under_load(to: To) {
         std::thread::sleep(Duration::from_secs(1));
         (before, sent) = (sent, files());
     }
-    // More than the 168 its log may take, at the rate those 60 were written, in chunks of one's size:
+    // More than the 168 its log may take, at the rate those 60 were written, for each of one's size:
     // past any doubt where it is to be given up.
     let outrun = match to {
         To::Back | To::Added => 1.2,
@@ -2562,13 +2562,13 @@ fn sent_under_load(to: To) {
     let each = took.mul_f64(outrun * 168.0 / 60.0 / (sent / DOCUMENT).max(1) as f64);
     let on_time = if to == To::Added {
         let drains = (0..4).find(other).unwrap();
-        let on_time = late_chunks(&network, ids[target], each);
+        let on_time = late_chunks(&network, ids[target], each, DOCUMENT);
         let drained = nodes[0].coordinator.drain(ids[drains], true);
         runtime().block_on(drained).unwrap();
         on_time
     } else {
         nodes.insert(target, up(&configs[target], &network));
-        late_chunks(&network, ids[target], each)
+        late_chunks(&network, ids[target], each, DOCUMENT)
     };
     let whole = || {
         let to = running(&nodes[target], identity);
@@ -2611,7 +2611,8 @@ fn sent_under_load(to: To) {
         ended
     });
     println!(
-        "each chunk late by {each:?}; {} transfers, {} documents held, {} written in 3 s",
+        "each {} KiB late by {each:?}; {} transfers, {} documents held, {} written in 3 s",
+        DOCUMENT >> 10,
         tried.len(),
         most / DOCUMENT,
         burst / DOCUMENT
@@ -2629,9 +2630,10 @@ fn sent_under_load(to: To) {
     );
 }
 
-/// Node `to` takes each chunk of a Shard snapshot later by `each`; returns the handler it served
-/// with before, to serve with again ([`restore`]).
-fn late_chunks(network: &InMemoryNetwork, to: Uuid, each: Duration) -> Handler {
+/// Node `to` takes each chunk of a Shard snapshot later by `each` for every `bytes` of it, as a chunk
+/// holds whole records, of up to 1 MiB; returns the handler it served with before, to serve with again
+/// ([`restore`]).
+fn late_chunks(network: &InMemoryNetwork, to: Uuid, each: Duration, bytes: u64) -> Handler {
     let saved = Arc::new(Mutex::new(None));
     let keep = Arc::clone(&saved);
     network.wrap(&to.to_string(), move |handler| {
@@ -2641,7 +2643,8 @@ fn late_chunks(network: &InMemoryNetwork, to: Uuid, each: Duration) -> Handler {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
                 if late {
-                    tokio::time::sleep(each).await;
+                    let late = each.mul_f64(request.len() as f64 / bytes as f64);
+                    tokio::time::sleep(late).await;
                 }
                 handler(request).await
             })
